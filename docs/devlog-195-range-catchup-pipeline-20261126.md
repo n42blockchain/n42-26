@@ -235,3 +235,73 @@ Stages 1 and 2 touch only the CL and the payload conversion, and keep every reth
 as it is today. Stage 3 is the first change to the root-job contract and needs its own review.
 Expected end state: ~1.6× (≈70–75 blocks/s, ~85k tx/s at S1 block size), after which EVM execution
 (~10 ms/block) is the floor.
+
+---
+
+## F2：合入 main 9b75e13 后真实节点重测（2026-11-28）
+
+### F2.1 分支更新
+
+- `perf/profile1-catchup-pipeline` 合入 main（232cf58），`perf/profile1-catchup-sender-ahead` 再合入前者（257bde8），均为 merge，无 force-push。
+- 冲突只在串行路径：#59 把 FCU 之后的收尾抽成 `finish_h2_v4_catchup_block`；串行路径改为调用它，post 计时保留；#59 的"reth 已持久化块跳过 FCU"分支也计入 post。
+- 流水线路径补上 main 的两项语义（自动合并不会带过来）：
+  - AM35：每块准入后、提交 engine 前，`note_lineage` + `stage_execution` + `retry_held_commit_vote`，与串行路径一致。
+  - #59：批内推进头部且在 `persisted_canonical_suffix` 中的块不发 FCU；批 FCU 发给其后最后一个推进头部的块；这些块照常按序收尾并从 suffix 中移除。FCU 失败时，从第一个需要 FCU 的块算失败。
+- 新测试 `range_import_skips_the_update_for_reth_persisted_blocks_on_both_paths`：100 块中 1..=40 为 reth 已持久化，串行与流水线都不向它们发 FCU，头部到 100，suffix 清空。
+- `cargo clippy --all-targets -- -D warnings` 通过；`cargo test -p n42-consensus-service` 两个分支分别 387 / 390 通过；#55 另跑 `cargo test -p n42-execution` 159 通过。
+
+### F2.2 方法
+
+沿用 s1replay（2026-11-27）的做法：一个只服务的源节点 + 一个从创世追块的 validator 3，`--engine.persistence-threshold 0`，每轮清空数据目录，等 `range catch-up stopped`。
+
+两处与上次不同：
+
+- **源链换成新造的重链。** 上次的源是 n42-rs v2，已不在。n42-26 重启后无法服务重启前的 Profile-1 块：24 元素头只在内存登记表里（`NATIVE_HEADER_REGISTRY_CAPACITY` 8192），range 请求返回 `cannot recover persisted native header`。即使三个 validator 先提交几个新块，也只服务这几个块。所以用 main 二进制起 4 个 validator，现场造链，并让 node0 一直不重启：
+  - 创世：m3d 创世，`blockIntervalMs` 1000、`baseTimeoutMs` 4000、`maxTimeoutMs` 16000（8 s slot 下 3000 块要 7 小时）。
+  - 负载：txflood 1000 个发送者，每秒 1200 笔转账，分到 2000 个收款地址。
+  - Amsterdam（EIP-8037）下，转给新账户约需 207k gas（`eth_estimateGas` 0x32a1f），txflood 的 21k 转账会全部 status 0。因此这 3000 个地址都在创世 alloc 里预置余额，抽查的回执均为 status 1。
+  - 链长 3067 块，共 3,654,384 笔，平均每块 1191.5 笔，与 S1 的约 1200 笔相当。
+  - 到 3050 块时停负载，停 validator 1–3。node0 单独服务 bodies_by_range/2 与 commit_qc/1，并广播带 QC 的 timeout，由此触发客户端的 range 追块（上次 n42-rs v2 也是这样触发的）。
+- **CPU 固定为 32 核。** node0 与客户端都用 `taskset -c 96-127`。上次没有绑核，254 核，nice 5。
+
+四个对照组背靠背轮换，共 3 轮（12 次），追的是同一条链：
+
+| 组 | 二进制 | 环境变量 |
+|---|---|---|
+| main | 9b75e13（c237d952…） | — |
+| #53 串行 | 232cf58（017413cb…） | `N42_RANGE_PIPELINE=0` |
+| #53 流水线 | 232cf58 | `N42_RANGE_PIPELINE=4`（默认） |
+| #55 | 257bde8（f1c91a04…） | `N42_RANGE_PIPELINE=4`、`N42_RANGE_SENDER_AHEAD=8`（默认） |
+
+指标：从第一条到最后一条 `catch-up parent reached new_payload(Valid)` 的时间 /（块数 − 1）。在上次的日志上，这个值与 `range catch-up import timings` 的 `wall_ms` 相差不到 0.01 ms/块。main 二进制没有计时汇总行，所以统一用这个值。
+
+### F2.3 结果
+
+12 次全部 `CaughtUp`，head 3067，hash `0x412379ef…`，stateRoot `0xfb4feca1…` 都相同，faults 0。
+
+| 组 | ms/块（3 次） | 均值 | 块/s | 相对 main | 分段（ms/块，3 次平均） |
+|---|---|---|---|---|---|
+| main | 12.51、12.48、12.54 | **12.51** | 79.9 | — | 无计时 |
+| #53 串行 | 12.43、12.44、12.50 | **12.46** | 80.3 | −0.4% | decode 0.67、admit 1.29、build 0.17、new_payload 9.29、fcu 0.28（3067 次）、post 0.33、gap 0.31、other 0.11 |
+| #53 流水线 | 12.03、11.98、12.00 | **12.00** | 83.3 | −4.1% | wait 9.35、admit 1.41、fcu 0.25（98 次）、post 0.58、gap 0.30、other 0.11；与之重叠：prep 0.82、engine 10.65 |
+| #55 | 10.85、10.82、10.85 | **10.84** | 92.3 | −13.3% | wait 8.17、admit 1.41、fcu 0.24（98 次）、post 0.60、gap 0.31、other 0.11；与之重叠：prep 0.82、engine 9.47、warm 9.44；engine 发送者命中 3.27M / 未命中 0.39M（89%） |
+
+含抓取的整段（started→stopped）：main 50.2 s，#53 流水线 49.5 s，#55 45.0 s。三轮之间的差小于 0.1 ms/块。
+
+### F2.4 分析
+
+- **#53 串行组等于 main**（12.46 对 12.51）。Stage 0 计时几乎没有开销，串行路径行为没变。
+- **流水线只省 0.5 ms/块。** CL 准备（decode + build，约 0.84 ms）确实离开了关键路径，FCU 也从 3067 次降到 98 次。但有两处把收益吃掉了：
+  - engine 每块从 9.29 ms（串行时的 new_payload）升到 10.65 ms。准备工作和 engine 争同样的 32 个核。
+  - 批末的 post、FCU 与批间 gap（约 1.1 ms/块）不和 engine 重叠：一批 32 块的收尾在 engine 空闲时串行执行。wall ≈ engine 10.65 + 批末约 1.1 + 余量，即 12.0。这正是第 6 节后续第 2 项。
+- **#55 再省 1.16 ms/块**，engine 降到 9.47 ms。发送者恢复在 engine 之前、在单独的线程池上完成，engine 89% 命中共享缓存。相对 main 共 −1.67 ms/块（−13.3%），块/秒 +15.4%。
+- **与上次 S1 replay（无收益）的差别在核数。** 上次 254 核、不绑核，engine 自己的并行恢复有富余核，提前恢复不再省时间。这与 S2.4 的 bench 一致：254 核无收益，16 核 −2.3 ms，8 核 −4.3 ms。本次 32 核介于两者之间。
+- 本链 new_payload 9.3 ms，S1 为 17 ms，二者不可直接比较：链与状态不同，reth 补丁 20，这次又绑了 32 核。这里只比较同一次测量内各组的差别。
+
+### F2.5 结论与建议
+
+- 在 32 核上，#53 + #55 一起合入可把 range 追块从 79.9 提到 92.3 块/s（−13%）。只合入 #53，仅 −4%，收益边际。
+- 254 核上两者都没有收益（上次 S1 replay）。实际收益取决于节点核数：越少越明显。
+- 若合入，建议两个 PR 一起合，默认值不改（depth 4、窗口 8）。
+- 下一步最直接的收益是把批末逐块收尾（post + FCU + gap，约 1.1 ms/块）与下一批的执行重叠。
+- 数据与脚本：`/data/n42-build/f2-n42-26/`，包括 `results.txt`、`logs/`、`runArms.sh`、`chain/net.sh`、`summarize.py`，以及 `bins/SHA256SUMS`。
