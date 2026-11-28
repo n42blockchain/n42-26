@@ -477,6 +477,11 @@ pub enum Profile1Refusal {
     /// The parent has not been admitted yet: retryable.
     #[error("profile 1: parent {parent} of block {hash} has not been admitted")]
     ParentUnknown { hash: B256, parent: B256 },
+    /// B1 undecided: the ancestry walk to the embedded QC's block reached a
+    /// header this node does not hold ({missing}) before deciding. A gap in
+    /// local history is not a contradiction: retryable.
+    #[error("profile 1 (B1): ancestry of block {hash} unknown below {missing}")]
+    AncestryUnknown { hash: B256, missing: B256 },
 }
 
 impl Profile1Refusal {
@@ -487,6 +492,7 @@ impl Profile1Refusal {
             Self::Layout(_) => "B12",
             Self::HeaderUnknown(_) => "header_unknown",
             Self::ParentUnknown { .. } => "parent_unknown",
+            Self::AncestryUnknown { .. } => "ancestry_unknown",
         }
     }
 
@@ -515,7 +521,47 @@ pub fn log_profile1_refusal(hash: B256, path: &'static str, refusal: &Profile1Re
 /// Admitted headers kept for parent lookups and the QC ancestry walk.
 const PROFILE1_GATE_CAPACITY: usize = 4096;
 /// How far back the B1 ancestry walk looks for the QC's block.
-const PROFILE1_ANCESTRY_DEPTH: usize = 256;
+pub const PROFILE1_ANCESTRY_DEPTH: usize = 256;
+
+/// The answer of the B1 ancestry walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum B1Ancestry {
+    Ancestor,
+    /// A positive contradiction: the walk passed the target's height (known
+    /// when its header is held) or reached genesis without meeting it.
+    NotAncestor,
+    /// The walk reached a header this node does not hold (named), or went
+    /// deeper than the bound, before deciding.
+    Undecided(B256),
+}
+
+/// B1: whether `target` is `parent_hash` or one of its ancestors, walking
+/// headers from `lookup`. Refuses only on a positive contradiction: a gap in
+/// local history (after a restart, the gate holds only the recent canonical
+/// headers) is undecided, not a reason to refuse the block for good.
+pub(crate) fn b1_ancestry<'a>(
+    lookup: impl Fn(&B256) -> Option<&'a Profile1Header>,
+    parent_hash: B256,
+    target: B256,
+) -> B1Ancestry {
+    let target_number = lookup(&target).map(|known| known.header.number);
+    let mut cursor = parent_hash;
+    for _ in 0..PROFILE1_ANCESTRY_DEPTH {
+        if cursor == target {
+            return B1Ancestry::Ancestor;
+        }
+        let Some(ancestor) = lookup(&cursor) else {
+            return B1Ancestry::Undecided(cursor);
+        };
+        if target_number.is_some_and(|number| ancestor.header.number <= number)
+            || ancestor.header.number == 0
+        {
+            return B1Ancestry::NotAncestor;
+        }
+        cursor = ancestor.header.parent_hash;
+    }
+    B1Ancestry::Undecided(cursor)
+}
 
 /// The import gate of a Profile-1 node: every block header passes
 /// [`validate_profile1_header`] against its admitted parent before its
@@ -652,25 +698,29 @@ impl Profile1ImportGate {
             grid: self.grid,
         };
         let admitted = &self.admitted;
+        let undecided: std::cell::Cell<Option<B256>> = std::cell::Cell::new(None);
         let is_ancestor = |target: B256| {
-            let mut cursor = parent_hash;
-            for _ in 0..PROFILE1_ANCESTRY_DEPTH {
-                if cursor == target {
-                    return true;
-                }
-                match admitted.get(&cursor) {
-                    Some(ancestor) if ancestor.header.number > 0 => {
-                        cursor = ancestor.header.parent_hash;
-                    }
-                    _ => return false,
+            match b1_ancestry(|hash| admitted.get(hash), parent_hash, target) {
+                B1Ancestry::Ancestor => true,
+                B1Ancestry::NotAncestor => false,
+                B1Ancestry::Undecided(missing) => {
+                    undecided.set(Some(missing));
+                    false
                 }
             }
-            false
         };
         match validate_profile1_header(&header, parent, &rules, is_ancestor) {
             Ok(_) => {
                 self.remember(hash, header);
                 Ok(hash)
+            }
+            Err(Profile1HeaderInvalid::Qc(_)) if undecided.get().is_some() => {
+                // Not cached: the block is kept for a later attempt once the
+                // missing history is known.
+                Err(Profile1Refusal::AncestryUnknown {
+                    hash,
+                    missing: undecided.get().unwrap_or_default(),
+                })
             }
             Err(invalid) => {
                 let refusal = Profile1Refusal::Invalid(invalid);
@@ -894,6 +944,51 @@ mod tests {
         fn is_ancestor(&self) -> impl Fn(B256) -> bool + '_ {
             move |hash| hash == self.block1.hash() || hash == self.genesis.hash()
         }
+    }
+
+    fn chain_header(number: u64, parent_hash: B256) -> Profile1Header {
+        Profile1Header {
+            header: alloy_consensus::Header { number, parent_hash, ..Default::default() },
+            mobile_registry_root: B256::ZERO,
+        }
+    }
+
+    /// B1 walk: a gap in local history is undecided; only a walk that passes
+    /// the QC block's height, or reaches genesis, contradicts.
+    #[test]
+    fn b1_ancestry_refuses_only_on_a_positive_contradiction() {
+        let genesis = chain_header(0, B256::ZERO);
+        let h1 = chain_header(1, genesis.hash());
+        let h2 = chain_header(2, h1.hash());
+        let h3 = chain_header(3, h2.hash());
+        let side2 = chain_header(2, B256::repeat_byte(0xee));
+        let mut held: std::collections::HashMap<B256, Profile1Header> = [&genesis, &h1, &h2, &h3, &side2]
+            .into_iter()
+            .map(|header| (header.hash(), header.clone()))
+            .collect();
+        let tip = h3.hash();
+        let lookup = |held: &std::collections::HashMap<B256, Profile1Header>| {
+            let held = held.clone();
+            move |target: B256| b1_ancestry(|hash| held.get(hash), tip, target)
+        };
+        let walk = lookup(&held);
+        assert_eq!(walk(h1.hash()), B1Ancestry::Ancestor);
+        assert_eq!(walk(genesis.hash()), B1Ancestry::Ancestor);
+        // A held block at the QC's height off this chain: contradiction.
+        assert_eq!(walk(side2.hash()), B1Ancestry::NotAncestor);
+        // An unknown QC block on a fully held chain: genesis reached.
+        assert_eq!(walk(B256::repeat_byte(0x77)), B1Ancestry::NotAncestor);
+
+        // After a restart the gate holds h2 and h3 only (h2 seeded, its parent
+        // not): a QC naming a block below h2 is undecided, not refused.
+        held.remove(&h1.hash());
+        held.remove(&genesis.hash());
+        let walk = lookup(&held);
+        assert_eq!(walk(genesis.hash()), B1Ancestry::Undecided(h1.hash()));
+        assert_eq!(walk(B256::repeat_byte(0x77)), B1Ancestry::Undecided(h1.hash()));
+        assert_eq!(walk(h1.hash()), B1Ancestry::Ancestor, "the parent hash names it");
+        // The held side block still contradicts: the walk passes its height.
+        assert_eq!(walk(side2.hash()), B1Ancestry::NotAncestor);
     }
 
     #[test]

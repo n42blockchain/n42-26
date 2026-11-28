@@ -1647,6 +1647,22 @@ fn resolve_validator_p2p_keypair(
 /// the genesis `config.hotstuff` (with the bench env overrides) and installs
 /// them for the whole process, before any consensus component exists, so the
 /// engine, the H2-v4 verifier and the orchestrator all use one value.
+/// The canonical headers below `head_number`, oldest first, as far back as
+/// the B1 ancestry walk looks. Missing entries are skipped.
+fn profile1_gate_ancestors<P>(provider: &P, head_number: u64) -> Vec<(B256, alloy_consensus::Header)>
+where
+    P: BlockHashReader + HeaderProvider<Header = alloy_consensus::Header>,
+{
+    let depth = n42_consensus_service::profile1_header::PROFILE1_ANCESTRY_DEPTH as u64;
+    (head_number.saturating_sub(depth)..head_number)
+        .filter_map(|number| {
+            let hash = provider.block_hash(number).ok().flatten()?;
+            let header = provider.header_by_number(number).ok().flatten()?;
+            Some((hash, header))
+        })
+        .collect()
+}
+
 /// Profile 1: the header gate of the orchestrator or observer, seeded with
 /// the genesis header and, after a restart, with the durable head. Reth stores
 /// the alloy view of a header; the head is trusted only when its 24-element
@@ -1657,6 +1673,7 @@ fn profile1_import_gate(
     genesis: &alloy_genesis::Genesis,
     config: &n42_chainspec::profile1::Profile1Config,
     head: Option<(B256, alloy_consensus::Header)>,
+    ancestors: Vec<(B256, alloy_consensus::Header)>,
 ) -> eyre::Result<n42_consensus_service::profile1_header::Profile1ImportGate> {
     let genesis_header = n42_chainspec::profile1::profile1_genesis_header(genesis, config)
         .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
@@ -1664,6 +1681,25 @@ fn profile1_import_gate(
     let mut gate =
         n42_consensus_service::profile1_header::Profile1ImportGate::new(config, genesis_header)
             .map_err(|error| eyre::eyre!("refusing to start: profile 1 header gate: {error}"))?;
+    // B1: the head's recent ancestors, oldest first, so the ancestry walk of
+    // the first blocks after a restart does not stop at the head. Each is
+    // trusted only when its zero-root 24-element form hashes to the canonical
+    // hash; one that does not is skipped (the walk is undecided there).
+    let mut seeded_ancestors = 0usize;
+    for (hash, header) in ancestors.into_iter().filter(|(_, header)| header.number > 0) {
+        let ancestor = n42_chainspec::profile1::Profile1Header {
+            header,
+            mobile_registry_root: B256::ZERO,
+        };
+        if ancestor.hash() != hash {
+            continue;
+        }
+        gate.seed(ancestor);
+        seeded_ancestors += 1;
+    }
+    if seeded_ancestors > 0 {
+        info!(target: "n42::profile1", seeded_ancestors, "profile 1 header gate seeded with the head's canonical ancestors");
+    }
     if let Some((hash, header)) = head
         && header.number > 0
     {
@@ -3521,10 +3557,14 @@ fn main() {
                                 |error| eyre::eyre!("refusing to start: profile 1 observer: {error}"),
                             )?;
                         }
+                        let ancestors = head.as_ref().map_or_else(Vec::new, |(_, header)| {
+                            profile1_gate_ancestors(&full_node.provider, header.number)
+                        });
                         observer = observer.with_profile1_gate(profile1_import_gate(
                             &full_node.provider.chain_spec().genesis,
                             config,
                             head,
+                            ancestors,
                         )?);
                     }
                     // E14: safe = the head's parent, finalized = persisted.
@@ -4297,10 +4337,14 @@ fn main() {
                         .provider
                         .header(consensus_head_hash)?
                         .map(|header| (consensus_head_hash, header));
+                    let ancestors = head.as_ref().map_or_else(Vec::new, |(_, header)| {
+                        profile1_gate_ancestors(&full_node.provider, header.number)
+                    });
                     let gate = profile1_import_gate(
                         &full_node.provider.chain_spec().genesis,
                         config,
                         head,
+                        ancestors,
                     )?;
                     // B2: a follower seals nothing.
                     orchestrator = orchestrator.with_profile1_gate(if follower_mode {
