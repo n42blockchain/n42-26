@@ -28,7 +28,7 @@
 //! the frame names the requested hash and that `keccak(rlp) == hash`, so a
 //! damaged record is a miss, never a wrong header.
 //!
-//! Cost: about 660 bytes per block on disk (~7 MiB/day at 8 s blocks) and one
+//! Cost: about 1 KiB per block on disk (~11 MiB/day at 8 s blocks) and one
 //! `B256 -> u64` index entry (~48 bytes) per block in memory.
 
 use alloy_primitives::{B256, keccak256};
@@ -46,7 +46,7 @@ const FRAME_MAGIC: [u8; 4] = *b"N42H";
 const FRAME_VERSION: u8 = 1;
 const CHECKSUM_BYTES: usize = 8;
 const FRAME_HEADER_BYTES: usize = 4 + 1 + 3 + 4 + 8 + 32 + CHECKSUM_BYTES;
-/// Largest header accepted. A native header is about 600 bytes.
+/// Largest header accepted. A Profile-1 header is about 1 KiB.
 const MAX_HEADER_BYTES: u32 = 1 << 20;
 
 /// What [`NativeHeaderStore::open`] found.
