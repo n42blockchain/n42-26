@@ -106,6 +106,10 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
 sp1 = ["n42-zkproof/sp1"]
 # Unprivileged on-demand CPU profiles (`pprof_capture.rs`); build with `--profile profiling`.
 pprof = ["dep:pprof"]
+# Opt-in jemalloc heap profiling (`heap_profile.rs`): builds jemalloc with
+# `--enable-prof`. Run with `_RJEM_MALLOC_CONF=prof:true,...` and
+# `N42_HEAP_PROFILE_SECS=<n>` to dump a profile every n seconds.
+jemalloc-prof = ["jemalloc", "tikv-jemallocator/profiling", "tikv-jemalloc-sys/profiling"]
 
 [dev-dependencies]
 tempfile.workspace = true

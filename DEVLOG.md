@@ -16,6 +16,7 @@ Logs are split into separate files by phase for easy maintenance:
 
 | File | Content | Phase |
 |------|---------|-------|
+| [devlog-200-b5-heap-growth-20261128](docs/devlog-200-b5-heap-growth-20261128.md) | B5 堆增长归因：用新增 opt-in `jemalloc-prof` feature（`N42_HEAP_PROFILE_SECS` 定时 `prof.dump`）做 90 分钟 jemalloc 堆剖析，devlog-194 之后剩下的稳态增长来自 reth `EthStateCache`——每个规范块都被送进去、1 小时无命中才过期，负载开始后涨一小时再持平（1200 tx/slot 约 +0.24 GiB，8000 tx/slot 约 +1.8 GiB）；N42 默认把块/收据缓存字节预算设为 64/32 MiB；committed 环与 served 缓存的长尾按设计在 6–7 小时后平台 | Memory |
 | [devlog-199-deps-update-20261128](docs/devlog-199-deps-update-20261128.md) | 依赖更新：reth 上游仍是 v2.11.0 无新版；`cargo update` 184 项均为兼容升级（alloy 2.6.1 等），git rev 依赖与 reth v2.11.0 保持一致；base64 升到 0.23，rand_core / bincode / sp1 大版本暂不升并说明原因 | Build |
 | [devlog-197-reth-rocksdb-memtable-20261127](docs/devlog-197-reth-rocksdb-memtable-20261127.md) | 第二十个 reth 补丁 `reth-rocksdb-memtable-history`：OptimisticTransactionDB 把每列族 2×128 MiB 已 flush 的 memtable 留作冲突检查历史（节点只写 WriteBatch，`RocksTx` 仅测试使用），改为历史上限 1 字节、`N42_ROCKSDB_MEMTABLE_MB` 预算默认 512 MiB（每列族 16 MiB，0 回到上游）；写 1 GiB 后 memtable 581→32 MiB；`N42_MEM` 加 `rocksdb_memtable_mib`；锁文件 adapted `61b79664` | Storage |
 | [devlog-198-restart-reth-ahead-of-snapshot-20261127](docs/devlog-198-restart-reth-ahead-of-snapshot-20261127.md) | 重启时 reth 已持久化的头高于共识快照：启动回退到公共祖先后，把 reth 已持久化的规范块交给补块，补块对这些块只做 new_payload、不再发回退 FCU（"too deep reorg"），第一个不同的块仍 FCU；E9 第 10 次 kill 的 v3 卡住即此 | Consensus |
