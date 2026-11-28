@@ -323,3 +323,19 @@ See the AM35 report for the exact commands. In summary:
 - **Why the CommitQC is a safe durable lock without our own journal entry**: it carries 2f+1 R2 votes, and every R2 voter made the block durable (EL or journal) before signing. After a whole-set power loss, at least 2f+1 members therefore re-import the block and can serve it. `Round::commit` already uses the CommitQC as the in-memory lock.
 - **Alternative rejected**: journalling the block on commit. It needs the block data, which a slow node may not have yet at Decide time, and it adds nothing to the 2f+1 copies above.
 - **Test**: `test_decide_without_own_commit_vote_advances_durable_lock`. Results: n42-consensus lib 297, integration 67, n42-consensus-service 400 and n42-node 354 tests pass; clippy is clean.
+
+## 整组 kill 后卡死：重放的锁块没有子块可接（2026-11-28）
+
+- 发现：在 #53+#55 上重跑 AM35 本地 kill -9 e2e 时，第 1 个用例（提交后整组 kill）在 main 9b75e13 上也永久卡死
+  （9 分钟内 8 个 TC、无任何投票）。二分：df75e04（AM35 本身）通过（30 s 恢复），272ca33（把 #58 合入 AM35）失败。
+  之前的 15/15 闸门早于这次合并，所以没覆盖到。
+- 机制：重启后 committed = 块 6、locked = 块 7。AM35 重放把块 7 送到 `new_payload(Valid)`，但按设计不对未提交的锁块发 FCU，
+  执行头留在 6。#58 之后 Profile 1 的跟随者不再收到 leader 的原生块数据，只收到 Gov5 副本；Gov5 入口用
+  `parent_hash != head_block_hash` 判断缺父块，于是块 8 被放进反向补块缓冲。父块 7 只以重放的原生数据存在，
+  拉取被当作"本地已有"跳过，导入门控的投票永远等不到执行结果。#58 之前原生路径会在已验证的块 7 上直接导入块 8。
+- 修复：`ConsensusService::replayed_side_blocks`（hash → number）记录重放中高于已提交块的块（未提交的锁及其未持久化祖先）。
+  Gov5 入口判断缺父块时，若父块是其中之一且高度正好差 1，就不算缺父块，子块按普通导入走（转成块数据进 `handle_block_data`，
+  与原生路径相同）。执行头越过这些块后条目自动删除。不改重放"不对未提交块发 FCU"的规则。
+- 测试：`gov5_child_of_a_replayed_lock_is_not_staged_as_missing_its_parent`（含无条目时仍进入补块的对照）、
+  `replayed_side_blocks_drop_once_the_head_covers_them`。`cargo test -p n42-consensus-service` 通过，clippy 无警告。
+- 待办：在 main+修复与 #55+修复上重跑 AM35 本地 15 个用例，加补块途中 kill 的用例。
