@@ -372,14 +372,50 @@ pub fn remember_gov5_native_header(raw: &[u8]) -> B256 {
     hash
 }
 
-/// The remembered gov5 encoding of a header, if it was seen recently.
-pub fn gov5_native_header_rlp(hash: &B256) -> Option<Arc<[u8]>> {
+/// Durable backing store consulted when the in-memory registry misses.
+///
+/// The registry only holds the most recent headers and is empty after a
+/// restart, while reth cannot re-encode a Profile-1 header to its hash. A node
+/// that serves history installs a disk-backed store here so every lookup by
+/// hash (serving readers, fork-choice tags, parent lookups) finds headers of
+/// blocks executed before the restart.
+pub trait NativeHeaderBackend: Send + Sync + 'static {
+    /// The stored encoding of `hash`, if any. Callers re-check its keccak.
+    fn load(&self, hash: &B256) -> Option<Vec<u8>>;
+}
+
+fn backend() -> &'static OnceLock<Arc<dyn NativeHeaderBackend>> {
+    static BACKEND: OnceLock<Arc<dyn NativeHeaderBackend>> = OnceLock::new();
+    &BACKEND
+}
+
+/// Installs the process-wide durable header store. Returns `false` when one
+/// is already installed (the first one stays).
+pub fn install_native_header_backend(store: Arc<dyn NativeHeaderBackend>) -> bool {
+    backend().set(store).is_ok()
+}
+
+/// The remembered encoding of a header from the in-memory registry only.
+pub fn cached_gov5_native_header_rlp(hash: &B256) -> Option<Arc<[u8]>> {
     registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .by_hash
         .get(hash)
         .cloned()
+}
+
+/// The gov5 encoding of a header: the in-memory registry first, then the
+/// installed durable store. A stored encoding is returned only when it
+/// hashes to `hash`, so a damaged record can never stand in for a header.
+/// Disk hits are not copied into the registry, so serving old history does
+/// not evict the live ancestry.
+pub fn gov5_native_header_rlp(hash: &B256) -> Option<Arc<[u8]>> {
+    if let Some(raw) = cached_gov5_native_header_rlp(hash) {
+        return Some(raw);
+    }
+    let raw = backend().get()?.load(hash)?;
+    (keccak256(&raw) == *hash).then(|| Arc::from(raw))
 }
 
 /// Decodes a remembered gov5 header and re-checks that its encoding hashes to
