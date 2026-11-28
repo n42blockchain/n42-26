@@ -1260,6 +1260,12 @@ pub struct ConsensusService {
     /// snapshot); catch-up must then not FCU to these blocks, since an FCU to
     /// an ancestor of reth's persisted head fails with "too deep reorg".
     persisted_canonical_suffix: HashMap<B256, u64>,
+    /// Journalled blocks the AM35 replay brought back to `new_payload(Valid)`
+    /// above the committed head without a forkchoice update (an uncommitted
+    /// lock and its unpersisted ancestors), hash -> number. Reth holds them as
+    /// validated side blocks, so a Gov5 child of one is not missing its
+    /// parent; it is imported like a child of any eagerly validated block.
+    replayed_side_blocks: HashMap<B256, u64>,
     /// Range catch-up client over gov5 bodies-by-range (`range_sync.rs`).
     /// Idle unless an authenticated block reveals a gap above its threshold.
     range_catchup: crate::range_catchup::RangeCatchup,
@@ -2155,8 +2161,13 @@ impl ConsensusService {
         // several future Proposal/QC messages can arrive together and populate
         // the binding map while Reth is still behind. The only safe live
         // boundary is the durable execution head itself.
-        let missing_parent =
-            block.header.number > 0 && block.header.parent_hash != self.head_block_hash;
+        // The one exception: a block the AM35 journal replay validated above
+        // the head (an uncommitted lock). Reth holds it, but the replay does
+        // not move forkchoice to an uncommitted block, so without this its
+        // child would wait for a parent no peer is asked for.
+        let missing_parent = block.header.number > 0
+            && block.header.parent_hash != self.head_block_hash
+            && !self.parent_is_replayed_side_block(&block);
         // Retain even the direct successor until execution advances. If several
         // authenticated bodies are released from a backlogged consensus batch,
         // the successor may be handled asynchronously just before its child
@@ -2355,6 +2366,20 @@ impl ConsensusService {
             error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not release execution-gated vote for Gov5 catch-up block");
         }
         true
+    }
+
+    /// True when `block` builds directly on a block the AM35 journal replay
+    /// validated above the execution head. Entries at or below the head are
+    /// dropped: forkchoice already covers them.
+    fn parent_is_replayed_side_block(&mut self, block: &n42_network::Gov5GossipBlock) -> bool {
+        if self.replayed_side_blocks.is_empty() {
+            return false;
+        }
+        let head = self.head_block_number;
+        self.replayed_side_blocks.retain(|_, number| *number > head);
+        self.replayed_side_blocks
+            .get(&block.header.parent_hash)
+            .is_some_and(|number| number.checked_add(1) == Some(block.header.number))
     }
 
     async fn process_h2_v4_gov5_block(
@@ -3561,6 +3586,7 @@ impl ConsensusService {
             h2_v4_last_pruned_head_block_number: None,
             h2_v4_catchup_active: false,
             persisted_canonical_suffix: HashMap::new(),
+            replayed_side_blocks: HashMap::new(),
             range_catchup: crate::range_catchup::RangeCatchup::new(
                 crate::range_catchup::RangeCatchupConfig::default(),
                 range_sync::range_anchor_mode(),
@@ -3843,6 +3869,7 @@ impl ConsensusService {
             h2_v4_last_pruned_head_block_number: None,
             h2_v4_catchup_active: false,
             persisted_canonical_suffix: HashMap::new(),
+            replayed_side_blocks: HashMap::new(),
             range_catchup: crate::range_catchup::RangeCatchup::new(
                 crate::range_catchup::RangeCatchupConfig::default(),
                 range_sync::range_anchor_mode(),
@@ -8610,6 +8637,58 @@ mod tests {
             orch.h2_v4_catchup_blocks.contains_key(&(number + 3)),
             "the waiting walk keeps a contiguous staged suffix"
         );
+    }
+
+    /// AM35: after a whole-set restart the journal replay validates the
+    /// uncommitted lock without moving forkchoice. Its Gov5 child must be
+    /// imported, not staged as a reverse walk to a parent no peer is asked
+    /// for (the halt the kill-after-commit e2e found).
+    #[tokio::test(flavor = "current_thread")]
+    async fn gov5_child_of_a_replayed_lock_is_not_staged_as_missing_its_parent() {
+        let (mut orch, _cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+        let head = orch.head_block_hash;
+        let number = orch.head_block_number;
+        let (locked_hash, _) = test_gov5_block_rlp(head, number + 1, 11);
+        let (child_hash, child_rlp) = test_gov5_block_rlp(locked_hash, number + 2, 12);
+        orch.pending_block_data
+            .insert(locked_hash, test_block_data(head, locked_hash, 11).into());
+        orch.replayed_side_blocks.insert(locked_hash, number + 1);
+        orch.remember_h2_v4_block_view(child_hash, 12);
+
+        orch.handle_h2_v4_gov5_block(peer, child_rlp.clone(), None).await;
+
+        assert!(!orch.h2_v4_catchup_active, "a child of the replayed lock starts no catch-up");
+        assert!(
+            orch.pending_block_data.contains_key(&child_hash),
+            "the child goes to import (as block data), not only to the reverse-walk buffer"
+        );
+
+        // Control: without the replay entry the same child waits for its parent.
+        let (mut control, _cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+        control
+            .pending_block_data
+            .insert(locked_hash, test_block_data(head, locked_hash, 11).into());
+        control.remember_h2_v4_block_view(child_hash, 12);
+        control.handle_h2_v4_gov5_block(peer, child_rlp, None).await;
+        assert!(control.h2_v4_catchup_active);
+        assert!(!control.pending_block_data.contains_key(&child_hash));
+    }
+
+    #[test]
+    fn replayed_side_blocks_drop_once_the_head_covers_them() {
+        let mut orch = make_test_orchestrator_with_state(None);
+        let parent = B256::repeat_byte(0x61);
+        orch.head_block_number = 7;
+        orch.replayed_side_blocks.insert(parent, 8);
+        let (_, rlp) = test_gov5_block_rlp(parent, 9, 9);
+        let child = n42_network::decode_gov5_block_rlp(&rlp).unwrap();
+        assert!(orch.parent_is_replayed_side_block(&child));
+        let (_, rlp) = test_gov5_block_rlp(parent, 10, 10);
+        let not_child = n42_network::decode_gov5_block_rlp(&rlp).unwrap();
+        assert!(!orch.parent_is_replayed_side_block(&not_child), "the number must follow the parent");
+        orch.head_block_number = 8;
+        assert!(!orch.parent_is_replayed_side_block(&child));
+        assert!(orch.replayed_side_blocks.is_empty());
     }
 
     /// While the execution head keeps moving, a natively cached parent is
