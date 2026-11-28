@@ -38,7 +38,8 @@ pub use executed_fields::{
     remember_executed_fields, wait_for_executed_fields,
 };
 pub use gov5_native_header::{
-    Gov5NativeHeader, Gov5NativeHeaderError, gov5_native_header_rlp, remember_gov5_native_header,
+    Gov5NativeHeader, Gov5NativeHeaderError, NativeHeaderBackend, cached_gov5_native_header_rlp,
+    gov5_native_header_rlp, install_native_header_backend, remember_gov5_native_header,
     remembered_gov5_native_header, remembered_profile1_header,
 };
 pub use gov5_rewards::{

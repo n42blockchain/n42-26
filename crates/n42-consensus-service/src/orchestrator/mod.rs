@@ -1278,6 +1278,10 @@ pub struct ConsensusService {
     /// that a consensus-authenticated body is retried even if no failure event
     /// can be emitted for a command that was suppressed before transmission.
     h2_v4_fetch_requested_at: HashMap<B256, (Instant, PeerId)>,
+    /// Exponential backoff per hash after refused or failed fetches. While a
+    /// hash is held, every request for it is parked (peer, native-copy flag)
+    /// and sent once the hold ends; a fulfilled fetch clears it.
+    h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff<B256, (PeerId, bool)>,
     /// Round-robin cursor over connected peers for the gov5 execution pull
     /// (see `state_mgmt::initiate_gov5_execution_pull`).
     gov5_execution_pull_rounds: u64,
@@ -1609,6 +1613,7 @@ impl ConsensusService {
     }
 
     fn remember_h2_v4_fetch_fulfilled(&mut self, block_hash: B256, now: Instant) {
+        self.h2_v4_fetch_backoff.clear(&block_hash);
         if self.h2_v4_fetch_fulfilled_at.len() >= MAX_H2_V4_FETCH_FULFILLED {
             self.h2_v4_fetch_fulfilled_at.retain(|_, fulfilled_at| {
                 now.saturating_duration_since(*fulfilled_at) < H2_V4_FETCH_FULFILLED_RETENTION
@@ -1660,6 +1665,13 @@ impl ConsensusService {
         {
             return;
         }
+        // Refused recently: park the request until the backoff ends instead
+        // of re-sending it at once (a refusal loop reached ~1000/s).
+        if self.h2_v4_fetch_backoff.is_held(&block_hash, now) {
+            self.h2_v4_fetch_backoff
+                .park(&block_hash, (peer, native_copy_counts));
+            return;
+        }
         match self.network.request_gov5_block_by_hash(peer, block_hash) {
             Ok(()) => {
                 self.h2_v4_fetch_requested_at
@@ -1685,6 +1697,7 @@ impl ConsensusService {
 
     fn retry_expired_h2_v4_fetches(&mut self) {
         let now = Instant::now();
+        self.release_due_h2_v4_fetches(now);
         let expired = self
             .h2_v4_fetch_requested_at
             .iter()
@@ -1745,6 +1758,31 @@ impl ConsensusService {
             } else {
                 self.h2_v4_fetch_requested_at
                     .insert(block_hash, (now, previous_peer));
+            }
+        }
+    }
+
+    /// Sends the parked fetches whose backoff has ended, to the parked peer
+    /// while it is connected, else to any connected peer.
+    fn release_due_h2_v4_fetches(&mut self, now: Instant) {
+        for (block_hash, (parked_peer, native_copy_counts)) in
+            self.h2_v4_fetch_backoff.take_due(now)
+        {
+            let peer = if self.connected_peers.contains(&parked_peer) {
+                Some(parked_peer)
+            } else {
+                self.connected_peers.iter().copied().next()
+            };
+            match peer {
+                Some(peer) => {
+                    self.request_h2_v4_gov5_block_inner(peer, block_hash, native_copy_counts)
+                }
+                // No peer: it stays parked for another fetch deadline.
+                None => self.h2_v4_fetch_backoff.park_until(
+                    block_hash,
+                    now + H2_V4_FETCH_RETRY_TIMEOUT,
+                    (parked_peer, native_copy_counts),
+                ),
             }
         }
     }
@@ -3568,6 +3606,7 @@ impl ConsensusService {
             range_decoded: range_sync::RangeDecodeLane::new(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
             h2_v4_fetch_requested_at: HashMap::new(),
+            h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff::default(),
             gov5_execution_pull_rounds: 0,
             gov5_execution_pull_last_at: None,
             gov5_ancestry_stall_probe: None,
@@ -3850,6 +3889,7 @@ impl ConsensusService {
             range_decoded: range_sync::RangeDecodeLane::new(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
             h2_v4_fetch_requested_at: HashMap::new(),
+            h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff::default(),
             gov5_execution_pull_rounds: 0,
             gov5_execution_pull_last_at: None,
             gov5_ancestry_stall_probe: None,
@@ -4496,6 +4536,7 @@ impl ConsensusService {
                 .h2_v4_fetch_requested_at
                 .values()
                 .map(|(requested_at, _)| *requested_at + H2_V4_FETCH_RETRY_TIMEOUT)
+                .chain(self.h2_v4_fetch_backoff.next_due())
                 .min();
             let h2_v4_fetch_timer = async {
                 match h2_v4_fetch_deadline {
@@ -5559,8 +5600,33 @@ impl ConsensusService {
                     self.remember_h2_v4_fetch_fulfilled(block_hash, Instant::now());
                     return;
                 }
-                warn!(target: "n42::interop::h2v4", %source, %block_hash, %error, "H2-authenticated gov5 block fetch failed");
                 let now = Instant::now();
+                // Back off this hash: the retry below is parked until the
+                // delay (250 ms doubling to 30 s) ends, and only the first
+                // failure and every power of two warn.
+                let (retry_in, failures) = self.h2_v4_fetch_backoff.record_failure(block_hash, now);
+                counter!("n42_h2_v4_block_fetch_backoffs_total").increment(1);
+                if crate::fetch_backoff::FetchBackoff::<B256, (PeerId, bool)>::should_warn(failures) {
+                    warn!(
+                        target: "n42::interop::h2v4",
+                        %source,
+                        %block_hash,
+                        %error,
+                        failures,
+                        retry_in_ms = retry_in.as_millis() as u64,
+                        "H2-authenticated gov5 block fetch failed"
+                    );
+                } else {
+                    debug!(
+                        target: "n42::interop::h2v4",
+                        %source,
+                        %block_hash,
+                        %error,
+                        failures,
+                        retry_in_ms = retry_in.as_millis() as u64,
+                        "H2-authenticated gov5 block fetch failed"
+                    );
+                }
                 let attempted = {
                     let entry = self
                         .h2_v4_fetch_failed_peers
@@ -8245,6 +8311,73 @@ mod tests {
             NetworkCommand::RequestGov5BlockByHash { peer, block_hash: hash }
                 if peer != peers[0] && peer != second_peer && hash == block_hash
         ));
+    }
+
+    #[tokio::test]
+    async fn refused_h2_block_fetch_backs_off_instead_of_looping() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, mut prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.h2_v4_identity = Some(test_h2_identity());
+        let peers = [libp2p::PeerId::random(), libp2p::PeerId::random()];
+        orch.connected_peers.extend(peers);
+        let block_hash = B256::repeat_byte(0xb6);
+
+        orch.request_h2_v4_gov5_block(peers[0], block_hash);
+        assert!(matches!(
+            prx.try_recv().expect("initial fetch"),
+            NetworkCommand::RequestGov5BlockByHash { block_hash: hash, .. } if hash == block_hash
+        ));
+
+        // Every peer refuses, as when they cannot serve the block. Before the
+        // backoff each refusal re-sent the request at once (~1000/s).
+        for _ in 0..50 {
+            orch.handle_network_event(NetworkEvent::Gov5BlockFetchFailed {
+                source: peers[0],
+                block_hash,
+                error: "all fan-out peers failed".into(),
+                permanent: false,
+            })
+            .await;
+            // Other triggers (proposals, the reverse walk) ask again.
+            orch.request_h2_v4_gov5_block(peers[1], block_hash);
+        }
+        assert!(
+            prx.try_recv().is_err(),
+            "a refused hash must not be re-requested while backed off"
+        );
+        assert_eq!(orch.h2_v4_fetch_backoff.failures(&block_hash), 50);
+        let due = orch.h2_v4_fetch_backoff.next_due().expect("parked retry");
+        assert!(due > Instant::now() + Duration::from_secs(29));
+
+        // Progress resets the backoff.
+        orch.remember_h2_v4_fetch_fulfilled(block_hash, Instant::now());
+        assert_eq!(orch.h2_v4_fetch_backoff.failures(&block_hash), 0);
+
+        // After one refusal (250 ms hold) the parked retry goes out exactly
+        // once when the fetch timer runs after the hold.
+        let other = B256::repeat_byte(0xb7);
+        orch.request_h2_v4_gov5_block(peers[0], other);
+        prx.try_recv().expect("initial fetch of the second hash");
+        orch.handle_network_event(NetworkEvent::Gov5BlockFetchFailed {
+            source: peers[0],
+            block_hash: other,
+            error: "refused".into(),
+            permanent: false,
+        })
+        .await;
+        assert!(prx.try_recv().is_err());
+        orch.retry_expired_h2_v4_fetches();
+        assert!(prx.try_recv().is_err(), "still held");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        orch.retry_expired_h2_v4_fetches();
+        assert!(matches!(
+            prx.try_recv().expect("released retry"),
+            NetworkCommand::RequestGov5BlockByHash { block_hash: hash, .. } if hash == other
+        ));
+        orch.retry_expired_h2_v4_fetches();
+        assert!(prx.try_recv().is_err(), "released once");
     }
 
     #[tokio::test]

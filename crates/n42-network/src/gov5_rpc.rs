@@ -1448,7 +1448,19 @@ impl request_response::Codec for Gov5BlockByHashCodec {
             };
             response.rlp = result
                 .map_err(|error| {
-                    tracing::warn!(?hash, %error, "persistent Gov5 block-by-hash lookup failed");
+                    match lookup_failure_warn_gate() {
+                        Some(suppressed) => tracing::warn!(
+                            ?hash,
+                            %error,
+                            suppressed,
+                            "persistent Gov5 block-by-hash lookup failed"
+                        ),
+                        None => tracing::debug!(
+                            ?hash,
+                            %error,
+                            "persistent Gov5 block-by-hash lookup failed"
+                        ),
+                    }
                     io::Error::other(error)
                 })?
                 .unwrap_or_default();
@@ -1463,6 +1475,29 @@ impl request_response::Codec for Gov5BlockByHashCodec {
             io.write_all(&encode_chunked_block(&response.rlp, response.fork_digest)?)
                 .await
         }
+    }
+}
+
+/// Rate limit for the serving-side lookup failure warning: at most one per
+/// second process-wide. Returns the number of warnings suppressed since the
+/// last one when this call may warn, `None` otherwise.
+fn lookup_failure_warn_gate() -> Option<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_WARN_MS: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let last = LAST_WARN_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) >= 1_000
+        && LAST_WARN_MS
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        Some(SUPPRESSED.swap(0, Ordering::Relaxed))
+    } else {
+        SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        None
     }
 }
 

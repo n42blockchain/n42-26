@@ -95,6 +95,41 @@ where
     )
 }
 
+/// The exact native encoding of the canonical header `hash` for serving: the
+/// in-memory registry, else the durable header store (both keccak-checked by
+/// `gov5_native_header_rlp`), else recovered from reth's header when an
+/// encoding of it hashes to `hash` (gov5 shapes, or a 24-element Profile-1
+/// header with the zero mobile-registry root). Never a header whose keccak
+/// is not `hash`.
+fn serving_native_header(header: &alloy_consensus::Header, hash: B256) -> Result<Vec<u8>, String> {
+    if let Some(raw) = n42_consensus::gov5_native_header_rlp(&hash) {
+        return Ok(raw.to_vec());
+    }
+    if let Some(native) = n42_consensus::Gov5NativeHeader::recover(header, hash) {
+        return Ok(native.encode());
+    }
+    let profile1 = n42_chainspec::profile1::Profile1Header {
+        header: header.clone(),
+        mobile_registry_root: B256::ZERO,
+    };
+    if profile1.hash() == hash {
+        return Ok(profile1.encode());
+    }
+    Err(format!(
+        "native header {hash} is neither remembered, stored nor recoverable"
+    ))
+}
+
+/// Makes the native header of `hash` resolvable by `encode_gov5_block_rlp`:
+/// a header found only by recovery is remembered for it.
+fn ensure_serving_native_header(header: &alloy_consensus::Header, hash: B256) -> Result<(), String> {
+    if n42_consensus::gov5_native_header_rlp(&hash).is_none() {
+        let raw = serving_native_header(header, hash)?;
+        n42_consensus::remember_gov5_native_header(&raw);
+    }
+    Ok(())
+}
+
 /// Serve gov5 bodies-by-range from one consistent storage view per batch.
 ///
 /// `block_by_number` and `block_hash` on the blockchain provider each take
@@ -139,15 +174,9 @@ where
                         format!("canonical hash is missing for persisted block {number}")
                     })?;
                 // Profile 1 (PR 8): the 24-element header is remembered by
-                // hash; the reth header does not hash to it, so no native
-                // header is recovered from it.
-                if n42_consensus::remembered_profile1_header(&block_hash).is_none() {
-                    let native = n42_consensus::Gov5NativeHeader::recover(&block.header, block_hash)
-                        .ok_or_else(|| {
-                            format!("cannot recover persisted native header {block_hash}")
-                        })?;
-                    n42_consensus::remember_gov5_native_header(&native.encode());
-                }
+                // hash or read from the durable header store; the reth header
+                // does not hash to it in general.
+                ensure_serving_native_header(&block.header, block_hash)?;
                 let execution = ExecutionData::from_block_unchecked(block_hash, &block);
                 rlps.push(
                     n42_network::encode_gov5_block_rlp(&execution)
@@ -175,15 +204,7 @@ where
                 .block_hash(number)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("canonical hash is missing for header {number}"))?;
-            let raw = match n42_consensus::gov5_native_header_rlp(&hash)
-                .filter(|raw| alloy_primitives::keccak256(raw) == hash)
-            {
-                Some(raw) => raw.to_vec(),
-                None => n42_consensus::Gov5NativeHeader::recover(&header, hash)
-                    .ok_or_else(|| format!("cannot recover persisted native header {hash}"))?
-                    .encode(),
-            };
-            headers.push(raw);
+            headers.push(serving_native_header(&header, hash)?);
         }
         Ok(headers)
     })
@@ -201,11 +222,7 @@ where
         {
             return Ok(None);
         }
-        if n42_consensus::remembered_profile1_header(&hash).is_none() {
-            let native = n42_consensus::Gov5NativeHeader::recover(&block.header, hash)
-                .ok_or_else(|| format!("cannot recover persisted native header {hash}"))?;
-            n42_consensus::remember_gov5_native_header(&native.encode());
-        }
+        ensure_serving_native_header(&block.header, hash)?;
         let execution = ExecutionData::from_block_unchecked(hash, &block);
         n42_network::encode_gov5_block_rlp(&execution)
             .map(Some)
@@ -290,6 +307,134 @@ fn open_block_journal(
     }
     info!(target: "n42::cli", path = %path.display(), records = report.records, "AM35 block journal opened");
     Ok(Some(Arc::new(journal)))
+}
+
+/// Profile 1: opens the durable native header store in the consensus data
+/// directory and installs it behind the header registry, so headers of blocks
+/// executed before a restart can still be served. Other profiles recover
+/// their native headers from reth's and keep none.
+fn open_native_header_store(
+    data_dir: &Path,
+    profile1_node: bool,
+) -> eyre::Result<Option<Arc<n42_consensus_service::native_header_store::NativeHeaderStore>>> {
+    use n42_consensus_service::native_header_store::{NATIVE_HEADER_STORE_FILE, NativeHeaderStore};
+    if !profile1_node {
+        return Ok(None);
+    }
+    let path = data_dir.join(NATIVE_HEADER_STORE_FILE);
+    let (store, report) = NativeHeaderStore::open(&path).map_err(|error| {
+        eyre::eyre!("failed to open the native header store {}: {error}", path.display())
+    })?;
+    if report.truncated_bytes > 0 {
+        warn!(
+            target: "n42::cli",
+            path = %path.display(),
+            records = report.records,
+            truncated_bytes = report.truncated_bytes,
+            reason = report.truncation_reason.as_deref().unwrap_or_default(),
+            "native header store: dropped a torn or damaged tail"
+        );
+    }
+    info!(
+        target: "n42::cli",
+        path = %path.display(),
+        records = report.records,
+        max_number = ?report.max_number,
+        "Profile-1 native header store opened"
+    );
+    let store = Arc::new(store);
+    n42_consensus::install_native_header_backend(store.clone());
+    Ok(Some(store))
+}
+
+/// Native headers the registry no longer holds are unrecoverable; a sweep
+/// never looks further back than it can hold.
+const NATIVE_HEADER_SWEEP_BLOCKS: u64 = 8192;
+
+/// Appends the remembered native headers of `blocks` (number, hash) that the
+/// store lacks, in one write. Returns (written, not remembered).
+fn persist_native_headers(
+    store: &n42_consensus_service::native_header_store::NativeHeaderStore,
+    blocks: impl IntoIterator<Item = (u64, B256)>,
+) -> (usize, usize) {
+    let mut batch: Vec<(u64, Arc<[u8]>)> = Vec::new();
+    let mut missing = 0;
+    for (number, hash) in blocks {
+        if store.contains(&hash) {
+            continue;
+        }
+        match n42_consensus::cached_gov5_native_header_rlp(&hash) {
+            Some(raw) if alloy_primitives::keccak256(&raw) == hash => batch.push((number, raw)),
+            _ => missing += 1,
+        }
+    }
+    let written = match store.append_batch(batch.iter().map(|(number, raw)| (*number, raw.as_ref()))) {
+        Ok(written) => written,
+        Err(error) => {
+            warn!(target: "n42::profile1", %error, headers = batch.len(), "native header store append failed");
+            0
+        }
+    };
+    (written, missing)
+}
+
+/// Keeps the native header store complete for the canonical chain: every
+/// block reth makes canonical (live commits, range catch-up, AM35 journal
+/// replay) has its header appended while the registry still holds it. A
+/// lagged subscription and the start are covered by a sweep over the last
+/// [`NATIVE_HEADER_SWEEP_BLOCKS`] canonical blocks.
+fn spawn_native_header_persister<N>(
+    store: Arc<n42_consensus_service::native_header_store::NativeHeaderStore>,
+    provider: reth_provider::providers::BlockchainProvider<N>,
+    task_executor: &reth_tasks::TaskExecutor,
+) where
+    N: reth_provider::providers::ProviderNodeTypes<Primitives = n42_tx_types::N42Primitives>,
+{
+    let mut canonical = reth_provider::CanonStateSubscriptions::subscribe_to_canonical_state(&provider);
+    let sweep = move |store: &n42_consensus_service::native_header_store::NativeHeaderStore| {
+        let Ok(best) = provider.best_block_number() else {
+            return (0, 0);
+        };
+        let from = best.saturating_sub(NATIVE_HEADER_SWEEP_BLOCKS - 1);
+        let blocks = (from..=best)
+            .filter_map(|number| provider.block_hash(number).ok().flatten().map(|hash| (number, hash)))
+            .collect::<Vec<_>>();
+        persist_native_headers(store, blocks)
+    };
+    task_executor.spawn_critical_task(
+        "n42-profile1-native-header-store",
+        Box::pin(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            let (written, missing) = sweep(&store);
+            info!(target: "n42::profile1", written, missing, stored = store.len(), "native header store: startup sweep");
+            loop {
+                let notification = match canonical.recv().await {
+                    Ok(notification) => notification,
+                    Err(RecvError::Closed) => break,
+                    Err(RecvError::Lagged(missed)) => {
+                        let (written, missing) = sweep(&store);
+                        warn!(target: "n42::profile1", missed, written, missing, "native header store missed canonical notifications; swept the recent chain");
+                        continue;
+                    }
+                };
+                let committed = notification.committed();
+                let (_, missing) = persist_native_headers(
+                    &store,
+                    committed
+                        .blocks_iter()
+                        .map(|block| (block.header().number, block.hash())),
+                );
+                if missing > 0 {
+                    warn!(
+                        target: "n42::profile1",
+                        missing,
+                        tip = committed.tip().header().number,
+                        "native header store: canonical blocks without a remembered native header"
+                    );
+                }
+            }
+        }),
+    );
 }
 
 fn env_bool(name: &str) -> bool {
@@ -2284,6 +2429,8 @@ fn main() {
             observer_mode,
             db_sync_durable,
         )?;
+        // Profile 1: native headers of executed blocks survive a restart.
+        let native_header_store = open_native_header_store(&data_dir, profile1_node)?;
         let vote_log: std::sync::Arc<dyn n42_consensus::VoteLogWriter> = {
             let log = persistence::FileVoteLog::open(vote_log_path.clone()).map_err(|e| {
                 eyre::eyre!(
@@ -2680,6 +2827,9 @@ fn main() {
             })
             .on_node_started(move |full_node| {
                 let task_executor = full_node.task_executor.clone();
+                if let Some(store) = native_header_store.clone() {
+                    spawn_native_header_persister(store, full_node.provider.clone(), &task_executor);
+                }
                 let beacon_engine_handle = full_node.add_ons_handle.beacon_engine_handle.clone();
                 let payload_builder_handle = full_node.payload_builder_handle.clone();
 
