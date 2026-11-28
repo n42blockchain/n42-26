@@ -314,6 +314,10 @@ impl ConsensusService {
         // Serve the uncommitted blocks: a peer that did not vote for them
         // fetches them by hash (Profile 1) or takes the block data (native).
         let committed_view = committed.map(|(view, _)| view).unwrap_or(0);
+        // Validated but not canonical: their children are not missing a parent.
+        for block in replayed.iter().filter(|block| block.view > committed_view) {
+            self.replayed_side_blocks.insert(block.hash, block.number);
+        }
         for block in replayed.iter().filter(|block| block.view > committed_view) {
             if let Some(execution) = block.execution.as_ref() {
                 match n42_network::encode_gov5_block_rlp(execution) {

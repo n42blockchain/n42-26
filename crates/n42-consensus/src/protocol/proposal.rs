@@ -675,7 +675,13 @@ impl ConsensusEngine {
         {
             let view = pending.view;
             if self.extends_justify(block_hash) {
-                tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "import-gated vote: execution validated, sending vote");
+                // A follower (observer) runs the same gate but never signs;
+                // say so instead of claiming a vote went out.
+                if self.is_local_validator_active_for_view(view) {
+                    tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "import-gated vote: execution validated, sending vote");
+                } else {
+                    tracing::debug!(target: "n42::interop::h2v4", view, %block_hash, "execution validated; observer, no vote");
+                }
                 self.send_vote(view, block_hash)?;
             }
         }

@@ -5,6 +5,7 @@ mod execution_bridge;
 mod journal_replay;
 pub mod frame_ref;
 pub use execution_bridge::{compact_block_enabled, shared_execution_enabled};
+mod range_import;
 mod range_sync;
 mod state_mgmt;
 mod view_jump_throttle;
@@ -1260,12 +1261,27 @@ pub struct ConsensusService {
     /// snapshot); catch-up must then not FCU to these blocks, since an FCU to
     /// an ancestor of reth's persisted head fails with "too deep reorg".
     persisted_canonical_suffix: HashMap<B256, u64>,
+    /// Journalled blocks the AM35 replay brought back to `new_payload(Valid)`
+    /// above the committed head without a forkchoice update (an uncommitted
+    /// lock and its unpersisted ancestors), hash -> number. Reth holds them as
+    /// validated side blocks, so a Gov5 child of one is not missing its
+    /// parent; it is imported like a child of any eagerly validated block.
+    replayed_side_blocks: HashMap<B256, u64>,
     /// Range catch-up client over gov5 bodies-by-range (`range_sync.rs`).
     /// Idle unless an authenticated block reveals a gap above its threshold.
     range_catchup: crate::range_catchup::RangeCatchup,
     /// Range replies decoded off the loop (`spawn_blocking`), back in order
     /// of completion. Polled only while the client is active.
     range_decoded: range_sync::RangeDecodeLane,
+    /// Stage timings of the current range catch-up run (devlog-195).
+    catchup_timings: range_import::CatchupTimings,
+    /// Payloads prepared ahead of the engine in range catch-up; 0 imports
+    /// block by block (`N42_RANGE_PIPELINE`).
+    range_pipeline_depth: usize,
+    /// Blocks ahead of the engine whose senders the pipelined range import
+    /// verifies into the engine's caches; 0 leaves them to the engine
+    /// (`N42_RANGE_SENDER_AHEAD`).
+    range_sender_ahead: usize,
     /// Peers that failed to serve an authenticated block hash during the
     /// current bounded retry round. A mixed Rust/Gov set may gossip a child
     /// from a Rust validator whose execution head is also behind; retrying
@@ -2193,8 +2209,13 @@ impl ConsensusService {
         // several future Proposal/QC messages can arrive together and populate
         // the binding map while Reth is still behind. The only safe live
         // boundary is the durable execution head itself.
-        let missing_parent =
-            block.header.number > 0 && block.header.parent_hash != self.head_block_hash;
+        // The one exception: a block the AM35 journal replay validated above
+        // the head (an uncommitted lock). Reth holds it, but the replay does
+        // not move forkchoice to an uncommitted block, so without this its
+        // child would wait for a parent no peer is asked for.
+        let missing_parent = block.header.number > 0
+            && block.header.parent_hash != self.head_block_hash
+            && !self.parent_is_replayed_side_block(&block);
         // Retain even the direct successor until execution advances. If several
         // authenticated bodies are released from a backlogged consensus batch,
         // the successor may be handled asynchronously just before its child
@@ -2254,9 +2275,13 @@ impl ConsensusService {
         block: n42_network::Gov5GossipBlock,
         view: u64,
     ) -> bool {
+        use range_import::Stage;
         // Profile 1: the header is checked against its parent before the
         // payload reaches execution (reverse-walk and range catch-up alike).
-        if !self.profile1_admit_block(&block, "catchup") {
+        let started = Instant::now();
+        let admitted = self.profile1_admit_block(&block, "catchup");
+        self.catchup_timings.record(Stage::Admit, started.elapsed());
+        if !admitted {
             return false;
         }
         let Some(el) = self.el.clone() else {
@@ -2266,7 +2291,10 @@ impl ConsensusService {
         let block_hash = block.block_hash;
         let block_number = block.header.number;
         let block_timestamp = block.header.timestamp;
-        let execution_data = match crate::replay_import::build_gov5_gossip_execution_data(&block) {
+        let started = Instant::now();
+        let execution_data = crate::replay_import::build_gov5_gossip_execution_data(&block);
+        self.catchup_timings.record(Stage::Build, started.elapsed());
+        let execution_data = match execution_data {
             Ok(data) => data,
             Err(error) => {
                 error!(target: "n42::interop::h2v4", %source, %block_hash, block_number, view, %error, "could not reconstruct authenticated Gov5 catch-up payload");
@@ -2281,10 +2309,13 @@ impl ConsensusService {
             self.retry_held_commit_vote();
         }
 
-        match el
+        let started = Instant::now();
+        let status = el
             .new_payload_for(ExecutionPath::HISTORICAL_SEQUENTIAL, execution_data)
-            .await
-        {
+            .await;
+        self.catchup_timings
+            .record(Stage::NewPayload, started.elapsed());
+        match status {
             Ok(status) if matches!(status.status, PayloadStatusEnum::Valid) => {
                 info!(target: "n42::interop::h2v4", %block_hash, block_number, view, "authenticated Gov5 catch-up parent reached new_payload(Valid)");
             }
@@ -2302,6 +2333,7 @@ impl ConsensusService {
         // bootstrap or an earlier run. Re-submitting them to new_payload proves
         // the complete parent chain without issuing a backward FCU.
         if view <= self.execution_validated_head_view {
+            let started = Instant::now();
             if let Err(error) =
                 self.engine
                     .process_event(n42_consensus::ConsensusEvent::BlockImportedWithParent {
@@ -2311,6 +2343,7 @@ impl ConsensusService {
             {
                 error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not release execution-gated vote for replayed Gov5 parent");
             }
+            self.catchup_timings.record(Stage::Post, started.elapsed());
             return true;
         }
 
@@ -2321,19 +2354,29 @@ impl ConsensusService {
         if self.persisted_canonical_suffix.get(&block_hash) == Some(&block_number) {
             self.persisted_canonical_suffix.remove(&block_hash);
             info!(target: "n42::interop::h2v4", %block_hash, block_number, view, "authenticated Gov5 catch-up block is already reth's persisted canonical block; skipping its FCU");
-            return self
+            let started = Instant::now();
+            let finished = self
                 .finish_h2_v4_catchup_block(block_hash, block_number, block_timestamp, block.header.parent_hash, view)
                 .await;
+            self.catchup_timings.record(Stage::Post, started.elapsed());
+            return finished;
         }
 
         let forkchoice = self.fcu_state(block_hash, block_hash);
-        match el
+        let started = Instant::now();
+        let result = el
             .fork_choice_updated_for(ExecutionPath::HISTORICAL_SEQUENTIAL, forkchoice)
-            .await
-        {
+            .await;
+        self.catchup_timings.record(Stage::Fcu, started.elapsed());
+        self.catchup_timings.note_fcu();
+        let started = Instant::now();
+        match result {
             Ok(result) if matches!(result.payload_status.status, PayloadStatusEnum::Valid) => {
-                self.finish_h2_v4_catchup_block(block_hash, block_number, block_timestamp, block.header.parent_hash, view)
-                    .await
+                let finished = self
+                    .finish_h2_v4_catchup_block(block_hash, block_number, block_timestamp, block.header.parent_hash, view)
+                    .await;
+                self.catchup_timings.record(Stage::Post, started.elapsed());
+                finished
             }
             Ok(result) => {
                 error!(target: "n42::interop::h2v4", %source, %block_hash, block_number, view, status = ?result.payload_status.status, "authenticated Gov5 catch-up FCU was not Valid");
@@ -2393,6 +2436,20 @@ impl ConsensusService {
             error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not release execution-gated vote for Gov5 catch-up block");
         }
         true
+    }
+
+    /// True when `block` builds directly on a block the AM35 journal replay
+    /// validated above the execution head. Entries at or below the head are
+    /// dropped: forkchoice already covers them.
+    fn parent_is_replayed_side_block(&mut self, block: &n42_network::Gov5GossipBlock) -> bool {
+        if self.replayed_side_blocks.is_empty() {
+            return false;
+        }
+        let head = self.head_block_number;
+        self.replayed_side_blocks.retain(|_, number| *number > head);
+        self.replayed_side_blocks
+            .get(&block.header.parent_hash)
+            .is_some_and(|number| number.checked_add(1) == Some(block.header.number))
     }
 
     async fn process_h2_v4_gov5_block(
@@ -3599,11 +3656,15 @@ impl ConsensusService {
             h2_v4_last_pruned_head_block_number: None,
             h2_v4_catchup_active: false,
             persisted_canonical_suffix: HashMap::new(),
+            replayed_side_blocks: HashMap::new(),
             range_catchup: crate::range_catchup::RangeCatchup::new(
                 crate::range_catchup::RangeCatchupConfig::default(),
                 range_sync::range_anchor_mode(),
             ),
             range_decoded: range_sync::RangeDecodeLane::new(),
+            catchup_timings: Default::default(),
+            range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
+            range_sender_ahead: range_import::range_sender_ahead_from_env(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
             h2_v4_fetch_requested_at: HashMap::new(),
             h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff::default(),
@@ -3882,11 +3943,15 @@ impl ConsensusService {
             h2_v4_last_pruned_head_block_number: None,
             h2_v4_catchup_active: false,
             persisted_canonical_suffix: HashMap::new(),
+            replayed_side_blocks: HashMap::new(),
             range_catchup: crate::range_catchup::RangeCatchup::new(
                 crate::range_catchup::RangeCatchupConfig::default(),
                 range_sync::range_anchor_mode(),
             ),
             range_decoded: range_sync::RangeDecodeLane::new(),
+            catchup_timings: Default::default(),
+            range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
+            range_sender_ahead: range_import::range_sender_ahead_from_env(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
             h2_v4_fetch_requested_at: HashMap::new(),
             h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff::default(),
@@ -8745,6 +8810,58 @@ mod tests {
         );
     }
 
+    /// AM35: after a whole-set restart the journal replay validates the
+    /// uncommitted lock without moving forkchoice. Its Gov5 child must be
+    /// imported, not staged as a reverse walk to a parent no peer is asked
+    /// for (the halt the kill-after-commit e2e found).
+    #[tokio::test(flavor = "current_thread")]
+    async fn gov5_child_of_a_replayed_lock_is_not_staged_as_missing_its_parent() {
+        let (mut orch, _cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+        let head = orch.head_block_hash;
+        let number = orch.head_block_number;
+        let (locked_hash, _) = test_gov5_block_rlp(head, number + 1, 11);
+        let (child_hash, child_rlp) = test_gov5_block_rlp(locked_hash, number + 2, 12);
+        orch.pending_block_data
+            .insert(locked_hash, test_block_data(head, locked_hash, 11).into());
+        orch.replayed_side_blocks.insert(locked_hash, number + 1);
+        orch.remember_h2_v4_block_view(child_hash, 12);
+
+        orch.handle_h2_v4_gov5_block(peer, child_rlp.clone(), None).await;
+
+        assert!(!orch.h2_v4_catchup_active, "a child of the replayed lock starts no catch-up");
+        assert!(
+            orch.pending_block_data.contains_key(&child_hash),
+            "the child goes to import (as block data), not only to the reverse-walk buffer"
+        );
+
+        // Control: without the replay entry the same child waits for its parent.
+        let (mut control, _cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+        control
+            .pending_block_data
+            .insert(locked_hash, test_block_data(head, locked_hash, 11).into());
+        control.remember_h2_v4_block_view(child_hash, 12);
+        control.handle_h2_v4_gov5_block(peer, child_rlp, None).await;
+        assert!(control.h2_v4_catchup_active);
+        assert!(!control.pending_block_data.contains_key(&child_hash));
+    }
+
+    #[test]
+    fn replayed_side_blocks_drop_once_the_head_covers_them() {
+        let mut orch = make_test_orchestrator_with_state(None);
+        let parent = B256::repeat_byte(0x61);
+        orch.head_block_number = 7;
+        orch.replayed_side_blocks.insert(parent, 8);
+        let (_, rlp) = test_gov5_block_rlp(parent, 9, 9);
+        let child = n42_network::decode_gov5_block_rlp(&rlp).unwrap();
+        assert!(orch.parent_is_replayed_side_block(&child));
+        let (_, rlp) = test_gov5_block_rlp(parent, 10, 10);
+        let not_child = n42_network::decode_gov5_block_rlp(&rlp).unwrap();
+        assert!(!orch.parent_is_replayed_side_block(&not_child), "the number must follow the parent");
+        orch.head_block_number = 8;
+        assert!(!orch.parent_is_replayed_side_block(&child));
+        assert!(orch.replayed_side_blocks.is_empty());
+    }
+
     /// While the execution head keeps moving, a natively cached parent is
     /// left to its own import: no Gov5 fetch is spent on it.
     #[tokio::test(flavor = "current_thread")]
@@ -11554,6 +11671,657 @@ mod tests {
             .await;
         let (source, start, reply) = orch.range_decoded.rx.recv().await.expect("decoded reply");
         orch.on_range_reply_decoded(source, start, reply).await;
+    }
+
+    /// A Gov5 block carrying `transactions` transfers (fixed test
+    /// signatures, which recover to some sender), the last one signed so
+    /// that no sender recovers from it when `bad_signature`.
+    fn test_gov5_block_rlp_with_signed_txs(
+        parent_hash: B256,
+        number: u64,
+        view: u64,
+        transactions: usize,
+        bad_signature: bool,
+    ) -> (B256, Vec<u8>) {
+        let mut extra_data = Vec::with_capacity(12);
+        extra_data.extend_from_slice(b"N42H");
+        extra_data.extend_from_slice(&view.to_le_bytes());
+        let txs: Vec<TxEnvelope> = (0..transactions as u64)
+            .map(|nonce| {
+                let tx = alloy_consensus::TxEip1559 {
+                    chain_id: 1144,
+                    nonce: number * 100_000 + nonce,
+                    gas_limit: 21_000,
+                    max_fee_per_gas: 1_000_000_000,
+                    max_priority_fee_per_gas: 1,
+                    to: alloy_primitives::TxKind::Call(Address::with_last_byte(7)),
+                    value: U256::from(1),
+                    ..Default::default()
+                };
+                let signature = if bad_signature && nonce + 1 == transactions as u64 {
+                    alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false)
+                } else {
+                    alloy_primitives::Signature::test_signature()
+                };
+                TxEnvelope::Eip1559(alloy_consensus::Signed::new_unhashed(tx, signature))
+            })
+            .collect();
+        let block = Block::<TxEnvelope> {
+            header: Header {
+                parent_hash,
+                ommers_hash: B256::ZERO,
+                transactions_root: calculate_transaction_root(&txs),
+                number,
+                gas_limit: 2_000_000_000,
+                base_fee_per_gas: Some(0),
+                extra_data: extra_data.into(),
+                ..Default::default()
+            },
+            body: BlockBody {
+                transactions: txs,
+                ..Default::default()
+            },
+        };
+        let block_hash = block.header.hash_slow();
+        let execution = ExecutionData::from_block_unchecked(block_hash, &block);
+        let rlp =
+            n42_network::encode_gov5_block_rlp(&execution).expect("test Gov5 block must encode");
+        (block_hash, rlp)
+    }
+
+    /// An engine that validates one payload at a time for `delay`, in the
+    /// order it receives them, and records the calls.
+    #[derive(Default)]
+    struct TimedEngine {
+        delay: Duration,
+        busy: tokio::sync::Mutex<()>,
+        /// `(hash, status)` answered for every new_payload, in order.
+        payloads: Mutex<Vec<B256>>,
+        /// The hash answered Invalid (once).
+        invalid: Mutex<Option<B256>>,
+        fcu_heads: Mutex<Vec<B256>>,
+        /// Highest number of new_payload calls under way at once.
+        concurrent: std::sync::atomic::AtomicUsize,
+        max_concurrent: std::sync::atomic::AtomicUsize,
+        /// Recovers every sender as the engine's payload conversion does
+        /// (the same converter, cache and counters); a block whose sender
+        /// does not recover is Invalid.
+        recover: Option<n42_execution::N42EvmConfig>,
+        /// With `recover`: recovery runs alongside the delay (the engine
+        /// overlaps it with execution) instead of before it.
+        recover_overlapped: bool,
+        /// Offered to the range import as the layer's sender warm-up.
+        warmup: Option<Arc<n42_execution::SenderWarmup>>,
+        /// `(cache, transaction hashes per block number - 1, window)`: as
+        /// block `n` reaches the engine, counts the cached senders of
+        /// blocks `n + window` and above.
+        window_probe: Option<(n42_execution::SenderRecoveryCache, Vec<Vec<B256>>, u64)>,
+        window_violations: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TimedEngine {
+        fn probe_window(&self, number: u64) {
+            let Some((cache, hashes, window)) = &self.window_probe else {
+                return;
+            };
+            let beyond = hashes
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index as u64 + 1 >= number + window)
+                .flat_map(|(_, hashes)| hashes)
+                .filter(|hash| cache.get(hash).is_some())
+                .count();
+            self.window_violations
+                .fetch_add(beyond, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// The engine's sender recovery of `payload`: `false` when one
+        /// sender does not recover.
+        async fn recover_senders(&self, payload: &ExecutionData) -> bool {
+            let Some(config) = self.recover.clone() else {
+                return true;
+            };
+            let payload = payload.clone();
+            let recovery = tokio::task::spawn_blocking(move || {
+                config.recover_payload_transactions(&payload).is_ok()
+            });
+            if self.recover_overlapped && !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            recovery.await.unwrap_or(false)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExecutionLayer for TimedEngine {
+        async fn new_payload(
+            &self,
+            payload: ExecutionData,
+        ) -> Result<PayloadStatus, crate::el::ElError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.concurrent.fetch_add(1, SeqCst) + 1;
+            self.max_concurrent.fetch_max(now, SeqCst);
+            let _busy = self.busy.lock().await;
+            let hash = payload.payload.block_hash();
+            self.payloads.lock().unwrap().push(hash);
+            self.probe_window(payload.payload.block_number());
+            let recovered = self.recover_senders(&payload).await;
+            if !self.delay.is_zero() && !(self.recover.is_some() && self.recover_overlapped) {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.concurrent.fetch_sub(1, SeqCst);
+            if !recovered {
+                return Ok(PayloadStatus::from_status(PayloadStatusEnum::Invalid {
+                    validation_error: "sender recovery failed".into(),
+                }));
+            }
+            let mut invalid = self.invalid.lock().unwrap();
+            if *invalid == Some(hash) {
+                *invalid = None;
+                return Ok(PayloadStatus::from_status(PayloadStatusEnum::Invalid {
+                    validation_error: "test".into(),
+                }));
+            }
+            Ok(PayloadStatus::from_status(PayloadStatusEnum::Valid))
+        }
+
+        async fn fork_choice_updated(
+            &self,
+            state: ForkchoiceState,
+        ) -> Result<ForkchoiceUpdated, crate::el::ElError> {
+            self.fcu_heads.lock().unwrap().push(state.head_block_hash);
+            Ok(ForkchoiceUpdated::from_status(PayloadStatusEnum::Valid))
+        }
+
+        async fn fork_choice_updated_with_attrs(
+            &self,
+            _state: ForkchoiceState,
+            _attrs: PayloadAttributes,
+        ) -> Result<ForkchoiceUpdated, crate::el::ElError> {
+            Ok(ForkchoiceUpdated::from_status(PayloadStatusEnum::Valid))
+        }
+
+        async fn resolve_payload(
+            &self,
+            _id: PayloadId,
+            _kind: crate::el::ResolveKind,
+        ) -> Option<Result<crate::el::BuiltBlock, crate::el::ElError>> {
+            None
+        }
+
+        fn sender_warmup(&self) -> Option<Arc<n42_execution::SenderWarmup>> {
+            self.warmup.clone()
+        }
+    }
+
+    /// A fresh node (head at genesis) and a chain of `blocks` blocks of
+    /// `transactions` transfers each; the top block is staged as the
+    /// gossiped block that starts the range client.
+    async fn range_pipeline_orchestrator(
+        blocks: u64,
+        transactions: usize,
+        engine: Arc<TimedEngine>,
+        depth: usize,
+    ) -> (
+        ConsensusService,
+        MockConsensusNetwork,
+        n42_network::PeerId,
+        Vec<(B256, Vec<u8>)>,
+    ) {
+        range_pipeline_orchestrator_with(blocks, transactions, engine, depth, None).await
+    }
+
+    /// [`range_pipeline_orchestrator`] with one transaction of block
+    /// `bad_at` signed so that no sender recovers from it.
+    async fn range_pipeline_orchestrator_with(
+        blocks: u64,
+        transactions: usize,
+        engine: Arc<TimedEngine>,
+        depth: usize,
+        bad_at: Option<u64>,
+    ) -> (
+        ConsensusService,
+        MockConsensusNetwork,
+        n42_network::PeerId,
+        Vec<(B256, Vec<u8>)>,
+    ) {
+        let (consensus, output_rx) = make_test_engine();
+        let network = MockConsensusNetwork::default();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mut orch = ConsensusService::new(
+            consensus,
+            Arc::new(network.clone()),
+            net_event_rx,
+            output_rx,
+        )
+        .with_h2_v4_participant(test_h2_identity());
+        orch.el = Some(engine);
+        orch.async_finalize_fcu = false;
+        orch.range_pipeline_depth = depth;
+        orch.range_catchup = crate::range_catchup::RangeCatchup::new(
+            crate::range_catchup::RangeCatchupConfig::default(),
+            crate::range_catchup::AnchorMode::Observe,
+        );
+        let genesis = B256::repeat_byte(0x10);
+        orch.head_block_hash = genesis;
+        orch.head_block_number = 0;
+        let mut chain = Vec::new();
+        let mut parent = genesis;
+        for number in 1..=blocks {
+            let (hash, rlp) = test_gov5_block_rlp_with_signed_txs(
+                parent,
+                number,
+                number,
+                transactions,
+                bad_at == Some(number),
+            );
+            chain.push((hash, rlp));
+            parent = hash;
+        }
+        let peer = n42_network::PeerId::random();
+        orch.note_range_peer_status(peer, blocks);
+        let (top_hash, top_rlp) = chain.last().cloned().expect("a chain");
+        orch.remember_h2_v4_block_view(top_hash, blocks);
+        orch.handle_h2_v4_gov5_block(peer, top_rlp, None).await;
+        assert!(orch.range_catchup.is_active());
+        (orch, network, peer, chain)
+    }
+
+    /// Serves every range request from `chain` and drives the client until
+    /// the head reaches `target` (or `rounds` run out).
+    async fn run_range_catchup(
+        orch: &mut ConsensusService,
+        network: &MockConsensusNetwork,
+        peer: n42_network::PeerId,
+        chain: &[(B256, Vec<u8>)],
+        target: u64,
+        rounds: usize,
+    ) {
+        let mut served = 0;
+        for _ in 0..rounds {
+            orch.drive_range_catchup().await;
+            let requests = network.range_requests.lock().unwrap().clone();
+            for (_, start, count) in requests[served..].iter().copied() {
+                let rlps = chain[(start - 1) as usize..(start - 1 + count) as usize]
+                    .iter()
+                    .map(|(_, rlp)| rlp.clone())
+                    .collect();
+                deliver_range_reply(orch, peer, start, rlps).await;
+            }
+            served = requests.len();
+            if orch.head_block_number >= target {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipelined_range_import_matches_the_serial_import_with_one_fcu_per_batch() {
+        let mut outcomes = Vec::new();
+        for depth in [0usize, 4] {
+            let engine = Arc::new(TimedEngine::default());
+            let (mut orch, network, peer, chain) =
+                range_pipeline_orchestrator(300, 2, engine.clone(), depth).await;
+            run_range_catchup(&mut orch, &network, peer, &chain, 300, 200).await;
+            let expected: Vec<B256> = chain.iter().map(|(hash, _)| *hash).collect();
+            assert_eq!(orch.head_block_number, 300, "depth {depth}");
+            assert_eq!(orch.head_block_hash, expected[299], "depth {depth}");
+            assert_eq!(
+                *engine.payloads.lock().unwrap(),
+                expected,
+                "depth {depth}: each height once, in order"
+            );
+            let fcus = engine.fcu_heads.lock().unwrap().clone();
+            assert_eq!(fcus.last(), Some(&expected[299]), "depth {depth}");
+            assert_eq!(
+                engine
+                    .max_concurrent
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the engine sees one payload at a time"
+            );
+            outcomes.push((orch.execution_validated_head_view, fcus.len()));
+        }
+        assert_eq!(
+            outcomes[0].0, outcomes[1].0,
+            "same execution-validated view"
+        );
+        assert_eq!(outcomes[0].1, 300, "serial: one update per block");
+        assert!(
+            outcomes[1].1 <= 300 / 32 + 2,
+            "pipelined: one update per batch, got {}",
+            outcomes[1].1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_invalid_block_mid_batch_stops_the_batch_without_an_update_past_it() {
+        let engine = Arc::new(TimedEngine::default());
+        let (mut orch, network, peer, chain) =
+            range_pipeline_orchestrator(100, 1, engine.clone(), 4).await;
+        // Block 10 of the first batch (1..=32) is refused once.
+        *engine.invalid.lock().unwrap() = Some(chain[9].0);
+        orch.drive_range_catchup().await;
+        let requests = network.range_requests.lock().unwrap().clone();
+        for (_, start, count) in requests {
+            let rlps = chain[(start - 1) as usize..(start - 1 + count) as usize]
+                .iter()
+                .map(|(_, rlp)| rlp.clone())
+                .collect();
+            deliver_range_reply(&mut orch, peer, start, rlps).await;
+        }
+        let first: Vec<B256> = chain[..10].iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(
+            *engine.payloads.lock().unwrap(),
+            first,
+            "nothing after the refused block is submitted"
+        );
+        assert_eq!(
+            *engine.fcu_heads.lock().unwrap(),
+            vec![chain[8].0],
+            "one update, to the block before the refused one"
+        );
+        assert_eq!(orch.head_block_number, 9);
+        assert_eq!(orch.head_block_hash, chain[8].0);
+        assert!(orch.range_catchup.is_active(), "one failure is retried");
+
+        // The retry imports the rest, each remaining height once.
+        run_range_catchup(&mut orch, &network, peer, &chain, 100, 200).await;
+        assert_eq!(orch.head_block_number, 100);
+        let payloads = engine.payloads.lock().unwrap().clone();
+        let expected: Vec<B256> = chain[..10]
+            .iter()
+            .chain(chain[9..].iter())
+            .map(|(hash, _)| *hash)
+            .collect();
+        assert_eq!(payloads, expected, "the refused block again, then the rest");
+    }
+
+    /// The transaction hashes of each block of `chain`, by number - 1.
+    fn chain_tx_hashes(chain: &[(B256, Vec<u8>)]) -> Vec<Vec<B256>> {
+        use alloy_consensus::transaction::TxHashRef as _;
+        chain
+            .iter()
+            .map(|(_, rlp)| {
+                n42_network::decode_block_rlp_for(rlp, false)
+                    .expect("test block decodes")
+                    .transactions
+                    .iter()
+                    .map(|tx| *tx.tx_hash())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// An engine that recovers every sender through `cache`, with a
+    /// warm-up over the same cache.
+    fn recovering_engine(
+        cache: &n42_execution::SenderRecoveryCache,
+        delay: Duration,
+        overlapped: bool,
+    ) -> TimedEngine {
+        TimedEngine {
+            delay,
+            recover: Some(
+                n42_execution::N42EvmConfig::new(n42_chainspec::n42_dev_chainspec())
+                    .with_sender_recovery_cache(cache.clone()),
+            ),
+            recover_overlapped: overlapped,
+            warmup: Some(Arc::new(
+                n42_execution::SenderWarmup::new(Some(cache.clone()), 2).expect("warm-up pool"),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sender_warmup_keeps_the_import_identical_to_the_serial_one() {
+        let mut outcomes = Vec::new();
+        for (depth, ahead) in [(0usize, 0usize), (4, 0), (4, 16)] {
+            let cache = n42_execution::SenderRecoveryCache::new(1 << 12);
+            // Slow enough for the warm-up to get ahead of the engine.
+            let engine = Arc::new(recovering_engine(&cache, Duration::from_millis(2), false));
+            let (mut orch, network, peer, chain) =
+                range_pipeline_orchestrator(120, 8, engine.clone(), depth).await;
+            orch.range_sender_ahead = ahead;
+            run_range_catchup(&mut orch, &network, peer, &chain, 120, 200).await;
+            let expected: Vec<B256> = chain.iter().map(|(hash, _)| *hash).collect();
+            assert_eq!(orch.head_block_number, 120, "depth {depth} ahead {ahead}");
+            assert_eq!(orch.head_block_hash, expected[119]);
+            assert_eq!(
+                *engine.payloads.lock().unwrap(),
+                expected,
+                "depth {depth} ahead {ahead}: each height once, in order"
+            );
+            let (warmed, failed) = orch.catchup_timings.warmed();
+            assert_eq!(failed, 0);
+            if ahead == 0 {
+                assert_eq!(warmed, 0, "no warm-up without a window");
+            } else {
+                // The engine may get to a batch's first block before the
+                // warm-up does; every later one is warmed.
+                assert!(warmed >= 120 * 8 / 2, "warmed {warmed}");
+            }
+            // What the cache holds (it is direct-mapped: a few entries
+            // displace each other) is each transaction's own sender.
+            let mut held = 0;
+            for (_, rlp) in &chain {
+                for tx in n42_network::decode_block_rlp_for(rlp, false)
+                    .expect("decodes")
+                    .transactions
+                {
+                    use alloy_consensus::transaction::TxHashRef as _;
+                    use alloy_consensus::transaction::SignerRecoverable as _;
+                    if let Some(sender) = cache.get(tx.tx_hash()) {
+                        assert_eq!(Some(sender), tx.recover_signer().ok());
+                        held += 1;
+                    }
+                }
+            }
+            assert!(held > 120 * 8 / 2, "held {held}");
+            outcomes.push((orch.execution_validated_head_view, orch.head_block_hash));
+        }
+        assert!(outcomes.windows(2).all(|pair| pair[0] == pair[1]), "{outcomes:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bad_signature_mid_range_is_refused_at_the_same_block_with_the_warmup() {
+        use alloy_consensus::transaction::TxHashRef as _;
+        for (depth, ahead) in [(0usize, 0usize), (4, 0), (4, 16)] {
+            let cache = n42_execution::SenderRecoveryCache::new(1 << 12);
+            // Slow enough for the warm-up to get ahead of the engine.
+            let engine = Arc::new(recovering_engine(&cache, Duration::from_millis(2), false));
+            let (mut orch, network, peer, chain) = range_pipeline_orchestrator_with(
+                100,
+                4,
+                engine.clone(),
+                depth,
+                Some(10),
+            )
+            .await;
+            orch.range_sender_ahead = ahead;
+            let bad = *n42_network::decode_block_rlp_for(&chain[9].1, false)
+                .expect("decodes")
+                .transactions
+                .last()
+                .expect("a transaction")
+                .tx_hash();
+            orch.drive_range_catchup().await;
+            let requests = network.range_requests.lock().unwrap().clone();
+            for (_, start, count) in requests {
+                let rlps = chain[(start - 1) as usize..(start - 1 + count) as usize]
+                    .iter()
+                    .map(|(_, rlp)| rlp.clone())
+                    .collect();
+                deliver_range_reply(&mut orch, peer, start, rlps).await;
+            }
+            let first: Vec<B256> = chain[..10].iter().map(|(hash, _)| *hash).collect();
+            assert_eq!(
+                *engine.payloads.lock().unwrap(),
+                first,
+                "depth {depth} ahead {ahead}: refused at block 10, nothing after it submitted"
+            );
+            assert_eq!(orch.head_block_number, 9, "depth {depth} ahead {ahead}");
+            assert_eq!(orch.head_block_hash, chain[8].0);
+            assert_eq!(cache.get(&bad), None, "a failed recovery is never cached");
+            if ahead > 0 {
+                let (warmed, failed) = orch.catchup_timings.warmed();
+                assert!(failed >= 1, "the warm-up met the bad signature");
+                assert!(warmed > 0);
+            }
+
+            // Every retry is refused at the same block.
+            run_range_catchup(&mut orch, &network, peer, &chain, 100, 20).await;
+            assert_eq!(orch.head_block_number, 9, "depth {depth} ahead {ahead}");
+            let payloads = engine.payloads.lock().unwrap().clone();
+            assert!(
+                payloads.iter().all(|hash| first.contains(hash)),
+                "nothing past block 10 reached the engine"
+            );
+            assert_eq!(cache.get(&bad), None);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_sender_warmup_stays_inside_its_window() {
+        let mut violations = Vec::new();
+        for ahead in [4usize, 32] {
+            let cache = n42_execution::SenderRecoveryCache::new(1 << 12);
+            let mut engine = TimedEngine {
+                // The warm-up is much faster than the engine: unbounded,
+                // it would run to the end of the batch.
+                delay: Duration::from_millis(3),
+                warmup: Some(Arc::new(
+                    n42_execution::SenderWarmup::new(Some(cache.clone()), 2).expect("pool"),
+                )),
+                ..Default::default()
+            };
+            let (_, _, _, chain) =
+                range_pipeline_orchestrator(96, 4, Arc::new(TimedEngine::default()), 4).await;
+            engine.window_probe = Some((cache.clone(), chain_tx_hashes(&chain), 4));
+            let engine = Arc::new(engine);
+            let (mut orch, network, peer, chain) =
+                range_pipeline_orchestrator(96, 4, engine.clone(), 4).await;
+            orch.range_sender_ahead = ahead;
+            run_range_catchup(&mut orch, &network, peer, &chain, 96, 200).await;
+            assert_eq!(orch.head_block_number, 96);
+            assert!(orch.catchup_timings.warmed().0 > 0);
+            violations.push(
+                engine
+                    .window_violations
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            );
+        }
+        assert_eq!(
+            violations[0], 0,
+            "window 4: nothing of block n + 4 or above is cached as block n reaches the engine"
+        );
+        assert!(
+            violations[1] > 0,
+            "window 32 runs further ahead, so the probe does see it: {violations:?}"
+        );
+    }
+
+    /// After a start-up rewind below reth's persisted head (#59), the blocks
+    /// reth already holds as persisted canonical take no forkchoice update
+    /// on either path; the first block above them does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn range_import_skips_the_update_for_reth_persisted_blocks_on_both_paths() {
+        for depth in [0usize, 4] {
+            let engine = Arc::new(TimedEngine::default());
+            let (mut orch, network, peer, chain) =
+                range_pipeline_orchestrator(100, 1, engine.clone(), depth).await;
+            // Blocks 1..=40: a whole first batch and part of the second.
+            let suffix: HashMap<B256, u64> = chain[..40]
+                .iter()
+                .enumerate()
+                .map(|(index, (hash, _))| (*hash, index as u64 + 1))
+                .collect();
+            orch = orch.with_persisted_canonical_suffix(suffix);
+            run_range_catchup(&mut orch, &network, peer, &chain, 100, 200).await;
+            assert_eq!(orch.head_block_number, 100, "depth {depth}");
+            assert_eq!(orch.head_block_hash, chain[99].0, "depth {depth}");
+            let fcus = engine.fcu_heads.lock().unwrap().clone();
+            assert!(
+                fcus.iter().all(|head| chain[..40].iter().all(|(hash, _)| hash != head)),
+                "depth {depth}: no update to a persisted block"
+            );
+            assert_eq!(fcus.last(), Some(&chain[99].0), "depth {depth}");
+            assert!(orch.persisted_canonical_suffix.is_empty(), "depth {depth}");
+            let expected: Vec<B256> = chain.iter().map(|(hash, _)| *hash).collect();
+            assert_eq!(*engine.payloads.lock().unwrap(), expected, "depth {depth}");
+        }
+    }
+
+    /// Range catch-up wall time per block on this host: serial, pipelined,
+    /// and pipelined with the sender warm-up, with real 1,200-transfer
+    /// blocks and an engine that takes a fixed time per payload
+    /// (`N42_RANGE_BENCH_ENGINE_MS`, default 17, the S1 `new_payload`
+    /// mean). `N42_RANGE_BENCH_RECOVER=serial|overlap` makes the engine
+    /// recover every sender through the shared cache as its payload
+    /// conversion does, before the fixed time (`serial`) or alongside it
+    /// (`overlap`); `off` (default) leaves senders alone.
+    /// `N42_RANGE_BENCH_SENDER_AHEAD` (default 16) is the warm-up window.
+    /// Prints each run's stage breakdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "bench"]
+    async fn range_catchup_ms_per_block_bench() {
+        let env = |name: &str| std::env::var(name).ok();
+        let engine_ms: u64 = env("N42_RANGE_BENCH_ENGINE_MS")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(17);
+        let blocks: u64 = env("N42_RANGE_BENCH_BLOCKS")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(300);
+        let recover = env("N42_RANGE_BENCH_RECOVER").unwrap_or_else(|| "off".into());
+        let ahead: usize = env("N42_RANGE_BENCH_SENDER_AHEAD")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(16);
+        let threads = n42_execution::SenderWarmup::threads_from_env();
+        for (depth, ahead) in [(0usize, 0usize), (4, 0), (4, ahead)] {
+            let cache = n42_execution::SenderRecoveryCache::default();
+            let delay = Duration::from_millis(engine_ms);
+            let mut engine = match recover.as_str() {
+                "serial" => recovering_engine(&cache, delay, false),
+                "overlap" => recovering_engine(&cache, delay, true),
+                _ => TimedEngine {
+                    delay,
+                    ..Default::default()
+                },
+            };
+            engine.warmup = Some(Arc::new(
+                n42_execution::SenderWarmup::new(Some(cache.clone()), threads).expect("pool"),
+            ));
+            let engine = Arc::new(engine);
+            let (mut orch, network, peer, chain) =
+                range_pipeline_orchestrator(blocks, 1_200, engine.clone(), depth).await;
+            orch.range_sender_ahead = ahead;
+            run_range_catchup(&mut orch, &network, peer, &chain, blocks - 1, 1_000).await;
+            let (wall, attributed) = orch.catchup_timings.wall_and_attributed_ms();
+            let imported = engine.payloads.lock().unwrap().len();
+            let stages = range_import::Stage::ALL
+                .iter()
+                .map(|stage| {
+                    format!(
+                        "{}={:.2}",
+                        stage.as_str(),
+                        orch.catchup_timings.total_ms(*stage) / imported as f64
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (hits, misses) = orch.catchup_timings.engine_senders();
+            let (warmed, warm_failed) = orch.catchup_timings.warmed();
+            println!(
+                "depth {depth}, ahead {ahead} (threads {threads}), engine {engine_ms} ms, \
+                 recover {recover}: {imported} blocks, {:.2} ms/block wall, {:.2} attributed | \
+                 per block: {stages} | updates {} | engine senders hit {hits} miss {misses} | \
+                 warmed {warmed} failed {warm_failed}",
+                wall / imported as f64,
+                attributed / imported as f64,
+                engine.fcu_heads.lock().unwrap().len()
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
