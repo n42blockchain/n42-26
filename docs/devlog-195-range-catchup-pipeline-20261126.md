@@ -344,6 +344,9 @@ n42-consensus-service：
 1. 在 S1 300 块重跑时比较 `transaction_wait`、`n42_import_stage_ms{await_convert}`、`engine_sender_hits/misses` 与 wall/块，确认真实收益；同时据此决定默认窗口（建议 4–8）。
 2. 若要消除批首块的部分 miss，可让下一批的预热提前开始，需要 range 缓冲区以 `Arc` 共享 RLP。
 3. 如果 reth 的转换在大量命中后仍偏重（解码加 rayon 扇出），可以考虑把 prep 已解码的交易直接交给引擎，属于 reth 补丁范畴。
+
+---
+
 ## F2：合入 main 9b75e13 后真实节点重测（2026-11-28）
 
 ### F2.1 分支更新
