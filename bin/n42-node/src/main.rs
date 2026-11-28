@@ -1,4 +1,6 @@
 mod chainspec_parser;
+#[cfg(all(feature = "jemalloc-prof", unix))]
+mod heap_profile;
 mod keystore;
 #[cfg(feature = "pprof")]
 mod pprof_capture;
@@ -54,7 +56,7 @@ use reth_chainspec::{
     ChainSpec, ChainSpecProvider, EthereumHardfork, EthereumHardforks, ForkCondition,
 };
 use reth_ethereum_cli::Cli;
-use reth_node_core::args::{DefaultEngineValues, DefaultRpcServerArgs};
+use reth_node_core::args::{DefaultEngineValues, DefaultRpcServerArgs, RpcStateCacheArgs};
 use reth_primitives_traits::SealedHeader;
 use reth_storage_api::{BlockHashReader, BlockNumReader, BlockReader, HeaderProvider};
 use reth_transaction_pool::TransactionPool;
@@ -1586,6 +1588,31 @@ fn install_genesis_leader_schedule(genesis: &alloy_genesis::Genesis) -> eyre::Re
 /// Default size of reth's cross-block execution cache, in MiB.
 const N42_CROSS_BLOCK_CACHE_MIB: usize = 1024;
 
+/// Default byte budget of reth's RPC block cache (`--rpc-cache.max-blocks-bytes`).
+const N42_RPC_BLOCK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default byte budget of reth's RPC receipts cache (`--rpc-cache.max-receipts-bytes`).
+const N42_RPC_RECEIPT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// reth's RPC state cache with N42 byte budgets.
+///
+/// reth inserts every new canonical block and its receipts into this cache
+/// whether or not any RPC client asks for them, and keeps each entry until it
+/// has gone an hour without a hit, bounded only by 1000 blocks / 2 GiB and
+/// 500 receipt sets / 1 GiB. At 8 s slots the hour is ~450 blocks, so under
+/// load the heap grows for the first hour and then plateaus at a level set by
+/// block size (devlog-200: about +0.25 GiB at 1200 tx/slot, +1.8 GiB at
+/// 8000 tx/slot). These budgets still keep the most recent blocks hot for RPC
+/// but bound the cache regardless of block size; the `--rpc-cache.*` flags
+/// override them.
+fn n42_rpc_state_cache_defaults() -> RpcStateCacheArgs {
+    RpcStateCacheArgs {
+        max_blocks_bytes: N42_RPC_BLOCK_CACHE_BYTES,
+        max_receipts_bytes: N42_RPC_RECEIPT_CACHE_BYTES,
+        ..RpcStateCacheArgs::default()
+    }
+}
+
 /// Upper bound on how many of reth's persisted canonical blocks above a
 /// rewound consensus head are handed to catch-up (see
 /// `ConsensusService::with_persisted_canonical_suffix`).
@@ -1635,6 +1662,13 @@ fn main() {
             .unwrap_or_else(|| ".".into()),
     );
 
+    #[cfg(all(feature = "jemalloc-prof", unix))]
+    heap_profile::spawn_from_env(
+        std::env::var_os("N42_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| ".".into()),
+    );
+
     #[cfg(all(feature = "jemalloc", unix))]
     n42_node::memory_watch::set_allocator_source(jemalloc_counters);
     n42_node::memory_watch::spawn_memory_log();
@@ -1650,7 +1684,8 @@ fn main() {
         DefaultRpcServerArgs::default().with_http(true)
     } else {
         DefaultRpcServerArgs::default()
-    };
+    }
+    .with_rpc_state_cache(n42_rpc_state_cache_defaults());
     if let Err(error) = rpc_defaults.try_init() {
         warn!(
             target: "n42::cli",
@@ -4428,6 +4463,27 @@ mod observer_identity_tests {
         assert!(validate_immediate_persistence(1, 0, 0).is_err());
         assert!(validate_immediate_persistence(0, 1, 0).is_err());
         assert!(validate_immediate_persistence(0, 0, 1).is_err());
+    }
+
+    #[test]
+    fn rpc_state_cache_defaults_bound_block_and_receipt_bytes() {
+        let reth = RpcStateCacheArgs::default();
+        let n42 = n42_rpc_state_cache_defaults();
+        // Byte budgets are what bind at N42 block sizes; the canonical-chain
+        // feed would otherwise retain up to 2 GiB + 1 GiB for an hour.
+        assert_eq!(n42.max_blocks_bytes, 64 * 1024 * 1024);
+        assert_eq!(n42.max_receipts_bytes, 32 * 1024 * 1024);
+        assert!(n42.max_blocks_bytes < reth.max_blocks_bytes);
+        assert!(n42.max_receipts_bytes < reth.max_receipts_bytes);
+        // Everything else stays at reth's defaults.
+        assert_eq!(
+            RpcStateCacheArgs {
+                max_blocks_bytes: reth.max_blocks_bytes,
+                max_receipts_bytes: reth.max_receipts_bytes,
+                ..n42
+            },
+            reth
+        );
     }
 
     #[test]
