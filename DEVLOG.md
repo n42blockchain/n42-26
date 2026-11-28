@@ -16,6 +16,7 @@ Logs are split into separate files by phase for easy maintenance:
 
 | File | Content | Phase |
 |------|---------|-------|
+| [devlog-202-profile1-b1-ancestry-20261128](docs/devlog-202-profile1-b1-ancestry-20261128.md) | Profile 1 B1 祖先检查只在正面矛盾时拒绝：本地历史缺口（重启后 gate 只有持久化头）返回可重试的 `AncestryUnknown`，不再永久拒绝；启动时 gate seed 头以下 256 个规范祖先（n42-rs F8 第二部分的同形问题） | Consensus |
 | [devlog-200-b5-heap-growth-20261128](docs/devlog-200-b5-heap-growth-20261128.md) | B5 堆增长归因：用新增 opt-in `jemalloc-prof` feature（`N42_HEAP_PROFILE_SECS` 定时 `prof.dump`）做 90 分钟 jemalloc 堆剖析，devlog-194 之后剩下的稳态增长来自 reth `EthStateCache`——每个规范块都被送进去、1 小时无命中才过期，负载开始后涨一小时再持平（1200 tx/slot 约 +0.24 GiB，8000 tx/slot 约 +1.8 GiB）；N42 默认把块/收据缓存字节预算设为 64/32 MiB；committed 环与 served 缓存的长尾按设计在 6–7 小时后平台 | Memory |
 | [devlog-195-range-catchup-pipeline-20261126](docs/devlog-195-range-catchup-pipeline-20261126.md) | Range 追块提速：Stage 0 分段计时（`n42_range_catchup_stage_ms{stage}` 与 stopped 时的汇总行，墙钟可完整拆分）；Stage 1 流水线导入（解码与 payload 构建移到 worker、有序 submitter、每批一次 FCU，INVALID 中途停止不越过）；本机 1200 笔块 + 17 ms engine：20.2→18.2 ms/块，FCU 300→11；Stage 2（#55）提前恢复发送者；F2 合入 main 9b75e13 后真实节点重测（32 核，3067 块×1192 笔）：main 12.51、#53 12.00（−4%）、#53+#55 10.84 ms/块（−13%，79.9→92.3 块/s） | Interop |
 | [devlog-199-deps-update-20261128](docs/devlog-199-deps-update-20261128.md) | 依赖更新：reth 上游仍是 v2.11.0 无新版；`cargo update` 184 项均为兼容升级（alloy 2.6.1 等），git rev 依赖与 reth v2.11.0 保持一致；base64 升到 0.23，rand_core / bincode / sp1 大版本暂不升并说明原因 | Build |
