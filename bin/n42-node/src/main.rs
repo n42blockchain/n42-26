@@ -1601,10 +1601,11 @@ const N42_RPC_RECEIPT_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// has gone an hour without a hit, bounded only by 1000 blocks / 2 GiB and
 /// 500 receipt sets / 1 GiB. At 8 s slots the hour is ~450 blocks, so under
 /// load the heap grows for the first hour and then plateaus at a level set by
-/// block size (devlog-200: about +0.25 GiB at 1200 tx/slot, +1.8 GiB at
-/// 8000 tx/slot). These budgets still keep the most recent blocks hot for RPC
-/// but bound the cache regardless of block size; the `--rpc-cache.*` flags
-/// override them.
+/// block size (devlog-200: about +0.24 GiB at 1200 tx/slot, +1.8 GiB at
+/// 8000 tx/slot). The budgets are reth's own size estimate, which measured
+/// ~0.7x of the real heap, so 64 MiB holds ~200 blocks of 1200 transfers.
+/// That keeps recent blocks hot for RPC and bounds the cache regardless of
+/// block size; the `--rpc-cache.*` flags override these defaults.
 fn n42_rpc_state_cache_defaults() -> RpcStateCacheArgs {
     RpcStateCacheArgs {
         max_blocks_bytes: N42_RPC_BLOCK_CACHE_BYTES,
