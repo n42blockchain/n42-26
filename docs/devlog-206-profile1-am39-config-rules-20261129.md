@@ -150,3 +150,20 @@ AM39 规定创世 `extraData = configDigest = keccak256("N42P1CFG" ‖ 0x01 ‖ 
   失败；8 个创世的 digest 与 Rust 一致。
 - 行为变化：`--chain` 解析接受空 `extraData`（旧哈希不变，例如 V1 `0x188e9d93…90dc`），但 `node`/`init`/`init-state`
   拒绝；非空且错误的 `extraData` 在解析阶段即拒绝；节点启动额外核对已存储 0 号块头。
+
+## 第三轮（2026-11-29）：按“Where each check runs”核对顺序
+
+n42-rs main 的 AM39 第 2 条终稿：`init` 及所有从创世文件初始化 datadir 的命令须在打开任何 datadir 之前拒绝空/错误的
+`extraData`；节点启动须在 engine 与 RPC 启动之前核对已存储 0 号块头。
+
+- **问题**：上一轮把 0 号块头检查放在 orchestrator/observer 启动点（`on_node_started` 之内），那时 reth 的 engine
+  与 RPC 已经起来，不满足 (b)。
+- **0 号块头检查移到 `on_component_initialized`**：reth `EngineNodeLauncher` 的顺序是打开数据库 → `with_genesis`
+  （新 datadir 写入创世、已有 datadir 比较创世哈希）→ 构建组件 → `on_component_initialized` → 启动 add-ons（RPC）→
+  启动共识 engine → `on_node_started`。钩子拿到 `node.provider`，检查失败返回错误，launch 中止，engine 与 RPC 不会启动。
+  原先两处启动点的调用删除。
+- **命令范围**：reth 中凡以 `AccessRights::RW` 打开环境的命令都会对新 datadir 写入创世（`init_genesis_with_settings`）：
+  `node`、`init`、`init-state`、`import`、`import-era`、`stage`、`prune`、`db`（部分子命令）、`download`。
+  `Cli::parse()` 之后、`run` 之前，对带 Profile-1 chain spec 的所有命令执行检查，只豁免从不以 RW 打开的
+  `dump-genesis`、`p2p`、`export-era`、`re-execute`（`db` 子命令的读写权限在 reth 内部私有，整体纳入）。
+  因为在命令运行前检查，早于任何 datadir 打开。
