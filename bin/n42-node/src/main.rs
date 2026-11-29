@@ -15,7 +15,7 @@ use alloy_consensus::Header;
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rpc_types_engine::{ExecutionData, PayloadStatusEnum};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use n42_chainspec::{ConsensusConfig, ValidatorInfo};
 use n42_consensus::{
     ConsensusEngine, EpochManager, N42HeaderProfile, ValidatorSet, ValidatorSetResolver,
@@ -1824,6 +1824,48 @@ fn n42_http_decompression_defaults() -> Vec<String> {
     vec!["gzip".to_owned(), "deflate".to_owned()]
 }
 
+/// reth subcommands that remove blocks or state from the block DB (MDBX and
+/// static files). They run reth's own Ethereum components, never N42 code, so
+/// the QMDB state under `N42_DATA_DIR` stays at the old head: a Profile-1
+/// node is left with a block DB below its state commitment (a merkle unwind
+/// even fails half way, since the headers carry the QMDB root, and the node
+/// then no longer starts). `stage run` unwinds its range first.
+const PROFILE1_REFUSED_ROLLBACKS: &[&[&str]] = &[
+    &["stage", "unwind"],
+    &["stage", "drop"],
+    &["stage", "run"],
+    &["db", "clear"],
+    &["db", "drop"],
+];
+
+/// The chosen subcommand names, outermost first (`["stage", "unwind", ...]`).
+fn subcommand_path(matches: &clap::ArgMatches) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut current = matches;
+    while let Some((name, sub)) = current.subcommand() {
+        path.push(name.to_owned());
+        current = sub;
+    }
+    path
+}
+
+/// AM41: refuses a rollback subcommand on a Profile-1 chain spec. Every build
+/// refuses; it is a consistency rule, not an injection gate.
+fn profile1_rollback_refusal(path: &[String], profile1: bool) -> Option<String> {
+    if !profile1 {
+        return None;
+    }
+    let refused = PROFILE1_REFUSED_ROLLBACKS.iter().find(|refused| {
+        path.len() >= refused.len() && refused.iter().zip(path).all(|(a, b)| a == b)
+    })?;
+    Some(format!(
+        "`{}` is refused on a Profile-1 chain (AM41): it rolls back the block DB but not the QMDB \
+         state commitment under N42_DATA_DIR, which would leave the two apart. Resync the node \
+         or restore both from one snapshot instead.",
+        refused.join(" ")
+    ))
+}
+
 fn main() {
     // Install a global panic hook so that panics in ANY thread or tokio task
     // produce visible output on stderr.  Without this, panics in non-critical
@@ -1925,7 +1967,26 @@ fn main() {
         );
     }
 
-    if let Err(err) = Cli::<chainspec_parser::N42ChainSpecParser>::parse().run(async move |mut builder, _| {
+    // AM41 (note n42-rs e995422d9): a rollback tool that cannot roll the QMDB
+    // state commitment back together with the block DB refuses on a
+    // Profile-1 chain instead of leaving the two apart.
+    let mut cli_matches =
+        <Cli<chainspec_parser::N42ChainSpecParser> as CommandFactory>::command().get_matches();
+    let cli_path = subcommand_path(&cli_matches);
+    let cli = <Cli<chainspec_parser::N42ChainSpecParser> as FromArgMatches>::from_arg_matches_mut(
+        &mut cli_matches,
+    )
+    .unwrap_or_else(|error| error.exit());
+    let cli_profile1 = cli
+        .command
+        .chain_spec()
+        .is_some_and(|spec| n42_chainspec::profile1::genesis_declares_profile(&spec.genesis));
+    if let Some(refusal) = profile1_rollback_refusal(&cli_path, cli_profile1) {
+        eprintln!("error: {refusal}");
+        std::process::exit(2);
+    }
+
+    if let Err(err) = cli.run(async move |mut builder, _| {
         let engine_config = builder.config().tree_config();
         validate_immediate_persistence(
             engine_config.persistence_threshold(),
@@ -4741,6 +4802,42 @@ mod observer_identity_tests {
     use super::*;
     use n42_twig_core::qmdb_compat::{QmdbEntrySnapshot, QmdbSlotEntry, QmdbSlotSnapshot};
     use std::io::Write;
+
+    #[test]
+    fn profile1_refuses_only_the_rollback_subcommands() {
+        let path = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        for refused in PROFILE1_REFUSED_ROLLBACKS {
+            let mut deeper = path(refused);
+            deeper.push("num-blocks".to_owned());
+            assert!(
+                profile1_rollback_refusal(&deeper, true).is_some(),
+                "{refused:?}"
+            );
+            assert!(
+                profile1_rollback_refusal(&deeper, false).is_none(),
+                "{refused:?}"
+            );
+        }
+        for allowed in [
+            &["node"][..],
+            &["init"],
+            &["stage", "dump"],
+            &["db", "stats"],
+            &["db", "path"],
+            &["prune"],
+            &["stage"],
+        ] {
+            assert!(
+                profile1_rollback_refusal(&path(allowed), true).is_none(),
+                "{allowed:?}"
+            );
+        }
+        let message = profile1_rollback_refusal(&path(&["stage", "unwind"]), true).unwrap();
+        assert!(
+            message.contains("AM41") && message.contains("QMDB"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn immediate_persistence_requires_all_three_windows_disabled() {

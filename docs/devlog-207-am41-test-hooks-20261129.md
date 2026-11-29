@@ -109,8 +109,7 @@
 - `n42_*` 命名空间（`crates/n42-node/src/rpc.rs`）：health/status/proof/zk 查询、`submitAttestation`、
   `proposeAddValidator`/`proposeRemoveValidator`（admin token）。没有 rewind、setHead 或注入方法。
 - reth `debug_setHead`：v2.11 为空操作。`debug` 命名空间本身默认不开（HTTP RPC 默认关）。
-- 离线 CLI `n42-node stage unwind` 等 reth 维护子命令：要求节点停机、直接改数据库，不是在线 RPC；本次未门控，
-  见后续计划。
+- 离线 CLI `n42-node stage unwind` 等 reth 维护子命令：见下节"离线回滚子命令"（Profile 1 上拒绝）。
 
 ## 验证
 
@@ -133,7 +132,6 @@
 ## 后续计划
 
 - 测试轮 genesis 统一用 chainId 4242；AM37 mislabel/equivocation 腿和矩阵 C 组记录写明所用 test-hooks 二进制（item 4）。
-- 评估是否让 reth 离线子命令（`stage unwind`、`stage drop`）在 Profile-1 数据目录上要求 test-hooks 或显式确认。
 - CI 加一步：默认 release 构建后 `strings | grep` 注入文本，计数非零即失败。
 
 ## 结果（2026-11-29）
@@ -165,4 +163,95 @@ release `n42-node`（`cargo build --release -p n42-node-bin --bin n42-node`，�
 - [x] 全仓 env/CLI/RPC 扫描与分类表
 - [x] rewind：`n42_*` 无此方法，`debug_setHead` 空操作；`--engine.allow-unwind-canonical-header` 在 Profile 1 上门控
 - [x] feature 透传（n42-consensus-service、n42-node-bin），strings 验证
-- [ ] 未在实际节点上跑一次"默认构建 + 注入变量"的启动日志验证（由单测覆盖解析与拒绝）
+- [x] 离线回滚子命令：Profile 1 上拒绝（见下节），日志目录与 reth datadir 不相交由测试证明
+- [x] 实际节点验证（4242 临时链，见文末"运行验证"）
+
+## 离线回滚子命令（2026-11-29 补充）
+
+### 两条裁决
+
+1. 标准 owner：停机节点上的离线 `stage unwind/drop` 是运维工具，不是故障注入，AM41 下保留；但在 Profile 1 上不得
+   触碰 AM35 vote/lock 日志与 E7a 超时 view，回滚后节点重新取已提交块并保持 lock。
+2. AM41 附注（n42-rs main e995422d9）：不能把状态承诺（QMDB）与区块库一起回滚的回滚工具，在 Profile-1 数据目录上
+   必须拒绝，而不是让两者分开。
+
+第 2 条优先：n42-26 的这些子命令不回滚 QMDB（证据见下），所以在 Profile 1 上一律拒绝；第 1 条的"日志不被触碰"
+对仍允许的场景（非 Profile-1 链，以及 Profile 1 上的只读子命令）用测试证明。
+
+### 共识日志与 QMDB 的位置
+
+全部在 `N42_DATA_DIR`（默认 `./n42-data`，`bin/n42-node/src/main.rs` 读取），与 reth `--datadir` 是两个独立参数：
+
+| 文件 | 内容 |
+|---|---|
+| `vote_log.bin` | AM35 投票日志（`persistence.rs` vote log） |
+| `locked_qc.bin` | 持久化 lock（`durable_lock_path`，与 vote_log 同目录） |
+| `consensus_state.json` | view 快照：`current_view`、`consecutive_timeouts`（E7a/AM38 第 9 项的超时 view）、`locked_qc`、`last_committed_qc`、`last_voted_view` 等 |
+| `blocks.journal`、`native_headers.store` | AM35 区块日志、Profile-1 原生头 |
+| `gov5_qmdb_branches.bin` + `.wal` + `.replay.base.qmdb` | QMDB 状态承诺（`load_profile1_execution_base`） |
+
+reth 的 `stage`/`db`/`prune` 等子命令由 `Cli::run` 分派到 reth 自己的 `EthereumNode` 组件
+（`reth/crates/ethereum/cli/src/app.rs` `run` → `run_commands_with`），不经过 N42 的启动闭包，也不读
+`N42_DATA_DIR`；它们只打开 `--datadir` 下的 `db/`、`static_files/`、`rocksdb/`（`ChainPath::{db,static_files,rocksdb}`）
+和 `reth.toml`。所以代码上不存在从这些子命令到共识日志或 QMDB 的路径——这也正是 QMDB 不会被一起回滚的原因。
+`scripts/testnet.sh` 把两者设成同一目录，此时只靠文件名区分，测试按这一最坏布局做。
+
+### 证据：4242 临时链上的不一致（拒绝前的二进制 e5a8f24）
+
+临时 Profile-1 链：V1 genesis 改 chainId 4242、timestamp 取当前，4 个 validator 中跑 0–2（quorum 3），
+端口 26600+（`ss -ltn` 检查空闲），CPU 100–127，数据在 `/data/n42-build/am41-unwind-scratch`（用完删除）。
+
+1. 出到块 7 后按已验证 pid SIGINT 停三个节点。node0：MDBX `Finish=7`；`consensus/` 下全部文件记 sha256。
+2. `n42-node stage unwind --datadir node0/reth --chain genesis.json num-blocks 3`：
+   - 退出报错：`stage encountered an error in block #4: validation error: mismatched block state root: got 0xd381a2b0…
+     expected 0x91b426ab…`（`MerkleUnwind` 用 MPT 根对比 header 里的 QMDB 根，必然失败）；
+   - 失败前已经提交了部分 stage：`Finish/MerkleExecute/AccountHashing/StorageHashing/IndexAccountHistory/
+     IndexStorageHistory/TransactionLookup/Prune = 4`，而 `Headers/Bodies/SenderRecovery/Execution/MerkleUnwind = 7`；
+   - `consensus/` 下的 QMDB（`gov5_qmdb_branches.*`，head 仍是块 7）与日志 sha256 完全不变。
+3. 用同一二进制重启 node0：reth 启动的一致性检查再次尝试 `Unwinding{stage=Finish}`，同样
+   `Failed to verify block state root!` → `shutting down due to error`，节点无法启动（node1/2 照常在块 7）。
+
+即：reth 的回滚工具在 Profile 1 上既回滚不了 QMDB，自身也无法完成，留下一个 MDBX 各 stage 不一致、
+QMDB 在旧 head、且无法启动的数据目录。
+
+### 处理
+
+- `bin/n42-node/src/main.rs`：`Cli::parse()` 拆成 `CommandFactory::command().get_matches()` +
+  `FromArgMatches`，先取子命令路径（reth 的 `db::Command.command` 是私有字段，只能从 `ArgMatches` 读），
+  命令的 chain spec 带 `config.n42Profile` 时，`stage unwind`、`stage drop`、`stage run`（先 unwind 其区间）、
+  `db clear`、`db drop` 以退出码 2 拒绝，消息：
+  ``error: `stage unwind` is refused on a Profile-1 chain (AM41): it rolls back the block DB but not the QMDB
+  state commitment under N42_DATA_DIR, which would leave the two apart. Resync the node or restore both from one
+  snapshot instead.``
+  在打开任何数据库之前拒绝。所有构建都拒绝（一致性规则，不是注入门槛；test-hooks + 4242 也不放行）。
+  与 AM39 分支（`feat/am39-config-rules`，未合并，整体拒绝 Profile 1 上的 `db`）相互独立。
+- 仍允许：Profile 1 上的 `init`、`db path/stats/...` 等只读或非回滚子命令、`stage dump`（写到新库）、`prune`
+  （节点本身在 Profile 1 拒绝剪枝参数，离线 prune 不移动 head）；非 Profile-1 链上全部照旧。
+- 未覆盖：`import`/`init-state` 会让 MDBX 走到 QMDB 前面（方向相反，devlog-198 处理过"reth 领先快照"的重启），
+  本次不拒绝，记入后续。
+
+### 测试
+
+- `bin/n42-node/tests/am41_rollback.rs`（运行真实 `n42-node` 二进制）：
+  - `profile1_refuses_rollback_subcommands_before_opening_anything`：chainId 1144 与 4242 的 Profile-1 genesis，
+    6 种回滚调用都以退出码 2 和 AM41 消息拒绝，reth datadir 未被创建，`N42_DATA_DIR` 下 7 个共识/QMDB 文件字节不变；
+    之后 `init` 与 `db path` 仍成功且文件不变。
+  - `allowed_rollbacks_leave_the_consensus_journal_untouched`：`--chain dev`，`N42_DATA_DIR` 与 `--datadir`
+    为同一目录（最坏布局），`init`、`stage drop headers`、`stage unwind to-block 0`、`db clear mdbx Headers`
+    都成功，7 个文件字节不变，目录里只多出 reth 自己的条目（`db`、`static_files`、`rocksdb`、`reth.toml`…）。
+    属于"结构上不相交"一类：这些子命令只拿到 reth 的 datadir、不执行任何 N42 代码，测试同时验证了同目录时的行为。
+    （`stage drop execution` 在只有 genesis 的库上 reth 自身就失败，故用 `headers`。）
+- `main.rs` 单测 `profile1_refuses_only_the_rollback_subcommands`：拒绝表与放行表。
+
+### 运行验证（新二进制，同一临时链）
+
+- 回滚拒绝：在完好的 node1 数据目录上，默认与 test-hooks 两个 release 二进制对 `stage unwind num-blocks 3`、
+  `stage drop headers`、`stage run --from 1 --to 2 execution`、`db clear mdbx Headers`、`db drop --force`
+  全部退出码 2、打印 AM41 消息；之后 MDBX `Finish/Execution/Headers = 7` 不变，`consensus/` 文件 sha256 不变。
+- 注入拒绝：默认构建 node1 带 `N42_QUALIFICATION_ABORT_AT=vote_persisted`、`N42_QUALIFICATION_FORGE_CONSENSUS=1`、
+  `N42_TEST_GOSSIP_OVERSIZE_AT_S=30` 启动，日志三行
+  `fault-injection variable refused and ignored env=… refusal=NotCompiled chain_id=4242`，节点正常运行。
+- 注入武装：test-hooks 构建同链带 `N42_QUALIFICATION_ABORT_AT=vote_persisted`，日志
+  `TEST HOOK ARMED: the process aborts after this durable boundary … chain_id=4242`（只有两个节点在线，没有达到投票，未触发 abort）。
+- 新 release strings：`is refused on a Profile-1 chain (AM41)` 默认 1 / test-hooks 1；注入文本计数与上表相同（默认 0）。
+- 临时数据 5 MB，二进制与数据目录已删除。
