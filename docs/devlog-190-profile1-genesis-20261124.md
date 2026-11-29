@@ -1467,3 +1467,7 @@ CU1 基线腿（77423f2 + B4 修复）：主体 1..10656 用 129.4 s（82.4 blk/
   epoch 0→1 过渡，live 后 3.7 s 投出第一票，并在 view 10875 担任 leader 出块。剩余尾部时间来自 1 s 轮询：
   锚定块导入后下一次 `commit_qc` 请求要等下一次 poll（请求间隔 1.004 s）。`imported()` 在下一块已缓冲但未锚定时
   置 `kick`，立即再 poll。
+- CU1 复跑 cu2（d62329d）：尾部 65.6 s → 0.5 s（主体 82.0 blk/s，RPC→head 166.5 s）。但尾部改走批量 range 导入后，
+  epoch 过渡不再发生在追块中：批量路径（`range_import.rs` 逐块簿记）复制了 `finish_h2_v4_catchup_block` 的步骤却漏了
+  `advance_epochs_for_committed_view`，引擎停在 epoch 0，直到 live 后 view 10875 才过渡，第一票 +18.4 s、13 条
+  "not in history" 警告。16ccb4b 的 712 s 尾部恰好走串行路径，所以当时过渡正常。修复：批量路径 `advancing` 分支同样调用。

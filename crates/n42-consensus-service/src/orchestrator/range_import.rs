@@ -842,6 +842,12 @@ impl ConsensusService {
                     native_header_rlp: None,
                 };
                 self.complete_deferred_finalization(&imported).await;
+                // As `finish_h2_v4_catchup_block`: an import does not move the
+                // view, so cross epoch boundaries here (CU1 cu2: a range-imported
+                // tail left the engine in epoch 0 until the first live view).
+                if let Err(error) = self.engine.advance_epochs_for_committed_view(view) {
+                    error!(target: "n42::interop::h2v4", block_hash = %hash, view, %error, "could not advance epochs for a range-imported block");
+                }
             }
             if let Err(error) =
                 self.engine
