@@ -1434,3 +1434,18 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
   Profile-1 genesis 携带激活字段，所以警告在 Profile 1 上是误报（AM39/AM40 评审时发现，已告知 rs/n42-58，非共识项）。
 - **改动**：`bin/n42-node/src/main.rs` 的警告条件加 `!profile1_node`，非 Profile-1 的 H2-v4 参与者行为不变。
 - **状态**：clippy `-D warnings` 通过。
+
+## gov5 V10b 跨客户端一致性向量：EIP-7708 边界情形（2026-11-29）
+
+- **覆盖范围**：gov5 V10b（`eip7708_edge_cases.json`，gov5 bc9c387b，按 main 861e50cb 生成）与 V10 同一链设置与格式，连续 5 个块：
+  向预编译 0x01/0x05 转值（CALL 与交易）、向 0xff…fe 转值、向 coinbase 转值且优先费与 base fee 销毁不产生日志、
+  内层回滚帧只丢弃本帧日志及整笔回滚（status 0、无日志）、SELFDESTRUCT 到自身（已存在合约无日志；同交易创建的子合约只有创建背书日志，
+  结束时成为仅余额账户，EIP-8246）。每笔交易新增 `gasUsed` 字段（gov5 输出）。
+- **实施**：两个文件逐字节复制到 `crates/n42-node/testdata/profile1/gov5/V10b/`，SHA-256 记入 `gov5/README.md` 并在测试中断言；
+  genesis 与 V10 同一文件（bc9c387b 上 SHA-256 不变），未重复复制。`profile1_vectors.rs` 把 V10 的执行比较抽成
+  `transfer_log_differences(label, vector, spec, config)`（返回差异与最后状态），记录 `gasUsed` 时按相邻累计 gas 之差比较；
+  V10 走同一函数，行为不变。新增 `v10b_genesis_hash_equals_gov5`、`v10b_eip7708_edge_cases_equal_gov5`；后者另断言案例 5 两个子合约
+  余额 5、nonce 0、无代码（README 写明，`postState` 只列余额）。
+- **结果**：genesis 哈希与 genesis QMDB 根一致；5 个块的 receipts root、QMDB 根，每笔交易 status / gasUsed / 累计 gas / 日志，
+  全部 `postState` 均与 gov5 一致，无差异，未改执行代码。
+- **状态**：`cargo test -p n42-node --test profile1_vectors` 23 通过；`cargo clippy -p n42-node --all-targets -- -D warnings` 通过。
