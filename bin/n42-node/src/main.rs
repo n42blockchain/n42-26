@@ -3631,6 +3631,21 @@ fn main() {
                 let profile1_max_block_bytes = n42_chainspec::profile1::profile1_config()
                     .map(|config| config.max_block_bytes);
                 transport_config.profile1_max_block_bytes = profile1_max_block_bytes;
+                // AM41: refused (and logged) unless built with `test-hooks`
+                // and off the production chain.
+                let gossip_oversize = n42_network::test_hooks::gossip_oversize_from_env(
+                    full_node.provider.chain_spec().chain().id(),
+                );
+                #[cfg(feature = "test-hooks")]
+                if gossip_oversize.is_some()
+                    && let Some(max_block_bytes) = profile1_max_block_bytes
+                {
+                    transport_config.test_gossip_max_transmit = Some(
+                        4 * n42_network::gossipsub::profile1::max_gossip_wire_size(
+                            usize::try_from(max_block_bytes).unwrap_or(usize::MAX / 8),
+                        ),
+                    );
+                }
                 transport_config.enable_mdns = env_bool("N42_ENABLE_MDNS");
                 transport_config.enable_kademlia = env_bool("N42_ENABLE_DHT");
                 if transport_config.enable_mdns {
@@ -3690,6 +3705,12 @@ fn main() {
                         )
                     }
                         .map_err(|e| eyre::eyre!("failed to create consensus network service: {e}"))?;
+                #[cfg(feature = "test-hooks")]
+                if let Some(hook) = gossip_oversize {
+                    net_service.arm_gossip_oversize(hook.at);
+                }
+                #[cfg(not(feature = "test-hooks"))]
+                let _ = gossip_oversize;
                 if h2_v4_participant {
                     net_service.set_gov5_canonical_block_reader(gov5_committed_block_reader(
                         full_node.provider.clone(),

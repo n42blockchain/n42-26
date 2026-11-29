@@ -19,6 +19,7 @@ pub mod service;
 pub mod snappy_pool;
 pub mod state_sync;
 pub mod sync_v11;
+pub mod test_hooks;
 pub mod transport;
 pub mod tx_forward;
 

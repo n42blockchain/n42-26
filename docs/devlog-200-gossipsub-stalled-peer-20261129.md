@@ -36,3 +36,15 @@ gossipsub `Send Queue full. Could not send Rpc.`：开轮几分钟后开始，�
 
 - 诊断版：接收端解码失败时 hexdump 缓冲区，发送端按子流统计写出字节与完整帧数，确认错位来源。
 - 矩阵结束后与 n42-rs 一起升级 gossipsub 0.51.x；若半关闭仍在，再补 reset-on-error。
+
+## 触发确认与 test-hooks 注入（AM41）
+
+- 复现 r2（865ac27，排除坏核 99，5 节点 50 min）：解码失败 0、Send Queue full 0、ERROR 0；r1（含 CPU 99）解码失败 2、丢弃约 2.6 万。
+  触发源是坏核翻位，但"解码失败 → 半关不 reset → 发送端永久阻塞"仍是缺陷，任何将来的解码错误都会同样让链路沉默，#73 保留。
+- 自然触发已无法复现，复位路径改用注入验证。按 AM41：注入代码只在 cargo feature `test-hooks`
+  （`n42-network/test-hooks`，`n42-node-bin` 透传）下编译；`N42_TEST_GOSSIP_OVERSIZE_AT_S=<s>` 让节点在 s 秒后于 gov5 block
+  topic 发布一帧比所有对端上限大 64 KiB 的消息（自身上限通过 `test_gossip_max_transmit` 放大 4 倍），对端解码失败半关，
+  复现 14c 的发送阻塞。`test_hooks::resolve_gossip_oversize`：默认构建（NotCompiled）、链 1144（ProductionChain）、
+  非整数值一律拒绝并 WARN，绝不静默生效；注入轮使用共享测试链 id 4242。
+- 测试：`a_default_build_refuses_the_injection_variable`（仅默认构建编译）、`production_chain_and_malformed_values_are_refused`、
+  `unset_is_off_everywhere`。n42-network 279 项通过；两种 feature 组合 clippy 均无警告。

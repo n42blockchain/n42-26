@@ -1354,6 +1354,9 @@ pub struct NetworkService {
     /// Peers whose gossipsub send queue has stayed full (14c): reset once
     /// stalled for `gossipsub::stall::STALL_RESET_AFTER`.
     gossip_stalls: StallTracker,
+    /// Test hook (AM41): when to publish the oversized gossip frame.
+    #[cfg(feature = "test-hooks")]
+    gossip_oversize_at: Option<std::time::Instant>,
     /// When true, skip GossipSub tx publishing/forwarding to avoid event queue flooding.
     tx_gossip_disabled: bool,
     /// Whether validators without explicit `p2p_peer_id` bindings may fall back
@@ -1865,6 +1868,8 @@ impl NetworkService {
             authenticated_peer_validator_map: HashMap::new(),
             reconnection: ReconnectionManager::new(),
             gossip_stalls: StallTracker::default(),
+            #[cfg(feature = "test-hooks")]
+            gossip_oversize_at: None,
             tx_gossip_disabled,
             allow_deterministic_peer_ids,
             recent_block_announcements: RecentBlockAnnouncementDedup::default(),
@@ -2086,6 +2091,8 @@ impl NetworkService {
                     }
                 }
                 _ = reconnect_interval.tick() => {
+                    #[cfg(feature = "test-hooks")]
+                    self.maybe_publish_gossip_oversize();
                     let to_reconnect = self.reconnection.peers_to_reconnect();
                     for (peer_id, addr) in to_reconnect {
                         tracing::debug!(%peer_id, %addr, "attempting reconnection");
@@ -2110,6 +2117,31 @@ impl NetworkService {
     /// (14c: its inbound stream was half-closed after a decode failure and
     /// this side's writes wait forever). Close its connections so the
     /// reconnection loop dials it again with a fresh queue and streams.
+    /// Arms the oversized-frame test hook (AM41): `after` from now, publish
+    /// one frame larger than every peer's size cap on the gov5 block topic.
+    #[cfg(feature = "test-hooks")]
+    pub fn arm_gossip_oversize(&mut self, after: Duration) {
+        self.gossip_oversize_at = Some(std::time::Instant::now() + after);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn maybe_publish_gossip_oversize(&mut self) {
+        let Some(at) = self.gossip_oversize_at else {
+            return;
+        };
+        if std::time::Instant::now() < at {
+            return;
+        }
+        self.gossip_oversize_at = None;
+        let Some(topic) = self.gov5_block_topic_hash.clone() else {
+            tracing::warn!(target: "n42::net::test_hooks", "oversized frame: no gov5 block topic");
+            return;
+        };
+        let size = self.gov5_block_gossip_wire_cap() + 64 * 1024;
+        let result = self.swarm.behaviour_mut().gossipsub.publish(topic, vec![0xA5; size]);
+        tracing::warn!(target: "n42::net::test_hooks", size, ?result, "TEST HOOK: published an oversized gossip frame");
+    }
+
     fn handle_gossipsub_slow_peer(&mut self, peer_id: PeerId, failed: gossipsub::FailedMessages) {
         metrics::counter!("n42_gossipsub_slow_peer_reports_total").increment(1);
         let dropped = failed.priority.saturating_add(failed.non_priority);
