@@ -1,9 +1,7 @@
-# devlog-203：Profile 1 AM39——configDigest、整数与键规则（2026-11-29）
+# devlog-206：Profile 1 AM39——configDigest、整数与键规则（2026-11-29）
 
 分支 `feat/am39-config-rules`（基于 main 77423f2），**只建分支、不开 PR、不合并**：当前矩阵的创世文件 `extraData`
 仍为空，gov5（`feat/am39-config-digest`）与 n42-rs 同样把 AM39 留在分支上，等矩阵结束后统一重生成 V1/V8 与矩阵创世再合并。
-
-（编号说明：`devlog-203-am38-hotstuff2-conformance-20261128` 已占用 203；按任务要求本文件沿用 203。）
 
 ## 背景
 
@@ -107,3 +105,48 @@ AM39 规定创世 `extraData = configDigest = keccak256("N42P1CFG" ‖ 0x01 ‖ 
 
 矩阵结束后：重生成 V1/V8 与矩阵创世（`extraData` = digest），去掉测试中的 `profile1_chain_spec_pre_am39` 调用（或仅留给历史
 向量），合并本分支，然后进行一轮混合运行。
+
+## 第二轮（2026-11-29）：gov5 最终向量、标准终稿对齐
+
+### 背景
+
+- gov5 最终向量在 `feat/am39-config-digest` 45209592（18 个拒绝用例），新增 3 个规则 3a 用例：
+  `alloc_address_case_variant`、`alloc_address_without_0x`、`storage_slot_short_long`。
+- 标准终稿口径（协调者转达）：解析阶段允许空 `extraData`（V1–V11 可回放），`init` 与节点启动拒绝；节点启动时检查已存储
+  的 0 号块头与配置。n42-rs origin/main 的标准文本（7403597a9 及以后）中 AM39 一节仍写“empty … refuses the start”，
+  尚未写出“parse only”的字样，本轮按协调者转达的终稿口径实现。
+- 参考脚本在 n42-rs main 37c70105a 变为严格（键范围与 3a），已重新复制。
+
+### 设计与实施
+
+1. **解析 vs 启动分层**：
+   - `profile1_chain_spec(&Value)` / `profile1_chain_spec_from_text`：键与字面量规则、P4；`extraData` 非空时先算原始
+     config 的 digest（在 alloy 解析之前，使 AM39 规则的拒绝不被 alloy 的类型错误掩盖），再要求等于 digest；空则放行。
+   - `check_profile1_start_genesis(&Genesis)`：由**解析后的** config（alloy `ChainConfig` 序列化回 JSON，对 mxa1 往返
+     得到相同 digest）计算 digest，要求 `extraData` 恰为该 32 字节值，空/其它长度/其它值拒绝。
+   - `bin/n42-node` main：`Cli::parse()` 之后、`run` 之前，对 `node`、`init`、`init-state` 命令的 chain spec 调用
+     `refuse_pre_am39_profile1_start`（reth `Commands::chain_spec()` 是公开的，钩子干净，不需要改 reth）；
+     `install_genesis_profile` 也再调用一次。
+   - **已存储 0 号块头检查**：`check_profile1_stored_genesis(stored_hash, &header0, digest, expected_hash)`，
+     main 在 orchestrator 与 observer 两个启动点、建 Profile-1 header gate 之前从 reth provider 读 0 号块
+     （`block_hash(0)` + `header_by_number(0)`），要求其 `extraData` 等于当前配置的 digest、哈希等于本配置的 Profile-1
+     创世头哈希。n42-26 不单独存储 config（配置来自 `--chain`），所以“已存储 config”即启动时解析的配置；reth 启动时本身也
+     比较创世哈希，这里补上按 digest 给出的明确拒绝原因。
+2. **`profile1_chain_spec_pre_am39` 删除**：解析接受空 `extraData` 后，V1/V5/V7/V8/V11 等测试直接用
+   `profile1_chain_spec`，且这些旧创世都通过 AM39 键/字面量规则（n42-chainspec V1/V8 套件 14 个、consensus、
+   consensus-service、n42-node 套件全部通过）。
+3. **3a 错误文本对齐 gov5**：`alloc: duplicate key "<后者>" refused: names the same address as "<前者>"`，storage 路径为
+   `alloc.*.storage`（与 gov5 一致，地址与槽是数据，路径用 `*`）。
+4. **`n42_chainspec_from_genesis`（lib.rs 的公开加载函数）**：原先会把 Profile-1 文件当普通以太坊创世加载，现在遇到
+   `n42Profile` 改走 Profile-1 读取器并做启动检查。
+5. **内置 spec 规则**（“AM39 built-in specs”）：n42-26 没有内置 Profile-1 spec；代码构造的 `n42_dev_chainspec*` 不含
+   `n42Profile`。新增单元测试 `built_in_specs_are_not_profile1` 守住这一点。
+
+### 结果
+
+- 18 个 gov5 拒绝用例全部拒绝，错误文本都包含 `expected_errors.json` 的子串；`empty_extra_data` 在启动阶段拒绝，
+  其余 17 个在解析阶段拒绝（测试中逐个断言阶段）。
+- 参考脚本（n42-rs 37c70105a）：`--self-test` 通过；`--check` 对 genesis-mxa1-am39 通过；对 18 个拒绝文件全部以退出码 1
+  失败；8 个创世的 digest 与 Rust 一致。
+- 行为变化：`--chain` 解析接受空 `extraData`（旧哈希不变，例如 V1 `0x188e9d93…90dc`），但 `node`/`init`/`init-state`
+  拒绝；非空且错误的 `extraData` 在解析阶段即拒绝；节点启动额外核对已存储 0 号块头。
