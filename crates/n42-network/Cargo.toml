@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Fault-injection hooks for test rounds (AM41); never in production builds.
+test-hooks = []
+
 [dependencies]
 async-trait = "0.1"
 # Internal

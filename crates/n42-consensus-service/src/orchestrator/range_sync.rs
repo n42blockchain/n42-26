@@ -121,19 +121,28 @@ impl RangeDecodeLane {
 /// scheduled or a same-size set (sync standard section 3.3). The schedule
 /// file does not record validator changes voted on chain, so an earlier
 /// entry says nothing about a later epoch.
+///
+/// `fixed_set` is the set of every epoch on a chain whose membership cannot
+/// change: on Profile 1 the genesis set (AM5, AM40). It is the QC's own
+/// epoch set there, not a fallback, and resolves an epoch the engine has not
+/// reached yet: a catch-up that imports by range does not move the view, so
+/// without it the first commit_qc anchor past an epoch boundary stayed
+/// unverifiable until live consensus moved the engine (CU1 cu4: block 10801
+/// waited 25 s for the first live view).
 pub(super) fn range_qc_check(
     engine: &ConsensusEngine,
     schedule: Option<&crate::epoch_schedule::EpochSchedule>,
     identity: Option<H2V4ChainIdentity>,
+    fixed_set: Option<&ValidatorSet>,
     qc: &H2QuorumCertificate,
 ) -> QcCheck {
     let Some(identity) = identity else {
         return QcCheck::UnknownEpoch;
     };
     let epochs = engine.epoch_manager();
-    let set = epochs
-        .known_validator_set_for_view(qc.view)
+    let set = fixed_set
         .cloned()
+        .or_else(|| epochs.known_validator_set_for_view(qc.view).cloned())
         .or_else(|| {
             schedule
                 .and_then(|schedule| schedule.get_for_epoch(epochs.epoch_for_view(qc.view)))
@@ -307,8 +316,9 @@ impl ConsensusService {
         let engine = &self.engine;
         let schedule = self.epoch_schedule.as_ref();
         let identity = self.h2_v4_identity;
+        let fixed_set = self.profile1.as_ref().map(|gate| gate.validators());
         match verify_commit_qc_reply(&request, &payload, |qc| {
-            range_qc_check(engine, schedule, identity, qc)
+            range_qc_check(engine, schedule, identity, fixed_set, qc)
         }) {
             Ok(anchor) => {
                 counter!("n42_commit_qc_anchors_verified_total").increment(1);
@@ -346,7 +356,9 @@ impl ConsensusService {
         let engine = &self.engine;
         let schedule = self.epoch_schedule.as_ref();
         let identity = self.h2_v4_identity;
-        let mut verify = |qc: &H2QuorumCertificate| range_qc_check(engine, schedule, identity, qc);
+        let fixed_set = self.profile1.as_ref().map(|gate| gate.validators());
+        let mut verify =
+            |qc: &H2QuorumCertificate| range_qc_check(engine, schedule, identity, fixed_set, qc);
         let report = self.range_catchup.on_reply(
             source,
             start,

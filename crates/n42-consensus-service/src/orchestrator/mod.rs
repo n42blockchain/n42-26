@@ -2355,15 +2355,8 @@ impl ConsensusService {
         // the complete parent chain without issuing a backward FCU.
         if view <= self.execution_validated_head_view {
             let started = Instant::now();
-            if let Err(error) =
-                self.engine
-                    .process_event(n42_consensus::ConsensusEvent::BlockImportedWithParent {
-                        block_hash,
-                        parent_hash: block.header.parent_hash,
-                    })
-            {
-                error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not release execution-gated vote for replayed Gov5 parent");
-            }
+            self.finish_h2_v4_catchup_block(block_hash, block_number, block_timestamp, block.header.parent_hash, view, false)
+                .await;
             self.catchup_timings.record(Stage::Post, started.elapsed());
             return true;
         }
@@ -2377,7 +2370,7 @@ impl ConsensusService {
             info!(target: "n42::interop::h2v4", %block_hash, block_number, view, "authenticated Gov5 catch-up block is already reth's persisted canonical block; skipping its FCU");
             let started = Instant::now();
             let finished = self
-                .finish_h2_v4_catchup_block(block_hash, block_number, block_timestamp, block.header.parent_hash, view)
+                .finish_h2_v4_catchup_block(block_hash, block_number, block_timestamp, block.header.parent_hash, view, true)
                 .await;
             self.catchup_timings.record(Stage::Post, started.elapsed());
             return finished;
@@ -2394,7 +2387,7 @@ impl ConsensusService {
         match result {
             Ok(result) if matches!(result.payload_status.status, PayloadStatusEnum::Valid) => {
                 let finished = self
-                    .finish_h2_v4_catchup_block(block_hash, block_number, block_timestamp, block.header.parent_hash, view)
+                    .finish_h2_v4_catchup_block(block_hash, block_number, block_timestamp, block.header.parent_hash, view, true)
                     .await;
                 self.catchup_timings.record(Stage::Post, started.elapsed());
                 finished
@@ -2410,16 +2403,41 @@ impl ConsensusService {
         }
     }
 
-    /// The bookkeeping after a catch-up block became canonical in reth, by
-    /// its FCU or because reth already held it as persisted canonical.
-    async fn finish_h2_v4_catchup_block(
+    /// The per-block bookkeeping after a catch-up block became canonical in
+    /// reth (by its FCU, by a batch FCU above it, or because reth already
+    /// held it as persisted canonical). Shared by the serial and the batched
+    /// range import. `advancing` is false for a block at or below the
+    /// execution-validated view, which only releases its gated vote.
+    pub(super) async fn finish_h2_v4_catchup_block(
         &mut self,
         block_hash: B256,
         block_number: u64,
         block_timestamp: u64,
         parent_hash: B256,
         view: u64,
+        advancing: bool,
     ) -> bool {
+        if advancing {
+            self.advance_catchup_head(block_hash, block_number, block_timestamp, view).await;
+        }
+        if let Err(error) = self.engine.process_event(
+            n42_consensus::ConsensusEvent::BlockImportedWithParent {
+                block_hash,
+                parent_hash,
+            },
+        ) {
+            error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not release execution-gated vote for Gov5 catch-up block");
+        }
+        true
+    }
+
+    async fn advance_catchup_head(
+        &mut self,
+        block_hash: B256,
+        block_number: u64,
+        block_timestamp: u64,
+        view: u64,
+    ) {
         self.last_committed_timestamp = self.last_committed_timestamp.max(block_timestamp);
         self.advance_execution_validated_head(
             view,
@@ -2448,15 +2466,12 @@ impl ConsensusService {
             native_header_rlp: None,
         };
         self.complete_deferred_finalization(&imported).await;
-        if let Err(error) = self.engine.process_event(
-            n42_consensus::ConsensusEvent::BlockImportedWithParent {
-                block_hash,
-                parent_hash,
-            },
-        ) {
-            error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not release execution-gated vote for Gov5 catch-up block");
+        // Live consensus crosses epoch boundaries as its view advances; a node
+        // catching up by import does not move its view, so cross them here or
+        // the first live QC past a boundary names an unresolvable epoch.
+        if let Err(error) = self.engine.advance_epochs_for_committed_view(view) {
+            error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not advance epochs for an imported catch-up block");
         }
-        true
     }
 
     /// True when `block` builds directly on a block the AM35 journal replay
@@ -7143,6 +7158,183 @@ mod tests {
         assert_eq!(proposal.justify_qc.block_hash, locked_parent);
     }
 
+    /// A Round-1 (prepare-domain) QC for `block_hash` at `view`, signed by
+    /// validators `0..3` of the four `test_key(0..4)` validators.
+    fn am38_prepare_qc(view: u64, block_hash: B256) -> QuorumCertificate {
+        let message = n42_consensus::protocol::quorum::signing_message(view, &block_hash);
+        let signatures = (0..3u8)
+            .map(|seed| test_key(seed).sign(&message))
+            .collect::<Vec<_>>();
+        let refs = signatures.iter().collect::<Vec<_>>();
+        let aggregate_signature =
+            n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap();
+        let mut signers = QuorumCertificate::genesis().signers;
+        signers.resize(4, false);
+        for index in 0..3 {
+            signers.set(index, true);
+        }
+        QuorumCertificate {
+            view,
+            block_hash,
+            aggregate_signature,
+            signers,
+        }
+    }
+
+    /// Validator 2 of four, the leader of view 6, recovered in view 6 with
+    /// its lock on `parent` at view 3.
+    fn am38_leader_of_view_6(parent: B256) -> ConsensusService {
+        let keys: Vec<_> = (0..4u8).map(test_key).collect();
+        let validators = keys
+            .iter()
+            .enumerate()
+            .map(|(idx, key)| ValidatorInfo {
+                address: Address::with_last_byte(idx as u8),
+                bls_public_key: key.public_key(),
+                p2p_peer_id: None,
+            })
+            .collect::<Vec<_>>();
+        let (output_tx, output_rx) = mpsc::channel(1024);
+        let engine = ConsensusEngine::with_recovered_state(
+            2,
+            keys[2].clone(),
+            EpochManager::new(ValidatorSet::new(&validators, 1)),
+            60_000,
+            120_000,
+            output_tx,
+            6,
+            am38_prepare_qc(3, parent),
+            QuorumCertificate::genesis(),
+            0,
+            0,
+        );
+        assert!(engine.is_current_leader());
+        assert_eq!(
+            engine.current_phase(),
+            n42_consensus::protocol::Phase::WaitingForProposal
+        );
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+    }
+
+    /// A late current-view Timeout from validator 3 carrying `high_qc`
+    /// (AM38 item 1: adopted at once, the view does not change).
+    fn am38_late_timeout(orch: &mut ConsensusService, high_qc: QuorumCertificate) {
+        let timeout = TimeoutMessage {
+            view: 6,
+            high_qc,
+            sender: 3,
+            signature: test_key(3)
+                .sign(&n42_consensus::protocol::quorum::timeout_signing_message(6)),
+        };
+        orch.engine
+            .process_event(n42_consensus::ConsensusEvent::Message(
+                ConsensusMessage::Timeout(timeout),
+            ))
+            .expect("a verified late Timeout is accepted");
+        assert_eq!(orch.engine.current_view(), 6, "AM38 item 1: no view change");
+        while orch.output_rx.try_recv().is_ok() {}
+    }
+
+    fn am38_sent_proposal(orch: &mut ConsensusService) -> Option<Proposal> {
+        while let Ok(output) = orch.output_rx.try_recv() {
+            if let EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(proposal)) = output {
+                return Some(proposal);
+            }
+        }
+        None
+    }
+
+    /// AM38 item 6 (clarified): the leader's header-view bound
+    /// `justify.view < header.view <= view` must hold for the justify that is
+    /// actually sent, even when item 1 moves the lock after the leader chose
+    /// what to propose and before it sends. gov5's race: the leader decided
+    /// on a block, then a late Timeout's high QC re-certified the parent at a
+    /// higher view, then the proposal left with that QC as justify.
+    ///
+    /// Here the leader of view 6 starts a build on its locked parent B (lock
+    /// QC(B, 3)); before the payload is ready, a late Timeout re-certifies B
+    /// at view 5. The proposal carries QC(B, 5), read when it is built, and
+    /// the block's header view is the build view 6 (`seal_built_payload_for_
+    /// profile1` / `normalize_built_payload_for_gov5_h2` stamp the build
+    /// context's view), so the bound holds: 5 < 6 <= 6. A re-certification
+    /// at q >= 6 cannot exist while this leader has not proposed in view 6.
+    /// If the late QC instead moves the lock to another block, the payload is
+    /// discarded and a fresh build on the new lock is scheduled.
+    #[test]
+    fn am38_late_timeout_recertifying_parent_before_send_keeps_header_view_bound() {
+        let parent = B256::repeat_byte(0xB0);
+        let child = B256::repeat_byte(0xC6);
+        let context = PayloadBuildContext {
+            view: 6,
+            parent_hash: parent,
+        };
+
+        // Case 1: the parent is re-certified at view 5 between the decision
+        // (build start on B) and the send.
+        let mut orch = am38_leader_of_view_6(parent);
+        orch.building_on_parent = Some(context);
+        orch.build_triggered_at = Some(Instant::now());
+        am38_late_timeout(&mut orch, am38_prepare_qc(5, parent));
+        assert_eq!(
+            orch.engine.locked_qc().view,
+            5,
+            "the late high QC is the lock"
+        );
+        assert!(orch.handle_payload_build_ready(PayloadBuildReady {
+            context,
+            block_hash: child,
+            kind: ReadyKind::Payload,
+        }));
+        let proposal = am38_sent_proposal(&mut orch).expect("the leader proposes");
+        assert_eq!(proposal.view, 6);
+        assert_eq!(proposal.block_hash, child);
+        assert_eq!(
+            (proposal.justify_qc.view, proposal.justify_qc.block_hash),
+            (5, parent),
+            "the justify sent is the lock read at send time, not the one at build start"
+        );
+        let header_view = context.view;
+        assert_eq!(
+            crate::profile1_header::check_profile1_header_view_bound(
+                header_view,
+                proposal.justify_qc.view,
+                proposal.view,
+            ),
+            Ok(()),
+            "AM38 item 6 holds for the justify actually sent"
+        );
+
+        // Case 2: the late high QC certifies another block C at view 5 (B
+        // was not the block re-proposed there). The payload built on B would
+        // not extend the justify; it is not sent, and a fresh build on C is
+        // scheduled.
+        let other = B256::repeat_byte(0xC5);
+        let mut orch = am38_leader_of_view_6(parent);
+        orch.building_on_parent = Some(context);
+        orch.build_triggered_at = Some(Instant::now());
+        am38_late_timeout(&mut orch, am38_prepare_qc(5, other));
+        assert!(!orch.handle_payload_build_ready(PayloadBuildReady {
+            context,
+            block_hash: child,
+            kind: ReadyKind::Payload,
+        }));
+        assert!(
+            am38_sent_proposal(&mut orch).is_none(),
+            "no proposal on the old parent"
+        );
+        assert!(orch.next_build_at.is_some(), "a fresh build is scheduled");
+        assert_eq!(
+            orch.required_payload_build_context(),
+            Some(PayloadBuildContext {
+                view: 6,
+                parent_hash: other,
+            }),
+            "the fresh build extends the new lock"
+        );
+    }
+
     #[test]
     fn stale_build_completion_cannot_clear_new_view_guard() {
         let (engine, output_rx) = make_test_engine();
@@ -9286,6 +9478,140 @@ mod tests {
             orch.async_commit_states[&203].stage,
             AsyncCommitStage::Finalized
         );
+    }
+
+    /// An orchestrator on a 10-view epoch schedule at execution head 0, and a
+    /// chain of `count` catch-up blocks at views 1..=count.
+    /// (hash, number = view, Gov5 RLP).
+    type TestCatchupBlock = (B256, u64, Vec<u8>);
+
+    fn epoch_catchup_fixture(
+        count: u64,
+    ) -> (ConsensusService, Arc<MockExecutionLayer>, Vec<TestCatchupBlock>) {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        let set = orch.engine.epoch_manager().current_validator_set().clone();
+        *orch.engine.epoch_manager_mut() = EpochManager::with_epoch_length(set, 10);
+        orch.el = Some(mock.clone());
+        orch.async_finalize_fcu = false;
+        orch.head_block_hash = B256::repeat_byte(0x40);
+        let mut parent = orch.head_block_hash;
+        let blocks = (1..=count)
+            .map(|number| {
+                let (hash, rlp) = test_gov5_block_rlp(parent, number, number);
+                parent = hash;
+                (hash, number, rlp)
+            })
+            .collect();
+        (orch, mock, blocks)
+    }
+
+    /// After catch-up to view 25 on a 10-view schedule the engine is in epoch
+    /// 2 with its view untouched, and every view of that epoch resolves its
+    /// validator set exactly: `validator_set_for_view` never reaches its
+    /// "not in history" fallback for the first live QCs.
+    fn assert_caught_up_through_epoch_two(orch: &ConsensusService) {
+        let epochs = orch.engine.epoch_manager();
+        assert_eq!(orch.engine.current_view(), 1, "catch-up does not move the view");
+        assert_eq!(epochs.current_epoch(), 2);
+        for view in 21..=30 {
+            assert_eq!(epochs.epoch_for_view(view), epochs.current_epoch(), "view {view}");
+            assert!(epochs.known_validator_set_for_view(view).is_some(), "view {view}");
+        }
+    }
+
+    /// A commit_qc anchor one epoch past the engine's: unverifiable from the
+    /// engine alone (no staged next set), verified under Profile 1's fixed
+    /// genesis set, and still refused under any other set.
+    #[test]
+    fn range_qc_check_resolves_the_next_epoch_from_a_fixed_set() {
+        use n42_network::h2_v4::commit_signing_message;
+        use crate::range_catchup::QcCheck;
+        use n42_primitives::bls::AggregateSignature;
+        let (mut engine, _output_rx) = make_test_engine_with_fault_tolerance(4, 0, 1);
+        let set = engine.epoch_manager().current_validator_set().clone();
+        *engine.epoch_manager_mut() = EpochManager::with_epoch_length(set.clone(), 10);
+        let identity = n42_network::h2_v4::H2V4ChainIdentity {
+            chain_id: 4242,
+            genesis_hash: B256::repeat_byte(0x42),
+        };
+        let (view, block_hash) = (15, B256::repeat_byte(0x15));
+        let message = commit_signing_message(identity, view, block_hash, B256::ZERO);
+        let signatures: Vec<_> = (0..3).map(|i| test_key(i).sign_h2_v4(&message)).collect();
+        let refs: Vec<_> = signatures.iter().collect();
+        let qc = n42_network::h2_wire::H2QuorumCertificate {
+            view,
+            block_hash,
+            aggregate_signature: AggregateSignature::aggregate(&refs).unwrap().to_bytes().to_vec(),
+            signers_bitmap: vec![4, 0, 0b0111],
+        };
+        let check = |fixed: Option<&ValidatorSet>| {
+            range_sync::range_qc_check(&engine, None, Some(identity), fixed, &qc)
+        };
+        assert_eq!(check(None), QcCheck::UnknownEpoch);
+        assert_eq!(check(Some(&set)), QcCheck::Verified);
+        let infos: Vec<_> = (0x60..0x64)
+            .map(|seed| ValidatorInfo {
+                address: Address::with_last_byte(seed),
+                bls_public_key: test_key(seed).public_key(),
+                p2p_peer_id: None,
+            })
+            .collect();
+        let other_set = ValidatorSet::new(&infos, 1);
+        assert_eq!(check(Some(&other_set)), QcCheck::Invalid);
+    }
+
+    /// Serial catch-up path (one FCU per block) crosses epoch boundaries.
+    #[tokio::test(flavor = "current_thread")]
+    async fn serial_catchup_import_crosses_epoch_boundaries() {
+        let (mut orch, mock, blocks) = epoch_catchup_fixture(25);
+        for (_, view, rlp) in &blocks {
+            assert!(
+                orch.import_h2_v4_catchup_block(
+                    n42_network::PeerId::random(),
+                    n42_network::decode_gov5_block_rlp(rlp).unwrap(),
+                    *view,
+                )
+                .await
+            );
+        }
+        assert_eq!(mock.fcu_heads().len(), 25);
+        assert_eq!(orch.execution_validated_head_view, 25);
+        assert_caught_up_through_epoch_two(&orch);
+    }
+
+    /// Batched range import (one FCU per batch) crosses epoch boundaries too:
+    /// it runs the same per-block bookkeeping as the serial path.
+    #[tokio::test(flavor = "current_thread")]
+    async fn batched_range_import_crosses_epoch_boundaries() {
+        let (mut orch, mock, blocks) = epoch_catchup_fixture(25);
+        let source = n42_network::PeerId::random();
+        let mut parent = orch.head_block_hash;
+        let ready = blocks
+            .iter()
+            .map(|(hash, number, rlp)| {
+                let block = crate::range_catchup::ReadyBlock {
+                    source,
+                    number: *number,
+                    hash: *hash,
+                    parent,
+                    view: *number,
+                    rlp: rlp.clone(),
+                    loose_only: false,
+                };
+                parent = *hash;
+                block
+            })
+            .collect();
+        let (end, imported) = orch.import_range_batch_pipelined(ready, std::time::Instant::now()).await;
+        assert!(matches!(end, range_import::BatchEnd::Done));
+        assert_eq!(imported, 25);
+        assert!(mock.fcu_heads().len() < 25, "batched: {:?}", mock.fcu_heads().len());
+        assert_eq!(orch.execution_validated_head_view, 25);
+        assert_caught_up_through_epoch_two(&orch);
     }
 
     /// E9 kill 10: a stale snapshot rewound the consensus head below reth's
