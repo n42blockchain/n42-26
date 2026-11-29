@@ -22,6 +22,7 @@ i.e. Shanghai, Cancun, Prague, Osaka and Amsterdam (Glamsterdam) rules are all a
   it read or wrote. A storage slot that is not listed reads as zero. `code` is the full runtime code (keccak256 is
   the account's code hash).
 - `absent`: addresses the execution queried that do not exist (treat as empty; do not create them).
+- `env.gasLimit` is authoritative for execution: it is the gas limit of the replayed block in the replay target's own header (30,000,000 for all three; the replay chain re-seals source transactions under its own Profile-1 headers, so this is not the 2015/2020 source-chain limit). `config.hotstuff.gasLimit` is the substituted test-set value and plays no part in executing these samples.
 - `env`: block environment. `number`, `timestamp`, `coinbase`, `gasLimit`, `baseFee`, `difficulty` (0),
   `prevRandao`, `parentHash`, `parentBeaconRoot`, `excessBlobGas`, `blobGasUsed`, `slotNumber` (EIP-7843),
   `txIndex`. Block-level gas meters before this tx: `execRemaining` (= gasLimit - blockExecGasBefore), `stateRemaining` (= gasLimit - blockStateGasBefore), `blockExecGasBefore` and

@@ -64,7 +64,7 @@ const SAMPLES_SHA256: [(&str, &str); 4] = [
     ),
     (
         "README.md",
-        "3b949155a912d3721019c0d6575fa771583698def1d34f82c85e51c4a9efd8e5",
+        "4fb9cb2d804c39f021c355e93217d31b258c6672793178d375f85bca2ab8ca2a",
     ),
 ];
 
