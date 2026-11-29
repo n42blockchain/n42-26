@@ -73,6 +73,11 @@ pub struct EpochManager {
     pending_adds: Vec<ValidatorInfo>,
     /// Validator addresses proposed for removal at the next CommitQC.
     pending_removes: Vec<Address>,
+    /// Every epoch's set is the current set unless one was staged or kept
+    /// in history: a chain whose membership cannot change (Profile 1, AM5
+    /// and AM40). A future or unrecorded epoch then resolves exactly
+    /// instead of failing or falling back with a warning.
+    fixed_membership: bool,
 }
 
 impl EpochManager {
@@ -88,6 +93,7 @@ impl EpochManager {
             max_historical_epochs: DEFAULT_MAX_HISTORICAL_EPOCHS,
             pending_adds: Vec::new(),
             pending_removes: Vec::new(),
+            fixed_membership: false,
         }
     }
 
@@ -118,6 +124,7 @@ impl EpochManager {
             max_historical_epochs: clamp_max_historical(max_historical_epochs),
             pending_adds: Vec::new(),
             pending_removes: Vec::new(),
+            fixed_membership: false,
         }
     }
 
@@ -149,6 +156,7 @@ impl EpochManager {
             max_historical_epochs: clamp_max_historical(max_historical_epochs),
             pending_adds: Vec::new(),
             pending_removes: Vec::new(),
+            fixed_membership: false,
         }
     }
 
@@ -204,6 +212,7 @@ impl EpochManager {
             max_historical_epochs,
             pending_adds: Vec::new(),
             pending_removes: Vec::new(),
+            fixed_membership: false,
         })
     }
 
@@ -275,6 +284,9 @@ impl EpochManager {
         if let Some(set) = self.historical_sets.get(&epoch) {
             return set;
         }
+        if self.fixed_membership {
+            return &self.current_set;
+        }
 
         // Historical set unavailable (epoch too old, beyond max_historical_epochs).
         // Log a warning so operators can detect sync/verification issues.
@@ -307,10 +319,22 @@ impl EpochManager {
         if epoch == self.current_epoch {
             return Some(&self.current_set);
         }
+        let fixed = self.fixed_membership.then_some(&self.current_set);
         if epoch == self.current_epoch + 1 {
-            return self.next_set.as_ref();
+            return self.next_set.as_ref().or(fixed);
         }
-        self.historical_sets.get(&epoch)
+        self.historical_sets.get(&epoch).or(fixed)
+    }
+
+    /// Declares the membership fixed: see [`Self::is_fixed_membership`].
+    pub fn set_fixed_membership(&mut self, fixed: bool) {
+        self.fixed_membership = fixed;
+    }
+
+    /// True on a chain whose validator set never changes (Profile 1): every
+    /// epoch without a staged or recorded set uses the current set.
+    pub fn is_fixed_membership(&self) -> bool {
+        self.fixed_membership
     }
 
     /// Stages a new validator set for the next epoch.
@@ -733,6 +757,30 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Profile 1 (AM5, AM40): with the membership fixed, a future epoch
+    /// resolves to the current set exactly; without, it is unknown.
+    #[test]
+    fn fixed_membership_resolves_every_epoch_to_the_current_set() {
+        let vs = ValidatorSet::new(&make_validator_infos(4), 1);
+        let mut em = EpochManager::with_epoch_length(vs, 10);
+        assert!(em.known_validator_set_for_view(15).is_none());
+        assert!(em.known_validator_set_for_view(35).is_none());
+        em.set_fixed_membership(true);
+        for view in [5, 15, 35, 10_873] {
+            let current = em.current_validator_set();
+            let known = em.known_validator_set_for_view(view).expect("fixed set");
+            assert!(std::ptr::eq(known, current), "view {view}");
+            assert!(
+                std::ptr::eq(em.validator_set_for_view(view), current),
+                "view {view}"
+            );
+        }
+        // A staged next set still takes precedence for the next epoch.
+        let other = make_validator_infos(5);
+        em.stage_next_epoch(&other, 1).unwrap();
+        assert_eq!(em.known_validator_set_for_view(15).unwrap().len(), 5);
     }
 
     #[test]

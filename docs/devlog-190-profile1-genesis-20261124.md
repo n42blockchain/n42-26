@@ -1482,3 +1482,9 @@ CU1 基线腿（77423f2 + B4 修复）：主体 1..10656 用 129.4 s（82.4 blk/
   修复：`range_qc_check` 增加 `fixed_set`，Profile 1 传入创世集合（`Profile1ImportGate::validators()`，AM5/AM40：
   每个 epoch 的集合就是创世集合，不是回退）。测试 `range_qc_check_resolves_the_next_epoch_from_a_fixed_set`：
   epoch 1 的 commit QC 在引擎 epoch 0 时无 fixed_set 为 UnknownEpoch，有为 Verified，换一组集合为 Invalid。410 项通过。
+- CU1 cu5（5cdc3d0）：尾部 0.0 s，主体 79.3 blk/s，RPC→head 170.5 s；epoch 0→1 在追块中于 view 10801 发生；
+  第一个 live 提案（view 10870）3.4 ms 内投票。仅剩 2 条 "not in history"：追块开始前收到服务端 view 10873 的消息，
+  引擎仍在 epoch 0，`validator_set_for_view` 走回退分支。修复：`EpochManager::set_fixed_membership`，
+  Profile 1（`build_epoch_manager` 包装，按 `profile1_config()`）声明成员固定：无暂存、无历史记录的 epoch 直接解析为当前集合
+  （AM5/AM40 规定如此，不是回退）；暂存的下一集合仍优先。测试 `fixed_membership_resolves_every_epoch_to_the_current_set`。
+  n42-consensus 310、consensus-service 410、n42-node-bin 25 项通过。
