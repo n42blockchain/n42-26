@@ -1714,7 +1714,7 @@ impl ConsensusEngine {
     /// Gives the pacemaker the committee size its AM33 backoff group comes
     /// from: the validator set held now on Profile 1, none (group 1, the
     /// pre-AM33 rule) on the other lines.
-    fn sync_backoff_group(&mut self) {
+    pub(super) fn sync_backoff_group(&mut self) {
         let committee_size = if self.vote_rules.profile1 {
             self.validator_set().len() as usize
         } else {
@@ -7851,5 +7851,249 @@ mod tests {
         let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(e7a_votes(&outputs), vec![(2, block_hash)]);
         assert_eq!(engine.last_voted_view(), 2);
+    }
+
+    // ── AM42: rejoin view sync ──
+
+    fn am42_timeouts(outputs: &[EngineOutput]) -> Vec<ViewNumber> {
+        outputs
+            .iter()
+            .filter_map(|o| match o {
+                EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) => Some(t.view),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<EngineOutput> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// AM42 item 1, order (a)-(c): the timer restarts at base, the standing
+    /// proposal whose block finished importing during catch-up is voted, and
+    /// no Timeout follows because a vote was cast.
+    #[test]
+    fn am42_entry_votes_on_the_standing_proposal_and_sends_no_timeout() {
+        let (_fresh, sks, vs, _fresh_rx) = make_engine(4, 0);
+        let (output_tx, mut rx) = mpsc::channel(64);
+        let mut engine = ConsensusEngine::with_recovered_state(
+            0,
+            sks[0].clone(),
+            EpochManager::new(vs.clone()),
+            60_000,
+            120_000,
+            output_tx,
+            1,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            4,
+            0,
+        );
+        enable_test_h2(&mut engine);
+        engine.pacemaker_mut().reset_for_view(1, 4);
+        let base = engine.pacemaker().timeout_duration(0);
+        assert!(engine.pacemaker().armed_timeout() > base, "backed off");
+
+        engine.set_catching_up(true);
+        let block_hash = B256::repeat_byte(0x42);
+        let proposal = signed_h2_test_proposal(&engine, 1, block_hash, 1, &sks[1]);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::BlockImported(block_hash))
+            .unwrap();
+        assert!(e7a_votes(&drain(&mut rx)).is_empty(), "no vote in catch-up");
+
+        assert_eq!(engine.enter_live(false).unwrap(), crate::RejoinEntry::Voted);
+        assert_eq!(
+            engine.pacemaker().armed_timeout(),
+            base,
+            "(a) timer at base"
+        );
+        assert_eq!(engine.consecutive_timeouts(), 4, "c is kept");
+        let outputs = drain(&mut rx);
+        assert_eq!(e7a_votes(&outputs), vec![(1, block_hash)], "(b) vote");
+        assert!(
+            am42_timeouts(&outputs).is_empty(),
+            "(c) no Timeout after a vote"
+        );
+        assert!(!engine.is_catching_up());
+    }
+
+    /// AM42 item 1 (c): nothing to vote on, so Timeout(v) goes out at once,
+    /// without counting toward the back-off; E7a then holds for v.
+    #[test]
+    fn am42_entry_without_a_vote_times_out_at_once() {
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        engine.set_catching_up(true);
+        assert_eq!(
+            engine.enter_live(false).unwrap(),
+            crate::RejoinEntry::TimedOut
+        );
+        assert_eq!(am42_timeouts(&drain(&mut rx)), vec![1]);
+        assert_eq!(engine.consecutive_timeouts(), 0, "not a timer expiry");
+        assert_eq!(engine.last_timeout_view(), 1);
+        assert_eq!(engine.current_phase(), Phase::TimedOut);
+
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                e7a_native_proposal(1, B256::repeat_byte(0x43), 1, &sks),
+            )))
+            .unwrap();
+        assert!(
+            e7a_votes(&drain(&mut rx)).is_empty(),
+            "E7a after the announce"
+        );
+    }
+
+    /// AM42 item 1 (b): a standing proposal whose block is still executing
+    /// is not given up; its import releases the vote.
+    #[test]
+    fn am42_entry_waits_for_an_executing_standing_proposal() {
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        enable_test_h2(&mut engine);
+        engine.set_catching_up(true);
+        let block_hash = B256::repeat_byte(0x44);
+        let proposal = signed_h2_test_proposal(&engine, 1, block_hash, 1, &sks[1]);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_eq!(
+            engine.enter_live(false).unwrap(),
+            crate::RejoinEntry::AwaitingProposal
+        );
+        assert!(am42_timeouts(&drain(&mut rx)).is_empty());
+        engine
+            .process_event(ConsensusEvent::BlockImported(block_hash))
+            .unwrap();
+        assert_eq!(e7a_votes(&drain(&mut rx)), vec![(1, block_hash)]);
+    }
+
+    /// AM42 item 1: a leader that will build sends no Timeout at entry; its
+    /// proposal carries the self-vote.
+    #[test]
+    fn am42_entry_of_a_leader_that_builds_sends_no_timeout() {
+        let (mut engine, _, _, mut rx) = make_engine(4, 1);
+        assert!(engine.is_current_leader());
+        assert_eq!(
+            engine.enter_live(true).unwrap(),
+            crate::RejoinEntry::LeaderBuilds
+        );
+        assert!(am42_timeouts(&drain(&mut rx)).is_empty());
+    }
+
+    /// AM42 item 1: in catch-up neither R1 nor R2 votes go out; Timeouts do.
+    #[test]
+    fn am42_no_votes_during_catchup_but_timeouts_go_out() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        enable_test_h2(&mut engine);
+        engine.set_catching_up(true);
+        let block_hash = B256::repeat_byte(0x45);
+        let proposal = signed_h2_test_proposal(&engine, 1, block_hash, 1, &sks[1]);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::BlockImported(block_hash))
+            .unwrap();
+        let mut collector = crate::protocol::quorum::VoteCollector::new(1, block_hash, vs.len());
+        let message = engine.signing_profile.vote_message(1, block_hash);
+        for i in [1u32, 2, 3] {
+            collector
+                .add_vote(i, engine.signing_profile.sign(&sks[i as usize], &message))
+                .unwrap();
+        }
+        let qc = collector
+            .build_qc_with_profile_message(&vs, &message, engine.signing_profile)
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                n42_primitives::consensus::PrepareQC {
+                    view: 1,
+                    block_hash,
+                    qc,
+                },
+            )))
+            .unwrap();
+        let outputs = drain(&mut rx);
+        assert!(e7a_votes(&outputs).is_empty(), "no R1 vote in catch-up");
+        assert_eq!(e7a_commit_votes(&outputs), 0, "no CommitVote in catch-up");
+        assert_eq!(engine.locked_qc().view, 1, "the lock still moves");
+
+        engine.on_timeout().unwrap();
+        assert_eq!(am42_timeouts(&drain(&mut rx)), vec![1]);
+    }
+
+    /// AM42 item 4: a leader that cannot build at its own view times out at
+    /// once instead of skipping the view silently.
+    #[test]
+    fn am42_leader_behind_times_out_at_once() {
+        let (mut engine, _, _, mut rx) = make_engine(4, 1);
+        assert!(engine.is_current_leader());
+        assert_eq!(
+            engine.announce_timeout().unwrap(),
+            crate::RejoinEntry::TimedOut
+        );
+        let outputs = drain(&mut rx);
+        assert_eq!(am42_timeouts(&outputs), vec![1]);
+        assert!(!outputs.iter().any(|o| matches!(
+            o,
+            EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_))
+        )));
+        // Repeat: the same Timeout again, still no back-off.
+        engine.announce_timeout().unwrap();
+        assert_eq!(am42_timeouts(&drain(&mut rx)), vec![1]);
+        assert_eq!(engine.consecutive_timeouts(), 0);
+    }
+
+    /// AM42 item 5: this node's own Timeout that completes the TC and moves
+    /// the view is still emitted, naming the view it was signed for.
+    #[test]
+    fn am42_own_timeout_that_completes_a_tc_is_still_published() {
+        use crate::protocol::quorum::timeout_signing_message;
+        let (mut engine, sks, _, mut rx) = make_engine(4, 2);
+        for sender in [0u32, 1] {
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(
+                    TimeoutMessage {
+                        view: 1,
+                        high_qc: QuorumCertificate::genesis(),
+                        sender,
+                        signature: sks[sender as usize].sign(&timeout_signing_message(1)),
+                    },
+                )))
+                .unwrap();
+        }
+        assert_eq!(engine.current_view(), 1, "two timeouts form no TC");
+        drain(&mut rx);
+
+        engine.on_timeout().unwrap();
+        assert_eq!(engine.current_view(), 2, "own Timeout completed TC(1)");
+        let outputs = drain(&mut rx);
+        let own = outputs
+            .iter()
+            .position(|o| {
+                matches!(o,
+                EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t))
+                    if t.view == 1 && t.sender == 2)
+            })
+            .expect("own Timeout(1) published after the view moved");
+        let new_view = outputs
+            .iter()
+            .position(|o| {
+                matches!(
+                    o,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::NewView(_))
+                )
+            })
+            .expect("NewView for view 2");
+        assert!(own < new_view, "the Timeout leaves before the NewView");
     }
 }

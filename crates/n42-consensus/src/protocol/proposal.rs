@@ -625,7 +625,8 @@ impl ConsensusEngine {
                 view,
                 last_voted = self.round_state.last_voted_view(),
                 timeout_view = self.round_state.last_timeout_view(),
-                "suppressed vote (already voted or timed out in this view, E7a)"
+                catching_up = self.round_state.votes_suspended(),
+                "suppressed vote (already voted, timed out (E7a), or in catch-up (AM42))"
             );
             return Ok(());
         }
@@ -806,7 +807,7 @@ impl ConsensusEngine {
     ///
     /// A genesis justify (no block) and an unknown parent pass, as they do in
     /// gov5: the rule refuses what it can see, and never a vote it cannot judge.
-    fn extends_justify(&self, block_hash: B256) -> bool {
+    pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };

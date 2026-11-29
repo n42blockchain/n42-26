@@ -52,7 +52,7 @@ pub use protocol::quorum::{
 pub use protocol::state_machine::{AuthenticatedConsensusMessage, FUTURE_VIEW_WINDOW};
 pub use protocol::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EquivocationKind, EquivocationProof,
-    SignedMessage, ViewTiming,
+    RejoinEntry, SignedMessage, ViewTiming,
 };
 pub use receipt::{gov5_native_receipt_rlp, gov5_native_receipts_root};
 pub use validator::{

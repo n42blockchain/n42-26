@@ -7,6 +7,7 @@ pub mod frame_ref;
 pub use execution_bridge::{compact_block_enabled, shared_execution_enabled};
 mod range_import;
 mod range_sync;
+mod rejoin;
 mod state_mgmt;
 mod view_jump_throttle;
 
@@ -1270,6 +1271,8 @@ pub struct ConsensusService {
     /// Range catch-up client over gov5 bodies-by-range (`range_sync.rs`).
     /// Idle unless an authenticated block reveals a gap above its threshold.
     range_catchup: crate::range_catchup::RangeCatchup,
+    /// AM42 catch-up and entry bookkeeping.
+    am42: rejoin::Am42Tracker,
     /// Range replies decoded off the loop (`spawn_blocking`), back in order
     /// of completion. Polled only while the client is active.
     range_decoded: range_sync::RangeDecodeLane,
@@ -3651,6 +3654,11 @@ impl ConsensusService {
         net_event_rx: mpsc::Receiver<NetworkEvent>,
         output_rx: mpsc::Receiver<EngineOutput>,
     ) -> Self {
+        // AM42 item 1: an engine restored from a stored view announces itself.
+        let am42 = rejoin::Am42Tracker {
+            start_entry_pending: engine.proposal_floor() > 0,
+            ..Default::default()
+        };
         // Tests use this constructor; create a dummy consensus channel.
         let (block_ready_tx, block_ready_rx) = mpsc::channel(256);
         let (leader_payload_tx, leader_payload_rx) = mpsc::channel(64);
@@ -3678,6 +3686,7 @@ impl ConsensusService {
             h2_v4_catchup_active: false,
             persisted_canonical_suffix: HashMap::new(),
             replayed_side_blocks: HashMap::new(),
+            am42,
             range_catchup: crate::range_catchup::RangeCatchup::new(
                 crate::range_catchup::RangeCatchupConfig::default(),
                 range_sync::range_anchor_mode(),
@@ -3908,6 +3917,11 @@ impl ConsensusService {
         head_block_number: u64,
         fee_recipient: Address,
     ) -> Self {
+        // AM42 item 1: an engine restored from a stored view announces itself.
+        let am42 = rejoin::Am42Tracker {
+            start_entry_pending: engine.proposal_floor() > 0,
+            ..Default::default()
+        };
         let (block_ready_tx, block_ready_rx) = mpsc::channel(256);
         let (leader_payload_tx, leader_payload_rx) = mpsc::channel(64);
         let (import_done_tx, import_done_rx) = mpsc::channel(256);
@@ -3966,6 +3980,7 @@ impl ConsensusService {
             h2_v4_catchup_active: false,
             persisted_canonical_suffix: HashMap::new(),
             replayed_side_blocks: HashMap::new(),
+            am42,
             range_catchup: crate::range_catchup::RangeCatchup::new(
                 crate::range_catchup::RangeCatchupConfig::default(),
                 range_sync::range_anchor_mode(),
@@ -4556,6 +4571,9 @@ impl ConsensusService {
                 self.idle_halted().await;
                 break;
             }
+            // AM42: catch-up suspends votes; leaving it (or starting with a
+            // stored view) runs the item-1 entry.
+            self.track_am42().await;
             // Bind this Sleep to the view/deadline from which it was created. The
             // event loop recreates and drops the timer after every selected branch;
             // the checks in the timeout branch are defense-in-depth against a stale
@@ -12701,4 +12719,9 @@ mod tests {
 
     /// E7a: the journalled timeout view survives a restart.
     mod e7a_timeout_vote_log;
+
+    use super::rejoin::AM42_MIN_CATCHUP_EPISODE;
+
+    /// AM42: catch-up exit, start entry, leader behind.
+    mod am42_rejoin;
 }
