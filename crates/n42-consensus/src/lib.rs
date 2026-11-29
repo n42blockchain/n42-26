@@ -52,7 +52,7 @@ pub use protocol::quorum::{
 pub use protocol::state_machine::{AuthenticatedConsensusMessage, FUTURE_VIEW_WINDOW};
 pub use protocol::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EquivocationKind, EquivocationProof,
-    SignedMessage, ViewTiming,
+    RejoinEntry, SignedMessage, ViewTiming,
 };
 pub use receipt::{gov5_native_receipt_rlp, gov5_native_receipts_root};
 pub use validator::{
@@ -61,5 +61,5 @@ pub use validator::{
     ResolvedLeaderSchedule, ValidatorSet, install_leader_schedule, leader_index, leader_schedule,
     leader_tenure, view_after_tc,
 };
-pub use vote_log::{BlockDurability, NoopVoteLog, VoteLogWriter};
+pub use vote_log::{BlockDurability, NoopVoteLog, VOTE_FLOOR_UNKNOWN, VoteLogWriter};
 pub use vote_rules::VoteRules;

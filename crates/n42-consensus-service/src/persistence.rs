@@ -424,40 +424,190 @@ pub fn load_consensus_state(path: &Path) -> io::Result<Option<ConsensusSnapshot>
 
 // ── Vote log: durable last-voted-view storage ───────────────────────────────
 //
-// Fixed-size file containing two u64 LE records: highest R1 vote view at
-// offset 0 and highest R2 CommitVote view at offset 8. Each field is
-// overwritten in place + fsync'd before its signature is produced.
+// Fixed-size file of u64 LE records: highest R1 vote view at offset 0,
+// highest R2 CommitVote view at offset 8, (E7a) highest view a Timeout was
+// sent in at offset 16, and (AM43) the vote floor at offset 24
+// (`VOTE_FLOOR_UNKNOWN` when it started without a floor source). Each field is overwritten in
+// place + fsync'd before its signature is produced. Older 8-, 16- and 24-byte
+// files still load; missing fields read as 0 ("no timeout", "no floor").
 
 const VOTE_LOG_FIELD_BYTES: u64 = 8;
-const VOTE_LOG_BYTES: u64 = 16;
+const VOTE_LOG_V2_BYTES: u64 = 16;
+const VOTE_LOG_V3_BYTES: u64 = 24;
+const VOTE_LOG_TIMEOUT_OFFSET: u64 = 16;
+const VOTE_LOG_FLOOR_OFFSET: u64 = 24;
+const VOTE_LOG_BYTES: u64 = 32;
 
-/// Reads the persisted `(last_r1_view, last_r2_view)`. A missing file means no
-/// votes. The legacy 8-byte R1-only format conservatively treats the same view
-/// as already R2-voted; this may suppress one vote after upgrade but cannot
-/// enable a double signature.
-pub fn load_last_vote_views(path: &Path) -> io::Result<(u64, u64)> {
+/// Every watermark the vote log holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VoteLogRecord {
+    /// Highest view a Round-1 vote was signed in.
+    pub last_voted_view: u64,
+    /// Highest view a CommitVote was signed in.
+    pub last_commit_voted_view: u64,
+    /// Highest view a Timeout was signed in (E7a); 0 for files written
+    /// before the field existed.
+    pub last_timeout_view: u64,
+    /// AM43 vote floor; [`n42_consensus::VOTE_FLOOR_UNKNOWN`] when the node
+    /// started without its journal and without a floor source (it abstains),
+    /// 0 for files written before the field existed.
+    pub vote_floor: u64,
+}
+
+impl VoteLogRecord {
+    /// No vote, timeout or floor recorded: the all-zero file this client
+    /// creates on a fresh start (AM43 rule 5 counts it as "no journal").
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Reads every persisted watermark. A missing file means no votes and no
+/// timeout. The legacy 8-byte R1-only format conservatively treats the same
+/// view as already R2-voted; this may suppress one vote after upgrade but
+/// cannot enable a double signature. Fields a shorter file lacks load as 0.
+pub fn load_vote_log(path: &Path) -> io::Result<VoteLogRecord> {
     match std::fs::File::open(path) {
         Ok(mut f) => {
             let len = f.metadata()?.len();
-            if len != VOTE_LOG_FIELD_BYTES && len != VOTE_LOG_BYTES {
+            if ![
+                VOTE_LOG_FIELD_BYTES,
+                VOTE_LOG_V2_BYTES,
+                VOTE_LOG_V3_BYTES,
+                VOTE_LOG_BYTES,
+            ]
+            .contains(&len)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("invalid vote log length {len}; expected 8 or 16 bytes"),
+                    format!("invalid vote log length {len}; expected 8, 16, 24 or 32 bytes"),
                 ));
             }
-            let mut prepare = [0u8; 8];
-            f.read_exact(&mut prepare)?;
-            let prepare_view = u64::from_le_bytes(prepare);
-            if len == VOTE_LOG_FIELD_BYTES {
-                return Ok((prepare_view, prepare_view));
+            let mut fields = [0u64; 4];
+            for field in fields
+                .iter_mut()
+                .take((len / VOTE_LOG_FIELD_BYTES) as usize)
+            {
+                let mut bytes = [0u8; 8];
+                f.read_exact(&mut bytes)?;
+                *field = u64::from_le_bytes(bytes);
             }
-            let mut commit = [0u8; 8];
-            f.read_exact(&mut commit)?;
-            Ok((prepare_view, u64::from_le_bytes(commit)))
+            if len == VOTE_LOG_FIELD_BYTES {
+                fields[1] = fields[0];
+            }
+            Ok(VoteLogRecord {
+                last_voted_view: fields[0],
+                last_commit_voted_view: fields[1],
+                last_timeout_view: fields[2],
+                vote_floor: fields[3],
+            })
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((0, 0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(VoteLogRecord::default()),
         Err(e) => Err(e),
     }
+}
+
+/// AM43: what the consensus journal holds at start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalState {
+    /// No journal: the vote log is absent, empty, or all zero as this client
+    /// creates it, and no durable lock exists. The operator floor applies, or
+    /// the node abstains (AM43 interim rule).
+    Missing,
+    /// A readable journal with these watermarks.
+    Present(VoteLogRecord),
+}
+
+/// AM43 rule 5: classifies the journal beside `vote_log_path` before the
+/// vote log is opened (opening creates it). An unreadable or wrongly sized
+/// vote log, a damaged durable lock, or a durable lock without any vote
+/// record is refused rather than treated as missing.
+pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
+    let empty_file = std::fs::metadata(vote_log_path).is_ok_and(|meta| meta.len() == 0);
+    let record = if empty_file {
+        VoteLogRecord::default()
+    } else {
+        load_vote_log(vote_log_path)?
+    };
+    let lock = load_durable_lock(vote_log_path)?;
+    if !record.is_empty() {
+        return Ok(JournalState::Present(record));
+    }
+    if lock.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "durable lock {} exists but the vote log {} records nothing; the consensus journal is partial (AM43)",
+                durable_lock_path(vote_log_path).display(),
+                vote_log_path.display()
+            ),
+        ));
+    }
+    Ok(JournalState::Missing)
+}
+
+/// AM43 rule 7: the operator floor knob. The name is shared with the test
+/// harnesses; keep it exactly.
+pub const VOTE_FLOOR_ENV: &str = "N42_CONSENSUS_VOTE_FLOOR";
+
+/// Reads [`VOTE_FLOOR_ENV`]. Unset or empty is `None`; anything but a view
+/// number is an error (a typo must not silently drop the floor).
+pub fn operator_vote_floor_from_env() -> io::Result<Option<u64>> {
+    match std::env::var(VOTE_FLOOR_ENV) {
+        Ok(value) if value.trim().is_empty() => Ok(None),
+        Ok(value) => value.trim().parse::<u64>().map(Some).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{VOTE_FLOOR_ENV}={value:?} is not a view number: {e}"),
+            )
+        }),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())),
+    }
+}
+
+/// AM43: how a start sets the vote floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteFloorPlan {
+    /// No floor beyond the journal's vote clocks.
+    None,
+    /// This floor; journal it before consensus starts.
+    Floor(u64),
+    /// AM43 interim: no floor source. Journal
+    /// [`n42_consensus::VOTE_FLOOR_UNKNOWN`] and abstain: Timeouts only,
+    /// no vote and no proposal.
+    Abstain,
+}
+
+/// AM43 (interim rule, until W0 comes from the nonce-signed status
+/// extension). The operator floor is the only floor source for a missing
+/// journal; it is raised by a floor the journal already holds, never
+/// lowered. Without it a missing journal abstains when `abstain_path`
+/// (a Profile-1 validator in a set with other members), and a journal that
+/// recorded an abstaining start abstains again.
+pub fn plan_vote_floor(
+    journal: JournalState,
+    operator_floor: Option<u64>,
+    abstain_path: bool,
+) -> VoteFloorPlan {
+    let stored = match journal {
+        JournalState::Present(record) => record.vote_floor,
+        JournalState::Missing => 0,
+    };
+    let unknown = stored == n42_consensus::VOTE_FLOOR_UNKNOWN;
+    match operator_floor {
+        Some(floor) if unknown => VoteFloorPlan::Floor(floor),
+        Some(floor) => VoteFloorPlan::Floor(floor.max(stored)),
+        None if unknown => VoteFloorPlan::Abstain,
+        None if journal == JournalState::Missing && abstain_path => VoteFloorPlan::Abstain,
+        None if stored > 0 => VoteFloorPlan::Floor(stored),
+        None => VoteFloorPlan::None,
+    }
+}
+
+/// Reads the persisted `(last_r1_view, last_r2_view)`. See [`load_vote_log`].
+pub fn load_last_vote_views(path: &Path) -> io::Result<(u64, u64)> {
+    load_vote_log(path).map(|r| (r.last_voted_view, r.last_commit_voted_view))
 }
 
 /// Backwards-compatible R1-only accessor used by existing diagnostics/tests.
@@ -511,7 +661,7 @@ pub fn higher_lock(
     }
 }
 
-/// Persistent file-backed vote log. Always 16 bytes; fields are overwritten in place.
+/// Persistent file-backed vote log. Always 32 bytes; fields are overwritten in place.
 pub struct FileVoteLog {
     path: PathBuf,
     file: Mutex<File>,
@@ -531,9 +681,10 @@ impl std::fmt::Debug for FileVoteLog {
 
 impl FileVoteLog {
     /// Opens (creating if needed) the vote-log file at `path`. Initializes a
-    /// new file to 16 zero bytes and conservatively migrates the legacy 8-byte
-    /// R1-only format. Performs one fsync so initialization/migration is
-    /// durable before consensus starts.
+    /// new file to 32 zero bytes, conservatively migrates the legacy 8-byte
+    /// R1-only format and extends the 16- and 24-byte formats with zero
+    /// timeout (E7a) and floor (AM43) fields. Performs one fsync so
+    /// initialization/migration is durable before consensus starts.
     pub fn open(path: PathBuf) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -557,13 +708,21 @@ impl FileVoteLog {
                 // have reached R2 before the old process crashed.
                 file.seek(SeekFrom::Start(VOTE_LOG_FIELD_BYTES))?;
                 file.write_all(&prepare)?;
+                file.write_all(&[0u8; (VOTE_LOG_BYTES - VOTE_LOG_V2_BYTES) as usize])?;
+                file.sync_all()?;
+            }
+            len @ (VOTE_LOG_V2_BYTES | VOTE_LOG_V3_BYTES) => {
+                // A file from before the timeout (E7a) or floor (AM43) field
+                // records neither; append the zero fields.
+                file.seek(SeekFrom::Start(len))?;
+                file.write_all(&vec![0u8; (VOTE_LOG_BYTES - len) as usize])?;
                 file.sync_all()?;
             }
             VOTE_LOG_BYTES => {}
             len => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("invalid vote log length {len}; expected 0, 8, or 16 bytes"),
+                    format!("invalid vote log length {len}; expected 0, 8, 16, 24 or 32 bytes"),
                 ));
             }
         }
@@ -587,7 +746,7 @@ impl FileVoteLog {
         self
     }
 
-    fn record_at(&self, offset: u64, view: u64) -> ConsensusResult<()> {
+    fn record_at(&self, offset: u64, view: u64, abort_point: &str) -> ConsensusResult<()> {
         let mut guard = self
             .file
             .lock()
@@ -595,14 +754,14 @@ impl FileVoteLog {
         guard.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
         guard.write_all(&view.to_le_bytes()).map_err(map_io_err)?;
         guard.sync_data().map_err(map_io_err)?;
-        crate::qualification_abort_at("vote_persisted");
+        crate::qualification_abort_at(abort_point);
         Ok(())
     }
 }
 
 impl VoteLogWriter for FileVoteLog {
     fn record_vote(&self, view: u64) -> ConsensusResult<()> {
-        self.record_at(0, view)
+        self.record_at(0, view, "vote_persisted")
     }
 
     fn ensure_block_durable(
@@ -643,7 +802,16 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_commit_vote(&self, view: u64) -> ConsensusResult<()> {
-        self.record_at(VOTE_LOG_FIELD_BYTES, view)
+        self.record_at(VOTE_LOG_FIELD_BYTES, view, "vote_persisted")
+    }
+
+    fn record_timeout(&self, view: u64) -> ConsensusResult<()> {
+        // A separate abort point: the vote kill tools keep matching votes only.
+        self.record_at(VOTE_LOG_TIMEOUT_OFFSET, view, "timeout_persisted")
+    }
+
+    fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {
+        self.record_at(VOTE_LOG_FLOOR_OFFSET, view, "vote_floor_persisted")
     }
 
     fn record_lock(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {
@@ -795,9 +963,192 @@ mod tests {
     }
 
     #[test]
+    fn vote_log_records_timeout_view_e7a() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        {
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            log.record_vote(5).unwrap();
+            log.record_commit_vote(5).unwrap();
+            log.record_timeout(6).unwrap();
+        }
+        let record = load_vote_log(&path).unwrap();
+        assert_eq!(
+            record,
+            VoteLogRecord {
+                last_voted_view: 5,
+                last_commit_voted_view: 5,
+                last_timeout_view: 6,
+                vote_floor: 0,
+            }
+        );
+        // The R1/R2 accessor is unchanged by the new field.
+        assert_eq!(load_last_vote_views(&path).unwrap(), (5, 5));
+    }
+
+    #[test]
+    fn vote_log_without_timeout_field_loads_as_no_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let mut v2 = 9u64.to_le_bytes().to_vec();
+        v2.extend_from_slice(&8u64.to_le_bytes());
+        std::fs::write(&path, &v2).unwrap();
+
+        let expected = VoteLogRecord {
+            last_voted_view: 9,
+            last_commit_voted_view: 8,
+            last_timeout_view: 0,
+            vote_floor: 0,
+        };
+        assert_eq!(load_vote_log(&path).unwrap(), expected);
+        // Opening extends the 16-byte file with a zero timeout field.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), VOTE_LOG_BYTES);
+        assert_eq!(load_vote_log(&path).unwrap(), expected);
+        log.record_timeout(10).unwrap();
+        drop(log);
+        assert_eq!(load_vote_log(&path).unwrap().last_timeout_view, 10);
+        assert_eq!(load_last_vote_views(&path).unwrap(), (9, 8));
+
+        // The legacy 8-byte file has no timeout either.
+        let legacy = dir.path().join("legacy.bin");
+        std::fs::write(&legacy, 4u64.to_le_bytes()).unwrap();
+        assert_eq!(load_vote_log(&legacy).unwrap().last_timeout_view, 0);
+        let _ = FileVoteLog::open(legacy.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&legacy).unwrap().len(), VOTE_LOG_BYTES);
+        assert_eq!(
+            load_vote_log(&legacy).unwrap(),
+            VoteLogRecord {
+                last_voted_view: 4,
+                last_commit_voted_view: 4,
+                last_timeout_view: 0,
+                vote_floor: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn am43_plan_vote_floor_interim_rule() {
+        use n42_consensus::VOTE_FLOOR_UNKNOWN;
+        let present = |floor| {
+            JournalState::Present(VoteLogRecord {
+                last_voted_view: 9,
+                last_commit_voted_view: 9,
+                last_timeout_view: 0,
+                vote_floor: floor,
+            })
+        };
+        let missing = JournalState::Missing;
+        // No journal and no knob: abstain on Profile 1, nothing elsewhere.
+        assert_eq!(plan_vote_floor(missing, None, true), VoteFloorPlan::Abstain);
+        assert_eq!(plan_vote_floor(missing, None, false), VoteFloorPlan::None);
+        // The knob is the floor, 0 included.
+        assert_eq!(
+            plan_vote_floor(missing, Some(0), true),
+            VoteFloorPlan::Floor(0)
+        );
+        assert_eq!(
+            plan_vote_floor(missing, Some(12), true),
+            VoteFloorPlan::Floor(12)
+        );
+        // ...and never lowers a journal's floor; a higher knob raises it.
+        assert_eq!(
+            plan_vote_floor(present(20), Some(12), true),
+            VoteFloorPlan::Floor(20)
+        );
+        assert_eq!(
+            plan_vote_floor(present(20), Some(30), true),
+            VoteFloorPlan::Floor(30)
+        );
+        // A journal that recorded an abstaining start abstains again, unless
+        // the knob is set now.
+        assert_eq!(
+            plan_vote_floor(present(VOTE_FLOOR_UNKNOWN), None, false),
+            VoteFloorPlan::Abstain
+        );
+        assert_eq!(
+            plan_vote_floor(present(VOTE_FLOOR_UNKNOWN), Some(5), true),
+            VoteFloorPlan::Floor(5)
+        );
+        // A journal: its floor, or nothing beyond the vote clocks.
+        assert_eq!(
+            plan_vote_floor(present(7), None, true),
+            VoteFloorPlan::Floor(7)
+        );
+        assert_eq!(plan_vote_floor(present(0), None, true), VoteFloorPlan::None);
+    }
+
+    #[test]
+    fn am43_classify_journal_refuses_damaged_or_partial_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        // Absent.
+        assert_eq!(classify_journal(&path).unwrap(), JournalState::Missing);
+        // Empty file, and the all-zero file this client creates.
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(classify_journal(&path).unwrap(), JournalState::Missing);
+        drop(FileVoteLog::open(path.clone()).unwrap());
+        assert_eq!(classify_journal(&path).unwrap(), JournalState::Missing);
+        // A record makes it present.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_timeout(3).unwrap();
+        drop(log);
+        assert!(matches!(
+            classify_journal(&path).unwrap(),
+            JournalState::Present(VoteLogRecord {
+                last_timeout_view: 3,
+                ..
+            })
+        ));
+        // Truncated vote log.
+        std::fs::write(&path, [1u8; 12]).unwrap();
+        assert!(classify_journal(&path).is_err());
+        // A durable lock without any vote record is partial.
+        std::fs::remove_file(&path).unwrap();
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_lock(&lock_at(4)).unwrap();
+        drop(log);
+        assert!(classify_journal(&path).is_err());
+        // A damaged lock.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote(4).unwrap();
+        drop(log);
+        assert!(classify_journal(&path).is_ok());
+        std::fs::write(durable_lock_path(&path), b"N42junk").unwrap();
+        assert!(classify_journal(&path).is_err());
+    }
+
+    #[test]
+    fn am43_vote_floor_field_round_trips_and_older_files_load_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let mut v3 = Vec::new();
+        for field in [5u64, 5, 6] {
+            v3.extend_from_slice(&field.to_le_bytes());
+        }
+        std::fs::write(&path, &v3).unwrap();
+        assert_eq!(load_vote_log(&path).unwrap().vote_floor, 0);
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), VOTE_LOG_BYTES);
+        log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+            .unwrap();
+        log.record_vote_floor(9).unwrap();
+        drop(log);
+        assert_eq!(
+            load_vote_log(&path).unwrap(),
+            VoteLogRecord {
+                last_voted_view: 5,
+                last_commit_voted_view: 5,
+                last_timeout_view: 6,
+                vote_floor: 9,
+            }
+        );
+    }
+
+    #[test]
     fn vote_log_rejects_corrupt_lengths() {
         let dir = tempfile::tempdir().unwrap();
-        for len in [1usize, 7, 9, 15, 17] {
+        for len in [1usize, 7, 9, 15, 17, 23, 25, 31, 33, 40] {
             let path = dir.path().join(format!("vote_log_{len}.bin"));
             std::fs::write(&path, vec![0u8; len]).unwrap();
             assert!(load_last_vote_views(&path).is_err());

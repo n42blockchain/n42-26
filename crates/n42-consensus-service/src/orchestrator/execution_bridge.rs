@@ -304,6 +304,10 @@ impl ConsensusService {
             } else {
                 info!(target: "n42::cl::exec_bridge", view = self.engine.current_view(),
                     "leader build skipped: this member cannot seal a gov5 block; the view will time out");
+                // AM42 item 4: time the view out now instead of going silent.
+                if self.engine.is_current_leader() {
+                    self.am42_leader_behind(self.engine.current_view(), "cannot seal a block");
+                }
             }
             self.next_build_at = None;
             self.next_slot_timestamp = None;

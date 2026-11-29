@@ -226,6 +226,7 @@ Logs are split into separate files by phase for easy maintenance:
 Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-workspace-coverage-20260923.md) — Rust workspace source-line coverage 73.0631%, 13 new behavior tests, reproducible 70% gate; seven socket-permission failures remain in the sandbox.
 
 - [devlog-204-rpc-gzip-request-bodies-20261129](docs/devlog-204-rpc-gzip-request-bodies-20261129.md) — RPC accepts gzip/deflate request bodies by default (Blockscout v12); verify script gains a gzip case.
+- [devlog-209-no-vote-after-timeout-20261129](docs/devlog-209-no-vote-after-timeout-20261129.md) — E7a: no Round-1 vote or CommitVote in a view after this node's Timeout; timeout view journalled in the vote log before broadcast and restored on restart. Part 2: AM42 rejoin entry (catch-up suspends votes; base timer, standing-proposal vote, Timeout only without a vote; behind leader times out at once) and the AM43 interim floor (operator floor or abstain; 32-byte vote log).
 - [devlog-208-explorer-rpc-perf-20261129](docs/devlog-208-explorer-rpc-perf-20261129.md) — Blockscout indexing: per-block trace cache for debug_trace* (trace-tx 30x, byte-bounded by N42_TRACE_BLOCK_CACHE_MB, default 512) and concurrent JSON-RPC batches (default 16); byte-identical answers.
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.

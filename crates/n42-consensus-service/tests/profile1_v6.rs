@@ -1306,6 +1306,14 @@ fn am35_commit_vote_waits_for_the_block_journal_after_the_execution() {
             self.events.lock().unwrap().push(format!("commit:{view}"));
             Ok(())
         }
+        fn record_timeout(&self, view: u64) -> n42_consensus::error::ConsensusResult<()> {
+            self.events.lock().unwrap().push(format!("timeout:{view}"));
+            Ok(())
+        }
+        fn record_vote_floor(&self, view: u64) -> n42_consensus::error::ConsensusResult<()> {
+            self.events.lock().unwrap().push(format!("floor:{view}"));
+            Ok(())
+        }
         fn record_lock(&self, qc: &QuorumCertificate) -> n42_consensus::error::ConsensusResult<()> {
             self.events.lock().unwrap().push(format!("lock:{}", qc.view));
             Ok(())

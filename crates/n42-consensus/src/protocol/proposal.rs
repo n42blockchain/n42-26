@@ -153,6 +153,27 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // AM43: no proposal while abstaining (journal missing, no floor
+        // source), and none at or below the vote floor (the node could not
+        // self-vote there either).
+        if self.round_state.abstaining() || view <= self.round_state.vote_floor() {
+            self.log_abstaining();
+            tracing::debug!(target: "n42::cl::proposal", view, floor = self.round_state.vote_floor(),
+                abstaining = self.round_state.abstaining(), %block_hash,
+                "not proposing: abstaining or at or below the AM43 vote floor");
+            return Ok(());
+        }
+
+        // E7a: after its Timeout(view) the leader casts no vote in `view`, so
+        // it cannot self-vote on a proposal there. Do not sign one either
+        // (this also covers a restart whose journalled timeout view is above
+        // the snapshot's proposal floor).
+        if self.round_state.timed_out_in(view) {
+            tracing::warn!(target: "n42::cl::proposal", view, timeout_view = self.round_state.last_timeout_view(), %block_hash,
+                "not proposing in a view this node sent a Timeout in (E7a)");
+            return Ok(());
+        }
+
         if self.round_state.phase() != Phase::WaitingForProposal {
             tracing::debug!(target: "n42::cl::proposal", view, phase = ?self.round_state.phase(), "not in proposal phase");
             return Ok(());
@@ -245,7 +266,8 @@ impl ConsensusEngine {
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
-                "leader already voted in this view; aborting proposal"
+                timeout_view = self.round_state.last_timeout_view(),
+                "leader already voted or timed out in this view; aborting proposal"
             );
             return Ok(());
         }
@@ -549,7 +571,8 @@ impl ConsensusEngine {
         if !self.round_state.may_commit_vote_in(view) {
             tracing::warn!(target: "n42::cl::proposal", view,
                 last_commit_voted = self.round_state.last_commit_voted_view(),
-                "suppressed duplicate commit vote (already commit-voted in this view)");
+                timeout_view = self.round_state.last_timeout_view(),
+                "suppressed commit vote (already commit-voted or timed out in this view, E7a)");
             return Ok(());
         }
         // AM35: the block (and its unpersisted ancestors) is durable here
@@ -608,11 +631,15 @@ impl ConsensusEngine {
             return Ok(());
         }
         if !self.round_state.may_vote_in(view) {
+            self.log_abstaining();
             tracing::warn!(
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
-                "suppressed duplicate vote (already voted in this view)"
+                timeout_view = self.round_state.last_timeout_view(),
+                vote_floor = self.round_state.vote_floor(),
+                catching_up = self.round_state.votes_suspended(),
+                "suppressed vote (already voted, timed out (E7a), in catch-up (AM42) or under the vote floor (AM43))"
             );
             return Ok(());
         }
@@ -793,7 +820,7 @@ impl ConsensusEngine {
     ///
     /// A genesis justify (no block) and an unknown parent pass, as they do in
     /// gov5: the rule refuses what it can see, and never a vote it cannot judge.
-    fn extends_justify(&self, block_hash: B256) -> bool {
+    pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };
