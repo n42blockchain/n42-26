@@ -1447,3 +1447,19 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
   检查；1.5 s 网格的旧测试改为 AM27a 语义，新增 250 ms 同秒导入测试。Profile 1 主网值 8000
   不受影响（整秒路径不变）。
 - 后续：用修复后的二进制跑 CU1 基线，再做追块性能（n42-58 的请求）。
+
+## 追块跨 epoch 边界后无法投票、尾部锚定 5 s/块（2026-11-29，CU1）
+
+CU1 基线腿（77423f2 + B4 修复）：主体 1..10656 用 129.4 s（82.4 blk/s，约 96k tx/s）；
+尾部 10657..10799 用 712 s；live 阶段 joiner 一票未投。
+
+- 跨 epoch：range catch-up 只导入已提交块，不推进共识视图，`EpochManager` 停在 epoch 0。CU1 的
+  epochLength 为 10800，live 链已在 epoch 1，第一个 live QC 就报 "validator set unavailable for
+  certificate view"，引擎无法前进，节点再也不投票。Profile 1 上任何跨过 epoch 边界（约一天）的回归成员都会遇到。
+  修复：把 `advance_to_view` 里逐个跨边界的循环提成 `advance_epochs_through_view`，新增
+  `ConsensusEngine::advance_epochs_for_committed_view`（只推进 epoch，不改视图），在
+  `finish_h2_v4_catchup_block` 对每个导入块调用。按 A18 epoch 只由视图区间决定，已提交块证明其 epoch 已开始；
+  AM40 下集合不变，走 carry-forward。测试：catch-up 跨两个边界后 live QC 可解析、视图不动、live 路径不重复跨越。
+- 尾部锚定：未锚定尾部逐块请求 `commit_qc/1`，`TAIL_ANCHOR_INTERVAL`（5 s）本意是给未答复的请求做重试间隔，
+  却也卡住了已答复后的下一次请求：143 块 × 5 s。修复：`note_commit_qc_anchor` 收到合格答复后清除间隔。
+- 未改：每 32 块一次 FCU、发送者预热池、QC 懒验证都已存在；主体速率接近 n42-rs（98.4 blk/s）。

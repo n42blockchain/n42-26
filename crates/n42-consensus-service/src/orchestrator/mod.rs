@@ -2448,6 +2448,12 @@ impl ConsensusService {
             native_header_rlp: None,
         };
         self.complete_deferred_finalization(&imported).await;
+        // Live consensus crosses epoch boundaries as its view advances; a node
+        // catching up by import does not move its view, so cross them here or
+        // the first live QC past a boundary names an unresolvable epoch.
+        if let Err(error) = self.engine.advance_epochs_for_committed_view(view) {
+            error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not advance epochs for an imported catch-up block");
+        }
         if let Err(error) = self.engine.process_event(
             n42_consensus::ConsensusEvent::BlockImportedWithParent {
                 block_hash,

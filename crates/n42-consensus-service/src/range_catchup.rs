@@ -697,6 +697,11 @@ impl RangeCatchup {
             self.record_link(hash, parent, number);
         }
         self.note_strict_anchor(anchor.qc.block_hash);
+        // The interval spaces retries of an unanswered request; an answer
+        // frees the next one at once. Without this a tail of N blocks, each
+        // anchored by its own reply, took N x TAIL_ANCHOR_INTERVAL (CU1: 143
+        // blocks, 712 s, every reply in ~2 ms).
+        self.last_tail_anchor_request = None;
     }
 
     /// The caller executed a released block (with or without moving its
@@ -2234,6 +2239,26 @@ mod tests {
             client.tail_anchor_request(later + TAIL_ANCHOR_INTERVAL),
             None
         );
+    }
+
+    /// A verified `commit_qc/1` answer frees the next tail-anchor request at
+    /// once; the interval only spaces retries of unanswered requests.
+    #[test]
+    fn an_answered_tail_anchor_request_is_not_spaced() {
+        let source = PeerId::random();
+        let (mut client, now) = active(AnchorMode::Enforce, &[source], 40);
+        let blocks = chain(1, GENESIS, 16, 1);
+        expect(&mut client, source, 1, 16, now);
+        let mut calls = 0;
+        client.on_reply(source, 1, reply(&blocks), now, &mut verifier(&mut calls));
+        assert!(client.tail_anchor_request(now).is_some());
+        assert_eq!(client.tail_anchor_request(now), None, "unanswered: spaced");
+        client.note_commit_qc_anchor(&n42_network::CommitQcAnchor {
+            qc: qc(1, blocks[0].hash, 1),
+            qc_block: Some((1, blocks[0].hash)),
+            chain: vec![(1, blocks[0].hash)],
+        });
+        assert!(client.last_tail_anchor_request.is_none(), "answered: next request free");
     }
 
     /// gov5's `commit_qc/1` golden vectors (sync standard 5.2), checked as a
