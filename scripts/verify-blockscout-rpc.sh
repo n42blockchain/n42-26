@@ -66,6 +66,27 @@ check_rpc() {
     fi
 }
 
+check_gzip_request() {
+    # Blockscout v12 sends gzip-compressed JSON-RPC request bodies
+    # (Content-Encoding: gzip); the node must decode them.
+    local payload='{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
+    local response
+    response=$(printf '%s' "${payload}" | gzip -c | curl -sf -X POST \
+        -H 'Content-Type: application/json' -H 'Content-Encoding: gzip' \
+        --max-time 5 --data-binary @- "${RPC_URL}" 2>/dev/null) || {
+        echo -e "  ${RED}FAIL${NC} gzip request body (eth_blockNumber) - request refused (start the node with --http.decompression gzip)"
+        FAIL=$((FAIL + 1))
+        return
+    }
+    if echo "$response" | grep -q '"result"'; then
+        echo -e "  ${GREEN}PASS${NC} gzip request body (eth_blockNumber) - decoded"
+        PASS=$((PASS + 1))
+    else
+        echo -e "  ${RED}FAIL${NC} gzip request body (eth_blockNumber) - ${response}"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
 echo "============================================"
 echo " N42 Blockscout RPC Compatibility Checker"
 echo "============================================"
@@ -84,6 +105,10 @@ check_rpc "Get logs"              "eth_getLogs"             "[{\"fromBlock\":\"0
 check_rpc "Get balance"           "eth_getBalance"          "[\"0x0000000000000000000000000000000000000000\",\"latest\"]"
 check_rpc "Get code"              "eth_getCode"             "[\"0x0000000000000000000000000000000000000000\",\"latest\"]"
 check_rpc "Gas price"             "eth_gasPrice"            "[]"
+echo ""
+
+echo "--- Request encoding (required by Blockscout v12) ---"
+check_gzip_request
 echo ""
 
 echo "--- Debug methods (required for Blockscout internal txs) ---"

@@ -1435,6 +1435,19 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
 - **改动**：`bin/n42-node/src/main.rs` 的警告条件加 `!profile1_node`，非 Profile-1 的 H2-v4 参与者行为不变。
 - **状态**：clippy `-D warnings` 通过。
 
+## AM27a 亚秒出块间隔的 B4 导入检查（2026-11-29）
+
+- 问题：CU1 追块基准（n42-rs 产出的 250 ms 出块链）上，n42-26 joiner 在第 2 块被 B4 拒绝
+  （"timestamp 1795868142 is not in a later slot than the parent's 1795868142"），追块停在 1。
+  250 ms 一个 slot，一秒内有四块，header 秒级时间戳相同是正常的。
+- 标准：AM27a（owner 2026-11-25）规定，I 为整秒时才检查网格与 `time >= parent.time + I/1000`；
+  I 非整秒时导入只检查 `time >= parent.time`（同秒允许）。n42-26 当时只去掉了启动拒绝，
+  `check_profile1_import_time` 仍按整秒规则检查，属于不符合标准。
+- 修改：`check_profile1_import_time` 在 `interval_ms % 1000 != 0` 时只做 `TimeBeforeParent`
+  检查；1.5 s 网格的旧测试改为 AM27a 语义，新增 250 ms 同秒导入测试。Profile 1 主网值 8000
+  不受影响（整秒路径不变）。
+- 后续：用修复后的二进制跑 CU1 基线，再做追块性能（n42-58 的请求）。
+
 ## gov5 V10b 跨客户端一致性向量：EIP-7708 边界情形（2026-11-29）
 
 - **覆盖范围**：gov5 V10b（`eip7708_edge_cases.json`，gov5 bc9c387b，按 main 861e50cb 生成）与 V10 同一链设置与格式，连续 5 个块：

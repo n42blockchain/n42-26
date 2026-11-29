@@ -87,8 +87,26 @@ pub fn gossipsub_config(
     genesis_hash: B256,
     max_block_bytes: u64,
 ) -> Result<gossipsub::Config, gossipsub::ConfigBuilderError> {
+    profile1_builder(genesis_hash, max_block_bytes).build()
+}
+
+/// [`gossipsub_config`] with a larger own size cap, for the oversized-frame
+/// test hook: this node may then publish a frame its peers refuse.
+#[cfg(feature = "test-hooks")]
+pub fn gossipsub_config_with_max_transmit(
+    genesis_hash: B256,
+    max_block_bytes: u64,
+    max_transmit: usize,
+) -> Result<gossipsub::Config, gossipsub::ConfigBuilderError> {
+    let mut builder = profile1_builder(genesis_hash, max_block_bytes);
+    builder.max_transmit_size(max_transmit);
+    builder.build()
+}
+
+fn profile1_builder(genesis_hash: B256, max_block_bytes: u64) -> gossipsub::ConfigBuilder {
     let max_block_bytes = usize::try_from(max_block_bytes).unwrap_or(usize::MAX / 2);
-    gossipsub::ConfigBuilder::default()
+    let mut builder = gossipsub::ConfigBuilder::default();
+    builder
         .mesh_n(D)
         .mesh_n_low(D_LO)
         .mesh_n_high(D_HI)
@@ -118,8 +136,8 @@ pub fn gossipsub_config(
         // AM36: forward only what the node reported Accept for
         // (`NetworkService::handle_gossipsub_message` reports every message).
         .validate_messages()
-        .message_id_fn(message_id_fn(genesis_hash))
-        .build()
+        .message_id_fn(message_id_fn(genesis_hash));
+    builder
 }
 
 /// The G2 topics a profile-1 node subscribes to (AM34 item 4): gov5's
