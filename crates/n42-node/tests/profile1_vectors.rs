@@ -1432,7 +1432,7 @@ fn v10_eip7708_transfer_logs_equal_gov5() {
 
 /// SHA-256 of the V11 files as gov5 published them.
 const V11_SHA256: [(&str, &str); 2] = [
-    ("V11/osaka_amsterdam.json", "585878b7d697e0b4434c9b425cc3f14d2ecc8738911930b7544fcbc6193039ee"),
+    ("V11/osaka_amsterdam.json", "7c82f7203ddac03531c6b6957406e83881cfc20d7991ac5e3a1f9a7ef6b4b111"),
     ("V11/README.md", "15e93e2b1ff4d5df15e7f3195876a5ee61afdad9d6e14f7c2a36c96572cfa4ef"),
 ];
 
@@ -1552,25 +1552,14 @@ struct V11Run {
     last: CacheDB<EmptyDB>,
 }
 
-/// Runs V11's blocks. `genesis_storage_in_tree`: whether the QMDB genesis
-/// tree holds the alloc's storage slots (this node's rule, A7). `false`
-/// models gov5's genesis tree, whose plain-state reader
-/// (`internal/genesis_qmdb.go` `readPlainStateForQMDB`) accepts storage keys
-/// of 54 or >= 60 bytes only and so skips gov5's own 52-byte
-/// `addr || slot` keys: the EVM state has the slots, the tree does not.
-fn run_v11(genesis_storage_in_tree: bool) -> V11Run {
+/// Runs V11's blocks on the genesis QMDB tree, alloc storage included (A7).
+fn run_v11() -> V11Run {
     let (vector, spec, config) = v11();
     let evm = N42EvmConfig::new(spec.clone());
     let mut differences = Vec::new();
     let mut pre_states = Vec::new();
 
-    let mut tree_genesis = spec.genesis.clone();
-    if !genesis_storage_in_tree {
-        for account in tree_genesis.alloc.values_mut() {
-            account.storage = None;
-        }
-    }
-    let mut tree = gov5_qmdb_genesis_tree(&tree_genesis).expect("the genesis tree");
+    let mut tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
     let genesis_root = B256::from(tree.root());
     if genesis_root != b256(&vector["genesisQmdbStateRoot"]) {
         differences.push(format!("genesis root ours {genesis_root} gov5 {}", vector["genesisQmdbStateRoot"]));
@@ -1699,7 +1688,6 @@ fn run_v11(genesis_storage_in_tree: bool) -> V11Run {
 /// The genesis header hash of the standard genesis plus V11's alloc
 /// additions equals the parent gov5's block 1 names.
 #[test]
-#[ignore = "gov5 finding: gov5's genesis QMDB root leaves out alloc storage (52-byte plain keys skipped by readPlainStateForQMDB); see v11_equal_gov5_with_gov5_genesis_tree"]
 fn v11_genesis_hash_equals_gov5() {
     let (vector, spec, _) = v11();
     assert_eq!(spec.genesis_hash(), b256(&vector["blocks"][0]["header"]["parentHash"]));
@@ -1710,22 +1698,11 @@ fn v11_genesis_hash_equals_gov5() {
 /// cumulative gas, receipt log list, checkable `expect` line, post-storage
 /// and post-state equal gov5's (and the EIPs').
 #[test]
-#[ignore = "gov5 finding: gov5's genesis QMDB root leaves out alloc storage (52-byte plain keys skipped by readPlainStateForQMDB), so every QMDB root differs; see v11_equal_gov5_with_gov5_genesis_tree"]
 fn v11_osaka_amsterdam_equal_gov5() {
     let (vector, _, _) = v11();
     assert_eq!(vector["blocks"].as_array().expect("blocks").len(), 10);
-    let differences = run_v11(true).differences;
+    let differences = run_v11().differences;
     assert!(differences.is_empty(), "V11:\n{}", differences.join("\n"));
-}
-
-/// V11 with the QMDB genesis tree built as gov5 builds it (no alloc
-/// storage leaves; the EVM state keeps the slots): then everything equals
-/// gov5, every QMDB root included. The only V11 difference is gov5's
-/// genesis tree, not execution.
-#[test]
-fn v11_equal_gov5_with_gov5_genesis_tree() {
-    let differences = run_v11(false).differences;
-    assert!(differences.is_empty(), "V11 (gov5 genesis tree):\n{}", differences.join("\n"));
 }
 
 /// V11 `refusals`: each alone in block 11 on the chain's state; the import
@@ -1733,7 +1710,7 @@ fn v11_equal_gov5_with_gov5_genesis_tree() {
 #[test]
 fn v11_refusals_are_refused() {
     let (vector, spec, config) = v11();
-    let run = run_v11(false);
+    let run = run_v11();
     assert!(run.differences.is_empty(), "the chain before the refusals");
     let evm = N42EvmConfig::new(spec.clone());
     let mut fields = v11_header_fields(&vector["blocks"][9]["header"]);
@@ -1814,12 +1791,12 @@ fn deposit_verdict(run: &V11Run, vector: &Value, spec: &Arc<ChainSpec>, config: 
 /// V11 `depositLogLayouts` through this node's import (evm2's EIP-6110
 /// parsing, `block_requests_from_receipts`): the mainnet layout yields the
 /// one deposit request of block 8; a wrong pubkey offset, 608 bytes and 575
-/// bytes make the block invalid. That is the EIP-6110 verdict in every row;
-/// gov5 accepts the 0xc0 offset and the 608-byte log.
+/// bytes make the block invalid. That is the EIP-6110 verdict in every row,
+/// and gov5's (`matchesEip`, gov5 0618058c and later).
 #[test]
 fn v11_deposit_log_layouts_follow_eip6110() {
     let (vector, spec, config) = v11();
-    let run = run_v11(false);
+    let run = run_v11();
     assert!(run.differences.is_empty(), "the chain before block 8");
     let block8_requests: Vec<alloy_primitives::Bytes> =
         vector["blocks"][7]["requests"].as_array().unwrap().iter().map(|r| hex(r).into()).collect();
@@ -1846,6 +1823,9 @@ fn v11_deposit_log_layouts_follow_eip6110() {
             },
         }
         assert_eq!(valid, layout["eip6110Valid"].as_bool().unwrap(), "{}: n42-26 vs EIP-6110", layout["case"]);
+        assert_eq!(layout["matchesEip"], true, "{}: gov5 vs EIP-6110", layout["case"]);
+        let gov5_accepts = layout["gov5Result"].as_str().expect("gov5Result") == "accepted";
+        assert_eq!(valid, gov5_accepts, "{}: n42-26 vs gov5", layout["case"]);
     }
 }
 
