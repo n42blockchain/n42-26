@@ -308,6 +308,9 @@ pub(super) struct PendingProposal {
     /// extend it (gov5's `extendsJustify`), which is checked once the
     /// block's parent is known.
     pub(super) justify_block: B256,
+    /// The view of the proposal's `justify_qc` (AM38 item 6: the header view
+    /// has to be above it).
+    pub(super) justify_view: ViewNumber,
 }
 
 /// The HotStuff-2 consensus engine.
@@ -420,6 +423,15 @@ pub struct ConsensusEngine {
     /// Profile 1: blocks the deferred proposal check refused; never given
     /// the Round-1 vote.
     pub(super) refused_blocks: BoundedFifoMap<B256, ()>,
+    /// AM38 item 9: the persisted current view this node restarted from. It
+    /// never proposes in a view at or below it. Zero (no floor) on a fresh
+    /// start; set by the node from the snapshot through
+    /// [`ConsensusEngine::set_proposal_floor`].
+    pub(super) proposal_floor: ViewNumber,
+    /// AM38 item 6: `view -> (block, justify view)` of each Round-1 vote this
+    /// engine emitted from a pending proposal, so the outer node can check
+    /// the header view against the proposal's justify before the vote leaves.
+    pub(super) round1_vote_justify_views: BoundedFifoMap<ViewNumber, (B256, ViewNumber)>,
 }
 
 impl ConsensusEngine {
@@ -511,6 +523,8 @@ impl ConsensusEngine {
             durable_locked_qc: QuorumCertificate::genesis(),
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
+            proposal_floor: 0,
+            round1_vote_justify_views: BoundedFifoMap::new(16),
         };
         engine.sync_backoff_group();
         engine
@@ -632,6 +646,8 @@ impl ConsensusEngine {
             durable_locked_qc,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
+            proposal_floor: 0,
+            round1_vote_justify_views: BoundedFifoMap::new(16),
         };
         engine.sync_backoff_group();
         engine
@@ -1133,6 +1149,47 @@ impl ConsensusEngine {
 
     pub fn last_commit_voted_view(&self) -> u64 {
         self.round_state.last_commit_voted_view()
+    }
+
+    /// AM38 item 9: after a restart this node does not propose in a view at
+    /// or below its persisted current view. The node calls this with the
+    /// snapshot's `current_view` when it restores an engine from it; the
+    /// floor only rises.
+    pub fn set_proposal_floor(&mut self, view: ViewNumber) {
+        self.proposal_floor = self.proposal_floor.max(view);
+    }
+
+    /// AM38 item 9: the highest view this node refuses to propose in.
+    pub fn proposal_floor(&self) -> ViewNumber {
+        self.proposal_floor
+    }
+
+    /// Records the justify view behind a Round-1 vote as `send_vote` does,
+    /// for outer-node tests that inject a vote output without driving a
+    /// proposal through the engine.
+    #[doc(hidden)]
+    pub fn note_round1_vote_justify_view(
+        &mut self,
+        view: ViewNumber,
+        block_hash: B256,
+        justify_view: ViewNumber,
+    ) {
+        self.round1_vote_justify_views
+            .insert(view, (block_hash, justify_view));
+    }
+
+    /// AM38 item 6: the justify view of the proposal behind the Round-1 vote
+    /// this engine emitted for `(view, block_hash)`, when that vote came from
+    /// a pending (execution-gated) proposal.
+    pub fn round1_vote_justify_view(
+        &self,
+        view: ViewNumber,
+        block_hash: &B256,
+    ) -> Option<ViewNumber> {
+        self.round1_vote_justify_views
+            .get(&view)
+            .filter(|(hash, _)| hash == block_hash)
+            .map(|(_, justify_view)| *justify_view)
     }
 
     /// Whether an R2 vote for `block_hash` is held in the current view (for
@@ -5241,6 +5298,7 @@ mod tests {
             view: engine.current_view(),
             block_hash: awaited,
             justify_block: B256::ZERO,
+            justify_view: 0,
         });
 
         for index in 0..128u64 {
@@ -7138,4 +7196,369 @@ mod tests {
         }
     }
 
+
+    // ── AM38 (HotStuff-2 conformance) ──
+
+    /// A follower (index 3 of 4) restored at `view` with a genesis lock and
+    /// a recording vote log.
+    fn am38_engine_at(
+        view: ViewNumber,
+    ) -> (
+        ConsensusEngine,
+        Vec<n42_primitives::BlsSecretKey>,
+        ValidatorSet,
+        mpsc::Receiver<EngineOutput>,
+        Arc<RecordingVoteLog>,
+    ) {
+        let (_fresh, sks, vs, _) = make_engine(4, 3);
+        let (output_tx, output_rx) = mpsc::channel(256);
+        let log = Arc::new(RecordingVoteLog::default());
+        let engine = ConsensusEngine::with_recovered_state_and_vote_log(
+            3,
+            sks[3].clone(),
+            EpochManager::new(vs.clone()),
+            60_000,
+            120_000,
+            output_tx,
+            view,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            0,
+            0,
+            log.clone(),
+        );
+        (engine, sks, vs, output_rx, log)
+    }
+
+    fn am38_timeout(
+        view: ViewNumber,
+        sender: u32,
+        high_qc: QuorumCertificate,
+        sks: &[n42_primitives::BlsSecretKey],
+    ) -> ConsensusMessage {
+        let msg = crate::protocol::quorum::timeout_signing_message(view);
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc,
+            sender,
+            signature: sks[sender as usize].sign(&msg),
+        })
+    }
+
+    /// AM38 item 1: a verified current-view Timeout's QC is adopted at once,
+    /// before any TC forms; the view does not move.
+    #[test]
+    fn am38_current_view_timeout_qc_is_adopted_before_a_tc() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(
+                5,
+                0,
+                qc4.clone(),
+                &sks,
+            )))
+            .unwrap();
+        assert_eq!(engine.current_view(), 5);
+        assert_eq!(engine.locked_qc().view, 4);
+        assert_eq!(engine.locked_qc().block_hash, qc4.block_hash);
+
+        // A lower QC never lowers it.
+        let qc2 = build_test_prepare_qc(2, B256::repeat_byte(0x22), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(5, 1, qc2, &sks)))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 4);
+    }
+
+    /// AM38 item 1: an unverifiable Timeout QC is refused, never adopted.
+    #[test]
+    fn am38_timeout_with_forged_qc_is_not_adopted() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let mut forged = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        forged.block_hash = B256::repeat_byte(0x45);
+        assert!(
+            engine
+                .process_event(ConsensusEvent::Message(am38_timeout(5, 0, forged, &sks)))
+                .is_err()
+        );
+        assert_eq!(engine.locked_qc().view, 0);
+    }
+
+    /// AM38 item 1: the raised lock is the vote rule's lock at once (a
+    /// proposal justified below it is refused), and the CommitVote of the
+    /// view still persists a lock at or above it before it leaves (AM35).
+    #[test]
+    fn am38_lock_raised_mid_view_is_persisted_before_the_commit_vote() {
+        let (mut engine, sks, vs, mut rx, log) = am38_engine_at(5);
+        let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(5, 0, qc4, &sks)))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 4);
+
+        let leader = engine.leader_index_for_view(5);
+        let mut proposal =
+            signed_test_proposal(5, B256::repeat_byte(0x55), leader, &sks[leader as usize]);
+        proposal.justify_qc =
+            build_test_prepare_qc(3, B256::repeat_byte(0x33), &sks, &vs, &[0, 1, 2]);
+        assert!(matches!(
+            engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal
+            ))),
+            Err(ConsensusError::SafetyViolation {
+                qc_view: 3,
+                locked_view: 4
+            })
+        ));
+
+        let block = B256::repeat_byte(0x55);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                n42_primitives::consensus::PrepareQC {
+                    view: 5,
+                    block_hash: block,
+                    qc: build_test_prepare_qc(5, block, &sks, &vs, &[0, 1, 2]),
+                },
+            )))
+            .unwrap();
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(outputs.iter().any(|o| matches!(
+            o,
+            EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(cv)) if cv.view == 5
+        )));
+        let events = log.0.lock().unwrap().clone();
+        let lock_at = events
+            .iter()
+            .position(|e| e == "lock:5")
+            .expect("lock persisted");
+        let commit_at = events
+            .iter()
+            .position(|e| e == "commit:5")
+            .expect("R2 recorded");
+        assert!(lock_at < commit_at, "{events:?}");
+        assert!(engine.durable_locked_qc().view >= 4);
+    }
+
+    /// A TC for `view` whose high QC is `high_qc`, signed by 0, 1, 2.
+    fn am38_tc(
+        view: ViewNumber,
+        high_qc: QuorumCertificate,
+        sks: &[n42_primitives::BlsSecretKey],
+        vs: &ValidatorSet,
+    ) -> n42_primitives::consensus::TimeoutCertificate {
+        use crate::protocol::quorum::{TimeoutCollector, timeout_signing_message};
+        let msg = timeout_signing_message(view);
+        let mut collector = TimeoutCollector::new(view, vs.len());
+        for signer in 0..3u32 {
+            let qc = if signer == 0 {
+                high_qc.clone()
+            } else {
+                QuorumCertificate::genesis()
+            };
+            collector
+                .add_verified_timeout(signer, sks[signer as usize].sign(&msg), qc)
+                .unwrap();
+        }
+        collector.build_tc(vs).unwrap()
+    }
+
+    /// AM38 item 1: a NewView for a view already reached is no longer dropped
+    /// whole: its verified TC high QC is adopted when higher, the view stays.
+    /// One that does not verify is ignored as before (Ok, no adoption).
+    #[test]
+    fn am38_stale_new_view_high_qc_is_adopted_without_a_view_change() {
+        let (mut engine, sks, vs, mut rx, _log) = am38_engine_at(6);
+        let qc3 = build_test_prepare_qc(3, B256::repeat_byte(0x33), &sks, &vs, &[0, 1, 2]);
+        let tc = am38_tc(3, qc3.clone(), &sks, &vs);
+        assert_eq!(tc.high_qc.view, 3);
+        let nv_view = engine.view_after_tc(3);
+        assert!(nv_view <= 6);
+        let leader = engine.leader_index_for_view(nv_view);
+
+        // Tampered: the TC claims a higher QC than its signers carried.
+        let mut bad_tc = tc.clone();
+        bad_tc.high_qc = build_test_prepare_qc(4, B256::repeat_byte(0x34), &sks, &vs, &[0, 1, 2]);
+        bad_tc.high_qc.block_hash = B256::repeat_byte(0x35);
+        engine
+            .process_event(ConsensusEvent::Message(test_new_view(
+                nv_view, bad_tc, leader, &sks,
+            )))
+            .expect("a stale NewView that does not verify is ignored, as before");
+        assert_eq!(engine.locked_qc().view, 0);
+
+        engine
+            .process_event(ConsensusEvent::Message(test_new_view(
+                nv_view, tc, leader, &sks,
+            )))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 3);
+        assert_eq!(engine.locked_qc().block_hash, qc3.block_hash);
+        assert_eq!(engine.current_view(), 6);
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, EngineOutput::ViewChanged { .. })),
+            "{outputs:?}"
+        );
+    }
+
+    /// AM38 item 1: a stale Decide's verified CommitQC becomes the lock when
+    /// higher; nothing is committed again, the view and the committed QC
+    /// stay. A forged one is ignored.
+    #[test]
+    fn am38_stale_decide_commit_qc_is_adopted_without_recommit() {
+        let (mut engine, sks, vs, mut rx, _log) = am38_engine_at(6);
+        let block = B256::repeat_byte(0x44);
+        let commit_qc = build_test_commit_qc(4, block, &sks, &vs, &[0, 1, 2]);
+        let mut forged = commit_qc.clone();
+        forged.aggregate_signature = sks[0].sign(b"not a commit vote");
+        for (qc, adopted) in [(forged, false), (commit_qc, true)] {
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(Decide {
+                    view: 4,
+                    block_hash: block,
+                    commit_qc: qc,
+                    validator_changes_hash: B256::ZERO,
+                })))
+                .expect("a stale Decide is never an error");
+            assert_eq!(engine.locked_qc().view, if adopted { 4 } else { 0 });
+        }
+        assert_eq!(engine.current_view(), 6);
+        assert_eq!(
+            engine.last_committed_qc().view,
+            0,
+            "committed state does not move"
+        );
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !outputs.iter().any(|o| matches!(
+                o,
+                EngineOutput::BlockCommitted { .. } | EngineOutput::ViewChanged { .. }
+            )),
+            "{outputs:?}"
+        );
+    }
+
+    /// AM38 item 9: restored at its persisted current view with the floor
+    /// set, the leader does not propose there; after the view is left by a
+    /// TC it proposes in the next view.
+    #[test]
+    fn am38_restart_never_proposes_at_or_below_the_persisted_view() {
+        let (probe, sks, vs, _) = make_engine(4, 0);
+        // A view validator 0 leads; later it leads another one.
+        let restart_view = (2..64)
+            .find(|&v| probe.leader_index_for_view(v) == 0)
+            .unwrap();
+        let (output_tx, mut rx) = mpsc::channel(256);
+        let mut engine = ConsensusEngine::with_recovered_state(
+            0,
+            sks[0].clone(),
+            EpochManager::new(vs.clone()),
+            60_000,
+            120_000,
+            output_tx,
+            restart_view,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            2,
+            0,
+        );
+        engine.set_proposal_floor(restart_view);
+        assert_eq!(engine.proposal_floor(), restart_view);
+        assert_eq!(
+            engine.consecutive_timeouts(),
+            2,
+            "c restored from the snapshot"
+        );
+        assert!(engine.is_current_leader());
+
+        engine
+            .process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xB1), None))
+            .unwrap();
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !outputs.iter().any(|o| matches!(
+                o,
+                EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_))
+            )),
+            "no proposal in the persisted view: {outputs:?}"
+        );
+        assert_eq!(engine.last_voted_view(), 0, "no self-vote either");
+
+        // Leave the view by a TC, then lead a later view.
+        let next_led = (restart_view + 1..restart_view + 64)
+            .find(|&v| engine.leader_index_for_view(v) == 0)
+            .unwrap();
+        while engine.current_view() < next_led {
+            let view = engine.current_view();
+            let tc = test_tc(view, &sks, &vs, &[1, 2, 3]);
+            let nv_view = engine.view_after_tc(view);
+            let leader = engine.leader_index_for_view(nv_view);
+            engine
+                .process_event(ConsensusEvent::Message(test_new_view(
+                    nv_view, tc, leader, &sks,
+                )))
+                .unwrap();
+        }
+        assert_eq!(engine.current_view(), next_led);
+        while rx.try_recv().is_ok() {}
+        engine
+            .process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xB2), None))
+            .unwrap();
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(outputs.iter().any(|o| matches!(
+            o,
+            EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(p)) if p.view == next_led
+        )));
+    }
+
+    /// AM38 item 6: the engine records the justify view behind each
+    /// execution-gated Round-1 vote for the outer header-view check.
+    #[test]
+    fn am38_round1_vote_records_the_proposal_justify_view() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        // Profile 1 signs with H2-v4 only and gates Round 1 on execution.
+        enable_test_h2(&mut engine);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        let block = B256::repeat_byte(0x55);
+        let justify = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        let leader = engine.leader_index_for_view(5);
+        let message = engine.signing_profile.proposal_message(5, block, &None);
+        let proposal = Proposal {
+            view: 5,
+            block_hash: block,
+            justify_qc: justify.clone(),
+            proposer: leader,
+            signature: engine.signing_profile.sign(&sks[leader as usize], &message),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_eq!(
+            engine.round1_vote_justify_view(5, &block),
+            None,
+            "no vote yet"
+        );
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: justify.block_hash,
+            })
+            .unwrap();
+        assert_eq!(engine.last_voted_view(), 5);
+        assert_eq!(engine.round1_vote_justify_view(5, &block), Some(3));
+        assert_eq!(
+            engine.round1_vote_justify_view(5, &B256::repeat_byte(0x56)),
+            None
+        );
+        assert_eq!(engine.round1_vote_justify_view(4, &block), None);
+    }
 }

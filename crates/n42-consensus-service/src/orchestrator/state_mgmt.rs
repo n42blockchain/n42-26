@@ -184,6 +184,7 @@ impl ConsensusService {
         if let Err(e) = persistence::save_consensus_state(path, &snapshot) {
             error!(target: "n42::cl::sync", error = %e, "failed to save consensus state");
         } else {
+            self.note_persisted_view(snapshot.current_view);
             debug!(target: "n42::cl::sync", view = snapshot.current_view, "consensus state persisted");
         }
 
@@ -204,7 +205,43 @@ impl ConsensusService {
         if let Err(e) = persistence::save_consensus_state(path, &snapshot) {
             error!(target: "n42::cl::sync", error = %e, "failed to persist final consensus state on shutdown");
         } else {
+            self.note_persisted_view(snapshot.current_view);
             info!(target: "n42::cl::sync", view = snapshot.current_view, "final consensus state persisted");
+        }
+    }
+
+    fn note_persisted_view(&self, view: u64) {
+        self.persisted_view
+            .fetch_max(view, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// AM38 item 9: persist the current view and `c` once the view moved
+    /// above the last snapshot without a commit writing one (a TC, a NewView,
+    /// the f+1 timeout join, a QC jump). One small fsynced write per such
+    /// view change; a commit-driven view change is already covered by the
+    /// BlockCommitted snapshot and writes nothing here. Restart restores both
+    /// from the snapshot and refuses to propose at or below that view.
+    pub(super) fn persist_view_change(&self) {
+        let Some(path) = &self.state_file else {
+            return;
+        };
+        let view = self.engine.current_view();
+        if view
+            <= self
+                .persisted_view
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let snapshot = self.build_snapshot();
+        match persistence::save_consensus_state(path, &snapshot) {
+            Ok(()) => {
+                self.note_persisted_view(snapshot.current_view);
+                debug!(target: "n42::cl::sync", view, consecutive_timeouts = snapshot.consecutive_timeouts, "view change persisted (AM38)");
+            }
+            Err(error) => {
+                error!(target: "n42::cl::sync", view, %error, "failed to persist the view change");
+            }
         }
     }
 

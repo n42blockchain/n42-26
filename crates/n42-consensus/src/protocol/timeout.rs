@@ -313,6 +313,16 @@ impl ConsensusEngine {
 
         let n_validators = view_set.len();
         let quorum_size = view_set.quorum_size();
+
+        // AM38 item 1: adopt the verified QC now, not only once a TC forms.
+        // Raising the lock mid-view only makes the vote rule stricter, and a
+        // CommitVote still persists the then-current lock first
+        // (`persist_before_commit_vote`). A QC above the current view is not
+        // adopted here: a lock above the view could not be snapshotted, and
+        // such a QC moves the view through the QC jump path instead.
+        if timeout.high_qc.view <= view {
+            self.round_state.update_locked_qc(&timeout.high_qc);
+        }
         // The view a TC for `view` leads to and its leader, who forms the TC
         // and sends NewView (sync standard 10.2).
         let next_view = self.view_after_tc(view);
@@ -393,6 +403,7 @@ impl ConsensusEngine {
         }
 
         if nv.view <= view {
+            self.adopt_stale_new_view_qc(&nv);
             return Ok(());
         }
 
@@ -450,6 +461,62 @@ impl ConsensusEngine {
         self.emit(EngineOutput::ViewChanged {
             new_view: actual_view,
         })
+    }
+
+    /// AM38 item 1: a NewView for a view this node already reached still
+    /// carries a TC whose high QC may be above the local lock. Verify the TC
+    /// and that QC as for a current NewView and adopt the QC when higher. The
+    /// view does not change, and a NewView that fails verification is ignored
+    /// exactly as a stale one was before.
+    fn adopt_stale_new_view_qc(&mut self, nv: &NewView) {
+        let high_qc = &nv.timeout_cert.high_qc;
+        // Nothing to adopt: skip the BLS work for the common duplicate copy.
+        if high_qc.view <= self.round_state.locked_qc().view {
+            return;
+        }
+        match self.verify_stale_new_view(nv) {
+            Ok(()) => {
+                tracing::debug!(target: "n42::cl::timeout",
+                    nv_view = nv.view,
+                    qc_view = high_qc.view,
+                    "adopting the high QC of a stale NewView (AM38)"
+                );
+                self.round_state.update_locked_qc(high_qc);
+            }
+            Err(error) => {
+                tracing::debug!(target: "n42::cl::timeout",
+                    nv_view = nv.view,
+                    qc_view = high_qc.view,
+                    %error,
+                    "ignoring stale NewView whose TC or high QC does not verify"
+                );
+            }
+        }
+    }
+
+    /// The TC and high-QC checks of [`Self::process_new_view`], for a NewView
+    /// whose view this node already reached.
+    fn verify_stale_new_view(&self, nv: &NewView) -> ConsensusResult<()> {
+        let high_qc = &nv.timeout_cert.high_qc;
+        let expected_view = self.view_after_tc(nv.timeout_cert.view);
+        if expected_view != nv.view {
+            return Err(ConsensusError::InvalidTC {
+                view: nv.timeout_cert.view,
+                reason: format!(
+                    "NewView for view {} carries a TC for view {}, which leads to view {}",
+                    nv.view, nv.timeout_cert.view, expected_view
+                ),
+            });
+        }
+        let tc_set = self
+            .epoch_manager
+            .known_validator_set_for_view(nv.timeout_cert.view)
+            .ok_or_else(|| ConsensusError::InvalidTC {
+                view: nv.timeout_cert.view,
+                reason: "validator set of the TC view is not known".to_string(),
+            })?;
+        super::quorum::verify_tc_with_profile(&nv.timeout_cert, tc_set, self.signing_profile)?;
+        self.verify_embedded_qc(high_qc)
     }
 
     /// Builds a TC from the current timeout_collector and broadcasts NewView.

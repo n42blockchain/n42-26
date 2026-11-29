@@ -16,6 +16,7 @@ Logs are split into separate files by phase for easy maintenance:
 
 | File | Content | Phase |
 |------|---------|-------|
+| [devlog-203-am38-hotstuff2-conformance-20261128](docs/devlog-203-am38-hotstuff2-conformance-20261128.md) | AM38 HotStuff-2 一致性修订（待 owner 裁决，分支未合并）：第 1 项当前 view Timeout、stale NewView、stale Decide 中已验证的 QC 立即采纳为 lock（中途抬锁仍经 `persist_before_commit_vote` 落盘）；第 9 项无 commit 的换 view（TC 等）立即写快照保存 view 与 c，重启后不在持久化 view 及以下提案；第 6 项 Profile 1 投票门执行 `justify.view < header.view <= proposal.view`；取回块携带 QC 的采纳未做 | Consensus |
 | [devlog-202-profile1-b1-ancestry-20261128](docs/devlog-202-profile1-b1-ancestry-20261128.md) | Profile 1 B1 祖先检查只在正面矛盾时拒绝：本地历史缺口（重启后 gate 只有持久化头）返回可重试的 `AncestryUnknown`，不再永久拒绝；启动时 gate seed 头以下 256 个规范祖先（n42-rs F8 第二部分的同形问题） | Consensus |
 | [devlog-201-profile1-header-store-20261128](docs/devlog-201-profile1-header-store-20261128.md) | Profile-1 原生区块头持久化：共识数据目录 `native_headers.store` 追加帧（torn tail 截断、读时校验 keccak），reth 规范链通知写入、注册表 miss 回退到磁盘，重启后可按 range / 头 / 哈希服务旧块；按哈希取块失败后 250 ms 起倍增到 30 s 的退避与 warn 限速（原先约 1000 次/秒重试） | Consensus/Node |
 | [devlog-200-b5-heap-growth-20261128](docs/devlog-200-b5-heap-growth-20261128.md) | B5 堆增长归因：用新增 opt-in `jemalloc-prof` feature（`N42_HEAP_PROFILE_SECS` 定时 `prof.dump`）做 90 分钟 jemalloc 堆剖析，devlog-194 之后剩下的稳态增长来自 reth `EthStateCache`——每个规范块都被送进去、1 小时无命中才过期，负载开始后涨一小时再持平（1200 tx/slot 约 +0.24 GiB，8000 tx/slot 约 +1.8 GiB）；N42 默认把块/收据缓存字节预算设为 64/32 MiB；committed 环与 served 缓存的长尾按设计在 6–7 小时后平台 | Memory |

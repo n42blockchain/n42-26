@@ -434,9 +434,17 @@ async fn round1_vote_waits_until_the_header_time_is_near() {
     orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone())).await;
     assert!(cmd_rx.try_recv().is_err(), "B4: the Round-1 vote is held back");
 
-    // Two seconds before the header's time the bound holds.
+    // Two seconds before the header's time the bound holds. AM38 item 6:
+    // the vote also needs the proposal's justify view below the header view
+    // (2), so the engine's record of it decides too.
     let time = Profile1Header::decode(&header).unwrap().header.timestamp;
     VOTE_CLOCK.store(time - 2, Ordering::SeqCst);
+    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone())).await;
+    assert!(cmd_rx.try_recv().is_err(), "AM38: no justify view recorded, no vote");
+    orch.engine.note_round1_vote_justify_view(2, block_hash, 2);
+    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone())).await;
+    assert!(cmd_rx.try_recv().is_err(), "AM38: header view 2 <= justify view 2");
+    orch.engine.note_round1_vote_justify_view(2, block_hash, 1);
     orch.handle_engine_output(EngineOutput::SendToValidator(0, vote)).await;
     assert!(matches!(cmd_rx.try_recv(), Ok(NetworkCommand::BroadcastConsensus(_))));
 

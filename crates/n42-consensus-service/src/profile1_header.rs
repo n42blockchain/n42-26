@@ -206,6 +206,14 @@ pub enum Profile1HeaderInvalid {
     GasLimit { got: u64, want: u64 },
     #[error("profile 1: header does not extend its parent: {0}")]
     Parent(String),
+    #[error(
+        "profile 1 (AM38 item 6): header view {header_view} is not in (justify view {justify_view}, proposal view {proposal_view}]"
+    )]
+    HeaderViewBound {
+        header_view: u64,
+        justify_view: u64,
+        proposal_view: u64,
+    },
 }
 
 /// What a valid header says.
@@ -228,6 +236,25 @@ pub fn profile1_header_view(header: &Profile1Header) -> Result<u64, Profile1Head
         .extra()
         .map(|extra| extra.view)
         .map_err(Profile1HeaderInvalid::Extra)
+}
+
+/// AM38 item 6, the header half of the vote rule:
+/// `justify.view < header.view <= proposal.view`. A block re-proposed in a
+/// later view keeps its old header and stays votable while its header view
+/// is above the new proposal's justify view.
+pub fn check_profile1_header_view_bound(
+    header_view: u64,
+    justify_view: u64,
+    proposal_view: u64,
+) -> Result<(), Profile1HeaderInvalid> {
+    if header_view <= justify_view || header_view > proposal_view {
+        return Err(Profile1HeaderInvalid::HeaderViewBound {
+            header_view,
+            justify_view,
+            proposal_view,
+        });
+    }
+    Ok(())
 }
 
 /// The import-time checks of a Profile-1 header against its parent.
@@ -458,6 +485,7 @@ impl Profile1HeaderInvalid {
             Self::BaseFee { .. } => "B14",
             Self::GasLimit { .. } => "A23",
             Self::Parent(_) => "parent",
+            Self::HeaderViewBound { .. } => "AM38",
         }
     }
 }
@@ -498,7 +526,13 @@ impl Profile1Refusal {
 
     /// Whether the refusal holds for the hash whatever arrives later.
     pub const fn is_permanent(&self) -> bool {
-        matches!(self, Self::Invalid(_) | Self::Layout(_))
+        match self {
+            // AM38 item 6 judges one proposal of the block, not the block: a
+            // later proposal on another justify may pass.
+            Self::Invalid(Profile1HeaderInvalid::HeaderViewBound { .. }) => false,
+            Self::Invalid(_) | Self::Layout(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -828,6 +862,24 @@ impl Profile1ImportGate {
             .get(hash)
             .ok_or(Profile1Refusal::HeaderUnknown(*hash))?;
         check_profile1_vote_time(header, (self.clock)()).map_err(Profile1Refusal::Invalid)
+    }
+
+    /// AM38 item 6 for an admitted block proposed in `proposal_view` on a
+    /// justify QC of `justify_view`: the Round-1 vote needs
+    /// `justify_view < header view <= proposal_view`.
+    pub fn check_vote_view(
+        &self,
+        hash: &B256,
+        proposal_view: u64,
+        justify_view: u64,
+    ) -> Result<(), Profile1Refusal> {
+        let header = self
+            .admitted
+            .get(hash)
+            .ok_or(Profile1Refusal::HeaderUnknown(*hash))?;
+        let header_view = profile1_header_view(header)?;
+        check_profile1_header_view_bound(header_view, justify_view, proposal_view)
+            .map_err(Profile1Refusal::Invalid)
     }
 }
 
@@ -1164,6 +1216,53 @@ mod tests {
                 assert!(refusal.is_permanent(), "{name}");
             }
         }
+    }
+
+    /// AM38 item 6: `justify.view < header.view <= proposal.view`, at the
+    /// Round-1 vote. A block re-proposed in a later view with its old header
+    /// is voted; a header at or below the justify view, or above the
+    /// proposal view, is refused.
+    #[test]
+    fn am38_header_view_bound_at_the_vote() {
+        let f = Fixture::load();
+        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let mut gate = Profile1ImportGate::new(&config, f.genesis.clone()).unwrap();
+        gate.admit(f.block1.clone()).unwrap();
+        let hash = gate.admit(f.block2.clone()).unwrap();
+        let h = profile1_header_view(&f.block2).unwrap();
+        let parent = profile1_header_view(&f.block1).unwrap();
+        assert!(parent < h);
+
+        // Proposed in its own view on the parent's QC.
+        assert_eq!(gate.check_vote_view(&hash, h, parent), Ok(()));
+        // Re-proposed three views later, old header kept, same justify.
+        assert_eq!(gate.check_vote_view(&hash, h + 3, parent), Ok(()));
+        // header.view <= justify.view.
+        for justify in [h, h + 1] {
+            let refusal = gate.check_vote_view(&hash, h + 3, justify).unwrap_err();
+            assert_eq!(refusal.rule(), "AM38", "{refusal}");
+            assert!(matches!(
+                refusal,
+                Profile1Refusal::Invalid(Profile1HeaderInvalid::HeaderViewBound { .. })
+            ));
+        }
+        // header.view > proposal.view.
+        let refusal = gate.check_vote_view(&hash, h - 1, parent).unwrap_err();
+        assert_eq!(refusal.rule(), "AM38", "{refusal}");
+        assert!(
+            !refusal.is_permanent(),
+            "judges the proposal, not the block"
+        );
+        // Unknown header: no vote.
+        assert_eq!(
+            gate.check_vote_view(&B256::repeat_byte(0x99), h, parent),
+            Err(Profile1Refusal::HeaderUnknown(B256::repeat_byte(0x99)))
+        );
+
+        assert_eq!(check_profile1_header_view_bound(5, 4, 5), Ok(()));
+        assert_eq!(check_profile1_header_view_bound(5, 4, 9), Ok(()));
+        assert!(check_profile1_header_view_bound(4, 4, 9).is_err());
+        assert!(check_profile1_header_view_bound(6, 4, 5).is_err());
     }
 
     /// A leader's own block reaches its gate through no import path. Its
