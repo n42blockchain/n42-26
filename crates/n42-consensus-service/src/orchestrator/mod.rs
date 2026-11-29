@@ -9346,6 +9346,47 @@ mod tests {
         }
     }
 
+    /// A commit_qc anchor one epoch past the engine's: unverifiable from the
+    /// engine alone (no staged next set), verified under Profile 1's fixed
+    /// genesis set, and still refused under any other set.
+    #[test]
+    fn range_qc_check_resolves_the_next_epoch_from_a_fixed_set() {
+        use n42_network::h2_v4::commit_signing_message;
+        use crate::range_catchup::QcCheck;
+        use n42_primitives::bls::AggregateSignature;
+        let (mut engine, _output_rx) = make_test_engine_with_fault_tolerance(4, 0, 1);
+        let set = engine.epoch_manager().current_validator_set().clone();
+        *engine.epoch_manager_mut() = EpochManager::with_epoch_length(set.clone(), 10);
+        let identity = n42_network::h2_v4::H2V4ChainIdentity {
+            chain_id: 4242,
+            genesis_hash: B256::repeat_byte(0x42),
+        };
+        let (view, block_hash) = (15, B256::repeat_byte(0x15));
+        let message = commit_signing_message(identity, view, block_hash, B256::ZERO);
+        let signatures: Vec<_> = (0..3).map(|i| test_key(i).sign_h2_v4(&message)).collect();
+        let refs: Vec<_> = signatures.iter().collect();
+        let qc = n42_network::h2_wire::H2QuorumCertificate {
+            view,
+            block_hash,
+            aggregate_signature: AggregateSignature::aggregate(&refs).unwrap().to_bytes().to_vec(),
+            signers_bitmap: vec![4, 0, 0b0111],
+        };
+        let check = |fixed: Option<&ValidatorSet>| {
+            range_sync::range_qc_check(&engine, None, Some(identity), fixed, &qc)
+        };
+        assert_eq!(check(None), QcCheck::UnknownEpoch);
+        assert_eq!(check(Some(&set)), QcCheck::Verified);
+        let infos: Vec<_> = (0x60..0x64)
+            .map(|seed| ValidatorInfo {
+                address: Address::with_last_byte(seed),
+                bls_public_key: test_key(seed).public_key(),
+                p2p_peer_id: None,
+            })
+            .collect();
+        let other_set = ValidatorSet::new(&infos, 1);
+        assert_eq!(check(Some(&other_set)), QcCheck::Invalid);
+    }
+
     /// Serial catch-up path (one FCU per block) crosses epoch boundaries.
     #[tokio::test(flavor = "current_thread")]
     async fn serial_catchup_import_crosses_epoch_boundaries() {
