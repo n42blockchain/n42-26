@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn profile1_rotates_on_timeout_from_view_zero_and_refuses_overrides() {
         let (spec, config, _) =
-            n42_chainspec::profile1::profile1_chain_spec(&profile1_genesis(8)).unwrap();
+            n42_chainspec::profile1::profile1_chain_spec_pre_am39(&profile1_genesis(8)).unwrap();
         let resolved = LeaderSchedule::resolve_profile1(&config, None, None).unwrap();
         assert_eq!(
             resolved.schedule,

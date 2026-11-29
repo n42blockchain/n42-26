@@ -5,7 +5,7 @@
 
 use alloy_primitives::{B256, U256, hex};
 use n42_chainspec::profile1::{
-    self, Profile1Config, Profile1Header, Profile1HeaderError, config, profile1_chain_spec,
+    self, Profile1Config, Profile1Header, Profile1HeaderError, config, profile1_chain_spec_pre_am39,
     profile1_forbidden_env,
 };
 use n42_primitives::{BlsPublicKey, BlsSecretKey};
@@ -80,7 +80,7 @@ fn closed_key_lists_equal_v8_allowed_keys() {
 #[test]
 fn genesis_8s_loads_to_the_v1_genesis_header() {
     let vector = v1();
-    let (spec, config, header) = profile1_chain_spec(&genesis_8s()).expect("V1 genesis loads");
+    let (spec, config, header) = profile1_chain_spec_pre_am39(&genesis_8s()).expect("V1 genesis loads");
 
     // Field by field first, so a mismatch names the field.
     let expected = Profile1Header::decode(&bytes(&vector["genesis"]["rlp"])).unwrap();
@@ -145,7 +145,7 @@ fn genesis_8s_loads_to_the_v1_genesis_header() {
 
 #[test]
 fn the_parsed_genesis_reads_back_the_same_config() {
-    let (spec, raw_config, _) = profile1_chain_spec(&genesis_8s()).unwrap();
+    let (spec, raw_config, _) = profile1_chain_spec_pre_am39(&genesis_8s()).unwrap();
     assert!(profile1::genesis_declares_profile(&spec.genesis));
     let (profile, config) = profile1::resolve_genesis_profile(&spec.genesis).unwrap().unwrap();
     assert_eq!(profile, profile1::N42Profile::Profile1);
@@ -170,7 +170,7 @@ fn v8_base_genesis() -> Value {
 
 #[test]
 fn the_v8_base_genesis_loads() {
-    let (_, config, _) = profile1_chain_spec(&v8_base_genesis()).expect("V8 base genesis loads");
+    let (_, config, _) = profile1_chain_spec_pre_am39(&v8_base_genesis()).expect("V8 base genesis loads");
     assert_eq!(config.leader_tenure, 8);
     assert_eq!(config.epoch_length, 200);
 }
@@ -187,7 +187,7 @@ fn every_v8_refused_genesis_is_refused() {
     for path in cases {
         let case = read_json(&path);
         let name = case["case"].as_str().unwrap();
-        match profile1_chain_spec(&case["genesis"]) {
+        match profile1_chain_spec_pre_am39(&case["genesis"]) {
             Ok(_) => panic!("V8 case {name} ({}) was accepted", case["expectedError"]),
             Err(error) => eprintln!("{name}: {error}  [gov5: {}]", case["expectedError"]),
         }
@@ -219,7 +219,7 @@ fn profile_value_and_key_shape_are_checked_on_the_v1_genesis() {
     let refuse = |mutate: &dyn Fn(&mut Value)| {
         let mut genesis = genesis_8s();
         mutate(&mut genesis);
-        profile1_chain_spec(&genesis).unwrap_err().to_string()
+        profile1_chain_spec_pre_am39(&genesis).unwrap_err().to_string()
     };
     assert!(refuse(&|g| g["config"]["n42Profile"] = Value::from(1.0)).contains("n42Profile"));
     assert!(refuse(&|g| g["config"]["hotstuff"]["leaderTenure"] = Value::from("1")).contains("leaderTenure"));
@@ -335,7 +335,7 @@ fn layout_refusals_of_v1_are_decode_errors() {
 
 #[test]
 fn a_profile1_genesis_with_alt_sig_tx_or_frame_blocks_is_refused() {
-    let (spec, _, _) = profile1_chain_spec(&genesis_8s()).unwrap();
+    let (spec, _, _) = profile1_chain_spec_pre_am39(&genesis_8s()).unwrap();
     for key in ["altSigTx", "frameBlocks"] {
         let mut genesis = spec.genesis.clone();
         genesis.config.extra_fields.insert(key.to_owned(), serde_json::json!(true));
@@ -349,7 +349,7 @@ fn a_profile1_genesis_with_alt_sig_tx_or_frame_blocks_is_refused() {
 
 #[test]
 fn a_profile1_config_from_genesis_requires_the_profile_field() {
-    let (spec, _, _) = profile1_chain_spec(&genesis_8s()).unwrap();
+    let (spec, _, _) = profile1_chain_spec_pre_am39(&genesis_8s()).unwrap();
     let mut genesis = spec.genesis.clone();
     genesis.config.extra_fields.remove("n42Profile");
     assert!(Profile1Config::from_genesis(&genesis).is_err());
@@ -363,7 +363,7 @@ fn a_profile1_config_from_genesis_requires_the_profile_field() {
 fn profile1_block_size_bound_is_max_block_bytes() {
     use n42_chainspec::profile1::block_rlp_size_limit;
     const ETH: usize = 8 * 1024 * 1024;
-    let (_, config, _) = profile1_chain_spec(&genesis_8s()).unwrap();
+    let (_, config, _) = profile1_chain_spec_pre_am39(&genesis_8s()).unwrap();
     assert_eq!(config.max_block_bytes, 64 * 1024 * 1024);
     let max = Some(config.max_block_bytes);
     assert_eq!(block_rlp_size_limit(max, true, ETH), Some(64 * 1024 * 1024));
@@ -382,7 +382,7 @@ fn profile1_block_size_bound_is_max_block_bytes() {
 #[test]
 fn profile1_chain_spec_carries_no_reth_amsterdam() {
     use reth_chainspec::{EthereumHardfork, EthereumHardforks, Hardforks};
-    let (spec, _, header) = profile1_chain_spec(&genesis_8s()).unwrap();
+    let (spec, _, header) = profile1_chain_spec_pre_am39(&genesis_8s()).unwrap();
     assert_eq!(genesis_8s()["config"]["amsterdamTime"].as_u64(), Some(0));
     assert!(!spec.fork(EthereumHardfork::Amsterdam).active_at_timestamp(u64::MAX));
     for timestamp in [0, header.header.timestamp, header.header.timestamp + 8, u64::MAX] {

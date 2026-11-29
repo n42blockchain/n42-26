@@ -7,7 +7,7 @@
 //! Ported from n42-rs `crates/n42/engine-types/src/profile1_vectors.rs` at
 //! f6c2fd6aa, with n42-26's types: the chain is the Profile-1 chain spec of
 //! V1's `genesis_8s.json` plus the vector's `allocAdditions`
-//! (`n42_chainspec::profile1::profile1_chain_spec`, no reth Amsterdam
+//! (`n42_chainspec::profile1::profile1_chain_spec_pre_am39`, no reth Amsterdam
 //! hardfork), executed by `n42_execution::N42EvmConfig` (the Amsterdam
 //! execution raised by `amsterdamTime`, AM1). Each block's bundle becomes QMDB
 //! operations by `n42_node::qmdb_state::gov5_block_operations`, the rule the
@@ -41,7 +41,7 @@ use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, CacheDB, EmptyDB},
 };
-use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, profile1_chain_spec};
+use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, profile1_chain_spec_pre_am39};
 use n42_execution::{N42EvmConfig, restored_slots_for};
 use n42_node::qmdb_state::{gov5_block_operations, gov5_qmdb_genesis_tree, gov5_restored_slots_key};
 use n42_tx_types::{Block, N42TxEnvelope};
@@ -96,7 +96,7 @@ fn chain_on(mut genesis: Value, additions: &Value) -> (Arc<ChainSpec>, Profile1C
     for (who, account) in additions.as_object().expect("allocAdditions") {
         genesis["alloc"][who] = account.clone();
     }
-    let (spec, config, _) = profile1_chain_spec(&genesis).expect("a valid Profile-1 genesis");
+    let (spec, config, _) = profile1_chain_spec_pre_am39(&genesis).expect("a valid Profile-1 genesis");
     (Arc::new(spec), config)
 }
 

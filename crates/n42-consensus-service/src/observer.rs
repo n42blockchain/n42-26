@@ -2606,7 +2606,7 @@ mod tests {
     #[tokio::test]
     async fn profile1_observer_import_refuses_every_v1_header_refusal() {
         use alloy_primitives::hex;
-        use n42_chainspec::profile1::{Profile1Header, profile1_chain_spec};
+        use n42_chainspec::profile1::{Profile1Header, profile1_chain_spec_pre_am39};
         let testdata = |file: &str| -> serde_json::Value {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../n42-chainspec/testdata/profile1/V1")
@@ -2614,7 +2614,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
         };
         let vector = testdata("header_profile_v1.json");
-        let (_, config, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let (_, config, genesis) = profile1_chain_spec_pre_am39(&testdata("genesis_8s.json")).unwrap();
         let gate = crate::profile1_header::Profile1ImportGate::new(&config, genesis).unwrap();
         let (observer, _command_rx, _priority_rx) = test_observer();
         let mut observer = observer.with_profile1_gate(gate);

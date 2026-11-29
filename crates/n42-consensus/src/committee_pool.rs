@@ -801,7 +801,7 @@ mod tests {
             .join("../n42-chainspec/testdata/profile1/V1/genesis_8s.json");
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let (spec, profile, _) = n42_chainspec::profile1::profile1_chain_spec(&raw).unwrap();
+        let (spec, profile, _) = n42_chainspec::profile1::profile1_chain_spec_pre_am39(&raw).unwrap();
         let config = CommitteePoolConfig::from_genesis(&spec.genesis)
             .unwrap()
             .expect("Profile 1 has no enabled flag and the pool is on");

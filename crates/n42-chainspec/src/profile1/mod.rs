@@ -5,6 +5,8 @@
 //! the chain specification:
 //!
 //! - [`config`]: the closed genesis key lists and value ranges (P4, AM12);
+//! - [`am39`]: the configDigest that genesis `extraData` carries and the
+//!   integer and key rules of the genesis file (AM39);
 //! - [`header`]: the 24-element header layout and its seal (B1-B12, AM4);
 //! - the genesis header itself ([`profile1_genesis_header`], A6), whose
 //!   `stateRoot` is the QMDB root of the alloc (A5);
@@ -14,8 +16,14 @@
 //! A genesis without `n42Profile` never reaches this module's checks and
 //! keeps today's behaviour.
 
+pub mod am39;
 pub mod config;
 pub mod header;
+
+pub use am39::{
+    PROFILE1_CONFIG_DIGEST_MAGIC, PROFILE1_CONFIG_DIGEST_VERSION, check_profile1_extra_data,
+    check_profile1_genesis_text, check_profile1_genesis_value, profile1_config_digest,
+};
 
 pub use config::{
     PROFILE_1, Profile1CommitteePool, Profile1Config, Profile1Validator, parse_dev_block_reward,
@@ -54,11 +62,21 @@ pub fn genesis_declares_profile(genesis: &Genesis) -> bool {
     genesis.config.extra_fields.contains_key("n42Profile")
 }
 
-/// [`genesis_declares_profile`] for the genesis file as written.
+/// [`genesis_declares_profile`] for the genesis file as written. Keys are
+/// matched without regard to case, so that a case variant of `config` or
+/// `n42Profile` reaches the Profile-1 reader and is refused there (AM39)
+/// instead of loading as a plain chain.
 pub fn raw_genesis_declares_profile(raw: &serde_json::Value) -> bool {
-    raw.get("config")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|config| config.contains_key("n42Profile"))
+    raw.as_object().is_some_and(|root| {
+        root.iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("config"))
+            .filter_map(|(_, config)| config.as_object())
+            .any(|config| {
+                config
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("n42Profile"))
+            })
+    })
 }
 
 /// The profile of a parsed genesis: `None` without `n42Profile`, Profile 1
@@ -296,7 +314,9 @@ pub fn check_profile1_alloc(genesis: &Genesis) -> Result<(), Profile1GenesisErro
 }
 
 /// The genesis header fields a Profile-1 genesis file may not set to
-/// anything else (A6, B3): empty `extraData`, zero difficulty, nonce and
+/// anything else (A6, B3): `extraData` of 32 bytes (AM39; its value is bound
+/// to the configDigest by [`profile1_chain_spec`]) or, for a pre-AM39
+/// vector, empty; zero difficulty, nonce and
 /// mixHash, block number 0 with no parent, `gasLimit = hotstuff.gasLimit`
 /// (A23), a base fee, no blob gas used.
 fn check_profile1_header_fields(
@@ -304,8 +324,11 @@ fn check_profile1_header_fields(
     config: &Profile1Config,
 ) -> Result<u64, Profile1GenesisError> {
     let refuse = |message: String| Err(Profile1GenesisError(message));
-    if !genesis.extra_data.is_empty() {
-        return refuse("extraData must be empty".to_owned());
+    if !genesis.extra_data.is_empty() && genesis.extra_data.len() != B256::len_bytes() {
+        return refuse(format!(
+            "extraData must be the 32-byte configDigest (AM39), got {} bytes",
+            genesis.extra_data.len()
+        ));
     }
     if genesis.gas_limit != config.gas_limit {
         return refuse(format!(
@@ -339,7 +362,8 @@ fn check_profile1_header_fields(
         .map_err(|_| Profile1GenesisError(format!("baseFeePerGas {base_fee} exceeds u64")))
 }
 
-/// The Profile-1 genesis header (A6, V1): the fields of the genesis file;
+/// The Profile-1 genesis header (A6, V1): the fields of the genesis file,
+/// `extraData` the configDigest (AM39);
 /// `stateRoot` the QMDB root of the alloc (A5); empty-trie transactions,
 /// receipts and withdrawals roots; EIP-7685's empty requests hash (AM24);
 /// zero ommers hash (B3);
@@ -368,7 +392,7 @@ pub fn profile1_genesis_header(
             gas_limit: genesis.gas_limit,
             gas_used: 0,
             timestamp: genesis.timestamp,
-            extra_data: Default::default(),
+            extra_data: genesis.extra_data.clone(),
             mix_hash: B256::ZERO,
             nonce: Default::default(),
             base_fee_per_gas: Some(base_fee),
@@ -384,13 +408,61 @@ pub fn profile1_genesis_header(
     })
 }
 
-/// A Profile-1 chain specification from the genesis file as written: P4 over
-/// the raw JSON, then reth's chain spec of the parsed genesis with its genesis
-/// header replaced by the Profile-1 header and sealed with the Profile-1 hash.
+/// The Profile-1 chain specification of a genesis file's text: the AM39 key
+/// and literal rules over the bytes as written (a key repeated within one
+/// object is visible only here), then [`profile1_chain_spec`]. The node's
+/// `--chain` parser loads every Profile-1 genesis through this function.
+pub fn profile1_chain_spec_from_text(
+    text: &str,
+) -> Result<(ChainSpec, Profile1Config, Profile1Header), Profile1GenesisError> {
+    check_profile1_genesis_text(text)?;
+    let raw: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| Profile1GenesisError(format!("genesis does not parse: {error}")))?;
+    profile1_chain_spec(&raw)
+}
+
+/// A Profile-1 chain specification from the genesis as written: the AM39 key
+/// and literal rules, P4 over the raw JSON, the AM39 configDigest of the raw
+/// `config` (every field explicit) and genesis `extraData` equal to it, then
+/// reth's chain spec of the parsed genesis with its genesis header replaced by
+/// the Profile-1 header and sealed with the Profile-1 hash.
 pub fn profile1_chain_spec(
     raw: &serde_json::Value,
 ) -> Result<(ChainSpec, Profile1Config, Profile1Header), Profile1GenesisError> {
+    check_profile1_genesis_value(raw)?;
     let config = Profile1Config::from_raw_genesis(raw)?;
+    let raw_config = raw
+        .get("config")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| Profile1GenesisError("genesis has no config".to_owned()))?;
+    let (digest, _) = profile1_config_digest(raw_config)?;
+    let genesis = parse_profile1_genesis(raw, &config)?;
+    check_profile1_extra_data(&genesis.extra_data, digest)?;
+    profile1_spec_of(genesis, config)
+}
+
+/// The Profile-1 chain specification as it was before AM39 (A6: empty
+/// `extraData`, no configDigest, no AM39 integer and key rules). Only for
+/// the cross-client vectors (V1-V11) whose geneses predate AM39; they are
+/// regenerated after the current matrix. A node never loads a genesis
+/// through this function.
+pub fn profile1_chain_spec_pre_am39(
+    raw: &serde_json::Value,
+) -> Result<(ChainSpec, Profile1Config, Profile1Header), Profile1GenesisError> {
+    let config = Profile1Config::from_raw_genesis(raw)?;
+    let genesis = parse_profile1_genesis(raw, &config)?;
+    if !genesis.extra_data.is_empty() {
+        return Err(Profile1GenesisError(
+            "extraData must be empty (pre-AM39 genesis)".to_owned(),
+        ));
+    }
+    profile1_spec_of(genesis, config)
+}
+
+fn parse_profile1_genesis(
+    raw: &serde_json::Value,
+    config: &Profile1Config,
+) -> Result<Genesis, Profile1GenesisError> {
     let genesis: Genesis = serde_json::from_value(raw.clone())
         .map_err(|error| Profile1GenesisError(format!("genesis does not parse: {error}")))?;
     if genesis.config.chain_id != config.chain_id {
@@ -399,6 +471,13 @@ pub fn profile1_chain_spec(
             config.chain_id
         )));
     }
+    Ok(genesis)
+}
+
+fn profile1_spec_of(
+    genesis: Genesis,
+    config: Profile1Config,
+) -> Result<(ChainSpec, Profile1Config, Profile1Header), Profile1GenesisError> {
     let header = profile1_genesis_header(&genesis, &config)?;
     let mut spec = ChainSpec::from(genesis);
     // AM1: `amsterdamTime` switches on the Amsterdam *execution* set only

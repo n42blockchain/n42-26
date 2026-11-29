@@ -226,10 +226,11 @@ pub struct Profile1HeaderView {
     pub leader_index: u32,
 }
 
-/// The view a Profile-1 header carries in its extra data; genesis (empty
-/// extra) is view 0.
+/// The view a Profile-1 header carries in its extra data; genesis is view 0
+/// (block 0 carries no seal: its extra data is empty before AM39 and the
+/// 32-byte configDigest after).
 pub fn profile1_header_view(header: &Profile1Header) -> Result<u64, Profile1HeaderInvalid> {
-    if header.header.number == 0 && header.header.extra_data.is_empty() {
+    if header.header.number == 0 {
         return Ok(0);
     }
     header
@@ -932,7 +933,7 @@ pub(crate) fn am27_block2_variants() -> Vec<(&'static str, Vec<u8>, bool)> {
 mod tests {
     use super::*;
     use alloy_primitives::hex;
-    use n42_chainspec::profile1::profile1_chain_spec;
+    use n42_chainspec::profile1::profile1_chain_spec_pre_am39;
     use serde_json::Value;
     use std::path::Path;
 
@@ -961,7 +962,7 @@ mod tests {
     impl Fixture {
         fn load() -> Self {
             let vector = testdata("header_profile_v1.json");
-            let (spec, config, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+            let (spec, config, genesis) = profile1_chain_spec_pre_am39(&testdata("genesis_8s.json")).unwrap();
             let validators =
                 ValidatorSet::try_new(&config.validator_infos(), config.fault_tolerance()).unwrap();
             let schedule = LeaderSchedule::resolve_profile1(&config, None, None)
@@ -1201,7 +1202,7 @@ mod tests {
     #[test]
     fn am27_gate_checks_block2_variants() {
         let f = Fixture::load();
-        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let (_, config, _) = profile1_chain_spec_pre_am39(&testdata("genesis_8s.json")).unwrap();
         let mut gate = Profile1ImportGate::new(&config, f.genesis.clone()).unwrap();
         assert_eq!(gate.grid(), Profile1SlotGrid::new(f.genesis.header.timestamp, 8000));
         gate.admit(f.block1.clone()).unwrap();
@@ -1225,7 +1226,7 @@ mod tests {
     #[test]
     fn am38_header_view_bound_at_the_vote() {
         let f = Fixture::load();
-        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let (_, config, _) = profile1_chain_spec_pre_am39(&testdata("genesis_8s.json")).unwrap();
         let mut gate = Profile1ImportGate::new(&config, f.genesis.clone()).unwrap();
         gate.admit(f.block1.clone()).unwrap();
         let hash = gate.admit(f.block2.clone()).unwrap();
@@ -1271,7 +1272,7 @@ mod tests {
     #[test]
     fn own_sealed_parent_is_admitted_only_under_the_own_key() {
         let f = Fixture::load();
-        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let (_, config, _) = profile1_chain_spec_pre_am39(&testdata("genesis_8s.json")).unwrap();
         let key = |index: usize| {
             let hex_key = f.vector["validators"][index]["blsSecretKey"].as_str().unwrap();
             let bytes: [u8; 32] = hex::decode(hex_key.trim_start_matches("0x"))

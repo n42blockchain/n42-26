@@ -703,7 +703,7 @@ mod tests {
             .join("../n42-chainspec/testdata/profile1/V1/genesis_8s.json");
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let (spec, _, genesis) = n42_chainspec::profile1::profile1_chain_spec(&json).unwrap();
+        let (spec, _, genesis) = n42_chainspec::profile1::profile1_chain_spec_pre_am39(&json).unwrap();
         let carried = ExecutedFields::carried_by(&genesis.header);
         assert_eq!(carried.state_root, genesis.header.state_root);
         assert_eq!(carried.receipts_root, alloy_consensus::EMPTY_ROOT_HASH);
