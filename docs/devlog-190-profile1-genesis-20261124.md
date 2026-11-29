@@ -1364,3 +1364,9 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
 - **Change**: `Profile1Config::from_genesis` now rejects `altSigTx: true` and `frameBlocks: true`. An explicit `false` stays valid. `resolve_genesis_profile` propagates the error, and `install_genesis_profile` then refuses to start.
 - **Test**: `a_profile1_genesis_with_alt_sig_tx_or_frame_blocks_is_refused` in crates/n42-chainspec/tests/profile1_vectors.rs.
 - **Note**: rs first suggested that 0x50 is valid when the genesis has altSigTx, then corrected it. fleet7 is an all-Rust bench chain outside Profile 1. AM36 item 8 uses the fixed set {0x00, 0x01, 0x02, 0x04}.
+
+## §EIP 矩阵补充（2026-11-28）
+
+- 按 n42-58 要求整理 Profile 1 EIP 矩阵（19 个标准点名 EIP + Osaka/Amsterdam），结果已回报；跨客户端缺口（SLOTNUM、Osaka/Amsterdam 指令与预编译、6110 存款日志、8037 上限）由 gov5 生成共享向量 V11 后再补本端。
+- 新测试 `profile1_chain_spec_carries_no_reth_amsterdam`：创世写 `amsterdamTime: 0`，但 chain spec 中 reth Amsterdam 在任何时间戳都不活跃（Osaka、Prague 活跃），创世头无 BAL 哈希。此前只靠 element-22 解码间接证明。
+- 修正 `eip8282_builder_requests_active` 注释：n42-rs 计划的原生链开关未落地，不是共享规则。
