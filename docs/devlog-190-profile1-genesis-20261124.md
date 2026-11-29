@@ -1488,3 +1488,19 @@ CU1 基线腿（77423f2 + B4 修复）：主体 1..10656 用 129.4 s（82.4 blk/
   Profile 1（`build_epoch_manager` 包装，按 `profile1_config()`）声明成员固定：无暂存、无历史记录的 epoch 直接解析为当前集合
   （AM5/AM40 规定如此，不是回退）；暂存的下一集合仍优先。测试 `fixed_membership_resolves_every_epoch_to_the_current_set`。
   n42-consensus 310、consensus-service 410、n42-node-bin 25 项通过。
+
+## gov5 V10b 跨客户端一致性向量：EIP-7708 边界情形（2026-11-29）
+
+- **覆盖范围**：gov5 V10b（`eip7708_edge_cases.json`，gov5 bc9c387b，按 main 861e50cb 生成）与 V10 同一链设置与格式，连续 5 个块：
+  向预编译 0x01/0x05 转值（CALL 与交易）、向 0xff…fe 转值、向 coinbase 转值且优先费与 base fee 销毁不产生日志、
+  内层回滚帧只丢弃本帧日志及整笔回滚（status 0、无日志）、SELFDESTRUCT 到自身（已存在合约无日志；同交易创建的子合约只有创建背书日志，
+  结束时成为仅余额账户，EIP-8246）。每笔交易新增 `gasUsed` 字段（gov5 输出）。
+- **实施**：两个文件逐字节复制到 `crates/n42-node/testdata/profile1/gov5/V10b/`，SHA-256 记入 `gov5/README.md` 并在测试中断言；
+  genesis 与 V10 同一文件（bc9c387b 上 SHA-256 不变），未重复复制。`profile1_vectors.rs` 把 V10 的执行比较抽成
+  `transfer_log_differences(label, vector, spec, config)`（返回差异与最后状态），记录 `gasUsed` 时按相邻累计 gas 之差比较；
+  V10 走同一函数，行为不变。新增 `v10b_genesis_hash_equals_gov5`、`v10b_eip7708_edge_cases_equal_gov5`；后者另断言案例 5 两个子合约
+  余额 5、nonce 0、无代码（README 写明，`postState` 只列余额）。
+- **结果**：genesis 哈希与 genesis QMDB 根一致；5 个块的 receipts root、QMDB 根，每笔交易 status / gasUsed / 累计 gas / 日志，
+  全部 `postState` 均与 gov5 一致，无差异，未改执行代码。
+- **状态**：`cargo test -p n42-node --test profile1_vectors` 23 通过；`cargo clippy -p n42-node --all-targets -- -D warnings` 通过。
+- **刷新（gov5 main d68fbd0d）**：`eip7708_edge_cases.json` 重新逐字节复制（SHA-256 5dd0cfac…1f87f），每个 `postState` 账户新增 nonce / code / codeHash，`v10_post_state` 按向量通用比较这三项，去掉按 README 写死的案例 5 子合约断言。测试侧修正：块的 bundle 不携带未变代码，`apply` 后这些账户 `info.code` 为空，故 code 按 codeHash 从 `db.cache.contracts` 取（与执行器一致）；全部账户一致，23 通过，clippy 通过。
