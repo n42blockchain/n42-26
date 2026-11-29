@@ -1747,6 +1747,44 @@ fn profile1_import_gate(
     Ok(gate)
 }
 
+/// AM39 at `init` and node start: a Profile-1 genesis must carry the
+/// configDigest of its parsed config in `extraData`. Other chains pass.
+fn refuse_pre_am39_profile1_start(genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    if n42_chainspec::profile1::genesis_declares_profile(genesis) {
+        n42_chainspec::profile1::check_profile1_start_genesis(genesis)
+            .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    }
+    Ok(())
+}
+
+/// AM39 at node start: the stored block-0 header carries the configDigest of
+/// the config this node runs with and is the Profile-1 genesis header of the
+/// `--chain` genesis (reth's start-up compares hashes only).
+fn check_profile1_stored_genesis<P>(
+    provider: &P,
+    genesis: &alloy_genesis::Genesis,
+    config: &n42_chainspec::profile1::Profile1Config,
+) -> eyre::Result<()>
+where
+    P: HeaderProvider<Header = Header> + BlockHashReader,
+{
+    let refuse = |error: n42_chainspec::profile1::Profile1GenesisError| {
+        eyre::eyre!("refusing to start: {error}")
+    };
+    let digest = n42_chainspec::profile1::check_profile1_start_genesis(genesis).map_err(refuse)?;
+    let expected = n42_chainspec::profile1::profile1_genesis_header(genesis, config)
+        .map_err(refuse)?
+        .hash();
+    let stored_hash = provider
+        .block_hash(0)?
+        .ok_or_else(|| eyre::eyre!("refusing to start: no stored header 0"))?;
+    let stored = provider
+        .header_by_number(0)?
+        .ok_or_else(|| eyre::eyre!("refusing to start: no stored header 0"))?;
+    n42_chainspec::profile1::check_profile1_stored_genesis(stored_hash, &stored, digest, expected)
+        .map_err(refuse)
+}
+
 /// Resolves the genesis production profile (`config.n42Profile`, mixed
 /// production standard P2) and installs it for the whole process. On Profile 1
 /// a node refuses to start when the environment sets a consensus value the
@@ -1757,6 +1795,7 @@ fn install_genesis_profile(
     let resolved = n42_chainspec::profile1::resolve_genesis_profile(genesis)
         .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
     if resolved.is_some() {
+        refuse_pre_am39_profile1_start(genesis)?;
         n42_chainspec::profile1::refuse_profile1_env()
             .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
     }
@@ -1949,7 +1988,28 @@ fn main() {
         );
     }
 
-    if let Err(err) = Cli::<chainspec_parser::N42ChainSpecParser>::parse().run(async move |mut builder, _| {
+    let cli = Cli::<chainspec_parser::N42ChainSpecParser>::parse();
+    // AM39: a Profile-1 genesis with empty extraData parses (the pre-AM39
+    // vectors replay) but initialises no datadir and starts no node. Checked
+    // before the command runs, so before any datadir is opened. Every command
+    // that may open a datadir read-write (reth then writes the genesis into a
+    // fresh one) is covered; only the commands that never do are exempt:
+    // dump-genesis, p2p, and the read-only export-era and re-execute.
+    let initialises_or_starts = !matches!(
+        cli.command,
+        reth_ethereum_cli::Commands::DumpGenesis(_)
+            | reth_ethereum_cli::Commands::P2P(_)
+            | reth_ethereum_cli::Commands::ExportEra(_)
+            | reth_ethereum_cli::Commands::ReExecute(_)
+    );
+    if initialises_or_starts
+        && let Some(chain) = cli.command.chain_spec()
+        && let Err(error) = refuse_pre_am39_profile1_start(&chain.genesis)
+    {
+        eprintln!("Error: {error:?}");
+        std::process::exit(1);
+    }
+    if let Err(err) = cli.run(async move |mut builder, _| {
         let engine_config = builder.config().tree_config();
         validate_immediate_persistence(
             engine_config.persistence_threshold(),
@@ -2940,8 +3000,22 @@ fn main() {
         let rpc_qmdb_archive = qmdb_archive;
         let rpc_admin_token = std::env::var("N42_ADMIN_TOKEN").ok();
         let rpc_validator_public_key = my_pubkey.clone();
+        // AM39: stored header 0 against the digest of the configuration,
+        // after reth opened the datadir and compared the genesis hash, before
+        // the engine and the RPC servers start (reth runs this hook between
+        // building the components and launching either).
+        let stored_genesis_check = profile1
+            .clone()
+            .map(|config| (builder.config().chain.genesis.clone(), config));
         let handle = builder
             .node(n42_node)
+            .on_component_initialized(move |node| {
+                if let Some((genesis, config)) = &stored_genesis_check {
+                    check_profile1_stored_genesis(&node.provider, genesis, config)?;
+                    info!(target: "n42::profile1", "stored header 0 carries the AM39 configDigest");
+                }
+                Ok(())
+            })
             .extend_rpc_modules(move |ctx| {
                 let mut rpc_server = N42RpcServer::new(rpc_consensus_state)
                     .with_validator_public_key(rpc_validator_public_key)

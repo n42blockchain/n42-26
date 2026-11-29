@@ -226,10 +226,11 @@ pub struct Profile1HeaderView {
     pub leader_index: u32,
 }
 
-/// The view a Profile-1 header carries in its extra data; genesis (empty
-/// extra) is view 0.
+/// The view a Profile-1 header carries in its extra data; genesis is view 0
+/// (block 0 carries no seal: its extra data is empty before AM39 and the
+/// 32-byte configDigest after).
 pub fn profile1_header_view(header: &Profile1Header) -> Result<u64, Profile1HeaderInvalid> {
-    if header.header.number == 0 && header.header.extra_data.is_empty() {
+    if header.header.number == 0 {
         return Ok(0);
     }
     header
