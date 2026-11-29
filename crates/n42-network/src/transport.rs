@@ -139,6 +139,11 @@ pub struct TransportConfig {
     pub enable_mdns: bool,
     /// Enable Kademlia DHT for WAN peer discovery (production).
     pub enable_kademlia: bool,
+    /// `N42_H2_IDENTIFY_PRIVATE`: identify announces no listen addresses and
+    /// caches none of the ones peers announce, and mDNS/Kademlia stay off, so
+    /// the static peer addresses are the only ones any dial can use. See
+    /// [`identify_addrs_private`].
+    pub identify_private: bool,
     pub max_established_incoming: u32,
     pub max_established_outgoing: u32,
     pub max_established_total: u32,
@@ -226,6 +231,7 @@ impl TransportConfig {
             retain_scores,
             enable_mdns: false,
             enable_kademlia: false,
+            identify_private: identify_addrs_private(),
             // Scale connection limits with network size so that every validator
             // can maintain direct connections to all peers when needed.
             max_established_incoming: 128u32.max(max_peers as u32 + 16),
@@ -369,6 +375,7 @@ impl Default for TransportConfig {
             retain_scores: 4,
             enable_mdns: false,
             enable_kademlia: false,
+            identify_private: identify_addrs_private(),
             max_established_incoming: 128,
             max_established_outgoing: 64,
             max_established_total: 192,
@@ -382,6 +389,52 @@ impl Default for TransportConfig {
             #[cfg(feature = "test-hooks")]
             test_gossip_max_transmit: None,
         }
+    }
+}
+
+/// `N42_H2_IDENTIFY_PRIVATE=1`: identify neither announces this node's listen
+/// addresses nor remembers the ones peers announce, and no other discovery
+/// source (identify, mDNS, Kademlia) feeds the address book. Off by default.
+///
+/// For fault-injection rounds behind a TCP/UDP proxy (`scripts/netfault` in
+/// n42-rs): with the default, every peer learns this node's real listen port
+/// from identify, and libp2p offers the learned address to any dial by peer
+/// id (a request-response send to a disconnected peer extends its addresses
+/// through the behaviours), while the reconnection manager replaces the static
+/// address with the announced ones. Either way a redial can bypass the proxy.
+/// With the knob set, the static peer addresses (`N42_TRUSTED_PEERS` and the
+/// validator auto-dial list) are the only ones this node dials. Same name and
+/// semantics as the n42-rs knob.
+pub fn identify_addrs_private() -> bool {
+    identify_private_from(std::env::var("N42_H2_IDENTIFY_PRIVATE").ok().as_deref())
+}
+
+fn identify_private_from(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Applies [`TransportConfig::identify_private`] to an identify config: hide
+/// our listen addresses (only explicitly confirmed external addresses, of
+/// which N42 sets none, remain) and disable the discovered-address cache,
+/// which is what emits `NewExternalAddrOfPeer` and answers dials by peer id.
+fn identify_config(config: libp2p::identify::Config, private: bool) -> libp2p::identify::Config {
+    if private {
+        config.with_hide_listen_addrs(true).with_cache_size(0)
+    } else {
+        config
+    }
+}
+
+/// mDNS and Kademlia both learn peer addresses that bypass the static list,
+/// so the private mode keeps them off whatever was requested.
+fn discovery_enabled(config: &TransportConfig) -> (bool, bool) {
+    if config.identify_private {
+        (false, false)
+    } else {
+        (config.enable_mdns, config.enable_kademlia)
     }
 }
 
@@ -508,6 +561,16 @@ fn build_swarm_with_transports(
 
     let peer_id = keypair.public().to_peer_id();
 
+    let (enable_mdns, enable_kademlia) = discovery_enabled(&config);
+    if config.identify_private {
+        tracing::info!(
+            requested_mdns = config.enable_mdns,
+            requested_kademlia = config.enable_kademlia,
+            "N42_H2_IDENTIFY_PRIVATE: identify hides listen addresses and caches none; \
+             mDNS and Kademlia disabled; only static peer addresses are dialed"
+        );
+    }
+
     let build_behaviour = |key: &Keypair| {
         let peer_score_params = build_peer_score_params();
         let thresholds = PeerScoreThresholds {
@@ -542,11 +605,12 @@ fn build_swarm_with_transports(
             Some(idx) => format!("n42/1.0.0/v{idx}"),
             None => "n42/1.0.0".to_string(),
         };
-        let identify = libp2p::identify::Behaviour::new(
+        let identify = libp2p::identify::Behaviour::new(identify_config(
             libp2p::identify::Config::new("/n42/1.0.0".into(), key.public())
                 .with_agent_version(agent_version)
                 .with_interval(Duration::from_secs(10)),
-        );
+            config.identify_private,
+        ));
 
         let state_sync = libp2p::request_response::Behaviour::new(
             [(
@@ -676,7 +740,7 @@ fn build_swarm_with_transports(
                 .with_request_timeout(Duration::from_secs(5)),
         );
 
-        let mdns = if config.enable_mdns {
+        let mdns = if enable_mdns {
             let mdns_config = libp2p::mdns::Config {
                 ttl: Duration::from_secs(300),
                 query_interval: Duration::from_secs(60),
@@ -696,7 +760,7 @@ fn build_swarm_with_transports(
             Toggle::from(None)
         };
 
-        let kademlia = if config.enable_kademlia {
+        let kademlia = if enable_kademlia {
             let local_peer_id = key.public().to_peer_id();
             let store = libp2p::kad::store::MemoryStore::new(local_peer_id);
             let mut kad_config =
@@ -924,6 +988,42 @@ mod tests {
         assert_eq!(config.mesh_d_high, 12);
         assert_eq!(config.mesh_outbound_min, 2);
         assert_eq!(config.retain_scores, 4);
+    }
+
+    #[test]
+    fn identify_private_is_off_unless_asked() {
+        assert!(!super::identify_private_from(None));
+        assert!(!super::identify_private_from(Some("")));
+        assert!(!super::identify_private_from(Some("0")));
+        assert!(!super::identify_private_from(Some("false")));
+        assert!(!super::identify_private_from(Some("lots")));
+        assert!(super::identify_private_from(Some("1")));
+        assert!(super::identify_private_from(Some(" on ")));
+        assert!(super::identify_private_from(Some("TRUE")));
+        assert!(super::identify_private_from(Some("yes")));
+    }
+
+    #[test]
+    fn identify_private_hides_listen_addrs_and_disables_discovery() {
+        let key = Keypair::generate_ed25519();
+        let base = || libp2p::identify::Config::new("/n42/1.0.0".into(), key.public());
+
+        let open = super::identify_config(base(), false);
+        assert!(!open.hide_listen_addrs());
+        assert_eq!(open.cache_size(), base().cache_size());
+        let private = super::identify_config(base(), true);
+        assert!(private.hide_listen_addrs());
+        assert_eq!(private.cache_size(), 0);
+
+        let mut config = TransportConfig {
+            enable_mdns: true,
+            enable_kademlia: true,
+            identify_private: false,
+            ..TransportConfig::default()
+        };
+        assert_eq!(super::discovery_enabled(&config), (true, true));
+        config.identify_private = true;
+        assert_eq!(super::discovery_enabled(&config), (false, false));
     }
 
     #[test]

@@ -134,6 +134,21 @@ impl ReconnectionManager {
     }
 }
 
+#[cfg(test)]
+impl ReconnectionManager {
+    /// The addresses held for `peer`, first one dialed.
+    pub(crate) fn addrs_for_test(&self, peer: &PeerId) -> Option<&[Multiaddr]> {
+        self.peers.get(peer).map(|state| state.addrs.as_slice())
+    }
+
+    /// Makes `peer` due for a reconnect now, skipping its backoff.
+    pub(crate) fn retry_now_for_test(&mut self, peer: &PeerId) {
+        if let Some(state) = self.peers.get_mut(peer) {
+            state.next_attempt = Instant::now();
+        }
+    }
+}
+
 impl Default for ReconnectionManager {
     fn default() -> Self {
         Self::new()
