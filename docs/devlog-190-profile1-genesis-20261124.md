@@ -1382,3 +1382,30 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
   无差异，未改执行代码。README 中两处 EIP 文本不明确处（带值创建交易按 CREATE 记 R4 日志；同交易创建账户自毁到自身后保留为
   仅余额账户、自毁到他人后因为空账户而消失）n42-26（evm2）与 gov5 的解读相同。
 - **状态**：`cargo test -p n42-node --test profile1_vectors` 17 通过；`cargo clippy -p n42-node --all-targets -D warnings` 通过。
+
+### 19.11 gov5 V11 跨客户端一致性向量：Osaka/Amsterdam 执行集（2026-11-28）
+
+- **覆盖范围**：gov5 V11（`osaka_amsterdam.json`，gov5 main d9e57818）在标准 genesis 加 `allocAdditions` 上连续执行 10 个块：
+  MODEXP（EIP-7823/7883）、P256VERIFY（0x100，EIP-7951）、CLZ（EIP-7939）、DUPN/SWAPN/EXCHANGE（EIP-8024）、SLOTNUM = 块号
+  （EIP-7843 + AM1）、EIP-8038 访问成本、EIP-8246 同块自毁、EIP-6110 存款请求与 requestsHash、EIP-8037 上限（Profile 1 上不可能触发）；
+  另有 2 条 `refusals` 与 4 条 `depositLogLayouts`。
+- **实施**：文件逐字节复制到 `crates/n42-node/testdata/profile1/gov5/V11/`，SHA-256 记入 `gov5/README.md` 并在测试中断言；genesis 与 V10
+  是同一个文件，未重复复制。`profile1_vectors.rs` 新增 `run_v11`：每块比较 receipts root、QMDB 根、块自身的 requests 与 requestsHash、
+  每笔交易 status / gasUsed / cumulativeGasUsed / 日志（含 prober 记录的返回数据）、可机检的 `expect` 行（status、gasUsed、prober 的
+  success / precompile gas / output / 全部转发 gas 被消耗），以及按 EIP 文本手写的 CLZ 与 EIP-8038 GAS 差值；`postStorage` / `postState`
+  按给出字段比较。V11 头部无 prevRandao（按 0 处理），并断言 slotNumber = number。
+- **发现（gov5 侧）**：按本节点规则（genesis alloc 的 storage 计入 QMDB，A7）genesis QMDB 根为 0xf7bb…3018，gov5 为 0x73a0…8854；
+  去掉 `0x..c106` 的两个 genesis storage 槽后与 gov5 完全一致。原因：gov5 `internal/genesis_qmdb.go` 的 `readPlainStateForQMDB`
+  只接受 54 字节或 ≥60 字节的 storage 键，而 gov5 自己的 plain storage 键是 `addr || slot` 52 字节（`PlainGenerateCompositeStorageKey`），
+  于是 genesis 的 storage 全部被跳过；EVM 状态里这些槽仍在（EIP-8038 探针的 SSTORE 5→6 成本证明）。`SeedQMDBGenesis` / `QMDBGenesisRoot`
+  走同一函数，生产 genesis 若带 storage 也会如此。因此每块的 QMDB 根与 genesis 哈希都不同，其他全部一致。
+  `v11_osaka_amsterdam_equal_gov5`、`v11_genesis_hash_equals_gov5` 保持原样并以 `#[ignore]`（附原因）标注；
+  `v11_equal_gov5_with_gov5_genesis_tree` 用 gov5 的建树方式（树中无 genesis storage，EVM 状态保留）跑同一链，10 块全部一致（含全部 QMDB 根）。
+- **refusals**：两条在第 11 块单独执行均被拒绝，原因都是 `TransactionGasLimitMoreThanAvailableBlockGas`（480,000,001 与 2^32 都超过块 gas）；
+  gov5 对 2^32 报 EIP-8037 上限。结论相同（拒绝），仅报错的检查顺序不同，符合 README 中"上限在 Profile 1 上不可能单独起作用"。
+- **depositLogLayouts**：用发出指定日志数据的代码替换存款合约，在第 8 块的前置状态上执行第 8 块。evm2 `extract_deposit_data`
+  （`vendor/dependency-repairs/evm2-66687c18/src/block/ethereum/execution.rs`，经 `block_requests_from_receipts`）要求长度恰为 576、五个偏移字固定、
+  五个长度字固定：主网布局 → 接受并产生与第 8 块相同的请求；pubkey 偏移 0xc0 → 块无效（invalid offset for deposit field 0）；
+  608 字节与 575 字节 → 块无效（invalid deposit event data length）。四条均与 EIP-6110 一致；gov5 在 0xc0 偏移和 608 字节两条上接受，与 EIP 不一致。
+- **状态**：`cargo test -p n42-node --test profile1_vectors` 20 通过、2 忽略（gov5 genesis 发现）；clippy `-D warnings` 通过。
+- **后续**：把 gov5 genesis storage 键长问题反馈给 gov5（修复后 genesisQmdbStateRoot 与各块 QMDB 根需重新生成，届时去掉两个 `#[ignore]`）。
