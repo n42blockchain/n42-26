@@ -1,10 +1,13 @@
-//! AM41: reth's offline rollback subcommands and the consensus data dir.
+//! AM41: reth's offline block-DB writers and the consensus data dir.
 //!
 //! These tests run the real `n42-node` binary.
 //!
-//! - On a Profile-1 chain the rollback subcommands are refused before they
-//!   open anything. They would roll back the block DB but not the QMDB state
-//!   commitment, which lives under `N42_DATA_DIR`.
+//! - On a Profile-1 chain the offline subcommands that move the block DB
+//!   without the QMDB state commitment (rollbacks: `stage unwind|drop|run`,
+//!   `db clear|drop`; advances: `import`, `import-era`, `init-state`,
+//!   `download`, `db stage-checkpoints set`, `prune`) are refused before they open
+//!   anything. QMDB lives under `N42_DATA_DIR`, which reth's CLI never opens.
+//!   `init` stays allowed: it writes the genesis only.
 //! - Where they stay allowed (non-Profile-1 chains), they run reth's own
 //!   Ethereum components with only reth's `--datadir`. They never touch the
 //!   AM35 vote/lock journal, the view snapshot or the QMDB files, even when
@@ -162,6 +165,55 @@ fn profile1_refuses_rollback_subcommands_before_opening_anything() {
                 "drop",
                 "--force",
             ],
+            // Offline writes that advance the block DB without QMDB.
+            &[
+                "import",
+                "--datadir",
+                reth_arg,
+                "--chain",
+                genesis,
+                "/nonexistent/blocks.rlp",
+            ],
+            &[
+                "import-era",
+                "--datadir",
+                reth_arg,
+                "--chain",
+                genesis,
+                "--path",
+                "/nonexistent/era",
+            ],
+            &[
+                "init-state",
+                "--datadir",
+                reth_arg,
+                "--chain",
+                genesis,
+                "/nonexistent/state.jsonl",
+            ],
+            &[
+                "download",
+                "--datadir",
+                reth_arg,
+                "--chain",
+                genesis,
+                "--url",
+                "http://127.0.0.1:9/none",
+            ],
+            &[
+                "db",
+                "--datadir",
+                reth_arg,
+                "--chain",
+                genesis,
+                "stage-checkpoints",
+                "set",
+                "--stage",
+                "finish",
+                "--block-number",
+                "100",
+            ],
+            &["prune", "--datadir", reth_arg, "--chain", genesis],
         ];
         for args in refused {
             let output = run(args, &consensus);

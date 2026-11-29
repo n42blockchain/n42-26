@@ -1849,19 +1849,48 @@ fn subcommand_path(matches: &clap::ArgMatches) -> Vec<String> {
     path
 }
 
-/// AM41: refuses a rollback subcommand on a Profile-1 chain spec. Every build
-/// refuses; it is a consistency rule, not an injection gate.
-fn profile1_rollback_refusal(path: &[String], profile1: bool) -> Option<String> {
+/// reth subcommands that write blocks, state or history into the block DB
+/// offline, moving it ahead of (or away from) the QMDB state commitment. reth's CLI
+/// dispatches them to its own Ethereum components (`Cli::run`), so none of
+/// them writes QMDB under `N42_DATA_DIR`; n42-26 has no Profile-1 import path
+/// that does (a Profile-1 node takes blocks only through its running node,
+/// which commits QMDB with each block). `init` is not here: it writes the
+/// genesis only, and the node builds the QMDB genesis base from the same
+/// genesis at start (`load_profile1_execution_base`).
+const PROFILE1_REFUSED_ADVANCES: &[&[&str]] = &[
+    &["import"],
+    &["import-era"],
+    &["init-state"],
+    &["download"],
+    &["db", "stage-checkpoints", "set"],
+    // Writes MDBX history (prune checkpoints and pruned tables) offline;
+    // refused as in n42-rs (fix/p1-offline-unwind).
+    &["prune"],
+];
+
+/// AM41: refuses, on a Profile-1 chain spec, an offline subcommand that moves
+/// the block DB without moving QMDB in step. Every build refuses; it is a
+/// consistency rule, not an injection gate.
+fn profile1_offline_write_refusal(path: &[String], profile1: bool) -> Option<String> {
     if !profile1 {
         return None;
     }
-    let refused = PROFILE1_REFUSED_ROLLBACKS.iter().find(|refused| {
+    let matches = |refused: &&&[&str]| {
         path.len() >= refused.len() && refused.iter().zip(path).all(|(a, b)| a == b)
-    })?;
+    };
+    if let Some(refused) = PROFILE1_REFUSED_ROLLBACKS.iter().find(matches) {
+        return Some(format!(
+            "`{}` is refused on a Profile-1 chain (AM41): it rolls back the block DB but not the \
+             QMDB state commitment under N42_DATA_DIR, which would leave the two apart. Resync \
+             the node or restore both from one snapshot instead.",
+            refused.join(" ")
+        ));
+    }
+    let refused = PROFILE1_REFUSED_ADVANCES.iter().find(matches)?;
     Some(format!(
-        "`{}` is refused on a Profile-1 chain (AM41): it rolls back the block DB but not the QMDB \
-         state commitment under N42_DATA_DIR, which would leave the two apart. Resync the node \
-         or restore both from one snapshot instead.",
+        "`{}` is refused on a Profile-1 chain (AM41): it writes the block DB offline without the \
+         QMDB state commitment under N42_DATA_DIR, which would leave the two apart. Let the node \
+         sync the blocks, or restore both from one snapshot instead.",
         refused.join(" ")
     ))
 }
@@ -1967,9 +1996,9 @@ fn main() {
         );
     }
 
-    // AM41 (note n42-rs e995422d9): a rollback tool that cannot roll the QMDB
-    // state commitment back together with the block DB refuses on a
-    // Profile-1 chain instead of leaving the two apart.
+    // AM41 (note n42-rs e995422d9): an offline tool that cannot move the QMDB
+    // state commitment together with the block DB (rollbacks, imports)
+    // refuses on a Profile-1 chain instead of leaving the two apart.
     let mut cli_matches =
         <Cli<chainspec_parser::N42ChainSpecParser> as CommandFactory>::command().get_matches();
     let cli_path = subcommand_path(&cli_matches);
@@ -1981,7 +2010,7 @@ fn main() {
         .command
         .chain_spec()
         .is_some_and(|spec| n42_chainspec::profile1::genesis_declares_profile(&spec.genesis));
-    if let Some(refusal) = profile1_rollback_refusal(&cli_path, cli_profile1) {
+    if let Some(refusal) = profile1_offline_write_refusal(&cli_path, cli_profile1) {
         eprintln!("error: {refusal}");
         std::process::exit(2);
     }
@@ -4804,39 +4833,54 @@ mod observer_identity_tests {
     use std::io::Write;
 
     #[test]
-    fn profile1_refuses_only_the_rollback_subcommands() {
+    fn profile1_refuses_only_the_offline_writes_that_skip_qmdb() {
         let path = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
-        for refused in PROFILE1_REFUSED_ROLLBACKS {
+        for (refused, says) in PROFILE1_REFUSED_ROLLBACKS
+            .iter()
+            .map(|r| (r, "rolls back"))
+            .chain(
+                PROFILE1_REFUSED_ADVANCES
+                    .iter()
+                    .map(|r| (r, "writes the block DB")),
+            )
+        {
             let mut deeper = path(refused);
-            deeper.push("num-blocks".to_owned());
+            deeper.push("deeper".to_owned());
+            let message = profile1_offline_write_refusal(&deeper, true)
+                .unwrap_or_else(|| panic!("{refused:?} not refused"));
             assert!(
-                profile1_rollback_refusal(&deeper, true).is_some(),
-                "{refused:?}"
+                message.contains("AM41") && message.contains("QMDB") && message.contains(says),
+                "{message}"
             );
             assert!(
-                profile1_rollback_refusal(&deeper, false).is_none(),
+                profile1_offline_write_refusal(&deeper, false).is_none(),
                 "{refused:?}"
             );
         }
         for allowed in [
             &["node"][..],
             &["init"],
+            &["export-era"],
+            &["dump-genesis"],
+            &["snapshot-manifest"],
+            &["re-execute"],
+            &["p2p"],
+            &["config"],
+            &["stage"],
             &["stage", "dump"],
             &["db", "stats"],
             &["db", "path"],
-            &["prune"],
-            &["stage"],
+            &["db", "stage-checkpoints", "get"],
+            &["db", "prune-checkpoints", "set"],
+            &["db", "settings", "set"],
+            &["db", "repair-trie"],
+            &["db", "migrate-v2"],
         ] {
             assert!(
-                profile1_rollback_refusal(&path(allowed), true).is_none(),
+                profile1_offline_write_refusal(&path(allowed), true).is_none(),
                 "{allowed:?}"
             );
         }
-        let message = profile1_rollback_refusal(&path(&["stage", "unwind"]), true).unwrap();
-        assert!(
-            message.contains("AM41") && message.contains("QMDB"),
-            "{message}"
-        );
     }
 
     #[test]

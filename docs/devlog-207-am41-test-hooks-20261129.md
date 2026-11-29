@@ -225,10 +225,7 @@ QMDB 在旧 head、且无法启动的数据目录。
   snapshot instead.``
   在打开任何数据库之前拒绝。所有构建都拒绝（一致性规则，不是注入门槛；test-hooks + 4242 也不放行）。
   与 AM39 分支（`feat/am39-config-rules`，未合并，整体拒绝 Profile 1 上的 `db`）相互独立。
-- 仍允许：Profile 1 上的 `init`、`db path/stats/...` 等只读或非回滚子命令、`stage dump`（写到新库）、`prune`
-  （节点本身在 Profile 1 拒绝剪枝参数，离线 prune 不移动 head）；非 Profile-1 链上全部照旧。
-- 未覆盖：`import`/`init-state` 会让 MDBX 走到 QMDB 前面（方向相反，devlog-198 处理过"reth 领先快照"的重启），
-  本次不拒绝，记入后续。
+- 仍允许与离线写入（import 等）：见下节"离线写入：完整拒绝表"。
 
 ### 测试
 
@@ -255,3 +252,60 @@ QMDB 在旧 head、且无法启动的数据目录。
   `TEST HOOK ARMED: the process aborts after this durable boundary … chain_id=4242`（只有两个节点在线，没有达到投票，未触发 abort）。
 - 新 release strings：`is refused on a Profile-1 chain (AM41)` 默认 1 / test-hooks 1；注入文本计数与上表相同（默认 0）。
 - 临时数据 5 MB，二进制与数据目录已删除。
+
+## 离线写入：完整拒绝表（2026-11-29 第二次补充，PR #81）
+
+### 裁决
+
+任何让 MDBX 前进而 QMDB 不同步前进的离线写入（import、import-era、init-state 等）在 Profile-1 数据目录上
+以退出码 2 拒绝、且在打开任何东西之前；唯一例外是同时写 QMDB 的正常 Profile-1 导入路径（若存在）。
+随后与 n42-rs（分支 `fix/p1-offline-unwind`）对齐：`prune` 也拒绝（它离线写 MDBX 历史）。
+
+### 路由与 QMDB
+
+`n42-node` 的 CLI 是未扩展的 `reth_ethereum_cli::Cli<N42ChainSpecParser>`（`bin/n42-node/src/main.rs:2005`，
+无 `Ext` 子命令）。除 `node` 外的所有子命令都由 `Cli::run` → `run_commands_with` 分派到 reth 自己的
+`EthereumNode` 组件（`reth/crates/ethereum/cli/src/app.rs:68-86`、`:198-213`），不经过 N42 启动闭包。
+QMDB 只在 `node` 的启动闭包里由 `load_profile1_execution_base` 打开和写入（`main.rs:2343`，路径
+`N42_DATA_DIR/gov5_qmdb_branches.bin`）。因此 **reth CLI 中不存在同时写 QMDB 的 Profile-1 导入路径**；
+Profile-1 节点只通过运行中的节点（区块导入/range catch-up 每块提交 QMDB）获取区块。
+`n42-init-snapshot` 是单独的二进制（gov5 状态快照初始化），不是 `n42-node` 子命令，不在本表内。
+
+`init` 保持允许：`InitCommand::execute`（`reth/crates/cli/commands/src/init_cmd.rs:21-35`）只经
+`EnvironmentArgs::init(RW)` 写 genesis 块；节点启动时 `load_profile1_execution_base` 由同一 genesis 构建
+QMDB 的 genesis base，两者一致（临时 4242 链即从空目录由节点自身 init 并正常出块）。
+
+### 表（Profile-1 genesis；非 Profile-1 链全部照旧）
+
+| 子命令 | reth 打开方式 | 处理 | 理由 |
+|---|---|---|---|
+| `stage unwind` | RW | 拒绝（rollback 文案） | 回滚 MDBX，QMDB 不动；实测半途失败并使节点无法启动 |
+| `stage drop` | RW | 拒绝（rollback） | 删除 stage 表/静态文件 |
+| `stage run` | RW | 拒绝（rollback） | 先 unwind 区间再重跑 |
+| `db clear` / `db drop` | RW | 拒绝（rollback） | 删表/删库 |
+| `import` | RW（`import.rs:59`） | 拒绝（advance 文案） | RLP 区块写入 MDBX，不写 QMDB |
+| `import-era` | RW（`import_era.rs:93`） | 拒绝（advance） | 同上 |
+| `init-state` | RW（`init_state/mod.rs:78`） | 拒绝（advance） | 状态 dump 写入 MDBX 某高度 |
+| `download` | 写 datadir | 拒绝（advance） | 用快照替换 MDBX/静态文件 |
+| `db stage-checkpoints set` | RW | 拒绝（advance） | 直接改 stage checkpoint（可移动 Finish） |
+| `prune` | RW（`prune.rs:38`） | 拒绝（advance 文案） | 离线写 MDBX 历史，与 n42-rs 对齐 |
+| `init` | RW | 允许 | 只写 genesis，与 QMDB genesis 一致 |
+| `db stats/list/get/path/checksum/version/static-file-header/stage-checkpoints get/prune-checkpoints get/settings get/account-storage/state/diff/copy` | RO / 读 | 允许 | 只读（`copy` 写到别处） |
+| `db prune-checkpoints set`、`db settings set`、`db repair-trie`、`db migrate-v2` | RW | 允许（记录） | 不移动 head；n42-rs 对齐表未列，留作后续评估 |
+| `stage dump` | 源库 RW（`stage/dump/mod.rs:129`，仅 reth 打开时的一致性修复）、写 `--output-datadir` | 允许 | 不改节点数据 |
+| `re-execute` | RO（`re_execute.rs:91`） | 允许 | 已确认只读 |
+| `export-era` | RO（`export_era.rs:97`） | 允许 | 只读 |
+| `dump-genesis`、`config`、`p2p`、`snapshot-manifest` | 不开库 | 允许 | 不写节点数据 |
+| `import-receipts` | — | 不存在 | 只在 op-reth CLI 中；n42-node 未暴露 |
+
+拒绝文案均含 `refused on a Profile-1 chain (AM41)`：rollback 类为 "it rolls back the block DB but not the QMDB
+state commitment …"，advance 类为 "it writes the block DB offline without the QMDB state commitment … Let the
+node sync the blocks, or restore both from one snapshot instead."
+
+### 测试
+
+- `am41_rollback.rs::profile1_refuses_rollback_subcommands_before_opening_anything`：在 1144 与 4242 两个
+  Profile-1 genesis 上新增 `import`、`import-era`、`init-state`、`download`、`db stage-checkpoints set`、`prune`
+  各一例（共 12 例），与原 6 例相同断言：退出码 2、AM41 文案、未创建 datadir、共识/QMDB 7 个文件字节不变；
+  之后 `init` 与 `db path` 仍成功。
+- `main.rs` 单测改为 `profile1_refuses_only_the_offline_writes_that_skip_qmdb`：两类拒绝表 + 18 条放行路径。
