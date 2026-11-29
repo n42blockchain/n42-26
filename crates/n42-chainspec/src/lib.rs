@@ -434,10 +434,20 @@ pub fn n42_dev_chainspec_with_alloc(validators: &[ValidatorInfo]) -> Arc<ChainSp
 /// Load a chain spec from a genesis JSON file (production use).
 ///
 /// The file should contain a standard Ethereum-style genesis JSON with
-/// `alloc`, `config`, etc. fields.
+/// `alloc`, `config`, etc. fields. A Profile-1 genesis (`config.n42Profile`)
+/// goes through the Profile-1 reader and the AM39 start check instead.
 pub fn n42_chainspec_from_genesis(genesis_path: &Path) -> Result<Arc<ChainSpec>, String> {
     let content = std::fs::read_to_string(genesis_path)
         .map_err(|e| format!("read genesis {}: {e}", genesis_path.display()))?;
+    if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&content)
+        && profile1::raw_genesis_declares_profile(&raw)
+    {
+        let (spec, _, _) = profile1::profile1_chain_spec_from_text(&content)
+            .map_err(|e| format!("genesis {}: {e}", genesis_path.display()))?;
+        profile1::check_profile1_start_genesis(&spec.genesis)
+            .map_err(|e| format!("genesis {}: {e}", genesis_path.display()))?;
+        return Ok(Arc::new(spec));
+    }
     let genesis: Genesis = serde_json::from_str(&content)
         .map_err(|e| format!("parse genesis {}: {e}", genesis_path.display()))?;
     Ok(Arc::new(
@@ -998,5 +1008,19 @@ epoch_length = 0
         with_chain_id_env(Some("not-a-number"), || {
             assert_eq!(effective_chain_id(), N42_CHAIN_ID);
         });
+    }
+
+    /// AM39 built-in specs: n42-26 embeds no Profile-1 spec. The specs built
+    /// in code are not Profile 1 (no `n42Profile`), so the raw-text rule has
+    /// nothing to scan; a Profile-1 spec added here must ship as JSON text.
+    #[test]
+    fn built_in_specs_are_not_profile1() {
+        let validators = ConsensusConfig::dev_multi(4).initial_validators;
+        for spec in [
+            n42_dev_chainspec(),
+            n42_dev_chainspec_with_alloc(&validators),
+        ] {
+            assert!(!profile1::genesis_declares_profile(&spec.genesis));
+        }
     }
 }

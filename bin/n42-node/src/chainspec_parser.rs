@@ -1,11 +1,12 @@
 //! The node's `--chain` parser.
 //!
 //! A genesis file whose `config` carries `n42Profile` is a production-profile
-//! chain: it is checked as written (closed key lists, P4) and its genesis
-//! header is the Profile-1 header (A6), so every subcommand (`init`, `node`,
-//! `db`, …) sees the standard genesis hash. Any other value (`dev`, a named
-//! chain, a genesis without the field) goes to reth's Ethereum parser
-//! unchanged.
+//! chain: it is checked as written (the AM39 key and literal rules over the
+//! file's bytes, closed key lists, P4, `extraData` equal to the AM39
+//! configDigest when it is not empty) and its genesis header is the Profile-1 header (A6), so every
+//! subcommand (`init`, `node`, `db`, …) sees the standard genesis hash. Any
+//! other value (`dev`, a named chain, a genesis without the field) goes to
+//! reth's Ethereum parser unchanged.
 
 use reth_chainspec::ChainSpec;
 use reth_cli::chainspec::ChainSpecParser;
@@ -15,15 +16,16 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct N42ChainSpecParser;
 
-/// The genesis JSON behind a `--chain` value, when it is a file path or
-/// inline JSON (reth's `parse_genesis` order: a readable path first).
-fn raw_genesis(value: &str) -> Option<serde_json::Value> {
+/// The genesis text and JSON behind a `--chain` value, when it is a file
+/// path or inline JSON (reth's `parse_genesis` order: a readable path first).
+fn raw_genesis(value: &str) -> Option<(String, serde_json::Value)> {
     let text = match std::fs::read_to_string(value) {
         Ok(text) => text,
         Err(_) if value.contains('{') => value.to_owned(),
         Err(_) => return None,
     };
-    serde_json::from_str(&text).ok()
+    let raw = serde_json::from_str(&text).ok()?;
+    Some((text, raw))
 }
 
 impl ChainSpecParser for N42ChainSpecParser {
@@ -33,10 +35,10 @@ impl ChainSpecParser for N42ChainSpecParser {
 
     fn parse(value: &str) -> eyre::Result<Arc<ChainSpec>> {
         if !EthereumChainSpecParser::SUPPORTED_CHAINS.contains(&value)
-            && let Some(raw) = raw_genesis(value)
+            && let Some((text, raw)) = raw_genesis(value)
             && n42_chainspec::profile1::raw_genesis_declares_profile(&raw)
         {
-            let (spec, _, _) = n42_chainspec::profile1::profile1_chain_spec(&raw)
+            let (spec, _, _) = n42_chainspec::profile1::profile1_chain_spec_from_text(&text)
                 .map_err(|error| eyre::eyre!("refusing genesis {value}: {error}"))?;
             return Ok(Arc::new(spec));
         }
@@ -54,12 +56,21 @@ mod tests {
             .join("../../crates/n42-chainspec/testdata/profile1/V1/genesis_8s.json")
     }
 
+    fn am39_genesis() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/n42-chainspec/testdata/profile1/am39/genesis-mxa1-am39.json")
+    }
+
+    fn am39_text() -> String {
+        std::fs::read_to_string(am39_genesis()).unwrap()
+    }
+
     #[test]
     fn a_profile1_file_gets_the_standard_genesis_hash() {
-        let spec = N42ChainSpecParser::parse(v1_genesis().to_str().unwrap()).unwrap();
+        let spec = N42ChainSpecParser::parse(am39_genesis().to_str().unwrap()).unwrap();
         assert_eq!(
             spec.genesis_hash(),
-            "0x188e9d930cfd43317416b0f65e8f98240ae686407ba806b854e98428c3b490dc"
+            "0xc9fbc5b65a59f60c2f814fd6c2fda63bdef50db70149a9658f2da863bbe3ab01"
                 .parse::<alloy_primitives::B256>()
                 .unwrap()
         );
@@ -67,12 +78,64 @@ mod tests {
     }
 
     #[test]
+    fn a_pre_am39_profile1_file_parses_with_its_old_hash() {
+        // AM39: empty extraData parses (V1-V11 replay); `init` and node
+        // start refuse it (`refuse_pre_am39_profile1_start` in main).
+        let spec = N42ChainSpecParser::parse(v1_genesis().to_str().unwrap()).unwrap();
+        assert_eq!(
+            spec.genesis_hash(),
+            "0x188e9d930cfd43317416b0f65e8f98240ae686407ba806b854e98428c3b490dc"
+                .parse::<alloy_primitives::B256>()
+                .unwrap()
+        );
+        assert!(n42_chainspec::profile1::check_profile1_start_genesis(&spec.genesis).is_err());
+    }
+
+    #[test]
+    fn a_wrong_non_empty_extra_data_is_refused_at_parse() {
+        let text = am39_text().replacen(
+            "0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358",
+            "0x133acd14036c095908ef898daae688cb3e47e8054ee5dfc1c2f40b50cd51fb8e",
+            1,
+        );
+        let error = N42ChainSpecParser::parse(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("is not the configDigest"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_profile1_file_with_an_unknown_key_is_refused() {
-        let mut raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(v1_genesis()).unwrap()).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&am39_text()).unwrap();
         raw["config"]["frameBlocks"] = true.into();
         let error = N42ChainSpecParser::parse(&raw.to_string()).unwrap_err();
         assert!(error.to_string().contains("frameBlocks"), "{error}");
+    }
+
+    #[test]
+    fn a_duplicate_key_in_the_file_is_refused() {
+        // serde_json keeps one of two equal keys; the parser sees the text.
+        let text = am39_text().replacen(
+            "\"epochLength\": 10800,",
+            "\"epochLength\": 10800,\n      \"epochLength\": 10800,",
+            1,
+        );
+        let error = N42ChainSpecParser::parse(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate key \"epochLength\""),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_case_variant_of_n42_profile_is_refused_not_loaded_as_a_plain_chain() {
+        let text = am39_text().replacen("\"n42Profile\"", "\"N42Profile\"", 1);
+        let error = N42ChainSpecParser::parse(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("differs only in case"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ Logs are split into separate files by phase for easy maintenance:
 
 | File | Content | Phase |
 |------|---------|-------|
+| [devlog-206-profile1-am39-config-rules-20261129](docs/devlog-206-profile1-am39-config-rules-20261129.md) | Profile 1 AM39（分支未合并，矩阵后统一重生成创世）：创世 `extraData` = configDigest（keccak256("N42P1CFG" ‖ 0x01 ‖ 字段表)），`--chain` 按文本加载并先查重复键/大小写变体键/alloc 地址与 storage 槽按值重复（3a）/> 2^53-1 字面量，P4 后算 digest；与 gov5、n42-rs 的 digest 及 mxa1-am39 创世哈希一致，gov5 45209592 的 18 个拒绝向量全拒；解析接受空 extraData（V1–V11 回放），node/init/init-state 拒绝，启动时核对已存储 0 号块头 | Consensus |
 | [devlog-210-identify-private-20261129](docs/devlog-210-identify-private-20261129.md) | `N42_H2_IDENTIFY_PRIVATE=1`（默认关闭，与 n42-rs 同名）：identify 不宣告监听地址、不缓存对端宣告的地址，mDNS/Kademlia 关闭，identify 不再替换重连的静态地址，静态地址经 `add_peer_address` 成为 request-response 按 peer id 拨号的唯一候选；混合轮次中的 netfault 代理不再被绕过；进程内双 swarm 测试证明只拨静态地址 | Network |
 | [devlog-205-am38-reproposal-recheck-20261129](docs/devlog-205-am38-reproposal-recheck-20261129.md) | AM38 第 6 项澄清（justify 须在构造提案时读取并复核头部 view 约束）：n42-26 无此缺口——leader 只提新块、header view = 构建 view，`handle_payload_build_ready` 发送时按当前 view 与 lock 父块复核、同步读取 lock 作 justify，且未提案时 lock.view < 当前 view；新增迟到 Timeout 重认证父块的竞态测试并做变异验证 | Consensus |
 | [devlog-203-am38-hotstuff2-conformance-20261128](docs/devlog-203-am38-hotstuff2-conformance-20261128.md) | AM38 HotStuff-2 一致性修订（待 owner 裁决，分支未合并）：第 1 项当前 view Timeout、stale NewView、stale Decide 中已验证的 QC 立即采纳为 lock（中途抬锁仍经 `persist_before_commit_vote` 落盘）；第 9 项无 commit 的换 view（TC 等）立即写快照保存 view 与 c，重启后不在持久化 view 及以下提案；第 6 项 Profile 1 投票门执行 `justify.view < header.view <= proposal.view`；取回块携带 QC 的采纳未做 | Consensus |
@@ -226,5 +227,6 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 
 - [devlog-204-rpc-gzip-request-bodies-20261129](docs/devlog-204-rpc-gzip-request-bodies-20261129.md) — RPC accepts gzip/deflate request bodies by default (Blockscout v12); verify script gains a gzip case.
 - [devlog-209-no-vote-after-timeout-20261129](docs/devlog-209-no-vote-after-timeout-20261129.md) — E7a: no Round-1 vote or CommitVote in a view after this node's Timeout; timeout view journalled in the vote log before broadcast and restored on restart. Part 2: AM42 rejoin entry (catch-up suspends votes; base timer, standing-proposal vote, Timeout only without a vote; behind leader times out at once) and the AM43 interim floor (operator floor or abstain; 32-byte vote log).
+- [devlog-208-explorer-rpc-perf-20261129](docs/devlog-208-explorer-rpc-perf-20261129.md) — Blockscout indexing: per-block trace cache for debug_trace* (trace-tx 30x, byte-bounded by N42_TRACE_BLOCK_CACHE_MB, default 512) and concurrent JSON-RPC batches (default 16); byte-identical answers.
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
