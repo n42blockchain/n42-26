@@ -66,6 +66,31 @@ struct Replayed {
 }
 
 impl ConsensusService {
+    /// Profile 1: puts the header of a journalled block reth persisted into
+    /// the header gate, from the record's native header or, failing that, the
+    /// one its block data carries. A header that does not hash to the record
+    /// is ignored (its children then fail closed as before).
+    fn profile1_seed_persisted_record(&mut self, record: &crate::block_journal::JournalRecord) {
+        let Some(gate) = self.profile1.as_mut() else {
+            return;
+        };
+        let hash = record.block_hash;
+        if gate.header(&hash).is_some() {
+            return;
+        }
+        let seeded = record
+            .native_header
+            .as_deref()
+            .is_some_and(|raw| gate.seed_persisted(hash, raw))
+            || bincode::deserialize::<BlockDataBroadcast>(&record.block_data)
+                .ok()
+                .and_then(|broadcast| broadcast.native_header_rlp)
+                .is_some_and(|raw| gate.seed_persisted(hash, &raw));
+        if !seeded {
+            warn!(target: "n42::cl::block_journal", %hash, number = record.number, "persisted journalled block carries no usable Profile-1 header; its children may be refused");
+        }
+    }
+
     /// Re-imports journalled blocks the execution layer lacks. Returns how
     /// many blocks reached `new_payload` Valid, or the failure of a block the
     /// lock or the committed QC rests on (the caller stops the node). Runs
@@ -132,8 +157,12 @@ impl ConsensusService {
         for record in records {
             let hash = record.block_hash;
             if journal.is_persisted(hash, record.number) {
-                // reth persisted this very block.
+                // reth persisted this very block. Its children treat it as a
+                // known parent, so the Profile-1 gate must hold its header
+                // too: the gate is seeded from the recovered consensus head,
+                // which can sit below reth's persisted head after a crash.
                 known.insert(hash);
+                self.profile1_seed_persisted_record(&record);
                 continue;
             }
             let parent_persisted = record
