@@ -24,7 +24,7 @@ use n42_consensus::{
     AuthenticatedConsensusMessage, ConsensusEngine, EngineOutput, FUTURE_VIEW_WINDOW, ValidatorSet,
 };
 use n42_network::{NetworkError, NetworkEvent, PeerId, SyncPayload};
-#[cfg(debug_assertions)]
+#[cfg(feature = "test-hooks")]
 use n42_primitives::BlsSecretKey;
 use n42_primitives::{ConsensusMessage, QuorumCertificate};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -2432,7 +2432,7 @@ impl ConsensusService {
         // live commit behind a redundant execution-ready notification.
         self.mark_catchup_commits_finalized(block_hash);
         self.prune_executed_h2_v4_catchup_history();
-        crate::qualification_abort_at("execution_validated");
+        crate::test_hooks::abort_at("execution_validated");
         // This synchronous catch-up path bypasses handle_valid_import,
         // which normally releases the H2 execution-gated vote and
         // closes a matching deferred finalization. Omitting these
@@ -2564,20 +2564,17 @@ impl ConsensusService {
     }
 
     fn broadcast_engine_consensus(&self, message: ConsensusMessage) -> Result<(), NetworkError> {
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "test-hooks")]
         let mut message = message;
         // Deliberately corrupts our own signatures so a qualification run can
         // observe how peers reject them. Vote and CommitVote go out once per
         // validator per block on the native path too, so an env var alone is
         // not a safe gate: a stray value in a unit file or container image
         // would silently stop this node from producing a valid vote in any
-        // view. Compiled out of release builds entirely.
-        #[cfg(debug_assertions)]
-        if std::env::var("N42_QUALIFICATION_FORGE_CONSENSUS")
-            .ok()
-            .as_deref()
-            == Some("1")
-        {
+        // view. AM41: compiled only with `test-hooks`, and armed at startup
+        // only on the test chain 4242 (`test_hooks::arm_from_env`).
+        #[cfg(feature = "test-hooks")]
+        if crate::test_hooks::forge_consensus_armed() {
             let forged = BlsSecretKey::key_gen(&[0xA5; 32])
                 .expect("fixed qualification BLS key must be valid")
                 .sign(b"n42-qualification-forged-consensus");

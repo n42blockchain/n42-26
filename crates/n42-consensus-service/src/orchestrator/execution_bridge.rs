@@ -1667,7 +1667,7 @@ impl ConsensusService {
         // or it blocks every later commit's finalize FCU and reth's head stays
         // behind consensus until this node builds a block itself.
         self.mark_catchup_commits_finalized(broadcast.block_hash);
-        crate::qualification_abort_at("execution_validated");
+        crate::test_hooks::abort_at("execution_validated");
         self.complete_deferred_finalization(broadcast).await;
 
         if let Err(e) = self

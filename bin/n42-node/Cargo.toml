@@ -111,8 +111,8 @@ pprof = ["dep:pprof"]
 # `N42_HEAP_PROFILE_SECS=<n>` to dump a profile every n seconds.
 jemalloc-prof = ["jemalloc", "tikv-jemallocator/profiling", "tikv-jemalloc-sys/profiling"]
 # Fault-injection hooks for test rounds (AM41). Never in a production build;
-# the injections refuse chain 1144 even here.
-test-hooks = ["n42-network/test-hooks"]
+# even here every injection is refused on any chain other than 4242.
+test-hooks = ["n42-network/test-hooks", "n42-consensus-service/test-hooks"]
 
 [dev-dependencies]
 tempfile.workspace = true

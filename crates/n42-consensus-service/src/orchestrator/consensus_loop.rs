@@ -870,7 +870,7 @@ impl ConsensusService {
             total_ms = persisted_at.duration_since(commit_now).as_millis() as u64,
             "N42_COMMIT_PATH: committed-block service stages"
         );
-        crate::qualification_abort_at("commit_qc_persisted");
+        crate::test_hooks::abort_at("commit_qc_persisted");
 
         // Note: if finalize_committed_block spawned a background import (Case B),
         // we do NOT schedule the next payload build here. It will be triggered by

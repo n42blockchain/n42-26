@@ -595,7 +595,7 @@ impl FileVoteLog {
         guard.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
         guard.write_all(&view.to_le_bytes()).map_err(map_io_err)?;
         guard.sync_data().map_err(map_io_err)?;
-        crate::qualification_abort_at("vote_persisted");
+        crate::test_hooks::abort_at("vote_persisted");
         Ok(())
     }
 }
@@ -627,7 +627,7 @@ impl VoteLogWriter for FileVoteLog {
                         "R2 block made durable"
                     );
                 }
-                crate::qualification_abort_at("block_journal_synced");
+                crate::test_hooks::abort_at("block_journal_synced");
                 Ok(n42_consensus::BlockDurability::Durable)
             }
             Ok(crate::block_journal::Durability::Unavailable { missing }) => {

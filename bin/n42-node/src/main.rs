@@ -1945,6 +1945,35 @@ fn main() {
         let profile1 = install_genesis_profile(&builder.config().chain.genesis)?;
         install_genesis_leader_schedule(&builder.config().chain.genesis)?;
 
+        // AM41: qualification injections (abort at a durable boundary, forged
+        // consensus signatures) arm only in a `test-hooks` build on chain
+        // 4242; anything else is logged as refused. Before any durable
+        // boundary is reached.
+        let hook_chain_id = builder.config().chain.chain.id();
+        n42_consensus_service::test_hooks::arm_from_env(hook_chain_id);
+        // AM41 item 6: on Profile 1 a rewind below the committed head is a
+        // test-hooks capability. `--engine.allow-unwind-canonical-header`
+        // lets an Engine-API forkchoice move the canonical head back to an
+        // ancestor, so a default build turns it off. (reth's
+        // `debug_setHead` is a no-op and needs no gate.)
+        if profile1.is_some() && builder.config().engine.allow_unwind_canonical_header {
+            match n42_network::test_hooks::admit(hook_chain_id, cfg!(feature = "test-hooks")) {
+                Ok(()) => warn!(
+                    target: "n42::test_hooks",
+                    chain_id = hook_chain_id,
+                    "TEST HOOK ARMED: --engine.allow-unwind-canonical-header can rewind the canonical head"
+                ),
+                Err(refusal) => {
+                    n42_network::test_hooks::log_refusal(
+                        "--engine.allow-unwind-canonical-header",
+                        hook_chain_id,
+                        &refusal,
+                    );
+                    builder.config_mut().engine.allow_unwind_canonical_header = false;
+                }
+            }
+        }
+
         // Warn about benchmark/debug env vars that weaken security.
         for (var, desc) in [
             ("N42_SKIP_TX_VERIFY", "signature verification bypassed"),

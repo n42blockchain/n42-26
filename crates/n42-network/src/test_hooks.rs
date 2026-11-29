@@ -3,14 +3,64 @@
 //! The injections themselves are compiled only with the `test-hooks` cargo
 //! feature, so a production binary contains none of them. What every build
 //! keeps is the resolution of the switch: an injection variable set on a
-//! binary built without the feature, or on the production chain, is refused
-//! with a warning and never honoured.
+//! binary built without the feature, or on any chain other than the shared
+//! test chain, is refused with a warning and never honoured.
+//!
+//! [`admit`] is the one gate every injection in the workspace goes through;
+//! other crates (the qualification hooks in `n42-consensus-service`, the
+//! rewind refusal in `n42-node`) reuse it and [`log_refusal`].
 
 use std::time::Duration;
 
-/// The Profile-1 production chain id. No injection runs on it (AM41 item 2);
-/// injection rounds use the shared test chain id 4242.
+/// The Profile-1 production chain id. No injection runs on it (AM41 item 2).
 pub const PRODUCTION_CHAIN_ID: u64 = 1144;
+
+/// The shared test chain id of every injection round (AM41 item 5). It is
+/// the only chain on which a hook is admitted.
+pub const TEST_CHAIN_ID: u64 = 4242;
+
+/// Why an injection variable was not honoured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HookRefusal {
+    /// The binary was built without the `test-hooks` feature.
+    NotCompiled,
+    /// The chain is not the test chain [`TEST_CHAIN_ID`]; the production
+    /// chain 1144 is one such chain.
+    NotTestChain(u64),
+    /// The value is not one the hook understands.
+    Malformed(String),
+}
+
+/// The AM41 gate: admits an injection only when the binary carries it
+/// (`compiled`, normally `cfg!(feature = "test-hooks")` of the caller's
+/// crate) and the chain is [`TEST_CHAIN_ID`].
+pub fn admit(chain_id: u64, compiled: bool) -> Result<(), HookRefusal> {
+    if !compiled {
+        return Err(HookRefusal::NotCompiled);
+    }
+    if chain_id != TEST_CHAIN_ID {
+        return Err(HookRefusal::NotTestChain(chain_id));
+    }
+    Ok(())
+}
+
+/// Logs that the injection switch `env` was refused and is ignored
+/// (AM41 item 3: never silently honoured).
+pub fn log_refusal(env: &str, chain_id: u64, refusal: &HookRefusal) {
+    tracing::warn!(
+        target: "n42::test_hooks",
+        env,
+        ?refusal,
+        chain_id,
+        "fault-injection variable refused and ignored"
+    );
+}
+
+/// Reads an injection variable. A value that is not valid unicode is kept
+/// (lossily) so that it is refused rather than mistaken for unset.
+pub fn read_env(env: &str) -> Option<String> {
+    std::env::var_os(env).map(|value| value.to_string_lossy().into_owned())
+}
 
 /// Seconds after start at which a `test-hooks` node publishes one gossip
 /// frame larger than every receiver accepts. A receiver fails to decode it
@@ -25,17 +75,6 @@ pub struct GossipOversize {
     pub at: Duration,
 }
 
-/// Why an injection variable was not honoured.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HookRefusal {
-    /// The binary was built without the `test-hooks` feature.
-    NotCompiled,
-    /// The chain is the production chain.
-    ProductionChain(u64),
-    /// The value is not a whole number of seconds.
-    Malformed(String),
-}
-
 /// Resolves the oversized-frame switch from its raw value. `compiled` says
 /// whether this binary carries the injection.
 pub fn resolve_gossip_oversize(
@@ -46,12 +85,7 @@ pub fn resolve_gossip_oversize(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    if !compiled {
-        return Err(HookRefusal::NotCompiled);
-    }
-    if chain_id == PRODUCTION_CHAIN_ID {
-        return Err(HookRefusal::ProductionChain(chain_id));
-    }
+    admit(chain_id, compiled)?;
     let secs: u64 = raw
         .trim()
         .parse()
@@ -64,8 +98,11 @@ pub fn resolve_gossip_oversize(
 /// Reads [`GOSSIP_OVERSIZE_ENV`] for a node on `chain_id`; a refused value
 /// is logged and ignored.
 pub fn gossip_oversize_from_env(chain_id: u64) -> Option<GossipOversize> {
-    let raw = std::env::var(GOSSIP_OVERSIZE_ENV).ok();
+    let raw = read_env(GOSSIP_OVERSIZE_ENV);
     match resolve_gossip_oversize(raw.as_deref(), chain_id, cfg!(feature = "test-hooks")) {
+        // The armed branch, and its log text, exist only in a test-hooks
+        // build; without the feature the resolution never arms.
+        #[cfg(feature = "test-hooks")]
         Ok(Some(hook)) => {
             tracing::warn!(
                 target: "n42::net::test_hooks",
@@ -76,15 +113,11 @@ pub fn gossip_oversize_from_env(chain_id: u64) -> Option<GossipOversize> {
             );
             Some(hook)
         }
+        #[cfg(not(feature = "test-hooks"))]
+        Ok(Some(_)) => None,
         Ok(None) => None,
         Err(refusal) => {
-            tracing::warn!(
-                target: "n42::net::test_hooks",
-                env = GOSSIP_OVERSIZE_ENV,
-                ?refusal,
-                chain_id,
-                "fault-injection variable refused and ignored"
-            );
+            log_refusal(GOSSIP_OVERSIZE_ENV, chain_id, &refusal);
             None
         }
     }
@@ -104,10 +137,26 @@ mod tests {
     }
 
     #[test]
-    fn production_chain_and_malformed_values_are_refused() {
+    fn the_gate_admits_only_a_test_hooks_build_on_the_test_chain() {
+        assert_eq!(admit(TEST_CHAIN_ID, true), Ok(()));
+        assert_eq!(admit(TEST_CHAIN_ID, false), Err(HookRefusal::NotCompiled));
+        for chain_id in [PRODUCTION_CHAIN_ID, 1, 1337, 4241, 4243, 0] {
+            assert_eq!(
+                admit(chain_id, true),
+                Err(HookRefusal::NotTestChain(chain_id))
+            );
+        }
+    }
+
+    #[test]
+    fn non_test_chains_and_malformed_values_are_refused() {
         assert_eq!(
             resolve_gossip_oversize(Some("30"), PRODUCTION_CHAIN_ID, true),
-            Err(HookRefusal::ProductionChain(PRODUCTION_CHAIN_ID))
+            Err(HookRefusal::NotTestChain(PRODUCTION_CHAIN_ID))
+        );
+        assert_eq!(
+            resolve_gossip_oversize(Some("30"), 1337, true),
+            Err(HookRefusal::NotTestChain(1337))
         );
         assert!(matches!(
             resolve_gossip_oversize(Some("soon"), 4242, true),

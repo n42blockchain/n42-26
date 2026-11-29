@@ -831,7 +831,7 @@ impl ConsensusService {
                 self.head_block_number = self.head_block_number.max(number);
                 self.mark_catchup_commits_finalized(hash);
                 self.prune_executed_h2_v4_catchup_history();
-                crate::qualification_abort_at("execution_validated");
+                crate::test_hooks::abort_at("execution_validated");
                 let imported = BlockDataBroadcast {
                     block_hash: hash,
                     view,

@@ -1552,7 +1552,7 @@ impl Gov5QmdbStateRootStore {
         }
         lock_hold += publish_started.elapsed();
         drop(state);
-        qualification_abort_at("qmdb_committed");
+        n42_consensus_service::test_hooks::abort_at("qmdb_committed");
         metrics::counter!("n42_qmdb_commit_outcomes_total", "outcome" => "committed").increment(1);
         metrics::histogram!("n42_qmdb_lock_hold_ms", "operation" => "commit")
             .record(lock_hold.as_secs_f64() * 1_000.0);
@@ -2425,13 +2425,6 @@ fn truncate_incomplete_wal(path: &Path, valid_len: u64) -> Result<(), Gov5QmdbSt
             file.sync_all()
         })
         .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))
-}
-
-fn qualification_abort_at(point: &str) {
-    if std::env::var("N42_QUALIFICATION_ABORT_AT").ok().as_deref() == Some(point) {
-        eprintln!("N42_QUALIFICATION_ABORT_AT={point}: aborting after durable boundary");
-        std::process::abort();
-    }
 }
 
 /// Replays every retained block and checks each stored root. Parent-before-child
