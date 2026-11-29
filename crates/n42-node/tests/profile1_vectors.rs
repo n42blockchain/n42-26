@@ -29,6 +29,10 @@
 //! chained blocks on gov5's standard genesis, receipts and QMDB roots,
 //! receipt logs against the Transfer logs the EIP requires, and the
 //! post-state of the SELFDESTRUCT and reverted-frame cases (`v10_*`).
+//!
+//! V11 (Osaka/Amsterdam execution set): ten chained blocks, requests and
+//! requestsHash, the EIP `expect` lines, the gas-cap refusals and the
+//! EIP-6110 deposit log layouts through the import (`v11_*`).
 
 use alloy_consensus::{BlockBody, Header};
 use alloy_eips::{Typed2718, eip2718::Decodable2718};
@@ -1412,3 +1416,436 @@ fn v10_eip7708_transfer_logs_equal_gov5() {
     let differences = v10_differences();
     assert!(differences.is_empty(), "V10:\n{}", differences.join("\n"));
 }
+
+// -------------------------------------------------------------------- V11 --
+//
+// gov5's V11 (Osaka/Amsterdam execution set; `testdata/profile1/gov5/V11`, a
+// byte-exact copy of gov5 d9e57818 `internal/testdata/profile1/vectors/V11`;
+// the genesis is V10's `standard_genesis.json`, the same file). Ten blocks run
+// in order on one chain as a Profile-1 import. Per block: the receipts root,
+// the QMDB state root, the block's own EIP-7685 requests and requestsHash;
+// per transaction status, gasUsed, cumulative gas and receipt logs (which
+// carry the probes' return data); the machine-checkable `expect` lines; and
+// `postStorage` / `postState` where given. `refusals` must be refused by the
+// import; `depositLogLayouts` are run through the deposit-request parsing of
+// the import (`v11_deposit_log_layouts_*`).
+
+/// SHA-256 of the V11 files as gov5 published them.
+const V11_SHA256: [(&str, &str); 2] = [
+    ("V11/osaka_amsterdam.json", "585878b7d697e0b4434c9b425cc3f14d2ecc8738911930b7544fcbc6193039ee"),
+    ("V11/README.md", "15e93e2b1ff4d5df15e7f3195876a5ee61afdad9d6e14f7c2a36c96572cfa4ef"),
+];
+
+/// The EIP-6110 deposit contract (mainnet address) V11 puts code at.
+const V11_DEPOSIT_CONTRACT: Address = alloy_primitives::address!("0x00000000219ab540356cbb839cbe05303d7705fa");
+
+/// The V11 vector and its chain (standard genesis plus `allocAdditions`).
+fn v11() -> (Value, Arc<ChainSpec>, Profile1Config) {
+    use sha2::Digest;
+    for (file, sha) in V11_SHA256 {
+        let raw = std::fs::read(testdata().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(
+            alloy_primitives::hex::encode(sha2::Sha256::digest(&raw)),
+            sha,
+            "{file} is not gov5's byte-exact copy"
+        );
+    }
+    let vector = vector("V11/osaka_amsterdam.json");
+    assert_eq!(vector["vector"], "V11");
+    assert_eq!(vector["genesis"], "internal/testdata/profile1/standard_genesis.json");
+    // The same file as V10's (SHA-256 asserted by `v10`).
+    let _ = v10();
+    let genesis = self::vector("V10/standard_genesis.json");
+    let (spec, config) = chain_on(genesis, &v5_builder_alloc(&vector));
+    (vector, spec, config)
+}
+
+/// A V11 header as `header` reads it: no `prevRandao` in V11 (zero), and
+/// `slotNumber` must be the block number (AM1).
+fn v11_header_fields(fields: &Value) -> Value {
+    assert_eq!(fields["slotNumber"], fields["number"], "AM1: slotNumber = number");
+    let mut fields = fields.clone();
+    fields["prevRandao"] = Value::String(B256::ZERO.to_string());
+    fields
+}
+
+/// Word `i` of a log's data.
+fn word(data: &[u8], i: usize) -> U256 {
+    U256::from_be_slice(&data[i * 32..i * 32 + 32])
+}
+
+/// The `expect` lines that can be checked from the receipt alone: status,
+/// gasUsed, and the prober's (`0x..c101`) success, precompile gas, output
+/// and the all-gas-consumed failure. Returns the failed lines; the other
+/// lines are covered by the log equality with gov5 and by the fixed
+/// expectations in `v11_fixed_expectations`.
+fn v11_expect(tx: &Value, receipt: &n42_tx_types::Receipt, gas_used: u64) -> Vec<String> {
+    let prober: Address = alloy_primitives::address!("0x000000000000000000000000000000000000c101");
+    let probe = receipt.logs.iter().find(|log| log.address == prober).map(|log| log.data.data.clone());
+    let mut failed = Vec::new();
+    for line in tx["expect"].as_array().expect("expect") {
+        let line = line.as_str().expect("an expect line");
+        let ok = if let Some(status) = line.strip_prefix("status ") {
+            Some(status == if receipt.success { "1" } else { "0" })
+        } else if let Some(gas) = line.strip_prefix("gasUsed ") {
+            let gas: u64 = gas.split(' ').next().unwrap().parse().expect("gasUsed");
+            Some(gas == gas_used)
+        } else if let Some(probe) = &probe {
+            if let Some(success) = line.strip_prefix("success ") {
+                Some(word(probe, 0) == U256::from(success.parse::<u64>().expect("success")))
+            } else if let Some(gas) = line.strip_prefix("precompile gas ") {
+                Some(word(probe, 1) == U256::from(118 + gas.parse::<u64>().expect("gas")))
+            } else if let Some(output) = line.strip_prefix("output ") {
+                let size = word(probe, 3).to::<usize>();
+                Some(probe.get(128..) == Some(&alloy_primitives::hex::decode(output).expect("output")[..])
+                    && size == probe.len() - 128)
+            } else if line == "the call consumes all gas forwarded to it" {
+                let avail = word(probe, 2) - U256::from(116);
+                Some(word(probe, 1) == U256::from(118) + avail - avail / U256::from(64))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if ok == Some(false) {
+            failed.push(line.to_owned());
+        }
+    }
+    failed
+}
+
+/// EIP expectations of V11 written out here from the EIP text (README
+/// table), independent of gov5's logs: `(case, tx, log, words)`.
+fn v11_fixed_expectations() -> Vec<(&'static str, usize, usize, Vec<u64>)> {
+    vec![
+        // EIP-7939: CLZ(0) 256, CLZ(1) 255, CLZ(2^255) 0, CLZ(max) 0; PUSH1 + CLZ + POP + GAS = 12.
+        ("clz-and-stack-ops", 0, 0, vec![256, 255, 0, 0, 12]),
+        // EIP-8038 GAS deltas: price + stack ops.
+        (
+            "eip8038-access-costs",
+            0,
+            2,
+            vec![
+                3000 + 7,                    // BALANCE cold
+                100 + 7,                     // BALANCE warm
+                3000 + 100 + 7,              // EXTCODESIZE cold
+                100 + 100 + 7,               // EXTCODESIZE warm
+                2100 + 7,                    // SLOAD cold
+                100 + 7,                     // SLOAD warm
+                2100 + 10000 + 8,            // SSTORE 5 -> 6 cold
+                100 + 8,                     // SSTORE 6 -> 7 warm
+                2100 + 10000 + 64 * 1530 + 8, // SSTORE 0 -> 1 new slot (EIP-8037)
+                3000 + 19,                   // CALL, no value, cold EOA
+                3000 + 11300 - 2300 + 20,    // CALL 1 wei, cold existing EOA
+                12000 + 120 * 1530 + 20,     // CALL 1 wei, empty account
+            ],
+        ),
+    ]
+}
+
+/// What a V11 run came to: every difference, and the state before each
+/// block (ours), for the deposit-layout and refusal runs.
+struct V11Run {
+    differences: Vec<String>,
+    pre_states: Vec<CacheDB<EmptyDB>>,
+    last: CacheDB<EmptyDB>,
+}
+
+/// Runs V11's blocks. `genesis_storage_in_tree`: whether the QMDB genesis
+/// tree holds the alloc's storage slots (this node's rule, A7). `false`
+/// models gov5's genesis tree, whose plain-state reader
+/// (`internal/genesis_qmdb.go` `readPlainStateForQMDB`) accepts storage keys
+/// of 54 or >= 60 bytes only and so skips gov5's own 52-byte
+/// `addr || slot` keys: the EVM state has the slots, the tree does not.
+fn run_v11(genesis_storage_in_tree: bool) -> V11Run {
+    let (vector, spec, config) = v11();
+    let evm = N42EvmConfig::new(spec.clone());
+    let mut differences = Vec::new();
+    let mut pre_states = Vec::new();
+
+    let mut tree_genesis = spec.genesis.clone();
+    if !genesis_storage_in_tree {
+        for account in tree_genesis.alloc.values_mut() {
+            account.storage = None;
+        }
+    }
+    let mut tree = gov5_qmdb_genesis_tree(&tree_genesis).expect("the genesis tree");
+    let genesis_root = B256::from(tree.root());
+    if genesis_root != b256(&vector["genesisQmdbStateRoot"]) {
+        differences.push(format!("genesis root ours {genesis_root} gov5 {}", vector["genesisQmdbStateRoot"]));
+    }
+    let fixed = v11_fixed_expectations();
+
+    let mut db = genesis_state(&spec);
+    for case in vector["blocks"].as_array().expect("blocks") {
+        pre_states.push(db.clone());
+        let name = case["case"].as_str().expect("case");
+        let txs = case["transactions"].as_array().expect("transactions");
+        let decoded = txs
+            .iter()
+            .map(|tx| decode(&hex(&tx["raw"])).expect("a V11 transaction decodes"))
+            .collect();
+        let block = block_of(&config, &v11_header_fields(&case["header"]), decoded).expect("a V11 block");
+        let env_key =
+            n42_execution::restored_slots_env_key(&evm.evm_env(block.header()).expect("env").block);
+        let output = match BasicBlockExecutor::new(evm.clone(), db.clone()).execute(&block) {
+            Ok(output) => output,
+            Err(e) => {
+                differences.push(format!("{name}: execution refused: {e}"));
+                break;
+            }
+        };
+        let restored = restored_slots_for(gov5_restored_slots_key(block.sealed_block(), env_key))
+            .map(|restored| restored.as_ref().clone())
+            .unwrap_or_default();
+        let operations =
+            gov5_block_operations(&output.state, &restored, &spec, block.header().timestamp);
+        let root = B256::from(tree.apply_sorted_ops(operations).expect("the block applies"));
+        apply(&mut db, &output.state);
+        let receipts = &output.result.receipts;
+        let receipts_root = n42_consensus::gov5_native_receipts_root(receipts);
+        let mut block_differences = Vec::new();
+
+        if receipts_root != b256(&case["receiptsRoot"]) {
+            block_differences.push(format!("{name}: receiptsRoot ours {receipts_root} gov5 {}", case["receiptsRoot"]));
+        }
+        if root != b256(&case["qmdbStateRoot"]) {
+            block_differences.push(format!("{name}: qmdbStateRoot ours {root} gov5 {}", case["qmdbStateRoot"]));
+        }
+        let requests = &output.result.requests;
+        let ours: Vec<String> =
+            requests.iter().map(alloy_primitives::hex::encode_prefixed).collect();
+        let theirs: Vec<String> = case["requests"]
+            .as_array()
+            .expect("requests")
+            .iter()
+            .map(|r| r.as_str().expect("a request").to_owned())
+            .collect();
+        if ours != theirs {
+            block_differences.push(format!("{name}: requests ours {ours:?} gov5 {theirs:?}"));
+        }
+        if requests.requests_hash() != b256(&case["requestsHash"]) {
+            block_differences.push(format!(
+                "{name}: requestsHash ours {} gov5 {}",
+                requests.requests_hash(),
+                case["requestsHash"]
+            ));
+        }
+        if receipts.len() != txs.len() {
+            block_differences.push(format!("{name}: {} receipts here, gov5 {}", receipts.len(), txs.len()));
+        }
+        let mut previous = 0;
+        for (i, (ours, theirs)) in receipts.iter().zip(txs).enumerate() {
+            let mut fields = Vec::new();
+            let gas_used = ours.cumulative_gas_used - previous;
+            previous = ours.cumulative_gas_used;
+            let status = u64_of(&theirs["status"]);
+            if u64::from(ours.success) != status {
+                fields.push(format!("status ours {} gov5 {status}", u64::from(ours.success)));
+            }
+            if gas_used != u64_of(&theirs["gasUsed"]) {
+                fields.push(format!("gasUsed ours {gas_used} gov5 {}", theirs["gasUsed"]));
+            }
+            let cumulative = u64_of(&theirs["cumulativeGasUsed"]);
+            if ours.cumulative_gas_used != cumulative {
+                fields.push(format!("cumulativeGasUsed ours {} gov5 {cumulative}", ours.cumulative_gas_used));
+            }
+            let their_logs = v2_logs(theirs);
+            if ours.logs != their_logs {
+                fields.push(format!("logs ours {:?} gov5 {their_logs:?}", ours.logs));
+            }
+            let failed = v11_expect(theirs, ours, gas_used);
+            if !failed.is_empty() {
+                fields.push(format!("expect lines failed: {failed:?}"));
+            }
+            for (_, _, log, words) in fixed.iter().filter(|(case, tx, ..)| *case == name && *tx == i) {
+                let got: Option<Vec<U256>> = ours.logs.get(*log).map(|log| {
+                    (0..log.data.data.len() / 32).map(|w| word(&log.data.data, w)).collect()
+                });
+                let want: Vec<U256> = words.iter().map(|w| U256::from(*w)).collect();
+                if got.as_ref() != Some(&want) {
+                    fields.push(format!("log {log} words ours {got:?}, the EIPs {want:?}"));
+                }
+            }
+            if !fields.is_empty() {
+                block_differences.push(format!("{name} tx {i}: {}", fields.join("; ")));
+            }
+        }
+        for entry in case["postStorage"].as_array().into_iter().flatten() {
+            let who = address(&entry["address"]);
+            let slot = U256::from_be_bytes(b256(&entry["slot"]).0);
+            let ours = db.cache.storage.get(&who).and_then(|s| s.slots.get(&slot).copied()).unwrap_or_default();
+            let theirs = U256::from_be_bytes(b256(&entry["value"]).0);
+            if ours != theirs {
+                block_differences.push(format!("{name}: postStorage {who}[{slot}] ours {ours} gov5 {theirs}"));
+            }
+        }
+        for entry in case["postState"].as_array().into_iter().flatten() {
+            v10_post_state(name, &db, entry, &mut block_differences);
+        }
+        if block_differences.is_empty() {
+            println!(
+                "V11 {name}: equal ({} txs, receiptsRoot {receipts_root}, qmdbStateRoot {root}, requestsHash {})",
+                txs.len(),
+                requests.requests_hash()
+            );
+        }
+        differences.extend(block_differences);
+    }
+    V11Run { differences, pre_states, last: db }
+}
+
+/// The genesis header hash of the standard genesis plus V11's alloc
+/// additions equals the parent gov5's block 1 names.
+#[test]
+#[ignore = "gov5 finding: gov5's genesis QMDB root leaves out alloc storage (52-byte plain keys skipped by readPlainStateForQMDB); see v11_equal_gov5_with_gov5_genesis_tree"]
+fn v11_genesis_hash_equals_gov5() {
+    let (vector, spec, _) = v11();
+    assert_eq!(spec.genesis_hash(), b256(&vector["blocks"][0]["header"]["parentHash"]));
+}
+
+/// V11 `osaka_amsterdam.json`: ten chained blocks; every receipts root,
+/// QMDB state root, requests list and requestsHash, status, gasUsed,
+/// cumulative gas, receipt log list, checkable `expect` line, post-storage
+/// and post-state equal gov5's (and the EIPs').
+#[test]
+#[ignore = "gov5 finding: gov5's genesis QMDB root leaves out alloc storage (52-byte plain keys skipped by readPlainStateForQMDB), so every QMDB root differs; see v11_equal_gov5_with_gov5_genesis_tree"]
+fn v11_osaka_amsterdam_equal_gov5() {
+    let (vector, _, _) = v11();
+    assert_eq!(vector["blocks"].as_array().expect("blocks").len(), 10);
+    let differences = run_v11(true).differences;
+    assert!(differences.is_empty(), "V11:\n{}", differences.join("\n"));
+}
+
+/// V11 with the QMDB genesis tree built as gov5 builds it (no alloc
+/// storage leaves; the EVM state keeps the slots): then everything equals
+/// gov5, every QMDB root included. The only V11 difference is gov5's
+/// genesis tree, not execution.
+#[test]
+fn v11_equal_gov5_with_gov5_genesis_tree() {
+    let differences = run_v11(false).differences;
+    assert!(differences.is_empty(), "V11 (gov5 genesis tree):\n{}", differences.join("\n"));
+}
+
+/// V11 `refusals`: each alone in block 11 on the chain's state; the import
+/// refuses both (gov5: "gas limit reached" and the EIP-8037 cap).
+#[test]
+fn v11_refusals_are_refused() {
+    let (vector, spec, config) = v11();
+    let run = run_v11(false);
+    assert!(run.differences.is_empty(), "the chain before the refusals");
+    let evm = N42EvmConfig::new(spec.clone());
+    let mut fields = v11_header_fields(&vector["blocks"][9]["header"]);
+    fields["number"] = 11.into();
+    fields["slotNumber"] = 11.into();
+    fields["timestamp"] = (u64_of(&fields["timestamp"]) + 1).into();
+    for refusal in vector["refusals"].as_array().expect("refusals") {
+        let tx = decode(&hex(&refusal["raw"])).expect("a refusal decodes");
+        assert_eq!(alloy_consensus::Transaction::gas_limit(&tx), u64_of(&refusal["gas"]));
+        let block = block_of(&config, &fields, vec![tx]).expect("block 11");
+        let verdict = BasicBlockExecutor::new(evm.clone(), run.last.clone()).execute(&block).map(|_| ());
+        println!("V11 refusal {}: ours {verdict:?}; gov5 {}", refusal["case"], refusal["gov5Error"]);
+        assert!(verdict.is_err(), "{}: the import accepts it", refusal["case"]);
+    }
+}
+
+/// n42-26's verdict on one deposit log layout.
+#[derive(Debug, PartialEq, Eq)]
+enum DepositVerdict {
+    /// The import refuses the block.
+    Invalid(String),
+    /// The block imports, with these EIP-7685 requests.
+    Accepted(Vec<alloy_primitives::Bytes>),
+}
+
+/// Code that emits `data` as one LOG1 with the DepositEvent topic:
+/// CODECOPY(0, 47, len); LOG1(0, len, topic); STOP; then `data`.
+fn deposit_emitter(data: &[u8]) -> alloy_primitives::Bytes {
+    let len = u16::try_from(data.len()).expect("short").to_be_bytes();
+    let mut code = vec![0x61, len[0], len[1], 0x61, 0x00, 47, 0x5f, 0x39, 0x7f];
+    code.extend_from_slice(
+        &alloy_primitives::hex!("649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5"),
+    );
+    code.extend_from_slice(&[0x61, len[0], len[1], 0x5f, 0xa1, 0x00]);
+    assert_eq!(code.len(), 47);
+    code.extend_from_slice(data);
+    code.into()
+}
+
+/// Block 8 (`deposit-request`, whose transaction calls the deposit
+/// contract) on its own pre-state, with the deposit contract's code
+/// replaced by one emitting `data`: what the import makes of the log.
+fn deposit_verdict(run: &V11Run, vector: &Value, spec: &Arc<ChainSpec>, config: &Profile1Config, data: &[u8]) -> DepositVerdict {
+    let case = &vector["blocks"][7];
+    assert_eq!(case["case"], "deposit-request");
+    let mut db = run.pre_states[7].clone();
+    let mut info = db
+        .cache
+        .accounts
+        .get(&V11_DEPOSIT_CONTRACT)
+        .cloned()
+        .flatten()
+        .expect("the deposit contract");
+    let code = deposit_emitter(data);
+    info.code_hash = alloy_primitives::keccak256(&code);
+    info.code = Some(Bytecode::new_raw(code));
+    db.insert_account_info(&V11_DEPOSIT_CONTRACT, info);
+    let txs = case["transactions"]
+        .as_array()
+        .expect("transactions")
+        .iter()
+        .map(|tx| decode(&hex(&tx["raw"])).expect("decodes"))
+        .collect();
+    let block = block_of(config, &v11_header_fields(&case["header"]), txs).expect("block 8");
+    match BasicBlockExecutor::new(N42EvmConfig::new(spec.clone()), db).execute(&block) {
+        Ok(output) => {
+            let logs = &output.result.receipts[0].logs;
+            assert!(
+                logs.iter().any(|log| log.address == V11_DEPOSIT_CONTRACT && log.data.data[..] == data[..]),
+                "the emitter logs the layout"
+            );
+            DepositVerdict::Accepted(output.result.requests.iter().cloned().collect())
+        }
+        Err(e) => DepositVerdict::Invalid(e.to_string()),
+    }
+}
+
+/// V11 `depositLogLayouts` through this node's import (evm2's EIP-6110
+/// parsing, `block_requests_from_receipts`): the mainnet layout yields the
+/// one deposit request of block 8; a wrong pubkey offset, 608 bytes and 575
+/// bytes make the block invalid. That is the EIP-6110 verdict in every row;
+/// gov5 accepts the 0xc0 offset and the 608-byte log.
+#[test]
+fn v11_deposit_log_layouts_follow_eip6110() {
+    let (vector, spec, config) = v11();
+    let run = run_v11(false);
+    assert!(run.differences.is_empty(), "the chain before block 8");
+    let block8_requests: Vec<alloy_primitives::Bytes> =
+        vector["blocks"][7]["requests"].as_array().unwrap().iter().map(|r| hex(r).into()).collect();
+    let expected_errors = [
+        None,
+        Some("invalid offset for deposit field 0"),
+        Some("invalid deposit event data length"),
+        Some("invalid deposit event data length"),
+    ];
+    let layouts = vector["depositLogLayouts"].as_array().expect("depositLogLayouts");
+    assert_eq!(layouts.len(), expected_errors.len());
+    for (layout, expected) in layouts.iter().zip(expected_errors) {
+        let verdict = deposit_verdict(&run, &vector, &spec, &config, &hex(&layout["data"]));
+        let valid = matches!(verdict, DepositVerdict::Accepted(_));
+        println!(
+            "V11 deposit layout {}: n42-26 {verdict:?}; EIP-6110 valid {}; gov5 {}",
+            layout["case"], layout["eip6110Valid"], layout["gov5Result"]
+        );
+        match expected {
+            None => assert_eq!(verdict, DepositVerdict::Accepted(block8_requests.clone()), "{}", layout["case"]),
+            Some(message) => match &verdict {
+                DepositVerdict::Invalid(e) => assert!(e.contains(message), "{}: {e}", layout["case"]),
+                DepositVerdict::Accepted(_) => panic!("{}: accepted", layout["case"]),
+            },
+        }
+        assert_eq!(valid, layout["eip6110Valid"].as_bool().unwrap(), "{}: n42-26 vs EIP-6110", layout["case"]);
+    }
+}
+
