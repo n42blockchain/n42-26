@@ -36,6 +36,7 @@ use crate::h2_v4::{
     encode_gossip as encode_h2_v4_gossip,
 };
 use crate::h2_wire::{H2Message, decode_gov5_gossip_message, encode_gov5_gossip_message};
+use crate::gossipsub::stall::{StallTracker, StallVerdict};
 use crate::reconnection::ReconnectionManager;
 use crate::state_sync::{BlockSyncRequest, BlockSyncResponse, SYNC_PROTOCOL};
 use crate::sync_v11::{
@@ -1350,6 +1351,9 @@ pub struct NetworkService {
     /// Reverse map used to authorize inbound block_direct / tx_forward traffic.
     authenticated_peer_validator_map: HashMap<PeerId, u32>,
     reconnection: ReconnectionManager,
+    /// Peers whose gossipsub send queue has stayed full (14c): reset once
+    /// stalled for `gossipsub::stall::STALL_RESET_AFTER`.
+    gossip_stalls: StallTracker,
     /// When true, skip GossipSub tx publishing/forwarding to avoid event queue flooding.
     tx_gossip_disabled: bool,
     /// Whether validators without explicit `p2p_peer_id` bindings may fall back
@@ -1860,6 +1864,7 @@ impl NetworkService {
             authenticated_validator_peer_map: HashMap::new(),
             authenticated_peer_validator_map: HashMap::new(),
             reconnection: ReconnectionManager::new(),
+            gossip_stalls: StallTracker::default(),
             tx_gossip_disabled,
             allow_deterministic_peer_ids,
             recent_block_announcements: RecentBlockAnnouncementDedup::default(),
@@ -2101,6 +2106,32 @@ impl NetworkService {
         }
     }
 
+    /// A peer whose gossipsub send queue stays full is not draining at all
+    /// (14c: its inbound stream was half-closed after a decode failure and
+    /// this side's writes wait forever). Close its connections so the
+    /// reconnection loop dials it again with a fresh queue and streams.
+    fn handle_gossipsub_slow_peer(&mut self, peer_id: PeerId, failed: gossipsub::FailedMessages) {
+        metrics::counter!("n42_gossipsub_slow_peer_reports_total").increment(1);
+        let dropped = failed.priority.saturating_add(failed.non_priority);
+        match self.gossip_stalls.on_slow_peer(peer_id, dropped, Instant::now()) {
+            StallVerdict::Wait => {
+                tracing::debug!(%peer_id, priority = failed.priority, non_priority = failed.non_priority, "gossipsub send queue full for peer");
+            }
+            StallVerdict::Reset { stalled_for, dropped } => {
+                tracing::warn!(
+                    %peer_id,
+                    stalled_ms = stalled_for.as_millis() as u64,
+                    dropped,
+                    "gossipsub send queue to peer stalled; closing its connections to reset the link"
+                );
+                metrics::counter!("n42_gossipsub_stalled_peer_resets_total").increment(1);
+                if self.swarm.disconnect_peer_id(peer_id).is_err() {
+                    tracing::debug!(%peer_id, "stalled gossipsub peer was already disconnected");
+                }
+            }
+        }
+    }
+
     fn handle_swarm_event(&mut self, event: SwarmEvent<N42BehaviourEvent>) {
         match event {
             SwarmEvent::Behaviour(N42BehaviourEvent::Gossipsub(gossipsub::Event::Message {
@@ -2115,6 +2146,12 @@ impl NetworkService {
                 topic,
             })) => {
                 tracing::debug!(%peer_id, %topic, "peer subscribed to topic");
+            }
+            SwarmEvent::Behaviour(N42BehaviourEvent::Gossipsub(gossipsub::Event::SlowPeer {
+                peer_id,
+                failed_messages,
+            })) => {
+                self.handle_gossipsub_slow_peer(peer_id, failed_messages);
             }
             SwarmEvent::Behaviour(N42BehaviourEvent::StateSync(event)) => {
                 self.handle_state_sync_event(event);
@@ -2185,6 +2222,9 @@ impl NetworkService {
                 tracing::info!(%peer_id, "peer disconnected");
                 metrics::gauge!("n42_active_peer_connections").decrement(1.0);
                 self.reconnection.on_disconnected(&peer_id);
+                if num_established == 0 {
+                    self.gossip_stalls.on_disconnected(&peer_id);
+                }
                 self.pending_gov5_status_peers.remove(&peer_id);
                 self.gov5_block_by_hash_peers.remove(&peer_id);
                 // Identify runs once per connection: keep the direct fan-out
