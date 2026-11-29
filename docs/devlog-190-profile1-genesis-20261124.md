@@ -1434,3 +1434,26 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
   Profile-1 genesis 携带激活字段，所以警告在 Profile 1 上是误报（AM39/AM40 评审时发现，已告知 rs/n42-58，非共识项）。
 - **改动**：`bin/n42-node/src/main.rs` 的警告条件加 `!profile1_node`，非 Profile-1 的 H2-v4 参与者行为不变。
 - **状态**：clippy `-D warnings` 通过。
+
+## gov5 单笔交易重放样本 R1-R3：status 0（out of gas）（2026-11-29）
+
+- **覆盖范围**：gov5 `replay-v2-status0/samples` 的三个自包含样本（格式 `n42-status0-sample/1`）：R1（块 87467 tx 0，精确 gas 的 create，
+  EIP-3860 initcode 计费）、R2（块 9894927 tx 0，代币转账因 EIP-8037 新槽 state gas 耗尽）、R3（块 9894853 tx 1，create 因 EIP-8037
+  code-deposit state gas 耗尽）。每个样本含 pre-state、块环境（含该笔交易之前的块 gas 计量）、gov5 链配置、原始交易与期望结果。
+- **实施**：四个文件逐字节复制到 `crates/n42-node/testdata/profile1/gov5/replay-status0/`，SHA-256 在测试中断言（未改 `gov5/README.md`，
+  避免与 V10b PR 冲突）。新测试 `crates/n42-node/tests/profile1_status0.rs`（独立文件，不碰 `profile1_vectors.rs`）：链配置走
+  `profile1_chain_spec`，执行走 `N42EvmConfig`（AM1 抬到 evm2 Amsterdam）；pre-state 装入 `CacheDB<EmptyDB>`（`absent` 不建）；
+  用 `block_executor_factory().create_executor` 建块执行器，**不跑** pre-execution 系统调用与 withdrawals（pre-state 已在其后），
+  只执行这一笔交易。比较 status、gasUsed、logs、post-diff（被改账户的 balance / nonce / code / 改变的 storage、删除），另比较 returnData。
+- **块 gas 计量的注入**：n42-26 的计量在 evm2 `EthBlockExecutor` 的公开字段上（经 `TrackingExecutor::inner_mut().inner`）：
+  `cumulative_gas_used` ← `cumulativeGasUsedBefore`，`block_regular_gas_used` ← `blockExecGasBefore`，`block_state_gas_used` ← `blockStateGasBefore`。
+  gov5 的 `gasPoolRemaining` 在 n42-26 无独立对应（evm2 由 gas limit 与两计量推出可用量），测试断言其等于 `gasLimit - max(两计量)`。
+  evm2 中这两计量只用于交易入块前的可用 gas 校验与块头 gasUsed，不影响单笔交易内的 state gas 计费。
+- **样本配置的处理**：样本 `config` 是 gov5 内存 `ChainConfig` 的 JSON，Profile-1 genesis 的封闭键表拒收其中几项，测试在断言其取值后去掉：
+  `ChainName`（空）、`eip150Hash`（零）、`glamsterdamTime`（= `amsterdamTime`）、`hotstuff.period/baseTimeout/maxTimeout`（0）、
+  `hotstuff.committeePool.enabled`（false）；并补上缺失的必填 `eip158Block = 0`（`rules.IsSpuriousDragon` 为真）。均为共识/命名字段，不影响执行。
+- **结果**：三个样本 status 0、gasUsed（439668 / 46358 / 8000000）、logs（均空）、post-diff（各 2 个账户：sender 与 coinbase 的 balance / nonce）
+  全部与 gov5 一致，未改执行代码。唯一差异是 R1、R3 的 returnData：gov5（geth `ExecutionResult.ReturnData`）给出 initcode 返回的
+  runtime code（1692 / 6905 字节，逐字出现在交易 initcode 中），evm2 对 code deposit 处 OOG 返回空输出。returnData 不进收据、根或状态，
+  不是共识差异；测试保留 gov5 期望，以 `assert_equal_but_code_deposit_return_data` 精确钉住该差异（ours 空、gov5 为 runtime code）。
+- **状态**：`cargo test -p n42-node --test profile1_status0` 3 通过；`cargo clippy -p n42-node --all-targets -- -D warnings` 通过。
