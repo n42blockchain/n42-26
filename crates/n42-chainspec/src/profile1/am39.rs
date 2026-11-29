@@ -600,18 +600,21 @@ impl<'de> Visitor<'de> for Scan<'_> {
                     let what = if self.node == Node::Alloc {
                         "address"
                     } else {
-                        "slot"
+                        "storage slot"
                     };
                     return Err(de::Error::custom(format!(
-                        "{}: keys {other:?} and {key:?} name the same {what}: duplicate refused (AM39 rule 3a)",
+                        "{}: duplicate key {key:?} refused: names the same {what} as {other:?} (AM39 rule 3a)",
                         self.path
                     )));
                 }
                 named.insert(value, key.clone());
             }
             let child = self.node.child(&key);
+            // Alloc addresses and storage slots are data: their paths name
+            // the object kind ("alloc.*", "alloc.*.storage"), as gov5's do.
             let path = match self.node {
                 Node::Top => key.clone(),
+                Node::Alloc | Node::Storage => format!("{}.*", self.path),
                 _ => format!("{}.{key}", self.path),
             };
             map.next_value_seed(Scan {
@@ -739,14 +742,14 @@ mod tests {
         ] {
             let text = format!(r#"{{"alloc":{{"{first}":{{}},"{second}":{{}}}}}}"#);
             let error = check_profile1_genesis_text(&text).unwrap_err().to_string();
-            assert!(error.contains("name the same address"), "{error}");
+            assert!(error.contains("names the same address"), "{error}");
         }
         let long = format!("0x{:0>64}", "1");
         let text = format!(
             r#"{{"alloc":{{"0x{address}":{{"storage":{{"0x1":"0x2","{long}":"0x2"}}}}}}}}"#
         );
         let error = check_profile1_genesis_text(&text).unwrap_err().to_string();
-        assert!(error.contains("name the same slot"), "{error}");
+        assert!(error.contains("names the same storage slot"), "{error}");
         // Distinct accounts may use the same slot.
         let text = format!(
             r#"{{"alloc":{{"0x{address}":{{"storage":{{"0x1":"0x2"}}}},"0x{:0>40}":{{"storage":{{"0x1":"0x2"}}}}}}}}"#,

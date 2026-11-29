@@ -260,7 +260,7 @@ fn produce(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::Result<()> {
     let (spec, config, genesis_header) =
-        n42_chainspec::profile1::profile1_chain_spec_pre_am39(&genesis()).expect("Profile-1 genesis");
+        n42_chainspec::profile1::profile1_chain_spec(&genesis()).expect("Profile-1 genesis");
     let spec = Arc::new(spec);
     let genesis_hash = genesis_header.hash();
     assert_eq!(spec.genesis_hash(), genesis_hash);
@@ -472,7 +472,7 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
 fn profile1_block_import_refuses_transaction_types_outside_c1_c4() {
     use reth_consensus::Consensus;
     let (spec, _, genesis_header) =
-        n42_chainspec::profile1::profile1_chain_spec_pre_am39(&genesis()).expect("Profile-1 genesis");
+        n42_chainspec::profile1::profile1_chain_spec(&genesis()).expect("Profile-1 genesis");
     let consensus = n42_consensus::N42Consensus::new(Arc::new(spec))
         .with_header_profile(N42HeaderProfile::Gov5H2);
     let v4 = read_json(manifest().join("testdata/profile1/gov5/V4/transactions.json"));

@@ -3,7 +3,7 @@
 //! A genesis file whose `config` carries `n42Profile` is a production-profile
 //! chain: it is checked as written (the AM39 key and literal rules over the
 //! file's bytes, closed key lists, P4, `extraData` equal to the AM39
-//! configDigest) and its genesis header is the Profile-1 header (A6), so every
+//! configDigest when it is not empty) and its genesis header is the Profile-1 header (A6), so every
 //! subcommand (`init`, `node`, `db`, …) sees the standard genesis hash. Any
 //! other value (`dev`, a named chain, a genesis without the field) goes to
 //! reth's Ethereum parser unchanged.
@@ -78,10 +78,31 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_am39_profile1_file_is_refused() {
-        // V1's genesis has empty extraData (A6 before AM39).
-        let error = N42ChainSpecParser::parse(v1_genesis().to_str().unwrap()).unwrap_err();
-        assert!(error.to_string().contains("configDigest"), "{error}");
+    fn a_pre_am39_profile1_file_parses_with_its_old_hash() {
+        // AM39: empty extraData parses (V1-V11 replay); `init` and node
+        // start refuse it (`refuse_pre_am39_profile1_start` in main).
+        let spec = N42ChainSpecParser::parse(v1_genesis().to_str().unwrap()).unwrap();
+        assert_eq!(
+            spec.genesis_hash(),
+            "0x188e9d930cfd43317416b0f65e8f98240ae686407ba806b854e98428c3b490dc"
+                .parse::<alloy_primitives::B256>()
+                .unwrap()
+        );
+        assert!(n42_chainspec::profile1::check_profile1_start_genesis(&spec.genesis).is_err());
+    }
+
+    #[test]
+    fn a_wrong_non_empty_extra_data_is_refused_at_parse() {
+        let text = am39_text().replacen(
+            "0x062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358",
+            "0x133acd14036c095908ef898daae688cb3e47e8054ee5dfc1c2f40b50cd51fb8e",
+            1,
+        );
+        let error = N42ChainSpecParser::parse(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("is not the configDigest"),
+            "{error}"
+        );
     }
 
     #[test]

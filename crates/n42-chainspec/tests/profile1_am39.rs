@@ -1,12 +1,14 @@
 //! AM39 (V12 draft): the Profile-1 configDigest in genesis `extraData` and the
 //! integer and key rules of the genesis file, over the gov5 vectors of
-//! `testdata/profile1/am39` (gov5 83fe2597 `internal/testdata/profile1/am39`).
+//! `testdata/profile1/am39` (gov5 45209592 `internal/testdata/profile1/am39`).
 
 use alloy_primitives::B256;
 use n42_chainspec::profile1::{
-    am39, profile1_chain_spec, profile1_chain_spec_from_text, profile1_chain_spec_pre_am39,
-    profile1_config_digest,
+    Profile1Config, Profile1Header, am39, check_profile1_start_genesis,
+    check_profile1_stored_genesis, profile1_chain_spec, profile1_chain_spec_from_text,
+    profile1_config_digest, profile1_genesis_config_digest,
 };
+use reth_chainspec::ChainSpec;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -91,70 +93,90 @@ fn the_am39_genesis_loads_with_the_digest_in_its_header() {
     assert_eq!(rebuilt.hash(), header.hash());
 }
 
+/// What `init` and node start do with a genesis file: parse it, then the
+/// AM39 start check.
+fn load_for_start(text: &str) -> Result<(ChainSpec, Profile1Config, Profile1Header), String> {
+    let loaded = profile1_chain_spec_from_text(text).map_err(|error| error.to_string())?;
+    check_profile1_start_genesis(&loaded.0.genesis).map_err(|error| error.to_string())?;
+    Ok(loaded)
+}
+
 #[test]
-fn the_pre_am39_genesis_has_the_old_hash_and_is_refused_by_the_node_loader() {
-    let (_, _, header) = profile1_chain_spec_pre_am39(&json("genesis-mxa1.json")).unwrap();
+fn a_pre_am39_genesis_parses_with_the_old_hash_but_does_not_start() {
+    // Parse accepts empty extraData so that V1-V11 replay.
+    let (spec, _, header) = profile1_chain_spec_from_text(&text("genesis-mxa1.json")).unwrap();
     let hash = header.hash().to_string();
     eprintln!("genesis-mxa1 (empty extraData): {hash}");
     assert!(
         hash.starts_with("0x2e52b4ef") && hash.ends_with("270e"),
         "{hash}"
     );
-    let error = profile1_chain_spec_from_text(&text("genesis-mxa1.json"))
+    // init and node start refuse it.
+    let error = check_profile1_start_genesis(&spec.genesis)
         .unwrap_err()
         .to_string();
     assert!(
         error.contains("must be the 32-byte configDigest"),
         "{error}"
     );
-    // The pre-AM39 reader refuses the AM39 genesis (its extraData is not empty).
-    assert!(profile1_chain_spec_pre_am39(&json("genesis-mxa1-am39.json")).is_err());
+    // The digest of the parsed config equals the digest of the file's config.
+    assert_eq!(
+        profile1_genesis_config_digest(&spec.genesis).unwrap(),
+        b256(MXA1_DIGEST)
+    );
+    assert!(load_for_start(&text("genesis-mxa1-am39.json")).is_ok());
 }
 
-/// Every gov5 refused vector, with the text this client refuses it with.
-/// Each also contains gov5's text of `refused/expected_errors.json`.
+#[test]
+fn the_stored_header_0_must_carry_the_digest_of_the_config() {
+    let (spec, _, header) = load_for_start(&text("genesis-mxa1-am39.json")).unwrap();
+    let digest = check_profile1_start_genesis(&spec.genesis).unwrap();
+    let hash = header.hash();
+    assert!(check_profile1_stored_genesis(hash, &header.header, digest, hash).is_ok());
+    // A datadir initialised from the pre-AM39 genesis (empty extraData).
+    let (_, _, old) = profile1_chain_spec_from_text(&text("genesis-mxa1.json")).unwrap();
+    let error = check_profile1_stored_genesis(old.hash(), &old.header, digest, hash)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stored header 0"), "{error}");
+    assert!(error.contains("got 0 bytes"), "{error}");
+    // A datadir of another configuration (epochLength 20).
+    let mxd1 = json("genesis-mxd1.json");
+    let mut mxd1 = mxd1.as_object().unwrap().clone();
+    mxd1["extraData"] = Value::from(MXD1_DIGEST);
+    let (_, _, other) = profile1_chain_spec(&Value::Object(mxd1)).unwrap();
+    let error = check_profile1_stored_genesis(other.hash(), &other.header, digest, hash)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is not the configDigest"), "{error}");
+}
+
+/// The 18 gov5 refused vectors and where this client refuses each: `parse`
+/// (the `--chain` reader) or `start` (`init` and node start; empty
+/// `extraData` parses so that the pre-AM39 vectors replay). Each error
+/// contains gov5's text of `refused/expected_errors.json`.
 const REFUSED: &[(&str, &str)] = &[
-    ("empty_extra_data.json", "must be the 32-byte configDigest"),
-    ("other_config_digest.json", "is not the configDigest"),
-    ("extra_data_31_bytes.json", "got 31 bytes"),
-    ("extra_data_33_bytes.json", "got 33 bytes"),
-    ("epoch_length_changed.json", "is not the configDigest"),
-    (
-        "missing_blob_schedule.json",
-        "refused: missing blobSchedule",
-    ),
-    ("blob_schedule_extra_key.json", "key \"bpo1\" refused"),
+    ("empty_extra_data.json", "start"),
+    ("other_config_digest.json", "parse"),
+    ("extra_data_31_bytes.json", "parse"),
+    ("extra_data_33_bytes.json", "parse"),
+    ("epoch_length_changed.json", "parse"),
+    ("missing_blob_schedule.json", "parse"),
+    ("blob_schedule_extra_key.json", "parse"),
     // P4 (closed key list) refuses it before the digest's presence check,
     // as in gov5.
-    (
-        "missing_osaka_time.json",
-        "mandatory field \"osakaTime\" missing",
-    ),
-    (
-        "int_double_zero.json",
-        "devBlockReward: string integer \"00\" is not canonical",
-    ),
-    (
-        "int_upper_hex_prefix.json",
-        "devBlockReward: string integer \"0X1f\" is not canonical",
-    ),
-    (
-        "number_literal_2_53.json",
-        "JSON number 9007199254740992 exceeds 2^53-1",
-    ),
-    (
-        "duplicate_key.json",
-        "config.hotstuff: duplicate key \"epochLength\" refused",
-    ),
-    (
-        "case_variant_key.json",
-        "config.hotstuff: key \"EpochLength\" differs only in case from \"epochLength\"",
-    ),
-    (
-        "case_variant_key_alongside.json",
-        "config: key \"ChainId\" differs only in case from \"chainId\"",
-    ),
-    ("duplicate_alloc_key.json", "alloc: duplicate key"),
+    ("missing_osaka_time.json", "parse"),
+    ("int_double_zero.json", "parse"),
+    ("int_upper_hex_prefix.json", "parse"),
+    ("number_literal_2_53.json", "parse"),
+    ("duplicate_key.json", "parse"),
+    ("case_variant_key.json", "parse"),
+    ("case_variant_key_alongside.json", "parse"),
+    ("duplicate_alloc_key.json", "parse"),
+    // Rule 3a (gov5 45209592).
+    ("alloc_address_case_variant.json", "parse"),
+    ("alloc_address_without_0x.json", "parse"),
+    ("storage_slot_short_long.json", "parse"),
 ];
 
 #[test]
@@ -169,20 +191,29 @@ fn every_gov5_refused_vector_is_refused() {
     files.sort();
     let mut mapped: Vec<String> = REFUSED.iter().map(|(name, _)| (*name).to_owned()).collect();
     mapped.sort();
+    assert_eq!(files.len(), 18);
     assert_eq!(files, mapped, "every refused vector has a mapping");
-    for (name, want) in REFUSED {
-        assert!(gov5.contains_key(*name), "{name} is a gov5 case");
-        let error = profile1_chain_spec_from_text(&text(&format!("refused/{name}")))
-            .err()
-            .unwrap_or_else(|| panic!("{name} was accepted"))
-            .to_string();
-        assert!(error.contains(want), "{name}: {error}");
+    let mut gov5_names: Vec<&String> = gov5.keys().collect();
+    gov5_names.sort();
+    assert_eq!(gov5_names, mapped.iter().collect::<Vec<_>>());
+    for (name, stage) in REFUSED {
+        let text = text(&format!("refused/{name}"));
+        let parsed = profile1_chain_spec_from_text(&text);
+        assert_eq!(
+            parsed.is_err(),
+            *stage == "parse",
+            "{name}: refused at {stage}"
+        );
+        let error = match load_for_start(&text) {
+            Ok(_) => panic!("{name} was accepted"),
+            Err(error) => error,
+        };
         let gov5_text = gov5[*name].as_str().unwrap();
         assert!(
             error.contains(gov5_text),
             "{name}: {error} [gov5: {gov5_text}]"
         );
-        eprintln!("{name}: {error}  [gov5: {}]", gov5[*name]);
+        eprintln!("{name} ({stage}): {error}");
     }
 }
 
@@ -194,9 +225,9 @@ fn mutated(from: &str, to: &str) -> String {
 }
 
 fn refusal(text: &str) -> String {
-    match profile1_chain_spec_from_text(text) {
+    match load_for_start(text) {
         Ok(_) => panic!("accepted"),
-        Err(error) => error.to_string(),
+        Err(error) => error,
     }
 }
 
@@ -210,7 +241,7 @@ fn rule_3a_alloc_and_storage_keys_compare_as_values() {
             &entry,
             &format!("    \"{other}\": {{\"balance\": \"0x1\"}},\n{entry}"),
         ));
-        assert!(error.contains("name the same address"), "{other}: {error}");
+        assert!(error.contains("names the same address"), "{other}: {error}");
     }
     // A short and a long spelling of one slot.
     let slot = "        \"0x0000000000000000000000000000000000000000000000000000000000000001\": \"0x0000000000000000000000000000000000000000000000000000000000000005\"";
@@ -218,7 +249,7 @@ fn rule_3a_alloc_and_storage_keys_compare_as_values() {
         slot,
         &format!("        \"0x1\": \"0x05\",\n{slot}"),
     ));
-    assert!(error.contains("name the same slot"), "{error}");
+    assert!(error.contains("names the same storage slot"), "{error}");
     // The case-variant rule applies to account keys too.
     let error = refusal(&mutated(
         "\"balance\": \"0x33b2e3c9fd0803ce8000000\"",

@@ -82,7 +82,7 @@ fn node(senders: u64) -> Node {
             serde_json::json!({ "balance": "0xde0b6b3a7640000" });
     }
     let (spec, _config, genesis_header) =
-        n42_chainspec::profile1::profile1_chain_spec_pre_am39(&genesis).expect("Profile-1 genesis");
+        n42_chainspec::profile1::profile1_chain_spec(&genesis).expect("Profile-1 genesis");
     let spec = Arc::new(spec);
     let genesis_hash = genesis_header.hash();
     n42_consensus::remember_gov5_native_header(&genesis_header.encode());

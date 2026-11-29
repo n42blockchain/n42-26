@@ -411,7 +411,9 @@ pub fn profile1_genesis_header(
 /// The Profile-1 chain specification of a genesis file's text: the AM39 key
 /// and literal rules over the bytes as written (a key repeated within one
 /// object is visible only here), then [`profile1_chain_spec`]. The node's
-/// `--chain` parser loads every Profile-1 genesis through this function.
+/// `--chain` parser loads every Profile-1 genesis through this function; a
+/// command that initialises a datadir or starts the node then applies
+/// [`check_profile1_start_genesis`].
 pub fn profile1_chain_spec_from_text(
     text: &str,
 ) -> Result<(ChainSpec, Profile1Config, Profile1Header), Profile1GenesisError> {
@@ -422,41 +424,90 @@ pub fn profile1_chain_spec_from_text(
 }
 
 /// A Profile-1 chain specification from the genesis as written: the AM39 key
-/// and literal rules, P4 over the raw JSON, the AM39 configDigest of the raw
-/// `config` (every field explicit) and genesis `extraData` equal to it, then
-/// reth's chain spec of the parsed genesis with its genesis header replaced by
-/// the Profile-1 header and sealed with the Profile-1 hash.
+/// and literal rules, P4 over the raw JSON, then reth's chain spec of the
+/// parsed genesis with its genesis header replaced by the Profile-1 header and
+/// sealed with the Profile-1 hash.
+///
+/// AM39 at parse: a non-empty `extraData` must be exactly the configDigest of
+/// the raw `config` (every field explicit); an empty one is accepted here
+/// only, so that the pre-AM39 vectors (V1-V11) replay. `init` and node start
+/// refuse it ([`check_profile1_start_genesis`]).
 pub fn profile1_chain_spec(
     raw: &serde_json::Value,
 ) -> Result<(ChainSpec, Profile1Config, Profile1Header), Profile1GenesisError> {
     check_profile1_genesis_value(raw)?;
     let config = Profile1Config::from_raw_genesis(raw)?;
-    let raw_config = raw
-        .get("config")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| Profile1GenesisError("genesis has no config".to_owned()))?;
-    let (digest, _) = profile1_config_digest(raw_config)?;
+    // The digest of the raw config comes before alloy reads the file, so a
+    // field the AM39 rules refuse is refused as such.
+    let extra_written = raw
+        .get("extraData")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|extra| !extra.is_empty() && extra != "0x");
+    let digest = if extra_written {
+        let raw_config = raw
+            .get("config")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| Profile1GenesisError("genesis has no config".to_owned()))?;
+        Some(profile1_config_digest(raw_config)?.0)
+    } else {
+        None
+    };
     let genesis = parse_profile1_genesis(raw, &config)?;
-    check_profile1_extra_data(&genesis.extra_data, digest)?;
+    if !genesis.extra_data.is_empty() {
+        let digest = digest.ok_or_else(|| {
+            Profile1GenesisError("genesis extraData is not a hex string".to_owned())
+        })?;
+        check_profile1_extra_data(&genesis.extra_data, digest)?;
+    }
     profile1_spec_of(genesis, config)
 }
 
-/// The Profile-1 chain specification as it was before AM39 (A6: empty
-/// `extraData`, no configDigest, no AM39 integer and key rules). Only for
-/// the cross-client vectors (V1-V11) whose geneses predate AM39; they are
-/// regenerated after the current matrix. A node never loads a genesis
-/// through this function.
-pub fn profile1_chain_spec_pre_am39(
-    raw: &serde_json::Value,
-) -> Result<(ChainSpec, Profile1Config, Profile1Header), Profile1GenesisError> {
-    let config = Profile1Config::from_raw_genesis(raw)?;
-    let genesis = parse_profile1_genesis(raw, &config)?;
-    if !genesis.extra_data.is_empty() {
-        return Err(Profile1GenesisError(
-            "extraData must be empty (pre-AM39 genesis)".to_owned(),
-        ));
+/// AM39: the configDigest of a parsed genesis `config` (the values the node
+/// runs with, not the file text), through the same field table.
+pub fn profile1_genesis_config_digest(genesis: &Genesis) -> Result<B256, Profile1GenesisError> {
+    let config = serde_json::to_value(&genesis.config)
+        .map_err(|error| Profile1GenesisError(format!("config does not serialise: {error}")))?;
+    let config = config
+        .as_object()
+        .ok_or_else(|| Profile1GenesisError("config is not an object".to_owned()))?;
+    profile1_config_digest(config).map(|(digest, _)| digest)
+}
+
+/// AM39 at `init` and node start: genesis `extraData` must be exactly the
+/// configDigest of the parsed config; empty (a pre-AM39 genesis), another
+/// length or another value refuses, before any datadir is initialised.
+/// Returns the digest.
+pub fn check_profile1_start_genesis(genesis: &Genesis) -> Result<B256, Profile1GenesisError> {
+    let digest = profile1_genesis_config_digest(genesis)?;
+    check_profile1_extra_data(&genesis.extra_data, digest)?;
+    Ok(digest)
+}
+
+/// AM39 at node start: the stored block-0 header must carry the configDigest
+/// of the config this node runs with (`digest`, from
+/// [`check_profile1_start_genesis`]) and be the Profile-1 genesis header of
+/// that genesis (`expected_hash`).
+pub fn check_profile1_stored_genesis(
+    stored_hash: B256,
+    stored: &Header,
+    digest: B256,
+    expected_hash: B256,
+) -> Result<(), Profile1GenesisError> {
+    if stored.number != 0 {
+        return Err(Profile1GenesisError(format!(
+            "stored header 0 has number {}",
+            stored.number
+        )));
     }
-    profile1_spec_of(genesis, config)
+    check_profile1_extra_data(&stored.extra_data, digest).map_err(|error| {
+        Profile1GenesisError(format!("stored header 0 ({stored_hash}): {}", error.0))
+    })?;
+    if stored_hash != expected_hash {
+        return Err(Profile1GenesisError(format!(
+            "stored header 0 {stored_hash} is not the genesis {expected_hash} of this config"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_profile1_genesis(

@@ -6,7 +6,7 @@
 use super::*;
 use crate::profile1_header::Profile1ImportGate;
 use alloy_primitives::hex;
-use n42_chainspec::profile1::{Profile1Header, profile1_chain_spec_pre_am39};
+use n42_chainspec::profile1::{Profile1Header, profile1_chain_spec};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +37,7 @@ fn vote_clock() -> u64 {
 
 fn v1() -> (V1, Profile1ImportGate) {
     let vector = testdata("header_profile_v1.json");
-    let (_, config, genesis) = profile1_chain_spec_pre_am39(&testdata("genesis_8s.json")).unwrap();
+    let (_, config, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
     let gate = Profile1ImportGate::new(&config, genesis).unwrap();
     let v1 = V1 {
         block1: raw(&vector["headers"][0]["rlp"]),

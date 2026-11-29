@@ -186,7 +186,7 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
     let v5 = v5();
     assert_eq!(v5["blocks"].as_array().map(Vec::len), Some(8), "V5 (AM25) has eight blocks");
     let (spec, config, genesis_header) =
-        n42_chainspec::profile1::profile1_chain_spec_pre_am39(&genesis(&v5)).expect("Profile-1 genesis");
+        n42_chainspec::profile1::profile1_chain_spec(&genesis(&v5)).expect("Profile-1 genesis");
     let spec = Arc::new(spec);
     let genesis_hash = genesis_header.hash();
     assert_eq!(genesis_hash, b256(&v5["genesisHash"]), "V5's genesis");
