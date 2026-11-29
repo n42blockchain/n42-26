@@ -5,11 +5,13 @@
 //!
 //! Each sample carries the pre-state of every account the transaction
 //! touched, the block environment with the block gas meters as they stood
-//! before the transaction, gov5's chain config (chain id 94, every fork from
-//! zero, Amsterdam execution on), the raw transaction and gov5's result: all
-//! three end with status 0 (out of gas). R1: EIP-3860 initcode cost, a create
-//! with exact gas; R2: EIP-8037 new-slot state gas on a token transfer; R3:
-//! EIP-8037 code-deposit state gas.
+//! before the transaction, the `config` of the target's Profile-1 genesis
+//! (chain id 94, every fork from zero, Amsterdam execution on; only the
+//! `hotstuff` section dropped), the raw transaction and gov5's result: all
+//! three end with status 0 (out of gas). R1: a create with exact gas whose
+//! code deposit runs out of gas (EIP-3860 initcode cost leaves too little);
+//! R2: EIP-8037 new-slot state gas on a token transfer; R3: EIP-8037
+//! code-deposit state gas.
 //!
 //! The run follows `profile1_vectors.rs`: the chain spec is gov5's `config`
 //! through the Profile-1 genesis parser, executed by
@@ -21,16 +23,15 @@
 //! (`cumulative_gas_used`, `block_regular_gas_used`, `block_state_gas_used`)
 //! are seeded from the sample's `cumulativeGasUsedBefore`,
 //! `blockExecGasBefore` and `blockStateGasBefore` before the transaction;
-//! gov5's `gasPoolRemaining` is not a separate meter here (evm2 derives the
-//! available gas from the block gas limit and those meters) and is checked to
-//! equal the gas limit minus the larger of the two EIP-8037 meters.
+//! gov5 checks inclusion per EIP-8037 dimension against `execRemaining` and
+//! `stateRemaining` (block gas used = the larger dimension); both are
+//! asserted to equal the gas limit minus the seeded execution / state meter,
+//! the bounds evm2 derives from those meters.
 //!
 //! Compared per sample: status, gas used, logs and the post-state diff
 //! (balance, nonce, code and storage of every account the transaction
-//! changed, and deletions) against `expected`, all equal for R1-R3. The
-//! return data is compared too; R1 and R3 (creates out of gas at the code
-//! deposit) differ there by design and are listed as an expected,
-//! non-consensus difference (`assert_equal_but_code_deposit_return_data`).
+//! changed, and deletions) against `expected`. Return data is not compared:
+//! the samples omit it on failure (not consensus data).
 
 use alloy_consensus::{BlockBody, Header};
 use alloy_eips::eip2718::Decodable2718;
@@ -51,19 +52,19 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 const SAMPLES_SHA256: [(&str, &str); 4] = [
     (
         "R1.json",
-        "c236ea5fa0c6b4770bb87046801ae1c64d4f073ca0bdd76a65fd19d1edd7c4eb",
+        "66c8d8c1c700121fc840ef517fdfb2662c8f2328eb547cb72b9f0fa06dc7d8f9",
     ),
     (
         "R2.json",
-        "f53f568c25938ef2263c7d8255c18415c1943e7c70240d1b78379b26efda029b",
+        "749afd9dd178f307e5936c4108691bc16c06e106442018cb537670408059e670",
     ),
     (
         "R3.json",
-        "e4eecae73d3b43fb35803949ec316d71ec483b243fdf0ffbdf424c02d294b42e",
+        "b23fc2da0caaf01ca20221860a53a3be85b91ab9ddd3da5c7eb633e6671bc841",
     ),
     (
         "README.md",
-        "846a7963226e7c5f7649b0e38d8ba9972ed03900aa99a880696adb57774e742e",
+        "9bda70f4cecebc2a51cbf512d67f7ad79efc54449a71d4fe6ffffea57775c8c7",
     ),
 ];
 
@@ -112,42 +113,20 @@ fn u64_of(value: &Value) -> u64 {
 /// sample's pre-state), through the Profile-1 chain-spec parser.
 fn chain(sample: &Value) -> Arc<reth_chainspec::ChainSpec> {
     let env = &sample["env"];
-    // The sample's `config` is gov5's in-memory `params.ChainConfig` as JSON,
-    // with three keys a Profile-1 genesis does not carry (closed key list):
-    // `ChainName` (empty), `eip150Hash` (zero) and `glamsterdamTime` (gov5's
-    // alias of `amsterdamTime`). They are dropped after checking they carry
-    // nothing else.
+    // The samples drop the genesis `hotstuff` section, which the Profile-1
+    // parser requires. Execution reads none of it here (its block reward and
+    // faucet are withdrawals, which do not run), so V10's standard-genesis
+    // section stands in, with `gasLimit` set to the sample's (the parser
+    // checks it against the genesis gas limit).
+    assert!(sample["config"].get("hotstuff").is_none());
+    let standard: Value = serde_json::from_slice(
+        &std::fs::read(testdata().join("../V10/standard_genesis.json")).expect("standard genesis"),
+    )
+    .expect("json");
+    let mut hotstuff = standard["config"]["hotstuff"].clone();
+    hotstuff["gasLimit"] = env["gasLimit"].clone();
     let mut config = sample["config"].clone();
-    let config_map = config.as_object_mut().expect("config");
-    assert_eq!(config_map.remove("ChainName"), Some(Value::from("")));
-    assert_eq!(
-        config_map.remove("eip150Hash").map(|h| b256(&h)),
-        Some(B256::ZERO)
-    );
-    assert_eq!(
-        config_map.remove("glamsterdamTime"),
-        config_map.get("amsterdamTime").cloned()
-    );
-    // It also omits `eip158Block`, which the Profile-1 genesis requires:
-    // `rules.IsSpuriousDragon` is on, so it is block 0 like `eip155Block`.
-    assert_eq!(sample["rules"]["IsSpuriousDragon"], true);
-    assert_eq!(config_map["eip155Block"], 0);
-    config_map.insert("eip158Block".to_owned(), Value::from(0));
-    // gov5's legacy hotstuff timing fields, all zero (the `*Ms` fields are
-    // the ones in force); consensus only, not read by execution.
-    let hotstuff = config_map["hotstuff"].as_object_mut().expect("hotstuff");
-    for legacy in ["period", "baseTimeout", "maxTimeout"] {
-        assert_eq!(
-            hotstuff.remove(legacy),
-            Some(Value::from(0)),
-            "hotstuff.{legacy}"
-        );
-    }
-    // And the committee pool's runtime `enabled: false` (consensus only).
-    let pool = hotstuff["committeePool"]
-        .as_object_mut()
-        .expect("committeePool");
-    assert_eq!(pool.remove("enabled"), Some(Value::from(false)));
+    config["hotstuff"] = hotstuff;
     let genesis = serde_json::json!({
         "config": config,
         "nonce": "0x0",
@@ -268,12 +247,18 @@ fn run(name: &str) -> (Value, Outcome) {
     let regular_before = u64_of(&env["blockExecGasBefore"]);
     let state_before = u64_of(&env["blockStateGasBefore"]);
     let cumulative_before = u64_of(&env["cumulativeGasUsedBefore"]);
-    // gov5's gas pool is the gas limit less the larger EIP-8037 meter; evm2
-    // derives the same bound from the meters seeded below.
+    // gov5's per-dimension remainders; evm2 derives the same bounds from the
+    // meters seeded below.
+    let gas_limit = u64_of(&env["gasLimit"]);
     assert_eq!(
-        u64_of(&env["gasPoolRemaining"]),
-        u64_of(&env["gasLimit"]) - regular_before.max(state_before),
-        "{name}: gasPoolRemaining"
+        u64_of(&env["execRemaining"]),
+        gas_limit - regular_before,
+        "{name}: execRemaining"
+    );
+    assert_eq!(
+        u64_of(&env["stateRemaining"]),
+        gas_limit - state_before,
+        "{name}: stateRemaining"
     );
 
     let evm_env = evm_config.evm_env(block.header()).expect("env");
@@ -426,11 +411,9 @@ fn expected_post(sample: &Value) -> BTreeMap<Address, Option<Post>> {
         .collect()
 }
 
-/// Every consensus field (status, gas used, logs, post-state) where this node
-/// differs from gov5's `expected`, one line each; and the return data, ours
-/// and gov5's, when they differ (not consensus: no receipt or state carries
-/// it).
-fn differences(name: &str) -> (Vec<String>, Option<(Bytes, Bytes)>) {
+/// Every field (status, gas used, logs, post-state) where this node differs
+/// from gov5's `expected`, one line each.
+fn differences(name: &str) -> Vec<String> {
     let (sample, ours) = run(name);
     let expected = &sample["expected"];
     println!(
@@ -473,58 +456,28 @@ fn differences(name: &str) -> (Vec<String>, Option<(Bytes, Bytes)>) {
             differences.push(format!("{name}: post {who} ours {o:?} gov5 {t:?}"));
         }
     }
-    let output = Bytes::from(hex(&expected["returnData"]));
-    let return_data = (ours.output != output).then_some((ours.output, output));
-    (differences, return_data)
+    assert!(
+        expected.get("returnData").is_none(),
+        "{name}: no returnData on failure"
+    );
+    differences
 }
 
-/// Status, gas used, logs and post-state equal gov5's, and so does the
-/// return data.
 fn assert_equal(name: &str) {
-    let (differences, return_data) = differences(name);
+    let differences = differences(name);
     assert!(
         differences.is_empty(),
         "{name} differs from gov5:\n{}",
         differences.join("\n")
     );
-    assert_eq!(return_data, None, "{name}: returnData (ours, gov5)");
 }
 
-/// Expected difference (return data only), for a create that runs out of gas
-/// paying for its code deposit: status, gas used, logs and post-state equal
-/// gov5's, but gov5 (geth's `ExecutionResult.ReturnData`) reports the runtime
-/// code the initcode returned, while evm2 reports an empty output for the
-/// out-of-gas halt. The return data is in no receipt, root or state, so this
-/// is not a consensus difference; gov5's expectation is kept and the
-/// difference is pinned exactly: ours empty, gov5's the runtime code, found
-/// verbatim in the transaction's initcode.
-fn assert_equal_but_code_deposit_return_data(name: &str) {
-    let (differences, return_data) = differences(name);
-    assert!(
-        differences.is_empty(),
-        "{name} differs from gov5:\n{}",
-        differences.join("\n")
-    );
-    let (ours, gov5) = return_data.expect("the known returnData difference");
-    assert!(ours.is_empty(), "{name}: our returnData {ours}");
-    let raw = sample(name)["tx"]["raw"].as_str().expect("raw").to_owned();
-    assert!(
-        !gov5.is_empty() && raw.contains(&alloy_primitives::hex::encode(&gov5)),
-        "{name}"
-    );
-    println!(
-        "{name}: expected difference: returnData ours 0x (empty) gov5 {} bytes of runtime code",
-        gov5.len()
-    );
-}
-
-/// R1 (block 87467, tx 0): a create whose gas limit is exactly what gov5
-/// charged (EIP-3860 initcode word cost in the intrinsic gas); the initcode
-/// returns its runtime code and the transaction runs out of gas at the code
-/// deposit; status 0, gas used 439668.
+/// R1 (block 87467, tx 0): a create with exact gas; EIP-3860's initcode
+/// word cost leaves too little for the code deposit, so the initcode reaches
+/// RETURN and the code deposit runs out of gas; status 0, gas used 439668.
 #[test]
-fn r1_initcode_cost_create_equals_gov5() {
-    assert_equal_but_code_deposit_return_data("R1");
+fn r1_code_deposit_oog_equals_gov5() {
+    assert_equal("R1");
 }
 
 /// R2 (block 9894927, tx 0): a token transfer out of gas on EIP-8037
@@ -538,5 +491,5 @@ fn r2_new_slot_state_gas_equals_gov5() {
 /// gas on EIP-8037 code-deposit state gas; status 0, gas used 8000000.
 #[test]
 fn r3_code_deposit_state_gas_equals_gov5() {
-    assert_equal_but_code_deposit_return_data("R3");
+    assert_equal("R3");
 }

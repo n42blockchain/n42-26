@@ -1,5 +1,7 @@
 {
  "format": "n42-status0-sample/1",
+ "bucket": "R2",
+ "description": "R2: EIP-8037 new-slot state gas (64 x 1530) plus EIP-8038 SSTORE repricing on token 0xD44F4fdB...a1d1 approve/transfer with an exact gas limit",
  "note": "pre = state immediately before the tx (after the block's earlier txs and system calls); accounts in `absent` were read and do not exist; storage slots not listed read as zero",
  "env": {
   "number": 9894927,
@@ -15,93 +17,52 @@
   "excessBlobGas": 0,
   "blobGasUsed": 0,
   "slotNumber": 9894927,
-  "gasPoolRemaining": 30000000,
+  "execRemaining": 30000000,
+  "stateRemaining": 30000000,
   "blockExecGasBefore": 0,
   "blockStateGasBefore": 0,
   "cumulativeGasUsedBefore": 0
  },
  "config": {
-  "ChainName": "",
-  "chainId": 94,
-  "n42Profile": 1,
-  "consensus": "hotstuff",
-  "homesteadBlock": 0,
-  "eip150Block": 0,
-  "eip150Hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
-  "eip155Block": 0,
-  "byzantiumBlock": 0,
-  "constantinopleBlock": 0,
-  "petersburgBlock": 0,
-  "istanbulBlock": 0,
-  "berlinBlock": 0,
-  "londonBlock": 0,
-  "terminalTotalDifficulty": 0,
-  "terminalTotalDifficultyPassed": true,
-  "mergeNetsplitBlock": 0,
-  "shanghaiTime": 0,
-  "cancunTime": 0,
-  "pragueTime": 0,
-  "osakaTime": 0,
-  "glamsterdamTime": 0,
   "amsterdamTime": 0,
-  "stateScheme": "qmdb",
+  "berlinBlock": 0,
   "blobSchedule": {
-   "Cancun": {
-    "target": 3,
+   "cancun": {
+    "baseFeeUpdateFraction": 3338477,
     "max": 6,
-    "baseFeeUpdateFraction": 3338477
+    "target": 3
    },
-   "Prague": {
-    "target": 6,
+   "osaka": {
+    "baseFeeUpdateFraction": 5007716,
     "max": 9,
-    "baseFeeUpdateFraction": 5007716
+    "target": 6
    },
-   "Osaka": {
-    "target": 6,
+   "prague": {
+    "baseFeeUpdateFraction": 5007716,
     "max": 9,
-    "baseFeeUpdateFraction": 5007716
+    "target": 6
    }
   },
-  "hotstuff": {
-   "period": 0,
-   "baseTimeout": 0,
-   "maxTimeout": 0,
-   "epochLength": 200,
-   "leaderTenure": 8,
-   "validators": [
-    {
-     "address": "0xf078cE76172ee817ae26Fe281Da559FA0c551c77",
-     "blsKey": "0xb6fefc8eb0e1e54430a226ebd0fbc890c08bba9968556136d60b60effa194f4f6da457da93cde1d6b416008bddb4bfb9"
-    },
-    {
-     "address": "0x1a041BA93F5b6d0f2af50F2F28A26Efa5e1F75Ed",
-     "blsKey": "0xb657b39be063a05b00696a434a25d3b2c47303247901c52ccf9907649740c4e39706da45347d6388f3cc34d91360f116"
-    },
-    {
-     "address": "0xb66c2AB9dbDB4fb0499db8926b44c582Df21EA4D",
-     "blsKey": "0xa44cc49e46a5eb2959b060db4eae84f762bdc113ab03dfe819c0142394ed72a2e1932c2d9f8ea5fbfe172348ba776162"
-    },
-    {
-     "address": "0x49e805A2eEa877aC35C0458DcDc9032EE472B3c1",
-     "blsKey": "0x96d43c558d1d64acc7f5ebf9802c1bb9c8e1c0465974845eacd4e2de6a16090304cf83ea514be398acfc80b9fdde0149"
-    }
-   ],
-   "baseTimeoutMs": 6000,
-   "maxTimeoutMs": 30000,
-   "blockIntervalMs": 8000,
-   "deferredExecutionDepth": 1,
-   "gasLimit": 30000000,
-   "maxBlockBytes": 67108864,
-   "committeePool": {
-    "enabled": false,
-    "seedHex": "0xf86171aa92fd4cae120e8703c0ad1d02e96d0192b745ed9f5d04fefbf1f2c161",
-    "poolSize": 200000,
-    "committeeSize": 512,
-    "rampBlocks": 1000000
-   },
-   "devBlockReward": "0",
-   "devFaucetAddress": "0x42e9819036f61bf665d5f727e8c03121f12f586e"
-  }
+  "byzantiumBlock": 0,
+  "cancunTime": 0,
+  "chainId": 94,
+  "consensus": "hotstuff",
+  "constantinopleBlock": 0,
+  "eip150Block": 0,
+  "eip155Block": 0,
+  "eip158Block": 0,
+  "homesteadBlock": 0,
+  "istanbulBlock": 0,
+  "londonBlock": 0,
+  "mergeNetsplitBlock": 0,
+  "n42Profile": 1,
+  "osakaTime": 0,
+  "petersburgBlock": 0,
+  "pragueTime": 0,
+  "shanghaiTime": 0,
+  "stateScheme": "qmdb",
+  "terminalTotalDifficulty": 0,
+  "terminalTotalDifficultyPassed": true
  },
  "rules": {
   "ChainID": 94,
@@ -165,7 +126,7 @@
  "expected": {
   "status": 0,
   "gasUsed": 46358,
-  "returnData": "0x",
+  "returnDataNote": "returnData omitted on failure: not consensus-relevant (gov5 reports the unstored runtime code after a code-deposit OOG; the spec output of an exceptional halt is empty)",
   "logs": [],
   "post": {
    "0x1a041ba93f5b6d0f2af50f2f28a26efa5e1f75ed": {

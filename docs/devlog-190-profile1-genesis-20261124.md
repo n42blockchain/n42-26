@@ -1457,3 +1457,4 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
   runtime code（1692 / 6905 字节，逐字出现在交易 initcode 中），evm2 对 code deposit 处 OOG 返回空输出。returnData 不进收据、根或状态，
   不是共识差异；测试保留 gov5 期望，以 `assert_equal_but_code_deposit_return_data` 精确钉住该差异（ours 空、gov5 为 runtime code）。
 - **状态**：`cargo test -p n42-node --test profile1_status0` 3 通过；`cargo clippy -p n42-node --all-targets -- -D warnings` 通过。
+- **样本更新（gov5 tool/status0-scan 0f36ae5d，同日）**：三个样本与 README 重新逐字节复制并重钉 SHA-256；`config` 已是 Profile-1 genesis 形式（去掉了键映射与 `eip158Block` 补齐，仅因解析器必填而以 V10 标准 genesis 的 `hotstuff` 段补入，执行不读）；失败时不再带 returnData（去掉该期望与 R1/R3 的差异钉）；`gasPoolRemaining` 换为 `execRemaining` / `stateRemaining`，断言分别等于 `gasLimit - exec` / `gasLimit - state`。R1-R3 的 status / gasUsed / logs / post-diff 仍全部一致，3 通过，clippy 通过。
