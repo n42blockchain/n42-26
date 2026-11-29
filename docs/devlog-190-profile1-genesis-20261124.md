@@ -1504,3 +1504,29 @@ CU1 基线腿（77423f2 + B4 修复）：主体 1..10656 用 129.4 s（82.4 blk/
   全部 `postState` 均与 gov5 一致，无差异，未改执行代码。
 - **状态**：`cargo test -p n42-node --test profile1_vectors` 23 通过；`cargo clippy -p n42-node --all-targets -- -D warnings` 通过。
 - **刷新（gov5 main d68fbd0d）**：`eip7708_edge_cases.json` 重新逐字节复制（SHA-256 5dd0cfac…1f87f），每个 `postState` 账户新增 nonce / code / codeHash，`v10_post_state` 按向量通用比较这三项，去掉按 README 写死的案例 5 子合约断言。测试侧修正：块的 bundle 不携带未变代码，`apply` 后这些账户 `info.code` 为空，故 code 按 codeHash 从 `db.cache.contracts` 取（与执行器一致）；全部账户一致，23 通过，clippy 通过。
+
+## gov5 单笔交易重放样本 R1-R3：status 0（out of gas）（2026-11-29）
+
+- **覆盖范围**：gov5 `replay-v2-status0/samples` 的三个自包含样本（格式 `n42-status0-sample/1`）：R1（块 87467 tx 0，精确 gas 的 create，
+  EIP-3860 initcode 计费）、R2（块 9894927 tx 0，代币转账因 EIP-8037 新槽 state gas 耗尽）、R3（块 9894853 tx 1，create 因 EIP-8037
+  code-deposit state gas 耗尽）。每个样本含 pre-state、块环境（含该笔交易之前的块 gas 计量）、gov5 链配置、原始交易与期望结果。
+- **实施**：四个文件逐字节复制到 `crates/n42-node/testdata/profile1/gov5/replay-status0/`，SHA-256 在测试中断言（未改 `gov5/README.md`，
+  避免与 V10b PR 冲突）。新测试 `crates/n42-node/tests/profile1_status0.rs`（独立文件，不碰 `profile1_vectors.rs`）：链配置走
+  `profile1_chain_spec`，执行走 `N42EvmConfig`（AM1 抬到 evm2 Amsterdam）；pre-state 装入 `CacheDB<EmptyDB>`（`absent` 不建）；
+  用 `block_executor_factory().create_executor` 建块执行器，**不跑** pre-execution 系统调用与 withdrawals（pre-state 已在其后），
+  只执行这一笔交易。比较 status、gasUsed、logs、post-diff（被改账户的 balance / nonce / code / 改变的 storage、删除），另比较 returnData。
+- **块 gas 计量的注入**：n42-26 的计量在 evm2 `EthBlockExecutor` 的公开字段上（经 `TrackingExecutor::inner_mut().inner`）：
+  `cumulative_gas_used` ← `cumulativeGasUsedBefore`，`block_regular_gas_used` ← `blockExecGasBefore`，`block_state_gas_used` ← `blockStateGasBefore`。
+  gov5 的 `gasPoolRemaining` 在 n42-26 无独立对应（evm2 由 gas limit 与两计量推出可用量），测试断言其等于 `gasLimit - max(两计量)`。
+  evm2 中这两计量只用于交易入块前的可用 gas 校验与块头 gasUsed，不影响单笔交易内的 state gas 计费。
+- **样本配置的处理**：样本 `config` 是 gov5 内存 `ChainConfig` 的 JSON，Profile-1 genesis 的封闭键表拒收其中几项，测试在断言其取值后去掉：
+  `ChainName`（空）、`eip150Hash`（零）、`glamsterdamTime`（= `amsterdamTime`）、`hotstuff.period/baseTimeout/maxTimeout`（0）、
+  `hotstuff.committeePool.enabled`（false）；并补上缺失的必填 `eip158Block = 0`（`rules.IsSpuriousDragon` 为真）。均为共识/命名字段，不影响执行。
+- **结果**：三个样本 status 0、gasUsed（439668 / 46358 / 8000000）、logs（均空）、post-diff（各 2 个账户：sender 与 coinbase 的 balance / nonce）
+  全部与 gov5 一致，未改执行代码。唯一差异是 R1、R3 的 returnData：gov5（geth `ExecutionResult.ReturnData`）给出 initcode 返回的
+  runtime code（1692 / 6905 字节，逐字出现在交易 initcode 中），evm2 对 code deposit 处 OOG 返回空输出。returnData 不进收据、根或状态，
+  不是共识差异；测试保留 gov5 期望，以 `assert_equal_but_code_deposit_return_data` 精确钉住该差异（ours 空、gov5 为 runtime code）。
+- **状态**：`cargo test -p n42-node --test profile1_status0` 3 通过；`cargo clippy -p n42-node --all-targets -- -D warnings` 通过。
+- **样本更新（gov5 tool/status0-scan 0f36ae5d，同日）**：三个样本与 README 重新逐字节复制并重钉 SHA-256；`config` 已是 Profile-1 genesis 形式（去掉了键映射与 `eip158Block` 补齐，仅因解析器必填而以 V10 标准 genesis 的 `hotstuff` 段补入，执行不读）；失败时不再带 returnData（去掉该期望与 R1/R3 的差异钉）；`gasPoolRemaining` 换为 `execRemaining` / `stateRemaining`，断言分别等于 `gasLimit - exec` / `gasLimit - state`。R1-R3 的 status / gasUsed / logs / post-diff 仍全部一致，3 通过，clippy 通过。
+- **样本再更新（gov5 tool/status0-scan 741f1560）**：四个文件重新逐字节复制并重钉 SHA-256；`config.hotstuff` 改由样本自带（V10 标准 genesis 段原样，顶层 `hotstuffNote` 说明），去掉测试里的补入，`config` 原样送入 `profile1_chain_spec`（`hotstuffNote` 在顶层而非 `config` 内，无需剥离；合成 genesis 的 gasLimit 取 `hotstuff.gasLimit` 以过解析器校验，执行块仍用 `env.gasLimit`）。R1-R3 仍全部一致，3 通过，clippy 通过。
+- **README 更新**：gov5 确认 `env.gasLimit`（30,000,000）取自重放目标块头，是权威值；`hotstuff.gasLimit`（480M）不参与执行。README 重新复制，SHA-256 重钉为 `4fb9cb2d…ca2a`；R1–R3 未变。
