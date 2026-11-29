@@ -12724,4 +12724,7 @@ mod tests {
 
     /// AM42: catch-up exit, start entry, leader behind.
     mod am42_rejoin;
+
+    /// AM43 interim: operator floor or abstain.
+    mod am43_vote_floor;
 }

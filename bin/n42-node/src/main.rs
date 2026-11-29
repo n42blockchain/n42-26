@@ -2525,6 +2525,16 @@ fn main() {
         // after signing cannot drop the recorded view (HotStuff-2 paper
         // safety invariant — see crates/n42-consensus/src/vote_log.rs).
         let vote_log_path = data_dir.join("vote_log.bin");
+        // AM43: classify the consensus journal before opening the vote log
+        // (opening creates it). A damaged or partial journal stops here.
+        let journal_state = persistence::classify_journal(&vote_log_path).map_err(|e| {
+            eyre::eyre!(
+                "refusing to start: consensus journal beside {} is unreadable or partial: {e}",
+                vote_log_path.display()
+            )
+        })?;
+        let operator_vote_floor =
+            persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
         // AM35: every R2 vote's block (and its unpersisted ancestors) is
         // fdatasynced into this journal before the lock and the vote.
         let block_journal = open_block_journal(
@@ -2551,6 +2561,7 @@ fn main() {
             last_voted_view: last_voted_view_from_disk,
             last_commit_voted_view: last_commit_voted_view_from_disk,
             last_timeout_view: last_timeout_view_from_disk,
+            vote_floor: _,
         } = persistence::load_vote_log(&vote_log_path).map_err(|e| {
             eyre::eyre!(
                 "failed to read crash-safe vote log {}: {e}",
@@ -4001,7 +4012,7 @@ fn main() {
                 let (output_tx, output_rx) = mpsc::channel(if low_mem { 64 } else { 1024 });
 
                 let mut restored_block_count: u64 = 0;
-                let consensus_engine = if let Some(snapshot) = snapshot.clone() {
+                let mut consensus_engine = if let Some(snapshot) = snapshot.clone() {
                     restored_block_count = snapshot.committed_block_count;
                     info!(
                         target: "n42::cli",
@@ -4111,15 +4122,14 @@ fn main() {
                     engine.set_timeout_floor(last_timeout_view_from_disk);
                     engine
                 } else {
-                    if last_voted_view_from_disk != 0
-                        || last_commit_voted_view_from_disk != 0
-                        || last_timeout_view_from_disk != 0
-                    {
+                    // A timeout view alone does not refuse the start: Timeouts
+                    // may precede the first snapshot (AM43 rule 3, AM42 item
+                    // 1); its floor is restored below.
+                    if last_voted_view_from_disk != 0 || last_commit_voted_view_from_disk != 0 {
                         return Err(eyre::eyre!(
-                            "vote log records R1 view {} / R2 view {} / timeout view {} but no consensus snapshot exists; refusing unsafe fresh start",
+                            "vote log records R1 view {} / R2 view {} but no consensus snapshot exists; refusing unsafe fresh start",
                             last_voted_view_from_disk,
-                            last_commit_voted_view_from_disk,
-                            last_timeout_view_from_disk
+                            last_commit_voted_view_from_disk
                         ));
                     }
                     info!(target: "n42::cli", "no consensus snapshot found, starting fresh");
@@ -4141,6 +4151,37 @@ fn main() {
                         vote_log.clone(),
                     )
                 };
+                // E7a: the journalled timeout view holds on every start path.
+                consensus_engine.set_timeout_floor(last_timeout_view_from_disk);
+                // AM43 (interim rule): a start without its journal votes only
+                // with the operator floor N42_CONSENSUS_VOTE_FLOOR; without it
+                // the node abstains. Journalled before any message this node
+                // signs. TODO(AM43 W0): W0 from the nonce-signed status
+                // extension (n42-rs standard AM43 rule 1, vector V14).
+                let abstain_path =
+                    profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
+                let vote_floor_plan =
+                    persistence::plan_vote_floor(journal_state, operator_vote_floor, abstain_path);
+                match vote_floor_plan {
+                    persistence::VoteFloorPlan::Floor(floor) => {
+                        vote_log.record_vote_floor(floor).map_err(|e| {
+                            eyre::eyre!("failed to journal the vote floor {floor}: {e}")
+                        })?;
+                        consensus_engine.set_vote_floor(floor);
+                        info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, journal = ?journal_state, "AM43: effective vote floor {floor}");
+                    }
+                    persistence::VoteFloorPlan::Abstain => {
+                        vote_log
+                            .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+                            .map_err(|e| eyre::eyre!("failed to journal the unknown vote floor: {e}"))?;
+                        info!(target: "n42::cli", "AM43: effective vote floor none; set N42_CONSENSUS_VOTE_FLOOR to vote");
+                        // Logs "journal missing, no floor source, abstaining".
+                        consensus_engine.abstain_without_vote_floor();
+                    }
+                    persistence::VoteFloorPlan::None => {
+                        info!(target: "n42::cli", journal = ?journal_state, "AM43: effective vote floor 0 (journal vote clocks only)");
+                    }
+                }
 
                 let tx_chan_size = if low_mem { 256 } else { 4096 };
                 let (tx_import_tx, tx_import_rx) =

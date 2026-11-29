@@ -8,6 +8,7 @@ mod rejoin;
 mod round;
 pub mod state_machine;
 mod timeout;
+mod vote_floor;
 mod voting;
 
 pub use pacemaker::Pacemaker;

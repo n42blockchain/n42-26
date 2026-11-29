@@ -432,6 +432,8 @@ pub struct ConsensusEngine {
     /// engine emitted from a pending proposal, so the outer node can check
     /// the header view against the proposal's justify before the vote leaves.
     pub(super) round1_vote_justify_views: BoundedFifoMap<ViewNumber, (B256, ViewNumber)>,
+    /// AM43 interim: when the abstain line was last logged.
+    pub(super) last_abstain_log: Option<std::time::Instant>,
 }
 
 impl ConsensusEngine {
@@ -525,6 +527,7 @@ impl ConsensusEngine {
             refused_blocks: BoundedFifoMap::new(64),
             proposal_floor: 0,
             round1_vote_justify_views: BoundedFifoMap::new(16),
+            last_abstain_log: None,
         };
         engine.sync_backoff_group();
         engine
@@ -648,6 +651,7 @@ impl ConsensusEngine {
             refused_blocks: BoundedFifoMap::new(64),
             proposal_floor: 0,
             round1_vote_justify_views: BoundedFifoMap::new(16),
+            last_abstain_log: None,
         };
         engine.sync_backoff_group();
         engine
@@ -3544,6 +3548,11 @@ mod tests {
             Ok(())
         }
 
+        fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {
+            self.0.lock().unwrap().push(format!("floor:{view}"));
+            Ok(())
+        }
+
         fn record_lock(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {
             self.0.lock().unwrap().push(format!("lock:{}", qc.view));
             Ok(())
@@ -3626,6 +3635,11 @@ mod tests {
 
         fn record_timeout(&self, view: u64) -> ConsensusResult<()> {
             self.push(format!("timeout:{view}"));
+            Ok(())
+        }
+
+        fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {
+            self.push(format!("floor:{view}"));
             Ok(())
         }
 
@@ -8095,5 +8109,105 @@ mod tests {
             })
             .expect("NewView for view 2");
         assert!(own < new_view, "the Timeout leaves before the NewView");
+    }
+
+    // ── AM43 interim: operator floor or abstain ──
+
+    /// AM43 interim: a journal-less start without the operator floor never
+    /// votes (R1 or R2) and never proposes, but its Timeouts go out.
+    #[test]
+    fn am43_abstaining_node_never_votes_or_proposes_but_times_out() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        engine.abstain_without_vote_floor();
+        assert!(engine.is_abstaining());
+        let block_hash = B256::repeat_byte(0x46);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                e7a_native_proposal(1, block_hash, 1, &sks),
+            )))
+            .unwrap();
+        let qc = build_test_prepare_qc(1, block_hash, &sks, &vs, &[1, 2, 3]);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                n42_primitives::consensus::PrepareQC {
+                    view: 1,
+                    block_hash,
+                    qc,
+                },
+            )))
+            .unwrap();
+        let outputs = drain(&mut rx);
+        assert!(e7a_votes(&outputs).is_empty(), "no R1 vote");
+        assert_eq!(e7a_commit_votes(&outputs), 0, "no CommitVote");
+
+        engine.on_timeout().unwrap();
+        assert_eq!(am42_timeouts(&drain(&mut rx)), vec![1], "Timeouts go out");
+
+        // Leader of a later view: no proposal either.
+        let (mut leader, _, _, mut rx) = make_engine(4, 1);
+        leader.abstain_without_vote_floor();
+        leader
+            .process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0x47), None))
+            .unwrap();
+        assert!(!drain(&mut rx).iter().any(|o| matches!(
+            o,
+            EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_))
+        )));
+    }
+
+    /// AM43 interim: with the operator floor K the node votes only above K,
+    /// and as leader proposes only above K.
+    #[test]
+    fn am43_operator_floor_votes_only_above_it() {
+        let propose = |engine: &mut ConsensusEngine, rx: &mut mpsc::Receiver<EngineOutput>| {
+            engine
+                .process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0x47), None))
+                .unwrap();
+            drain(rx).iter().any(|o| {
+                matches!(
+                    o,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_))
+                )
+            })
+        };
+        let block_hash = B256::repeat_byte(0x48);
+        // K = 1: no vote in view 1.
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        engine.set_vote_floor(1);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                e7a_native_proposal(1, block_hash, 1, &sks),
+            )))
+            .unwrap();
+        assert!(e7a_votes(&drain(&mut rx)).is_empty(), "no vote at K");
+        // K = 0: votes in view 1.
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        engine.set_vote_floor(0);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                e7a_native_proposal(1, block_hash, 1, &sks),
+            )))
+            .unwrap();
+        assert_eq!(
+            e7a_votes(&drain(&mut rx)),
+            vec![(1, block_hash)],
+            "votes above K"
+        );
+        // Leader: no proposal at K, proposes above it.
+        let (mut engine, _, _, mut rx) = make_engine(4, 1);
+        engine.set_vote_floor(1);
+        assert!(!propose(&mut engine, &mut rx), "no proposal at K");
+        let (mut engine, _, _, mut rx) = make_engine(4, 1);
+        engine.set_vote_floor(0);
+        assert!(propose(&mut engine, &mut rx), "proposes above K");
+    }
+
+    /// The floor is only raised: a lower value leaves the higher one.
+    #[test]
+    fn am43_vote_floor_is_never_lowered() {
+        let (mut engine, _, _, _rx) = make_engine(4, 0);
+        engine.set_vote_floor(15);
+        engine.set_vote_floor(4);
+        assert_eq!(engine.vote_floor(), 15);
     }
 }

@@ -216,6 +216,7 @@ impl ConsensusEngine {
         }
 
         tracing::warn!(target: "n42::cl::timeout", view, "view timed out");
+        self.log_abstaining();
         self.round_state.timeout();
 
         // Reset pacemaker BEFORE processing to prevent the select! loop from spinning

@@ -94,6 +94,7 @@ fn e7a_restart_after_timeout_still_refuses_to_vote_in_that_view() {
             last_voted_view: 0,
             last_commit_voted_view: 0,
             last_timeout_view: 1,
+            vote_floor: 0,
         }
     );
     let (output_tx, mut output_rx) = mpsc::channel(64);

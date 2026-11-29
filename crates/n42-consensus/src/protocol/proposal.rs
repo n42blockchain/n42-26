@@ -153,6 +153,17 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // AM43: no proposal while abstaining (journal missing, no floor
+        // source), and none at or below the vote floor (the node could not
+        // self-vote there either).
+        if self.round_state.abstaining() || view <= self.round_state.vote_floor() {
+            self.log_abstaining();
+            tracing::debug!(target: "n42::cl::proposal", view, floor = self.round_state.vote_floor(),
+                abstaining = self.round_state.abstaining(), %block_hash,
+                "not proposing: abstaining or at or below the AM43 vote floor");
+            return Ok(());
+        }
+
         // E7a: after its Timeout(view) the leader casts no vote in `view`, so
         // it cannot self-vote on a proposal there. Do not sign one either
         // (this also covers a restart whose journalled timeout view is above
@@ -620,13 +631,15 @@ impl ConsensusEngine {
             return Ok(());
         }
         if !self.round_state.may_vote_in(view) {
+            self.log_abstaining();
             tracing::warn!(
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
                 timeout_view = self.round_state.last_timeout_view(),
+                vote_floor = self.round_state.vote_floor(),
                 catching_up = self.round_state.votes_suspended(),
-                "suppressed vote (already voted, timed out (E7a), or in catch-up (AM42))"
+                "suppressed vote (already voted, timed out (E7a), in catch-up (AM42) or under the vote floor (AM43))"
             );
             return Ok(());
         }
