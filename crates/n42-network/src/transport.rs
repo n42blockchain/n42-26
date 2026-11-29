@@ -155,6 +155,9 @@ pub struct TransportConfig {
     /// router then runs gov5's parameters (G4, vector V9) with the size cap
     /// derived from it, and the mesh settings above are not used.
     pub profile1_max_block_bytes: Option<u64>,
+    /// Test hook (AM41): this node's own gossip size cap, above its peers'.
+    #[cfg(feature = "test-hooks")]
+    pub test_gossip_max_transmit: Option<usize>,
 }
 
 impl TransportConfig {
@@ -233,6 +236,8 @@ impl TransportConfig {
             quic_max_concurrent_streams,
             block_direct_request_timeout,
             profile1_max_block_bytes: None,
+            #[cfg(feature = "test-hooks")]
+            test_gossip_max_transmit: None,
         }
     }
 }
@@ -374,6 +379,8 @@ impl Default for TransportConfig {
                 DEFAULT_BLOCK_DIRECT_REQUEST_TIMEOUT_MS,
             ),
             profile1_max_block_bytes: None,
+            #[cfg(feature = "test-hooks")]
+            test_gossip_max_transmit: None,
         }
     }
 }
@@ -446,6 +453,15 @@ fn gossipsub_config_for(
             return Err(eyre::eyre!(
                 "a profile-1 swarm needs the gov5 transport (anonymous GossipSub envelope)"
             ));
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(max_transmit) = config.test_gossip_max_transmit {
+            return crate::gossipsub::profile1::gossipsub_config_with_max_transmit(
+                genesis_hash,
+                max_block_bytes,
+                max_transmit,
+            )
+            .map_err(|e| eyre::eyre!("profile-1 gossipsub config error: {e}"));
         }
         return crate::gossipsub::profile1::gossipsub_config(genesis_hash, max_block_bytes)
             .map_err(|e| eyre::eyre!("profile-1 gossipsub config error: {e}"));

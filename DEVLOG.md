@@ -222,4 +222,6 @@ Logs are split into separate files by phase for easy maintenance:
 
 Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-workspace-coverage-20260923.md) — Rust workspace source-line coverage 73.0631%, 13 new behavior tests, reproducible 70% gate; seven socket-permission failures remain in the sandbox.
 
+- [devlog-204-rpc-gzip-request-bodies-20261129](docs/devlog-204-rpc-gzip-request-bodies-20261129.md) — RPC accepts gzip/deflate request bodies by default (Blockscout v12); verify script gains a gzip case.
+
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
