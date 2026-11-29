@@ -6,6 +6,7 @@ use crate::native_rpc::N42EthApiBuilder;
 use crate::payload::N42PayloadBuilder;
 use crate::pool::N42PoolBuilder;
 use crate::qmdb_state_root::{Gov5QmdbStateRootStore, N42EngineTreeValidatorBuilder};
+use crate::rpc_batch::{ConcurrentBatchLayer, N42RpcMiddleware};
 use crate::rpc_compat::Gov5RpcCompatLayer;
 use n42_consensus::{N42HeaderProfile, ValidatorSetResolver};
 use n42_tx_types::{N42Primitives, N42TxEnvelope};
@@ -39,6 +40,8 @@ pub struct N42Node {
     pub qmdb_state_root_store: Option<Arc<Gov5QmdbStateRootStore>>,
     /// Accept proposers' state roots without a local QMDB forest.
     pub trusted_state_root: bool,
+    /// How the calls of one JSON-RPC batch are scheduled.
+    pub rpc_batches: ConcurrentBatchLayer,
 }
 
 impl std::fmt::Debug for N42Node {
@@ -54,6 +57,7 @@ impl std::fmt::Debug for N42Node {
                 &self.qmdb_state_root_store.is_some(),
             )
             .field("trusted_state_root", &self.trusted_state_root)
+            .field("rpc_batches", &self.rpc_batches)
             .finish()
     }
 }
@@ -66,7 +70,14 @@ impl N42Node {
             header_profile: N42HeaderProfile::Ethereum,
             qmdb_state_root_store: None,
             trusted_state_root: false,
+            rpc_batches: ConcurrentBatchLayer::default(),
         }
+    }
+
+    /// Schedule a JSON-RPC batch's calls as the layer says (`N42_RPC_BATCH_CONCURRENCY`).
+    pub const fn with_rpc_batches(mut self, rpc_batches: ConcurrentBatchLayer) -> Self {
+        self.rpc_batches = rpc_batches;
+        self
     }
 
     pub fn with_validator_set_resolver(
@@ -225,7 +236,7 @@ where
         N42EngineValidatorBuilder,
         BasicEngineApiBuilder<N42EngineValidatorBuilder>,
         N42EngineTreeValidatorBuilder,
-        Gov5RpcCompatLayer,
+        N42RpcMiddleware,
     >;
 
     fn components_builder(&self) -> Self::ComponentsBuilder {
@@ -261,8 +272,10 @@ where
 
     fn add_ons(&self) -> Self::AddOns {
         let validator = N42EngineValidatorBuilder::new(self.header_profile);
-        let rpc_middleware =
-            Gov5RpcCompatLayer::new(self.header_profile == N42HeaderProfile::Gov5H2);
+        let rpc_middleware = N42RpcMiddleware {
+            compat: Gov5RpcCompatLayer::new(self.header_profile == N42HeaderProfile::Gov5H2),
+            batches: self.rpc_batches,
+        };
         N42AddOns::new(RpcAddOns::new(
             N42EthApiBuilder,
             validator,

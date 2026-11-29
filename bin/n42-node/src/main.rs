@@ -2718,9 +2718,21 @@ fn main() {
                 .ok()
         };
 
+        let rpc_batches = n42_node::rpc_batch::ConcurrentBatchLayer::from_env()
+            .with_max_response_bytes(
+                (builder.config().rpc.rpc_max_response_size.get() as usize)
+                    .saturating_mul(1024 * 1024),
+            );
+        info!(
+            target: "n42::cli",
+            limit = rpc_batches.limit,
+            max_response_bytes = rpc_batches.max_response_bytes,
+            "JSON-RPC batch calls run concurrently (N42_RPC_BATCH_CONCURRENCY=1 restores sequential)"
+        );
         let mut n42_node = N42Node::new(consensus_state.clone())
             .with_validator_set_resolver(validator_set_resolver)
-            .with_header_profile(header_profile);
+            .with_header_profile(header_profile)
+            .with_rpc_batches(rpc_batches);
         if let Some(bootstrap) = &qmdb_execution {
             n42_node::payload::set_builder_qmdb_store(bootstrap.store.clone());
             n42_node = n42_node.with_gov5_qmdb_state_root_store(bootstrap.store.clone());
@@ -2927,6 +2939,111 @@ fn main() {
                 }
                 ctx.modules.merge_configured(rpc_server.into_rpc())?;
                 info!(target: "n42::cli", "N42 RPC namespace registered");
+
+                // An explorer traces every transaction of a block with
+                // `debug_traceTransaction`; reth replays the block's prefix for
+                // each one (O(n^2) a block). Answer from one block trace instead
+                // (`n42_node::trace_cache`).
+                if ctx
+                    .modules
+                    .module_config()
+                    .contains_any(&reth_rpc_server_types::RethRpcModule::Debug)
+                {
+                    use n42_node::trace_cache::{
+                        BlockRef, BlockTraceCache, LocateBlockFn, LocateTxFn, TraceBackend,
+                        TraceBlockByNumberFn, TraceBlockFn, TraceCacheConfig, TraceTxFn,
+                        TxLocation,
+                    };
+                    use reth_rpc_api::DebugApiServer;
+                    let config = TraceCacheConfig::from_env();
+                    if config.max_txs > 0 {
+                        let debug = ctx.registry.debug_api();
+                        let provider = ctx.provider().clone();
+                        let locate_tx: LocateTxFn = Arc::new(move |hash| {
+                            let provider = provider.clone();
+                            Box::pin(async move {
+                                tokio::task::spawn_blocking(move || {
+                                    use reth_provider::{BlockBodyIndicesProvider, TransactionsProvider};
+                                    let (_, meta) =
+                                        provider.transaction_by_hash_with_meta(hash).ok()??;
+                                    let indices =
+                                        provider.block_body_indices(meta.block_number).ok()??;
+                                    Some(TxLocation {
+                                        block_hash: meta.block_hash,
+                                        index: meta.index as usize,
+                                        block_txs: indices.tx_count as usize,
+                                    })
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            })
+                        });
+                        let provider = ctx.provider().clone();
+                        let locate_block: LocateBlockFn = Arc::new(move |block| {
+                            let provider = provider.clone();
+                            Box::pin(async move {
+                                tokio::task::spawn_blocking(move || {
+                                    use reth_provider::BlockBodyIndicesProvider;
+                                    let (hash, number) = match block {
+                                        BlockRef::Hash(hash) => {
+                                            (hash, provider.block_number(hash).ok()??)
+                                        }
+                                        BlockRef::Number(number) => {
+                                            (provider.block_hash(number).ok()??, number)
+                                        }
+                                    };
+                                    let indices = provider.block_body_indices(number).ok()??;
+                                    Some((hash, indices.tx_count as usize))
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            })
+                        });
+                        // The server trait's handlers: boxed `Send` futures that
+                        // take the same tracing permit reth's own methods take.
+                        let api = debug.clone();
+                        let trace_block: TraceBlockFn = Arc::new(move |hash, opts| {
+                            let api = api.clone();
+                            Box::pin(async move {
+                                DebugApiServer::debug_trace_block_by_hash(&api, hash, opts).await
+                            })
+                        });
+                        let api = debug.clone();
+                        let trace_block_by_number: TraceBlockByNumberFn =
+                            Arc::new(move |block, opts| {
+                                let api = api.clone();
+                                Box::pin(async move {
+                                    DebugApiServer::debug_trace_block_by_number(&api, block, opts)
+                                        .await
+                                })
+                            });
+                        let trace_tx: TraceTxFn = Arc::new(move |hash, opts| {
+                            let api = debug.clone();
+                            Box::pin(async move {
+                                DebugApiServer::debug_trace_transaction(&api, hash, opts).await
+                            })
+                        });
+                        let cache = Arc::new(BlockTraceCache::new(
+                            config,
+                            TraceBackend {
+                                locate_tx,
+                                locate_block,
+                                trace_block,
+                                trace_block_by_number,
+                                trace_tx,
+                            },
+                        ));
+                        ctx.modules.replace_configured(cache.into_rpc())?;
+                        info!(
+                            target: "n42::cli",
+                            max_txs = config.max_txs,
+                            min_block_txs = config.min_block_txs,
+                            "debug_traceTransaction answered from block traces (N42_TRACE_BLOCK_CACHE_TXS=0 turns it off)"
+                        );
+                    }
+                }
                 Ok(())
             })
             .on_node_started(move |full_node| {
