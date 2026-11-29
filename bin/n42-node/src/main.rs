@@ -1819,6 +1819,11 @@ fn n42_rpc_state_cache_defaults() -> RpcStateCacheArgs {
 /// `ConsensusService::with_persisted_canonical_suffix`).
 const PERSISTED_SUFFIX_MAX_BLOCKS: u64 = 4096;
 
+/// HTTP request-body encodings the RPC server accepts by default.
+fn n42_http_decompression_defaults() -> Vec<String> {
+    vec!["gzip".to_owned(), "deflate".to_owned()]
+}
+
 fn main() {
     // Install a global panic hook so that panics in ANY thread or tokio task
     // produce visible output on stderr.  Without this, panics in non-critical
@@ -1886,7 +1891,11 @@ fn main() {
     } else {
         DefaultRpcServerArgs::default()
     }
-    .with_rpc_state_cache(n42_rpc_state_cache_defaults());
+    .with_rpc_state_cache(n42_rpc_state_cache_defaults())
+    // Blockscout v12 gzips its request bodies; reth leaves request
+    // decompression off unless `--http.decompression` is given. Accept gzip
+    // and deflate by default (as n42-rs does); the flag still overrides.
+    .with_http_decompression_algorithms(Some(n42_http_decompression_defaults()));
     if let Err(error) = rpc_defaults.try_init() {
         warn!(
             target: "n42::cli",
