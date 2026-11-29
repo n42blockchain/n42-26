@@ -1448,6 +1448,47 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
   不受影响（整秒路径不变）。
 - 后续：用修复后的二进制跑 CU1 基线，再做追块性能（n42-58 的请求）。
 
+## 追块跨 epoch 边界后无法投票、尾部锚定 5 s/块（2026-11-29，CU1）
+
+CU1 基线腿（77423f2 + B4 修复）：主体 1..10656 用 129.4 s（82.4 blk/s，约 96k tx/s）；
+尾部 10657..10799 用 712 s；live 阶段 joiner 一票未投。
+
+- 跨 epoch：range catch-up 只导入已提交块，不推进共识视图，`EpochManager` 停在 epoch 0。CU1 的
+  epochLength 为 10800，live 链已在 epoch 1，第一个 live QC 就报 "validator set unavailable for
+  certificate view"，引擎无法前进，节点再也不投票。Profile 1 上任何跨过 epoch 边界（约一天）的回归成员都会遇到。
+  修复：把 `advance_to_view` 里逐个跨边界的循环提成 `advance_epochs_through_view`，新增
+  `ConsensusEngine::advance_epochs_for_committed_view`（只推进 epoch，不改视图），在
+  `finish_h2_v4_catchup_block` 对每个导入块调用。按 A18 epoch 只由视图区间决定，已提交块证明其 epoch 已开始；
+  AM40 下集合不变，走 carry-forward。测试：catch-up 跨两个边界后 live QC 可解析、视图不动、live 路径不重复跨越。
+- 尾部锚定：未锚定尾部逐块请求 `commit_qc/1`，`TAIL_ANCHOR_INTERVAL`（5 s）本意是给未答复的请求做重试间隔，
+  却也卡住了已答复后的下一次请求：143 块 × 5 s。修复：`note_commit_qc_anchor` 收到合格答复后清除间隔。
+- 未改：每 32 块一次 FCU、发送者预热池、QC 懒验证都已存在；主体速率接近 n42-rs（98.4 blk/s）。
+- CU1 复跑（16ccb4b）：主体 83.0 blk/s（不变）；尾部 712 s → 65.6 s；joiner 在追块中于 view 10801 完成
+  epoch 0→1 过渡，live 后 3.7 s 投出第一票，并在 view 10875 担任 leader 出块。剩余尾部时间来自 1 s 轮询：
+  锚定块导入后下一次 `commit_qc` 请求要等下一次 poll（请求间隔 1.004 s）。`imported()` 在下一块已缓冲但未锚定时
+  置 `kick`，立即再 poll。
+- CU1 复跑 cu2（d62329d）：尾部 65.6 s → 0.5 s（主体 82.0 blk/s，RPC→head 166.5 s）。但尾部改走批量 range 导入后，
+  epoch 过渡不再发生在追块中：批量路径（`range_import.rs` 逐块簿记）复制了 `finish_h2_v4_catchup_block` 的步骤却漏了
+  `advance_epochs_for_committed_view`，引擎停在 epoch 0，直到 live 后 view 10875 才过渡，第一票 +18.4 s、13 条
+  "not in history" 警告。16ccb4b 的 712 s 尾部恰好走串行路径，所以当时过渡正常。修复：批量路径 `advancing` 分支同样调用。
+- 按 n42-58 要求收敛为一处簿记：`finish_h2_v4_catchup_block(.., advancing)` 由串行路径（FCU 后、persisted 跳过 FCU、
+  执行头以下的重放）与批量 range 路径共同调用；推进执行头的步骤（含 epoch 推进）移入 `advance_catchup_head`。
+  新测试 `serial_catchup_import_crosses_epoch_boundaries`、`batched_range_import_crosses_epoch_boundaries`：
+  10-view epoch 下导入 view 1..=25，断言 view 不动、epoch=2、view 21..=30 全部精确解析验证者集合（即不会走
+  "not in history" 回退）。去掉 epoch 推进后两个测试均失败。409 项通过，clippy 无警告。
+- CU1 cu4（67e9935）：尾部 0.5 s，但第一票仍晚、"not in history" 仍有。真正原因不在导入簿记：CU1 链在 10800 处
+  进入 epoch 1，10801 的 commit_qc 锚点由 `range_qc_check` 严格解析验证者集合，引擎仍在 epoch 0 且没有暂存下一集合，
+  返回 UnknownEpoch；追块在 10800 停 25 s（每 5 s 重请求），直到 live 消息的 QC 跳 view 把引擎推进到 epoch 1。
+  修复：`range_qc_check` 增加 `fixed_set`，Profile 1 传入创世集合（`Profile1ImportGate::validators()`，AM5/AM40：
+  每个 epoch 的集合就是创世集合，不是回退）。测试 `range_qc_check_resolves_the_next_epoch_from_a_fixed_set`：
+  epoch 1 的 commit QC 在引擎 epoch 0 时无 fixed_set 为 UnknownEpoch，有为 Verified，换一组集合为 Invalid。410 项通过。
+- CU1 cu5（5cdc3d0）：尾部 0.0 s，主体 79.3 blk/s，RPC→head 170.5 s；epoch 0→1 在追块中于 view 10801 发生；
+  第一个 live 提案（view 10870）3.4 ms 内投票。仅剩 2 条 "not in history"：追块开始前收到服务端 view 10873 的消息，
+  引擎仍在 epoch 0，`validator_set_for_view` 走回退分支。修复：`EpochManager::set_fixed_membership`，
+  Profile 1（`build_epoch_manager` 包装，按 `profile1_config()`）声明成员固定：无暂存、无历史记录的 epoch 直接解析为当前集合
+  （AM5/AM40 规定如此，不是回退）；暂存的下一集合仍优先。测试 `fixed_membership_resolves_every_epoch_to_the_current_set`。
+  n42-consensus 310、consensus-service 410、n42-node-bin 25 项通过。
+
 ## gov5 V10b 跨客户端一致性向量：EIP-7708 边界情形（2026-11-29）
 
 - **覆盖范围**：gov5 V10b（`eip7708_edge_cases.json`，gov5 bc9c387b，按 main 861e50cb 生成）与 V10 同一链设置与格式，连续 5 个块：
