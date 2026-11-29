@@ -2076,6 +2076,40 @@ impl ConsensusService {
             .is_ok()
     }
 
+    /// Profile 1, live block import: [`Self::profile1_admit_hash`] plus the
+    /// B4 live bound `time <= floor(now) + 2`. A block refused only for the
+    /// bound is not marked bad; catch-up still imports it without a clock.
+    pub(super) fn profile1_admit_live_hash(
+        &mut self,
+        hash: B256,
+        raw: Option<&[u8]>,
+        path: &'static str,
+    ) -> bool {
+        let Some(gate) = self.profile1.as_mut() else {
+            return true;
+        };
+        gate.admit_live_known(hash, raw)
+            .map_err(|refusal| crate::profile1_header::log_profile1_refusal(hash, path, &refusal))
+            .is_ok()
+    }
+
+    /// Profile 1, live block import of a decoded gov5-wire block, with the
+    /// B4 live bound (see [`Self::profile1_admit_live_hash`]).
+    pub(super) fn profile1_admit_live_block(
+        &mut self,
+        block: &n42_network::Gov5GossipBlock,
+        path: &'static str,
+    ) -> bool {
+        let Some(gate) = self.profile1.as_mut() else {
+            return true;
+        };
+        gate.admit_live_block(block)
+            .map_err(|refusal| {
+                crate::profile1_header::log_profile1_refusal(block.block_hash, path, &refusal)
+            })
+            .is_ok()
+    }
+
     /// Profile 1: admits the header of a decoded gov5-wire block.
     pub(super) fn profile1_admit_block(
         &mut self,
@@ -2509,7 +2543,7 @@ impl ConsensusService {
             debug!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, "native block data already cached; Gov5 copy not converted");
             return;
         }
-        if !self.profile1_admit_block(&block, "follower_import") {
+        if !self.profile1_admit_live_block(&block, "follower_import") {
             return;
         }
         let mut execution_data = match crate::replay_import::build_gov5_gossip_execution_data(

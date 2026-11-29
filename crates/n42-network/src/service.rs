@@ -2876,13 +2876,30 @@ impl NetworkService {
                         metrics::counter!("n42_gov5_blocks_observed_total").increment(1);
                         // AM36 rule 1 on profile 1: the whole block decodes in
                         // the chain's 24-element layout before it is forwarded.
-                        if profile1
-                            && let Err(error) = crate::gov5_block::decode_profile1_block_rlp(&rlp)
-                        {
-                            metrics::counter!("n42_gov5_blocks_rejected_total", "reason" => "rlp")
-                                .increment(1);
-                            tracing::warn!(target: "n42::interop::block", %source, %error, "rejected undecodable profile-1 block gossip");
-                            return (Reject, None);
+                        if profile1 {
+                            let block = match crate::gov5_block::decode_profile1_block_rlp(&rlp) {
+                                Ok(block) => block,
+                                Err(error) => {
+                                    metrics::counter!("n42_gov5_blocks_rejected_total", "reason" => "rlp")
+                                        .increment(1);
+                                    tracing::warn!(target: "n42::interop::block", %source, %error, "rejected undecodable profile-1 block gossip");
+                                    return (Reject, None);
+                                }
+                            };
+                            // B4 live bound: a header more than 2 s ahead of
+                            // this node's clock is neither forwarded nor
+                            // delivered. Not misbehaviour, so Ignore (no
+                            // penalty); catch-up still imports the block.
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |elapsed| elapsed.as_secs());
+                            let time = block.header.timestamp;
+                            if crate::gossipsub::profile1::block_time_verdict(time, now) != Accept {
+                                metrics::counter!("n42_gov5_blocks_rejected_total", "reason" => "time_future")
+                                    .increment(1);
+                                tracing::info!(target: "n42::interop::block", %source, hash = %block.block_hash, time, bound = crate::gossipsub::profile1::live_time_bound(now), "ignored profile-1 block gossip ahead of the local clock (B4)");
+                                return (Ignore, None);
+                            }
                         }
                         if let Err(error) = self.retain_gov5_served_block_unverified(&rlp) {
                             tracing::warn!(
