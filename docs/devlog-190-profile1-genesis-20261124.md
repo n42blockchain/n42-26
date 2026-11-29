@@ -1414,3 +1414,15 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
   608 字节与 575 字节 → 块无效（invalid deposit event data length）。四条均与 EIP-6110 一致；gov5 在 0xc0 偏移和 608 字节两条上接受，与 EIP 不一致。
 - **状态**：`cargo test -p n42-node --test profile1_vectors` 20 通过、2 忽略（gov5 genesis 发现）；clippy `-D warnings` 通过。
 - **后续**：把 gov5 genesis storage 键长问题反馈给 gov5（修复后 genesisQmdbStateRoot 与各块 QMDB 根需重新生成，届时去掉两个 `#[ignore]`）。
+
+## V11 刷新：gov5 0618058c（2026-11-29）
+
+- **来源**：gov5 候选 0618058c（含 `5e70c9e3` genesis 52 字节 storage 键读取修复、`39d8b524` EIP-6110 严格布局），
+  `internal/testdata/profile1/vectors/V11/osaka_amsterdam.json` 逐字节复制；README 在 gov5 未变，保持原样（其存款布局表仍为旧结论）。
+- **对比**：与旧副本相比只变了 genesisQmdbStateRoot（0x73a0…8854 → 0xf7bb…3018，即我们此前按 A7 算出的值）、每块 qmdbStateRoot 与
+  header.parentHash，以及存款布局第 2、3 行的 gov5Result / matchesEip；交易、收据、requests 不变。
+- **结果**：genesis 哈希、10 块的 receipts root / QMDB 根 / requests / requestsHash / 每笔交易全部与 gov5 一致；四种存款布局 matchesEip 均为 true，
+  n42-26 判定与 gov5 及 EIP-6110 一致。
+- **测试改动**：去掉 `v11_genesis_hash_equals_gov5`、`v11_osaka_amsterdam_equal_gov5` 的 `#[ignore]`；删除 `v11_equal_gov5_with_gov5_genesis_tree`
+  及 `run_v11` 的"gov5 建树方式"参数；存款布局测试新增断言 `matchesEip == true` 且 n42-26 接受与否等于 gov5。
+  `cargo test -p n42-node --test profile1_vectors` 21 通过、0 忽略；clippy `-D warnings` 通过。
