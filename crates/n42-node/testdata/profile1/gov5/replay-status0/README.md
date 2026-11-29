@@ -29,8 +29,9 @@ i.e. Shanghai, Cancun, Prague, Osaka and Amsterdam (Glamsterdam) rules are all a
   BLOCKHASH answers the tx needed (empty here).
 - `config`: the `config` object of the target's Profile-1 genesis (same keys and notation: chainId 94,
   `n42Profile` 1, fork blocks, `shanghaiTime`..`amsterdamTime` = 0, `blobSchedule`), taken from
-  replayp1/p1-genesis.json with only the `hotstuff` engine section dropped (validators/committee seed play no role in
-  executing a tx). `rules`: gov5's flat per-fork booleans for this block (informational; gov5 verifies that the
+  the replay target's genesis, except `hotstuff`: that section is the public V10 standard test set
+  (internal/testdata/profile1/standard_genesis.json), not the replay chain's, and does not affect EVM execution
+  (see `hotstuffNote`). `rules`: gov5's flat per-fork booleans for this block (informational; gov5 verifies that the
   genesis config reproduces them). `bucket` / `description` give the cause text. Pre-Amsterdam gas schedules are not used: Amsterdam is active, so
   EIP-8037 state gas, EIP-8038 repriced storage/account access gas and EIP-7883 etc. apply.
 - `tx`: `raw` is the signed EIP-2718 / legacy RLP (`hash` is its keccak256), `sender` is the recovered sender,

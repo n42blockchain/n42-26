@@ -52,6 +52,42 @@
   "eip155Block": 0,
   "eip158Block": 0,
   "homesteadBlock": 0,
+  "hotstuff": {
+   "validators": [
+    {
+     "address": "0x0af682426022f37276f3576c7560158a4070d8b2",
+     "blsKey": "0xafd09cc64bacffee8fc5ebd078f8e577cab6a8791566cd9e5cb2e033b32c8db509df730366fa28f1129a3cfa5015adc9"
+    },
+    {
+     "address": "0x77ff2e5d6dc13abe5c5a1cce449f8afe700b5d59",
+     "blsKey": "0xa98e40d77c8b997e9b7bede8a65904cda7657f3192bb71748ad0379089c51d03848f320f2e1bf04fc81829a757171c0d"
+    },
+    {
+     "address": "0xd10ba39a54d488a12ee10204ad075b924a0d4393",
+     "blsKey": "0xac7143dfe0cd32997376570c3006aefc76d309c3a212434343c5cdbb61905ffa7f15b766a0bab2f7769c53dcb4bde438"
+    },
+    {
+     "address": "0x94a62e128fb8499d75ed367f8c92e18dbd8f3fa4",
+     "blsKey": "0x894f06c3710d20c22b0c039a0aae3d64139ee6485b5effd3b9dd0f7f8a3609e390d5fc95b4a1e6302e6b986f5b126318"
+    }
+   ],
+   "leaderTenure": 8,
+   "baseTimeoutMs": 6000,
+   "maxTimeoutMs": 30000,
+   "blockIntervalMs": 500,
+   "epochLength": 200,
+   "deferredExecutionDepth": 1,
+   "gasLimit": 480000000,
+   "maxBlockBytes": 67108864,
+   "committeePool": {
+    "seedHex": "0x0101010101010101010101010101010101010101010101010101010101010101",
+    "poolSize": 200000,
+    "committeeSize": 512,
+    "rampBlocks": 1000000
+   },
+   "devBlockReward": "1000000000000000000",
+   "devFaucetAddress": "0x42e9819036f61bF665D5f727E8C03121f12f586e"
+  },
   "istanbulBlock": 0,
   "londonBlock": 0,
   "mergeNetsplitBlock": 0,
@@ -64,6 +100,7 @@
   "terminalTotalDifficulty": 0,
   "terminalTotalDifficultyPassed": true
  },
+ "hotstuffNote": "hotstuff is the public V10 standard test set, not the replay chain's; it does not affect EVM execution of these samples",
  "rules": {
   "ChainID": 94,
   "IsHomestead": true,

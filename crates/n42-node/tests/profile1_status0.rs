@@ -6,8 +6,8 @@
 //! Each sample carries the pre-state of every account the transaction
 //! touched, the block environment with the block gas meters as they stood
 //! before the transaction, the `config` of the target's Profile-1 genesis
-//! (chain id 94, every fork from zero, Amsterdam execution on; only the
-//! `hotstuff` section dropped), the raw transaction and gov5's result: all
+//! (chain id 94, every fork from zero, Amsterdam execution on; its `hotstuff`
+//! section is V10's standard-genesis one), the raw transaction and gov5's result: all
 //! three end with status 0 (out of gas). R1: a create with exact gas whose
 //! code deposit runs out of gas (EIP-3860 initcode cost leaves too little);
 //! R2: EIP-8037 new-slot state gas on a token transfer; R3: EIP-8037
@@ -52,19 +52,19 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 const SAMPLES_SHA256: [(&str, &str); 4] = [
     (
         "R1.json",
-        "66c8d8c1c700121fc840ef517fdfb2662c8f2328eb547cb72b9f0fa06dc7d8f9",
+        "1b83546ce9643ad786a8148e1f3f18c41a5172cd1285ccbf1e3541f7be71dec0",
     ),
     (
         "R2.json",
-        "749afd9dd178f307e5936c4108691bc16c06e106442018cb537670408059e670",
+        "87381fce121059b35960884de22db3e449d198a683c9431622419afcd9e2e4e8",
     ),
     (
         "R3.json",
-        "b23fc2da0caaf01ca20221860a53a3be85b91ab9ddd3da5c7eb633e6671bc841",
+        "225786b6715568b685bd4e8492c3882287f637d1388e68f2097ab184a6b937dc",
     ),
     (
         "README.md",
-        "9bda70f4cecebc2a51cbf512d67f7ad79efc54449a71d4fe6ffffea57775c8c7",
+        "3b949155a912d3721019c0d6575fa771583698def1d34f82c85e51c4a9efd8e5",
     ),
 ];
 
@@ -113,26 +113,19 @@ fn u64_of(value: &Value) -> u64 {
 /// sample's pre-state), through the Profile-1 chain-spec parser.
 fn chain(sample: &Value) -> Arc<reth_chainspec::ChainSpec> {
     let env = &sample["env"];
-    // The samples drop the genesis `hotstuff` section, which the Profile-1
-    // parser requires. Execution reads none of it here (its block reward and
-    // faucet are withdrawals, which do not run), so V10's standard-genesis
-    // section stands in, with `gasLimit` set to the sample's (the parser
-    // checks it against the genesis gas limit).
-    assert!(sample["config"].get("hotstuff").is_none());
-    let standard: Value = serde_json::from_slice(
-        &std::fs::read(testdata().join("../V10/standard_genesis.json")).expect("standard genesis"),
-    )
-    .expect("json");
-    let mut hotstuff = standard["config"]["hotstuff"].clone();
-    hotstuff["gasLimit"] = env["gasLimit"].clone();
-    let mut config = sample["config"].clone();
-    config["hotstuff"] = hotstuff;
+    // `config.hotstuff` is V10's standard-genesis section verbatim (the
+    // sample's top-level `hotstuffNote` says so; execution reads none of it).
+    // The parser checks the genesis gas limit against `hotstuff.gasLimit`, so
+    // this synthetic genesis takes that one; the executed block's gas limit is
+    // the sample's `env.gasLimit` (see `block`).
+    assert!(sample["hotstuffNote"].is_string(), "hotstuffNote");
+    let config = &sample["config"];
     let genesis = serde_json::json!({
         "config": config,
         "nonce": "0x0",
         "timestamp": "0x0",
         "extraData": "0x",
-        "gasLimit": format!("{:#x}", u64_of(&env["gasLimit"])),
+        "gasLimit": format!("{:#x}", u64_of(&config["hotstuff"]["gasLimit"])),
         "difficulty": "0x0",
         "mixHash": B256::ZERO,
         "coinbase": Address::ZERO,
@@ -140,7 +133,7 @@ fn chain(sample: &Value) -> Arc<reth_chainspec::ChainSpec> {
         "alloc": {},
     });
     let (spec, _, _) = profile1_chain_spec(&genesis).expect("gov5's config as a Profile-1 genesis");
-    assert_eq!(spec.chain.id(), u64_of(&sample["config"]["chainId"]));
+    assert_eq!(spec.chain.id(), u64_of(&config["chainId"]));
     Arc::new(spec)
 }
 
