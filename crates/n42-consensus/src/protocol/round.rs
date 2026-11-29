@@ -39,6 +39,10 @@ pub struct RoundState {
     /// Persisted independently from R1 because a validator may crash between
     /// the two phases and must not sign a conflicting CommitVote after restart.
     last_commit_voted_view: ViewNumber,
+    /// The highest view in which this node has signed a Timeout (E7a).
+    /// No Round-1 vote and no CommitVote is cast in a view at or below it.
+    /// Journalled before the Timeout is broadcast and restored on restart.
+    last_timeout_view: ViewNumber,
 }
 
 impl RoundState {
@@ -52,6 +56,7 @@ impl RoundState {
             consecutive_timeouts: 0,
             last_voted_view: 0,
             last_commit_voted_view: 0,
+            last_timeout_view: 0,
         }
     }
 
@@ -75,6 +80,7 @@ impl RoundState {
             consecutive_timeouts,
             last_voted_view,
             last_commit_voted_view,
+            last_timeout_view: 0,
         }
     }
 
@@ -106,33 +112,53 @@ impl RoundState {
         self.last_commit_voted_view
     }
 
-    /// Returns `true` if this node has NOT yet voted in the given view.
+    pub fn last_timeout_view(&self) -> ViewNumber {
+        self.last_timeout_view
+    }
+
+    /// Returns `true` if `view` is at or below the highest view this node
+    /// has signed a Timeout in (E7a: a node that gave up a view no longer
+    /// votes in it).
+    pub fn timed_out_in(&self, view: ViewNumber) -> bool {
+        view <= self.last_timeout_view
+    }
+
+    /// Records that this node signed a Timeout in `view`. The floor only
+    /// rises. The caller journals the view durably before the Timeout is
+    /// broadcast.
+    pub fn record_timeout(&mut self, view: ViewNumber) {
+        self.last_timeout_view = self.last_timeout_view.max(view);
+    }
+
+    /// Returns `true` if this node has NOT yet voted in the given view and
+    /// has not sent a Timeout in it (E7a).
     /// After returning `true`, the caller MUST call `record_vote(view)` before
     /// actually broadcasting the vote, to prevent double-voting after a crash.
     pub fn may_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_voted_view
+        view > self.last_voted_view && !self.timed_out_in(view)
     }
 
     /// Records that this node has voted in `view`. Must be called immediately
     /// after `may_vote_in()` returns `true` and before the vote is broadcast.
     pub fn record_vote(&mut self, view: ViewNumber) {
         debug_assert!(
-            view > self.last_voted_view,
-            "record_vote called without may_vote_in guard"
+            self.may_vote_in(view),
+            "record_vote called without may_vote_in guard (or after a Timeout, E7a)"
         );
         self.last_voted_view = view;
     }
 
-    /// Returns `true` if this node has not cast an R2 commit vote in `view`.
+    /// Returns `true` if this node has not cast an R2 commit vote in `view`
+    /// and has not sent a Timeout in it (E7a covers the CommitVote too).
     pub fn may_commit_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_commit_voted_view
+        view > self.last_commit_voted_view && !self.timed_out_in(view)
     }
 
     /// Records an R2 commit vote before its signature is produced.
     pub fn record_commit_vote(&mut self, view: ViewNumber) {
         debug_assert!(
-            view > self.last_commit_voted_view,
-            "record_commit_vote called without may_commit_vote_in guard"
+            self.may_commit_vote_in(view),
+            "record_commit_vote called without may_commit_vote_in guard (or after a Timeout, E7a)"
         );
         self.last_commit_voted_view = view;
     }

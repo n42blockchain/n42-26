@@ -12698,4 +12698,7 @@ mod tests {
 
     /// AM35: the block journal through the vote path and restart replay.
     mod am35_block_journal;
+
+    /// E7a: the journalled timeout view survives a restart.
+    mod e7a_timeout_vote_log;
 }

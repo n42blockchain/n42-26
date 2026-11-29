@@ -6,7 +6,8 @@
 //! recovered node re-vote in the view it had already advanced into. The
 //! `VoteLogWriter` trait lets the `ConsensusEngine` request a synchronous
 //! durable record of the last R1 and R2 vote views immediately *before*
-//! signing. The orchestrator owns the file handle so the engine itself stays
+//! signing, and of the last view it sent a Timeout in (E7a) before the
+//! Timeout is broadcast. The orchestrator owns the file handle so the engine itself stays
 //! pure / event-driven and unit tests can plug a `NoopVoteLog`.
 //!
 //! See `Plan #1` in `~/.claude/plans/atomic-dreaming-hare.md`.
@@ -38,6 +39,13 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// Record `view` as the latest signed R2 CommitVote view. MUST `fsync`
     /// before returning.
     fn record_commit_vote(&self, view: u64) -> ConsensusResult<()>;
+
+    /// E7a: record `view` as the highest view this validator has signed a
+    /// Timeout in. After a Timeout(v) the node casts no Round-1 vote and no
+    /// CommitVote in v, and a restart must keep that rule, so the record is
+    /// journalled like a vote. MUST `fsync` before returning; on `Err` the
+    /// engine does not broadcast the Timeout.
+    fn record_timeout(&self, view: u64) -> ConsensusResult<()>;
 
     /// Durably record the lock held when an R2 CommitVote is about to be
     /// signed. The vote log alone only stops re-signing a view: a validator
@@ -81,6 +89,10 @@ impl VoteLogWriter for NoopVoteLog {
     fn record_commit_vote(&self, _view: u64) -> ConsensusResult<()> {
         Ok(())
     }
+
+    fn record_timeout(&self, _view: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
 }
 
 /// Helper used by orchestrators that own a `std::fs::File`-backed vote log.
@@ -101,6 +113,7 @@ mod tests {
             log.record_vote(view).expect("noop must always succeed");
             log.record_commit_vote(view)
                 .expect("noop must always succeed");
+            log.record_timeout(view).expect("noop must always succeed");
         }
     }
 }

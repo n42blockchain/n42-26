@@ -1,4 +1,6 @@
-use n42_primitives::consensus::{ConsensusMessage, NewView, TimeoutCertificate, TimeoutMessage};
+use n42_primitives::consensus::{
+    ConsensusMessage, NewView, TimeoutCertificate, TimeoutMessage, ViewNumber,
+};
 
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
@@ -200,6 +202,9 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
             self.arm_view_timer(view);
 
+            // E7a: journalled before every send (a no-op rewrite of the same
+            // view on repeats; it also retries a record whose fsync failed).
+            self.journal_timeout(view)?;
             let message = self.signing_profile.timeout_message(view);
             let signature = self.signing_profile.sign(&self.secret_key, &message);
             let timeout_msg = TimeoutMessage {
@@ -247,6 +252,9 @@ impl ConsensusEngine {
         self.timeout_collector
             .get_or_insert_with(|| TimeoutCollector::new(view, n_validators));
 
+        // E7a: from here on this node casts no vote in `view`; the record is
+        // durable before the Timeout leaves the node.
+        self.journal_timeout(view)?;
         let message = self.signing_profile.timeout_message(view);
         let signature = self.signing_profile.sign(&self.secret_key, &message);
 
@@ -262,6 +270,16 @@ impl ConsensusEngine {
         )))?;
 
         self.process_timeout(timeout_msg)
+    }
+
+    /// E7a: after sending Timeout(v) a node casts no Round-1 vote and no
+    /// CommitVote in v. The in-memory floor rises first, so a failed fsync
+    /// still leaves the node refusing votes in `view`; the durable record is
+    /// written before the caller signs and broadcasts the Timeout, the same
+    /// order `send_vote` uses for R1 votes.
+    fn journal_timeout(&mut self, view: ViewNumber) -> ConsensusResult<()> {
+        self.round_state.record_timeout(view);
+        self.vote_log.record_timeout(view)
     }
 
     /// Processes a timeout message for the current view.

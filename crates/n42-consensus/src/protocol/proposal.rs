@@ -153,6 +153,16 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // E7a: after its Timeout(view) the leader casts no vote in `view`, so
+        // it cannot self-vote on a proposal there. Do not sign one either
+        // (this also covers a restart whose journalled timeout view is above
+        // the snapshot's proposal floor).
+        if self.round_state.timed_out_in(view) {
+            tracing::warn!(target: "n42::cl::proposal", view, timeout_view = self.round_state.last_timeout_view(), %block_hash,
+                "not proposing in a view this node sent a Timeout in (E7a)");
+            return Ok(());
+        }
+
         if self.round_state.phase() != Phase::WaitingForProposal {
             tracing::debug!(target: "n42::cl::proposal", view, phase = ?self.round_state.phase(), "not in proposal phase");
             return Ok(());
@@ -245,7 +255,8 @@ impl ConsensusEngine {
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
-                "leader already voted in this view; aborting proposal"
+                timeout_view = self.round_state.last_timeout_view(),
+                "leader already voted or timed out in this view; aborting proposal"
             );
             return Ok(());
         }
@@ -549,7 +560,8 @@ impl ConsensusEngine {
         if !self.round_state.may_commit_vote_in(view) {
             tracing::warn!(target: "n42::cl::proposal", view,
                 last_commit_voted = self.round_state.last_commit_voted_view(),
-                "suppressed duplicate commit vote (already commit-voted in this view)");
+                timeout_view = self.round_state.last_timeout_view(),
+                "suppressed commit vote (already commit-voted or timed out in this view, E7a)");
             return Ok(());
         }
         // AM35: the block (and its unpersisted ancestors) is durable here
@@ -612,7 +624,8 @@ impl ConsensusEngine {
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
-                "suppressed duplicate vote (already voted in this view)"
+                timeout_view = self.round_state.last_timeout_view(),
+                "suppressed vote (already voted or timed out in this view, E7a)"
             );
             return Ok(());
         }

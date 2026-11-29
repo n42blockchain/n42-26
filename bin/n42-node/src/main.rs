@@ -2547,13 +2547,16 @@ fn main() {
                 None => log,
             })
         };
-        let (last_voted_view_from_disk, last_commit_voted_view_from_disk) =
-            persistence::load_last_vote_views(&vote_log_path).map_err(|e| {
-                eyre::eyre!(
-                    "failed to read crash-safe vote log {}: {e}",
-                    vote_log_path.display()
-                )
-            })?;
+        let persistence::VoteLogRecord {
+            last_voted_view: last_voted_view_from_disk,
+            last_commit_voted_view: last_commit_voted_view_from_disk,
+            last_timeout_view: last_timeout_view_from_disk,
+        } = persistence::load_vote_log(&vote_log_path).map_err(|e| {
+            eyre::eyre!(
+                "failed to read crash-safe vote log {}: {e}",
+                vote_log_path.display()
+            )
+        })?;
 
         let durable_lock = persistence::load_durable_lock(&vote_log_path).map_err(|e| {
             eyre::eyre!("failed to read durable consensus lock: {e}")
@@ -4103,13 +4106,20 @@ fn main() {
                     // current view; this node may have proposed there before
                     // the restart.
                     engine.set_proposal_floor(snapshot.current_view);
+                    // E7a: no Round-1 vote or CommitVote in a view this node
+                    // sent a Timeout in before the restart.
+                    engine.set_timeout_floor(last_timeout_view_from_disk);
                     engine
                 } else {
-                    if last_voted_view_from_disk != 0 || last_commit_voted_view_from_disk != 0 {
+                    if last_voted_view_from_disk != 0
+                        || last_commit_voted_view_from_disk != 0
+                        || last_timeout_view_from_disk != 0
+                    {
                         return Err(eyre::eyre!(
-                            "vote log records R1 view {} / R2 view {} but no consensus snapshot exists; refusing unsafe fresh start",
+                            "vote log records R1 view {} / R2 view {} / timeout view {} but no consensus snapshot exists; refusing unsafe fresh start",
                             last_voted_view_from_disk,
-                            last_commit_voted_view_from_disk
+                            last_commit_voted_view_from_disk,
+                            last_timeout_view_from_disk
                         ));
                     }
                     info!(target: "n42::cli", "no consensus snapshot found, starting fresh");
