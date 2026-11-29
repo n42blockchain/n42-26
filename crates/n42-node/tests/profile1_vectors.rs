@@ -1293,25 +1293,42 @@ fn v10_post_state(case: &str, db: &CacheDB<EmptyDB>, entry: &Value, differences:
             differences.push(format!("{case}: postState {who}: hasCode ours {ours} gov5 {has_code}"));
         }
     }
+    if let Some(code) = entry.get("code") {
+        // A block's bundle carries no code for an account whose code did not
+        // change, so the code is looked up by hash as the executor does.
+        let ours = info
+            .code
+            .as_ref()
+            .or_else(|| db.cache.contracts.get(&info.code_hash))
+            .map(|code| code.original_bytes())
+            .unwrap_or_default();
+        if ours.as_ref() != hex(code).as_slice() {
+            differences.push(format!("{case}: postState {who}: code ours {ours} gov5 {code}"));
+        }
+    }
+    if let Some(code_hash) = entry.get("codeHash")
+        && info.code_hash != b256(code_hash)
+    {
+        differences.push(format!("{case}: postState {who}: codeHash ours {} gov5 {code_hash}", info.code_hash));
+    }
 }
 
 /// Every difference of V10, one line per block or transaction; the
 /// per-block outcome is printed as it goes.
 fn v10_differences() -> Vec<String> {
     let (vector, spec, config) = v10();
-    transfer_log_differences("V10", &vector, &spec, &config).0
+    transfer_log_differences("V10", &vector, &spec, &config)
 }
 
 /// Every difference of an EIP-7708 vector in V10's format (V10, V10b), one
 /// line per block or transaction, prefixed with the case name; a
-/// transaction's `gasUsed` is checked when the vector records it. Also
-/// returns the state after the last block run.
+/// transaction's `gasUsed` is checked when the vector records it.
 fn transfer_log_differences(
     label: &str,
     vector: &Value,
     spec: &Arc<ChainSpec>,
     config: &Profile1Config,
-) -> (Vec<String>, CacheDB<EmptyDB>) {
+) -> Vec<String> {
     let evm = N42EvmConfig::new(spec.clone());
     let mut differences = Vec::new();
 
@@ -1420,7 +1437,7 @@ fn transfer_log_differences(
         }
         differences.extend(block_differences);
     }
-    (differences, db)
+    differences
 }
 
 /// The genesis header hash of the standard genesis plus V10's alloc
@@ -1858,7 +1875,7 @@ fn v11_deposit_log_layouts_follow_eip6110() {
 // ------------------------------------------------------------------- V10b --
 //
 // gov5's V10b (EIP-7708 edge cases; `testdata/profile1/gov5/V10b`, a
-// byte-exact copy of gov5 bc9c387b `internal/testdata/profile1/vectors/V10b`).
+// byte-exact copy of gov5 d68fbd0d `internal/testdata/profile1/vectors/V10b`).
 // Same chain setup and runner as V10 (the standard genesis is V10's
 // `standard_genesis.json`, SHA-256 asserted by `v10`): five blocks in order on
 // one chain; per block the receipts root and QMDB state root, per
@@ -1867,7 +1884,7 @@ fn v11_deposit_log_layouts_follow_eip6110() {
 
 /// SHA-256 of the V10b files as gov5 published them.
 const V10B_SHA256: [(&str, &str); 2] = [
-    ("V10b/eip7708_edge_cases.json", "b1ebace2781458a851e097248bad18919bb531b3f3d14d0583887c43f5368e50"),
+    ("V10b/eip7708_edge_cases.json", "5dd0cfacfc7b1f3640b7534ec7d1a977c077dca4f6b5d751bd14ba1c1011f87f"),
     ("V10b/README.md", "6f5fef71f4bcdf62878fbf05e58ba66088e5790c1e186f8a5ea335c41d517a37"),
 ];
 
@@ -1904,28 +1921,11 @@ fn v10b_genesis_hash_equals_gov5() {
 /// V10b `eip7708_edge_cases.json`: five chained blocks; every receipts root,
 /// QMDB state root, status, gas used, cumulative gas, receipt log list (equal
 /// to gov5's and to the EIP-7708 Transfer logs it expects) and every case's
-/// post-state equal gov5's.
-/// After case 5 the two same-transaction children are balance-only accounts
-/// (nonce 0, no code, EIP-8246; the README states it, the `postState` lists
-/// only their balances).
+/// post-state (existence, balance, nonce, code and code hash) equal gov5's.
 #[test]
 fn v10b_eip7708_edge_cases_equal_gov5() {
     let (vector, spec, config) = v10b();
-    let cases = vector["cases"].as_array().expect("cases");
-    assert_eq!(cases.len(), 5);
-    let (differences, db) = transfer_log_differences("V10b", &vector, &spec, &config);
+    assert_eq!(vector["cases"].as_array().expect("cases").len(), 5);
+    let differences = transfer_log_differences("V10b", &vector, &spec, &config);
     assert!(differences.is_empty(), "V10b:\n{}", differences.join("\n"));
-
-    let case5 = &cases[4];
-    assert_eq!(case5["case"], "5-selfdestruct-to-self");
-    for entry in case5["postState"].as_array().expect("postState") {
-        if entry.get("nonce").is_some() {
-            continue;
-        }
-        let who = address(&entry["address"]);
-        let info = db.cache.accounts.get(&who).cloned().flatten().expect("the child exists");
-        assert_eq!(info.balance, U256::from(5), "{who}: balance");
-        assert_eq!(info.nonce, 0, "{who}: nonce");
-        assert!(info.is_empty_code_hash(), "{who}: code");
-    }
 }

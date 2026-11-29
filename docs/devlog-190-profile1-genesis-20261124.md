@@ -1449,3 +1449,4 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
 - **结果**：genesis 哈希与 genesis QMDB 根一致；5 个块的 receipts root、QMDB 根，每笔交易 status / gasUsed / 累计 gas / 日志，
   全部 `postState` 均与 gov5 一致，无差异，未改执行代码。
 - **状态**：`cargo test -p n42-node --test profile1_vectors` 23 通过；`cargo clippy -p n42-node --all-targets -- -D warnings` 通过。
+- **刷新（gov5 main d68fbd0d）**：`eip7708_edge_cases.json` 重新逐字节复制（SHA-256 5dd0cfac…1f87f），每个 `postState` 账户新增 nonce / code / codeHash，`v10_post_state` 按向量通用比较这三项，去掉按 README 写死的案例 5 子合约断言。测试侧修正：块的 bundle 不携带未变代码，`apply` 后这些账户 `info.code` 为空，故 code 按 codeHash 从 `db.cache.contracts` 取（与执行器一致）；全部账户一致，23 通过，clippy 通过。

@@ -159,12 +159,18 @@
         {
           "address": "0x0000000000000000000000000000000000000001",
           "exists": true,
-          "balanceWei": "8"
+          "balanceWei": "8",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         },
         {
           "address": "0x0000000000000000000000000000000000000005",
           "exists": true,
-          "balanceWei": "4"
+          "balanceWei": "4",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         }
       ]
     },
@@ -243,7 +249,10 @@
         {
           "address": "0xfffffffffffffffffffffffffffffffffffffffe",
           "exists": true,
-          "balanceWei": "13"
+          "balanceWei": "13",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         }
       ]
     },
@@ -332,7 +341,10 @@
         {
           "address": "0x0af682426022f37276f3576c7560158a4070d8b2",
           "exists": true,
-          "balanceWei": "3000736260000000014"
+          "balanceWei": "3000736260000000014",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         }
       ]
     },
@@ -424,7 +436,10 @@
         {
           "address": "0x00000000000000000000000000000000000000e5",
           "exists": true,
-          "balanceWei": "6"
+          "balanceWei": "6",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         },
         {
           "address": "0x00000000000000000000000000000000000000e6",
@@ -435,21 +450,24 @@
           "exists": true,
           "balanceWei": "995",
           "nonce": 1,
-          "hasCode": true
+          "code": "0x5f5f5f5f60027300000000000000000000000000000000000000e55af1505f5f5f5f600373000000000000000000000000000000000000c0115af1505f5f5f5f60047300000000000000000000000000000000000000e55af15000",
+          "codeHash": "0x05fbe28582f207aa6dcef26fc0c23de9017e9df413b4d7a595b13772c0a07015"
         },
         {
           "address": "0x000000000000000000000000000000000000c011",
           "exists": true,
           "balanceWei": "1000",
           "nonce": 1,
-          "hasCode": true
+          "code": "0x5f5f5f5f60077300000000000000000000000000000000000000e65af1505f5ffd",
+          "codeHash": "0x225d1dc5c5b3dbfc8f20f34da01ea40a132dfb3269841966b74edb9dd16a1913"
         },
         {
           "address": "0x000000000000000000000000000000000000c012",
           "exists": true,
           "balanceWei": "1000",
           "nonce": 1,
-          "hasCode": true
+          "code": "0x5f5f5f5f60027300000000000000000000000000000000000000e55af1505f5f5f5f60037300000000000000000000000000000000000000e65af1505f5ffd",
+          "codeHash": "0x6ad89893330346a32ca3f7b62d8d8e87aa569d8fe36422abe25460913997bf19"
         }
       ]
     },
@@ -540,31 +558,40 @@
           "exists": true,
           "balanceWei": "500",
           "nonce": 1,
-          "hasCode": true
+          "code": "0x5f35ff",
+          "codeHash": "0xe7196c2f5a3baa7dfd728bb2ea09024ddb2bfd3476a9604353cfe55e0d6f9d64"
         },
         {
           "address": "0xcd33491ecfc1868e9223b7d757a21858672c0e48",
           "exists": true,
-          "balanceWei": "5"
+          "balanceWei": "5",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         },
         {
           "address": "0xbb138b93470c25a2fa1265f2b953f1a4ea5b8e7c",
           "exists": true,
-          "balanceWei": "5"
+          "balanceWei": "5",
+          "nonce": 0,
+          "code": "0x",
+          "codeHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         },
         {
           "address": "0x000000000000000000000000000000000000c013",
           "exists": true,
           "balanceWei": "995",
           "nonce": 2,
-          "hasCode": true
+          "code": "0x696130ff5f526002601ef35f52600a60166005f05f5f5f5f5f855af100",
+          "codeHash": "0x2dded23925e043da858a77a7c50c69542ea82ccbe702332a0a75257a540908de"
         },
         {
           "address": "0x000000000000000000000000000000000000c014",
           "exists": true,
           "balanceWei": "995",
           "nonce": 2,
-          "hasCode": true
+          "code": "0x6130ff5f526002601e6005f000",
+          "codeHash": "0x998c0554ae835bcaccfe276a3b2994ae832ac9c59ac5e2bdd514a19312e76b61"
         }
       ]
     }
