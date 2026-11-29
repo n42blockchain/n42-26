@@ -7315,6 +7315,7 @@ dependencies = [
  "imbl",
  "jsonrpsee",
  "libp2p",
+ "lru 0.19.2",
  "metrics",
  "metrics-util",
  "n42-chainspec",

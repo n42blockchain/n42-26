@@ -32,7 +32,8 @@ This lane ports both changes to n42-26 and measures them with n42-rs's load gene
   parent state, same preceding transactions, same tracer and transaction context). Only
   `callTracer`, `flatCallTracer` and `prestateTracer` are cached; the key is the options
   minus `timeout`. JS tracers, the struct logger, blocks under 4 transactions, unknown
-  transactions and blocks whose trace failed go to reth's handler unchanged.
+  transactions and blocks whose trace failed go to reth's handler unchanged. (Bounded by
+  bytes since the follow-up below; the first version bounded it by transactions.)
 - **Whole-block methods share the entries.** Beyond n42-rs, `debug_traceBlockByHash` and
   `debug_traceBlockByNumber` (numbered blocks; tags go to reth) read and fill the same entries,
   so a block traced whole and per transaction (Blockscout's two internal-transaction modes,
@@ -67,10 +68,11 @@ lose jsonrpsee's per-call middleware and the size bound). Neither was needed.
 | Wiring: batch limit + `--rpc.max-response-size`; the cache's locate/trace closures, installed when the `debug` namespace is served | `bin/n42-node/src/main.rs` |
 | New deps: `reth-rpc-api` (workspace path dep), `alloy-rpc-types-trace` 2.5, `futures` 0.3 in n42-node | `Cargo.toml`, crate manifests |
 
-Knobs: `N42_TRACE_BLOCK_CACHE_TXS` (cached transaction results, default 200,000; 0 turns the
-cache off), `N42_TRACE_BLOCK_CACHE_MIN_TXS` (default 4), `N42_RPC_BATCH_CONCURRENCY`
-(default 16). Start-up log lines: `JSON-RPC batch calls run concurrently ... limit=16` and
-`debug_traceTransaction answered from block traces ... max_txs=200000`.
+Knobs: `N42_TRACE_BLOCK_CACHE_MB` (bytes of cached results, default 512; 0 turns the cache
+off; replaced `N42_TRACE_BLOCK_CACHE_TXS`, see the follow-up), `N42_TRACE_BLOCK_CACHE_MIN_TXS`
+(default 4), `N42_RPC_BATCH_CONCURRENCY` (default 16). Start-up log lines: `JSON-RPC batch
+calls run concurrently ... limit=16` and `debug_traceTransaction answered from block traces
+... max_mb=512`.
 
 Lookups: a transaction via `transaction_by_hash_with_meta` + `block_body_indices`, a block
 via `block_number`/`block_hash` + `block_body_indices`, each on `spawn_blocking`.
@@ -171,7 +173,119 @@ balances 2.2-2.7x); the branch also ran under twice the host load.
 - Run a real Blockscout v12.1 indexer against a 4242 node with and without the branch and
   report indexed blocks/s.
 - Measure a dense range and a contract-heavy chain (deeper call trees make cached results
-  larger; `N42_TRACE_BLOCK_CACHE_TXS` bounds them by transactions, not bytes).
+  larger; the follow-up below bounds the cache by bytes).
 - n42-rs found a 1 GB RocksDB block cache (`--db.rocksdb-block-cache-size`) worth 1.5-2x
   on tracing and `--rpc.max-response-size 1024` needed for dense `eth_getBlockReceipts`
   batches; check both on n42-26 for an explorer-serving preset.
+
+## Follow-up (same day): the cache's memory bound
+
+The coordinator asked for the cache's memory to be measured at its bound before the PR goes
+to the owner, and for the worst case per transaction.
+
+### Measurement setup
+
+- A fresh chain-4242 datadir (same genesis as above, except that the `0xC042` contract is
+  replaced by a worst-case one: it reads storage slots 0, 1, 2, ... until under 30,000 gas is
+  left, then writes one slot, and its code is padded to the 24,576-byte EIP-170 limit).
+  Blocks 29-180: 1,000 plain transfers each (152,000 txs). Blocks 183-246: 200 calls each with
+  a 2.2M gas limit (12,800 txs; each reads ~1,000 slots, 2,174,673 gas used). The load came
+  from `n42-stress` built with a local, uncommitted gas override for its contract calls.
+- One stand-alone node per measurement (fresh start, reflinked copy), then
+  `debug_traceBlockByNumber` over the range under one tracer (10-block batches, 1-block
+  batches for the heavy range, 4 in flight), 30 s settle, `VmRSS`/`VmHWM` from
+  `/proc/<pid>/status` before and after. Each run is paired with the same run with the cache
+  off: RSS also grows from serving alone (jemalloc keeps freed pages), so the cache's cost is
+  the difference.
+
+### The first version (cached `GethTrace` values, bound 200,000 txs)
+
+| tracer | answer JSON / tx | RSS after fill, cache on / off (MB) | RSS held by the cache / tx | projected at 200,000 txs |
+|---|---|---|---|---|
+| callTracer | 187 B | 434 / 356 | 529 B | 106 MB |
+| callTracer{withLog} | 187 B | 428 / 370 | 388 B | 78 MB |
+| flatCallTracer | 486 B | 676 / 384 | 2,016 B | 403 MB |
+| prestateTracer | 284 B | 754 / 374 | 2,625 B | 525 MB |
+| **prestateTracer, worst-case call** | **188,663 B** | **1,773 / 287** (HWM 1,950) | **121,960 B** | **24.4 GB** |
+
+RSS before every fill: 192-200 MB. The worst case was an explorer tracing a block of large
+contract calls with prestateTracer: each transaction's prestate carries the contract's full
+code and every slot it touched. At the 200,000-transaction default that is ~24 GB, far over
+the ~1 GB limit the coordinator set, so the bound had to become bytes.
+
+### Change: a byte bound, results kept as JSON text
+
+- `N42_TRACE_BLOCK_CACHE_MB` (default 512, 0 = off) replaces `N42_TRACE_BLOCK_CACHE_TXS`,
+  which is removed (the PR is unmerged, so nobody depends on it; keeping two bounds would only
+  confuse).
+- The cache now keeps each transaction's result as the JSON text reth's handler serializes
+  (`serde_json::value::RawValue`, built once per block), not as `GethTrace` values. The
+  charged size is that text plus a fixed per-item overhead, which is the memory it holds, and
+  a hit is a copy of the text rather than a clone plus serialization. Block answers are
+  reassembled from the items with the same field names and order as reth's `TraceResult`
+  (unit test `cached_answers_are_the_bytes_reth_serializes`, including the error variant
+  and a missing `txHash`).
+- Eviction: `lru::LruCache`, least recently used block first, until the held bytes are under
+  the bound. A block is charged when its trace completes. A block whose results alone exceed
+  the bound is still answered to the requests waiting on it, then replaced by an
+  "uncacheable" marker: its later transactions take reth's per-transaction path. The number
+  of entries is also capped (65,536), so markers and small blocks cannot grow the map without
+  limit.
+
+### The same measurements with the byte bound
+
+| tracer | RSS after fill, cache on / off (MB) | RSS held by the cache / tx | projected at 200,000 txs |
+|---|---|---|---|
+| callTracer | 375 / 341 | 248 B | 50 MB |
+| callTracer{withLog} | 378 / 334 | 311 B | 62 MB |
+| flatCallTracer | 461 / 383 | 536 B | 107 MB |
+| prestateTracer | 420 / 395 | 168 B (JSON 284 B + 32 B: ~63 MB by count) | 34-63 MB |
+| prestateTracer, worst case, default 512 MB | 984 / 281 (HWM 1,327 / 644) | bound reached | bounded |
+| prestateTracer, worst case, `N42_TRACE_BLOCK_CACHE_MB=4096` (all 12,800 fit) | 2,612 / 281 | 182 KB (JSON 188.7 KB) | 37.7 GB without a bound |
+
+With the default bound the worst case holds 512 MB of results and adds ~700 MB of RSS
+(allocator overhead and pages freed by the response path are on top of the 512 MB). Typical
+blocks cost 2-10x less memory per transaction than the first version did.
+
+### The cache key (point 4)
+
+- The key is `(block hash, options JSON)` (`crates/n42-node/src/trace_cache.rs:246`,
+  built at `:397`). Nothing is keyed by block number: `debug_traceBlockByNumber` resolves the
+  number to the canonical hash first (`bin/n42-node/src/main.rs:2993`) and the trace is made
+  by that hash (`main.rs:3010`, `trace_cache.rs:404`). A transaction's block hash comes from
+  its canonical lookup (`main.rs:2968`), and the cached item must carry the requested hash
+  (`trace_cache.rs:452`) or reth answers. A reorged or non-canonical block therefore has a
+  different hash and a different entry. Test: `a_reorged_number_is_traced_again_under_its_new_hash`.
+- The options JSON is every field of `GethDebugTracingOptions` (the tracer, `tracerConfig`,
+  and the flattened default-tracer flags `enableMemory`, `disableMemory`, `disableStack`,
+  `disableStorage`, `enableReturnData`, `disableReturnData`, `debug`, `limit`) except
+  `timeout` (`trace_cache.rs:291-302`). reth reads `timeout` only for JS tracers
+  (`../reth/crates/rpc/rpc/src/debug.rs:1586`, `JsTraceInterrupt::new`), and JS tracers are
+  never cached. Only `callTracer`, `flatCallTracer` and `prestateTracer` are cached
+  (`trace_cache.rs:294-296`). Test: `the_key_is_every_option_but_the_timeout` (onlyTopCall,
+  withLog, disableStorage, limit, the three tracers, prestate diffMode all give distinct keys;
+  timeout does not; the struct logger and 4byteTracer give none). No field was missing, so
+  the key did not need a fix.
+
+### Byte-identity, again
+
+The reference is the first-version binary with `N42_TRACE_BLOCK_CACHE_TXS=0`, which installs
+no override and so serves reth's handlers as main does. Blocks 29, 30, 100, 180 (1,000
+transfers) and 183, 246 (200 worst-case calls) were sampled, per-transaction batches plus
+both block methods, under the four tracer configurations. The byte-bound binary's answers
+were compared in three runs: default bound; `N42_TRACE_BLOCK_CACHE_MB=1` (the heavy blocks
+go through the oversized marker and per-transaction fallback); and a cache filled first by
+`debug_traceBlockByNumber`. All three are byte-identical to the reference: 408 raw answers,
+170 MB, no errors.
+
+Throughput is unchanged. On the 1,000-transfer blocks, cold cache, trace-tx (10x4) ran at
+107,825 tx/s on the first version and 98,687 on the byte-bound one; trace-block ran at
+4,510 and 4,827 blocks/s. Both differences are within run-to-run noise.
+
+### Status of the follow-up
+
+- [x] RSS per tracer, before and after a full fill, with cache-off pairs
+- [x] Worst case per transaction measured (prestate of a ~1,000-slot, 24 KB-code call)
+- [x] Bound switched to bytes (`N42_TRACE_BLOCK_CACHE_MB`, default 512), TXS variable removed
+- [x] Key audited (block hash + every option but timeout); reorg and key tests added
+- [x] 13 trace-cache tests, clippy clean, byte-identity re-checked

@@ -2956,7 +2956,7 @@ fn main() {
                     };
                     use reth_rpc_api::DebugApiServer;
                     let config = TraceCacheConfig::from_env();
-                    if config.max_txs > 0 {
+                    if config.max_bytes > 0 {
                         let debug = ctx.registry.debug_api();
                         let provider = ctx.provider().clone();
                         let locate_tx: LocateTxFn = Arc::new(move |hash| {
@@ -3038,9 +3038,9 @@ fn main() {
                         ctx.modules.replace_configured(cache.into_rpc())?;
                         info!(
                             target: "n42::cli",
-                            max_txs = config.max_txs,
+                            max_mb = config.max_bytes / (1024 * 1024),
                             min_block_txs = config.min_block_txs,
-                            "debug_traceTransaction answered from block traces (N42_TRACE_BLOCK_CACHE_TXS=0 turns it off)"
+                            "debug_traceTransaction answered from block traces (N42_TRACE_BLOCK_CACHE_MB=0 turns it off)"
                         );
                     }
                 }

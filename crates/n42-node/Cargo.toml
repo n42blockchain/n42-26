@@ -73,7 +73,8 @@ arc-swap.workspace = true
 imbl = "7.0.1"
 jsonrpsee.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+lru.workspace = true
 tower.workspace = true
 futures = "0.3"
 bincode.workspace = true
