@@ -48,6 +48,7 @@ reth-ethereum-cli.workspace = true
 reth-node-builder.workspace = true
 reth-node-core.workspace = true
 reth-rpc-server-types.workspace = true
+reth-rpc-api.workspace = true
 reth-storage-api.workspace = true
 reth-provider.workspace = true
 reth-db-common.workspace = true
