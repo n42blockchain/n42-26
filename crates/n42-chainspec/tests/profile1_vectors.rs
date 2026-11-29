@@ -373,3 +373,22 @@ fn profile1_block_size_bound_is_max_block_bytes() {
     // No profile installed in this process: today's rule.
     assert_eq!(n42_chainspec::profile1::installed_block_rlp_size_limit(true, ETH), Some(ETH));
 }
+
+/// AM1 / B12: the Profile-1 chain spec carries no reth Amsterdam hardfork, even
+/// though the genesis declares `amsterdamTime: 0` (the Amsterdam execution set
+/// is raised in the EVM configuration instead). Everything reth gates on its
+/// Amsterdam (the EIP-7928 block access list in the payload builder and
+/// validator) stays off; Osaka and Prague are active from genesis.
+#[test]
+fn profile1_chain_spec_carries_no_reth_amsterdam() {
+    use reth_chainspec::{EthereumHardfork, EthereumHardforks, Hardforks};
+    let (spec, _, header) = profile1_chain_spec(&genesis_8s()).unwrap();
+    assert_eq!(genesis_8s()["config"]["amsterdamTime"].as_u64(), Some(0));
+    assert!(!spec.fork(EthereumHardfork::Amsterdam).active_at_timestamp(u64::MAX));
+    for timestamp in [0, header.header.timestamp, header.header.timestamp + 8, u64::MAX] {
+        assert!(!spec.is_amsterdam_active_at_timestamp(timestamp), "Amsterdam at {timestamp}");
+        assert!(spec.is_osaka_active_at_timestamp(timestamp), "Osaka at {timestamp}");
+        assert!(spec.is_prague_active_at_timestamp(timestamp), "Prague at {timestamp}");
+    }
+    assert!(spec.genesis_header().block_access_list_hash.is_none());
+}
