@@ -1,0 +1,142 @@
+//! AM42: rejoin view sync.
+//!
+//! AM42: a node in catch-up casts no votes. When it leaves catch-up, or
+//! starts with a stored view, it (a) resets the view timer to the base
+//! timeout, (b) evaluates the pending or standing proposal for its current
+//! view under the vote rules and E7a and votes if allowed, and (c) only if
+//! no vote was cast, broadcasts Timeout(v) at once. A leader that cannot
+//! build at its own view times out at once (item 4). The base-rate Timeout
+//! re-broadcast while backing off (item 2) is deferred to v1.4.
+
+use super::round::Phase;
+use super::state_machine::ConsensusEngine;
+use crate::error::ConsensusResult;
+
+/// What AM42 item 1 did at entry, for the caller's logs and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejoinEntry {
+    /// (b) a vote was cast in the current view (now or before the entry).
+    Voted,
+    /// (b) a standing proposal for the view is still being executed; its
+    /// import releases the vote, and no Timeout is sent now.
+    AwaitingProposal,
+    /// The node leads the view and will build there; the build carries its
+    /// self-vote, so no Timeout is sent.
+    LeaderBuilds,
+    /// (c) no vote was cast: Timeout(v) was broadcast.
+    TimedOut,
+    /// Nothing was sent: the node is not an active validator in the view.
+    Silent,
+}
+
+impl ConsensusEngine {
+    // ── AM42 ──
+
+    /// AM42: while `true` the node is in catch-up and casts no Round-1 vote
+    /// and no CommitVote. Timeouts still go out. A pending proposal is kept
+    /// so [`Self::enter_live`] can evaluate it.
+    pub fn set_catching_up(&mut self, catching_up: bool) {
+        if self.round_state.votes_suspended() != catching_up {
+            tracing::info!(target: "n42::cl::rejoin", view = self.round_state.current_view(), catching_up, "AM42: catch-up state changed");
+        }
+        self.round_state.set_votes_suspended(catching_up);
+    }
+
+    pub fn is_catching_up(&self) -> bool {
+        self.round_state.votes_suspended()
+    }
+
+    /// AM42 item 1, run when the node leaves catch-up or starts with a stored
+    /// view. `leader_builds` is the outer node's word that it leads the
+    /// current view and will build there (its proposal carries the
+    /// self-vote); a leader that cannot build passes `false` and times out
+    /// at once (item 4).
+    pub fn enter_live(&mut self, leader_builds: bool) -> ConsensusResult<RejoinEntry> {
+        self.check_signing_profile()?;
+        self.set_catching_up(false);
+        let view = self.round_state.current_view();
+
+        // (a) The view timer restarts at the base timeout. `c` is kept: the
+        // back-off still governs the timers of later views.
+        self.sync_backoff_group();
+        self.pacemaker.reset_for_view(view, 0);
+
+        // (b) The pending or standing proposal, under the vote rules and E7a.
+        let entry = self.try_vote_standing_proposal()?;
+        let outcome = match entry {
+            Some(outcome) => outcome,
+            None if leader_builds && self.is_current_leader() => RejoinEntry::LeaderBuilds,
+            // (c) Only now, with no vote cast.
+            None => self.announce_timeout()?,
+        };
+        tracing::info!(target: "n42::cl::rejoin", view, ?outcome, "AM42: entered live operation");
+        Ok(outcome)
+    }
+
+    /// AM42: re-evaluates the standing proposal without the rest of the
+    /// entry (after a short missing-parent fetch).
+    pub fn revisit_standing_proposal(&mut self) -> ConsensusResult<()> {
+        self.try_vote_standing_proposal().map(|_| ())
+    }
+
+    /// AM42 item 1 (b): votes on the current view's pending proposal when the
+    /// vote rules allow it now. `Some(Voted)` when a vote in the view exists
+    /// (cast here or before), `Some(AwaitingProposal)` when the proposal's
+    /// block is still executing, `None` when there is nothing to vote on.
+    fn try_vote_standing_proposal(&mut self) -> ConsensusResult<Option<RejoinEntry>> {
+        let view = self.round_state.current_view();
+        if self.round_state.last_voted_view() >= view {
+            return Ok(Some(RejoinEntry::Voted));
+        }
+        // The CommitVote held for this view (Profile 1: waiting for the
+        // execution or the durable write) is retried as well.
+        if let Some(held) = self.held_prepare_qc.as_ref()
+            && held.view == view
+            && self.imported_blocks.contains(&held.block_hash)
+            && let Some(held) = self.held_prepare_qc.take()
+        {
+            self.process_prepare_qc(held)?;
+        }
+        let Some(pending) = self.pending_proposal.as_ref() else {
+            return Ok(None);
+        };
+        if pending.view != view || self.refused_blocks.get(&pending.block_hash).is_some() {
+            return Ok(None);
+        }
+        let block_hash = pending.block_hash;
+        let checked = self.vote_rules.round1_needs_execution()
+            && self.checked_parents.get(&block_hash).is_some();
+        if !self.imported_blocks.contains(&block_hash) && !checked {
+            tracing::info!(target: "n42::cl::rejoin", view, %block_hash, "AM42: standing proposal still executing; its import releases the vote");
+            return Ok(Some(RejoinEntry::AwaitingProposal));
+        }
+        if !self.extends_justify(block_hash) || !self.round_state.may_vote_in(view) {
+            return Ok(None);
+        }
+        tracing::info!(target: "n42::cl::rejoin", view, %block_hash, "AM42: voting on the standing proposal");
+        self.send_vote(view, block_hash)?;
+        Ok((self.round_state.last_voted_view() >= view).then_some(RejoinEntry::Voted))
+    }
+
+    /// AM42 item 1 (c) and item 4: gives up the current view now, without
+    /// waiting for the timer. Neither re-arms the timer nor counts toward the
+    /// back-off `c` (the timer did not expire). Already timed out: the last
+    /// Timeout is sent again.
+    pub fn announce_timeout(&mut self) -> ConsensusResult<RejoinEntry> {
+        self.check_signing_profile()?;
+        let view = self.round_state.current_view();
+        if !crate::validator::certifiable_view(view)
+            || !self.is_local_validator_active_for_view(view)
+        {
+            return Ok(RejoinEntry::Silent);
+        }
+        if self.round_state.phase() == Phase::TimedOut {
+            self.sign_and_emit_timeout(view)?;
+            return Ok(RejoinEntry::TimedOut);
+        }
+        tracing::warn!(target: "n42::cl::rejoin", view, "AM42: announcing Timeout without waiting for the view timer");
+        self.round_state.mark_timed_out();
+        self.give_up_view(view)?;
+        Ok(RejoinEntry::TimedOut)
+    }
+}

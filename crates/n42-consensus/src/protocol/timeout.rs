@@ -1,4 +1,6 @@
-use n42_primitives::consensus::{ConsensusMessage, NewView, TimeoutCertificate, TimeoutMessage};
+use n42_primitives::consensus::{
+    ConsensusMessage, NewView, TimeoutCertificate, TimeoutMessage, ViewNumber,
+};
 
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
@@ -199,18 +201,7 @@ impl ConsensusEngine {
             // jitter, late join) can still collect our vote for TC formation.
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
             self.arm_view_timer(view);
-
-            let message = self.signing_profile.timeout_message(view);
-            let signature = self.signing_profile.sign(&self.secret_key, &message);
-            let timeout_msg = TimeoutMessage {
-                view,
-                high_qc: self.round_state.locked_qc().clone(),
-                sender: self.my_index,
-                signature,
-            };
-            self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(
-                timeout_msg,
-            )))?;
+            self.sign_and_emit_timeout(view)?;
 
             // Check if quorum was reached while we were waiting (messages may have
             // arrived between repeats). A quorum can advance even without the next leader.
@@ -225,6 +216,7 @@ impl ConsensusEngine {
         }
 
         tracing::warn!(target: "n42::cl::timeout", view, "view timed out");
+        self.log_abstaining();
         self.round_state.timeout();
 
         // Reset pacemaker BEFORE processing to prevent the select! loop from spinning
@@ -232,6 +224,14 @@ impl ConsensusEngine {
         // advance_to_view, the pacemaker will be reset again — a harmless double reset.
         self.arm_view_timer(view);
 
+        self.give_up_view(view)
+    }
+
+    /// Leaves `view` with this node's Timeout: clears the view's pending block
+    /// data, keeps the timeouts already collected, and journals, signs and
+    /// sends Timeout(view), then counts it. Shared by the timer path and the
+    /// AM42 announce, which differ only in the timer and the back-off count.
+    pub(super) fn give_up_view(&mut self, view: ViewNumber) -> ConsensusResult<()> {
         // Clear pending block data: similar to Tendermint's "prevote nil".
         self.pending_proposal = None;
         if !self.signing_profile.is_gov5() {
@@ -247,21 +247,45 @@ impl ConsensusEngine {
         self.timeout_collector
             .get_or_insert_with(|| TimeoutCollector::new(view, n_validators));
 
+        let timeout_msg = self.sign_and_emit_timeout(view)?;
+        // AM42 item 5: the Timeout was emitted above, before it is counted
+        // here; a TC it completes moves the view, and the message (naming
+        // `view`) still leaves the node.
+        self.process_timeout(timeout_msg)
+    }
+
+    /// Journals (E7a), signs and broadcasts this node's Timeout for `view`.
+    /// Every Timeout this node sends goes through here.
+    pub(super) fn sign_and_emit_timeout(
+        &mut self,
+        view: ViewNumber,
+    ) -> ConsensusResult<TimeoutMessage> {
+        // E7a: from here on this node casts no vote in `view`; the record is
+        // durable before the Timeout leaves the node (rewritten on repeats,
+        // which also retries a record whose fsync failed).
+        self.journal_timeout(view)?;
         let message = self.signing_profile.timeout_message(view);
         let signature = self.signing_profile.sign(&self.secret_key, &message);
-
         let timeout_msg = TimeoutMessage {
             view,
             high_qc: self.round_state.locked_qc().clone(),
             sender: self.my_index,
             signature,
         };
-
         self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(
             timeout_msg.clone(),
         )))?;
+        Ok(timeout_msg)
+    }
 
-        self.process_timeout(timeout_msg)
+    /// E7a: after sending Timeout(v) a node casts no Round-1 vote and no
+    /// CommitVote in v. The in-memory floor rises first, so a failed fsync
+    /// still leaves the node refusing votes in `view`; the durable record is
+    /// written before the caller signs and broadcasts the Timeout, the same
+    /// order `send_vote` uses for R1 votes.
+    fn journal_timeout(&mut self, view: ViewNumber) -> ConsensusResult<()> {
+        self.round_state.record_timeout(view);
+        self.vote_log.record_timeout(view)
     }
 
     /// Processes a timeout message for the current view.

@@ -39,6 +39,20 @@ pub struct RoundState {
     /// Persisted independently from R1 because a validator may crash between
     /// the two phases and must not sign a conflicting CommitVote after restart.
     last_commit_voted_view: ViewNumber,
+    /// The highest view in which this node has signed a Timeout (E7a).
+    /// No Round-1 vote and no CommitVote is cast in a view at or below it.
+    /// Journalled before the Timeout is broadcast and restored on restart.
+    last_timeout_view: ViewNumber,
+    /// AM43: no vote in any view at or below this floor (the operator's
+    /// `N42_CONSENSUS_VOTE_FLOOR`, raised by the journal's floor). Kept apart
+    /// from the vote clocks so the snapshot's watermark bounds stay
+    /// unaffected.
+    vote_floor: ViewNumber,
+    /// AM43 interim: the journal was missing and no operator floor is set;
+    /// no vote at all.
+    abstaining: bool,
+    /// AM42: the node is in catch-up and casts no votes.
+    votes_suspended: bool,
 }
 
 impl RoundState {
@@ -52,6 +66,10 @@ impl RoundState {
             consecutive_timeouts: 0,
             last_voted_view: 0,
             last_commit_voted_view: 0,
+            last_timeout_view: 0,
+            vote_floor: 0,
+            abstaining: false,
+            votes_suspended: false,
         }
     }
 
@@ -75,6 +93,10 @@ impl RoundState {
             consecutive_timeouts,
             last_voted_view,
             last_commit_voted_view,
+            last_timeout_view: 0,
+            vote_floor: 0,
+            abstaining: false,
+            votes_suspended: false,
         }
     }
 
@@ -106,33 +128,90 @@ impl RoundState {
         self.last_commit_voted_view
     }
 
-    /// Returns `true` if this node has NOT yet voted in the given view.
+    pub fn last_timeout_view(&self) -> ViewNumber {
+        self.last_timeout_view
+    }
+
+    /// Returns `true` if `view` is at or below the highest view this node
+    /// has signed a Timeout in (E7a: a node that gave up a view no longer
+    /// votes in it).
+    pub fn timed_out_in(&self, view: ViewNumber) -> bool {
+        view <= self.last_timeout_view
+    }
+
+    /// Records that this node signed a Timeout in `view`. The floor only
+    /// rises. The caller journals the view durably before the Timeout is
+    /// broadcast.
+    pub fn record_timeout(&mut self, view: ViewNumber) {
+        self.last_timeout_view = self.last_timeout_view.max(view);
+    }
+
+    pub fn vote_floor(&self) -> ViewNumber {
+        self.vote_floor
+    }
+
+    /// AM43: raises the vote floor (never lowers it).
+    pub fn raise_vote_floor(&mut self, view: ViewNumber) {
+        self.vote_floor = self.vote_floor.max(view);
+    }
+
+    pub fn abstaining(&self) -> bool {
+        self.abstaining
+    }
+
+    pub fn set_abstaining(&mut self, abstaining: bool) {
+        self.abstaining = abstaining;
+    }
+
+    pub fn votes_suspended(&self) -> bool {
+        self.votes_suspended
+    }
+
+    pub fn set_votes_suspended(&mut self, suspended: bool) {
+        self.votes_suspended = suspended;
+    }
+
+    /// The vote-wide conditions shared by both phases: not in catch-up
+    /// (AM42), not abstaining and `view` above the AM43 floor, and no Timeout
+    /// sent in `view` (E7a).
+    fn vote_permitted(&self, view: ViewNumber) -> bool {
+        !self.votes_suspended
+            && !self.abstaining
+            && view > self.vote_floor
+            && !self.timed_out_in(view)
+    }
+
+    /// Returns `true` if this node has NOT yet voted in the given view and
+    /// has not sent a Timeout in it (E7a), and no AM42/AM43 condition
+    /// withholds votes.
     /// After returning `true`, the caller MUST call `record_vote(view)` before
     /// actually broadcasting the vote, to prevent double-voting after a crash.
     pub fn may_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_voted_view
+        view > self.last_voted_view && self.vote_permitted(view)
     }
 
     /// Records that this node has voted in `view`. Must be called immediately
     /// after `may_vote_in()` returns `true` and before the vote is broadcast.
     pub fn record_vote(&mut self, view: ViewNumber) {
         debug_assert!(
-            view > self.last_voted_view,
-            "record_vote called without may_vote_in guard"
+            self.may_vote_in(view),
+            "record_vote called without may_vote_in guard (or after a Timeout, E7a)"
         );
         self.last_voted_view = view;
     }
 
-    /// Returns `true` if this node has not cast an R2 commit vote in `view`.
+    /// Returns `true` if this node has not cast an R2 commit vote in `view`
+    /// and has not sent a Timeout in it (E7a covers the CommitVote too), and
+    /// no AM42/AM43 condition withholds votes.
     pub fn may_commit_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_commit_voted_view
+        view > self.last_commit_voted_view && self.vote_permitted(view)
     }
 
     /// Records an R2 commit vote before its signature is produced.
     pub fn record_commit_vote(&mut self, view: ViewNumber) {
         debug_assert!(
-            view > self.last_commit_voted_view,
-            "record_commit_vote called without may_commit_vote_in guard"
+            self.may_commit_vote_in(view),
+            "record_commit_vote called without may_commit_vote_in guard (or after a Timeout, E7a)"
         );
         self.last_commit_voted_view = view;
     }
@@ -172,6 +251,12 @@ impl RoundState {
     pub fn timeout(&mut self) {
         self.phase = Phase::TimedOut;
         self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+    }
+
+    /// AM42: enters the timed-out phase without counting a timer expiry
+    /// toward the back-off (an announced Timeout, not an expired timer).
+    pub fn mark_timed_out(&mut self) {
+        self.phase = Phase::TimedOut;
     }
 
     /// Resets the consecutive timeout counter after a QC-based view jump.

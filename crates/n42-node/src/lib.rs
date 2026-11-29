@@ -30,9 +30,11 @@ pub mod qmdb_state;
 pub mod qmdb_state_reader;
 pub mod qmdb_state_root;
 pub mod rpc;
+pub mod rpc_batch;
 mod rpc_compat;
 pub mod sinks;
 pub mod staking;
+pub mod trace_cache;
 pub mod tx_bridge;
 
 // The consensus driver + its port traits + reth-free supporting types now live

@@ -102,6 +102,7 @@ reth-libmdbx = { path = "../reth/crates/storage/libmdbx-rs" }
 reth-storage-api = { path = "../reth/crates/storage/storage-api" }
 reth-rpc-builder = { path = "../reth/crates/rpc/rpc-builder" }
 reth-rpc-server-types = { path = "../reth/crates/rpc/rpc-server-types" }
+reth-rpc-api = { path = "../reth/crates/rpc/rpc-api" }
 reth-rpc = { path = "../reth/crates/rpc/rpc" }
 reth-rpc-convert = { path = "../reth/crates/rpc/rpc-convert" }
 reth-rpc-eth-api = { path = "../reth/crates/rpc/rpc-eth-api" }
@@ -122,6 +123,7 @@ alloy-signer = { version = "2.5.0", default-features = false }
 alloy-signer-local = { version = "2.5.0", default-features = false }
 alloy-network = { version = "2.5.0", default-features = false }
 alloy-rpc-types-eth = { version = "2.5.0", default-features = false }
+alloy-rpc-types-trace = { version = "2.5.0", default-features = false }
 alloy-sol-types = { version = "1.7.3", default-features = false }
 
 # EVM: evm2 replaced revm in Reth v2.9.0; pinned by git rev as Reth v2.11.0 does.

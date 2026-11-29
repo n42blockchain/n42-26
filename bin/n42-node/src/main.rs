@@ -1747,6 +1747,44 @@ fn profile1_import_gate(
     Ok(gate)
 }
 
+/// AM39 at `init` and node start: a Profile-1 genesis must carry the
+/// configDigest of its parsed config in `extraData`. Other chains pass.
+fn refuse_pre_am39_profile1_start(genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    if n42_chainspec::profile1::genesis_declares_profile(genesis) {
+        n42_chainspec::profile1::check_profile1_start_genesis(genesis)
+            .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    }
+    Ok(())
+}
+
+/// AM39 at node start: the stored block-0 header carries the configDigest of
+/// the config this node runs with and is the Profile-1 genesis header of the
+/// `--chain` genesis (reth's start-up compares hashes only).
+fn check_profile1_stored_genesis<P>(
+    provider: &P,
+    genesis: &alloy_genesis::Genesis,
+    config: &n42_chainspec::profile1::Profile1Config,
+) -> eyre::Result<()>
+where
+    P: HeaderProvider<Header = Header> + BlockHashReader,
+{
+    let refuse = |error: n42_chainspec::profile1::Profile1GenesisError| {
+        eyre::eyre!("refusing to start: {error}")
+    };
+    let digest = n42_chainspec::profile1::check_profile1_start_genesis(genesis).map_err(refuse)?;
+    let expected = n42_chainspec::profile1::profile1_genesis_header(genesis, config)
+        .map_err(refuse)?
+        .hash();
+    let stored_hash = provider
+        .block_hash(0)?
+        .ok_or_else(|| eyre::eyre!("refusing to start: no stored header 0"))?;
+    let stored = provider
+        .header_by_number(0)?
+        .ok_or_else(|| eyre::eyre!("refusing to start: no stored header 0"))?;
+    n42_chainspec::profile1::check_profile1_stored_genesis(stored_hash, &stored, digest, expected)
+        .map_err(refuse)
+}
+
 /// Resolves the genesis production profile (`config.n42Profile`, mixed
 /// production standard P2) and installs it for the whole process. On Profile 1
 /// a node refuses to start when the environment sets a consensus value the
@@ -1757,6 +1795,7 @@ fn install_genesis_profile(
     let resolved = n42_chainspec::profile1::resolve_genesis_profile(genesis)
         .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
     if resolved.is_some() {
+        refuse_pre_am39_profile1_start(genesis)?;
         n42_chainspec::profile1::refuse_profile1_env()
             .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
     }
@@ -1949,7 +1988,28 @@ fn main() {
         );
     }
 
-    if let Err(err) = Cli::<chainspec_parser::N42ChainSpecParser>::parse().run(async move |mut builder, _| {
+    let cli = Cli::<chainspec_parser::N42ChainSpecParser>::parse();
+    // AM39: a Profile-1 genesis with empty extraData parses (the pre-AM39
+    // vectors replay) but initialises no datadir and starts no node. Checked
+    // before the command runs, so before any datadir is opened. Every command
+    // that may open a datadir read-write (reth then writes the genesis into a
+    // fresh one) is covered; only the commands that never do are exempt:
+    // dump-genesis, p2p, and the read-only export-era and re-execute.
+    let initialises_or_starts = !matches!(
+        cli.command,
+        reth_ethereum_cli::Commands::DumpGenesis(_)
+            | reth_ethereum_cli::Commands::P2P(_)
+            | reth_ethereum_cli::Commands::ExportEra(_)
+            | reth_ethereum_cli::Commands::ReExecute(_)
+    );
+    if initialises_or_starts
+        && let Some(chain) = cli.command.chain_spec()
+        && let Err(error) = refuse_pre_am39_profile1_start(&chain.genesis)
+    {
+        eprintln!("Error: {error:?}");
+        std::process::exit(1);
+    }
+    if let Err(err) = cli.run(async move |mut builder, _| {
         let engine_config = builder.config().tree_config();
         validate_immediate_persistence(
             engine_config.persistence_threshold(),
@@ -2549,6 +2609,16 @@ fn main() {
         // after signing cannot drop the recorded view (HotStuff-2 paper
         // safety invariant — see crates/n42-consensus/src/vote_log.rs).
         let vote_log_path = data_dir.join("vote_log.bin");
+        // AM43: classify the consensus journal before opening the vote log
+        // (opening creates it). A damaged or partial journal stops here.
+        let journal_state = persistence::classify_journal(&vote_log_path).map_err(|e| {
+            eyre::eyre!(
+                "refusing to start: consensus journal beside {} is unreadable or partial: {e}",
+                vote_log_path.display()
+            )
+        })?;
+        let operator_vote_floor =
+            persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
         // AM35: every R2 vote's block (and its unpersisted ancestors) is
         // fdatasynced into this journal before the lock and the vote.
         let block_journal = open_block_journal(
@@ -2571,13 +2641,17 @@ fn main() {
                 None => log,
             })
         };
-        let (last_voted_view_from_disk, last_commit_voted_view_from_disk) =
-            persistence::load_last_vote_views(&vote_log_path).map_err(|e| {
-                eyre::eyre!(
-                    "failed to read crash-safe vote log {}: {e}",
-                    vote_log_path.display()
-                )
-            })?;
+        let persistence::VoteLogRecord {
+            last_voted_view: last_voted_view_from_disk,
+            last_commit_voted_view: last_commit_voted_view_from_disk,
+            last_timeout_view: last_timeout_view_from_disk,
+            vote_floor: _,
+        } = persistence::load_vote_log(&vote_log_path).map_err(|e| {
+            eyre::eyre!(
+                "failed to read crash-safe vote log {}: {e}",
+                vote_log_path.display()
+            )
+        })?;
 
         let durable_lock = persistence::load_durable_lock(&vote_log_path).map_err(|e| {
             eyre::eyre!("failed to read durable consensus lock: {e}")
@@ -2742,9 +2816,21 @@ fn main() {
                 .ok()
         };
 
+        let rpc_batches = n42_node::rpc_batch::ConcurrentBatchLayer::from_env()
+            .with_max_response_bytes(
+                (builder.config().rpc.rpc_max_response_size.get() as usize)
+                    .saturating_mul(1024 * 1024),
+            );
+        info!(
+            target: "n42::cli",
+            limit = rpc_batches.limit,
+            max_response_bytes = rpc_batches.max_response_bytes,
+            "JSON-RPC batch calls run concurrently (N42_RPC_BATCH_CONCURRENCY=1 restores sequential)"
+        );
         let mut n42_node = N42Node::new(consensus_state.clone())
             .with_validator_set_resolver(validator_set_resolver)
-            .with_header_profile(header_profile);
+            .with_header_profile(header_profile)
+            .with_rpc_batches(rpc_batches);
         if let Some(bootstrap) = &qmdb_execution {
             n42_node::payload::set_builder_qmdb_store(bootstrap.store.clone());
             n42_node = n42_node.with_gov5_qmdb_state_root_store(bootstrap.store.clone());
@@ -2928,8 +3014,22 @@ fn main() {
         let rpc_qmdb_archive = qmdb_archive;
         let rpc_admin_token = std::env::var("N42_ADMIN_TOKEN").ok();
         let rpc_validator_public_key = my_pubkey.clone();
+        // AM39: stored header 0 against the digest of the configuration,
+        // after reth opened the datadir and compared the genesis hash, before
+        // the engine and the RPC servers start (reth runs this hook between
+        // building the components and launching either).
+        let stored_genesis_check = profile1
+            .clone()
+            .map(|config| (builder.config().chain.genesis.clone(), config));
         let handle = builder
             .node(n42_node)
+            .on_component_initialized(move |node| {
+                if let Some((genesis, config)) = &stored_genesis_check {
+                    check_profile1_stored_genesis(&node.provider, genesis, config)?;
+                    info!(target: "n42::profile1", "stored header 0 carries the AM39 configDigest");
+                }
+                Ok(())
+            })
             .extend_rpc_modules(move |ctx| {
                 let mut rpc_server = N42RpcServer::new(rpc_consensus_state)
                     .with_validator_public_key(rpc_validator_public_key)
@@ -2951,6 +3051,111 @@ fn main() {
                 }
                 ctx.modules.merge_configured(rpc_server.into_rpc())?;
                 info!(target: "n42::cli", "N42 RPC namespace registered");
+
+                // An explorer traces every transaction of a block with
+                // `debug_traceTransaction`; reth replays the block's prefix for
+                // each one (O(n^2) a block). Answer from one block trace instead
+                // (`n42_node::trace_cache`).
+                if ctx
+                    .modules
+                    .module_config()
+                    .contains_any(&reth_rpc_server_types::RethRpcModule::Debug)
+                {
+                    use n42_node::trace_cache::{
+                        BlockRef, BlockTraceCache, LocateBlockFn, LocateTxFn, TraceBackend,
+                        TraceBlockByNumberFn, TraceBlockFn, TraceCacheConfig, TraceTxFn,
+                        TxLocation,
+                    };
+                    use reth_rpc_api::DebugApiServer;
+                    let config = TraceCacheConfig::from_env();
+                    if config.max_bytes > 0 {
+                        let debug = ctx.registry.debug_api();
+                        let provider = ctx.provider().clone();
+                        let locate_tx: LocateTxFn = Arc::new(move |hash| {
+                            let provider = provider.clone();
+                            Box::pin(async move {
+                                tokio::task::spawn_blocking(move || {
+                                    use reth_provider::{BlockBodyIndicesProvider, TransactionsProvider};
+                                    let (_, meta) =
+                                        provider.transaction_by_hash_with_meta(hash).ok()??;
+                                    let indices =
+                                        provider.block_body_indices(meta.block_number).ok()??;
+                                    Some(TxLocation {
+                                        block_hash: meta.block_hash,
+                                        index: meta.index as usize,
+                                        block_txs: indices.tx_count as usize,
+                                    })
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            })
+                        });
+                        let provider = ctx.provider().clone();
+                        let locate_block: LocateBlockFn = Arc::new(move |block| {
+                            let provider = provider.clone();
+                            Box::pin(async move {
+                                tokio::task::spawn_blocking(move || {
+                                    use reth_provider::BlockBodyIndicesProvider;
+                                    let (hash, number) = match block {
+                                        BlockRef::Hash(hash) => {
+                                            (hash, provider.block_number(hash).ok()??)
+                                        }
+                                        BlockRef::Number(number) => {
+                                            (provider.block_hash(number).ok()??, number)
+                                        }
+                                    };
+                                    let indices = provider.block_body_indices(number).ok()??;
+                                    Some((hash, indices.tx_count as usize))
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            })
+                        });
+                        // The server trait's handlers: boxed `Send` futures that
+                        // take the same tracing permit reth's own methods take.
+                        let api = debug.clone();
+                        let trace_block: TraceBlockFn = Arc::new(move |hash, opts| {
+                            let api = api.clone();
+                            Box::pin(async move {
+                                DebugApiServer::debug_trace_block_by_hash(&api, hash, opts).await
+                            })
+                        });
+                        let api = debug.clone();
+                        let trace_block_by_number: TraceBlockByNumberFn =
+                            Arc::new(move |block, opts| {
+                                let api = api.clone();
+                                Box::pin(async move {
+                                    DebugApiServer::debug_trace_block_by_number(&api, block, opts)
+                                        .await
+                                })
+                            });
+                        let trace_tx: TraceTxFn = Arc::new(move |hash, opts| {
+                            let api = debug.clone();
+                            Box::pin(async move {
+                                DebugApiServer::debug_trace_transaction(&api, hash, opts).await
+                            })
+                        });
+                        let cache = Arc::new(BlockTraceCache::new(
+                            config,
+                            TraceBackend {
+                                locate_tx,
+                                locate_block,
+                                trace_block,
+                                trace_block_by_number,
+                                trace_tx,
+                            },
+                        ));
+                        ctx.modules.replace_configured(cache.into_rpc())?;
+                        info!(
+                            target: "n42::cli",
+                            max_mb = config.max_bytes / (1024 * 1024),
+                            min_block_txs = config.min_block_txs,
+                            "debug_traceTransaction answered from block traces (N42_TRACE_BLOCK_CACHE_MB=0 turns it off)"
+                        );
+                    }
+                }
                 Ok(())
             })
             .on_node_started(move |full_node| {
@@ -4022,7 +4227,7 @@ fn main() {
                 let (output_tx, output_rx) = mpsc::channel(if low_mem { 64 } else { 1024 });
 
                 let mut restored_block_count: u64 = 0;
-                let consensus_engine = if let Some(snapshot) = snapshot.clone() {
+                let mut consensus_engine = if let Some(snapshot) = snapshot.clone() {
                     restored_block_count = snapshot.committed_block_count;
                     info!(
                         target: "n42::cli",
@@ -4127,8 +4332,14 @@ fn main() {
                     // current view; this node may have proposed there before
                     // the restart.
                     engine.set_proposal_floor(snapshot.current_view);
+                    // E7a: no Round-1 vote or CommitVote in a view this node
+                    // sent a Timeout in before the restart.
+                    engine.set_timeout_floor(last_timeout_view_from_disk);
                     engine
                 } else {
+                    // A timeout view alone does not refuse the start: Timeouts
+                    // may precede the first snapshot (AM43 rule 3, AM42 item
+                    // 1); its floor is restored below.
                     if last_voted_view_from_disk != 0 || last_commit_voted_view_from_disk != 0 {
                         return Err(eyre::eyre!(
                             "vote log records R1 view {} / R2 view {} but no consensus snapshot exists; refusing unsafe fresh start",
@@ -4155,6 +4366,37 @@ fn main() {
                         vote_log.clone(),
                     )
                 };
+                // E7a: the journalled timeout view holds on every start path.
+                consensus_engine.set_timeout_floor(last_timeout_view_from_disk);
+                // AM43 (interim rule): a start without its journal votes only
+                // with the operator floor N42_CONSENSUS_VOTE_FLOOR; without it
+                // the node abstains. Journalled before any message this node
+                // signs. TODO(AM43 W0): W0 from the nonce-signed status
+                // extension (n42-rs standard AM43 rule 1, vector V14).
+                let abstain_path =
+                    profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
+                let vote_floor_plan =
+                    persistence::plan_vote_floor(journal_state, operator_vote_floor, abstain_path);
+                match vote_floor_plan {
+                    persistence::VoteFloorPlan::Floor(floor) => {
+                        vote_log.record_vote_floor(floor).map_err(|e| {
+                            eyre::eyre!("failed to journal the vote floor {floor}: {e}")
+                        })?;
+                        consensus_engine.set_vote_floor(floor);
+                        info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, journal = ?journal_state, "AM43: effective vote floor {floor}");
+                    }
+                    persistence::VoteFloorPlan::Abstain => {
+                        vote_log
+                            .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+                            .map_err(|e| eyre::eyre!("failed to journal the unknown vote floor: {e}"))?;
+                        info!(target: "n42::cli", "AM43: effective vote floor none; set N42_CONSENSUS_VOTE_FLOOR to vote");
+                        // Logs "journal missing, no floor source, abstaining".
+                        consensus_engine.abstain_without_vote_floor();
+                    }
+                    persistence::VoteFloorPlan::None => {
+                        info!(target: "n42::cli", journal = ?journal_state, "AM43: effective vote floor 0 (journal vote clocks only)");
+                    }
+                }
 
                 let tx_chan_size = if low_mem { 256 } else { 4096 };
                 let (tx_import_tx, tx_import_rx) =

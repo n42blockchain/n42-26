@@ -190,7 +190,7 @@ fn json_str<'a>(obj: &'a Map<String, Value>, path: &str, key: &str) -> Result<&'
 }
 
 /// AM8 / AM12: a decimal string of wei, a whole number of gwei, at most
-/// `u64::MAX` gwei.
+/// `u64::MAX` gwei; canonical, with no leading zero (AM39 rule 1).
 pub fn parse_dev_block_reward(value: &Value) -> Result<U256, Error> {
     let Value::String(text) = value else {
         return Err(Error(
@@ -200,7 +200,13 @@ pub fn parse_dev_block_reward(value: &Value) -> Result<U256, Error> {
     };
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(Error(format!(
-            "config.hotstuff.devBlockReward {text:?} is not a decimal string of wei"
+            "config.hotstuff.devBlockReward: string integer {text:?} is not canonical: a decimal string of wei (AM8, AM39)"
+        )));
+    }
+    // AM39 rule 1: "0" or digits without a leading zero.
+    if text.len() > 1 && text.starts_with('0') {
+        return Err(Error(format!(
+            "config.hotstuff.devBlockReward: string integer {text:?} is not canonical: leading zero (AM39)"
         )));
     }
     let wei = U256::from_str_radix(text, 10).map_err(|_| {

@@ -238,7 +238,8 @@ impl ConsensusEngine {
         if !self.round_state.may_commit_vote_in(view) {
             tracing::warn!(target: "n42::cl::voting", view,
                 last_commit_voted = self.round_state.last_commit_voted_view(),
-                "leader already cast a commit vote in this view; suppressing R2 self-vote");
+                timeout_view = self.round_state.last_timeout_view(),
+                "leader already commit-voted or timed out in this view (E7a); suppressing R2 self-vote");
             return Ok(());
         }
         if let Some(missing) = self.persist_before_commit_vote(view, block_hash, "leader")? {
