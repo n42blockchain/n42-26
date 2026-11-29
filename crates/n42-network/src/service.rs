@@ -36,6 +36,7 @@ use crate::h2_v4::{
     encode_gossip as encode_h2_v4_gossip,
 };
 use crate::h2_wire::{H2Message, decode_gov5_gossip_message, encode_gov5_gossip_message};
+use crate::gossipsub::stall::{StallTracker, StallVerdict};
 use crate::reconnection::ReconnectionManager;
 use crate::state_sync::{BlockSyncRequest, BlockSyncResponse, SYNC_PROTOCOL};
 use crate::sync_v11::{
@@ -1350,6 +1351,16 @@ pub struct NetworkService {
     /// Reverse map used to authorize inbound block_direct / tx_forward traffic.
     authenticated_peer_validator_map: HashMap<PeerId, u32>,
     reconnection: ReconnectionManager,
+    /// `N42_H2_IDENTIFY_PRIVATE`: dial only static peer addresses (see
+    /// [`crate::transport::identify_addrs_private`]). Must match the swarm's
+    /// `TransportConfig::identify_private`; both default to the env value.
+    identify_private: bool,
+    /// Peers whose gossipsub send queue has stayed full (14c): reset once
+    /// stalled for `gossipsub::stall::STALL_RESET_AFTER`.
+    gossip_stalls: StallTracker,
+    /// Test hook (AM41): when to publish the oversized gossip frame.
+    #[cfg(feature = "test-hooks")]
+    gossip_oversize_at: Option<std::time::Instant>,
     /// When true, skip GossipSub tx publishing/forwarding to avoid event queue flooding.
     tx_gossip_disabled: bool,
     /// Whether validators without explicit `p2p_peer_id` bindings may fall back
@@ -1860,6 +1871,10 @@ impl NetworkService {
             authenticated_validator_peer_map: HashMap::new(),
             authenticated_peer_validator_map: HashMap::new(),
             reconnection: ReconnectionManager::new(),
+            identify_private: crate::transport::identify_addrs_private(),
+            gossip_stalls: StallTracker::default(),
+            #[cfg(feature = "test-hooks")]
+            gossip_oversize_at: None,
             tx_gossip_disabled,
             allow_deterministic_peer_ids,
             recent_block_announcements: RecentBlockAnnouncementDedup::default(),
@@ -1871,6 +1886,13 @@ impl NetworkService {
         };
 
         Ok((service, handle, consensus_event_rx, event_rx))
+    }
+
+    /// Overrides the `N42_H2_IDENTIFY_PRIVATE` address policy read from the
+    /// environment. Pair it with the same `TransportConfig::identify_private`
+    /// on the swarm this service was built from.
+    pub fn set_identify_private(&mut self, on: bool) {
+        self.identify_private = on;
     }
 
     /// Installs the persistent canonical-chain source used to answer Gov5
@@ -2081,21 +2103,86 @@ impl NetworkService {
                     }
                 }
                 _ = reconnect_interval.tick() => {
-                    let to_reconnect = self.reconnection.peers_to_reconnect();
-                    for (peer_id, addr) in to_reconnect {
-                        tracing::debug!(%peer_id, %addr, "attempting reconnection");
-                        metrics::counter!("n42_reconnection_attempts").increment(1);
-                        if let Err(e) = self.swarm.dial(addr.clone()) {
-                            tracing::debug!(%peer_id, %addr, error = %e, "reconnect dial failed");
-                            self.reconnection.on_dial_failure(&peer_id);
-                        }
-                    }
+                    #[cfg(feature = "test-hooks")]
+                    self.maybe_publish_gossip_oversize();
+                    self.reconnect_due_peers();
                 }
                 _ = dht_refresh_interval.tick() => {
                     if let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut() {
                         kad.get_closest_peers(PeerId::random());
                         tracing::debug!("kademlia DHT refresh");
                     }
+                }
+            }
+        }
+    }
+
+    /// Dials every registered peer whose reconnect backoff has expired, at the
+    /// address the reconnection manager holds for it.
+    fn reconnect_due_peers(&mut self) {
+        let to_reconnect = self.reconnection.peers_to_reconnect();
+        for (peer_id, addr) in to_reconnect {
+            tracing::debug!(%peer_id, %addr, "attempting reconnection");
+            metrics::counter!("n42_reconnection_attempts").increment(1);
+            if self.identify_private {
+                // A failed dial drops the address from the behaviours' caches;
+                // restore it so request-response dials by peer id still have
+                // the static address (and only that one).
+                self.swarm.add_peer_address(peer_id, addr.clone());
+            }
+            if let Err(e) = self.swarm.dial(addr.clone()) {
+                tracing::debug!(%peer_id, %addr, error = %e, "reconnect dial failed");
+                self.reconnection.on_dial_failure(&peer_id);
+            }
+        }
+    }
+
+    /// A peer whose gossipsub send queue stays full is not draining at all
+    /// (14c: its inbound stream was half-closed after a decode failure and
+    /// this side's writes wait forever). Close its connections so the
+    /// reconnection loop dials it again with a fresh queue and streams.
+    /// Arms the oversized-frame test hook (AM41): `after` from now, publish
+    /// one frame larger than every peer's size cap on the gov5 block topic.
+    #[cfg(feature = "test-hooks")]
+    pub fn arm_gossip_oversize(&mut self, after: Duration) {
+        self.gossip_oversize_at = Some(std::time::Instant::now() + after);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn maybe_publish_gossip_oversize(&mut self) {
+        let Some(at) = self.gossip_oversize_at else {
+            return;
+        };
+        if std::time::Instant::now() < at {
+            return;
+        }
+        self.gossip_oversize_at = None;
+        let Some(topic) = self.gov5_block_topic_hash.clone() else {
+            tracing::warn!(target: "n42::net::test_hooks", "oversized frame: no gov5 block topic");
+            return;
+        };
+        let size = self.gov5_block_gossip_wire_cap() + 64 * 1024;
+        let result = self.swarm.behaviour_mut().gossipsub.publish(topic, vec![0xA5; size]);
+        tracing::warn!(target: "n42::net::test_hooks", size, ?result, "TEST HOOK: published an oversized gossip frame");
+    }
+
+    fn handle_gossipsub_slow_peer(&mut self, peer_id: PeerId, failed: gossipsub::FailedMessages) {
+        metrics::counter!("n42_gossipsub_slow_peer_reports_total").increment(1);
+        let dropped = failed.priority.saturating_add(failed.non_priority);
+        match self.gossip_stalls.on_slow_peer(peer_id, dropped, Instant::now()) {
+            StallVerdict::Wait => {
+                tracing::debug!(%peer_id, priority = failed.priority, non_priority = failed.non_priority, "gossipsub send queue full for peer");
+            }
+            StallVerdict::Reset { stalled_for, dropped } => {
+                tracing::warn!(
+                    %peer_id,
+                    stalled_ms = stalled_for.as_millis() as u64,
+                    dropped,
+                    "gossipsub send queue to peer stalled; closing its connections to reset the link"
+                );
+                metrics::counter!("n42_gossipsub_stalled_peer_resets_total").increment(1);
+                if self.swarm.disconnect_peer_id(peer_id).is_err() {
+                    tracing::debug!(%peer_id, "stalled gossipsub peer was already disconnected");
                 }
             }
         }
@@ -2115,6 +2202,12 @@ impl NetworkService {
                 topic,
             })) => {
                 tracing::debug!(%peer_id, %topic, "peer subscribed to topic");
+            }
+            SwarmEvent::Behaviour(N42BehaviourEvent::Gossipsub(gossipsub::Event::SlowPeer {
+                peer_id,
+                failed_messages,
+            })) => {
+                self.handle_gossipsub_slow_peer(peer_id, failed_messages);
             }
             SwarmEvent::Behaviour(N42BehaviourEvent::StateSync(event)) => {
                 self.handle_state_sync_event(event);
@@ -2185,6 +2278,9 @@ impl NetworkService {
                 tracing::info!(%peer_id, "peer disconnected");
                 metrics::gauge!("n42_active_peer_connections").decrement(1.0);
                 self.reconnection.on_disconnected(&peer_id);
+                if num_established == 0 {
+                    self.gossip_stalls.on_disconnected(&peer_id);
+                }
                 self.pending_gov5_status_peers.remove(&peer_id);
                 self.gov5_block_by_hash_peers.remove(&peer_id);
                 // Identify runs once per connection: keep the direct fan-out
@@ -2588,8 +2684,14 @@ impl NetworkService {
                         validator_index = idx,
                         "mapped peer to validator from identify metadata"
                     );
-                    self.reconnection
-                        .register_peer(peer_id, info.listen_addrs.clone(), true);
+                    // Private mode: keep the static address; an empty list
+                    // only upgrades the peer to trusted.
+                    let announced = if self.identify_private {
+                        Vec::new()
+                    } else {
+                        info.listen_addrs.clone()
+                    };
+                    self.reconnection.register_peer(peer_id, announced, true);
                     // Update reverse map: remove any old peer that claimed this index
                     self.peer_validator_map.retain(|_, v| *v != idx);
                     self.peer_validator_map.insert(peer_id, idx);
@@ -2629,7 +2731,9 @@ impl NetworkService {
             }
         }
 
-        if let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut() {
+        if !self.identify_private
+            && let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut()
+        {
             for addr in &info.listen_addrs {
                 kad.add_address(&peer_id, addr.clone());
             }
@@ -4994,6 +5098,12 @@ impl NetworkService {
     fn handle_mdns_event(&mut self, event: libp2p::mdns::Event) {
         match event {
             libp2p::mdns::Event::Discovered(peers) => {
+                if self.identify_private {
+                    // The transport keeps mDNS off in this mode; ignore any
+                    // discovery that still arrives.
+                    tracing::debug!("mDNS discovery ignored (N42_H2_IDENTIFY_PRIVATE)");
+                    return;
+                }
                 for (peer_id, addr) in peers {
                     tracing::info!(%peer_id, %addr, "mDNS: discovered peer");
                     // Avoid add_explicit_peer() — explicit peers are excluded from
@@ -5023,7 +5133,13 @@ impl NetworkService {
             libp2p::kad::Event::OutboundQueryProgressed { result, .. } => match result {
                 libp2p::kad::QueryResult::GetClosestPeers(Ok(ok)) => {
                     tracing::debug!(peers = ok.peers.len(), "kademlia closest peers query done");
-                    for peer_info in &ok.peers {
+                    // The transport keeps Kademlia off in private mode.
+                    let discovered = if self.identify_private {
+                        &[][..]
+                    } else {
+                        &ok.peers[..]
+                    };
+                    for peer_info in discovered {
                         let peer_id = peer_info.peer_id;
                         if !self.swarm.is_connected(&peer_id) {
                             for addr in &peer_info.addrs {
@@ -5666,6 +5782,13 @@ impl NetworkService {
                 trusted,
             } => {
                 tracing::debug!(%peer_id, trusted, addrs = addrs.len(), "registering peer");
+                if self.identify_private {
+                    // The static addresses become the only ones the behaviours
+                    // offer when a request-response send dials by peer id.
+                    for addr in &addrs {
+                        self.swarm.add_peer_address(peer_id, addr.clone());
+                    }
+                }
                 self.reconnection.register_peer(peer_id, addrs, trusted);
             }
             NetworkCommand::AuthenticateValidatorPeer {
@@ -5678,7 +5801,9 @@ impl NetworkService {
                 self.replace_expected_validator_peers(peers);
             }
             NetworkCommand::AddKademliaPeer { peer_id, addrs } => {
-                if let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut() {
+                if !self.identify_private
+                    && let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut()
+                {
                     for addr in &addrs {
                         kad.add_address(&peer_id, addr.clone());
                     }
@@ -7354,5 +7479,239 @@ mod tests {
         push_bounded_backlog(&mut queue, 2, 3, "test");
 
         assert_eq!(queue, VecDeque::from([1, 2]));
+    }
+
+    /// What one identify-private scenario observed.
+    struct IdentifyPrivateOutcome {
+        /// B's two listen addresses; A is configured with `listen[0]` only.
+        listen: [Multiaddr; 2],
+        /// The listen addresses B announced to A via identify.
+        announced: Vec<Multiaddr>,
+        /// The addresses A's reconnection manager held for B after identify.
+        reconnect_addrs: Vec<Multiaddr>,
+        /// B's local address of every inbound connection attempt from A after
+        /// identify, across the request-response redial and the forced
+        /// reconnect.
+        redialed: HashSet<Multiaddr>,
+    }
+
+    /// Node A (a `NetworkService`) and node B (a bare swarm listening on two
+    /// QUIC addresses). A is configured with B's first address only. After
+    /// identify, B drops the connection twice: first A redials through a
+    /// request-response send by peer id, then through a forced reconnect.
+    async fn identify_private_scenario(a_private: bool, b_private: bool) -> IdentifyPrivateOutcome {
+        use crate::transport::{
+            N42BehaviourEvent, TransportConfig, build_swarm_with_validator_index,
+            deterministic_validator_keypair,
+        };
+        use futures::StreamExt;
+        use libp2p::{core::ConnectedPoint, swarm::SwarmEvent};
+
+        let strip_p2p = |addr: &Multiaddr| {
+            addr.iter()
+                .filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_)))
+                .collect::<Multiaddr>()
+        };
+        let config = |private: bool| TransportConfig {
+            identify_private: private,
+            ..TransportConfig::for_network_size(2)
+        };
+
+        let mut b = build_swarm_with_validator_index(
+            deterministic_validator_keypair(1).unwrap(),
+            config(b_private),
+            Some(1),
+            B256::ZERO,
+        )
+        .unwrap();
+        let b_peer = *b.local_peer_id();
+        b.listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        b.listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let mut listen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while listen.len() < 2 {
+                if let SwarmEvent::NewListenAddr { address, .. } = b.select_next_some().await {
+                    listen.push(address);
+                }
+            }
+        })
+        .await
+        .expect("B listens on two addresses");
+        let listen: [Multiaddr; 2] = listen.try_into().unwrap();
+
+        let a_swarm = build_swarm_with_validator_index(
+            deterministic_validator_keypair(0).unwrap(),
+            config(a_private),
+            Some(0),
+            B256::ZERO,
+        )
+        .unwrap();
+        let (mut a, _handle, _consensus_rx, _data_rx) = NetworkService::new(a_swarm).unwrap();
+        a.set_identify_private(a_private);
+        let a_peer = *a.swarm.local_peer_id();
+
+        // The static peer list: B's first address only.
+        let static_addr = listen[0].clone().with_p2p(b_peer).unwrap();
+        a.handle_command(NetworkCommand::RegisterPeer {
+            peer_id: b_peer,
+            addrs: vec![static_addr],
+            trusted: true,
+        });
+        a.reconnect_due_peers();
+
+        let mut announced = None;
+        let mut redialed = HashSet::new();
+        let mut recording = false;
+        // 0: wait for identify; 1: wait for the request-response redial;
+        // 2: wait for the forced reconnect.
+        let mut phase = 0;
+        let mut disconnect_pending = false;
+        let mut reconnect_addrs = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while phase < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "scenario stalled in phase {phase}"
+            );
+            tokio::select! {
+                event = a.swarm.select_next_some() => {
+                    if let SwarmEvent::Behaviour(N42BehaviourEvent::Identify(
+                        libp2p::identify::Event::Received { peer_id, info, .. },
+                    )) = &event
+                        && *peer_id == b_peer
+                        && announced.is_none()
+                    {
+                        announced = Some(info.listen_addrs.clone());
+                    }
+                    let established = matches!(
+                        &event,
+                        SwarmEvent::ConnectionEstablished { peer_id, .. } if *peer_id == b_peer
+                    );
+                    let closed = matches!(
+                        &event,
+                        SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. }
+                            if *peer_id == b_peer
+                    );
+                    a.handle_swarm_event(event);
+                    if closed && disconnect_pending {
+                        disconnect_pending = false;
+                        match phase {
+                            1 => {
+                                // Dial by peer id through the behaviours.
+                                a.swarm.behaviour_mut().tx_forward.send_request(
+                                    &b_peer,
+                                    crate::tx_forward::TxForwardRequest { txs: Vec::new() },
+                                );
+                            }
+                            2 => {
+                                a.reconnection.retry_now_for_test(&b_peer);
+                                a.reconnect_due_peers();
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else if established && recording && !disconnect_pending {
+                        phase += 1;
+                        if phase < 3 {
+                            disconnect_pending = true;
+                        }
+                    }
+                }
+                event = b.select_next_some() => match event {
+                    SwarmEvent::IncomingConnection { local_addr, .. } if recording => {
+                        redialed.insert(strip_p2p(&local_addr));
+                    }
+                    SwarmEvent::ConnectionEstablished {
+                        peer_id,
+                        endpoint: ConnectedPoint::Listener { local_addr, .. },
+                        ..
+                    } if peer_id == a_peer && recording => {
+                        redialed.insert(strip_p2p(&local_addr));
+                    }
+                    _ => {}
+                },
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            if phase == 0 && announced.is_some() {
+                // Identify has been handled: snapshot what reconnect would use,
+                // then force the first redial.
+                reconnect_addrs = a
+                    .reconnection
+                    .addrs_for_test(&b_peer)
+                    .unwrap_or_default()
+                    .to_vec();
+                recording = true;
+                phase = 1;
+                disconnect_pending = true;
+            }
+            if disconnect_pending && b.is_connected(&a_peer) {
+                let _ = b.disconnect_peer_id(a_peer);
+            }
+        }
+
+        IdentifyPrivateOutcome {
+            listen,
+            announced: announced.unwrap().iter().map(strip_p2p).collect(),
+            reconnect_addrs: reconnect_addrs.iter().map(strip_p2p).collect(),
+            redialed,
+        }
+    }
+
+    /// `N42_H2_IDENTIFY_PRIVATE` on both nodes: B announces no listen
+    /// addresses, and every redial by A goes to the configured address only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identify_private_dials_only_static_addresses() {
+        let outcome = identify_private_scenario(true, true).await;
+        assert!(
+            outcome.announced.is_empty(),
+            "announced {:?}",
+            outcome.announced
+        );
+        assert_eq!(
+            outcome.redialed,
+            HashSet::from([outcome.listen[0].clone()]),
+            "A dialed a non-static address of B"
+        );
+        assert_eq!(outcome.reconnect_addrs, vec![outcome.listen[0].clone()]);
+    }
+
+    /// Only A runs private: B still announces both listen addresses, and A
+    /// ignores them, redialing the configured address only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identify_private_ignores_announced_addresses() {
+        let outcome = identify_private_scenario(true, false).await;
+        assert!(
+            outcome.announced.contains(&outcome.listen[1]),
+            "B should announce its second address, got {:?}",
+            outcome.announced
+        );
+        assert_eq!(
+            outcome.redialed,
+            HashSet::from([outcome.listen[0].clone()]),
+            "A dialed a non-static address of B"
+        );
+        assert_eq!(outcome.reconnect_addrs, vec![outcome.listen[0].clone()]);
+    }
+
+    /// Default (off): identify announces both addresses and the reconnection
+    /// manager adopts them, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identify_default_still_learns_announced_addresses() {
+        let outcome = identify_private_scenario(false, false).await;
+        for addr in &outcome.listen {
+            assert!(
+                outcome.announced.contains(addr),
+                "B should announce {addr}, got {:?}",
+                outcome.announced
+            );
+        }
+        assert_eq!(outcome.reconnect_addrs, outcome.announced);
+        assert!(
+            outcome
+                .redialed
+                .iter()
+                .all(|addr| outcome.listen.contains(addr))
+        );
     }
 }

@@ -418,8 +418,11 @@ pub fn validate_profile1_header(
     })
 }
 
-/// B4, import half (AM27): `time >= parent.time`, `(time − G) mod I = 0` and
-/// `time >= parent.time + I`. Clock-free; checked on every import path.
+/// B4, import half (AM27, AM27a): `time >= parent.time`; when `I` is a whole
+/// number of seconds also `(time − G) mod I = 0` and `time >= parent.time + I`.
+/// A sub-second `I` puts several slots in one second, so the header's seconds
+/// cannot name a slot and only the first check applies (equal seconds pass).
+/// Clock-free; checked on every import path.
 pub fn check_profile1_import_time(
     time: u64,
     parent_time: u64,
@@ -430,6 +433,9 @@ pub fn check_profile1_import_time(
             time,
             parent: parent_time,
         });
+    }
+    if !grid.interval_ms.is_multiple_of(1000) {
+        return Ok(());
     }
     if !grid.is_on_grid(time) {
         return Err(Profile1HeaderInvalid::TimeOffGrid {
@@ -676,6 +682,12 @@ impl Profile1ImportGate {
     /// The slot grid the gate checks timestamps against (A17, AM27).
     pub const fn grid(&self) -> Profile1SlotGrid {
         self.grid
+    }
+
+    /// The genesis validator set: the set of every epoch on a Profile-1
+    /// chain (AM5, AM40).
+    pub const fn validators(&self) -> &ValidatorSet {
+        &self.validators
     }
 
     /// The H2-v4 identity the gate checks QCs in.
@@ -1147,12 +1159,32 @@ mod tests {
         assert!(check_profile1_import_time(1_008, 1_000, grid).is_err());
         assert!(check_profile1_import_time(1_016, 1_000, grid).is_err());
         check_profile1_import_time(1_036, 1_012, grid).unwrap();
-        // A slot length that is not whole seconds: I = 1.5 s, slots at
-        // 0, 1.5, 3, ...; only the whole-second starts can be stamped.
+        // A slot length that is not whole seconds (AM27a): I = 1.5 s. The
+        // leader still stamps floor(slot start), but import checks only
+        // `time >= parent.time`: off-grid and equal seconds both pass.
         let half = Profile1SlotGrid::new(1_000, 1_500);
         check_profile1_import_time(1_003, 1_000, half).unwrap();
-        assert!(check_profile1_import_time(1_002, 1_000, half).is_err());
+        check_profile1_import_time(1_002, 1_000, half).unwrap();
+        check_profile1_import_time(1_000, 1_000, half).unwrap();
+        assert!(matches!(
+            check_profile1_import_time(999, 1_000, half),
+            Err(Profile1HeaderInvalid::TimeBeforeParent { .. })
+        ));
         assert_eq!(half.plan_proposal(1_000, None, 1_000_000), (1_003, 1_003_000));
+    }
+
+    /// AM27a: a 250 ms chain stamps up to four blocks with the same second
+    /// (CU1's recorded history: blocks 1 and 2 both at G + 1), and each one
+    /// imports on the one before it.
+    #[test]
+    fn am27a_subsecond_interval_allows_equal_seconds() {
+        let grid = Profile1SlotGrid::new(1_000, 250);
+        check_profile1_import_time(1_001, 1_001, grid).unwrap();
+        check_profile1_import_time(1_002, 1_001, grid).unwrap();
+        assert_eq!(
+            check_profile1_import_time(1_000, 1_001, grid).unwrap_err().rule(),
+            "B4"
+        );
     }
 
     /// A17 (AM27): the leader's stamp is the start of the first slot after

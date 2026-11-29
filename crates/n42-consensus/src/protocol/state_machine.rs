@@ -1539,21 +1539,20 @@ impl ConsensusEngine {
 
     // ── Internal helpers ──
 
-    pub(super) fn advance_to_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {
-        // Monotonicity guard: never regress the view. This can happen when buffered-message
-        // replay triggers a nested advance_to_view (e.g., a replayed Decide).
-        if new_view <= self.round_state.current_view() {
-            return Ok(());
-        }
-        let closing_view = self.round_state.current_view();
+    /// Advances the epoch manager through every boundary up to `view`'s epoch
+    /// without changing the current view.
+    ///
+    /// Epochs follow fixed view ranges (A18), so a block committed at `view`
+    /// proves its epoch has begun. Live consensus crosses boundaries in
+    /// [`Self::advance_to_view`]; a node that imports committed blocks by
+    /// range catch-up calls this per imported block, or the first live QC
+    /// after the catch-up names an epoch it cannot resolve and the node
+    /// never votes again. A no-op when the epoch is already reached.
+    pub fn advance_epochs_for_committed_view(&mut self, view: ViewNumber) -> ConsensusResult<()> {
+        self.advance_epochs_through_view(view)
+    }
 
-        // Save current PrepareQC for piggybacking into the next Proposal (chained mode).
-        self.previous_prepare_qc = self.prepare_qc.take();
-        // A commit vote held for this node's execution belongs to the view
-        // being left.
-        self.held_prepare_qc = None;
-        self.held_self_commit_vote = None;
-
+    fn advance_epochs_through_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {
         // Epoch numbers follow fixed view ranges even when validator membership
         // is unchanged. Advance every crossed boundary so live execution,
         // snapshot recovery, and strict future-TC verification agree. A staged
@@ -1622,6 +1621,26 @@ impl ConsensusEngine {
                 validator_count,
             })?;
         }
+
+        Ok(())
+    }
+
+    pub(super) fn advance_to_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {
+        // Monotonicity guard: never regress the view. This can happen when buffered-message
+        // replay triggers a nested advance_to_view (e.g., a replayed Decide).
+        if new_view <= self.round_state.current_view() {
+            return Ok(());
+        }
+        let closing_view = self.round_state.current_view();
+
+        // Save current PrepareQC for piggybacking into the next Proposal (chained mode).
+        self.previous_prepare_qc = self.prepare_qc.take();
+        // A commit vote held for this node's execution belongs to the view
+        // being left.
+        self.held_prepare_qc = None;
+        self.held_self_commit_vote = None;
+
+        self.advance_epochs_through_view(new_view)?;
 
         self.round_state.advance_view(new_view);
         self.arm_view_timer(new_view);
@@ -2196,6 +2215,46 @@ mod tests {
                 .known_validator_set_for_view(25)
                 .is_some()
         );
+        let transitions = std::iter::from_fn(|| output_rx.try_recv().ok())
+            .filter(|output| matches!(output, EngineOutput::EpochTransition { .. }))
+            .count();
+        assert_eq!(transitions, 2);
+    }
+
+    /// A node that imports committed blocks by range catch-up does not move
+    /// its view. Before the fix it stayed in epoch 0, so the first live QC
+    /// past a boundary named an unresolvable epoch and the node never voted
+    /// again (CU1, epochLength 10800). Imported blocks now cross the
+    /// boundaries without touching the view, and the live path that follows
+    /// does not cross them twice.
+    #[test]
+    fn test_catch_up_crosses_epoch_boundaries_without_moving_the_view() {
+        let (mut engine, keys, vs, mut output_rx) = make_engine(4, 0);
+        engine.epoch_manager = EpochManager::with_epoch_length(vs.clone(), 10);
+        let live_qc = build_test_commit_qc(25, B256::repeat_byte(0x25), &keys, &vs, &[0, 1, 2]);
+        assert!(matches!(
+            engine.resolve_qc_validator_set(&live_qc),
+            Err(ConsensusError::InvalidQC { .. })
+        ));
+
+        // Committed blocks at views 1..=25 imported by catch-up.
+        for view in 1..=25 {
+            engine.advance_epochs_for_committed_view(view).unwrap();
+        }
+        assert_eq!(engine.current_view(), 1);
+        assert_eq!(engine.epoch_manager.current_epoch(), 2);
+        assert!(engine.resolve_qc_validator_set(&live_qc).is_ok());
+        // Idempotent, and a stale view never moves the epoch back.
+        engine.advance_epochs_for_committed_view(25).unwrap();
+        engine.advance_epochs_for_committed_view(3).unwrap();
+        assert_eq!(engine.epoch_manager.current_epoch(), 2);
+
+        // The live path then enters view 26 in the same epoch: no further
+        // transition, and the local index is unchanged.
+        engine.advance_to_view(26).unwrap();
+        assert_eq!(engine.current_view(), 26);
+        assert_eq!(engine.epoch_manager.current_epoch(), 2);
+        assert_eq!(engine.my_index(), 0);
         let transitions = std::iter::from_fn(|| output_rx.try_recv().ok())
             .filter(|output| matches!(output, EngineOutput::EpochTransition { .. }))
             .count();
