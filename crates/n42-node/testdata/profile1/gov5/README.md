@@ -41,3 +41,19 @@ transfer log of AM34 item 5), the withdrawals roots and the committee evidence.
 | --- | --- |
 | `deff5a4736778ef0b70aedc30f747d7ccd89422479393d37cba04fc541cdef18` | `V2/roots.json` |
 | `5a916260751639becbd6e37e0b5d4aa835d9c982e1b19bde1c66c3cfd24df393` | `V2/README.md` |
+
+V10 (EIP-7708 ETH transfer logs, with EIP-8246 SELFDESTRUCT) copied unchanged on 2026-11-28 from
+gov5 branch test/p1-v10-eip7708 at 6339fe38 (`internal/testdata/profile1/vectors/V10/`, generated
+by gov5's `TestProfile1VectorV10` on main 5ddf409d). The chain is gov5's standard genesis, copied
+unchanged from `internal/testdata/profile1/standard_genesis.json` at the same commit (no identical
+copy existed here; it differs from V1's `genesis_8s.json` only in the hotstuff slot fields), plus
+the vector's `allocAdditions`. Checked by `crates/n42-node/tests/profile1_vectors.rs` (`v10_*`,
+SHA-256 asserted on all three files): eight chained blocks, per block the receipts root, the QMDB
+state root, per transaction status, cumulative gas and receipt logs, the logs against
+`expectedTransferLogs`, and the `postState` of cases 7 and 8.
+
+| SHA-256 | File |
+| --- | --- |
+| `bb935460b48c74594962fbeaf5aed13cce6e069611db348b3ecfe05c6b8930b5` | `V10/eip7708_transfer_logs.json` |
+| `f6bb6bdcd2b59cc10217c93e35995f7a850558b28516be0a6da47b78ecc0ef9c` | `V10/README.md` |
+| `eb23413935174d45d5f7569abffd22c6bc8c57e342d9cccbc4f76dc21ffeed0e` | `V10/standard_genesis.json` |
