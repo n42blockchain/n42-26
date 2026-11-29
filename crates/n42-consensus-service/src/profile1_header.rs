@@ -701,6 +701,29 @@ impl Profile1ImportGate {
         self.remember(header.hash(), header);
     }
 
+    /// Trusts the header encoded in `raw` as [`Self::seed`] does, for a block
+    /// the execution layer persisted (reth executed it and keeps it durably):
+    /// the same trust as the durable head seeded at startup. `raw` must be a
+    /// 24-element header hashing to `hash`; anything else is ignored.
+    /// Returns whether the gate now holds `hash`.
+    pub fn seed_persisted(&mut self, hash: B256, raw: &[u8]) -> bool {
+        if self.admitted.contains_key(&hash) {
+            return true;
+        }
+        if alloy_primitives::keccak256(raw) != hash {
+            return false;
+        }
+        let Ok(header) = Profile1Header::decode(raw) else {
+            return false;
+        };
+        if header.hash() != hash {
+            return false;
+        }
+        n42_consensus::remember_gov5_native_header(raw);
+        self.remember(hash, header);
+        true
+    }
+
     fn remember(&mut self, hash: B256, header: Profile1Header) {
         if self.admitted.insert(hash, header).is_none() {
             self.order.push_back(hash);
