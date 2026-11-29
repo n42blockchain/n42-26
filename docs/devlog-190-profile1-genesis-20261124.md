@@ -1370,3 +1370,20 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
 - 按 n42-58 要求整理 Profile 1 EIP 矩阵（19 个标准点名 EIP + Osaka/Amsterdam），结果已回报；跨客户端缺口（SLOTNUM、Osaka/Amsterdam 指令与预编译、6110 存款日志、8037 上限）由 gov5 生成共享向量 V11 后再补本端。
 - 新测试 `profile1_chain_spec_carries_no_reth_amsterdam`：创世写 `amsterdamTime: 0`，但 chain spec 中 reth Amsterdam 在任何时间戳都不活跃（Osaka、Prague 活跃），创世头无 BAL 哈希。此前只靠 element-22 解码间接证明。
 - 修正 `eip8282_builder_requests_active` 注释：n42-rs 计划的原生链开关未落地，不是共享规则。
+### 19.10 gov5 V10 跨客户端一致性向量：EIP-7708 转账日志与 EIP-8246 SELFDESTRUCT（2026-11-28）
+
+- **覆盖范围**：gov5 V10（`eip7708_transfer_logs.json`，gov5 test/p1-v10-eip7708 6339fe38，按 main 5ddf409d 生成）在标准 genesis
+  加 `allocAdditions`（V3 测试发送者与 6 个合约）上连续执行 8 个块：普通转账（R1）、零值转账与自转（R5/R1）、带值创建交易的
+  CREATE 背书日志（R4）、CREATE/CREATE2 背书（R4，按执行顺序）、CALL 带值（含交易首条日志、零值、自调用；R1/R2/R5）、
+  SELFDESTRUCT（已存在合约清空/指向自身/零余额、同交易创建后自毁到他人/自身；R3/R4/R6）、回滚帧（整笔回滚与内层回滚；R5）。
+- **实施**：文件逐字节复制到 `crates/n42-node/testdata/profile1/gov5/V10/`（含 gov5 `standard_genesis.json`，本仓此前无一致副本；
+  与 V1 `genesis_8s.json` 仅 hotstuff 时隙字段不同），SHA-256 记在 `gov5/README.md` 并在测试中断言。`profile1_vectors.rs` 新增
+  `v10_genesis_hash_equals_gov5`、`v10_eip7708_transfer_logs_equal_gov5`：按 Profile-1 导入方式执行（`N42EvmConfig` +
+  `BasicBlockExecutor`，A8 奖励为 withdrawals），每块比较 receipts root（`gov5_native_receipts_root`）、QMDB 根
+  （`gov5_block_operations` 应用到 genesis 树）、每笔交易 status / cumulativeGasUsed / 日志（与 gov5 日志及按 EIP-7708 渲染的
+  `expectedTransferLogs` 双向比较），案例 7、8 比较 `postState`（存在性、余额、nonce、是否有代码）。差异逐块逐交易收集后统一断言。
+  `chain()` 拆出 `chain_on(genesis, additions)` 以便换用标准 genesis；合约代码沿用 V5 的 base64→hex 转换。
+- **结果**：genesis 哈希与 genesis QMDB 根一致；8 个块全部一致（receipts root、QMDB 根、状态、累计 gas、日志、postState），
+  无差异，未改执行代码。README 中两处 EIP 文本不明确处（带值创建交易按 CREATE 记 R4 日志；同交易创建账户自毁到自身后保留为
+  仅余额账户、自毁到他人后因为空账户而消失）n42-26（evm2）与 gov5 的解读相同。
+- **状态**：`cargo test -p n42-node --test profile1_vectors` 17 通过；`cargo clippy -p n42-node --all-targets -D warnings` 通过。
