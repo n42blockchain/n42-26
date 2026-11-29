@@ -1,5 +1,6 @@
 pub mod handlers;
 pub mod profile1;
+pub mod stall;
 pub mod topics;
 
 pub use handlers::{
