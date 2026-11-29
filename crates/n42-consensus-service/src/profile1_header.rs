@@ -683,6 +683,12 @@ impl Profile1ImportGate {
         self.grid
     }
 
+    /// The genesis validator set: the set of every epoch on a Profile-1
+    /// chain (AM5, AM40).
+    pub const fn validators(&self) -> &ValidatorSet {
+        &self.validators
+    }
+
     /// The H2-v4 identity the gate checks QCs in.
     pub const fn identity(&self) -> H2V4ChainIdentity {
         self.identity

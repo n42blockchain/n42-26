@@ -16,6 +16,8 @@ Logs are split into separate files by phase for easy maintenance:
 
 | File | Content | Phase |
 |------|---------|-------|
+| [devlog-210-identify-private-20261129](docs/devlog-210-identify-private-20261129.md) | `N42_H2_IDENTIFY_PRIVATE=1`（默认关闭，与 n42-rs 同名）：identify 不宣告监听地址、不缓存对端宣告的地址，mDNS/Kademlia 关闭，identify 不再替换重连的静态地址，静态地址经 `add_peer_address` 成为 request-response 按 peer id 拨号的唯一候选；混合轮次中的 netfault 代理不再被绕过；进程内双 swarm 测试证明只拨静态地址 | Network |
+| [devlog-205-am38-reproposal-recheck-20261129](docs/devlog-205-am38-reproposal-recheck-20261129.md) | AM38 第 6 项澄清（justify 须在构造提案时读取并复核头部 view 约束）：n42-26 无此缺口——leader 只提新块、header view = 构建 view，`handle_payload_build_ready` 发送时按当前 view 与 lock 父块复核、同步读取 lock 作 justify，且未提案时 lock.view < 当前 view；新增迟到 Timeout 重认证父块的竞态测试并做变异验证 | Consensus |
 | [devlog-203-am38-hotstuff2-conformance-20261128](docs/devlog-203-am38-hotstuff2-conformance-20261128.md) | AM38 HotStuff-2 一致性修订（待 owner 裁决，分支未合并）：第 1 项当前 view Timeout、stale NewView、stale Decide 中已验证的 QC 立即采纳为 lock（中途抬锁仍经 `persist_before_commit_vote` 落盘）；第 9 项无 commit 的换 view（TC 等）立即写快照保存 view 与 c，重启后不在持久化 view 及以下提案；第 6 项 Profile 1 投票门执行 `justify.view < header.view <= proposal.view`；取回块携带 QC 的采纳未做 | Consensus |
 | [devlog-202-profile1-b1-ancestry-20261128](docs/devlog-202-profile1-b1-ancestry-20261128.md) | Profile 1 B1 祖先检查只在正面矛盾时拒绝：本地历史缺口（重启后 gate 只有持久化头）返回可重试的 `AncestryUnknown`，不再永久拒绝；启动时 gate seed 头以下 256 个规范祖先（n42-rs F8 第二部分的同形问题） | Consensus |
 | [devlog-201-profile1-header-store-20261128](docs/devlog-201-profile1-header-store-20261128.md) | Profile-1 原生区块头持久化：共识数据目录 `native_headers.store` 追加帧（torn tail 截断、读时校验 keccak），reth 规范链通知写入、注册表 miss 回退到磁盘，重启后可按 range / 头 / 哈希服务旧块；按哈希取块失败后 250 ms 起倍增到 30 s 的退避与 warn 限速（原先约 1000 次/秒重试） | Consensus/Node |

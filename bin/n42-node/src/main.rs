@@ -1432,7 +1432,31 @@ fn n42_listen_ip() -> eyre::Result<std::net::Ipv4Addr> {
         .map_err(|error| eyre::eyre!("invalid N42_LISTEN_IP: {error}"))
 }
 
+/// [`build_epoch_manager_for`] with the membership of a Profile-1 chain
+/// declared fixed (AM5, AM40: every epoch's set is the genesis set).
 fn build_epoch_manager(
+    initial_validator_set: &ValidatorSet,
+    initial_validator_infos: &[ValidatorInfo],
+    epoch_length: u64,
+    max_historical_epochs: usize,
+    recovery_epoch_schedule: Option<&EpochSchedule>,
+    recovered_view: Option<u64>,
+    snapshot_current_epoch: Option<&(u64, Vec<ValidatorInfo>, u32)>,
+) -> eyre::Result<EpochManager> {
+    let mut manager = build_epoch_manager_for(
+        initial_validator_set,
+        initial_validator_infos,
+        epoch_length,
+        max_historical_epochs,
+        recovery_epoch_schedule,
+        recovered_view,
+        snapshot_current_epoch,
+    )?;
+    manager.set_fixed_membership(n42_chainspec::profile1::profile1_config().is_some());
+    Ok(manager)
+}
+
+fn build_epoch_manager_for(
     initial_validator_set: &ValidatorSet,
     initial_validator_infos: &[ValidatorInfo],
     epoch_length: u64,
