@@ -2439,7 +2439,11 @@ fn main() {
                 "N42_GOV5_H2_PARTICIPANT requires N42_GOV5_QMDB_EXECUTION=1 or N42_GOV5_STATE_ROOT_TRUST=1"
             ));
         }
+        // Profile 1 takes its own write-set rules from block zero (A9, D3, D5;
+        // `qmdb_state::gov5_block_operations`) and its genesis carries no
+        // activation key (P2), so the gov5 root-rule key matters only off it.
         if h2_v4_participant
+            && !profile1_node
             && qmdb_execution.is_some()
             && !n42_node::qmdb_state::gov5_unchanged_account_rule_active_from_genesis(
                 &builder.config().chain.genesis,

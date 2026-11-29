@@ -1426,3 +1426,11 @@ rs 根据本节 19.7 的意见把 AM36 补成第 5-9 项。与 PR #58 的差异�
 - **测试改动**：去掉 `v11_genesis_hash_equals_gov5`、`v11_osaka_amsterdam_equal_gov5` 的 `#[ignore]`；删除 `v11_equal_gov5_with_gov5_genesis_tree`
   及 `run_v11` 的"gov5 建树方式"参数；存款布局测试新增断言 `matchesEip == true` 且 n42-26 接受与否等于 gov5。
   `cargo test -p n42-node --test profile1_vectors` 21 通过、0 忽略；clippy `-D warnings` 通过。
+
+## Profile 1 启动警告清理（2026-11-29）
+
+- **问题**：Profile 1 节点启动时打印"genesis does not activate unchangedAccountNoOpTime from block zero…"。该警告针对 gov5 根规则激活键；
+  Profile 1 的写集规则（A9/D3/D5，`qmdb_state::gov5_block_operations` 经 `profile1_write_rules_at`）从 0 号块起生效、不读该键，且 P2 禁止
+  Profile-1 genesis 携带激活字段，所以警告在 Profile 1 上是误报（AM39/AM40 评审时发现，已告知 rs/n42-58，非共识项）。
+- **改动**：`bin/n42-node/src/main.rs` 的警告条件加 `!profile1_node`，非 Profile-1 的 H2-v4 参与者行为不变。
+- **状态**：clippy `-D warnings` 通过。
