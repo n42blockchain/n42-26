@@ -710,6 +710,14 @@ impl RangeCatchup {
     pub fn imported(&mut self, number: u64, hash: B256) {
         if self.active && number > self.head_number {
             self.advance_head(number, Some(hash));
+            // The next block is buffered but waits for a tail anchor: poll
+            // again now rather than after `POLL_INTERVAL`, so the request
+            // for it goes out as soon as the previous answer is used (CU1:
+            // the tail otherwise advanced one block per second).
+            let next = self.head_number.saturating_add(1);
+            if !self.has_ready() && self.buffer.contains_key(&next) {
+                self.kick = true;
+            }
         }
     }
 
@@ -2259,6 +2267,13 @@ mod tests {
             chain: vec![(1, blocks[0].hash)],
         });
         assert!(client.last_tail_anchor_request.is_none(), "answered: next request free");
+
+        // Importing the anchored block leaves block 2 buffered but
+        // unanchored: the client asks to be polled at once for its request.
+        bind(&mut client, &blocks[0], true);
+        client.imported(1, blocks[0].hash);
+        assert_eq!(client.next_deadline(now), Some(now));
+        assert_eq!(client.tail_anchor_request(now), Some((source, 2, blocks[1].hash)));
     }
 
     /// gov5's `commit_qc/1` golden vectors (sync standard 5.2), checked as a
