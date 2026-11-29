@@ -4050,7 +4050,7 @@ fn main() {
                             "durable vote log is ahead of the snapshot; retaining vote floors while waiting for a QC/TC view transition"
                         );
                     }
-                    ConsensusEngine::with_recovered_state_and_vote_log(
+                    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
                         my_index,
                         secret_key,
                         epoch_manager,
@@ -4064,7 +4064,12 @@ fn main() {
                         lvv,
                         lcvv,
                         vote_log.clone(),
-                    )
+                    );
+                    // AM38 item 9: no proposal at or below the persisted
+                    // current view; this node may have proposed there before
+                    // the restart.
+                    engine.set_proposal_floor(snapshot.current_view);
+                    engine
                 } else {
                     if last_voted_view_from_disk != 0 || last_commit_voted_view_from_disk != 0 {
                         return Err(eyre::eyre!(

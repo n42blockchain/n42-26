@@ -144,6 +144,15 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // AM38 item 9: no proposal at or below the persisted current view this
+        // node restarted from. It may have proposed there before the crash;
+        // the view is left by timeout like any view whose leader is silent.
+        if view <= self.proposal_floor {
+            tracing::warn!(target: "n42::cl::proposal", view, floor = self.proposal_floor, %block_hash,
+                "not proposing at or below the persisted restart view (AM38)");
+            return Ok(());
+        }
+
         if self.round_state.phase() != Phase::WaitingForProposal {
             tracing::debug!(target: "n42::cl::proposal", view, phase = ?self.round_state.phase(), "not in proposal phase");
             return Ok(());
@@ -447,6 +456,7 @@ impl ConsensusEngine {
                 view,
                 block_hash: proposal.block_hash,
                 justify_block: proposal.justify_qc.block_hash,
+                justify_view: proposal.justify_qc.view,
             });
             let checked = self.vote_rules.round1_needs_execution()
                 && self.checked_parents.get(&proposal.block_hash).is_some();
@@ -612,6 +622,16 @@ impl ConsensusEngine {
         // signing but before record could let the recovered node re-vote.
         self.round_state.record_vote(view);
         self.vote_log.record_vote(view)?;
+
+        // AM38 item 6: remember the justify view behind this vote for the
+        // outer node's header-view check.
+        if let Some(pending) = self.pending_proposal.as_ref()
+            && pending.view == view
+            && pending.block_hash == block_hash
+        {
+            self.round1_vote_justify_views
+                .insert(view, (block_hash, pending.justify_view));
+        }
 
         let leader = self.leader_index_for_view(view);
         let vote_msg = self.signing_profile.vote_message(view, block_hash);

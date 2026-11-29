@@ -4,6 +4,61 @@ use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
 
 impl ConsensusEngine {
+    /// AM38 item 1: a Decide for a view this node already left still carries
+    /// a CommitQC that may be above the local lock (a node that advanced by
+    /// TC past a view whose commit it missed). Verify it as a current Decide
+    /// and adopt it as highQC/lock when higher. Nothing is committed again,
+    /// the view does not move, and `last_committed_qc` is left alone; an
+    /// unverifiable stale Decide is ignored as before.
+    fn adopt_stale_decide_qc(&mut self, decide: &Decide) {
+        let current_view = self.round_state.current_view();
+        if decide.commit_qc.view <= self.round_state.locked_qc().view {
+            tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
+            return;
+        }
+        match self.verify_stale_decide(decide) {
+            Ok(()) => {
+                tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "adopting the CommitQC of a stale Decide as the lock (AM38)");
+                self.round_state.update_locked_qc(&decide.commit_qc);
+            }
+            Err(error) => {
+                tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, %error, "ignoring stale Decide whose CommitQC does not verify");
+            }
+        }
+    }
+
+    /// The CommitQC checks of [`Self::process_decide`], for a Decide whose
+    /// view this node already left.
+    fn verify_stale_decide(&self, decide: &Decide) -> ConsensusResult<()> {
+        if decide.commit_qc.view != decide.view {
+            return Err(ConsensusError::ViewMismatch {
+                current: decide.view,
+                received: decide.commit_qc.view,
+            });
+        }
+        if decide.commit_qc.block_hash != decide.block_hash {
+            return Err(ConsensusError::BlockHashMismatch {
+                expected: decide.block_hash,
+                got: decide.commit_qc.block_hash,
+            });
+        }
+        let commit_set = self.resolve_qc_validator_set(&decide.commit_qc)?;
+        let quorum_size = commit_set.quorum_size();
+        if decide.commit_qc.signer_count() < quorum_size {
+            return Err(ConsensusError::InsufficientVotes {
+                view: decide.view,
+                have: decide.commit_qc.signer_count(),
+                need: quorum_size,
+            });
+        }
+        super::quorum::verify_commit_qc_with_profile(
+            &decide.commit_qc,
+            commit_set,
+            &decide.validator_changes_hash,
+            self.signing_profile,
+        )
+    }
+
     /// Processes a Decide message from the leader.
     ///
     /// Verifies the CommitQC and advances the follower to the next view.
@@ -13,7 +68,7 @@ impl ConsensusEngine {
         let current_view = self.round_state.current_view();
 
         if decide.view < current_view {
-            tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
+            self.adopt_stale_decide_qc(&decide);
             return Ok(());
         }
 

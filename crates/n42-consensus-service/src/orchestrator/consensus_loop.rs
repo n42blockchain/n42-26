@@ -167,7 +167,7 @@ impl ConsensusService {
         // view, so holding it back means this node does not vote in the view.
         if let EngineOutput::SendToValidator(_, ConsensusMessage::Vote(vote))
         | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(vote)) = &output
-            && !self.profile1_vote_allowed(vote.block_hash)
+            && !self.profile1_vote_allowed(vote.block_hash, vote.view)
         {
             return;
         }
@@ -1662,6 +1662,7 @@ impl ConsensusService {
             .store(0, std::sync::atomic::Ordering::SeqCst);
 
         info!(target: "n42::cl::consensus_loop", new_view, "view changed");
+        self.persist_view_change();
         // Under the gov5 profiles a lagging execution head is recovered by the
         // hash-bound block pull; re-arm it while the lag persists.
         self.rearm_gov5_execution_pull();

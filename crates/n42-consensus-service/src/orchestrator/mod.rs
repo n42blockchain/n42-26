@@ -1421,6 +1421,10 @@ pub struct ConsensusService {
     /// returns useful data or all recipients finish.
     sync_requested_peers: HashSet<PeerId>,
     state_file: Option<PathBuf>,
+    /// AM38 item 9: the current view of the last snapshot written to
+    /// `state_file`. A view change above it writes a new snapshot, so the
+    /// current view and `c` survive a crash during a run of timeouts.
+    persisted_view: std::sync::atomic::AtomicU64,
     validator_set_for_sync: Option<ValidatorSet>,
     /// View at which a validator_changes block was applied during sync.
     /// Guards the epoch-advance check in the sync loop: we only fire advance_epoch
@@ -2085,15 +2089,28 @@ impl ConsensusService {
             .is_ok()
     }
 
-    /// Profile 1, B4 vote half: whether this node may send its Round-1 vote
-    /// for `hash` now. `true` on every other chain.
-    pub(super) fn profile1_vote_allowed(&mut self, hash: B256) -> bool {
+    /// Profile 1, B4 vote half and AM38 item 6: whether this node may send
+    /// its Round-1 vote for `hash` in `view` now. `true` on every other chain.
+    pub(super) fn profile1_vote_allowed(&mut self, hash: B256, view: u64) -> bool {
+        // AM38 item 6: the justify view of the proposal the engine voted on.
+        let justify_view = self.engine.round1_vote_justify_view(view, &hash);
         let Some(gate) = self.profile1.as_mut() else {
             return true;
         };
         // The leader's vote on its own block: admit the header it sealed.
         gate.admit_own_sealed(hash);
-        gate.check_vote(&hash)
+        if let Err(refusal) = gate.check_vote(&hash) {
+            crate::profile1_header::log_profile1_refusal(hash, "round1_vote", &refusal);
+            return false;
+        }
+        // Every Profile-1 Round-1 vote is execution-gated and so comes from a
+        // pending proposal whose justify view the engine recorded; a vote
+        // without one cannot be judged and abstains.
+        let Some(justify_view) = justify_view else {
+            warn!(target: "n42::interop::h2v4", view, %hash, "Round-1 vote withheld: the proposal's justify view is not known (AM38)");
+            return false;
+        };
+        gate.check_vote_view(&hash, view, justify_view)
             .map_err(|refusal| {
                 crate::profile1_header::log_profile1_refusal(hash, "round1_vote", &refusal)
             })
@@ -2162,6 +2179,10 @@ impl ConsensusService {
         // than the immutable view committed into that block's header. The
         // authenticated hash already binds the complete header/body; only a
         // header claiming a view newer than its certificate is impossible.
+        // This is the upper half of AM38 item 6 (`header.view <= proposal
+        // view`); the lower half (`justify.view < header.view`) needs the
+        // proposal's justify and is checked when the Round-1 vote leaves
+        // (`profile1_vote_allowed`).
         // Zero remains the internal transitively-authenticated parent sentinel.
         if bound_view != 0 && header_view > bound_view {
             counter!("n42_h2_v4_blocks_rejected_total", "reason" => "consensus_header_view")
@@ -3717,6 +3738,7 @@ impl ConsensusService {
             sync_request_range: None,
             sync_requested_peers: HashSet::new(),
             state_file: None,
+            persisted_view: std::sync::atomic::AtomicU64::new(0),
             validator_set_for_sync: None,
             epoch_sync_staged_view: None,
             mobile_packet_tx: None,
@@ -4004,6 +4026,7 @@ impl ConsensusService {
             sync_request_range: None,
             sync_requested_peers: HashSet::new(),
             state_file: None,
+            persisted_view: std::sync::atomic::AtomicU64::new(0),
             validator_set_for_sync: None,
             epoch_sync_staged_view: None,
             mobile_packet_tx: None,
@@ -7351,6 +7374,98 @@ mod tests {
         let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
         orch.handle_engine_output(EngineOutput::ViewChanged { new_view: 5 })
             .await;
+    }
+
+    /// AM38 item 9: a view change by TC writes the current view and `c` to
+    /// the snapshot right away (not only at the next commit), and a node
+    /// restored from it refuses to propose at or below that view.
+    #[tokio::test]
+    async fn am38_view_change_by_tc_persists_view_and_c_for_restart() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus_state.json");
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+            .with_state_persistence(path.clone());
+
+        // Single validator: its own timeout is a quorum, the TC moves it on.
+        orch.engine.on_timeout().unwrap();
+        orch.engine.on_timeout().unwrap();
+        let view = orch.engine.current_view();
+        assert_eq!(view, 3);
+        assert_eq!(orch.engine.consecutive_timeouts(), 2);
+        assert!(
+            crate::persistence::load_consensus_state(&path)
+                .unwrap()
+                .is_none()
+        );
+
+        orch.handle_engine_output(EngineOutput::ViewChanged { new_view: view })
+            .await;
+        let snapshot = crate::persistence::load_consensus_state(&path)
+            .unwrap()
+            .expect("the view change wrote a snapshot");
+        assert_eq!(snapshot.current_view, 3);
+        assert_eq!(snapshot.consecutive_timeouts, 2);
+
+        // Restart from it: same view and `c`, and no proposal in that view.
+        let sk = test_key(0x11);
+        let validator_set = ValidatorSet::new(
+            &[ValidatorInfo {
+                address: Address::with_last_byte(1),
+                bls_public_key: sk.public_key(),
+                p2p_peer_id: None,
+            }],
+            0,
+        );
+        let (output_tx, mut restarted_rx) = mpsc::channel(64);
+        let mut restarted = ConsensusEngine::with_recovered_state(
+            0,
+            sk,
+            EpochManager::new(validator_set),
+            60_000,
+            120_000,
+            output_tx,
+            snapshot.current_view,
+            snapshot.locked_qc,
+            snapshot.last_committed_qc,
+            snapshot.consecutive_timeouts,
+            snapshot.last_voted_view,
+        );
+        restarted.set_proposal_floor(snapshot.current_view);
+        assert_eq!(restarted.current_view(), 3);
+        assert_eq!(restarted.consecutive_timeouts(), 2);
+        restarted
+            .process_event(n42_consensus::ConsensusEvent::BlockReady(
+                B256::repeat_byte(0xA3),
+                None,
+            ))
+            .unwrap();
+        let outputs: Vec<_> = std::iter::from_fn(|| restarted_rx.try_recv().ok()).collect();
+        assert!(
+            !outputs.iter().any(|output| matches!(
+                output,
+                EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_))
+            )),
+            "{outputs:?}"
+        );
+        // The next view is above the floor: the TC that leaves view 3 lets
+        // it propose in view 4.
+        restarted.on_timeout().unwrap();
+        assert_eq!(restarted.current_view(), 4);
+        while restarted_rx.try_recv().is_ok() {}
+        restarted
+            .process_event(n42_consensus::ConsensusEvent::BlockReady(
+                B256::repeat_byte(0xA4),
+                None,
+            ))
+            .unwrap();
+        let outputs: Vec<_> = std::iter::from_fn(|| restarted_rx.try_recv().ok()).collect();
+        assert!(outputs.iter().any(|output| matches!(
+            output,
+            EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(p)) if p.view == 4
+        )));
     }
 
     #[test]
