@@ -1471,3 +1471,8 @@ CU1 基线腿（77423f2 + B4 修复）：主体 1..10656 用 129.4 s（82.4 blk/
   epoch 过渡不再发生在追块中：批量路径（`range_import.rs` 逐块簿记）复制了 `finish_h2_v4_catchup_block` 的步骤却漏了
   `advance_epochs_for_committed_view`，引擎停在 epoch 0，直到 live 后 view 10875 才过渡，第一票 +18.4 s、13 条
   "not in history" 警告。16ccb4b 的 712 s 尾部恰好走串行路径，所以当时过渡正常。修复：批量路径 `advancing` 分支同样调用。
+- 按 n42-58 要求收敛为一处簿记：`finish_h2_v4_catchup_block(.., advancing)` 由串行路径（FCU 后、persisted 跳过 FCU、
+  执行头以下的重放）与批量 range 路径共同调用；推进执行头的步骤（含 epoch 推进）移入 `advance_catchup_head`。
+  新测试 `serial_catchup_import_crosses_epoch_boundaries`、`batched_range_import_crosses_epoch_boundaries`：
+  10-view epoch 下导入 view 1..=25，断言 view 不动、epoch=2、view 21..=30 全部精确解析验证者集合（即不会走
+  "not in history" 回退）。去掉 epoch 推进后两个测试均失败。409 项通过，clippy 无警告。

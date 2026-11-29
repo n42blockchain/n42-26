@@ -23,7 +23,6 @@
 //! Only verified senders are cached; a block with a bad signature meets the
 //! engine's own verification and is refused as before.
 
-use super::BlockDataBroadcast;
 use super::ConsensusService;
 use crate::el::ExecutionPath;
 use crate::range_catchup::{Deactivation, ReadyBlock};
@@ -825,39 +824,18 @@ impl ConsensusService {
                 self.persisted_canonical_suffix.remove(&hash);
                 info!(target: "n42::interop::h2v4", block_hash = %hash, block_number = number, view, "authenticated Gov5 catch-up block is already reth's persisted canonical block; skipping its FCU");
             }
-            if advancing[index] {
-                self.last_committed_timestamp = self.last_committed_timestamp.max(timestamp);
-                self.advance_execution_validated_head(view, hash, "authenticated Gov5 catch-up");
-                self.head_block_number = self.head_block_number.max(number);
-                self.mark_catchup_commits_finalized(hash);
-                self.prune_executed_h2_v4_catchup_history();
-                crate::qualification_abort_at("execution_validated");
-                let imported = BlockDataBroadcast {
-                    block_hash: hash,
-                    view,
-                    payload_json: Vec::new(),
-                    timestamp,
-                    execution_output: None,
-                    leader_ready_unix_ms: 0,
-                    native_header_rlp: None,
-                };
-                self.complete_deferred_finalization(&imported).await;
-                // As `finish_h2_v4_catchup_block`: an import does not move the
-                // view, so cross epoch boundaries here (CU1 cu2: a range-imported
-                // tail left the engine in epoch 0 until the first live view).
-                if let Err(error) = self.engine.advance_epochs_for_committed_view(view) {
-                    error!(target: "n42::interop::h2v4", block_hash = %hash, view, %error, "could not advance epochs for a range-imported block");
-                }
-            }
-            if let Err(error) =
-                self.engine
-                    .process_event(n42_consensus::ConsensusEvent::BlockImportedWithParent {
-                        block_hash: hash,
-                        parent_hash: parent,
-                    })
-            {
-                error!(target: "n42::interop::h2v4", block_hash = %hash, view, %error, "could not release execution-gated vote for Gov5 catch-up block");
-            }
+            // The same per-block bookkeeping as the serial path, in one place
+            // so the two cannot drift (CU1 cu2: this copy lacked the epoch
+            // advance).
+            self.finish_h2_v4_catchup_block(
+                hash,
+                number,
+                timestamp,
+                parent,
+                view,
+                advancing[index],
+            )
+            .await;
             let loose_only = blocks[index].loose_only;
             self.range_block_imported(number, hash, loose_only);
         }
