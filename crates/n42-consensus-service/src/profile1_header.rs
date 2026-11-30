@@ -214,6 +214,15 @@ pub enum Profile1HeaderInvalid {
         justify_view: u64,
         proposal_view: u64,
     },
+    #[error(
+        "profile 1 (AM38 item 6, leader match): header view {header_view} was sealed by leader {header_leader}, proposal view {proposal_view} is led by {proposal_leader}"
+    )]
+    HeaderLeader {
+        header_view: u64,
+        header_leader: u32,
+        proposal_view: u64,
+        proposal_leader: u32,
+    },
 }
 
 /// What a valid header says.
@@ -253,6 +262,32 @@ pub fn check_profile1_header_view_bound(
             header_view,
             justify_view,
             proposal_view,
+        });
+    }
+    Ok(())
+}
+
+/// AM38 item 6 (2026-11-29 clarification), leader match: a proposal in
+/// `proposal_view` may carry only a block its own proposer built and sealed,
+/// `leader(header.view) == leader(proposal.view)`. B2 binds the seal to
+/// `leader(header.view)` and the engine binds the proposal signature to
+/// `leader(proposal.view)`; this ties the two together. A leader re-proposing
+/// its own block later in its tenure (`header.view < proposal.view`, same
+/// leader) passes. `validators` must not be zero.
+pub fn check_profile1_header_leader(
+    header_view: u64,
+    proposal_view: u64,
+    validators: u64,
+    tenure: u64,
+) -> Result<(), Profile1HeaderInvalid> {
+    let header_leader = leader_index(header_view, validators, tenure);
+    let proposal_leader = leader_index(proposal_view, validators, tenure);
+    if header_leader != proposal_leader {
+        return Err(Profile1HeaderInvalid::HeaderLeader {
+            header_view,
+            header_leader,
+            proposal_view,
+            proposal_leader,
         });
     }
     Ok(())
@@ -493,6 +528,7 @@ impl Profile1HeaderInvalid {
             Self::GasLimit { .. } => "A23",
             Self::Parent(_) => "parent",
             Self::HeaderViewBound { .. } => "AM38",
+            Self::HeaderLeader { .. } => "AM38-leader",
         }
     }
 }
@@ -536,7 +572,10 @@ impl Profile1Refusal {
         match self {
             // AM38 item 6 judges one proposal of the block, not the block: a
             // later proposal on another justify may pass.
-            Self::Invalid(Profile1HeaderInvalid::HeaderViewBound { .. }) => false,
+            Self::Invalid(
+                Profile1HeaderInvalid::HeaderViewBound { .. }
+                | Profile1HeaderInvalid::HeaderLeader { .. },
+            ) => false,
             Self::Invalid(_) | Self::Layout(_) => true,
             _ => false,
         }
@@ -879,7 +918,8 @@ impl Profile1ImportGate {
 
     /// AM38 item 6 for an admitted block proposed in `proposal_view` on a
     /// justify QC of `justify_view`: the Round-1 vote needs
-    /// `justify_view < header view <= proposal_view`.
+    /// `justify_view < header view <= proposal_view` and
+    /// `leader(header view) == leader(proposal_view)`.
     pub fn check_vote_view(
         &self,
         hash: &B256,
@@ -891,8 +931,14 @@ impl Profile1ImportGate {
             .get(hash)
             .ok_or(Profile1Refusal::HeaderUnknown(*hash))?;
         let header_view = profile1_header_view(header)?;
-        check_profile1_header_view_bound(header_view, justify_view, proposal_view)
-            .map_err(Profile1Refusal::Invalid)
+        check_profile1_header_view_bound(header_view, justify_view, proposal_view)?;
+        check_profile1_header_leader(
+            header_view,
+            proposal_view,
+            u64::from(self.validators.len()),
+            self.schedule.tenure,
+        )?;
+        Ok(())
     }
 }
 
@@ -1268,11 +1314,12 @@ mod tests {
 
         // Proposed in its own view on the parent's QC.
         assert_eq!(gate.check_vote_view(&hash, h, parent), Ok(()));
-        // Re-proposed three views later, old header kept, same justify.
-        assert_eq!(gate.check_vote_view(&hash, h + 3, parent), Ok(()));
+        // Re-proposed by the same leader four views later (n = 4, tenure 1),
+        // old header kept, same justify.
+        assert_eq!(gate.check_vote_view(&hash, h + 4, parent), Ok(()));
         // header.view <= justify.view.
         for justify in [h, h + 1] {
-            let refusal = gate.check_vote_view(&hash, h + 3, justify).unwrap_err();
+            let refusal = gate.check_vote_view(&hash, h + 4, justify).unwrap_err();
             assert_eq!(refusal.rule(), "AM38", "{refusal}");
             assert!(matches!(
                 refusal,
@@ -1296,6 +1343,63 @@ mod tests {
         assert_eq!(check_profile1_header_view_bound(5, 4, 9), Ok(()));
         assert!(check_profile1_header_view_bound(4, 4, 9).is_err());
         assert!(check_profile1_header_view_bound(6, 4, 5).is_err());
+    }
+
+    /// AM38 item 6 leader match at the Round-1 vote: the block in a proposal
+    /// was sealed by the proposal's own leader.
+    #[test]
+    fn am38_header_leader_matches_the_proposal_leader() {
+        let f = Fixture::load();
+        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let mut gate = Profile1ImportGate::new(&config, f.genesis.clone()).unwrap();
+        gate.admit(f.block1.clone()).unwrap();
+        let hash = gate.admit(f.block2.clone()).unwrap();
+        let h = profile1_header_view(&f.block2).unwrap();
+        let parent = profile1_header_view(&f.block1).unwrap();
+        assert_eq!(gate.schedule.tenure, 1);
+        assert_eq!(gate.validators.len(), 4);
+
+        // header.view == proposal.view: its own leader.
+        assert_eq!(gate.check_vote_view(&hash, h, parent), Ok(()));
+        // Another leader's block (tenure 1: view h + 1 is led by the next
+        // validator), inside the header-view range: refused.
+        for proposal_view in [h + 1, h + 2, h + 3] {
+            let refusal = gate
+                .check_vote_view(&hash, proposal_view, parent)
+                .unwrap_err();
+            assert_eq!(refusal.rule(), "AM38-leader", "{refusal}");
+            assert!(matches!(
+                refusal,
+                Profile1Refusal::Invalid(Profile1HeaderInvalid::HeaderLeader {
+                    header_leader: 2,
+                    ..
+                })
+            ));
+            assert!(
+                !refusal.is_permanent(),
+                "judges the proposal, not the block"
+            );
+        }
+
+        // leaderTenure 4: one leader holds views 0-3, the next 4-7. The
+        // block was admitted under the genesis schedule; the vote rule then
+        // reads the gate's tenure.
+        gate.schedule.tenure = 4;
+        assert!(h < 4 && parent < h);
+        // Re-proposed by the same leader later in its tenure.
+        assert_eq!(gate.check_vote_view(&hash, 3, parent), Ok(()));
+        assert_eq!(gate.check_vote_view(&hash, h, parent), Ok(()));
+        // The next tenure's leader carrying it: refused.
+        let refusal = gate.check_vote_view(&hash, 4, parent).unwrap_err();
+        assert_eq!(refusal.rule(), "AM38-leader", "{refusal}");
+
+        // The pure rule.
+        assert_eq!(check_profile1_header_leader(5, 5, 4, 1), Ok(()));
+        assert!(check_profile1_header_leader(5, 6, 4, 1).is_err());
+        assert_eq!(check_profile1_header_leader(8, 11, 4, 4), Ok(()));
+        assert_eq!(check_profile1_header_leader(9, 9, 4, 4), Ok(()));
+        assert!(check_profile1_header_leader(11, 12, 4, 4).is_err());
+        assert!(check_profile1_header_leader(3, 4, 4, 4).is_err());
     }
 
     /// A leader's own block reaches its gate through no import path. Its
