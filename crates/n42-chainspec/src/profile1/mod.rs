@@ -197,6 +197,10 @@ pub const PROFILE1_FORBIDDEN_ENV: &[&str] = &[
     // A13/AM19: the Round-1 vote waits for the own import; a vote released
     // on cached data is not allowed.
     "N42_COLOCATED_VOTE",
+    // A13/AM19/AM41: a follower loads the leader's execution output
+    // instead of executing the block, so its vote would not attest its own
+    // execution (N2, v1.3.1 audit).
+    "N42_SHARED_EXECUTION",
     // A10: a header carries its parent's result, so the import commits the
     // QMDB operations under the root they give and compares the carried
     // fields; neither switch has a deferred variant.

@@ -262,6 +262,16 @@ fn forbidden_environment_names() {
     assert!(!found.iter().any(|name| name == "N42_DATA_DIR" || name == "N42_VALIDATOR_KEY"));
 }
 
+/// N2 (v1.3.1 audit): shared execution makes a follower load the leader's
+/// execution output instead of executing the block before it votes.
+#[test]
+fn shared_execution_is_forbidden() {
+    assert_eq!(
+        profile1_forbidden_env(["N42_SHARED_EXECUTION"]),
+        vec!["N42_SHARED_EXECUTION".to_owned()]
+    );
+}
+
 #[test]
 fn v1_headers_hash_seal_hash_and_seal() {
     let vector = v1();
