@@ -171,6 +171,12 @@ impl ConsensusService {
         {
             return;
         }
+        // N5: a NewView leaves only once the view it announces is persisted.
+        if let EngineOutput::BroadcastMessage(ConsensusMessage::NewView(new_view)) = &output
+            && self.withhold_unpersisted_new_view(new_view.view)
+        {
+            return;
+        }
         match output {
             EngineOutput::BroadcastMessage(msg) => {
                 if self.h2_v4_identity.is_some() {

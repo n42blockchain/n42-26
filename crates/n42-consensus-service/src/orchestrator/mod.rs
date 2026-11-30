@@ -6875,6 +6875,45 @@ mod tests {
         assert!(!orch.h2_v4_block_views.contains_key(&block_hash));
     }
 
+    /// N5: a NewView leaves only after the view it announces is persisted.
+    #[tokio::test]
+    async fn n5_a_new_view_is_withheld_until_its_view_is_persisted() {
+        let locked_parent = B256::repeat_byte(0xA1);
+        let (engine, output_rx) = make_test_engine_locked_on(locked_parent);
+        let network = Arc::new(MockConsensusNetwork::default());
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let mut orch = ConsensusService::new(engine, network.clone(), net_event_rx, output_rx)
+            .with_state_persistence(blocker.join("consensus_state.json"));
+        let view = orch.engine.current_view();
+        let new_view = |view: u64| {
+            EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
+                n42_primitives::consensus::NewView {
+                    view,
+                    timeout_cert: n42_primitives::consensus::TimeoutCertificate {
+                        view: view - 1,
+                        high_qc: QuorumCertificate::genesis(),
+                        aggregate_signature: test_key(0x21).sign(b"tc"),
+                        signers: QuorumCertificate::genesis().signers,
+                    },
+                    leader: 0,
+                    signature: test_key(0x21).sign(b"new view"),
+                },
+            ))
+        };
+        orch.handle_engine_output(new_view(view)).await;
+        assert!(
+            network.broadcasts().is_empty(),
+            "the persist failed: withheld"
+        );
+
+        std::fs::remove_file(&blocker).unwrap();
+        orch.handle_engine_output(new_view(view)).await;
+        assert_eq!(network.broadcasts().len(), 1, "persisted on retry: sent");
+    }
+
     #[tokio::test]
     async fn test_timeout_rebroadcast_directly_reaches_reconnected_validators() {
         let (engine, output_rx) = make_test_engine_with_validator_count(3, 0);
