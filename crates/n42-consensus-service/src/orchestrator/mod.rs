@@ -1570,10 +1570,11 @@ pub struct ConsensusService {
     timeout_view_diags: BTreeMap<u64, TimeoutViewDiag>,
     /// Last committed parent for which commit->build_start has already been recorded.
     commit_to_build_recorded_parent: Option<B256>,
-    /// Highest block number for which eager import received a deterministic
-    /// `new_payload(Valid)` verdict. Non-Valid attempts never advance it, so an
-    /// out-of-order child cannot suppress the missing parents needed for catch-up.
-    eager_import_block_guard: Arc<std::sync::atomic::AtomicU64>,
+    /// Block hashes for which eager import received a deterministic
+    /// `new_payload(Valid)` verdict. Non-Valid attempts are never recorded, so
+    /// an out-of-order child cannot suppress the missing parents needed for
+    /// catch-up, and a validated block never hides its fork sibling.
+    eager_import_block_guard: Arc<execution_bridge::EagerImportGuard>,
     /// Hashes whose follower eager import is still executing. The
     /// execution-ready deadline must not start a second import of a block
     /// that is already being executed: both would run the same block at once.
@@ -3862,7 +3863,7 @@ impl ConsensusService {
             last_commit_hash: None,
             timeout_view_diags: BTreeMap::new(),
             commit_to_build_recorded_parent: None,
-            eager_import_block_guard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            eager_import_block_guard: Arc::default(),
             eager_imports_in_flight: Arc::default(),
             rejected_block_data: Arc::default(),
             block_journal: None,
@@ -4157,7 +4158,7 @@ impl ConsensusService {
             last_commit_hash: None,
             timeout_view_diags: BTreeMap::new(),
             commit_to_build_recorded_parent: None,
-            eager_import_block_guard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            eager_import_block_guard: Arc::default(),
             eager_imports_in_flight: Arc::default(),
             rejected_block_data: Arc::default(),
             block_journal: None,
@@ -8380,6 +8381,67 @@ mod tests {
         assert!(orch.async_commit_states.values().all(|state| {
             state.block_hash != block_hash || state.stage == AsyncCommitStage::Finalized
         }));
+    }
+
+    /// mxc3 J-n26: the timed-out view's block (A, height 85) reaches the
+    /// follower after the TC and is validated; the next view's proposal (B)
+    /// is a fork sibling at the same height. B must still go to the
+    /// execution layer, report its eager completion (which releases an H2
+    /// commit vote) and finalize when committed.
+    #[tokio::test]
+    async fn a_late_block_does_not_hide_the_re_proposal_at_its_height() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mock_el = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.el = Some(mock_el.clone());
+        orch.async_finalize_fcu = false;
+        let parent = B256::repeat_byte(0x71);
+        let late = B256::repeat_byte(0x4b);
+        let re_proposal = B256::repeat_byte(0xac);
+
+        async fn next_eager_done(orch: &mut ConsensusService) -> B256 {
+            tokio::time::timeout(Duration::from_secs(5), orch.eager_import_done_rx.recv())
+                .await
+                .expect("eager import completes")
+                .expect("eager import channel open")
+                .0
+        }
+
+        orch.handle_block_data(test_block_data_at_number(parent, late, 91, 85))
+            .await;
+        assert_eq!(next_eager_done(&mut orch).await, late);
+
+        orch.handle_block_data(test_block_data_at_number(parent, re_proposal, 92, 85))
+            .await;
+        assert_eq!(next_eager_done(&mut orch).await, re_proposal);
+        assert_eq!(mock_el.new_payload_hashes(), vec![late, re_proposal]);
+
+        orch.handle_block_committed(92, re_proposal, test_commit_qc(92, re_proposal), None)
+            .await;
+        orch.handle_eager_import_done(re_proposal, 1, parent, 85, false, None)
+            .await;
+        assert_eq!(mock_el.fcu_heads(), vec![re_proposal]);
+        assert_eq!(
+            orch.async_commit_states.get(&92).map(|state| state.stage),
+            Some(AsyncCommitStage::Finalized)
+        );
+
+        // The same block delivered again is not executed a second time.
+        orch.pending_block_data.remove(&late);
+        orch.handle_block_data(test_block_data_at_number(parent, late, 91, 85))
+            .await;
+        tokio::task::yield_now().await;
+        let late_imports = mock_el
+            .new_payload_hashes()
+            .into_iter()
+            .filter(|hash| *hash == late)
+            .count();
+        assert_eq!(late_imports, 1);
     }
 
     fn own_block_report(kind: ReadyKind, view: u64) -> PayloadBuildReady {

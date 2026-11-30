@@ -1377,6 +1377,47 @@ impl ConsensusService {
 
     /// Enqueues a block for background import. If no import is in flight, spawns immediately.
     /// Otherwise queues for sequential processing (parent must be imported before child).
+    /// A leader's build forkchoice update returned no payload id. Its parent
+    /// is the LockedQC block, which reth may never have received (an eager
+    /// import that was skipped or lost). If this node retains the block's
+    /// data and no eager import of it is running, import it in the
+    /// background; the import's completion re-arms the leader build. Returns
+    /// whether an import was started or queued.
+    pub(super) fn reimport_build_parent(&mut self, parent: B256) -> bool {
+        let in_flight = self
+            .eager_imports_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&parent);
+        if in_flight {
+            return false;
+        }
+        let Some(data) = self.pending_block_data.get(&parent).cloned().or_else(|| {
+            self.committed_blocks
+                .iter()
+                .rev()
+                .find(|block| block.block_hash == parent)
+                .and_then(|block| block.block_data.clone())
+        }) else {
+            return false;
+        };
+        let locked = self.engine.locked_qc();
+        let view = if locked.block_hash == parent {
+            locked.view
+        } else {
+            self.engine.current_view()
+        };
+        counter!("n42_build_parent_reimport_total").increment(1);
+        warn!(
+            target: "n42::cl::consensus_loop",
+            view,
+            %parent,
+            "build parent unknown to the execution layer; importing its retained data"
+        );
+        self.enqueue_bg_import(data, parent, view);
+        true
+    }
+
     fn enqueue_bg_import(&mut self, data: super::SharedBlockData, block_hash: B256, view: u64) {
         if self
             .bad_blocks
@@ -1655,11 +1696,10 @@ impl ConsensusService {
         // still be guarded even after a view change. The guard naturally expires when
         // head_block_hash changes (a new block is imported/committed).
 
-        // Reset eager import block guard on view change: the previous view's proposal
-        // was not committed, so the new leader may propose a different block at the
-        // same height. The guard must allow reimporting the same block number.
-        self.eager_import_block_guard
-            .store(0, std::sync::atomic::Ordering::SeqCst);
+        // The eager import guard is keyed by block hash, so it needs no reset
+        // here: a new leader's block at an already validated height is a
+        // different hash and is imported. A height watermark reset at this
+        // point raced a late block of the timed-out view (mxc3 J-n26).
 
         info!(target: "n42::cl::consensus_loop", new_view, "view changed");
         self.persist_view_change();
