@@ -1386,6 +1386,20 @@ fn resolve_follower_mode(
     Ok(true)
 }
 
+/// A node with no validator key falls back to a random BLS key, which is in
+/// no validator set. On Profile 1 that silently turns a mis-configured
+/// validator into a non-voting node and shrinks the live quorum margin, so
+/// only the keyless roles (follower, observer) may start without a key there.
+fn ensure_random_key_allowed(profile1: bool, observer: bool) -> eyre::Result<()> {
+    if profile1 && !observer {
+        return Err(eyre::eyre!(
+            "no validator key configured on a Profile-1 genesis: set N42_VALIDATOR_KEY=@<file> or \
+             N42_KEYSTORE_PATH (with N42_KEYSTORE_PASSWORD), or N42_FOLLOWER_MODE=1 for a non-voting node"
+        ));
+    }
+    Ok(())
+}
+
 /// Profile 1 (agreed with n42-rs): a validator on a multi-validator
 /// Profile-1 genesis without any `p2p_peer_id` binding trusts BLS-signed
 /// H2-v4 messages instead of transport ids, as the follower does. Mixed
@@ -2188,6 +2202,12 @@ fn main() {
                 std::process::exit(1);
             })
         } else {
+            if let Err(error) =
+                ensure_random_key_allowed(profile1.is_some(), env_bool("N42_OBSERVER_MODE"))
+            {
+                eprintln!("ERROR: {error}");
+                std::process::exit(1);
+            }
             warn!(target: "n42::cli", "No validator key configured, generating random key (dev mode)");
             BlsSecretKey::random().unwrap_or_else(|error| {
                 eprintln!("ERROR: Failed to generate random BLS key: {error}");
@@ -5253,6 +5273,22 @@ mod observer_identity_tests {
         assert!(refused(false, false, false).contains("Profile-1 entry form"));
         assert!(refused(true, true, false).contains("N42_OBSERVER_MODE"));
         assert!(refused(true, false, true).contains("no validator key"));
+    }
+
+    #[test]
+    fn a_profile1_validator_without_a_key_is_refused() {
+        let error = ensure_random_key_allowed(true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no validator key configured on a Profile-1 genesis"),
+            "{error}"
+        );
+        assert!(error.contains("N42_FOLLOWER_MODE=1"), "{error}");
+        // Keyless roles and legacy (dev) geneses keep the random key.
+        assert!(ensure_random_key_allowed(true, true).is_ok());
+        assert!(ensure_random_key_allowed(false, false).is_ok());
+        assert!(ensure_random_key_allowed(false, true).is_ok());
     }
 
     #[test]

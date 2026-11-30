@@ -89,9 +89,20 @@ Seen in every run, including the main binary (ef7b0fc): reth logs 5× `ERROR ...
 - [x] `@file` for `N42_KEYSTORE_PASSWORD`
 - [x] WARN for inline env secrets
 - [x] Unit tests, clippy, single-node run
-- [ ] PR merge (owner's go)
+- [x] Profile-1 validator without a key refused (see below)
+- [x] PR merge (owner's go)
+
+## Addendum: no random-key fallback on Profile 1
+
+With no key configured, the node used to fall back to a random BLS key, logging only a "dev mode" WARN.
+
+- On Profile 1 that key is in no validator set, so a mis-configured validator started as a non-voting joiner. The live quorum margin shrank, and nothing failed.
+- `ensure_random_key_allowed(profile1, observer)` now refuses that case: exit 1 with `no validator key configured on a Profile-1 genesis: set N42_VALIDATOR_KEY=@<file> or N42_KEYSTORE_PATH (...), or N42_FOLLOWER_MODE=1 for a non-voting node`.
+- Followers (their own branch, before the fallback), observers and legacy (dev) geneses keep the random key.
+- Unit test: `a_profile1_validator_without_a_key_is_refused`.
+- Run on the P1 genesis of the QMDB A/B check: with no key, exit 1 with that message; with `N42_FOLLOWER_MODE=1`, the node started as a follower and exited 2 s after SIGTERM.
+- The rule came from n42-58's cutover review. The owner approved it inside #89.
 
 ## Follow-up
 
-- Refuse the random-key fallback on Profile 1 validators (not in this change).
 - A key tool (generate a BLS key, write a 0600 hex file or a keystore) could replace the hand-made files.
