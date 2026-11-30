@@ -70,6 +70,9 @@ impl ConsensusEngine {
             .signing_profile
             .verify_single(pk, &msg, &timeout.signature)
         {
+            // N7: the high QC is self-authenticating; adopt it even though
+            // the sender's signature fails.
+            self.adopt_qc_if_higher(&timeout.high_qc, false);
             return Err(ConsensusError::InvalidSignature {
                 view: timeout.view,
                 validator_index: timeout.sender,
@@ -303,6 +306,8 @@ impl ConsensusEngine {
         }
 
         if timeout.view < view {
+            // AM38 item 1 (N3): a late Timeout's high QC may be above the lock.
+            self.adopt_qc_if_higher(&timeout.high_qc, false);
             return Ok(());
         }
 
@@ -324,6 +329,9 @@ impl ConsensusEngine {
             .signing_profile
             .verify_single(pk, &msg, &timeout.signature)
         {
+            // N7: the high QC is self-authenticating; adopt it even though
+            // the sender's signature fails.
+            self.adopt_qc_if_higher(&timeout.high_qc, false);
             return Err(ConsensusError::InvalidSignature {
                 view,
                 validator_index: timeout.sender,

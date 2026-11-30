@@ -1057,6 +1057,70 @@ impl ConsensusEngine {
         self.round_state.locked_qc()
     }
 
+    /// AM38 item 1 (N3/N7): adopts the QCs a late message carries. A
+    /// message of a view this node already left is not processed, but its
+    /// QC is self-authenticating and may be above the lock: a late
+    /// Timeout's high QC, a late PrepareQC, and a late Proposal's justify
+    /// and piggybacked PrepareQC. A late Decide and a late NewView adopt
+    /// theirs in `process_decide` and `process_new_view`.
+    pub(super) fn adopt_late_qcs(&mut self, msg: &ConsensusMessage) {
+        match msg {
+            ConsensusMessage::Timeout(timeout) => self.adopt_qc_if_higher(&timeout.high_qc, false),
+            ConsensusMessage::PrepareQC(pqc) => {
+                if pqc.qc.view == pqc.view && pqc.qc.block_hash == pqc.block_hash {
+                    self.adopt_qc_if_higher(&pqc.qc, true);
+                }
+            }
+            ConsensusMessage::Proposal(proposal) => {
+                self.adopt_qc_if_higher(&proposal.justify_qc, false);
+                if let Some(qc) = proposal.prepare_qc.as_ref() {
+                    self.adopt_qc_if_higher(qc, true);
+                }
+            }
+            ConsensusMessage::Vote(_)
+            | ConsensusMessage::CommitVote(_)
+            | ConsensusMessage::Decide(_)
+            | ConsensusMessage::NewView(_) => {}
+        }
+    }
+
+    /// Verifies `qc` and adopts it as the lock when it is above the lock.
+    /// The BLS check runs only for a QC above the lock, so repeated copies
+    /// cost nothing. `prepare_only` limits the check to the prepare domain
+    /// (a PrepareQC); otherwise a prepare or a commit QC is accepted (a
+    /// justify or a high QC).
+    pub(super) fn adopt_qc_if_higher(&mut self, qc: &QuorumCertificate, prepare_only: bool) {
+        // A QC above the current view is not adopted as the lock: a lock
+        // above the view could not be snapshotted (see `process_timeout`);
+        // such a QC moves the view through the QC jump path instead.
+        if qc.view == 0
+            || qc.view <= self.round_state.locked_qc().view
+            || qc.view > self.round_state.current_view()
+        {
+            return;
+        }
+        let verified = if prepare_only {
+            self.resolve_qc_validator_set(qc).and_then(|set| {
+                super::quorum::verify_qc_with_profile(qc, set, self.signing_profile)
+            })
+        } else {
+            self.verify_qc_any_domain_or_known(qc)
+        };
+        match verified {
+            Ok(()) => {
+                tracing::debug!(target: "n42::cl::engine",
+                    qc_view = qc.view,
+                    locked_view = self.round_state.locked_qc().view,
+                    "adopting a verified QC above the lock from a message not otherwise processed (AM38)"
+                );
+                self.round_state.update_locked_qc(qc);
+            }
+            Err(error) => {
+                tracing::debug!(target: "n42::cl::engine", qc_view = qc.view, %error, "ignoring a QC that does not verify");
+            }
+        }
+    }
+
     /// AM35: the highest lock already made durable by `record_lock` (after
     /// its block was made durable). Snapshots persist this, never the
     /// in-memory [`Self::locked_qc`], so a restart can only adopt a lock
@@ -1389,6 +1453,9 @@ impl ConsensusEngine {
         {
             // Evidence only: a late message never reaches a collector.
             self.note_late_message(&msg, authenticated_proof)?;
+            // AM38 item 1 (N3/N7): a late message's QC may still be above
+            // the lock; verify it and adopt it.
+            self.adopt_late_qcs(&msg);
             if let ConsensusMessage::Proposal(ref proposal) = msg
                 && self.recover_late_committed_proposal(proposal)?
             {
@@ -7852,6 +7919,91 @@ mod tests {
         engine.on_timeout().unwrap();
         assert_eq!(engine.consecutive_timeouts(), 1, "one view, one count");
         assert_eq!(engine.current_view(), 5);
+    }
+
+    /// N3: a Timeout of a view this node already left still gives its
+    /// verified high QC to the lock (AM38 item 1).
+    #[test]
+    fn n3_a_late_timeout_high_qc_is_adopted() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc3 = build_test_prepare_qc(3, B256::repeat_byte(0x33), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(4, 0, qc3, &sks)))
+            .unwrap();
+        assert_eq!(engine.current_view(), 5);
+        assert_eq!(engine.locked_qc().view, 3);
+        assert_eq!(engine.locked_qc().block_hash, B256::repeat_byte(0x33));
+    }
+
+    /// N7: a late Proposal's justify and a late PrepareQC are adopted.
+    #[test]
+    fn n7_a_late_proposal_justify_and_a_late_prepare_qc_are_adopted() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(7);
+        let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        let leader = engine.leader_index_for_view(5);
+        let msg =
+            crate::protocol::quorum::proposal_signing_message(5, &B256::repeat_byte(0x55), &None);
+        let late_proposal = Proposal {
+            view: 5,
+            block_hash: B256::repeat_byte(0x55),
+            justify_qc: qc4,
+            proposer: leader,
+            signature: sks[leader as usize].sign(&msg),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                late_proposal,
+            )))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 4);
+
+        let qc5 = build_test_prepare_qc(5, B256::repeat_byte(0x55), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                PrepareQC {
+                    view: 5,
+                    block_hash: B256::repeat_byte(0x55),
+                    qc: qc5,
+                },
+            )))
+            .unwrap();
+        assert_eq!(engine.current_view(), 7);
+        assert_eq!(engine.locked_qc().view, 5);
+        assert_eq!(engine.locked_qc().block_hash, B256::repeat_byte(0x55));
+    }
+
+    /// N7: the high QC is self-authenticating; a Timeout whose sender
+    /// signature fails is refused, but its verified QC is adopted.
+    #[test]
+    fn n7_a_timeout_with_a_bad_sender_signature_still_gives_its_high_qc() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        let msg = crate::protocol::quorum::timeout_signing_message(5);
+        let forged_sender = ConsensusMessage::Timeout(TimeoutMessage {
+            view: 5,
+            high_qc: qc4,
+            sender: 0,
+            signature: sks[1].sign(&msg),
+        });
+        assert!(
+            engine
+                .process_event(ConsensusEvent::Message(forged_sender))
+                .is_err()
+        );
+        assert_eq!(engine.locked_qc().view, 4);
+    }
+
+    /// N7: a QC above the current view is never adopted as the lock from a
+    /// message that is not otherwise processed (it could not be persisted).
+    #[test]
+    fn n7_a_qc_above_the_view_is_not_adopted_by_the_late_path() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc9 = build_test_prepare_qc(9, B256::repeat_byte(0x99), &sks, &vs, &[0, 1, 2]);
+        engine.adopt_qc_if_higher(&qc9, true);
+        assert_eq!(engine.locked_qc().view, 0);
     }
 
     // ── E7a: no vote after a Timeout ──
