@@ -313,6 +313,15 @@ impl ConsensusService {
             self.next_slot_timestamp = None;
             return;
         }
+        // AM38 item 9 / E15: nothing is built in a view whose view change
+        // was not persisted. The persist is retried with the build retry.
+        let target_view = ahead.map_or_else(|| self.engine.current_view(), |context| context.view);
+        if self.refuse_unpersisted_production(target_view) {
+            if ahead.is_none() {
+                self.schedule_build_retry();
+            }
+            return;
+        }
         let el = match &self.el {
             Some(e) => e.clone(),
             None => {
@@ -605,7 +614,7 @@ impl ConsensusService {
     /// parent is an own block that is sealed, which the engine may not have
     /// yet (`N42_BUILD_ON_OUTPUT`).
     pub(super) async fn build_on_output(&mut self, context: super::PayloadBuildContext) {
-        if self.leader_disabled {
+        if self.leader_disabled || self.refuse_unpersisted_production(context.view) {
             return;
         }
         let Some(el) = self.el.clone() else {
