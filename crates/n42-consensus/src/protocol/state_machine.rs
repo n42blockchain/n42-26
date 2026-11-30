@@ -411,6 +411,12 @@ pub struct ConsensusEngine {
     /// AM35: the leader's R2 self-vote `(view, block_hash)` held because the
     /// block could not yet be made durable here.
     pub(super) held_self_commit_vote: Option<(ViewNumber, B256)>,
+    /// N1: `(block_hash, view)` of every block this engine authenticated
+    /// since the last [`Self::take_verified_block_bindings`]: a verified
+    /// proposal signature, or a QC (PrepareQC, CommitQC, justify, high QC)
+    /// whose aggregate signature verified. The outer node binds block bodies
+    /// only to these, never to a hash a message merely names.
+    pub(super) verified_block_bindings: Vec<(B256, ViewNumber)>,
     /// AM35: the highest lock this node has made durable through
     /// `VoteLogWriter::record_lock`, which runs only after the locked block
     /// is durable. The in-memory lock (`round_state.locked_qc()`) moves as
@@ -522,6 +528,7 @@ impl ConsensusEngine {
             vote_rules: crate::VoteRules::installed(),
             held_prepare_qc: None,
             held_self_commit_vote: None,
+            verified_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
@@ -646,6 +653,7 @@ impl ConsensusEngine {
             vote_rules: crate::VoteRules::installed(),
             held_prepare_qc: None,
             held_self_commit_vote: None,
+            verified_block_bindings: Vec::new(),
             durable_locked_qc,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
@@ -1057,6 +1065,31 @@ impl ConsensusEngine {
         self.round_state.locked_qc()
     }
 
+    /// N1: the blocks this engine authenticated since the last call (see
+    /// `verified_block_bindings`), oldest first. The outer node takes them
+    /// after each processed message.
+    pub fn take_verified_block_bindings(&mut self) -> Vec<(B256, ViewNumber)> {
+        std::mem::take(&mut self.verified_block_bindings)
+    }
+
+    /// N1: records that `block_hash` is authenticated for `view`. View 0
+    /// and the zero hash are the genesis placeholder and are not recorded.
+    pub(super) fn note_verified_binding(&mut self, block_hash: B256, view: ViewNumber) {
+        const MAX_VERIFIED_BINDINGS: usize = 256;
+        if view == 0 || block_hash == B256::ZERO {
+            return;
+        }
+        if self.verified_block_bindings.len() >= MAX_VERIFIED_BINDINGS {
+            self.verified_block_bindings.remove(0);
+        }
+        self.verified_block_bindings.push((block_hash, view));
+    }
+
+    /// N1: records the block a verified QC certifies.
+    pub(super) fn note_verified_qc(&mut self, qc: &QuorumCertificate) {
+        self.note_verified_binding(qc.block_hash, qc.view);
+    }
+
     /// AM38 item 1 (N3/N7): adopts the QCs a late message carries. A
     /// message of a view this node already left is not processed, but its
     /// QC is self-authenticating and may be above the lock: a late
@@ -1113,6 +1146,7 @@ impl ConsensusEngine {
                     locked_view = self.round_state.locked_qc().view,
                     "adopting a verified QC above the lock from a message not otherwise processed (AM38)"
                 );
+                self.note_verified_qc(qc);
                 self.round_state.update_locked_qc(qc);
             }
             Err(error) => {
@@ -1588,6 +1622,7 @@ impl ConsensusEngine {
             }
             return Ok(false);
         }
+        self.note_verified_qc(qc);
 
         // A QC proves that a quorum reached qc.view, so its successor is the highest
         // view justified by this message. The outer msg_view may have only one signer;
@@ -7921,6 +7956,46 @@ mod tests {
         assert_eq!(engine.current_view(), 5);
     }
 
+    /// N1: a stale message is dropped without the checks a current one
+    /// gets, so nothing it names is reported as authenticated, and a
+    /// forged QC in it changes nothing.
+    #[test]
+    fn n1_a_stale_message_reports_no_binding_it_did_not_verify() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let mut forged = build_test_prepare_qc(3, B256::repeat_byte(0x33), &sks, &vs, &[0, 1, 2]);
+        forged.block_hash = B256::repeat_byte(0x34);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(4, 0, forged, &sks)))
+            .unwrap();
+        assert!(engine.take_verified_block_bindings().is_empty());
+        assert_eq!(engine.locked_qc().view, 0);
+
+        // The same forged QC in a current-view Timeout is refused too.
+        let mut forged = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        forged.block_hash = B256::repeat_byte(0x45);
+        assert!(
+            engine
+                .process_event(ConsensusEvent::Message(am38_timeout(5, 0, forged, &sks)))
+                .is_err()
+        );
+        assert!(engine.take_verified_block_bindings().is_empty());
+    }
+
+    /// N1: a verified QC is reported once for the outer block pull.
+    #[test]
+    fn n1_a_verified_timeout_qc_is_reported_as_a_binding() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(5, 0, qc4, &sks)))
+            .unwrap();
+        assert_eq!(
+            engine.take_verified_block_bindings(),
+            vec![(B256::repeat_byte(0x44), 4)]
+        );
+        assert!(engine.take_verified_block_bindings().is_empty());
+    }
+
     /// N3: a Timeout of a view this node already left still gives its
     /// verified high QC to the lock (AM38 item 1).
     #[test]
@@ -7933,6 +8008,10 @@ mod tests {
         assert_eq!(engine.current_view(), 5);
         assert_eq!(engine.locked_qc().view, 3);
         assert_eq!(engine.locked_qc().block_hash, B256::repeat_byte(0x33));
+        assert_eq!(
+            engine.take_verified_block_bindings(),
+            vec![(B256::repeat_byte(0x33), 3)]
+        );
     }
 
     /// N7: a late Proposal's justify and a late PrepareQC are adopted.

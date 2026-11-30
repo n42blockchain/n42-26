@@ -2032,16 +2032,35 @@ impl ConsensusService {
             blocks = catchup.len(),
             "releasing reverse-delivered authenticated Gov5 ancestry in execution order"
         );
+        let mut decoded = Vec::with_capacity(catchup.len());
         for (catchup_source, catchup_rlp, catchup_view) in catchup {
-            let catchup_block = match self.decode_wire_block(&catchup_rlp) {
-                Ok(block) => block,
+            match self.decode_wire_block(&catchup_rlp) {
+                Ok(block) => decoded.push((catchup_source, block, catchup_view)),
                 Err(error) => {
                     error!(target: "n42::interop::h2v4", %error, "buffered Gov5 block failed repeat decoding");
                     return false;
                 }
-            };
+            }
+        }
+        // N1(b): the segment is one parent chain in execution order. A block
+        // at or below the highest one a verified CommitQC names is committed;
+        // the blocks above it are only certified (a PrepareQC, a justify or a
+        // TC high QC) and may still be abandoned, so they are executed but do
+        // not move the head, safe or the execution-validated floor.
+        let covered_through = decoded
+            .iter()
+            .rposition(|(_, block, _)| self.h2_v4_known_committed(block.block_hash));
+        for (index, (catchup_source, catchup_block, catchup_view)) in
+            decoded.into_iter().enumerate()
+        {
+            let commit_covered = covered_through.is_some_and(|last| index <= last);
             if !self
-                .import_h2_v4_catchup_block(catchup_source, catchup_block, catchup_view)
+                .import_h2_v4_catchup_block(
+                    catchup_source,
+                    catchup_block,
+                    catchup_view,
+                    commit_covered,
+                )
                 .await
             {
                 return false;
@@ -2333,11 +2352,16 @@ impl ConsensusService {
     /// path. A far-behind node needs the stronger property that every parent
     /// obtains `new_payload(Valid)` before its child and that each successful
     /// FCU immediately persists the exact header-derived view/hash proof.
+    /// `commit_covered`: the block is at or below a block a verified
+    /// CommitQC names (N1(b)). Only such a block may become reth's head,
+    /// safe block and this node's execution-validated floor; any other is
+    /// executed and kept as a validated side block until its commit.
     async fn import_h2_v4_catchup_block(
         &mut self,
         source: PeerId,
         block: n42_network::Gov5GossipBlock,
         view: u64,
+        commit_covered: bool,
     ) -> bool {
         use range_import::Stage;
         // Profile 1: the header is checked against its parent before the
@@ -2417,6 +2441,23 @@ impl ConsensusService {
                 .await;
             self.catchup_timings.record(Stage::Post, started.elapsed());
             return finished;
+        }
+
+        if !commit_covered {
+            info!(target: "n42::interop::h2v4", %block_hash, block_number, view, "authenticated Gov5 catch-up block has no CommitQC here yet; executed, head and floor unchanged");
+            self.note_uncommitted_catchup_block(block_hash, block_number);
+            let started = Instant::now();
+            self.finish_h2_v4_catchup_block(
+                block_hash,
+                block_number,
+                block_timestamp,
+                block.header.parent_hash,
+                view,
+                false,
+            )
+            .await;
+            self.catchup_timings.record(Stage::Post, started.elapsed());
+            return true;
         }
 
         let forkchoice = self.fcu_state(block_hash, block_hash);
@@ -2515,6 +2556,31 @@ impl ConsensusService {
         if let Err(error) = self.engine.advance_epochs_for_committed_view(view) {
             error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not advance epochs for an imported catch-up block");
         }
+    }
+
+    /// N1(b): whether a verified CommitQC known here names `hash`: the
+    /// engine's committed QC, the commit lifecycle, the committed ring, or a
+    /// block an earlier catch-up made canonical under such a QC.
+    pub(super) fn h2_v4_known_committed(&self, hash: B256) -> bool {
+        self.engine.last_committed_qc().block_hash == hash
+            || self
+                .async_commit_states
+                .values()
+                .any(|state| state.block_hash == hash)
+            || self
+                .committed_blocks
+                .iter()
+                .any(|block| block.block_hash == hash)
+            || self.h2_v4_catchup_finalized.contains(&hash)
+    }
+
+    /// N1(b): a catch-up block executed without a CommitQC. Like an
+    /// uncommitted block the AM35 journal replay validated, it is reth's
+    /// side block: its child is not missing a parent, and a later commit of
+    /// it (or of a descendant) finds it execution-ready and moves the head.
+    pub(super) fn note_uncommitted_catchup_block(&mut self, block_hash: B256, block_number: u64) {
+        self.replayed_side_blocks.insert(block_hash, block_number);
+        self.record_eager_execution_validated(block_hash);
     }
 
     /// True when `block` builds directly on a block the AM35 journal replay
@@ -5586,49 +5652,15 @@ impl ConsensusService {
                 // message. Merely decoding a chain-bound envelope is not
                 // authentication: any connected peer can publish one.
                 //
-                // Bind every QC-carried block as well as a Proposal/Decide's own
-                // block. A recovering node can legitimately receive only a
-                // far-future Timeout/NewView/PrepareQC first; the verified QC in
-                // that message is then its only authenticated ancestry anchor.
-                let h2_block_bindings = self.h2_v4_identity.map(|_| {
-                    fn bind_qc(
-                        bindings: &mut Vec<(alloy_primitives::B256, u64)>,
-                        qc: &n42_primitives::QuorumCertificate,
-                    ) {
-                        if qc.view > 0 && qc.block_hash != alloy_primitives::B256::ZERO {
-                            bindings.push((qc.block_hash, qc.view));
-                        }
-                    }
-
-                    let mut bindings = Vec::with_capacity(3);
-                    match message.as_ref() {
-                        CM::Proposal(value) => {
-                            if validator_index == Some(value.proposer) {
-                                bindings.push((value.block_hash, value.view));
-                            }
-                            bind_qc(&mut bindings, &value.justify_qc);
-                            if let Some(qc) = value.prepare_qc.as_ref() {
-                                bind_qc(&mut bindings, qc);
-                            }
-                        }
-                        CM::PrepareQC(value) => {
-                            bindings.push((value.block_hash, value.view));
-                            bind_qc(&mut bindings, &value.qc);
-                        }
-                        CM::Timeout(value) => bind_qc(&mut bindings, &value.high_qc),
-                        CM::NewView(value) => {
-                            bind_qc(&mut bindings, &value.timeout_cert.high_qc);
-                        }
-                        CM::Decide(value) => {
-                            bindings.push((value.block_hash, value.view));
-                            bind_qc(&mut bindings, &value.commit_qc);
-                        }
-                        CM::Vote(_) | CM::CommitVote(_) => {}
-                    }
-                    bindings.sort_unstable();
-                    bindings.dedup();
-                    bindings
-                });
+                // N1: bind only what the engine itself verified while processing
+                // this message (a proposer signature, or a QC whose aggregate
+                // signature verified), never every hash the message names. A
+                // stale message is dropped by the engine without verification,
+                // so a QC it carries must not reach the block pull. A recovering
+                // node that receives only a far-future Timeout/NewView/PrepareQC
+                // first still gets that message's QC: the QC jump verifies it.
+                // Bindings verified during other events (a buffered message
+                // replayed on a timer-driven view change) are taken here too.
                 debug!(target: "n42::cl::orchestrator", msg_type, view = self.engine.current_view(), "processing consensus message");
                 let result = match authenticated {
                     Some(authenticated) => self.engine.process_authenticated_message(authenticated),
@@ -5636,16 +5668,25 @@ impl ConsensusService {
                         .engine
                         .process_event(n42_consensus::ConsensusEvent::Message(*message)),
                 };
+                // Every entry is authenticated by the engine's own check, so
+                // it is bound even when the message as a whole was refused
+                // later (a verified QC in a proposal refused for safety).
+                let mut verified_bindings = self.engine.take_verified_block_bindings();
+                if self.h2_v4_identity.is_none() {
+                    verified_bindings.clear();
+                }
+                verified_bindings.sort_unstable();
+                verified_bindings.dedup();
+                for (block_hash, view) in verified_bindings {
+                    self.remember_h2_v4_block_view(block_hash, view);
+                    if !self.pending_block_data.contains_key(&block_hash)
+                        && !self.h2_v4_unbound_blocks.contains_key(&block_hash)
+                    {
+                        self.request_h2_v4_gov5_block(source, block_hash);
+                    }
+                }
                 match result {
                     Ok(()) => {
-                        for (block_hash, view) in h2_block_bindings.into_iter().flatten() {
-                            self.remember_h2_v4_block_view(block_hash, view);
-                            if !self.pending_block_data.contains_key(&block_hash)
-                                && !self.h2_v4_unbound_blocks.contains_key(&block_hash)
-                            {
-                                self.request_h2_v4_gov5_block(source, block_hash);
-                            }
-                        }
                         // Release a body as soon as its authenticating message is
                         // accepted, before later Proposal/QC/Decide events in the
                         // same drained batch can commit descendants ahead of it.
@@ -6873,6 +6914,128 @@ mod tests {
         .await;
 
         assert!(!orch.h2_v4_block_views.contains_key(&block_hash));
+    }
+
+    /// N1: a stale message is dropped by the engine without verification.
+    /// The QC it carries named a block the node then fetched, executed and
+    /// could make its head; now only an engine-verified QC binds a body.
+    #[tokio::test]
+    async fn n1_a_stale_message_with_a_forged_qc_binds_no_block() {
+        let (engine, output_rx) = make_test_engine();
+        let network = Arc::new(MockConsensusNetwork::default());
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let identity = n42_network::h2_v4::H2V4ChainIdentity {
+            chain_id: 42,
+            genesis_hash: B256::repeat_byte(0x42),
+        };
+        let mut orch = ConsensusService::new(engine, network, net_event_rx, output_rx)
+            .with_h2_v4_participant(identity);
+        // The single validator times view 1 out and moves to view 2.
+        orch.engine.on_timeout().unwrap();
+        assert!(orch.engine.current_view() >= 2);
+        let abandoned = B256::repeat_byte(0xAB);
+        // A native-domain signature does not verify under H2-v4: forged.
+        let forged_qc = test_commit_qc(1, abandoned);
+        let stale = ConsensusMessage::Timeout(TimeoutMessage {
+            view: 1,
+            high_qc: forged_qc,
+            sender: 0,
+            signature: test_key(0x77).sign_h2_v4(b"forged timeout"),
+        });
+        let envelope = n42_network::consensus_to_h2_v4(identity, &stale).unwrap();
+        let source = Keypair::generate_ed25519().public().to_peer_id();
+
+        orch.handle_consensus_event_batch(vec![NetworkEvent::H2V4Message {
+            source,
+            envelope: Box::new(envelope),
+        }])
+        .await;
+
+        assert!(
+            !orch.h2_v4_block_views.contains_key(&abandoned),
+            "an unverified QC in a stale message binds nothing"
+        );
+        assert_eq!(orch.engine.locked_qc().block_hash, B256::ZERO);
+    }
+
+    /// N1(b): a catch-up block without a verified CommitQC is executed but
+    /// moves neither reth's head nor the execution-validated floor; its
+    /// commit later finds it execution-ready and makes it the head.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n1b_catchup_without_a_commit_qc_moves_neither_head_nor_floor() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mock = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.el = Some(mock.clone());
+        orch.async_finalize_fcu = false;
+        orch.head_block_number = 100;
+        orch.head_block_hash = B256::repeat_byte(0x70);
+        orch.execution_validated_head_view = 200;
+        let (hash, rlp) = test_gov5_block_rlp(orch.head_block_hash, 101, 201);
+        assert!(
+            orch.import_h2_v4_catchup_block(
+                n42_network::PeerId::random(),
+                n42_network::decode_gov5_block_rlp(&rlp).unwrap(),
+                201,
+                false,
+            )
+            .await
+        );
+        assert_eq!(mock.new_payload_hashes(), vec![hash], "executed");
+        assert!(mock.fcu_heads().is_empty(), "no head or safe move");
+        assert_eq!(orch.head_block_hash, B256::repeat_byte(0x70));
+        assert_eq!(orch.head_block_number, 100);
+        assert_eq!(orch.execution_validated_head_view, 200, "the floor stays");
+        assert!(orch.replayed_side_blocks.contains_key(&hash));
+
+        // Its child is not missing a parent.
+        let (_, child_rlp) = test_gov5_block_rlp(hash, 102, 202);
+        let child = n42_network::decode_gov5_block_rlp(&child_rlp).unwrap();
+        assert!(orch.parent_is_replayed_side_block(&child));
+
+        // The CommitQC arrives: the block is execution-ready and becomes head.
+        orch.handle_block_committed(201, hash, test_commit_qc(201, hash), None)
+            .await;
+        assert_eq!(mock.fcu_heads(), vec![hash]);
+    }
+
+    /// N1(b): in a released segment only the blocks at or below the highest
+    /// block a verified CommitQC names move the head; the certified block
+    /// above it is executed and kept as a side block.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n1b_a_released_segment_moves_the_head_only_through_its_committed_block() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mock = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.el = Some(mock.clone());
+        orch.async_finalize_fcu = false;
+        orch.head_block_number = 100;
+        orch.head_block_hash = B256::repeat_byte(0x70);
+        orch.execution_validated_head_view = 200;
+        let source = n42_network::PeerId::random();
+        let (committed, committed_rlp) = test_gov5_block_rlp(orch.head_block_hash, 101, 201);
+        let (certified, certified_rlp) = test_gov5_block_rlp(committed, 102, 202);
+        note_test_commit(&mut orch, 201, committed);
+        for (height, view, rlp) in [(101, 201, committed_rlp), (102, 202, certified_rlp)] {
+            assert!(orch.stage_h2_v4_catchup_block(source, rlp, height, view, true));
+        }
+        assert!(orch.release_ready_h2_v4_catchup_blocks().await);
+        assert_eq!(mock.new_payload_hashes(), vec![committed, certified]);
+        assert_eq!(mock.fcu_heads(), vec![committed]);
+        assert_eq!(orch.head_block_hash, committed);
+        assert_eq!(orch.head_block_number, 101);
+        assert_eq!(orch.execution_validated_head_view, 201);
+        assert!(orch.replayed_side_blocks.contains_key(&certified));
     }
 
     /// N5: a NewView leaves only after the view it announces is persisted.
@@ -9355,6 +9518,7 @@ mod tests {
             .insert(parent_hash, test_block_data(head, parent_hash, 11).into());
         orch.remember_h2_v4_fetch_fulfilled(parent_hash, Instant::now());
         orch.remember_h2_v4_block_view(child_hash, 12);
+        note_test_commit(&mut orch, 12, child_hash);
         orch.handle_h2_v4_gov5_block(peer, child_rlp, None).await;
         assert!(orch.h2_v4_catchup_blocks.contains_key(&(number + 2)));
         assert_eq!(
@@ -9713,6 +9877,7 @@ mod tests {
         for (height, certificate_view) in [(101, 201), (102, 202)] {
             let (hash, rlp) = test_gov5_block_rlp(orch.head_block_hash, height, 201);
             orch.remember_h2_v4_block_view(hash, certificate_view);
+            note_test_commit(&mut orch, certificate_view, hash);
             orch.h2_v4_catchup_active = true;
             orch.handle_h2_v4_gov5_block(source, rlp, Some(hash)).await;
             assert_eq!(orch.head_block_hash, hash);
@@ -9763,6 +9928,7 @@ mod tests {
                 n42_network::PeerId::random(),
                 n42_network::decode_gov5_block_rlp(&rlp).unwrap(),
                 201,
+                true,
             )
             .await
         );
@@ -9875,6 +10041,7 @@ mod tests {
                     n42_network::PeerId::random(),
                     n42_network::decode_gov5_block_rlp(rlp).unwrap(),
                     *view,
+                    true,
                 )
                 .await
             );
@@ -9941,6 +10108,7 @@ mod tests {
                 n42_network::PeerId::random(),
                 n42_network::decode_gov5_block_rlp(&rlp).unwrap(),
                 201,
+                true,
             )
             .await
         );
@@ -9974,6 +10142,7 @@ mod tests {
                 n42_network::PeerId::random(),
                 n42_network::decode_gov5_block_rlp(&rlp).unwrap(),
                 201,
+                true,
             )
             .await
         );
@@ -10001,6 +10170,7 @@ mod tests {
                 n42_network::PeerId::random(),
                 n42_network::decode_gov5_block_rlp(&rlp).unwrap(),
                 201,
+                true,
             )
             .await
         );
@@ -10140,6 +10310,7 @@ mod tests {
                         n42_network::PeerId::random(),
                         n42_network::decode_gov5_block_rlp(&rlp).unwrap(),
                         201,
+                        true,
                     )
                     .await
             );
@@ -12664,9 +12835,28 @@ mod tests {
         orch.note_range_peer_status(peer, blocks);
         let (top_hash, top_rlp) = chain.last().cloned().expect("a chain");
         orch.remember_h2_v4_block_view(top_hash, blocks);
+        // The node holds a verified CommitQC for the top (a Decide that
+        // arrived before its block): the whole chain below may become head.
+        note_test_commit(&mut orch, blocks, top_hash);
         orch.handle_h2_v4_gov5_block(peer, top_rlp, None).await;
         assert!(orch.range_catchup.is_active());
         (orch, network, peer, chain)
+    }
+
+    /// N1(b): records that the engine committed `block_hash` at `view` under
+    /// a verified CommitQC, as a Decide that arrived before its block does.
+    fn note_test_commit(orch: &mut ConsensusService, view: u64, block_hash: B256) {
+        orch.async_commit_states.insert(
+            view,
+            AsyncCommitState {
+                view,
+                block_hash,
+                commit_qc: test_commit_qc(view, block_hash),
+                stage: AsyncCommitStage::Committed,
+                finalize_in_flight: false,
+                committed_at: Instant::now(),
+            },
+        );
     }
 
     /// Serves every range request from `chain` and drives the client until
@@ -13072,6 +13262,7 @@ mod tests {
             range_catchup_orchestrator(crate::range_catchup::AnchorMode::Observe).await;
         let (top_hash, top_rlp) = chain[49].clone();
         orch.remember_h2_v4_block_view(top_hash, 50);
+        note_test_commit(&mut orch, 50, top_hash);
         orch.handle_h2_v4_gov5_block(peer, top_rlp, None).await;
         assert!(
             orch.range_catchup.is_active(),
@@ -13127,6 +13318,7 @@ mod tests {
         );
         // A Decide for the staged block anchors the whole fetched range.
         orch.range_catchup.note_strict_anchor(top_hash);
+        note_test_commit(&mut orch, 50, top_hash);
         for _ in 0..4 {
             orch.drive_range_catchup().await;
         }
@@ -13187,6 +13379,7 @@ mod tests {
         }
         let (top_hash, top_rlp) = chain[49].clone();
         orch.remember_h2_v4_block_view(top_hash, 100);
+        note_test_commit(&mut orch, 100, top_hash);
         orch.handle_h2_v4_gov5_block(peer, top_rlp, None).await;
         assert!(orch.range_catchup.is_active());
         orch.drive_range_catchup().await;
@@ -13255,6 +13448,7 @@ mod tests {
         // The live path holds block 50 (its Decide authenticated it).
         let (top_hash, top_rlp) = chain[49].clone();
         orch.remember_h2_v4_block_view(top_hash, 50);
+        note_test_commit(&mut orch, 50, top_hash);
         orch.handle_h2_v4_gov5_block(peer, top_rlp, None).await;
         assert!(
             orch.range_catchup.is_active(),

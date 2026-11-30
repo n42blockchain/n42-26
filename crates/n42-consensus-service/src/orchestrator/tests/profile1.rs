@@ -236,8 +236,14 @@ async fn catchup_import_refuses_before_new_payload() {
         payload1.sidecar.requests_hash(),
         Some(n42_chainspec::profile1::PROFILE1_REQUESTS_HASH)
     );
-    assert!(orch.import_h2_v4_catchup_block(source, decoded1, 1).await);
-    assert!(admitted(&orch, block1.hash()), "V1 block 1 passes the header gate");
+    assert!(
+        orch.import_h2_v4_catchup_block(source, decoded1, 1, true)
+            .await
+    );
+    assert!(
+        admitted(&orch, block1.hash()),
+        "V1 block 1 passes the header gate"
+    );
     assert_eq!(mock.new_payload_hashes(), vec![block1.hash()]);
 
     let mut refused = 0;
@@ -256,7 +262,12 @@ async fn catchup_import_refuses_before_new_payload() {
             rewards: Vec::new(),
             mobile_registry_root: Some(decoded.mobile_registry_root),
         };
-        assert!(!orch.import_h2_v4_catchup_block(source, block, 2).await, "{name}");
+        assert!(
+            !orch
+                .import_h2_v4_catchup_block(source, block, 2, true)
+                .await,
+            "{name}"
+        );
         assert!(!admitted(&orch, decoded.hash()), "{name}");
         refused += 1;
     }
@@ -264,8 +275,14 @@ async fn catchup_import_refuses_before_new_payload() {
 
     let wire2 = gov5_wire_block(&f.block2, block2.header.beneficiary);
     let decoded2 = orch.decode_wire_block(&wire2).unwrap();
-    assert!(orch.import_h2_v4_catchup_block(source, decoded2, 2).await);
-    assert!(admitted(&orch, block2.hash()), "V1 block 2 passes the header gate");
+    assert!(
+        orch.import_h2_v4_catchup_block(source, decoded2, 2, true)
+            .await
+    );
+    assert!(
+        admitted(&orch, block2.hash()),
+        "V1 block 2 passes the header gate"
+    );
     assert_eq!(
         mock.new_payload_hashes(),
         vec![block1.hash(), block2.hash()],
@@ -323,13 +340,21 @@ async fn am27_slot_grid_is_checked_on_every_import_path() {
     let block1 = Profile1Header::decode(&f.block1).unwrap();
     let wire1 = gov5_wire_block(&f.block1, block1.header.beneficiary);
     let decoded1 = orch.decode_wire_block(&wire1).unwrap();
-    assert!(orch.import_h2_v4_catchup_block(source, decoded1, 1).await);
+    assert!(
+        orch.import_h2_v4_catchup_block(source, decoded1, 1, true)
+            .await
+    );
     let mut expected = vec![block1.hash()];
     for (name, header, admitted) in &variants {
         let decoded = Profile1Header::decode(header).unwrap();
         let wire = gov5_wire_block(header, decoded.header.beneficiary);
         let block = orch.decode_wire_block(&wire).unwrap();
-        assert_eq!(orch.import_h2_v4_catchup_block(source, block, 2).await, *admitted, "catch-up: {name}");
+        assert_eq!(
+            orch.import_h2_v4_catchup_block(source, block, 2, true)
+                .await,
+            *admitted,
+            "catch-up: {name}"
+        );
         if *admitted {
             expected.push(decoded.hash());
         }

@@ -79,6 +79,7 @@ impl ConsensusEngine {
             });
         }
         self.verify_embedded_qc(&timeout.high_qc)?;
+        self.note_verified_qc(&timeout.high_qc);
 
         let next_leader = self.leader_in_set(next_view, &next_view_set);
         let local_timeout_index = view_set.index_of_public_key(&self.local_public_key);
@@ -349,6 +350,7 @@ impl ConsensusEngine {
         let n_validators = view_set.len();
         let quorum_size = view_set.quorum_size();
         let join_threshold = view_set.fault_tolerance() as usize + 1;
+        self.note_verified_qc(&timeout.high_qc);
 
         // AM38 item 1: adopt the verified QC now, not only once a TC forms.
         // Raising the lock mid-view only makes the vote rule stricter, and a
@@ -509,6 +511,7 @@ impl ConsensusEngine {
 
         // Verify TC's high_qc signature to prevent injection of forged QCs.
         self.verify_embedded_qc(&nv.timeout_cert.high_qc)?;
+        self.note_verified_qc(&nv.timeout_cert.high_qc);
 
         self.round_state.update_locked_qc(&nv.timeout_cert.high_qc);
 
@@ -540,7 +543,9 @@ impl ConsensusEngine {
                     qc_view = high_qc.view,
                     "adopting the high QC of a stale NewView (AM38)"
                 );
-                self.round_state.update_locked_qc(high_qc);
+                let high_qc = high_qc.clone();
+                self.note_verified_qc(&high_qc);
+                self.round_state.update_locked_qc(&high_qc);
             }
             Err(error) => {
                 tracing::debug!(target: "n42::cl::timeout",

@@ -1811,7 +1811,7 @@ impl ConsensusService {
         }
     }
 
-    fn record_eager_execution_validated(&mut self, hash: B256) {
+    pub(super) fn record_eager_execution_validated(&mut self, hash: B256) {
         const MAX_EAGER_VALIDATED_BLOCKS: usize = 32;
         if self.eager_execution_validated.contains(&hash) {
             return;

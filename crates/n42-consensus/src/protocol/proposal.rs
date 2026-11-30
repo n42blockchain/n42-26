@@ -397,6 +397,7 @@ impl ConsensusEngine {
                     );
                     e
                 })?;
+            self.note_verified_qc(&proposal.justify_qc);
         }
 
         if !self.round_state.is_safe_to_vote(&proposal.justify_qc) {
@@ -407,6 +408,9 @@ impl ConsensusEngine {
         }
 
         self.round_state.update_locked_qc(&proposal.justify_qc);
+        // The proposer's signature and the justify verified, and the
+        // proposal is safe: its own block is authenticated for its view.
+        self.note_verified_binding(proposal.block_hash, view);
 
         // Chained mode: process piggybacked PrepareQC if present.
         if let Some(ref piggybacked_qc) = proposal.prepare_qc {
@@ -422,6 +426,7 @@ impl ConsensusEngine {
                         qc_view = piggybacked_qc.view,
                         "accepted piggybacked PrepareQC from proposal"
                     );
+                    self.note_verified_qc(piggybacked_qc);
                     self.round_state.update_locked_qc(piggybacked_qc);
                 }
                 Err(e) => {
@@ -556,6 +561,7 @@ impl ConsensusEngine {
 
         let qc_set = self.resolve_qc_validator_set(&pqc.qc)?;
         super::quorum::verify_qc_with_profile(&pqc.qc, qc_set, self.signing_profile)?;
+        self.note_verified_qc(&pqc.qc);
         self.round_state.update_locked_qc(&pqc.qc);
         self.round_state.enter_pre_commit();
 
