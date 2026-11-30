@@ -7832,6 +7832,28 @@ mod tests {
         assert_eq!(engine.round1_vote_justify_view(5, &block), Some(3));
     }
 
+    /// AM33 (rs self-check): a proposal that arrives after this node timed
+    /// the view out does not reset the timed-out phase, so the next timer
+    /// expiry is a repeat and `c` is counted once for the view.
+    #[test]
+    fn am33_a_late_proposal_after_a_timeout_does_not_count_the_view_twice() {
+        let (mut engine, sks, _vs, _rx, _log) = am38_engine_at(5);
+        engine.on_timeout().unwrap();
+        assert_eq!(engine.consecutive_timeouts(), 1);
+        assert_eq!(engine.current_phase(), Phase::TimedOut);
+        let leader = engine.leader_index_for_view(5);
+        let proposal = e7a_native_proposal(5, B256::repeat_byte(0x55), leader, &sks);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_eq!(engine.current_phase(), Phase::TimedOut);
+        engine.on_timeout().unwrap();
+        assert_eq!(engine.consecutive_timeouts(), 1, "one view, one count");
+        assert_eq!(engine.current_view(), 5);
+    }
+
     // ── E7a: no vote after a Timeout ──
 
     fn e7a_native_proposal(
