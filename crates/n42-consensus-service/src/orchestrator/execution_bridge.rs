@@ -930,8 +930,9 @@ impl ConsensusService {
         let hash = broadcast.block_hash;
         if self.profile1.is_some() {
             // Profile 1: the 24-element header is checked against its
-            // admitted parent before anything is cached, imported or voted.
-            if !self.profile1_admit_hash(
+            // admitted parent before anything is cached, imported or voted,
+            // and against the B4 live bound (live import).
+            if !self.profile1_admit_live_hash(
                 hash,
                 broadcast.native_header_rlp.as_deref(),
                 "follower_import",

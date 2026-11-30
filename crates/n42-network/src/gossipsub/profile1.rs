@@ -172,6 +172,31 @@ pub const fn gov5_block_fits(max_block_bytes: usize, decoded_bytes: usize) -> bo
 /// `Reject` drops and penalises the sender, `Ignore` drops without penalty.
 pub type Verdict = gossipsub::MessageAcceptance;
 
+/// B4 (clarified 2026-11-29): how far ahead of the local clock, in whole
+/// seconds, a header's `time` may be at a live acceptance point (gossip
+/// validation, the Round-1 vote gate and live block import).
+pub const LIVE_TIME_SLACK_SECS: u64 = 2;
+
+/// B4 live bound: the latest header `time` a live acceptance point admits
+/// at local time `now_unix` (whole seconds, `floor(now)`): `floor(now) + 2`.
+/// Every live point uses this one bound; none is stricter. Historical,
+/// catch-up range import and journal replay apply no wall-clock bound.
+pub const fn live_time_bound(now_unix: u64) -> u64 {
+    now_unix.saturating_add(LIVE_TIME_SLACK_SECS)
+}
+
+/// B4 at gossip validation for a decoded profile-1 block: `Ignore` (not
+/// forwarded, not handed to the node, no penalty) when `header.time >
+/// floor(now) + 2`, `Accept` otherwise. A header ahead of this node's clock
+/// is not peer misbehaviour; the block can still arrive through catch-up.
+pub const fn block_time_verdict(header_time: u64, now_unix: u64) -> Verdict {
+    if header_time > live_time_bound(now_unix) {
+        gossipsub::MessageAcceptance::Ignore
+    } else {
+        gossipsub::MessageAcceptance::Accept
+    }
+}
+
 /// AM36 rule 1 / item 5 for an H2 message (gov5 `hotstuff_consensus` and
 /// H2-v4): every view it carries -- its own and those of the certificates
 /// inside it -- is a view a certificate may exist for (AM34 item 3: not
@@ -312,6 +337,17 @@ mod tests {
             aggregate_signature: vec![0; 96],
             signers_bitmap: vec![4, 0, 0x0f],
         }
+    }
+
+    #[test]
+    fn b4_gossip_time_bound_is_floor_now_plus_two() {
+        let now = 1_000;
+        assert_eq!(block_time_verdict(now, now), Accept);
+        assert_eq!(block_time_verdict(now + 1, now), Accept);
+        assert_eq!(block_time_verdict(now + 2, now), Accept);
+        assert_eq!(block_time_verdict(now + 3, now), Ignore);
+        assert_eq!(block_time_verdict(0, now), Accept);
+        assert_eq!(block_time_verdict(u64::MAX, u64::MAX), Accept);
     }
 
     #[test]
