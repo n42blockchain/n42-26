@@ -4,6 +4,7 @@ mod heap_profile;
 mod keystore;
 #[cfg(feature = "pprof")]
 mod pprof_capture;
+mod secret_file;
 
 // jemalloc is unix-only; tikv-jemallocator is a target.'cfg(unix)' dependency,
 // so the `feature = "jemalloc"` cfg is gated on `unix` to keep Windows builds happy.
@@ -1385,6 +1386,20 @@ fn resolve_follower_mode(
     Ok(true)
 }
 
+/// A node with no validator key falls back to a random BLS key, which is in
+/// no validator set. On Profile 1 that silently turns a mis-configured
+/// validator into a non-voting node and shrinks the live quorum margin, so
+/// only the keyless roles (follower, observer) may start without a key there.
+fn ensure_random_key_allowed(profile1: bool, observer: bool) -> eyre::Result<()> {
+    if profile1 && !observer {
+        return Err(eyre::eyre!(
+            "no validator key configured on a Profile-1 genesis: set N42_VALIDATOR_KEY=@<file> or \
+             N42_KEYSTORE_PATH (with N42_KEYSTORE_PASSWORD), or N42_FOLLOWER_MODE=1 for a non-voting node"
+        ));
+    }
+    Ok(())
+}
+
 /// Profile 1 (agreed with n42-rs): a validator on a multi-validator
 /// Profile-1 genesis without any `p2p_peer_id` binding trusts BLS-signed
 /// H2-v4 messages instead of transport ids, as the follower does. Mixed
@@ -1574,27 +1589,23 @@ fn derive_ed25519_keypair(index: u32) -> eyre::Result<libp2p::identity::Keypair>
     deterministic_validator_keypair(index)
 }
 
+/// Resolves a hex secret from `variable`: inline hex, or `@<path>` naming a
+/// private file (mode 0600 or 0400, owned by the node's uid). Inline hex
+/// leaves the secret in the process environment, so it logs a WARN.
 fn read_secret_hex(variable: &str, configured: &str) -> eyre::Result<String> {
-    if let Some(path) = configured.strip_prefix('@') {
-        if path.is_empty() {
-            return Err(eyre::eyre!(
-                "{variable} @file reference must contain a path"
-            ));
-        }
-        let metadata = std::fs::metadata(path)
-            .map_err(|error| eyre::eyre!("cannot inspect {variable} key file {path}: {error}"))?;
-        if !metadata.is_file() {
-            return Err(eyre::eyre!("{variable} key path is not a file: {path}"));
-        }
-        let value = std::fs::read_to_string(path)
-            .map_err(|error| eyre::eyre!("cannot read {variable} key file {path}: {error}"))?;
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(eyre::eyre!("{variable} key file is empty: {path}"));
-        }
-        return Ok(value.to_owned());
+    let (value, from_file) =
+        secret_file::resolve_secret(variable, configured).map_err(|error| eyre::eyre!(error))?;
+    if !from_file {
+        warn!(
+            target: "n42::cli",
+            "{variable} holds the key inline in the environment; use an @file reference (mode 0600) outside tests"
+        );
     }
-    Ok(configured.to_owned())
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(eyre::eyre!("{variable} is empty"));
+    }
+    Ok(value.to_owned())
 }
 
 fn load_explicit_p2p_keypair(
@@ -2142,10 +2153,21 @@ fn main() {
             info!(target: "n42::cli", "Profile-1 follower: no validator key; this node never votes, times out or proposes");
             BlsSecretKey::random().map_err(|error| eyre::eyre!("failed to generate a BLS key: {error}"))?
         } else if let Ok(ks_path) = std::env::var("N42_KEYSTORE_PATH") {
-            let password = std::env::var("N42_KEYSTORE_PASSWORD").unwrap_or_else(|_| {
+            let configured_password = std::env::var("N42_KEYSTORE_PASSWORD").unwrap_or_else(|_| {
                 eprintln!("ERROR: N42_KEYSTORE_PASSWORD required when using N42_KEYSTORE_PATH");
                 std::process::exit(1);
             });
+            // `@<path>` reads the password from a private file; the file
+            // content minus one trailing line break is the password.
+            let (password, password_from_file) =
+                secret_file::resolve_secret("N42_KEYSTORE_PASSWORD", &configured_password)
+                    .unwrap_or_else(|e| {
+                        eprintln!("ERROR: Failed to load N42_KEYSTORE_PASSWORD: {e}");
+                        std::process::exit(1);
+                    });
+            if !password_from_file {
+                warn!(target: "n42::cli", "N42_KEYSTORE_PASSWORD holds the password inline in the environment; use an @file reference (mode 0600) outside tests");
+            }
             info!(target: "n42::cli", path = ks_path, "loading validator key from encrypted keystore");
             let ks = keystore::Keystore::load(std::path::Path::new(&ks_path))
                 .unwrap_or_else(|e| {
@@ -2167,9 +2189,6 @@ fn main() {
                     eprintln!("ERROR: Failed to load N42_VALIDATOR_KEY: {e}");
                     std::process::exit(1);
                 });
-            if !configured_key.starts_with('@') {
-                warn!(target: "n42::cli", "using plaintext N42_VALIDATOR_KEY — use N42_KEYSTORE_PATH or an @file reference for production");
-            }
             let bytes = hex::decode(&hex_key).unwrap_or_else(|e| {
                 eprintln!("ERROR: N42_VALIDATOR_KEY must be valid hex: {e}");
                 std::process::exit(1);
@@ -2183,6 +2202,12 @@ fn main() {
                 std::process::exit(1);
             })
         } else {
+            if let Err(error) =
+                ensure_random_key_allowed(profile1.is_some(), env_bool("N42_OBSERVER_MODE"))
+            {
+                eprintln!("ERROR: {error}");
+                std::process::exit(1);
+            }
             warn!(target: "n42::cli", "No validator key configured, generating random key (dev mode)");
             BlsSecretKey::random().unwrap_or_else(|error| {
                 eprintln!("ERROR: Failed to generate random BLS key: {error}");
@@ -5082,6 +5107,29 @@ mod observer_identity_tests {
         assert!(read_secret_hex("N42_TEST_KEY", "@").is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn secret_hex_refuses_a_key_file_readable_by_group_or_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "  001122aabb  ").unwrap();
+        let reference = format!("@{}", file.path().display());
+        assert_eq!(
+            read_secret_hex("N42_TEST_KEY", &reference).unwrap(),
+            "001122aabb"
+        );
+
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = read_secret_hex("N42_TEST_KEY", &reference)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("chmod 600"), "{error}");
+        assert!(
+            !error.contains("001122aabb"),
+            "the error must not echo the key: {error}"
+        );
+    }
+
     #[test]
     fn vote_log_watermarks_do_not_manufacture_a_restart_view_transition() {
         assert_eq!(restart_entry_view(1000, 1001, 1002), 1000);
@@ -5225,6 +5273,22 @@ mod observer_identity_tests {
         assert!(refused(false, false, false).contains("Profile-1 entry form"));
         assert!(refused(true, true, false).contains("N42_OBSERVER_MODE"));
         assert!(refused(true, false, true).contains("no validator key"));
+    }
+
+    #[test]
+    fn a_profile1_validator_without_a_key_is_refused() {
+        let error = ensure_random_key_allowed(true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no validator key configured on a Profile-1 genesis"),
+            "{error}"
+        );
+        assert!(error.contains("N42_FOLLOWER_MODE=1"), "{error}");
+        // Keyless roles and legacy (dev) geneses keep the random key.
+        assert!(ensure_random_key_allowed(true, true).is_ok());
+        assert!(ensure_random_key_allowed(false, false).is_ok());
+        assert!(ensure_random_key_allowed(false, true).is_ok());
     }
 
     #[test]

@@ -115,13 +115,29 @@ impl Keystore {
         }
         let json =
             serde_json::to_string_pretty(self).map_err(|e| format!("serialize keystore: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("write keystore to {}: {e}", path.display()))
+        // The keystore is a secret file: create it 0600 and tighten an
+        // existing file before writing, so `load` accepts it.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
+            .open(path)
+            .map_err(|e| format!("write keystore to {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("restrict keystore {}: {e}", path.display()))?;
+        }
+        std::io::Write::write_all(&mut file, json.as_bytes())
+            .map_err(|e| format!("write keystore to {}: {e}", path.display()))
     }
 
-    /// Loads a keystore from a JSON file.
+    /// Loads a keystore from a JSON file. The file must be private to the
+    /// node's user (see [`crate::secret_file`]).
     pub fn load(path: &Path) -> Result<Self, String> {
-        let json = std::fs::read_to_string(path)
-            .map_err(|e| format!("read keystore {}: {e}", path.display()))?;
+        let json = crate::secret_file::read_private_file("N42_KEYSTORE_PATH", path)?;
         serde_json::from_str(&json).map_err(|e| format!("parse keystore {}: {e}", path.display()))
     }
 }
@@ -148,15 +164,32 @@ mod tests {
         let secret = [0xEFu8; 32];
         let keystore = Keystore::encrypt(&secret, "file-test").unwrap();
 
-        let dir = std::env::temp_dir().join("n42-keystore-test");
-        std::fs::create_dir_all(&dir).ok();
-        let path = dir.join("test-keystore.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test-keystore.json");
 
         keystore.save(&path).unwrap();
         let loaded = Keystore::load(&path).unwrap();
         assert_eq!(loaded.decrypt("file-test").unwrap(), secret);
+    }
 
-        std::fs::remove_file(&path).ok();
-        std::fs::remove_dir(&dir).ok();
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_a_private_file_and_load_refuses_an_open_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let keystore = Keystore::encrypt(&[0x11u8; 32], "perm-test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keystore.json");
+
+        // An existing world-readable file is tightened by save.
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        keystore.save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(Keystore::load(&path).is_ok());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let error = Keystore::load(&path).err().unwrap();
+        assert!(error.contains("chmod 600"), "{error}");
     }
 }
