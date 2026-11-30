@@ -7172,6 +7172,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "n42-keygen"
+version = "0.5.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "hex",
+ "libp2p",
+ "n42-primitives",
+ "tempfile",
+]
+
+[[package]]
 name = "n42-mobile"
 version = "0.5.1"
 dependencies = [
