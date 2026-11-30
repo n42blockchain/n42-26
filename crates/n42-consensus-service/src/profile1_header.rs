@@ -454,13 +454,15 @@ pub fn check_profile1_import_time(
     Ok(())
 }
 
-/// B4, vote half: `time <= floor(now) + 2`, checked before the Round-1 vote
-/// only (never on import of a committed block).
+/// B4, live half: `time <= floor(now) + 2`. Clarified 2026-11-29: every live
+/// acceptance point (gossip validation, the Round-1 vote gate and live block
+/// import) uses this one bound and none is stricter; historical import,
+/// catch-up range import and journal replay apply no wall-clock bound.
 pub fn check_profile1_vote_time(
     header: &Profile1Header,
     now_unix: u64,
 ) -> Result<(), Profile1HeaderInvalid> {
-    let bound = now_unix.saturating_add(2);
+    let bound = n42_network::gossipsub::profile1::live_time_bound(now_unix);
     if header.header.timestamp > bound {
         return Err(Profile1HeaderInvalid::TimeFuture {
             time: header.header.timestamp,
@@ -537,6 +539,9 @@ impl Profile1Refusal {
             // AM38 item 6 judges one proposal of the block, not the block: a
             // later proposal on another justify may pass.
             Self::Invalid(Profile1HeaderInvalid::HeaderViewBound { .. }) => false,
+            // B4's live bound depends on the local clock, not on the block:
+            // the same block passes later, and catch-up applies no bound.
+            Self::Invalid(Profile1HeaderInvalid::TimeFuture { .. }) => false,
             Self::Invalid(_) | Self::Layout(_) => true,
             _ => false,
         }
@@ -673,7 +678,7 @@ impl Profile1ImportGate {
         self.seal_key.clone()
     }
 
-    /// Replaces the vote clock (unix seconds); for tests.
+    /// Replaces the clock of the B4 live bound (unix seconds); for tests.
     pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
         self.clock = clock;
         self
@@ -893,11 +898,42 @@ impl Profile1ImportGate {
 
     /// B4, vote half, for an admitted block at the gate's clock.
     pub fn check_vote(&self, hash: &B256) -> Result<(), Profile1Refusal> {
+        self.check_live_time(hash)
+    }
+
+    /// B4 live bound (`time <= floor(now) + 2`) for an admitted block at the
+    /// gate's clock: the check of every live acceptance point. Never cached
+    /// as a refusal: the header stays admitted, so the same block is accepted
+    /// through catch-up (no clock) or live once the clock has moved on.
+    pub fn check_live_time(&self, hash: &B256) -> Result<(), Profile1Refusal> {
         let header = self
             .admitted
             .get(hash)
             .ok_or(Profile1Refusal::HeaderUnknown(*hash))?;
         check_profile1_vote_time(header, (self.clock)()).map_err(Profile1Refusal::Invalid)
+    }
+
+    /// [`Self::admit_known`] for live block import: the clock-free checks,
+    /// then the B4 live bound. Catch-up, range import and journal replay use
+    /// [`Self::admit_known`] / [`Self::admit_block`] (no clock).
+    pub fn admit_live_known(
+        &mut self,
+        hash: B256,
+        raw: Option<&[u8]>,
+    ) -> Result<B256, Profile1Refusal> {
+        let hash = self.admit_known(hash, raw)?;
+        self.check_live_time(&hash)?;
+        Ok(hash)
+    }
+
+    /// [`Self::admit_block`] for live block import, with the B4 live bound.
+    pub fn admit_live_block(
+        &mut self,
+        block: &n42_network::Gov5GossipBlock,
+    ) -> Result<B256, Profile1Refusal> {
+        let hash = self.admit_block(block)?;
+        self.check_live_time(&hash)?;
+        Ok(hash)
     }
 
     /// AM38 item 6 for an admitted block proposed in `proposal_view` on a
@@ -1272,6 +1308,114 @@ mod tests {
                 assert!(refusal.is_permanent(), "{name}");
             }
         }
+    }
+
+    thread_local! {
+        static TEST_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn test_now() -> u64 {
+        TEST_NOW.with(std::cell::Cell::get)
+    }
+
+    fn set_test_now(now: u64) {
+        TEST_NOW.with(|cell| cell.set(now));
+    }
+
+    /// B4 (clarified 2026-11-29): the live bound is `time <= floor(now) + 2`.
+    #[test]
+    fn b4_live_bound_is_floor_now_plus_two() {
+        let f = Fixture::load();
+        let time = f.block2.header.timestamp;
+        for (now, ok) in [
+            (time, true),
+            (time - 1, true),
+            (time - 2, true),
+            (time - 3, false),
+        ] {
+            let result = check_profile1_vote_time(&f.block2, now);
+            assert_eq!(result.is_ok(), ok, "now = time - {}", time - now);
+            if let Err(error) = result {
+                assert_eq!(
+                    error,
+                    Profile1HeaderInvalid::TimeFuture {
+                        time,
+                        bound: now + 2
+                    }
+                );
+            }
+        }
+    }
+
+    /// Live import and the Round-1 vote refuse `floor(now) + 3` and accept
+    /// `floor(now) + 2` and `+ 1`; the refusal is not cached, so the same
+    /// block passes once the clock moves on.
+    #[test]
+    fn b4_live_import_and_vote_share_the_bound() {
+        let f = Fixture::load();
+        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let mut gate = Profile1ImportGate::new(&config, f.genesis.clone())
+            .unwrap()
+            .with_clock(test_now);
+        let time = f.block2.header.timestamp;
+        set_test_now(time - 3);
+        gate.admit_live_known(f.block1.hash(), Some(&f.block1.encode()))
+            .unwrap();
+        let raw = f.block2.encode();
+        let hash = f.block2.hash();
+
+        let refusal = gate.admit_live_known(hash, Some(&raw)).unwrap_err();
+        assert_eq!(refusal.rule(), "B4", "{refusal}");
+        assert!(matches!(
+            refusal,
+            Profile1Refusal::Invalid(Profile1HeaderInvalid::TimeFuture { .. })
+        ));
+        assert!(
+            !refusal.is_permanent(),
+            "clock-dependent, not the block's fault"
+        );
+        assert_eq!(gate.check_vote(&hash), Err(refusal));
+
+        for ahead in [2, 1, 0] {
+            set_test_now(time - ahead);
+            assert_eq!(
+                gate.admit_live_known(hash, Some(&raw)),
+                Ok(hash),
+                "+{ahead}"
+            );
+            assert_eq!(gate.check_vote(&hash), Ok(()), "+{ahead}");
+        }
+    }
+
+    /// Catch-up, range import and journal replay admit through the
+    /// clock-free gate: a header far ahead of the injected clock is accepted
+    /// there, while live import of the same header is refused (B4).
+    #[test]
+    fn b4_catchup_admits_without_a_clock() {
+        let f = Fixture::load();
+        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        set_test_now(0);
+        let mut live = Profile1ImportGate::new(&config, f.genesis.clone())
+            .unwrap()
+            .with_clock(test_now);
+        live.admit(f.block1.clone()).unwrap();
+        let raw = f.block2.encode();
+        let hash = f.block2.hash();
+        assert!(matches!(
+            live.admit_live_known(hash, Some(&raw)),
+            Err(Profile1Refusal::Invalid(
+                Profile1HeaderInvalid::TimeFuture { .. }
+            ))
+        ));
+        // A live refusal does not poison catch-up of the same block.
+        assert_eq!(live.admit_raw(hash, &raw), Ok(hash));
+
+        let mut catchup = Profile1ImportGate::new(&config, f.genesis.clone())
+            .unwrap()
+            .with_clock(test_now);
+        assert_eq!(catchup.admit(f.block1.clone()), Ok(f.block1.hash()));
+        assert_eq!(catchup.admit_raw(hash, &raw), Ok(hash));
+        assert_eq!(catchup.admit(f.block2.clone()), Ok(hash));
     }
 
     /// AM38 item 6: `justify.view < header.view <= proposal.view`, at the

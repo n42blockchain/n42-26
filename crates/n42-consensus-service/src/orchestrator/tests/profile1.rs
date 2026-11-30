@@ -415,11 +415,28 @@ async fn round1_vote_waits_until_the_header_time_is_near() {
     let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
     let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
         .with_profile1_gate(gate.with_clock(vote_clock));
-    for (raw, view) in [(&f.block1, 1), (&header, 2)] {
-        let (hash, broadcast) = block_data(raw, view);
-        orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
-        assert!(orch.pending_block_data.contains_key(&hash));
-    }
+    let time = Profile1Header::decode(&header).unwrap().header.timestamp;
+    // B4 live import shares the vote's bound: at the vector's clock the
+    // header is more than 2 s ahead and live import refuses it, without
+    // poisoning it; two seconds before its time it is imported.
+    VOTE_CLOCK.store(now, Ordering::SeqCst);
+    let (block1_hash, block1_data) = block_data(&f.block1, 1);
+    orch.handle_block_data(bincode::serialize(&block1_data).unwrap()).await;
+    assert!(orch.pending_block_data.contains_key(&block1_hash));
+    let (hash, broadcast) = block_data(&header, 2);
+    orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+        .await;
+    assert!(
+        !orch.pending_block_data.contains_key(&hash),
+        "B4: live import refused"
+    );
+    VOTE_CLOCK.store(time - 2, Ordering::SeqCst);
+    orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+        .await;
+    assert!(
+        orch.pending_block_data.contains_key(&hash),
+        "B4: imported at floor(now) + 2"
+    );
     while cmd_rx.try_recv().is_ok() {}
     let block_hash = alloy_primitives::keccak256(&header);
     let vote = ConsensusMessage::Vote(Vote {
@@ -437,7 +454,6 @@ async fn round1_vote_waits_until_the_header_time_is_near() {
     // Two seconds before the header's time the bound holds. AM38 item 6:
     // the vote also needs the proposal's justify view below the header view
     // (2), so the engine's record of it decides too.
-    let time = Profile1Header::decode(&header).unwrap().header.timestamp;
     VOTE_CLOCK.store(time - 2, Ordering::SeqCst);
     orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone())).await;
     assert!(cmd_rx.try_recv().is_err(), "AM38: no justify view recorded, no vote");
