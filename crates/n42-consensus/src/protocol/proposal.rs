@@ -721,7 +721,7 @@ impl ConsensusEngine {
             && self.round_state.may_vote_in(pending.view)
         {
             let view = pending.view;
-            if self.extends_justify(block_hash) {
+            if self.deferred_vote_is_safe() && self.extends_justify(block_hash) {
                 // A follower (observer) runs the same gate but never signs;
                 // say so instead of claiming a vote went out.
                 if self.is_local_validator_active_for_view(view) {
@@ -793,7 +793,7 @@ impl ConsensusEngine {
             && self.round_state.may_vote_in(pending.view)
         {
             let view = pending.view;
-            if self.extends_justify(block_hash) {
+            if self.deferred_vote_is_safe() && self.extends_justify(block_hash) {
                 tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "checked vote: deferred check passed before the import, sending vote");
                 self.send_vote(view, block_hash)?;
             }
@@ -808,6 +808,35 @@ impl ConsensusEngine {
             self.checked_parents.remove(&block_hash);
             self.refused_blocks.insert(block_hash, ());
         }
+    }
+
+    /// N4: the HotStuff-2 voting rule again when a deferred Round-1 vote is
+    /// released. The lock can rise between the proposal and its import (a
+    /// later verified QC, AM38 item 1). The vote stays safe when the justify
+    /// is at or above the new lock, or when the lock is on the proposal's
+    /// own block or on its justify block (the proposal extends the lock; a
+    /// PrepareQC of this very proposal arriving before its import is the
+    /// common case, gov5 `round2_gate`). Otherwise it is withheld.
+    pub(super) fn deferred_vote_is_safe(&self) -> bool {
+        let Some(pending) = self.pending_proposal.as_ref() else {
+            return true;
+        };
+        let locked = self.round_state.locked_qc();
+        let locked_view = locked.view;
+        if pending.justify_view >= locked_view
+            || locked.block_hash == pending.block_hash
+            || locked.block_hash == pending.justify_block
+        {
+            return true;
+        }
+        tracing::warn!(target: "n42::interop::h2v4",
+            view = pending.view,
+            block_hash = %pending.block_hash,
+            justify_view = pending.justify_view,
+            locked_view,
+            "deferred Round-1 vote withheld: the lock rose above the proposal's justify"
+        );
+        false
     }
 
     /// The extends rule: a proposal's block has to be a child of the block its

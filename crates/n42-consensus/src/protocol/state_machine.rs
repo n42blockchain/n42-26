@@ -7664,6 +7664,131 @@ mod tests {
         assert_eq!(engine.round1_vote_justify_view(4, &block), None);
     }
 
+    // ── v1.3.1 audit ──
+
+    /// A Profile-1 follower (index 3 of 4) at `view`: H2-v4 signing and
+    /// execution-gated Round 1.
+    fn v131_profile1_engine_at(
+        view: ViewNumber,
+    ) -> (
+        ConsensusEngine,
+        Vec<n42_primitives::BlsSecretKey>,
+        ValidatorSet,
+        mpsc::Receiver<EngineOutput>,
+    ) {
+        let (mut engine, sks, vs, rx, _log) = am38_engine_at(view);
+        enable_test_h2(&mut engine);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        (engine, sks, vs, rx)
+    }
+
+    fn v131_proposal(
+        engine: &ConsensusEngine,
+        view: ViewNumber,
+        block_hash: B256,
+        justify_qc: QuorumCertificate,
+        sks: &[n42_primitives::BlsSecretKey],
+    ) -> Proposal {
+        let leader = engine.leader_index_for_view(view);
+        let message = engine
+            .signing_profile
+            .proposal_message(view, block_hash, &None);
+        Proposal {
+            view,
+            block_hash,
+            justify_qc,
+            proposer: leader,
+            signature: engine.signing_profile.sign(&sks[leader as usize], &message),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        }
+    }
+
+    /// A Timeout signed under the engine's signing profile (`signer` may
+    /// differ from `sender` to forge the sender signature).
+    fn v131_timeout(
+        engine: &ConsensusEngine,
+        view: ViewNumber,
+        sender: u32,
+        signer: u32,
+        high_qc: QuorumCertificate,
+        sks: &[n42_primitives::BlsSecretKey],
+    ) -> ConsensusMessage {
+        let message = engine.signing_profile.timeout_message(view);
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc,
+            sender,
+            signature: engine.signing_profile.sign(&sks[signer as usize], &message),
+        })
+    }
+
+    /// N4: a deferred Round-1 vote re-checks the voting rule when the
+    /// import releases it; a lock that rose above the justify withholds it.
+    #[test]
+    fn n4_a_deferred_vote_is_withheld_once_the_lock_rises_above_its_justify() {
+        let (mut engine, sks, vs, _rx) = v131_profile1_engine_at(5);
+        let block = B256::repeat_byte(0x55);
+        let justify = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        let proposal = v131_proposal(&engine, 5, block, justify.clone(), &sks);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_ne!(engine.last_voted_view(), 5, "waiting for the import");
+
+        // A verified current-view Timeout raises the lock to view 4.
+        let qc4 = am33_qc(&engine, 4, B256::repeat_byte(0x44), false, &sks, &vs);
+        let timeout = v131_timeout(&engine, 5, 0, 0, qc4, &sks);
+        engine
+            .process_event(ConsensusEvent::Message(timeout))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 4);
+
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: justify.block_hash,
+            })
+            .unwrap();
+        assert_ne!(engine.last_voted_view(), 5, "justify 3 is below lock 4");
+        assert_eq!(engine.round1_vote_justify_view(5, &block), None);
+    }
+
+    /// N4: a lock on the proposal's own block (its PrepareQC arrived before
+    /// the import, gov5 `round2_gate`) does not withhold the deferred vote.
+    #[test]
+    fn n4_a_lock_on_the_proposed_block_itself_keeps_the_deferred_vote() {
+        let (mut engine, sks, vs, _rx) = v131_profile1_engine_at(5);
+        let block = B256::repeat_byte(0x55);
+        let justify = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                v131_proposal(&engine, 5, block, justify.clone(), &sks),
+            )))
+            .unwrap();
+        let own = am33_qc(&engine, 5, block, false, &sks, &vs);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                PrepareQC {
+                    view: 5,
+                    block_hash: block,
+                    qc: own,
+                },
+            )))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 5);
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: justify.block_hash,
+            })
+            .unwrap();
+        assert_eq!(engine.last_voted_view(), 5, "the lock is on this block");
+    }
+
     // ── E7a: no vote after a Timeout ──
 
     fn e7a_native_proposal(
