@@ -211,8 +211,35 @@ impl ConsensusService {
     }
 
     fn note_persisted_view(&self, view: u64) {
-        self.persisted_view
-            .fetch_max(view, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        self.persisted_view.fetch_max(view, Relaxed);
+        // A snapshot at or above the unpersisted view covers it (AM38/E15).
+        let unpersisted = self.unpersisted_view.load(Relaxed);
+        if unpersisted != 0 && unpersisted <= view {
+            self.unpersisted_view.store(0, Relaxed);
+            info!(target: "n42::cl::sync", view, unpersisted, "view persisted; production allowed again (AM38/E15)");
+        }
+    }
+
+    /// AM38 item 9 / E15: whether production (build, seal, proposal) for
+    /// `view` must be refused because the view change into it was never
+    /// persisted. A restart would restore a lower view, and this node could
+    /// then propose a second, different block in `view`. The persist is
+    /// retried first; production goes ahead only if the retry succeeds.
+    /// Voting is not covered by this rule.
+    pub(super) fn refuse_unpersisted_production(&self, view: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let covers = |unpersisted: u64| unpersisted != 0 && view <= unpersisted;
+        if !covers(self.unpersisted_view.load(Relaxed)) {
+            return false;
+        }
+        self.persist_view_change();
+        if !covers(self.unpersisted_view.load(Relaxed)) {
+            return false;
+        }
+        counter!("n42_unpersisted_view_production_refused_total").increment(1);
+        warn!(target: "n42::cl::sync", view, "view not persisted; refusing to produce in this view (AM38/E15)");
+        true
     }
 
     /// AM38 item 9: persist the current view and `c` once the view moved
@@ -240,6 +267,10 @@ impl ConsensusService {
                 debug!(target: "n42::cl::sync", view, consecutive_timeouts = snapshot.consecutive_timeouts, "view change persisted (AM38)");
             }
             Err(error) => {
+                // AM38 item 9 / E15: no production in this view until a
+                // snapshot covering it is written.
+                self.unpersisted_view
+                    .fetch_max(view, std::sync::atomic::Ordering::Relaxed);
                 error!(target: "n42::cl::sync", view, %error, "failed to persist the view change");
             }
         }

@@ -140,16 +140,55 @@ pub(super) const MAX_PENDING_BLOCK_DATA: usize = 16;
 /// Maximum number of blocks in the syncing retry queue.
 const MAX_SYNCING_QUEUE_SIZE: usize = 8;
 
-fn eager_import_already_validated(
-    guard: &std::sync::atomic::AtomicU64,
-    block_number: u64,
-) -> Option<u64> {
-    let validated = guard.load(std::sync::atomic::Ordering::Acquire);
-    (validated >= block_number).then_some(validated)
+/// How many eager-validated block hashes the guard remembers.
+const EAGER_IMPORT_GUARD_CAPACITY: usize = 256;
+
+/// Block hashes for which an eager import received `new_payload(Valid)`.
+///
+/// Keyed by hash, not height. After a timeout the next leader re-proposes at
+/// a height whose timed-out block may already have reached reth (delivered
+/// late, after the TC). A height watermark dropped that fork sibling before
+/// `new_payload`: an H2 follower then never released its commit vote, and a
+/// leader could not build on its locked parent, until the views timed out
+/// (mxc3 J-n26, views 92-94). Only the exact validated hash is skipped.
+#[derive(Debug, Default)]
+pub(super) struct EagerImportGuard {
+    inner: std::sync::Mutex<EagerImportGuardInner>,
 }
 
-fn mark_eager_import_valid(guard: &std::sync::atomic::AtomicU64, block_number: u64) -> u64 {
-    guard.fetch_max(block_number, std::sync::atomic::Ordering::AcqRel)
+#[derive(Debug, Default)]
+struct EagerImportGuardInner {
+    order: std::collections::VecDeque<B256>,
+    hashes: std::collections::HashSet<B256>,
+}
+
+impl EagerImportGuard {
+    /// Whether reth already returned `Valid` for this exact block.
+    pub(super) fn already_validated(&self, hash: B256) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hashes
+            .contains(&hash)
+    }
+
+    /// Records a `Valid` eager import of `hash`, evicting the oldest entry
+    /// beyond the capacity.
+    pub(super) fn mark_valid(&self, hash: B256) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.hashes.insert(hash) {
+            return;
+        }
+        inner.order.push_back(hash);
+        while inner.order.len() > EAGER_IMPORT_GUARD_CAPACITY {
+            if let Some(oldest) = inner.order.pop_front() {
+                inner.hashes.remove(&oldest);
+            }
+        }
+    }
 }
 
 /// Only Engine API `VALID` means the payload was fully executed and may advance
@@ -311,6 +350,15 @@ impl ConsensusService {
             }
             self.next_build_at = None;
             self.next_slot_timestamp = None;
+            return;
+        }
+        // AM38 item 9 / E15: nothing is built in a view whose view change
+        // was not persisted. The persist is retried with the build retry.
+        let target_view = ahead.map_or_else(|| self.engine.current_view(), |context| context.view);
+        if self.refuse_unpersisted_production(target_view) {
+            if ahead.is_none() {
+                self.schedule_build_retry();
+            }
             return;
         }
         let el = match &self.el {
@@ -565,8 +613,15 @@ impl ConsensusService {
                             last_err = None;
                             break;
                         }
-                        warn!(target: "n42::cl::exec_bridge", "fork_choice_updated did not return payload_id, scheduling retry");
-                        // FCU returned SYNCING — reth hasn't caught up yet.
+                        warn!(target: "n42::cl::exec_bridge", parent = %fcu_state.head_block_hash,
+                            status = ?result.payload_status.status,
+                            "fork_choice_updated did not return payload_id, scheduling retry");
+                        // FCU returned SYNCING: reth may lack the locked
+                        // parent. When this node holds the parent's data, send
+                        // it to reth now so the retry in this view can build,
+                        // instead of retrying the same forkchoice until the
+                        // view times out (mxc3 J-n26, views 93-94).
+                        self.reimport_build_parent(fcu_state.head_block_hash);
                         // Clear both guards so the retry can re-attempt.
                         self.building_on_parent = None;
                         self.build_triggered_at = None;
@@ -605,7 +660,7 @@ impl ConsensusService {
     /// parent is an own block that is sealed, which the engine may not have
     /// yet (`N42_BUILD_ON_OUTPUT`).
     pub(super) async fn build_on_output(&mut self, context: super::PayloadBuildContext) {
-        if self.leader_disabled {
+        if self.leader_disabled || self.refuse_unpersisted_production(context.view) {
             return;
         }
         let Some(el) = self.el.clone() else {
@@ -1187,10 +1242,8 @@ impl ConsensusService {
                 if bad_blocks.should_skip(hash, "block_data_eager") {
                     return;
                 }
-                if let Some(validated) =
-                    eager_import_already_validated(block_guard.as_ref(), block_number)
-                {
-                    info!(target: "n42::cl::exec_bridge", %hash, view, block_number, validated, "follower eager import: skipping already validated block number");
+                if block_guard.already_validated(hash) {
+                    info!(target: "n42::cl::exec_bridge", %hash, view, block_number, "follower eager import: skipping already validated block");
                     return;
                 }
 
@@ -1266,7 +1319,7 @@ impl ConsensusService {
                     // (stored, not executed) must fall through to the stale arm
                     // so a later commit never promotes an unexecuted block (F3).
                     Ok(status) if payload_was_fully_validated(&status.status) => {
-                        mark_eager_import_valid(block_guard.as_ref(), block_number);
+                        block_guard.mark_valid(hash);
                         let np_elapsed = import_start.elapsed().as_millis() as u64;
                         let follower_import_ms = block_data_received.elapsed().as_millis() as u64;
                         let ready_to_accept_ms = elapsed_since_unix_ms(leader_ready_unix_ms);
@@ -2003,7 +2056,7 @@ async fn handle_built_payload(
     bad_blocks: super::bad_block_cache::BadBlockCache,
     eager_import_done_tx: mpsc::Sender<EagerImportDone>,
     state_diff_ready_tx: Option<mpsc::Sender<super::StateDiffReady>>,
-    block_guard: Arc<std::sync::atomic::AtomicU64>,
+    block_guard: Arc<EagerImportGuard>,
     build_start: Instant,
     build_context: super::PayloadBuildContext,
     header_qc: Option<n42_network::Gov5HeaderQc>,
@@ -2442,7 +2495,7 @@ async fn handle_built_payload(
         };
         match outcome {
             Ok(status) if payload_was_fully_validated(&status.status) => {
-                mark_eager_import_valid(block_guard.as_ref(), block_number);
+                block_guard.mark_valid(hash);
                 info!(
                     target: "n42::interop::h2v4",
                     %hash,
@@ -2514,13 +2567,14 @@ async fn handle_built_payload(
     //    This is the key pipelining optimization — by the time finalize_committed_block
     //    runs after consensus commit, the block is likely already in reth (Case A).
     //
-    //    Guard: suppress only heights already accepted as Valid. A Syncing or
-    //    Accepted child must not prevent a late parent from reaching reth.
+    //    Guard: suppress only the exact blocks already accepted as Valid. A
+    //    Syncing or Accepted child must not prevent a late parent from reaching
+    //    reth, and a validated block must not hide its fork sibling.
     if bad_blocks.should_skip(hash, "leader_eager_import_pre_submit") {
         return;
     }
-    if let Some(validated) = eager_import_already_validated(block_guard.as_ref(), block_number) {
-        debug!(target: "n42::cl::exec_bridge", %hash, block_number, validated, "leader eager import: skipping already validated block number");
+    if block_guard.already_validated(hash) {
+        debug!(target: "n42::cl::exec_bridge", %hash, block_number, "leader eager import: skipping already validated block");
         return;
     }
     // Leader eager import: only run new_payload (no FCU).
@@ -2536,7 +2590,7 @@ async fn handle_built_payload(
         // executed) falls through to the stale arm so a later commit never
         // promotes an unexecuted block (F3).
         Ok(status) if payload_was_fully_validated(&status.status) => {
-            mark_eager_import_valid(block_guard.as_ref(), block_number);
+            block_guard.mark_valid(hash);
             let np_elapsed = import_start.elapsed().as_millis() as u64;
             info!(target: "n42::cl::exec_bridge", %hash, np_elapsed, "eager import: new_payload accepted (no FCU)");
             metrics::counter!("n42_eager_import_hits_total").increment(1);
@@ -3293,33 +3347,61 @@ mod payload_copy_tests {
 #[cfg(test)]
 mod eager_import_guard_tests {
     use super::{
-        BuiltPayloadLinkError, compact_block_enabled, eager_import_already_validated,
-        mark_eager_import_valid, payload_was_fully_validated,
+        BuiltPayloadLinkError, EAGER_IMPORT_GUARD_CAPACITY, EagerImportGuard,
+        compact_block_enabled, payload_was_fully_validated,
         should_broadcast_execution_output_with, validate_built_payload_linkage,
     };
     use alloy_primitives::B256;
     use alloy_rpc_types_engine::PayloadStatusEnum;
-    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn out_of_order_syncing_child_does_not_suppress_missing_parents() {
-        let guard = AtomicU64::new(95);
+        let guard = EagerImportGuard::default();
+        let [p98, p99, p100, c101] = [98u8, 99, 100, 101].map(B256::repeat_byte);
 
         // Block 101 reaches new_payload first and returns Syncing. The caller
         // deliberately does not mark that outcome, leaving all missing parents
         // eligible for submission.
-        assert_eq!(eager_import_already_validated(&guard, 101), None);
-        assert_eq!(eager_import_already_validated(&guard, 98), None);
-        assert_eq!(eager_import_already_validated(&guard, 99), None);
-        assert_eq!(eager_import_already_validated(&guard, 100), None);
+        for hash in [c101, p98, p99, p100] {
+            assert!(!guard.already_validated(hash));
+        }
 
-        mark_eager_import_valid(&guard, 98);
-        assert_eq!(eager_import_already_validated(&guard, 98), Some(98));
-        assert_eq!(eager_import_already_validated(&guard, 99), None);
+        guard.mark_valid(p98);
+        assert!(guard.already_validated(p98));
+        assert!(!guard.already_validated(p99));
 
-        mark_eager_import_valid(&guard, 100);
-        assert_eq!(eager_import_already_validated(&guard, 99), Some(100));
-        assert_eq!(eager_import_already_validated(&guard, 101), None);
+        guard.mark_valid(p100);
+        assert!(!guard.already_validated(p99));
+        assert!(!guard.already_validated(c101));
+    }
+
+    #[test]
+    fn a_validated_block_does_not_hide_its_fork_sibling_at_the_same_height() {
+        // mxc3 J-n26: the timed-out view's block reached reth after the TC
+        // and was validated at height 85; the next view's proposal at height
+        // 85 is a different block and must still be imported.
+        let guard = EagerImportGuard::default();
+        let late_block = B256::repeat_byte(0x4b);
+        let re_proposal = B256::repeat_byte(0xac);
+        guard.mark_valid(late_block);
+        assert!(guard.already_validated(late_block));
+        assert!(!guard.already_validated(re_proposal));
+        guard.mark_valid(re_proposal);
+        assert!(guard.already_validated(re_proposal));
+    }
+
+    #[test]
+    fn the_eager_import_guard_forgets_its_oldest_hashes_beyond_capacity() {
+        let guard = EagerImportGuard::default();
+        let hash = |i: usize| B256::left_padding_from(&(i as u64 + 1).to_be_bytes());
+        for i in 0..=EAGER_IMPORT_GUARD_CAPACITY {
+            guard.mark_valid(hash(i));
+        }
+        // Marking a known hash again does not evict anything.
+        guard.mark_valid(hash(EAGER_IMPORT_GUARD_CAPACITY));
+        assert!(!guard.already_validated(hash(0)));
+        assert!(guard.already_validated(hash(1)));
+        assert!(guard.already_validated(hash(EAGER_IMPORT_GUARD_CAPACITY)));
     }
 
     #[test]
@@ -3338,7 +3420,7 @@ mod eager_import_guard_tests {
     }
 
     #[test]
-    fn only_engine_valid_advances_the_eager_validation_watermark() {
+    fn only_engine_valid_marks_a_block_eager_validated() {
         for non_valid in [
             PayloadStatusEnum::Syncing,
             PayloadStatusEnum::Accepted,
@@ -3352,21 +3434,23 @@ mod eager_import_guard_tests {
             );
 
             // Model the caller's state transition: stale/syncing/invalid
-            // responses leave the watermark untouched, so missing parents
-            // remain eligible for import.
-            let guard = AtomicU64::new(41);
+            // responses leave the guard untouched, so the block remains
+            // eligible for import.
+            let guard = EagerImportGuard::default();
+            let hash = B256::repeat_byte(42);
             if payload_was_fully_validated(&non_valid) {
-                mark_eager_import_valid(&guard, 42);
+                guard.mark_valid(hash);
             }
-            assert_eq!(eager_import_already_validated(&guard, 42), None);
+            assert!(!guard.already_validated(hash));
         }
 
         assert!(payload_was_fully_validated(&PayloadStatusEnum::Valid));
-        let guard = AtomicU64::new(41);
+        let guard = EagerImportGuard::default();
+        let hash = B256::repeat_byte(42);
         if payload_was_fully_validated(&PayloadStatusEnum::Valid) {
-            mark_eager_import_valid(&guard, 42);
+            guard.mark_valid(hash);
         }
-        assert_eq!(eager_import_already_validated(&guard, 42), Some(42));
+        assert!(guard.already_validated(hash));
     }
 
     #[test]

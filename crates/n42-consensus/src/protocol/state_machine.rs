@@ -8127,27 +8127,26 @@ mod tests {
     }
 
     /// AM42 item 5: this node's own Timeout that completes the TC and moves
-    /// the view is still emitted, naming the view it was signed for.
+    /// the view is still emitted, naming the view it was signed for. With
+    /// four validators the second Timeout is f+1, so the own Timeout comes
+    /// from the AM33(b) join and completes TC(1).
     #[test]
     fn am42_own_timeout_that_completes_a_tc_is_still_published() {
         use crate::protocol::quorum::timeout_signing_message;
         let (mut engine, sks, _, mut rx) = make_engine(4, 2);
-        for sender in [0u32, 1] {
-            engine
-                .process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(
-                    TimeoutMessage {
-                        view: 1,
-                        high_qc: QuorumCertificate::genesis(),
-                        sender,
-                        signature: sks[sender as usize].sign(&timeout_signing_message(1)),
-                    },
-                )))
-                .unwrap();
-        }
-        assert_eq!(engine.current_view(), 1, "two timeouts form no TC");
+        let timeout = |sender: u32| {
+            ConsensusEvent::Message(ConsensusMessage::Timeout(TimeoutMessage {
+                view: 1,
+                high_qc: QuorumCertificate::genesis(),
+                sender,
+                signature: sks[sender as usize].sign(&timeout_signing_message(1)),
+            }))
+        };
+        engine.process_event(timeout(0)).unwrap();
+        assert_eq!(engine.current_view(), 1, "one timeout forms no TC");
         drain(&mut rx);
 
-        engine.on_timeout().unwrap();
+        engine.process_event(timeout(1)).unwrap();
         assert_eq!(engine.current_view(), 2, "own Timeout completed TC(1)");
         let outputs = drain(&mut rx);
         let own = outputs
@@ -8268,5 +8267,208 @@ mod tests {
         engine.set_vote_floor(15);
         engine.set_vote_floor(4);
         assert_eq!(engine.vote_floor(), 15);
+    }
+
+    // ── AM33(b): f+1 Timeouts for the current view make a member time it out ──
+
+    /// Seven validators: f = 2, so the join threshold is f+1 = 3 and a TC
+    /// needs n-f = 5. Three Timeouts make a member join without forming a TC.
+    const AM33B_N: usize = 7;
+
+    fn am33b_timeout(
+        view: ViewNumber,
+        sender: u32,
+        sks: &[n42_primitives::BlsSecretKey],
+    ) -> ConsensusMessage {
+        am33b_timeout_with_qc(view, sender, sks, QuorumCertificate::genesis())
+    }
+
+    fn am33b_timeout_with_qc(
+        view: ViewNumber,
+        sender: u32,
+        sks: &[n42_primitives::BlsSecretKey],
+        high_qc: QuorumCertificate,
+    ) -> ConsensusMessage {
+        let msg = crate::protocol::quorum::timeout_signing_message(view);
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc,
+            sender,
+            signature: sks[sender as usize].sign(&msg),
+        })
+    }
+
+    fn am33b_deliver(engine: &mut ConsensusEngine, message: ConsensusMessage) {
+        engine
+            .process_event(ConsensusEvent::Message(message))
+            .expect("valid message");
+    }
+
+    /// Views of the Timeouts this node broadcast.
+    fn am33b_own_timeouts(outputs: &[EngineOutput], me: u32) -> Vec<ViewNumber> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) if t.sender == me => {
+                    Some(t.view)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// "Timed out `view`" in every respect: TimedOut phase, `c` as expected,
+    /// the E7a record (no R1 vote, no CommitVote) and exactly one broadcast
+    /// Timeout for `view`.
+    fn am33b_assert_timed_out(
+        engine: &ConsensusEngine,
+        outputs: &[EngineOutput],
+        view: ViewNumber,
+        c: u32,
+    ) {
+        assert_eq!(engine.current_view(), view);
+        assert_eq!(engine.round_state.phase(), Phase::TimedOut);
+        assert_eq!(
+            engine.consecutive_timeouts(),
+            c,
+            "c counts the joined timeout once"
+        );
+        assert!(engine.round_state.timed_out_in(view), "E7a record");
+        assert!(!engine.round_state.may_vote_in(view));
+        assert!(!engine.round_state.may_commit_vote_in(view));
+        assert_eq!(am33b_own_timeouts(outputs, engine.my_index), vec![view]);
+    }
+
+    /// Entered at genesis: the third Timeout for the current view makes the
+    /// node time out at once, journalled before the broadcast; two do not.
+    #[test]
+    fn am33b_f_plus_one_current_view_timeouts_join() {
+        let (mut engine, sks, _, rx) = make_engine(AM33B_N, 0);
+        let log = Arc::new(OrderingVoteLog::new(rx, true));
+        engine.set_vote_log(log.clone());
+        am33b_deliver(&mut engine, am33b_timeout(1, 1, &sks));
+        am33b_deliver(&mut engine, am33b_timeout(1, 2, &sks));
+        assert_ne!(
+            engine.round_state.phase(),
+            Phase::TimedOut,
+            "f Timeouts do not join"
+        );
+        assert!(!engine.round_state.timed_out_in(1));
+        am33b_deliver(&mut engine, am33b_timeout(1, 3, &sks));
+        assert_eq!(engine.round_state.phase(), Phase::TimedOut);
+        assert_eq!(engine.consecutive_timeouts(), 1);
+        assert_eq!(engine.current_view(), 1, "4 of 5 Timeouts form no TC");
+        let events = log.events();
+        let journal = events
+            .iter()
+            .position(|e| e == "timeout:1")
+            .expect("journalled");
+        let sent = events
+            .iter()
+            .position(|e| e == "out:timeout:1")
+            .expect("broadcast");
+        assert!(journal < sent, "E7a: journalled before the broadcast");
+        assert_eq!(events.iter().filter(|e| *e == "out:timeout:1").count(), 1);
+    }
+
+    /// QC entry (a Timeout's high QC jumps the view): f+1 Timeouts for the
+    /// target view buffered before entry are replayed and the node times
+    /// out at once on entry. The QC jump resets `c`, the join counts one.
+    #[test]
+    fn am33b_join_on_entry_by_qc() {
+        let (mut engine, sks, vs, mut rx) = make_engine(AM33B_N, 0);
+        engine.on_timeout().unwrap();
+        assert_eq!(engine.consecutive_timeouts(), 1);
+        let high_qc =
+            build_test_prepare_qc(2, B256::repeat_byte(0x33), &sks, &vs, &[0, 1, 2, 3, 4]);
+        for sender in [1, 2, 3] {
+            let timeout = am33b_timeout_with_qc(3, sender, &sks, high_qc.clone());
+            engine.future_msg_buffer.push((3, timeout));
+        }
+        drain(&mut rx);
+        am33b_deliver(&mut engine, am33b_timeout_with_qc(4, 6, &sks, high_qc));
+        am33b_assert_timed_out(&engine, &drain(&mut rx), 3, 1);
+    }
+
+    /// Entry by a TC this node formed: two Timeouts for the next view were
+    /// buffered before entry and are counted on entry; the third, after
+    /// entry, makes the node time out. A TC does not reset `c`.
+    #[test]
+    fn am33b_join_after_entry_by_own_tc() {
+        let (mut engine, sks, _, mut rx) = make_engine(AM33B_N, 0);
+        let next = engine.view_after_tc(1);
+        engine.on_timeout().unwrap();
+        for sender in [5, 6] {
+            am33b_deliver(&mut engine, am33b_timeout(next, sender, &sks));
+        }
+        for sender in [1, 2, 3, 4] {
+            am33b_deliver(&mut engine, am33b_timeout(1, sender, &sks));
+        }
+        assert_eq!(engine.current_view(), next, "own TC entered the next view");
+        assert_eq!(engine.consecutive_timeouts(), 1);
+        assert_ne!(engine.round_state.phase(), Phase::TimedOut);
+        assert_eq!(
+            engine.timeout_collector.as_ref().map(|c| c.timeout_count()),
+            Some(2),
+            "Timeouts buffered before entry are counted on entry"
+        );
+        drain(&mut rx);
+        am33b_deliver(&mut engine, am33b_timeout(next, 1, &sks));
+        am33b_assert_timed_out(&engine, &drain(&mut rx), next, 2);
+    }
+
+    /// Entry by a TC received in a NewView: f+1 Timeouts for the new view
+    /// buffered before entry make the node time out at once on entry.
+    #[test]
+    fn am33b_join_on_entry_by_received_tc() {
+        let (mut engine, sks, vs, mut rx) = make_engine(AM33B_N, 0);
+        let next = engine.view_after_tc(1);
+        for sender in [4, 5, 6] {
+            engine
+                .future_msg_buffer
+                .push((next, am33b_timeout(next, sender, &sks)));
+        }
+        let leader = engine.leader_index_for_view(next);
+        let tc = test_tc(1, &sks, &vs, &[1, 2, 3, 4, 5]);
+        am33b_deliver(&mut engine, test_new_view(next, tc, leader, &sks));
+        am33b_assert_timed_out(&engine, &drain(&mut rx), next, 1);
+    }
+
+    /// Entry through f+1 future Timeouts (the weak-sync jump): the node
+    /// times the target view out once, `c += 1` once and one Timeout.
+    #[test]
+    fn am33b_weak_sync_entry_times_out_once() {
+        let (mut engine, sks, _, mut rx) = make_engine(AM33B_N, 0);
+        for sender in [1, 2, 3] {
+            am33b_deliver(&mut engine, am33b_timeout(3, sender, &sks));
+        }
+        am33b_assert_timed_out(&engine, &drain(&mut rx), 3, 1);
+    }
+
+    /// A node that already timed out the view does not time it out again on
+    /// f+1 Timeouts: neither after its timer fired (TimedOut phase) nor with
+    /// only the E7a record (as restored after a restart).
+    #[test]
+    fn am33b_already_timed_out_does_not_time_out_again() {
+        let (mut engine, sks, _, mut rx) = make_engine(AM33B_N, 0);
+        engine.on_timeout().unwrap();
+        drain(&mut rx);
+        for sender in [1, 2, 3] {
+            am33b_deliver(&mut engine, am33b_timeout(1, sender, &sks));
+        }
+        assert_eq!(engine.consecutive_timeouts(), 1, "no second c += 1");
+        assert!(
+            am33b_own_timeouts(&drain(&mut rx), 0).is_empty(),
+            "no second Timeout"
+        );
+
+        let (mut engine, sks, _, mut rx) = make_engine(AM33B_N, 0);
+        engine.round_state.record_timeout(1);
+        for sender in [1, 2, 3] {
+            am33b_deliver(&mut engine, am33b_timeout(1, sender, &sks));
+        }
+        assert_eq!(engine.consecutive_timeouts(), 0);
+        assert_ne!(engine.round_state.phase(), Phase::TimedOut);
+        assert!(am33b_own_timeouts(&drain(&mut rx), 0).is_empty());
     }
 }

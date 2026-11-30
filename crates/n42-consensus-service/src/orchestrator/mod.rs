@@ -1428,6 +1428,11 @@ pub struct ConsensusService {
     /// `state_file`. A view change above it writes a new snapshot, so the
     /// current view and `c` survive a crash during a run of timeouts.
     persisted_view: std::sync::atomic::AtomicU64,
+    /// AM38 item 9 / E15: the view whose view-change snapshot failed to
+    /// persist (0 = none). No block is built, sealed or proposed at or below
+    /// it until a later snapshot covering it succeeds; a restart would
+    /// restore a lower view and could propose a second block in it.
+    unpersisted_view: std::sync::atomic::AtomicU64,
     validator_set_for_sync: Option<ValidatorSet>,
     /// View at which a validator_changes block was applied during sync.
     /// Guards the epoch-advance check in the sync loop: we only fire advance_epoch
@@ -1565,10 +1570,11 @@ pub struct ConsensusService {
     timeout_view_diags: BTreeMap<u64, TimeoutViewDiag>,
     /// Last committed parent for which commit->build_start has already been recorded.
     commit_to_build_recorded_parent: Option<B256>,
-    /// Highest block number for which eager import received a deterministic
-    /// `new_payload(Valid)` verdict. Non-Valid attempts never advance it, so an
-    /// out-of-order child cannot suppress the missing parents needed for catch-up.
-    eager_import_block_guard: Arc<std::sync::atomic::AtomicU64>,
+    /// Block hashes for which eager import received a deterministic
+    /// `new_payload(Valid)` verdict. Non-Valid attempts are never recorded, so
+    /// an out-of-order child cannot suppress the missing parents needed for
+    /// catch-up, and a validated block never hides its fork sibling.
+    eager_import_block_guard: Arc<execution_bridge::EagerImportGuard>,
     /// Hashes whose follower eager import is still executing. The
     /// execution-ready deadline must not start a second import of a block
     /// that is already being executed: both would run the same block at once.
@@ -3247,6 +3253,16 @@ impl ConsensusService {
             return false;
         }
 
+        // AM38 item 9 / E15: the last gate before sealing the payload into a
+        // signed Proposal. A view whose view change was not persisted gets
+        // no proposal from this node; it is left by timeout.
+        if self.refuse_unpersisted_production(ready.context.view) {
+            if owns_guard {
+                self.build_triggered_at = None;
+            }
+            return false;
+        }
+
         let now = Instant::now();
         let timing = PipelineTiming {
             created: self.build_triggered_at.take().unwrap_or(now),
@@ -3797,6 +3813,7 @@ impl ConsensusService {
             sync_requested_peers: HashSet::new(),
             state_file: None,
             persisted_view: std::sync::atomic::AtomicU64::new(0),
+            unpersisted_view: std::sync::atomic::AtomicU64::new(0),
             validator_set_for_sync: None,
             epoch_sync_staged_view: None,
             mobile_packet_tx: None,
@@ -3846,7 +3863,7 @@ impl ConsensusService {
             last_commit_hash: None,
             timeout_view_diags: BTreeMap::new(),
             commit_to_build_recorded_parent: None,
-            eager_import_block_guard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            eager_import_block_guard: Arc::default(),
             eager_imports_in_flight: Arc::default(),
             rejected_block_data: Arc::default(),
             block_journal: None,
@@ -4091,6 +4108,7 @@ impl ConsensusService {
             sync_requested_peers: HashSet::new(),
             state_file: None,
             persisted_view: std::sync::atomic::AtomicU64::new(0),
+            unpersisted_view: std::sync::atomic::AtomicU64::new(0),
             validator_set_for_sync: None,
             epoch_sync_staged_view: None,
             mobile_packet_tx: None,
@@ -4140,7 +4158,7 @@ impl ConsensusService {
             last_commit_hash: None,
             timeout_view_diags: BTreeMap::new(),
             commit_to_build_recorded_parent: None,
-            eager_import_block_guard: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            eager_import_block_guard: Arc::default(),
             eager_imports_in_flight: Arc::default(),
             rejected_block_data: Arc::default(),
             block_journal: None,
@@ -7712,6 +7730,137 @@ mod tests {
         )));
     }
 
+    /// AM38 item 9 / E15: an orchestrator whose state file cannot be
+    /// written (its parent is a regular file), as leader of a locked parent.
+    fn am38_unpersistable_leader(
+        locked_parent: B256,
+    ) -> (
+        ConsensusService,
+        Arc<MockExecutionLayer>,
+        tempfile::TempDir,
+        std::path::PathBuf,
+    ) {
+        let (engine, output_rx) = make_test_engine_locked_on(locked_parent);
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let mock_el = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+            .with_state_persistence(blocker.join("consensus_state.json"));
+        orch.el = Some(mock_el.clone());
+        (orch, mock_el, dir, blocker)
+    }
+
+    fn drain_proposals(orch: &mut ConsensusService) -> Vec<u64> {
+        std::iter::from_fn(|| orch.output_rx.try_recv().ok())
+            .filter_map(|output| match output {
+                EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(p)) => Some(p.view),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// AM38 item 9 / E15: after the view change into v fails to persist, the
+    /// leader of v builds nothing and proposes nothing in v (a restart would
+    /// restore a lower view and could propose a second block in v). Once a
+    /// later view change persists, production resumes.
+    #[tokio::test]
+    async fn am38_unpersisted_view_refuses_production_until_a_later_persist() {
+        let locked_parent = B256::repeat_byte(0xA1);
+        let (mut orch, mock_el, _dir, blocker) = am38_unpersistable_leader(locked_parent);
+        assert_eq!(orch.engine.current_view(), 2);
+        assert!(orch.engine.is_current_leader());
+
+        orch.handle_engine_output(EngineOutput::ViewChanged { new_view: 2 })
+            .await;
+        assert!(
+            !blocker.join("consensus_state.json").exists(),
+            "the persist failed"
+        );
+        // Every production path refuses view 2.
+        orch.do_trigger_payload_build(None).await;
+        let context = PayloadBuildContext {
+            view: 2,
+            parent_hash: locked_parent,
+        };
+        orch.build_on_output(context).await;
+        assert!(mock_el.build_parents().is_empty(), "no build in view 2");
+        assert!(!orch.handle_payload_build_ready(PayloadBuildReady {
+            context,
+            block_hash: B256::repeat_byte(0xC2),
+            kind: ReadyKind::Payload,
+        }));
+        assert!(
+            drain_proposals(&mut orch).is_empty(),
+            "no proposal in view 2"
+        );
+
+        // The disk recovers; the TC that leaves view 2 is persisted in view 3.
+        std::fs::remove_file(&blocker).unwrap();
+        orch.engine.on_timeout().unwrap();
+        assert_eq!(orch.engine.current_view(), 3);
+        orch.handle_engine_output(EngineOutput::ViewChanged { new_view: 3 })
+            .await;
+        let state_path = blocker.join("consensus_state.json");
+        let snapshot = crate::persistence::load_consensus_state(&state_path)
+            .unwrap()
+            .expect("view 3 persisted");
+        assert_eq!(snapshot.current_view, 3);
+
+        orch.building_on_parent = None;
+        orch.do_trigger_payload_build(None).await;
+        assert!(
+            mock_el.build_parents().contains(&locked_parent),
+            "the leader builds in view 3"
+        );
+        let context = PayloadBuildContext {
+            view: 3,
+            parent_hash: locked_parent,
+        };
+        drain_proposals(&mut orch);
+        assert!(orch.handle_payload_build_ready(PayloadBuildReady {
+            context,
+            block_hash: B256::repeat_byte(0xC3),
+            kind: ReadyKind::Payload,
+        }));
+        assert_eq!(drain_proposals(&mut orch), vec![3]);
+    }
+
+    /// AM38 item 9 / E15: the persist is retried before producing; when the
+    /// retry succeeds the leader proposes in the same view.
+    #[tokio::test]
+    async fn am38_unpersisted_view_produces_after_a_successful_retry() {
+        let locked_parent = B256::repeat_byte(0xA1);
+        let (mut orch, _mock_el, _dir, blocker) = am38_unpersistable_leader(locked_parent);
+        orch.handle_engine_output(EngineOutput::ViewChanged { new_view: 2 })
+            .await;
+        let context = PayloadBuildContext {
+            view: 2,
+            parent_hash: locked_parent,
+        };
+        let ready = PayloadBuildReady {
+            context,
+            block_hash: B256::repeat_byte(0xC2),
+            kind: ReadyKind::Payload,
+        };
+        assert!(!orch.handle_payload_build_ready(ready));
+        assert!(drain_proposals(&mut orch).is_empty());
+
+        std::fs::remove_file(&blocker).unwrap();
+        assert!(orch.handle_payload_build_ready(ready));
+        assert_eq!(drain_proposals(&mut orch), vec![2]);
+        let state_path = blocker.join("consensus_state.json");
+        let snapshot = crate::persistence::load_consensus_state(&state_path)
+            .unwrap()
+            .expect("the retry persisted view 2");
+        assert_eq!(snapshot.current_view, 2);
+    }
+
     #[test]
     fn attaching_epoch_schedule_pre_stages_first_rotation() {
         let current_key = test_key(0x31);
@@ -8232,6 +8381,67 @@ mod tests {
         assert!(orch.async_commit_states.values().all(|state| {
             state.block_hash != block_hash || state.stage == AsyncCommitStage::Finalized
         }));
+    }
+
+    /// mxc3 J-n26: the timed-out view's block (A, height 85) reaches the
+    /// follower after the TC and is validated; the next view's proposal (B)
+    /// is a fork sibling at the same height. B must still go to the
+    /// execution layer, report its eager completion (which releases an H2
+    /// commit vote) and finalize when committed.
+    #[tokio::test]
+    async fn a_late_block_does_not_hide_the_re_proposal_at_its_height() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mock_el = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.el = Some(mock_el.clone());
+        orch.async_finalize_fcu = false;
+        let parent = B256::repeat_byte(0x71);
+        let late = B256::repeat_byte(0x4b);
+        let re_proposal = B256::repeat_byte(0xac);
+
+        async fn next_eager_done(orch: &mut ConsensusService) -> B256 {
+            tokio::time::timeout(Duration::from_secs(5), orch.eager_import_done_rx.recv())
+                .await
+                .expect("eager import completes")
+                .expect("eager import channel open")
+                .0
+        }
+
+        orch.handle_block_data(test_block_data_at_number(parent, late, 91, 85))
+            .await;
+        assert_eq!(next_eager_done(&mut orch).await, late);
+
+        orch.handle_block_data(test_block_data_at_number(parent, re_proposal, 92, 85))
+            .await;
+        assert_eq!(next_eager_done(&mut orch).await, re_proposal);
+        assert_eq!(mock_el.new_payload_hashes(), vec![late, re_proposal]);
+
+        orch.handle_block_committed(92, re_proposal, test_commit_qc(92, re_proposal), None)
+            .await;
+        orch.handle_eager_import_done(re_proposal, 1, parent, 85, false, None)
+            .await;
+        assert_eq!(mock_el.fcu_heads(), vec![re_proposal]);
+        assert_eq!(
+            orch.async_commit_states.get(&92).map(|state| state.stage),
+            Some(AsyncCommitStage::Finalized)
+        );
+
+        // The same block delivered again is not executed a second time.
+        orch.pending_block_data.remove(&late);
+        orch.handle_block_data(test_block_data_at_number(parent, late, 91, 85))
+            .await;
+        tokio::task::yield_now().await;
+        let late_imports = mock_el
+            .new_payload_hashes()
+            .into_iter()
+            .filter(|hash| *hash == late)
+            .count();
+        assert_eq!(late_imports, 1);
     }
 
     fn own_block_report(kind: ReadyKind, view: u64) -> PayloadBuildReady {
