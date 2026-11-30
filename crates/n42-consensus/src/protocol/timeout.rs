@@ -116,8 +116,11 @@ impl ConsensusEngine {
             if self.current_view() != recovery_view {
                 return Ok(true);
             }
+            // Counting this report may already complete f+1 current-view
+            // Timeouts and join (AM33(b), `process_timeout`); otherwise join
+            // here on the future collector's f+1 verified reports.
             self.process_timeout(recovery_timeout)?;
-            if self.current_view() == recovery_view {
+            if self.current_view() == recovery_view && self.may_join_timeouts(recovery_view) {
                 self.on_timeout()?;
             }
             return Ok(true);
@@ -337,6 +340,7 @@ impl ConsensusEngine {
 
         let n_validators = view_set.len();
         let quorum_size = view_set.quorum_size();
+        let join_threshold = view_set.fault_tolerance() as usize + 1;
 
         // AM38 item 1: adopt the verified QC now, not only once a TC forms.
         // Raising the lock mid-view only makes the vote rule stricter, and a
@@ -407,13 +411,36 @@ impl ConsensusEngine {
             "received timeout"
         );
 
-        let should_form_tc = has_quorum;
-
-        if should_form_tc {
+        if has_quorum {
             self.try_form_tc_and_advance(view, next_view)?;
+        } else if timeout_count >= join_threshold && self.may_join_timeouts(view) {
+            // AM33(b): f+1 verified Timeouts for the current view include an
+            // honest member's, so this member times the view out now rather
+            // than waiting for its own timer. This holds however the view was
+            // entered (QC, own TC, received TC, future-timeout TC): Timeouts
+            // that arrived before entry were buffered and are replayed into
+            // this collector by `advance_to_view`, so the rule fires on entry.
+            tracing::info!(target: "n42::cl::timeout",
+                view,
+                count = timeout_count,
+                threshold = join_threshold,
+                "f+1 timeouts for the current view: joining the timeout (AM33(b))"
+            );
+            self.on_timeout()?;
         }
 
         Ok(())
+    }
+
+    /// AM33(b): whether f+1 Timeouts for `view` (the current view) make this
+    /// node time it out now: it is a member of `view`'s set and has not
+    /// already timed out `view` (neither this view's TimedOut phase nor the
+    /// E7a record).
+    pub(super) fn may_join_timeouts(&self, view: ViewNumber) -> bool {
+        view == self.round_state.current_view()
+            && self.round_state.phase() != Phase::TimedOut
+            && !self.round_state.timed_out_in(view)
+            && self.is_local_validator_active_for_view(view)
     }
 
     /// Processes a NewView message from the new leader.
