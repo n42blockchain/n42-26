@@ -233,5 +233,6 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 - [devlog-213-am38-leader-match-20261129](docs/devlog-213-am38-leader-match-20261129.md) — AM38 item 6 leader match: Round-1 vote refused unless leader(header.view) == leader(proposal.view) (rule label `AM38-leader`); a leader's re-proposal within its tenure stays votable.
 - [devlog-214-am33b-timeout-join-20261129](docs/devlog-214-am33b-timeout-join-20261129.md) — AM33(b): f+1 verified Timeouts for the current view make a member that has not timed it out do so at once (`c += 1`, E7a journal, broadcast), on every entry path; buffered Timeouts count on entry.
 - [devlog-215-am38-unpersisted-view-production-20261129](docs/devlog-215-am38-unpersisted-view-production-20261129.md) — AM38 item 9 / E15: after a failed view-change persist for view v, no build, seal or proposal in v (persist retried first; cleared once a snapshot covering v succeeds); voting unaffected.
+- [devlog-216-blockscout-e2e-20261130](docs/devlog-216-blockscout-e2e-20261130.md) — Blockscout 9.0.2 end to end before/after #79: catch-up 205-215 s -> 145-150 s per-tx tracing, equal by block; head lag 0 at 30 tx/s; blockscout.env uses call_tracer and indexes internal txs.
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
