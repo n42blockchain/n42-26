@@ -7789,6 +7789,49 @@ mod tests {
         assert_eq!(engine.last_voted_view(), 5, "the lock is on this block");
     }
 
+    /// N6: a relayed copy of the same signed proposal (the signature covers
+    /// view and block, not the justify) with another verified justify at
+    /// or above the lock does not replace the justify the pending vote is
+    /// bound to. The copy's justify here is a second QC at the same view
+    /// (only possible with an equivocating quorum; a higher one would raise
+    /// the lock and withhold the vote under N4 anyway).
+    #[test]
+    fn n6_a_repeated_proposal_keeps_the_first_justify_for_the_pending_vote() {
+        let (mut engine, sks, vs, _rx) = v131_profile1_engine_at(5);
+        let block = B256::repeat_byte(0x55);
+        let first = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        let other = am33_qc(&engine, 3, B256::repeat_byte(0x34), false, &sks, &vs);
+        let pending = |engine: &ConsensusEngine| {
+            engine
+                .pending_proposal
+                .as_ref()
+                .map(|pending| (pending.justify_block, pending.justify_view))
+        };
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                v131_proposal(&engine, 5, block, first.clone(), &sks),
+            )))
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                v131_proposal(&engine, 5, block, other, &sks),
+            )))
+            .unwrap();
+        assert_eq!(
+            pending(&engine),
+            Some((first.block_hash, 3)),
+            "the copy does not replace the first justify"
+        );
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: first.block_hash,
+            })
+            .unwrap();
+        assert_eq!(engine.last_voted_view(), 5, "the deferred vote is released");
+        assert_eq!(engine.round1_vote_justify_view(5, &block), Some(3));
+    }
+
     // ── E7a: no vote after a Timeout ──
 
     fn e7a_native_proposal(

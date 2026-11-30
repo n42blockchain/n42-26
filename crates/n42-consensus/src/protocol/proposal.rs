@@ -474,12 +474,26 @@ impl ConsensusEngine {
         // hash. Keep the native profile's established optimistic path intact.
         // Profile 1 (A13, AM19, AM23) is always execution-gated.
         if self.signing_profile.is_gov5() || self.vote_rules.round1_needs_execution() {
-            self.pending_proposal = Some(super::state_machine::PendingProposal {
-                view,
-                block_hash: proposal.block_hash,
-                justify_block: proposal.justify_qc.block_hash,
-                justify_view: proposal.justify_qc.view,
+            // N6: the proposer's signature covers (view, block, changes), not
+            // the justify. A relayed copy of the same signed proposal may
+            // carry another valid justify; the vote waiting for the import
+            // stays bound to the first one, or the copy could make the
+            // deferred vote fail its extends-justify check.
+            let same_commitment = self.pending_proposal.as_ref().is_some_and(|pending| {
+                pending.view == view && pending.block_hash == proposal.block_hash
             });
+            if same_commitment {
+                tracing::debug!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash,
+                    justify_view = proposal.justify_qc.view,
+                    "repeated proposal: keeping the first justify for the pending vote");
+            } else {
+                self.pending_proposal = Some(super::state_machine::PendingProposal {
+                    view,
+                    block_hash: proposal.block_hash,
+                    justify_block: proposal.justify_qc.block_hash,
+                    justify_view: proposal.justify_qc.view,
+                });
+            }
             let checked = self.vote_rules.round1_needs_execution()
                 && self.checked_parents.get(&proposal.block_hash).is_some();
             if self.refused_blocks.get(&proposal.block_hash).is_some() {
