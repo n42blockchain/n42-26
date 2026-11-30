@@ -92,7 +92,7 @@ Refused on Profile 1:
 Not refused, with the reason:
 - `N42_COMPACT_BLOCK`: no effect on Profile 1. The QMDB store is always authoritative there, so `with_peer_outputs(false)` applies, and payload outputs need shared execution.
 - `N42_QMDB_BOOTSTRAP` and `N42_FINALIZED_RANGE_BOOTSTRAP`: read only in observer mode.
-- `N42_BUILD_ON_SEAL` and `N42_BUILD_ON_OUTPUT`: builder side only, on the leader's own block. Left open for review.
+- `N42_BUILD_ON_SEAL` and `N42_BUILD_ON_OUTPUT`: builder side only, on the leader's own block. Reviewed by the coordinator: allowed on Profile 1.
 
 ## Tests
 
@@ -117,5 +117,50 @@ Every commit passes, for n42-consensus and n42-consensus-service (and n42-chains
 ## Open items
 
 - Observe-mode range import on non-P1 chains still sends an FCU for blocks under a loose anchor. It is not a security boundary, and Profile 1 enforces anchors.
-- `N42_BUILD_ON_SEAL` / `N42_BUILD_ON_OUTPUT` on Profile 1: review whether the leader's EL head on its own uncommitted block is acceptable.
-- A mixed round with the fleet has not been run. The changes are local to each node and the wire format is unchanged.
+
+## Local kill tests (AM37 set)
+
+Binary `n42-node-v131-1e35881` (sha256 7dfb6dc4…c714), the branch merged with main 546e08e. CPUs 64-98,100-127. Log: `/data/n42-build/am35e2e-f2-n42-26/v131.log`.
+
+| Case | Result |
+|------|--------|
+| arm15 (15 kill/restart cases) | 15/15 pass |
+| catch-up | 3/3 pass |
+| catch-up across epochs | 3/3 pass, 24 epoch transitions |
+| am37 laggard | pass, head in 3.55 s, 0 refused, 0 mismatches at height 202 |
+| am37 laggard across epochs | pass, the same, 2 epoch transitions on the laggard |
+| jdel | pass, 0 votes at or below the floor, 0 errors, all 217088 tx hashes on all members |
+| F8 | 5/5 pass |
+
+No panic and no `inconsistent` line in any member log.
+
+The first start was void. The harness genesis had no AM39 extraData, so every node refused it at startup. The harness now writes the configDigest printed by `n42-node init` into extraData. This was a harness gap, not a node fault.
+
+## Mixed round mxv131
+
+Five members, chain 4242, Profile 1. n42-26 ran members 3 and 4 on `n42-node-v131-1e35881`. T0 was 11:50 EST.
+
+The coordinator reported:
+- hashes 0..634 equal on all five members;
+- tx hashes 155848/155848;
+- miner == leader;
+- 0 receipts missing;
+- 0 leader-match refusals on the n42-26 members;
+- the n42-26 join (J) within bound, with a 29 s gap.
+
+The n42-26 kill steps:
+
+| Step | What | Result |
+|------|------|--------|
+| K3 | SIGKILL v3, restart 10 s later | recovered consensus view 487 (≥ the entered 487), head guard snapshot-exact at 485 |
+| W | SIGTERM v3+v4 at T0+79m | both exited rc=0 within 64 ms, no forced SIGKILL; restart OK at block 537 |
+| B | SIGKILL v3+v4 at T0+87m | restart OK at block 590, then 60 more commits on each |
+
+Across v3/v4 there were 0 lines of panic, `inconsistent` or `twig metadata`.
+
+One anomaly, which predates this branch:
+- At each of the W and B restarts, v4 logged `ERROR journalled block not replayed` for two orphans. One was #64, v4's own leader block from view 69; the other was #193. Neither is on the canonical chain.
+- Their parent was persisted, so replay called `new_payload`. That failed because no QMDB branch state exists for a non-tip parent.
+- Consensus and state were unaffected.
+- `journal_replay.rs` is not changed by v1.3.1.
+- Follow-up: drop journalled non-canonical records at or below the committed height without an ERROR.
