@@ -4642,8 +4642,18 @@ fn main() {
                         .provider
                         .header(consensus_head_hash)?
                         .map(|header| (consensus_head_hash, header));
+                    // The QMDB recovery above can move the consensus head
+                    // below reth's persisted head. The blocks between stay
+                    // persisted canonical, and the journal replay and
+                    // catch-up treat them as known parents, so the gate is
+                    // seeded through reth's head, not only the recovered one.
                     let ancestors = head.as_ref().map_or_else(Vec::new, |(_, header)| {
-                        profile1_gate_ancestors(&full_node.provider, header.number)
+                        let tip = if best_block_number > header.number {
+                            best_block_number + 1
+                        } else {
+                            header.number
+                        };
+                        profile1_gate_ancestors(&full_node.provider, tip)
                     });
                     let gate = profile1_import_gate(
                         &full_node.provider.chain_spec().genesis,

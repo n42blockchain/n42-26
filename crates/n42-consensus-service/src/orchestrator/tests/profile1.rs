@@ -930,3 +930,85 @@ async fn follower_imports_a_profile1_chain_and_halts_on_a_tampered_carried_field
     assert_eq!(orch.head_block_hash, parent, "nor made canonical");
     assert_nothing_published(&network);
 }
+
+/// A whole-set kill can leave the consensus snapshot's execution-validated
+/// head one block below reth's persisted head; startup then recovers the
+/// consensus head to the snapshot's block and seeds the header gate there
+/// (here: genesis). V1 block 1 is persisted by reth and still journalled;
+/// block 2, its child, is the locked block reth lost. The replay treats
+/// block 1 as a known parent, so the gate must hold its header too, or it
+/// refuses block 2 (`parent_unknown`) and the node stops on restart.
+#[tokio::test]
+async fn journal_replay_admits_a_child_of_a_persisted_block_above_the_seeded_head() {
+    use crate::block_journal::{BLOCK_JOURNAL_FILE, BlockJournal, Durability, FnPersistedChain};
+
+    let (f, gate) = v1();
+    let genesis = gate.identity().genesis_hash;
+    let block1 = alloy_primitives::keccak256(&f.block1);
+    let block2 = alloy_primitives::keccak256(&f.block2);
+    let data = |header: &[u8], parent: B256, hash: B256, number: u64, view: u64| {
+        let payload_json =
+            serde_json::to_vec(&test_execution_data_at_number(parent, hash, number)).unwrap();
+        Arc::new(
+            bincode::serialize(&BlockDataBroadcast {
+                block_hash: hash,
+                view,
+                payload_json,
+                timestamp: 1,
+                execution_output: None,
+                leader_ready_unix_ms: 0,
+                native_header_rlp: Some(header.to_vec()),
+            })
+            .unwrap(),
+        )
+    };
+    let persisted = |chain: Vec<B256>| -> Arc<dyn crate::block_journal::PersistedChain> {
+        let len = chain.len() as u64;
+        Arc::new(FnPersistedChain::new(
+            move || len.checked_sub(1),
+            move |number| chain.get(number as usize).copied(),
+        ))
+    };
+
+    // Before the kill: blocks 1 and 2 journalled while only genesis was
+    // persisted (block 2's R2 vote made both durable).
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (journal, _) = BlockJournal::open(dir.path().join(BLOCK_JOURNAL_FILE)).unwrap();
+        journal.set_persisted_chain(persisted(vec![genesis]));
+        journal.stage_data(block1, 1, data(&f.block1, genesis, block1, 1, 1));
+        journal.stage_data(block2, 2, data(&f.block2, block1, block2, 2, 2));
+        assert!(matches!(
+            journal.ensure_durable(block2).unwrap(),
+            Durability::Durable(_)
+        ));
+    }
+
+    // After the restart: reth persisted block 1; the gate knows genesis only.
+    let (journal, _) = BlockJournal::open(dir.path().join(BLOCK_JOURNAL_FILE)).unwrap();
+    journal.set_persisted_chain(persisted(vec![genesis, block1]));
+    let (engine, output_rx) = make_test_engine_locked_on(block2);
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(64);
+    let mock_el = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+        .with_block_journal(Arc::new(journal))
+        .with_profile1_gate(gate);
+    orch.el = Some(mock_el.clone());
+    orch.head_block_hash = block1;
+    orch.head_block_number = 1;
+    assert!(orch.profile1.as_ref().unwrap().header(&block1).is_none());
+
+    let replayed = orch
+        .replay_block_journal()
+        .await
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(replayed, 1);
+    assert_eq!(mock_el.new_payload_hashes(), vec![block2]);
+    let gate = orch.profile1.as_ref().unwrap();
+    assert!(gate.header(&block1).is_some(), "the persisted block's header is held");
+    assert!(gate.header(&block2).is_some(), "the locked block is admitted");
+}
