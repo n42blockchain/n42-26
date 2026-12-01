@@ -43,7 +43,8 @@ pub use gov5_native_header::{
     remembered_gov5_native_header, remembered_profile1_header,
 };
 pub use gov5_rewards::{
-    Gov5Reward, Gov5RewardError, gov5_native_rewards_root, gov5_rewards_to_withdrawals,
+    Gov5Reward, Gov5RewardError, check_profile1_reward_withdrawals, gov5_dev_reward_withdrawals,
+    gov5_dev_rewards, gov5_native_rewards_root, gov5_rewards_to_withdrawals,
     gov5_withdrawals_to_rewards,
 };
 pub use protocol::quorum::{

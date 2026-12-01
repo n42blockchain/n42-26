@@ -26,43 +26,7 @@ impl Gov5WithdrawalSource {
         genesis: &alloy_genesis::Genesis,
         beneficiary: Address,
     ) -> Result<Self, String> {
-        let config = genesis
-            .config
-            .extra_fields
-            .get("hotstuff")
-            .and_then(serde_json::Value::as_object)
-            .ok_or("native producer requires config.hotstuff")?;
-        let amount = config
-            .get("devBlockReward")
-            .ok_or("native producer requires devBlockReward")?;
-        let amount: U256 = amount
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| amount.to_string())
-            .parse()
-            .map_err(|_| "invalid devBlockReward")?;
-        let faucet: Address = config
-            .get("devFaucetAddress")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("native producer requires devFaucetAddress")?
-            .parse()
-            .map_err(|_| "invalid devFaucetAddress")?;
-        let mut rewards = Vec::new();
-        if !amount.is_zero() {
-            rewards.push(n42_consensus::Gov5Reward {
-                address: beneficiary,
-                amount,
-            });
-            if !faucet.is_zero() {
-                rewards.push(n42_consensus::Gov5Reward {
-                    address: faucet,
-                    amount,
-                });
-            }
-        }
-        n42_consensus::gov5_rewards_to_withdrawals(&rewards)
-            .map(Self)
-            .map_err(|error| error.to_string())
+        n42_consensus::gov5_dev_reward_withdrawals(genesis, beneficiary).map(Self)
     }
 }
 

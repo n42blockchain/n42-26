@@ -263,6 +263,10 @@ impl ExecutionLayer for RethExecutionLayer {
         })
     }
 
+    fn runs_deferred_check(&self) -> bool {
+        self.deferred.is_some()
+    }
+
     fn sender_warmup(&self) -> Option<std::sync::Arc<n42_execution::SenderWarmup>> {
         self.sender_warmup.clone()
     }
