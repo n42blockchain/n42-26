@@ -180,6 +180,16 @@ where
     // cap at every fork; other chains keep the cap from Osaka on.
     let block_size_limit =
         n42_chainspec::profile1::installed_block_rlp_size_limit(is_osaka, MAX_RLP_BLOCK_SIZE);
+    // The header allowance of the size estimate. A Profile-1 block is
+    // sealed after the build with the QC in its extra data (up to 4,096
+    // bytes) and the 24-element header, so the largest such header is
+    // reserved; elsewhere reth's 1 KiB.
+    let profile1_chain = n42_chainspec::profile1::genesis_declares_profile(chain_spec.genesis());
+    let header_allowance = if profile1_chain {
+        profile1_max_header_rlp_length() + BLOCK_LIST_HEADERS_RLP_LENGTH
+    } else {
+        1024
+    };
     let withdrawals_rlp_length = attributes
         .withdrawals
         .as_ref()
@@ -277,7 +287,7 @@ where
         let tx = pool_tx.to_consensus();
         let tx_rlp_len = tx.inner().length();
         let estimated_block_size_with_tx =
-            block_transactions_rlp_length + tx_rlp_len + withdrawals_rlp_length + 1024; // 1Kb of overhead for the block header
+            block_transactions_rlp_length + tx_rlp_len + withdrawals_rlp_length + header_allowance;
 
         if let Some(limit) = block_size_limit
             && estimated_block_size_with_tx > limit
@@ -505,11 +515,18 @@ where
         "sealed built block"
     );
 
+    // On Profile 1 the block is measured with the largest header it can be
+    // sealed with.
+    let sealed_rlp_length = if profile1_chain {
+        block.rlp_length() - block.header().length() + profile1_max_header_rlp_length()
+    } else {
+        block.rlp_length()
+    };
     if let Some(limit) = block_size_limit
-        && block.rlp_length() > limit
+        && sealed_rlp_length > limit
     {
         return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
-            rlp_length: block.rlp_length(),
+            rlp_length: sealed_rlp_length,
             max_rlp_length: limit,
         }));
     }
@@ -522,5 +539,49 @@ where
     Ok(BuildOutcome::Better {
         payload,
         cached_reads,
+    })
+}
+
+/// The outer block list, the transaction list and the empty ommers list
+/// headers, at their largest.
+const BLOCK_LIST_HEADERS_RLP_LENGTH: usize = 2 * 9 + 1;
+
+/// The largest RLP encoding of a Profile-1 header: all 24 elements at their
+/// widest, the extra data at its 4,096-byte cap (gov5's QC envelope).
+pub fn profile1_max_header_rlp_length() -> usize {
+    use alloy_primitives::{B64, B256, Bloom, Bytes};
+    static LENGTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LENGTH.get_or_init(|| {
+        let root = B256::repeat_byte(0xff);
+        n42_chainspec::profile1::Profile1Header {
+            header: alloy_consensus::Header {
+                parent_hash: root,
+                ommers_hash: root,
+                beneficiary: alloy_primitives::Address::repeat_byte(0xff),
+                state_root: root,
+                transactions_root: root,
+                receipts_root: root,
+                logs_bloom: Bloom::repeat_byte(0xff),
+                difficulty: U256::MAX,
+                number: u64::MAX,
+                gas_limit: u64::MAX,
+                gas_used: u64::MAX,
+                timestamp: u64::MAX,
+                extra_data: Bytes::from(vec![0xff; n42_consensus::MAX_GOV5_HEADER_EXTRA_BYTES]),
+                mix_hash: root,
+                nonce: B64::repeat_byte(0xff),
+                base_fee_per_gas: Some(u64::MAX),
+                withdrawals_root: Some(root),
+                blob_gas_used: Some(u64::MAX),
+                excess_blob_gas: Some(u64::MAX),
+                parent_beacon_block_root: Some(root),
+                requests_hash: Some(root),
+                block_access_list_hash: None,
+                slot_number: Some(u64::MAX),
+            },
+            mobile_registry_root: root,
+        }
+        .encode()
+        .len()
     })
 }
