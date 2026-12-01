@@ -178,3 +178,19 @@ Not covered: the orchestrator's mapping (a failed import never sends
 `BlockImportedWithParent`). These tests apply that mapping by hand; the
 orchestrator paths that send the event are reached only after
 `new_payload` returns Valid (see the call sites listed above).
+
+## Devnet latency under load (backstop cost)
+
+The devnet: a fresh 4-validator Profile-1 chain made only of n42-26 nodes, built from 1c185a8. Its parameters were chain 42917, 1 s blocks, base timeout 4 s, leader tenure 1, deferred depth 1. Nodes ran on shared cores. The load came from `n42-stress`: about 1,196 transfers/s for 300 s, which gave 303 loaded blocks at a median of 1,200 tx per block (minimum 400, maximum 1,400). Timings were measured on follower votes only (n = 903), across views 37-337 on all four nodes.
+
+| delay (ms) | p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| Checked → Round-1 vote sent | 9.9 | 14.2 | 21.5 | 85.1 |
+| proposal received → vote sent | 18.1 | 22.9 | 32.9 | 92.2 |
+| vote sent → next view entered | 12.0 | 17.0 | 29.2 | 161.6 |
+| view length | 1000.5 | 1009.5 | 1095.7 | 1173.9 |
+
+- Under load, the import released all 903 votes. The check itself takes a median of 2.2 ms (maximum 8 ms), and the import lands about 10 ms after it. The backstop therefore adds about 10 ms (p50) to the Round-1 vote, which is about 1% of the 1 s view and about 2% of the base timeout at the worst case.
+- Over 1,047 checks there were no Retry, re-run or Refused verdicts. Apart from the view-1 startup timeout, there were no view timeouts.
+- A fresh P1 datadir abstains under AM43 until a vote floor is set, so the devnet ran with `N42_CONSENSUS_VOTE_FLOOR=1`.
+- The scripts and logs are in `/data/n42-build/gap1-lat-devnet/` and are to be deleted afterwards.
