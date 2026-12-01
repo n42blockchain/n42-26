@@ -142,3 +142,23 @@ The fixture (`cp1/fixture.rs`) is the AM39 test genesis with five deterministic 
 ## CP1 floor bound q + 2 (ruling 3)
 
 `persistence::check_cp1_vote_floor`: when `cp1-anchor.json` is present on a Profile-1 node and the journal is missing, a floor plan below `q + 2` refuses the start. q is the highest verified certificate view in the bundle, recorded by init. Abstaining stays allowed (no floor source), and an existing journal keeps its own floor. The start log line "AM43: effective vote floor" now carries `cp1_q`. The fleet-view read from 2f+1 RPCs (the v1.3 transitional rule) is a runbook step and is not in the node, per the CP1 ruling. With V14-1 the floor will come from view reports and is bounded by the same check. Unit test: `a_cp1_start_refuses_a_floor_below_q_plus_2`.
+
+## Constructor-stored slots are in the QMDB write set
+
+Context: gov5 found a replay-v2 bug in which the slots a constructor stores during a creation transaction were dropped from the QMDB write set. n42-58 asked each client to prove its own path is correct.
+
+Test: `crates/n42-node/tests/constructor_slots_write_set.rs`.
+- It builds one Profile-1 block (gov5's chain-94 config and environment from sample R1). The block contains:
+  - a creation transaction whose constructor stores slots 0 and 1;
+  - later calls in the same block that rewrite slot 0 and add slot 2;
+  - a factory that deploys a child with the `CREATE` opcode, whose constructor slots are rewritten in the same block;
+  - one constructor slot that is cleared again in the same block.
+- The block is executed by `N42EvmConfig` (TrackingExecutor → reth → evm2), the same engine the node uses.
+- `gov5_block_operations` turns the result into QMDB operations, and the test applies them to `QmdbLeafTree`.
+
+Results:
+- Every constructor slot is in the write set with its final value: C {0: 7, 1: 2, 2: 9} and D {0: 5}.
+- The slot that was stored and then cleared, and that was absent before the block, gets no operation.
+- The account leaves carry the runtime code hashes.
+
+The bug does not reproduce in n42-26. The bundle marks a created account's slots as changed (original value 0), and `push_account_operations` emits every changed slot.
