@@ -1,7 +1,7 @@
 # Devlog 222 — CP1: streaming FMT_03_TOMBSTONE reader into the split QMDB tree
 
 Date: 2026-11-30. Branch `feat/cp1-fmt03` from main fdf5d6f.
-Spec: n42-rs `docs/CP1_CHECKPOINT_START.md` at 2b10bfa45 (n42-26's review applied), section 5. Vectors: rs 76518b080, `crates/n42/twig-core/testdata/cp1/`.
+Spec: n42-rs `docs/CP1_CHECKPOINT_START.md` at 2b10bfa45 (n42-26's review applied), section 5. Vectors: rs 76518b080 (manifest as of 759df0511), `crates/n42/twig-core/testdata/cp1/`.
 
 ## Why
 
