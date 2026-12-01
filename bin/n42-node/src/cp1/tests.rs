@@ -1,0 +1,441 @@
+//! Spec section 9 negatives and the accept path, on [`Fixture`] bundles.
+
+use super::fixture::{self, Fixture, State};
+use super::*;
+
+fn refusal(fixture: &Fixture) -> String {
+    format!(
+        "{:#}",
+        fixture.verify().expect_err("the bundle must be refused")
+    )
+}
+
+fn assert_refused(fixture: &Fixture, needle: &str) {
+    let message = refusal(fixture);
+    assert!(
+        message.contains(needle),
+        "{message:?} does not mention {needle:?}"
+    );
+}
+
+#[test]
+fn a_valid_bundle_is_accepted_and_q_is_the_highest_verified_view() {
+    let fixture = Fixture::new(3, 1);
+    let verified = fixture.verify().unwrap();
+    assert_eq!(verified.anchor.pivot.number(), 3);
+    assert_eq!(verified.anchor.pivot.hash, fixture.headers[3].hash());
+    assert_eq!(verified.anchor.next.hash, fixture.headers[4].hash());
+    assert_eq!(verified.anchor.qc_block, (4, fixture.headers[4].hash()));
+    assert_eq!(verified.anchor.post_state_root(), fixture.root());
+    let ancestors: Vec<u64> = verified
+        .anchor
+        .ancestors
+        .iter()
+        .map(RawHeader::number)
+        .collect();
+    assert_eq!(ancestors, vec![1, 2]);
+    // The anchor QC is on view 4; the QCs embedded in headers 2..4 are on
+    // views 1..3.
+    assert_eq!(verified.anchor.q, 4);
+    assert_eq!(B256::from(verified.tree.clone().root()), fixture.root());
+    assert!(verified.counts.tombstones >= 2, "{:?}", verified.counts);
+    assert_eq!(verified.accounts, fixture.state.accounts.len() as u64);
+    let slots: usize = fixture
+        .state
+        .accounts
+        .values()
+        .map(|account| account.storage.as_ref().map_or(0, |storage| storage.len()))
+        .sum();
+    assert_eq!(verified.slots, slots as u64);
+    assert!(verified.slots >= 2);
+    assert_eq!(verified.manifest.pivot_number, 3);
+}
+
+#[test]
+fn a_qc_on_a_later_block_with_the_chain_down_to_p_plus_1_is_accepted() {
+    let fixture = Fixture::new(3, 3);
+    let verified = fixture.verify().unwrap();
+    assert_eq!(verified.anchor.qc_block.0, 6);
+    assert_eq!(verified.anchor.next.number(), 4);
+    assert_eq!(verified.anchor.q, 6);
+}
+
+#[test]
+fn a_pivot_above_255_carries_exactly_255_ancestors() {
+    let fixture = Fixture::new(260, 1);
+    let verified = fixture.verify().unwrap();
+    assert_eq!(verified.anchor.lowest, 5);
+    assert_eq!(verified.anchor.ancestors.len(), 255);
+    // 257 headers: more than the network's 256, within the CP1 bound.
+    let payload = CommitQcPayload::decode_bounded(
+        &std::fs::read(fixture.path(COMMIT_QC)).unwrap(),
+        CP1_MAX_COMMIT_QC_HEADERS,
+    )
+    .unwrap();
+    assert_eq!(payload.headers.len(), 257);
+    assert!(CommitQcPayload::decode(&std::fs::read(fixture.path(COMMIT_QC)).unwrap()).is_err());
+}
+
+#[test]
+fn a_flipped_byte_in_any_file_is_a_sha256_refusal() {
+    for name in DATA_FILES {
+        let fixture = Fixture::new(3, 1);
+        let mut bytes = std::fs::read(fixture.path(name)).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 0x01;
+        std::fs::write(fixture.path(name), bytes).unwrap();
+        let message = refusal(&fixture);
+        assert!(
+            message.contains("sha256") && message.contains(name),
+            "{name}: {message}"
+        );
+    }
+}
+
+#[test]
+fn the_manifest_must_name_this_chain_and_format() {
+    let fixture = Fixture::new(3, 1);
+    fixture.write_manifest(|m| m.format = "n42-profile1-snapshot-bundle/1".to_owned());
+    assert_refused(&fixture, "a Profile-1 node reads only");
+
+    fixture.write_manifest(|m| m.chain_id = 1143);
+    assert_refused(&fixture, "bundle is for chain 1143");
+
+    fixture.write_manifest(|m| m.genesis_hash = B256::repeat_byte(7));
+    assert_refused(&fixture, "bundle is for chain 1144");
+
+    fixture.write_manifest(|m| m.deferred_depth = 2);
+    assert_refused(&fixture, "deferred depth 2");
+
+    fixture.write_manifest(|m| {
+        m.files_sha256.remove(STATE);
+    });
+    assert_refused(&fixture, "lists no sha256 for state.jsonl");
+
+    for bad in ["../state.jsonl", "sub/state.jsonl", ""] {
+        fixture.write_manifest(|m| {
+            m.files_sha256.insert(bad.to_owned(), "00".to_owned());
+        });
+        assert_refused(&fixture, "not a file of the bundle");
+    }
+
+    fixture.write_manifest(|m| m.anchor_qc_view = 99);
+    assert_refused(&fixture, "bundle manifest says anchor view 99");
+
+    fixture.write_manifest(|m| m.post_state_root = B256::repeat_byte(9));
+    assert_refused(&fixture, "bundle manifest says");
+
+    fixture.write_manifest(|m| m.pivot_number = 2);
+    assert_refused(&fixture, "bundle manifest pivot 2");
+
+    fixture.write_manifest(|_| {});
+    fixture.verify().unwrap();
+}
+
+#[test]
+fn a_bundle_of_another_genesis_is_refused() {
+    // Same validators and chain id but another genesis (chain id differs in
+    // config, so the genesis hash differs too).
+    let fixture = Fixture::new(3, 1);
+    let other = Cp1Chain::from_genesis(&fixture::genesis(1145)).unwrap();
+    let message = format!(
+        "{:#}",
+        verify_bundle(fixture.dir.path(), &other).unwrap_err()
+    );
+    assert!(message.contains("bundle is for chain 1144"), "{message}");
+}
+
+#[test]
+fn a_qc_signed_for_another_genesis_is_refused() {
+    let identity = H2V4ChainIdentity {
+        chain_id: 1144,
+        genesis_hash: B256::repeat_byte(0x42),
+    };
+    let fixture = Fixture::with_identity(3, 1, Some(identity));
+    assert_refused(
+        &fixture,
+        "is not a commit-domain quorum of the genesis validator set",
+    );
+}
+
+#[test]
+fn a_qc_in_the_vote_domain_or_without_quorum_is_refused() {
+    let fixture = Fixture::new(3, 1);
+    let block = fixture.headers[4].hash();
+    let message = n42_network::h2_v4::vote_signing_message(fixture.chain.identity(), 4, block);
+    let signatures: Vec<_> = fixture.keys[..4]
+        .iter()
+        .map(|k| k.sign_h2_v4(&message))
+        .collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    let mut qc = fixture.anchor_qc.clone();
+    qc.aggregate_signature = n42_primitives::bls::AggregateSignature::aggregate(&refs)
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    fixture::write_payload(&fixture, &qc, 4, 1);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "vote domain");
+
+    // Two signers of five: no quorum.
+    let mut qc = fixture::commit_qc(&fixture.keys, fixture.chain.identity(), 4, block);
+    qc.signers_bitmap = vec![5, 0, 0b0000_0011];
+    fixture::write_payload(&fixture, &qc, 4, 1);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "is not a commit-domain quorum");
+}
+
+#[test]
+fn a_qc_naming_only_p_is_refused() {
+    let fixture = Fixture::new(3, 1);
+    let qc = fixture::commit_qc(
+        &fixture.keys,
+        fixture.chain.identity(),
+        3,
+        fixture.headers[3].hash(),
+    );
+    fixture::write_payload(&fixture, &qc, 3, 1);
+    fixture.write_manifest(|m| {
+        m.anchor_block_number = 3;
+        m.anchor_qc_view = 3;
+    });
+    assert_refused(&fixture, "names block 3");
+}
+
+#[test]
+fn the_header_chain_must_hold_p_and_p_plus_1_and_reach_max_p_minus_255_1() {
+    // A chain that stops above block 1.
+    let fixture = Fixture::new(3, 1);
+    fixture::write_payload(&fixture, &fixture.anchor_qc, 4, 2);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "does not reach the requested number");
+
+    // next-header.rlp is not P+1 of the chain.
+    let fixture = Fixture::new(3, 1);
+    std::fs::write(fixture.path(NEXT_HEADER), fixture.headers[2].encode()).unwrap();
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "not the child of block 3");
+
+    // A header P that is not the chain's.
+    let fixture = Fixture::new(3, 1);
+    let mut other = fixture.headers[3].clone();
+    other.header.gas_used = 1;
+    std::fs::write(fixture.path(HEADER), other.encode()).unwrap();
+    fixture.write_manifest(|m| m.pivot_hash = other.hash());
+    assert_refused(&fixture, "not the child of block 3");
+
+    // A non-canonical encoding of header P (trailing byte).
+    let fixture = Fixture::new(3, 1);
+    let mut raw = fixture.headers[3].encode();
+    raw.push(0);
+    std::fs::write(fixture.path(HEADER), raw).unwrap();
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "not a Profile-1 header");
+}
+
+#[test]
+fn a_header_above_p_must_pass_the_header_rules() {
+    // Header P+2 re-sealed by a key that is not its leader's.
+    let mut fixture = Fixture::new(3, 2);
+    let mut bad = fixture.headers[5].clone();
+    bad.seal(&n42_primitives::BlsSecretKey::key_gen(&[99; 32]).unwrap())
+        .unwrap();
+    fixture.headers[5] = bad.clone();
+    fixture.anchor_qc = fixture::commit_qc(&fixture.keys, fixture.chain.identity(), 5, bad.hash());
+    fixture::write_payload(&fixture, &fixture.anchor_qc, 5, 1);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "block 5");
+}
+
+#[test]
+fn fmt01_and_fmt02_snapshots_are_refused() {
+    for (magic, needle) in [(1u8, "FMT_01_V1"), (2u8, "FMT_02_LEAF_FORM")] {
+        let fixture = Fixture::new(3, 1);
+        let mut bytes = fixture.qmdb.clone();
+        bytes[7] = magic;
+        std::fs::write(fixture.path(QMDB), bytes).unwrap();
+        fixture.write_manifest(|_| {});
+        assert_refused(&fixture, needle);
+    }
+}
+
+#[test]
+fn the_snapshot_must_be_labelled_with_this_chain_and_pivot_and_recompute_to_the_root() {
+    let fixture = Fixture::new(3, 1);
+    let tree = {
+        let mut tree = n42_chainspec::profile1::qmdb_genesis_tree(&fixture.genesis).unwrap();
+        tree.apply_sorted_ops([n42_twig_core::qmdb_compat::QmdbOperation {
+            key: [9; 32],
+            value: Some(vec![1]),
+        }])
+        .unwrap();
+        tree
+    };
+    let p = (3, fixture.headers[3].hash());
+    let cases = [
+        (
+            fixture::encode_fmt03(&tree, 1144, fixture.chain.genesis_hash, p.0, p.1),
+            "is not header(P+1).stateRoot",
+        ),
+        (
+            fixture::encode_fmt03(&tree, 1143, fixture.chain.genesis_hash, p.0, p.1),
+            "labelled chain 1143",
+        ),
+        (
+            fixture::encode_fmt03(&tree, 1144, fixture.chain.genesis_hash, 2, p.1),
+            "is at block 2",
+        ),
+    ];
+    for (bytes, needle) in cases {
+        std::fs::write(fixture.path(QMDB), bytes).unwrap();
+        fixture.write_manifest(|_| {});
+        assert_refused(&fixture, needle);
+    }
+    // A broken stream (one value byte changed, trailer resealed): the
+    // recomputed root differs from the header's.
+    let mut bytes = fixture.qmdb.clone();
+    let end = bytes.len() - 32;
+    bytes[end - 1] ^= 1;
+    let digest = blake3::hash(&bytes[..end]);
+    bytes[end..].copy_from_slice(digest.as_bytes());
+    std::fs::write(fixture.path(QMDB), bytes).unwrap();
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "qmdb.bin");
+}
+
+#[test]
+fn the_dump_must_be_exactly_the_tree() {
+    let fixture = Fixture::new(3, 1);
+
+    // One extra row.
+    let mut extra = fixture.state.clone();
+    extra.accounts.insert(
+        Address::repeat_byte(0xfe),
+        GenesisAccount {
+            balance: alloy_primitives::U256::from(1),
+            ..Default::default()
+        },
+    );
+    fixture.write_dump(&extra);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "is not authenticated by the QMDB root");
+
+    // One missing row.
+    let mut missing = fixture.state.clone();
+    let first = *missing.accounts.keys().next().unwrap();
+    missing.accounts.remove(&first);
+    fixture.write_dump(&missing);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "does not cover the QMDB state");
+
+    // One missing slot.
+    let mut slot = fixture.state.clone();
+    let contract = Address::repeat_byte(0xc1);
+    slot.accounts
+        .get_mut(&contract)
+        .unwrap()
+        .storage
+        .as_mut()
+        .unwrap()
+        .pop_first();
+    fixture.write_dump(&slot);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "does not cover the QMDB state");
+
+    // A slot the tree cleared, written back as non-zero.
+    let mut cleared = fixture.state.clone();
+    cleared
+        .accounts
+        .get_mut(&contract)
+        .unwrap()
+        .storage
+        .as_mut()
+        .unwrap()
+        .insert(B256::with_last_byte(3), B256::with_last_byte(4));
+    fixture.write_dump(&cleared);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "is not authenticated by the QMDB root");
+
+    // A zero slot is absent from the tree: accepted.
+    let mut zero = fixture.state.clone();
+    zero.accounts
+        .get_mut(&contract)
+        .unwrap()
+        .storage
+        .as_mut()
+        .unwrap()
+        .insert(B256::with_last_byte(3), B256::ZERO);
+    fixture.write_dump(&zero);
+    fixture.write_manifest(|_| {});
+    fixture.verify().unwrap();
+
+    // Different code for the contract.
+    let mut code = fixture.state.clone();
+    code.accounts.get_mut(&contract).unwrap().code = Some(vec![0x00].into());
+    fixture.write_dump(&code);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "is not authenticated by the QMDB root");
+
+    // The retained empty account may be written as a row.
+    let mut with_empty = fixture.state.clone();
+    for address in &fixture.state.retained_empty {
+        with_empty
+            .accounts
+            .insert(*address, GenesisAccount::default());
+    }
+    fixture.write_dump(&with_empty);
+    fixture.write_manifest(|_| {});
+    fixture.verify().unwrap();
+
+    // Rows out of order (a row repeated).
+    fixture.write_dump(&fixture.state);
+    let text = std::fs::read_to_string(fixture.path(STATE)).unwrap();
+    let last = text.lines().last().unwrap().to_owned();
+    std::fs::write(fixture.path(STATE), format!("{text}{last}\n")).unwrap();
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "strictly ascending");
+
+    // The dump's root line.
+    let text = std::fs::read_to_string(fixture.path(STATE)).unwrap();
+    let rest: String = text.lines().skip(1).map(|l| format!("{l}\n")).collect();
+    std::fs::write(
+        fixture.path(STATE),
+        format!(
+            "{}\n{rest}",
+            serde_json::json!({ "root": B256::repeat_byte(3) })
+        ),
+    )
+    .unwrap();
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "state.jsonl's root");
+
+    let _: State = fixture.state.clone();
+}
+
+#[test]
+fn a_forbidden_variable_is_refused() {
+    refuse_forbidden_env(["PATH", "HOME", "N42_DATA_DIR", "RUST_LOG"]).unwrap();
+    for name in [
+        "N42_GOV5_STATE_ROOT_TRUST",
+        "N42_GOV5_QMDB_LEAF_FORM",
+        "N42_CHAIN_ID",
+        "N42_SKIP_STATE_ROOT",
+    ] {
+        let message = refuse_forbidden_env(["PATH", name])
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(name), "{message}");
+    }
+}
+
+#[test]
+fn a_genesis_without_profile_1_is_refused() {
+    let mut genesis = fixture::genesis(1144);
+    genesis.config.extra_fields.remove("n42Profile");
+    assert!(
+        Cp1Chain::from_genesis(&genesis)
+            .unwrap_err()
+            .to_string()
+            .contains("Profile-1 chain only")
+    );
+}

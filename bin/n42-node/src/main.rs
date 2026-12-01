@@ -1,4 +1,5 @@
 mod chainspec_parser;
+mod cp1_anchor;
 #[cfg(all(feature = "jemalloc-prof", unix))]
 mod heap_profile;
 mod keystore;
@@ -780,6 +781,19 @@ fn load_profile1_execution_base(
     branch_state_path: &Path,
     max_replay_depth: usize,
 ) -> eyre::Result<QmdbExecutionBootstrap> {
+    // CP1: `n42-init-snapshot` started this node at a committed pivot.
+    let data_dir = branch_state_path.parent().unwrap_or(Path::new("."));
+    if let Some(anchor) = cp1_anchor::Cp1Anchor::read(data_dir)? {
+        return load_profile1_cp1_base(
+            genesis,
+            chain_id,
+            genesis_header,
+            genesis_hash,
+            branch_state_path,
+            max_replay_depth,
+            &anchor,
+        );
+    }
     let tree = gov5_qmdb_genesis_tree(genesis)
         .map_err(|error| eyre::eyre!("failed to build the Profile-1 QMDB genesis state: {error}"))?;
     let root = B256::from(tree.root());
@@ -825,6 +839,78 @@ fn load_profile1_execution_base(
         genesis_header,
         execution_genesis: genesis.clone(),
         execution_profile: "profile1",
+    })
+}
+
+/// Profile 1 after a CP1 init (`cp1-anchor.json` in the data directory):
+/// the QMDB execution base is the pivot P, whose tree `n42-init-snapshot`
+/// verified against header(P+1).stateRoot under a Commit QC of the genesis
+/// set and wrote as the base file. P's executed fields (carried by header
+/// P+1) were filed by the same init; without them the first import of P+1
+/// could not be checked, so their absence refuses the start.
+fn load_profile1_cp1_base(
+    genesis: &Genesis,
+    chain_id: u64,
+    genesis_header: Header,
+    genesis_hash: B256,
+    branch_state_path: &Path,
+    max_replay_depth: usize,
+    anchor: &cp1_anchor::Cp1Anchor,
+) -> eyre::Result<QmdbExecutionBootstrap> {
+    let store = cp1_anchor::open_cp1_qmdb_store(
+        anchor,
+        chain_id,
+        genesis_hash,
+        branch_state_path,
+        max_replay_depth,
+    )
+    .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    let executed_fields_log = branch_state_path.with_file_name("executed_fields.log");
+    let loaded = n42_consensus::install_executed_fields_log(
+        &executed_fields_log,
+        genesis_hash,
+        &genesis_header,
+    )
+    .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    if n42_consensus::executed_fields(&anchor.pivot_hash).is_none() {
+        return Err(eyre::eyre!(
+            "refusing to start: the CP1 pivot {} {} has no executed fields in {}",
+            anchor.pivot_number,
+            anchor.pivot_hash,
+            executed_fields_log.display()
+        ));
+    }
+    let (live, next_slot, _) = store
+        .tree_stats()
+        .map_err(|error| eyre::eyre!("QMDB store: {error}"))?;
+    info!(
+        target: "n42::profile1",
+        pivot = anchor.pivot_number,
+        pivot_hash = %anchor.pivot_hash,
+        root = %anchor.post_state_root,
+        anchor_block = anchor.anchor_block_number,
+        q = anchor.q,
+        live,
+        executed_fields_loaded = loaded,
+        "QMDB execution base: the CP1 pivot"
+    );
+    Ok(QmdbExecutionBootstrap {
+        store: Arc::new(store),
+        checkpoint: QmdbPortableVerification {
+            chain_id,
+            genesis_hash: genesis_hash.0,
+            block_number: anchor.pivot_number,
+            block_hash: anchor.pivot_hash.0,
+            root: anchor.post_state_root.0,
+            next_slot,
+            live_count: live as u64,
+        },
+        base_block_number: anchor.pivot_number,
+        base_block_hash: anchor.pivot_hash,
+        base_root: anchor.post_state_root,
+        genesis_header,
+        execution_genesis: genesis.clone(),
+        execution_profile: "profile1-cp1",
     })
 }
 
@@ -2521,6 +2607,25 @@ fn main() {
         } else {
             None
         };
+        // CP1: the pivot `n42-init-snapshot` started this Profile-1 node at.
+        let cp1_record = if profile1_node {
+            cp1_anchor::Cp1Anchor::read(&data_dir)?
+        } else {
+            None
+        };
+        let cp1_start = cp1_record
+            .as_ref()
+            .map(|anchor| (anchor.pivot_number, anchor.pivot_hash));
+        // CP1 section 7: JSON-RPC serves no history below the snapshot.
+        let cp1_snapshot = cp1_record
+            .as_ref()
+            .map(cp1_anchor::Cp1Anchor::snapshot_bounds)
+            .unwrap_or_else(|| {
+                n42_node::cp1_rpc::SnapshotBounds::genesis(builder.config().chain.genesis_hash())
+            });
+        if let Some(bounds) = cp1_record.as_ref().map(|_| &cp1_snapshot) {
+            info!(target: "n42::cli", number = bounds.number, state_from = bounds.state_from, headers_from = bounds.headers_from, "CP1: JSON-RPC history starts at the snapshot (n42_lowestAvailableBlock)");
+        }
         // Checkpoint-anchored execution without a local QMDB forest: the
         // execution layer was initialised at a gov5 applied head by
         // `n42-init-snapshot`, every block is still fully executed, but the
@@ -2887,7 +2992,8 @@ fn main() {
         let mut n42_node = N42Node::new(consensus_state.clone())
             .with_validator_set_resolver(validator_set_resolver)
             .with_header_profile(header_profile)
-            .with_rpc_batches(rpc_batches);
+            .with_rpc_batches(rpc_batches)
+            .with_cp1_snapshot(cp1_snapshot);
         if let Some(bootstrap) = &qmdb_execution {
             n42_node::payload::set_builder_qmdb_store(bootstrap.store.clone());
             n42_node = n42_node.with_gov5_qmdb_state_root_store(bootstrap.store.clone());
@@ -3336,7 +3442,21 @@ fn main() {
                     );
                 }
 
-                if best_block_number > 0 && snapshot.is_none() {
+                // CP1: a node `n42-init-snapshot` started at a committed
+                // pivot has no consensus snapshot until it first persists
+                // one; it starts fresh there (AM43 still governs its votes).
+                let cp1_fresh_start = cp1_start.is_some_and(|(number, hash)| {
+                    best_block_number == number && head_block_hash == hash
+                });
+                if cp1_fresh_start && snapshot.is_none() {
+                    info!(
+                        target: "n42::profile1",
+                        best_block = best_block_number,
+                        %head_block_hash,
+                        "CP1 start at the pivot without a consensus snapshot"
+                    );
+                }
+                if best_block_number > 0 && snapshot.is_none() && !cp1_fresh_start {
                     return Err(eyre::eyre!(
                         "refusing to start consensus on reth block {best_block_number} without a valid consensus snapshot"
                     ));
@@ -4434,13 +4554,21 @@ fn main() {
                     profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
                 let vote_floor_plan =
                     persistence::plan_vote_floor(journal_state, operator_vote_floor, abstain_path);
+                // CP1 ruling 3: a checkpoint start votes only from q + 2 up.
+                let cp1_q = if profile1_node {
+                    cp1_anchor::Cp1Anchor::read(&data_dir)?.map(|anchor| anchor.q)
+                } else {
+                    None
+                };
+                persistence::check_cp1_vote_floor(vote_floor_plan, journal_state, cp1_q)
+                    .map_err(|e| eyre::eyre!("{e}"))?;
                 match vote_floor_plan {
                     persistence::VoteFloorPlan::Floor(floor) => {
                         vote_log.record_vote_floor(floor).map_err(|e| {
                             eyre::eyre!("failed to journal the vote floor {floor}: {e}")
                         })?;
                         consensus_engine.set_vote_floor(floor);
-                        info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, journal = ?journal_state, "AM43: effective vote floor {floor}");
+                        info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, cp1_q = ?cp1_q, journal = ?journal_state, "AM43: effective vote floor {floor}");
                     }
                     persistence::VoteFloorPlan::Abstain => {
                         vote_log

@@ -249,35 +249,69 @@ pub const TRANSFER_GAS: u64 = 21_000;
 /// The stock executor's inclusion check (`validate_transaction_gas_limit`,
 /// which `commit_transaction` does not run, so the batches' receipts skip
 /// it): a transaction's gas limit (capped by EIP-7825) against the block's
-/// remaining gas at its position.
+/// remaining gas at its position. With EIP-8037 the block keeps two
+/// counters: the capped limit must fit the regular gas left and the whole
+/// limit the state gas left.
 #[derive(Debug, Clone, Copy)]
 pub struct InclusionGas {
     block_gas_limit: u64,
     tx_gas_limit_cap: u64,
+    separate_block_gas: bool,
+}
+
+/// Gas a block has used so far, per the stock executor's counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockGasUsed {
+    /// Receipt gas (the only counter before EIP-8037).
+    pub cumulative: u64,
+    /// EIP-8037 regular (execution) gas.
+    pub regular: u64,
+    /// EIP-8037 state gas.
+    pub state: u64,
+}
+
+impl BlockGasUsed {
+    fn add(self, used: Self) -> Self {
+        Self {
+            cumulative: self.cumulative.saturating_add(used.cumulative),
+            regular: self.regular.saturating_add(used.regular),
+            state: self.state.saturating_add(used.state),
+        }
+    }
 }
 
 impl InclusionGas {
     /// The check for a block on `version` with `block_gas_limit`.
-    pub const fn of(version: &evm2::Version, block_gas_limit: u64) -> Self {
-        Self { block_gas_limit, tx_gas_limit_cap: version.tx_gas_limit_cap }
+    pub fn of(version: &evm2::Version, block_gas_limit: u64) -> Self {
+        Self::new(block_gas_limit, version.tx_gas_limit_cap, version.feature(evm2::EvmFeatures::EIP8037))
     }
 
-    /// `validate_transaction_gas_limit` with `cumulative` gas used so far.
-    pub const fn fits(&self, gas_limit: u64, cumulative: u64) -> bool {
+    /// The check from its parts.
+    pub const fn new(block_gas_limit: u64, tx_gas_limit_cap: u64, separate_block_gas: bool) -> Self {
+        Self { block_gas_limit, tx_gas_limit_cap, separate_block_gas }
+    }
+
+    /// `validate_transaction_gas_limit` with `used` gas so far.
+    pub const fn fits(&self, gas_limit: u64, used: BlockGasUsed) -> bool {
         let regular_limit = if gas_limit < self.tx_gas_limit_cap { gas_limit } else { self.tx_gas_limit_cap };
-        regular_limit <= self.block_gas_limit.saturating_sub(cumulative)
+        if self.separate_block_gas {
+            regular_limit <= self.block_gas_limit.saturating_sub(used.regular)
+                && gas_limit <= self.block_gas_limit.saturating_sub(used.state)
+        } else {
+            regular_limit <= self.block_gas_limit.saturating_sub(used.cumulative)
+        }
     }
 
     /// The check over transactions in block order from an empty block, each
     /// as (index, gas limit, gas used). `Err` names the first that does not
     /// fit.
-    pub fn check(&self, spent: impl IntoIterator<Item = (usize, u64, u64)>) -> Result<(), usize> {
-        let mut cumulative = 0u64;
-        for (index, gas_limit, used) in spent {
-            if !self.fits(gas_limit, cumulative) {
+    pub fn check(&self, spent: impl IntoIterator<Item = (usize, u64, BlockGasUsed)>) -> Result<(), usize> {
+        let mut used = BlockGasUsed::default();
+        for (index, gas_limit, tx) in spent {
+            if !self.fits(gas_limit, used) {
                 return Err(index);
             }
-            cumulative = cumulative.saturating_add(used);
+            used = used.add(tx);
         }
         Ok(())
     }
@@ -825,7 +859,12 @@ where
     // import's to refuse.
     InclusionGas::of(&env.version, env.block.gas_limit.saturating_to::<u64>())
         .check(run.executed.iter().map(|e| {
-            (e.index, alloy_consensus::Transaction::gas_limit(&transactions[e.index]), e.result.tx_gas_used())
+            let used = BlockGasUsed {
+                cumulative: e.result.tx_gas_used(),
+                regular: e.result.execution_gas_spent(),
+                state: e.result.state_gas_spent(),
+            };
+            (e.index, alloy_consensus::Transaction::gas_limit(&transactions[e.index]), used)
         }))
         .map_err(|i| refused(Refused::InclusionGas(i)))?;
     let finish_at = std::time::Instant::now();
@@ -1484,6 +1523,40 @@ mod tests {
         assert!(matches!(none, Err(Refused::NotParallel(NotParallel::NoState))));
         let small = block_with(&batch_part(), 42_000);
         assert!(matches!(import(&small), Err(Refused::InclusionGas(2))), "the third transfer does not fit");
+    }
+
+    /// The inclusion check is the stock one in both regimes: one counter
+    /// before EIP-8037; after it the capped limit against the regular gas
+    /// left and the whole limit against the state gas left.
+    #[test]
+    fn the_inclusion_check_follows_the_stock_executor_in_both_regimes() {
+        const CAP: u64 = 1 << 24;
+        const LIMIT: u64 = 480_000_000;
+        let used = |cumulative, regular, state| BlockGasUsed { cumulative, regular, state };
+        let one = InclusionGas::new(LIMIT, CAP, false);
+        // One counter: only the capped limit is checked.
+        assert!(one.fits(1_000_000_000, used(0, 0, 0)));
+        assert!(one.fits(CAP, used(LIMIT - CAP, 0, 0)));
+        assert!(!one.fits(CAP, used(LIMIT - CAP + 1, 0, 0)));
+        let two = InclusionGas::new(LIMIT, CAP, true);
+        // A limit above the block's can never fit the state gas left.
+        assert!(!two.fits(1_000_000_000, used(0, 0, 0)));
+        assert!(two.fits(LIMIT, used(0, 0, 0)));
+        assert!(!two.fits(LIMIT, used(21_000, 21_000, 1)));
+        // Regular gas left bounds the capped limit only.
+        assert!(two.fits(101_000_000, used(LIMIT, LIMIT - CAP, 0)));
+        assert!(!two.fits(101_000_000, used(LIMIT, LIMIT - CAP + 1, 0)));
+        // Five 65,536-byte creates (100,453,680 state gas each, limit 101M):
+        // the fifth does not fit a 480M block.
+        let create = used(100_504_383, 50_703, 100_453_680);
+        let five = (0..5).map(|i| (i, 101_000_000, create));
+        assert_eq!(two.check(five.clone()), Err(4));
+        assert_eq!(two.check(five.take(4)), Ok(()));
+        // A transfer at the head of a block with a limit above the block's:
+        // the stock executor refuses it, and so does the check.
+        let transfer = used(21_000, 21_000, 0);
+        assert_eq!(two.check([(0, 1_000_000_000, transfer)]), Err(0));
+        assert_eq!(one.check([(0, 1_000_000_000, transfer)]), Ok(()));
     }
 
     /// A pre-execution system call that changes a batch account: the

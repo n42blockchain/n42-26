@@ -15,6 +15,7 @@
 //!
 //! Ported from n42-rs (`crates/n42/engine-types/src/rpc_batch.rs`).
 
+use crate::cp1_rpc::{Cp1SnapshotLayer, Cp1SnapshotService};
 use crate::rpc_compat::{Gov5RpcCompatLayer, Gov5RpcCompatService};
 use futures::{StreamExt, stream};
 use jsonrpsee::{
@@ -220,19 +221,23 @@ where
 ///
 /// The compat layer sees a batch's assembled answer exactly as before; only
 /// how the calls under it are scheduled changes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct N42RpcMiddleware {
     /// gov5 H2 response normalization.
     pub compat: Gov5RpcCompatLayer,
     /// Batch scheduling.
     pub batches: ConcurrentBatchLayer,
+    /// CP1 section 7: no history below the snapshot. Innermost, so a
+    /// concurrent batch reaches it call by call.
+    pub cp1: Cp1SnapshotLayer,
 }
 
 impl<S> Layer<S> for N42RpcMiddleware {
-    type Service = Gov5RpcCompatService<ConcurrentBatch<S>>;
+    type Service = Gov5RpcCompatService<ConcurrentBatch<Cp1SnapshotService<S>>>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        self.compat.layer(self.batches.layer(inner))
+        self.compat
+            .layer(self.batches.layer(self.cp1.layer(inner)))
     }
 }
 

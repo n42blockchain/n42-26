@@ -1,0 +1,748 @@
+//! CP1: verifying a Profile-1 checkpoint bundle before a datadir is built
+//! from it (n42-rs `docs/CP1_CHECKPOINT_START.md` at 2b10bfa45, sections 1-5).
+//!
+//! A bundle is a directory in gov5's gate-4a layout under the manifest name
+//! `n42-cp1-bundle/1`:
+//!
+//! | file | content |
+//! | --- | --- |
+//! | `state.jsonl` | reth init-state JSONL, root line = header(P+1).stateRoot |
+//! | `state.jsonl.header.rlp` | header P, raw RLP |
+//! | `qmdb.bin` | FMT_03_TOMBSTONE (`N42QMDB\x03`) at (P, hash P) |
+//! | `next-header.rlp` | header P+1, raw RLP |
+//! | `commit-qc.bin` | `qc_len u32 ‖ QC ‖ count u16 ‖ count × (u32 len ‖ header RLP)`, headers from the QC's block down to max(P-255, 1) |
+//! | `bundle.json` | the manifest |
+//!
+//! Nothing in the bundle is trusted. The chain id and the genesis hash come
+//! from the genesis file. Header P+1 is trusted once a Commit QC of the
+//! genesis validator set (P1 has one fixed set, AM5) names it or a later
+//! block that links down to it. Its state root is the root of the state
+//! after P (deferred execution, depth 1); the FMT_03 tree must recompute to
+//! it, and every row of the state dump must be a leaf of that tree.
+
+use alloy_genesis::{Genesis, GenesisAccount};
+use alloy_primitives::{Address, B256, keccak256};
+use n42_chainspec::profile1::{N42Profile, Profile1Config, Profile1Header};
+use n42_consensus::{LeaderSchedule, ValidatorSet};
+use n42_consensus_service::h2_finality::{H2V4AnchorVerdict, verify_h2_v4_sync_anchor};
+use n42_consensus_service::profile1_header::{
+    Profile1HeaderRules, Profile1SlotGrid, validate_profile1_header,
+};
+use n42_network::h2_v4::H2V4ChainIdentity;
+use n42_network::h2_wire::{H2QuorumCertificate, decode_h2_qc};
+use n42_network::{CommitQcPayload, CommitQcRequest, check_commit_qc_reply_bounded};
+use n42_twig_core::qmdb_compat::{encode_gov5_account_value, gov5_account_key, gov5_storage_key};
+use n42_twig_core::qmdb_leaf_tree::{QmdbFmt03Counts, QmdbLeafTree};
+use sha2::Digest as _;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+
+/// The state JSONL.
+pub const STATE: &str = "state.jsonl";
+/// Header P.
+pub const HEADER: &str = "state.jsonl.header.rlp";
+/// The FMT_03 snapshot.
+pub const QMDB: &str = "qmdb.bin";
+/// Header P+1.
+pub const NEXT_HEADER: &str = "next-header.rlp";
+/// The `commit_qc/1` payload.
+pub const COMMIT_QC: &str = "commit-qc.bin";
+/// The manifest.
+pub const MANIFEST: &str = "bundle.json";
+/// The only manifest format a Profile-1 reader accepts (ruling 6).
+pub const FORMAT: &str = "n42-cp1-bundle/1";
+/// The data files every manifest must list.
+pub const DATA_FILES: [&str; 5] = [STATE, HEADER, QMDB, NEXT_HEADER, COMMIT_QC];
+
+/// How far past P+1 the anchor QC may name a block: the bundle then carries
+/// the header chain from there down to P+1.
+pub const CP1_MAX_ANCHOR_DISTANCE: u64 = 256;
+/// Headers below P a bundle carries at most: P-255..P-1, for `BLOCKHASH`.
+pub const CP1_ANCESTORS: u64 = 255;
+/// The header bound of a CP1 `commit-qc.bin`: the QC's block, at most
+/// [`CP1_MAX_ANCHOR_DISTANCE`] above P, down to max(P-255, 1). The network's
+/// own `commit_qc/1` bound (256) stays as it is.
+pub const CP1_MAX_COMMIT_QC_HEADERS: usize = (CP1_MAX_ANCHOR_DISTANCE + 1 + CP1_ANCESTORS) as usize;
+
+const FMT03_MAGIC: &[u8; 8] = b"N42QMDB\x03";
+const FMT01_MAGIC: &[u8; 8] = b"N42QMDB\x01";
+const FMT02_MAGIC: &[u8; 8] = b"N42QMDB\x02";
+
+/// gov5's leaf for an account with no nonce, balance or code.
+const EMPTY_ACCOUNT_LEAF: [u8; 1] = [0];
+
+/// The bundle's manifest, gov5's field names.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Manifest {
+    /// [`FORMAT`].
+    pub format: String,
+    pub chain_id: u64,
+    pub genesis_hash: B256,
+    /// P.
+    pub pivot_number: u64,
+    /// hash(P).
+    pub pivot_hash: B256,
+    /// header(P+1).stateRoot.
+    pub post_state_root: B256,
+    /// 1 on Profile 1.
+    pub deferred_depth: u64,
+    /// The anchoring Commit QC's view.
+    pub anchor_qc_view: u64,
+    /// The block the QC names.
+    pub anchor_block_number: u64,
+    pub anchor_block_hash: B256,
+    /// The lowest header of `commit-qc.bin`.
+    pub anchor_lowest_header: u64,
+    /// sha256 (hex) of the bundle's files.
+    pub files_sha256: BTreeMap<String, String>,
+    /// Descriptive fields, kept as read.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// The Profile-1 chain a bundle must belong to, from the genesis file only.
+#[derive(Debug)]
+pub struct Cp1Chain {
+    pub chain_id: u64,
+    /// Computed from the genesis file (the Profile-1 genesis header's hash).
+    pub genesis_hash: B256,
+    pub genesis_header: Profile1Header,
+    pub config: Profile1Config,
+    /// The genesis validator set: the set of every view on Profile 1.
+    pub validators: ValidatorSet,
+    pub schedule: LeaderSchedule,
+}
+
+impl Cp1Chain {
+    /// The chain of a Profile-1 genesis. Refuses any other genesis: CP1 is
+    /// written for a fixed validator set (section 3.4), and a pre-AM39
+    /// Profile-1 genesis (`extraData` not the configDigest).
+    pub fn from_genesis(genesis: &Genesis) -> eyre::Result<Self> {
+        let resolved = n42_chainspec::profile1::resolve_genesis_profile(genesis)
+            .map_err(|error| eyre::eyre!("genesis refused: {error}"))?;
+        let Some((N42Profile::Profile1, config)) = resolved else {
+            eyre::bail!(
+                "a CP1 bundle starts a Profile-1 chain only; this genesis declares no n42Profile"
+            );
+        };
+        n42_chainspec::profile1::check_profile1_start_genesis(genesis)
+            .map_err(|error| eyre::eyre!("genesis refused: {error}"))?;
+        if config.deferred_execution_depth != 1 {
+            eyre::bail!(
+                "deferred execution depth {}: CP1 is defined for depth 1",
+                config.deferred_execution_depth
+            );
+        }
+        let genesis_header = n42_chainspec::profile1::profile1_genesis_header(genesis, &config)
+            .map_err(|error| eyre::eyre!("genesis refused: {error}"))?;
+        let validators = ValidatorSet::try_new(&config.validator_infos(), config.fault_tolerance())
+            .map_err(|error| eyre::eyre!("genesis validator set: {error}"))?;
+        let schedule = LeaderSchedule::resolve_profile1(&config, None, None)
+            .map_err(|error| eyre::eyre!("genesis leader schedule: {error}"))?
+            .schedule;
+        Ok(Self {
+            chain_id: config.chain_id,
+            genesis_hash: genesis_header.hash(),
+            genesis_header,
+            config,
+            validators,
+            schedule,
+        })
+    }
+
+    /// The H2-v4 signing identity, `chainId ‖ G`.
+    pub fn identity(&self) -> H2V4ChainIdentity {
+        H2V4ChainIdentity {
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
+        }
+    }
+
+    fn rules(&self) -> Profile1HeaderRules<'_> {
+        Profile1HeaderRules {
+            identity: self.identity(),
+            validators: &self.validators,
+            schedule: self.schedule,
+            gas_limit: self.config.gas_limit,
+            grid: Profile1SlotGrid::new(
+                self.genesis_header.header.timestamp,
+                self.config.block_interval_ms,
+            ),
+        }
+    }
+}
+
+/// AM10 for the init binary: on a Profile-1 genesis no variable that sets a
+/// consensus value may be present (`names` is the process environment).
+pub fn refuse_forbidden_env<I, S>(names: I) -> eyre::Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let found = n42_chainspec::profile1::profile1_forbidden_env(names);
+    if !found.is_empty() {
+        eyre::bail!(
+            "environment sets variable(s) a Profile-1 chain refuses (J4, AM10): {}",
+            found.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// sha256 of a file, hex, streamed.
+pub fn sha256_file(path: &Path) -> eyre::Result<String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(alloy_primitives::hex::encode(hasher.finalize()))
+}
+
+/// Section 2 and ruling 6: the manifest's format, chain, genesis and depth,
+/// and the sha256 of every file it lists, which must include the five data
+/// files.
+pub fn check_manifest(dir: &Path, chain: &Cp1Chain) -> eyre::Result<Manifest> {
+    let path = dir.join(MANIFEST);
+    let bytes = std::fs::read(&path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    let manifest: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    if manifest.format != FORMAT {
+        eyre::bail!(
+            "bundle format {:?}: a Profile-1 node reads only {FORMAT:?}",
+            manifest.format
+        );
+    }
+    if (manifest.chain_id, manifest.genesis_hash) != (chain.chain_id, chain.genesis_hash) {
+        eyre::bail!(
+            "bundle is for chain {} genesis {}, the genesis file is chain {} genesis {}",
+            manifest.chain_id,
+            manifest.genesis_hash,
+            chain.chain_id,
+            chain.genesis_hash
+        );
+    }
+    if manifest.deferred_depth != 1 {
+        eyre::bail!(
+            "bundle deferred depth {}: Profile 1 is depth 1",
+            manifest.deferred_depth
+        );
+    }
+    for name in DATA_FILES {
+        if !manifest.files_sha256.contains_key(name) {
+            eyre::bail!("bundle manifest lists no sha256 for {name}");
+        }
+    }
+    for (name, want) in &manifest.files_sha256 {
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            eyre::bail!("bundle manifest names {name:?}, not a file of the bundle");
+        }
+        let got = sha256_file(&dir.join(name))?;
+        if !got.eq_ignore_ascii_case(want.trim_start_matches("0x")) {
+            eyre::bail!("bundle file {name}: sha256 {got}, the manifest says {want}");
+        }
+    }
+    Ok(manifest)
+}
+
+/// One Profile-1 header in its exact encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHeader {
+    pub header: Profile1Header,
+    pub raw: Vec<u8>,
+    pub hash: B256,
+}
+
+impl RawHeader {
+    /// Decodes `raw` as a Profile-1 header that re-encodes to the same bytes.
+    pub fn decode(raw: Vec<u8>, what: &str) -> eyre::Result<Self> {
+        let header = Profile1Header::decode(&raw)
+            .map_err(|error| eyre::eyre!("{what}: not a Profile-1 header: {error}"))?;
+        if header.encode() != raw {
+            eyre::bail!("{what}: not the canonical Profile-1 encoding of its header");
+        }
+        Ok(Self {
+            hash: keccak256(&raw),
+            header,
+            raw,
+        })
+    }
+
+    pub fn number(&self) -> u64 {
+        self.header.header.number
+    }
+}
+
+/// What the anchor check established.
+#[derive(Debug, Clone)]
+pub struct VerifiedAnchor {
+    /// Header P.
+    pub pivot: RawHeader,
+    /// Header P+1, whose state root is the state after P.
+    pub next: RawHeader,
+    /// Headers max(P-255, 1)..P-1, ascending.
+    pub ancestors: Vec<RawHeader>,
+    /// The anchor QC's view.
+    pub qc_view: u64,
+    /// The block the anchor QC names, P+1 or later.
+    pub qc_block: (u64, B256),
+    /// The lowest header carried.
+    pub lowest: u64,
+    /// The highest view of any certificate that verified: the anchor QC and
+    /// every QC embedded in a carried header.
+    pub q: u64,
+}
+
+impl VerifiedAnchor {
+    /// The state after P.
+    pub fn post_state_root(&self) -> B256 {
+        self.next.header.header.state_root
+    }
+}
+
+fn read_raw_header(dir: &Path, name: &str) -> eyre::Result<RawHeader> {
+    let path = dir.join(name);
+    let raw = std::fs::read(&path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    RawHeader::decode(raw, name)
+}
+
+fn anchor_verdict(chain: &Cp1Chain, qc: &H2QuorumCertificate) -> H2V4AnchorVerdict {
+    verify_h2_v4_sync_anchor(qc, chain.identity(), &chain.validators)
+}
+
+/// Section 3: the Commit QC of `commit-qc.bin` verifies in the commit domain
+/// with a zero changes hash and a quorum of the genesis set, and names P+1 or
+/// a later block; the headers link from the QC's block down to max(P-255, 1)
+/// (to the genesis at block 1); P is `state.jsonl.header.rlp`, P+1 is
+/// `next-header.rlp`; every header above P passes the Profile-1 header rules
+/// against its parent (fields, the proposer's seal, any embedded QC naming an
+/// ancestor carried here). The manifest must state what was found.
+pub fn check_anchor(
+    dir: &Path,
+    chain: &Cp1Chain,
+    manifest: &Manifest,
+) -> eyre::Result<VerifiedAnchor> {
+    let pivot = read_raw_header(dir, HEADER)?;
+    let next = read_raw_header(dir, NEXT_HEADER)?;
+    let p = pivot.number();
+    if p == 0 {
+        eyre::bail!("a CP1 pivot is a block above genesis");
+    }
+    if (manifest.pivot_number, manifest.pivot_hash) != (p, pivot.hash) {
+        eyre::bail!(
+            "bundle manifest pivot {} {} is not header {p} {}",
+            manifest.pivot_number,
+            manifest.pivot_hash,
+            pivot.hash
+        );
+    }
+    if next.number() != p + 1 || next.header.header.parent_hash != pivot.hash {
+        eyre::bail!(
+            "{NEXT_HEADER} is block {} with parent {}, not the child of block {p} {}",
+            next.number(),
+            next.header.header.parent_hash,
+            pivot.hash
+        );
+    }
+
+    let path = dir.join(COMMIT_QC);
+    let bytes = std::fs::read(&path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    let payload = CommitQcPayload::decode_bounded(&bytes, CP1_MAX_COMMIT_QC_HEADERS)
+        .map_err(|error| eyre::eyre!("{COMMIT_QC}: {error}"))?;
+    let lowest = p.saturating_sub(CP1_ANCESTORS).max(1);
+    let structure = check_commit_qc_reply_bounded(
+        &CommitQcRequest {
+            number: lowest,
+            hash: B256::ZERO,
+        },
+        &payload,
+        CP1_MAX_COMMIT_QC_HEADERS,
+    )
+    .map_err(|error| eyre::eyre!("{COMMIT_QC}: {error}"))?;
+    let Some(qc_block) = structure.qc_block else {
+        eyre::bail!("{COMMIT_QC} carries a bare QC; CP1 needs the headers down to block {lowest}");
+    };
+    if qc_block.0 <= p {
+        eyre::bail!(
+            "the Commit QC names block {}; the state after P = {p} is certified only by a QC on block {} or later (ruling 1)",
+            qc_block.0,
+            p + 1
+        );
+    }
+    if qc_block.0 - p > CP1_MAX_ANCHOR_DISTANCE {
+        eyre::bail!(
+            "the Commit QC names block {}, more than {CP1_MAX_ANCHOR_DISTANCE} blocks above P = {p}",
+            qc_block.0
+        );
+    }
+    let qc = structure.qc;
+    match anchor_verdict(chain, &qc) {
+        H2V4AnchorVerdict::Verified => {}
+        H2V4AnchorVerdict::PrepareDomain => eyre::bail!(
+            "the anchor QC (view {}) is signed in the vote domain, not the commit domain",
+            qc.view
+        ),
+        H2V4AnchorVerdict::Invalid => eyre::bail!(
+            "the anchor QC (view {}) is not a commit-domain quorum of the genesis validator set over chain {} genesis {} with a zero changes hash",
+            qc.view,
+            chain.chain_id,
+            chain.genesis_hash
+        ),
+    }
+
+    // Ascending, every header in its exact Profile-1 encoding.
+    let mut headers = payload
+        .headers
+        .into_iter()
+        .rev()
+        .map(|raw| RawHeader::decode(raw, COMMIT_QC))
+        .collect::<eyre::Result<Vec<_>>>()?;
+    if headers.first().map(RawHeader::number) != Some(lowest) {
+        eyre::bail!("{COMMIT_QC}'s lowest header is not block {lowest} = max(P-255, 1)");
+    }
+    if lowest == 1 && headers[0].header.header.parent_hash != chain.genesis_hash {
+        eyre::bail!(
+            "{COMMIT_QC}'s block 1 does not extend the genesis {}",
+            chain.genesis_hash
+        );
+    }
+    let at = |number: u64| (number - lowest) as usize;
+    if headers[at(p)] != pivot {
+        eyre::bail!("{COMMIT_QC}'s block {p} is not {HEADER}");
+    }
+    if headers[at(p + 1)] != next {
+        eyre::bail!("{COMMIT_QC}'s block {} is not {NEXT_HEADER}", p + 1);
+    }
+
+    let rules = chain.rules();
+    for i in at(p + 1)..headers.len() {
+        let (below, above) = headers.split_at(i);
+        let header = &above[0];
+        let parent = &below[i - 1];
+        let is_ancestor = |hash: B256| {
+            below.iter().any(|h| h.hash == hash) || (lowest == 1 && hash == chain.genesis_hash)
+        };
+        validate_profile1_header(&header.header, &parent.header, &rules, is_ancestor).map_err(
+            |error| {
+                eyre::eyre!(
+                    "{COMMIT_QC}: block {} {}: {error}",
+                    header.number(),
+                    header.hash
+                )
+            },
+        )?;
+    }
+
+    let mut q = qc.view;
+    for header in &headers {
+        let Ok(extra) = header.header.extra() else {
+            continue;
+        };
+        if extra.qc.is_empty() {
+            continue;
+        }
+        if let Ok(embedded) = decode_h2_qc(extra.qc)
+            && anchor_verdict(chain, &embedded) == H2V4AnchorVerdict::Verified
+        {
+            q = q.max(embedded.view);
+        }
+    }
+
+    let expected = (
+        manifest.anchor_qc_view,
+        manifest.anchor_block_number,
+        manifest.anchor_block_hash,
+        manifest.anchor_lowest_header,
+        manifest.post_state_root,
+    );
+    let found = (
+        qc.view,
+        qc_block.0,
+        qc_block.1,
+        lowest,
+        next.header.header.state_root,
+    );
+    if expected != found {
+        eyre::bail!(
+            "bundle manifest says anchor view {} block {} {} lowest {} root {}; the payload has view {} block {} {} lowest {} root {}",
+            expected.0,
+            expected.1,
+            expected.2,
+            expected.3,
+            expected.4,
+            found.0,
+            found.1,
+            found.2,
+            found.3,
+            found.4
+        );
+    }
+
+    headers.truncate(at(p));
+    Ok(VerifiedAnchor {
+        pivot,
+        next,
+        ancestors: headers,
+        qc_view: qc.view,
+        qc_block,
+        lowest,
+        q,
+    })
+}
+
+/// Section 4.1 and 5: `qmdb.bin` is FMT_03_TOMBSTONE (FMT_01 and FMT_02 are
+/// refused), labelled with this chain, P and hash(P), and its recomputed root
+/// is `root` (header(P+1).stateRoot).
+pub fn check_qmdb(
+    path: &Path,
+    chain: &Cp1Chain,
+    pivot: (u64, B256),
+    root: B256,
+) -> eyre::Result<(QmdbLeafTree, QmdbFmt03Counts)> {
+    let file =
+        std::fs::File::open(path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let magic = reader
+        .fill_buf()
+        .map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    let magic = magic.get(..8).unwrap_or(magic);
+    if magic == FMT01_MAGIC {
+        eyre::bail!(
+            "{QMDB} is FMT_01_V1 (N42QMDB\\x01): refused on Profile 1 (P5); CP1 takes FMT_03_TOMBSTONE only"
+        );
+    }
+    if magic == FMT02_MAGIC {
+        eyre::bail!(
+            "{QMDB} is FMT_02_LEAF_FORM (N42QMDB\\x02): gov5-internal, refused by CP1 (ruling 2)"
+        );
+    }
+    if magic != FMT03_MAGIC {
+        eyre::bail!("{QMDB} is not an FMT_03_TOMBSTONE (N42QMDB\\x03) snapshot");
+    }
+    let (tree, header, counts) =
+        QmdbLeafTree::read_fmt03(reader).map_err(|error| eyre::eyre!("{QMDB}: {error}"))?;
+    if (header.chain_id, B256::from(header.genesis_hash)) != (chain.chain_id, chain.genesis_hash) {
+        eyre::bail!(
+            "{QMDB} is labelled chain {} genesis {}, the genesis file is chain {} genesis {}",
+            header.chain_id,
+            B256::from(header.genesis_hash),
+            chain.chain_id,
+            chain.genesis_hash
+        );
+    }
+    let at = (header.block_number, B256::from(header.block_hash));
+    if at != pivot {
+        eyre::bail!(
+            "{QMDB} is at block {} {}, the pivot is {} {}",
+            at.0,
+            at.1,
+            pivot.0,
+            pivot.1
+        );
+    }
+    // read_fmt03 refused a stream whose recomputed root differs from its
+    // header's; the header's must be the committed one.
+    if B256::from(header.root) != root {
+        eyre::bail!(
+            "{QMDB}'s recomputed root {} is not header(P+1).stateRoot {root}",
+            B256::from(header.root)
+        );
+    }
+    Ok((tree, counts))
+}
+
+/// One account line of the JSONL, as reth's `init-state` reads it.
+#[derive(Debug, serde::Deserialize)]
+pub struct DumpLine {
+    pub address: Address,
+    #[serde(flatten)]
+    pub account: GenesisAccount,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RootLine {
+    root: B256,
+}
+
+/// Section 4.3: each dump row authenticated against the rebuilt tree.
+pub struct DumpCheck<'a> {
+    tree: &'a QmdbLeafTree,
+    last: Option<Address>,
+    /// Leaves the rows matched.
+    matched: u64,
+    /// Rows that were empty accounts (leaf `[0]`).
+    empty_rows: u64,
+    pub accounts: u64,
+    pub slots: u64,
+}
+
+impl<'a> DumpCheck<'a> {
+    pub const fn new(tree: &'a QmdbLeafTree) -> Self {
+        Self {
+            tree,
+            last: None,
+            matched: 0,
+            empty_rows: 0,
+            accounts: 0,
+            slots: 0,
+        }
+    }
+
+    /// One row: the account leaf is `encode_gov5_account_value(nonce,
+    /// balance, keccak(code))`, every non-zero slot is the tree's leaf, a
+    /// zero slot has none, addresses strictly ascend.
+    pub fn row(&mut self, address: &Address, account: &GenesisAccount) -> eyre::Result<()> {
+        if self.last.is_some_and(|last| last >= *address) {
+            eyre::bail!(
+                "state dump rows must be in strictly ascending address order: {address} after {:?}",
+                self.last
+            );
+        }
+        self.last = Some(*address);
+        let code_hash = account
+            .code
+            .as_ref()
+            .map_or(alloy_primitives::KECCAK256_EMPTY, keccak256);
+        let leaf = encode_gov5_account_value(
+            account.nonce.unwrap_or_default(),
+            &account.balance.to_be_bytes::<32>(),
+            &code_hash.0,
+        );
+        if self.tree.get(&gov5_account_key(&address.0.0)) != Some(leaf.as_slice()) {
+            eyre::bail!("account {address} is not authenticated by the QMDB root");
+        }
+        self.matched += 1;
+        self.accounts += 1;
+        if leaf == EMPTY_ACCOUNT_LEAF {
+            self.empty_rows += 1;
+        }
+        for (slot, value) in account.storage.iter().flatten() {
+            let committed = self.tree.get(&gov5_storage_key(&address.0.0, &slot.0));
+            let expected = (*value != B256::ZERO).then_some(value.as_slice());
+            if committed != expected {
+                eyre::bail!("storage {address} {slot} is not authenticated by the QMDB root");
+            }
+            self.matched += u64::from(expected.is_some());
+            self.slots += u64::from(expected.is_some());
+        }
+        Ok(())
+    }
+
+    /// Coverage: every live leaf was a row, but for the EIP-161 empty
+    /// accounts QMDB keeps and reth's plain state drops.
+    pub fn finish(self) -> eyre::Result<(u64, u64)> {
+        let retained_empty = self
+            .tree
+            .live_values()
+            .filter(|(_, value)| *value == EMPTY_ACCOUNT_LEAF)
+            .count() as u64;
+        let live = self.tree.len() as u64;
+        if self.empty_rows > retained_empty
+            || self.matched != live - retained_empty + self.empty_rows
+        {
+            eyre::bail!(
+                "the state dump does not cover the QMDB state: {} rows matched for {live} live keys ({retained_empty} retained empty accounts)",
+                self.matched
+            );
+        }
+        Ok((self.accounts, self.slots))
+    }
+}
+
+/// Reads `state.jsonl`: the root line must be `root`, then every account
+/// row goes to `row` in file order. Blank lines are skipped.
+pub fn read_dump(
+    path: &Path,
+    root: B256,
+    mut row: impl FnMut(DumpLine) -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    let file =
+        std::fs::File::open(path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    let mut lines = BufReader::with_capacity(1 << 20, file).lines();
+    let first = lines
+        .next()
+        .ok_or_else(|| eyre::eyre!("{STATE} is empty"))?
+        .map_err(|error| eyre::eyre!("{STATE}: {error}"))?;
+    let dump_root: RootLine = serde_json::from_str(&first).map_err(|error| {
+        eyre::eyre!("{STATE}: the first line must be {{\"root\": ...}}: {error}")
+    })?;
+    if dump_root.root != root {
+        eyre::bail!(
+            "{STATE}'s root {} is not header(P+1).stateRoot {root}",
+            dump_root.root
+        );
+    }
+    for (number, line) in lines.enumerate() {
+        let line = line.map_err(|error| eyre::eyre!("{STATE}: {error}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed: DumpLine = serde_json::from_str(&line)
+            .map_err(|error| eyre::eyre!("{STATE} line {}: {error}", number + 2))?;
+        row(parsed)?;
+    }
+    Ok(())
+}
+
+/// Section 4.3 over the whole dump; returns (accounts, slots).
+pub fn check_dump(path: &Path, tree: &QmdbLeafTree, root: B256) -> eyre::Result<(u64, u64)> {
+    let mut check = DumpCheck::new(tree);
+    read_dump(path, root, |line| check.row(&line.address, &line.account))?;
+    check.finish()
+}
+
+/// A bundle every check passed on.
+pub struct VerifiedBundle {
+    pub manifest: Manifest,
+    pub anchor: VerifiedAnchor,
+    pub tree: QmdbLeafTree,
+    pub counts: QmdbFmt03Counts,
+    pub accounts: u64,
+    pub slots: u64,
+}
+
+impl std::fmt::Debug for VerifiedBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedBundle")
+            .field("pivot", &self.anchor.pivot.number())
+            .field("q", &self.anchor.q)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every check of sections 2-5 on the bundle in `dir`, reading only; nothing
+/// is written.
+pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundle> {
+    let manifest = check_manifest(dir, chain)?;
+    let anchor = check_anchor(dir, chain, &manifest)?;
+    let root = anchor.post_state_root();
+    let (tree, counts) = check_qmdb(
+        &dir.join(QMDB),
+        chain,
+        (anchor.pivot.number(), anchor.pivot.hash),
+        root,
+    )?;
+    let (accounts, slots) = check_dump(&dir.join(STATE), &tree, root)?;
+    Ok(VerifiedBundle {
+        manifest,
+        anchor,
+        tree,
+        counts,
+        accounts,
+        slots,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
+mod tests;
