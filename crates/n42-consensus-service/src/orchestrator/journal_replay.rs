@@ -25,7 +25,7 @@ use alloy_rpc_types_engine::{ExecutionData, PayloadStatusEnum};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// `new_payload` attempts per journalled block before a transient failure
 /// (an EL error, or a non-final status such as SYNCING) is final.
@@ -148,6 +148,22 @@ impl ConsensusService {
             .iter()
             .map(|record| (record.block_hash, record.number))
             .collect();
+        // v1.4: a record at or below the committed block's height that is
+        // not the committed block or one of its journalled ancestors lost
+        // its fork: the canonical block at that height is persisted or
+        // required. Replaying it only fails (its deferred parent result is
+        // gone) and warns, so it is skipped.
+        let committed_number = if committed_hash == B256::ZERO {
+            None
+        } else {
+            Some(
+                numbers
+                    .get(&committed_hash)
+                    .copied()
+                    .unwrap_or(el_head_number),
+            )
+        };
+        let mut skipped_orphans = 0usize;
         // Blocks a journalled block may build on: the execution head, every
         // block replayed so far, and any block reth persisted (by hash).
         let mut known: HashSet<B256> = HashSet::from([self.head_block_hash]);
@@ -163,6 +179,16 @@ impl ConsensusService {
                 // which can sit below reth's persisted head after a crash.
                 known.insert(hash);
                 self.profile1_seed_persisted_record(&record);
+                continue;
+            }
+            if off_committed_chain(
+                committed_number,
+                record.number,
+                required.contains_key(&hash),
+            ) {
+                debug!(target: "n42::cl::block_journal", %hash, number = record.number, "journalled block is off the committed chain; skipped");
+                skipped_orphans += 1;
+                failures.insert(hash, "off the committed chain".to_string());
                 continue;
             }
             let parent_persisted = record
@@ -374,6 +400,7 @@ impl ConsensusService {
             target: "n42::cl::block_journal",
             journalled = total,
             replayed = replayed.len(),
+            skipped_orphans,
             el_head_number,
             %committed_hash,
             %locked_hash,
@@ -387,5 +414,34 @@ impl ConsensusService {
         // queued meanwhile.
         self.retry_held_commit_vote();
         Ok(replayed.len())
+    }
+}
+
+/// v1.4: a journalled block at or below the committed height that is not on
+/// the committed chain (not the committed block or a journalled ancestor of
+/// it) lost its fork and is not replayed.
+fn off_committed_chain(
+    committed_number: Option<u64>,
+    number: u64,
+    on_required_chain: bool,
+) -> bool {
+    !on_required_chain && committed_number.is_some_and(|committed| number <= committed)
+}
+
+#[cfg(test)]
+mod off_chain_tests {
+    use super::off_committed_chain;
+
+    #[test]
+    fn only_off_chain_records_at_or_below_the_commit_are_skipped() {
+        // Committed block at 64: an orphan at 63 or 64 is skipped.
+        assert!(off_committed_chain(Some(64), 63, false));
+        assert!(off_committed_chain(Some(64), 64, false));
+        // The committed chain itself, and anything above the commit, replay.
+        assert!(!off_committed_chain(Some(64), 64, true));
+        assert!(!off_committed_chain(Some(64), 63, true));
+        assert!(!off_committed_chain(Some(64), 65, false));
+        // No commit yet (genesis): nothing is skipped.
+        assert!(!off_committed_chain(None, 1, false));
     }
 }

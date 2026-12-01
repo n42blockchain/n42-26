@@ -240,4 +240,5 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 - [devlog-220-n42-keygen-20261130](docs/devlog-220-n42-keygen-20261130.md) — `n42-keygen`: writes a BLS key (rejection-sampled below the group order) or a libp2p node key as a new 0600 file and prints the public value for the runbook's phase K4. Separate binary; node unchanged.
 - [devlog-221-v14-draft-vectors-20261130](docs/devlog-221-v14-draft-vectors-20261130.md) — rs's v1.4 draft vectors (view report, ProposalV2, failed-aggregate cache keys) decoded with n42-26's codec, no mismatch; a Profile-2 genesis is refused (n42Profile 2 or a version-2 configDigest).
 
+- [devlog-223-v14-items-20261130](docs/devlog-223-v14-items-20261130.md) — v1.4 on n42-26: `--consensus.vote-floor` alias, strict QC/TC decode tests, journal replay skips off-chain records, V14-3 failed-aggregate cache in the engine's QC/TC checks.
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.

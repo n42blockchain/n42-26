@@ -608,6 +608,32 @@ fn collect_signer_keys<'a>(
         .collect::<ConsensusResult<Vec<_>>>()
 }
 
+/// V14-3: [`ConsensusSigningProfile::verify_aggregate`] behind the
+/// process-wide cache of failed checks (`failed_aggregate_cache`). Reached
+/// only after the bitmap resolved completely against the fixed set, so a
+/// false here is a genuine failure of the check.
+fn verify_aggregate_cached(
+    signing_profile: ConsensusSigningProfile,
+    validator_set: &ValidatorSet,
+    signers: &BitSlice<u8, Msb0>,
+    view: ViewNumber,
+    message: &[u8],
+    signature: &BlsSignature,
+    public_keys: &[&BlsPublicKey],
+) -> bool {
+    use super::failed_aggregate_cache as cache;
+    let keys: Vec<[u8; 48]> = (0..validator_set.len())
+        .filter_map(|index| validator_set.get_public_key(index).ok())
+        .map(BlsPublicKey::to_bytes)
+        .collect();
+    let set_id = cache::set_id(keys.iter().map(|key| key.as_slice()));
+    let bitmap = cache::canonical_bitmap(signers.len(), |index| signers[index]);
+    let key = cache::cache_key(&set_id, message, &signature.to_bytes(), &bitmap);
+    cache::check_cached(key, view, || {
+        signing_profile.verify_aggregate(message, signature, public_keys)
+    })
+}
+
 /// Verifies a QuorumCertificate (Round 1) against the validator set.
 pub fn verify_qc(qc: &QuorumCertificate, validator_set: &ValidatorSet) -> ConsensusResult<()> {
     verify_qc_with_profile(qc, validator_set, ConsensusSigningProfile::Native)
@@ -627,9 +653,16 @@ pub fn verify_qc_with_profile(
         CertKind::QC,
     )?;
     let message = signing_profile.vote_message(qc.view, qc.block_hash);
-    signing_profile
-        .verify_aggregate(&message, &qc.aggregate_signature, &signer_pks)
-        .then_some(())
+    verify_aggregate_cached(
+        signing_profile,
+        validator_set,
+        &qc.signers,
+        qc.view,
+        &message,
+        &qc.aggregate_signature,
+        &signer_pks,
+    )
+    .then_some(())
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
             reason: "aggregated signature verification failed".to_string(),
@@ -670,9 +703,16 @@ pub fn verify_commit_qc_with_profile(
         CertKind::QC,
     )?;
     let message = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
-    signing_profile
-        .verify_aggregate(&message, &qc.aggregate_signature, &signer_pks)
-        .then_some(())
+    verify_aggregate_cached(
+        signing_profile,
+        validator_set,
+        &qc.signers,
+        qc.view,
+        &message,
+        &qc.aggregate_signature,
+        &signer_pks,
+    )
+    .then_some(())
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
             reason: "commit QC aggregated signature verification failed".to_string(),
@@ -716,15 +756,30 @@ pub fn verify_qc_any_domain_with_profile(
 
     // Try prepare (Round 1) message format first (most common path).
     let prepare_msg = signing_profile.vote_message(qc.view, qc.block_hash);
-    if signing_profile.verify_aggregate(&prepare_msg, &qc.aggregate_signature, &signer_pks) {
+    if verify_aggregate_cached(
+        signing_profile,
+        validator_set,
+        &qc.signers,
+        qc.view,
+        &prepare_msg,
+        &qc.aggregate_signature,
+        &signer_pks,
+    ) {
         return Ok(());
     }
 
     // Fall back to commit (Round 2) message format.
     let commit_msg = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
-    signing_profile
-        .verify_aggregate(&commit_msg, &qc.aggregate_signature, &signer_pks)
-        .then_some(())
+    verify_aggregate_cached(
+        signing_profile,
+        validator_set,
+        &qc.signers,
+        qc.view,
+        &commit_msg,
+        &qc.aggregate_signature,
+        &signer_pks,
+    )
+    .then_some(())
         .ok_or_else(|| ConsensusError::InvalidQC {
             view: qc.view,
             reason:
@@ -752,9 +807,16 @@ pub fn verify_tc_with_profile(
         CertKind::TC,
     )?;
     let message = signing_profile.timeout_message(tc.view);
-    signing_profile
-        .verify_aggregate(&message, &tc.aggregate_signature, &signer_pks)
-        .then_some(())
+    verify_aggregate_cached(
+        signing_profile,
+        validator_set,
+        &tc.signers,
+        tc.view,
+        &message,
+        &tc.aggregate_signature,
+        &signer_pks,
+    )
+    .then_some(())
         .ok_or_else(|| ConsensusError::InvalidTC {
             view: tc.view,
             reason: "aggregated signature verification failed".to_string(),
