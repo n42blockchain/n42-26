@@ -197,8 +197,8 @@ where
             // On Profile 1 the wire block carries them as gov5 rewards (wei
             // amounts, no indexes), which `maxBlockBytes` bounds (B15).
             let rewards = n42_consensus::gov5_withdrawals_to_rewards(withdrawals);
-            let wire = n42_network::profile1_block_wire_length(0, &[], &rewards)
-                - n42_network::profile1_block_wire_length(0, &[], &[]);
+            let wire = n42_consensus::profile1_block_wire_length(0, &[], &rewards)
+                - n42_consensus::profile1_block_wire_length(0, &[], &[]);
             withdrawals
                 .length()
                 .max(if profile1_chain { wire } else { 0 })
@@ -534,10 +534,18 @@ where
         "sealed built block"
     );
 
-    // On Profile 1 the block is measured with the largest header it can be
-    // sealed with.
+    // On Profile 1 the block is measured as the gov5 wire block (B15, the
+    // vote's and import's measure) with the largest header it can be sealed
+    // with.
     let sealed_rlp_length = if profile1_chain {
-        block.rlp_length() - block.header().length() + profile1_max_header_rlp_length()
+        n42_consensus::profile1_sealed_block_wire_length(&block)
+            - n42_chainspec::profile1::Profile1Header {
+                header: block.header().clone(),
+                mobile_registry_root: alloy_primitives::B256::ZERO,
+            }
+            .encode()
+            .len()
+            + profile1_max_header_rlp_length()
     } else {
         block.rlp_length()
     };

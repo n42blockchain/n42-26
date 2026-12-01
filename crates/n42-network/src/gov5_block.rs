@@ -883,23 +883,9 @@ pub fn encode_profile1_block_rlp(
     encode_block_wire(&header.encode(), &transactions, rewards)
 }
 
-/// The length of [`encode_profile1_block_rlp`]'s output for a header whose
-/// encoding is `header_rlp_length` bytes, the 2718 envelopes `transactions`
-/// and `rewards`, without encoding it: the wire size `hotstuff.maxBlockBytes`
-/// bounds (B15, the includability draft's `block_size`).
-pub fn profile1_block_wire_length(
-    header_rlp_length: usize,
-    transactions: &[Bytes],
-    rewards: &[Gov5Reward],
-) -> usize {
-    let list = |payload: usize| alloy_rlp::length_of_length(payload) + payload;
-    let transactions: usize = transactions.iter().map(|tx| tx.length()).sum();
-    let rewards: usize = rewards
-        .iter()
-        .map(|reward| list(reward.address.length() + reward.amount.length()))
-        .sum();
-    list(header_rlp_length + list(transactions) + list(0) + list(rewards))
-}
+/// The wire length `hotstuff.maxBlockBytes` bounds (B15): the vote's and
+/// import's one measure, kept in `n42_consensus::profile1_wire`.
+pub use n42_consensus::profile1_block_wire_length;
 
 /// `[header, transactions, verifiers (empty), rewards]` with the header
 /// already encoded.

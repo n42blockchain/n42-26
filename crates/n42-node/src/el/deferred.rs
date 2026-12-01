@@ -44,32 +44,6 @@ pub(crate) fn plan_tx(
     n42_consensus_service::deferred_check::plan_tx(tx, sender)
 }
 
-/// The RLP length of the block import builds from a payload (the header,
-/// its transactions as `raw` 2718 envelopes, no ommers, `withdrawals`),
-/// as `Block::rlp_length` measures it, without decoding the transactions.
-pub fn block_rlp_length(
-    header: &alloy_consensus::Header,
-    raw: &[alloy_primitives::Bytes],
-    withdrawals: Option<&[alloy_eips::eip4895::Withdrawal]>,
-) -> usize {
-    use alloy_rlp::Encodable as _;
-    let list = |payload: usize| alloy_rlp::length_of_length(payload) + payload;
-    // A legacy transaction is an RLP list in the body; a typed one is the
-    // RLP string of its envelope.
-    let transactions: usize = raw
-        .iter()
-        .map(|tx| match tx.first() {
-            Some(byte) if *byte >= 0xc0 => tx.len(),
-            _ => tx.as_ref().length(),
-        })
-        .sum();
-    let mut payload = header.length() + list(transactions) + list(0);
-    if let Some(withdrawals) = withdrawals {
-        payload += withdrawals.to_vec().length();
-    }
-    list(payload)
-}
-
 /// A sender's state as the deferred rules read it.
 pub(crate) fn sender_state(account: reth_primitives_traits::Account) -> SenderState {
     SenderState {
@@ -587,27 +561,24 @@ impl DeferredChecker {
                 }
             }
         }
-        // block_size: the wire block `[header, transactions, verifiers,
-        // rewards]` within `hotstuff.maxBlockBytes` (B15). The wire form is
-        // at least import's `Block::rlp_length` (the 24-element header, the
-        // verifier list and wei amounts against gwei withdrawals), so a block
-        // within it is within import's cap too.
+        // block_size: the gov5 wire block `[header, transactions,
+        // verifiers, rewards]` within `hotstuff.maxBlockBytes` (B15), the
+        // measure import applies too (`n42_consensus::profile1_wire`).
         let limit = self.max_block_bytes.or_else(|| {
             n42_chainspec::profile1::profile1_config().map(|config| config.max_block_bytes)
         });
         if let Some(limit) = limit {
-            let length = n42_network::profile1_block_wire_length(
-                native.encode().len(),
+            let header_length = n42_consensus::gov5_native_header_rlp(&payload.block_hash())
+                .map_or_else(|| native.encode().len(), |raw| raw.len());
+            let length = n42_consensus::profile1_block_wire_length(
+                header_length,
                 transactions,
                 &n42_consensus::gov5_withdrawals_to_rewards(body),
             );
-            let import_length = block_rlp_length(header, transactions, Some(body));
-            if u64::try_from(length.max(import_length)).unwrap_or(u64::MAX) > limit {
+            if u64::try_from(length).unwrap_or(u64::MAX) > limit {
                 return refuse(
                     CheckId::BlockSize,
-                    format!(
-                        "block {number}: {length} wire bytes ({import_length} as imported), above maxBlockBytes {limit}"
-                    ),
+                    format!("block {number}: {length} wire bytes, above maxBlockBytes {limit}"),
                 );
             }
         }

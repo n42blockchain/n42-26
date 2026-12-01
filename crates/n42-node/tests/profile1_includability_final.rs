@@ -1440,14 +1440,8 @@ fn binding_tx_root_and_rewards_root() {
         },
     ));
     assert_eq!(refused(&both), Some(CheckId::RewardsRoot));
-    // The import's block-size measure: our length is `Block::rlp_length`.
-    let block = hand_block(&chain, txs.to_vec());
-    let header = block.header().clone();
-    let withdrawals = rewards(&chain);
-    assert_eq!(
-        n42_node::el::block_rlp_length(&header, &raw, Some(&withdrawals)),
-        <Block as reth_primitives_traits::Block>::rlp_length(block.header(), block.body())
-    );
+    // block_size, vote and import: the gov5 wire block's length, never
+    // reth's `Block::rlp_length`; a legacy transaction is a string too.
     let legacy: N42TxEnvelope = sign_tx_with_key_pair(
         key(PAYER).0,
         Transaction::Legacy(TxLegacy {
@@ -1461,15 +1455,29 @@ fn binding_tx_root_and_rewards_root() {
         }),
     )
     .into();
-    let mixed = hand_block(&chain, vec![legacy.clone(), txs[1].clone()]);
-    assert_eq!(
-        n42_node::el::block_rlp_length(
-            mixed.header(),
-            &encode(&[legacy, txs[1].clone()]),
-            Some(&withdrawals)
-        ),
-        <Block as reth_primitives_traits::Block>::rlp_length(mixed.header(), mixed.body())
-    );
+    let paid = n42_consensus::gov5_withdrawals_to_rewards(&rewards(&chain));
+    for body in [txs.to_vec(), vec![legacy, txs[1].clone()]] {
+        let block = hand_block(&chain, body.clone());
+        let native = Profile1Header {
+            header: block.header().clone(),
+            mobile_registry_root: B256::ZERO,
+        };
+        let wire = n42_network::encode_profile1_block_rlp(&native, &body, &paid);
+        let sealed = block.clone_sealed_block();
+        assert_eq!(
+            n42_consensus::profile1_sealed_block_wire_length(&sealed),
+            wire.len()
+        );
+        assert_eq!(
+            n42_consensus::profile1_block_wire_length(native.encode().len(), &encode(&body), &paid),
+            wire.len()
+        );
+        assert_ne!(
+            wire.len(),
+            <Block as reth_primitives_traits::Block>::rlp_length(block.header(), block.body()),
+            "the wire block is not reth's block"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- builder

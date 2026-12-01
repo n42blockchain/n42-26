@@ -5,8 +5,8 @@
 //! passes the follower's `block_size` id and the import's cap.
 //!
 //! Real: `native_payload::default_n42_payload` over `N42EvmConfig` and a reth
-//! `Pool`; `n42_node::el::block_rlp_length`, the measure of the deferred
-//! check's `block_size` and of import's cap (`Block::rlp_length`).
+//! `Pool`; `n42_consensus::profile1_block_wire_length`, the gov5 wire measure
+//! of the deferred check's `block_size` and of import's cap.
 //! Simulated: the provider (reth `MockEthProvider`), the pool's validator,
 //! skip-state-root, and the seal (the built header with a 4,096-byte extra).
 //! This file installs a process-wide Profile-1 configuration with a small
@@ -229,7 +229,11 @@ async fn a_block_built_to_the_cap_passes_block_size_with_a_4096_byte_extra() {
         sealed.extra_data.len(),
         n42_consensus::MAX_GOV5_HEADER_EXTRA_BYTES
     );
-    let length = n42_node::el::block_rlp_length(&sealed, &raw, Some(&withdrawals));
+    let native = n42_chainspec::profile1::Profile1Header {
+        header: sealed.clone(),
+        mobile_registry_root: B256::ZERO,
+    };
+    let length = n42_consensus::profile1_block_wire_length(native.encode().len(), &raw, &rewards);
     let tx_length = raw.last().expect("a transaction").len() + 3;
     println!(
         "{included} transfers; sealed block {length} RLP bytes of {limit}; \

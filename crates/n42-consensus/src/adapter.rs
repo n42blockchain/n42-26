@@ -570,18 +570,22 @@ where
         // neither is checked on a copy without its transactions.
         //
         // AM2: on Profile 1 `hotstuff.maxBlockBytes` is the only size bound;
-        // the inner 8 MiB check never sees the transactions.
+        // the inner 8 MiB check never sees the transactions. B15 measures the
+        // block's gov5 wire encoding, as the vote does
+        // (`profile1_block_wire_length_of`), never reth's normalised block.
         let profile1_max_block_bytes =
             n42_chainspec::profile1::profile1_config().map(|config| config.max_block_bytes);
         if let Some(max) = profile1_max_block_bytes
             && let Some(limit) =
                 n42_chainspec::profile1::block_rlp_size_limit(Some(max), true, usize::MAX)
-            && block.rlp_length() > limit
         {
-            return Err(ConsensusError::BlockTooLarge {
-                rlp_length: block.rlp_length(),
-                max_rlp_length: limit,
-            });
+            let wire_length = crate::profile1_wire::profile1_sealed_block_wire_length(block);
+            if wire_length > limit {
+                return Err(ConsensusError::BlockTooLarge {
+                    rlp_length: wire_length,
+                    max_rlp_length: limit,
+                });
+            }
         }
         let needs_transactions = (profile1_max_block_bytes.is_none()
             && self
