@@ -158,6 +158,24 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
             provider.block_number(fixture.headers[2].hash()).unwrap(),
             Some(2)
         );
+        // CP1 section 7: a real header below P is served by the header RPC,
+        // which reads it as a block (reth's `recovered_block`): an empty
+        // body over the real header, by number and by hash. (The Profile-1
+        // block hash is the node's to apply; P reads the same way here.)
+        for id in [
+            alloy_eips::BlockHashOrNumber::Number(2),
+            alloy_eips::BlockHashOrNumber::Hash(fixture.headers[2].hash()),
+        ] {
+            let block = reth_provider::BlockReader::recovered_block(
+                &provider,
+                id,
+                reth_provider::TransactionVariant::NoHash,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("block {id:?} readable"));
+            assert_eq!(block.header(), &fixture.headers[2].header);
+            assert!(block.body().transactions.is_empty());
+        }
         let contract = Address::repeat_byte(0xc1);
         let account = provider
             .tx_ref()

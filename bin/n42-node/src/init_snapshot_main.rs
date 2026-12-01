@@ -290,11 +290,22 @@ fn cp1_init(
                 writer.append_header(&ancestor.header.header, &ancestor.hash)?;
             }
         }
-        // Found by hash too; the dummies below stay unindexed.
+        // Found by hash too; the dummies below stay unindexed. Each real
+        // header also gets empty body indices: reth reads a header for RPC
+        // as a block (CP1 section 7 serves the real headers from
+        // `headersFrom`), and the history below P has no transactions. The
+        // dummies get none, so nothing reads them as blocks.
         for ancestor in &anchor.ancestors {
             provider_rw
                 .tx_ref()
                 .put::<tables::HeaderNumbers>(ancestor.hash, ancestor.number())?;
+            provider_rw.tx_ref().put::<tables::BlockBodyIndices>(
+                ancestor.number(),
+                reth_db_api::models::StoredBlockBodyIndices {
+                    first_tx_num: 0,
+                    tx_count: 0,
+                },
+            )?;
         }
         let head = SealedHeader::new(anchor.pivot.header.header.clone(), pivot.1);
         let block = reth_primitives_traits::SealedBlock::<n42_tx_types::Block>::from_sealed_parts(

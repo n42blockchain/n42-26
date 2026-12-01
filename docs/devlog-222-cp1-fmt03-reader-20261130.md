@@ -208,3 +208,26 @@ Ruling (n42-58; CP1 §7 at n42-rs a9a0741b8): on a genesis-synced node, `n42_low
 - the test `a_genesis_synced_node_reports_zero_and_gates_nothing` asserts the genesis hash.
 
 A by-hash request below the snapshot returns null, as confirmed in the same ruling.
+
+## CP1 live start on rs's devnet (2026-12-01, binary f4fca18 alone)
+
+Setup: rs's devnet has n=5; n42-26 is index 4 with keys made for this devnet only. Genesis: chain 1144, hash 0x889a…bc8. Bundle: P=321, anchor QC view 403 on block 322, q=403, headers 66..322. Scripts: `/data/n42-build/cp1dev-n42-26/{start,check}-run1.sh`.
+
+Run:
+- **Init.** 03:19:14, 236 ms: 15 accounts, 964 slots, root 0x29a5…b50c, 255 real headers.
+- **Start.** 03:19:15. The fleet view read from rs's newest extraData was 523, so the floor was 525 (q+2 = 405). Log: `AM43: effective vote floor 525 … cp1_q=Some(403) journal=Missing`.
+- **Catch-up.** Connected to all 4 rs members at once. At 03:19:18 a QC jump to view 524 and range catch-up 321 → 418 (all `new_payload` Valid). Caught up at 03:19:21.
+- **Voting.** R1 votes as voter 4 from view 525. Commit votes at 526-528 were suppressed by E7a, because view 524 had timed out. The first commit vote was released at view 529, n42-26's own leader view.
+- **Blocks.** n42-26 proposed every 5th view (blocks 423, 428, 433, … on rs's chain).
+- **Errors.** None.
+
+Checks against rs member 0:
+- Block hash and stateRoot equal for every block 322..434 (113 blocks).
+- Constructor contract slots 1, 2, 3: 0x11 / 0x44 / 0, equal to rs.
+- `n42_lowestAvailableBlock` = {0x142, hash(322), 0x141, 0x42}.
+- -32010 for block 0x5, header 0x41 and balance at 0x140.
+- Genesis is served.
+
+Gap found and fixed: real headers 66..320 came back null (never a dummy). reth's header RPC reads a header as a block (`recovered_block`), and init had written no body indices below P. Init now writes empty `BlockBodyIndices` for every real ancestor header. The dummies below `headersFrom` get none, so nothing reads them as blocks.
+
+Verification of the fix: a follower node (no key, no peers) was initialised from the same bundle with the fixed binary. Its headers 66..321 by number equal rs's in hash and stateRoot (256 of 256). By hash also works, `earliest` maps to 0x42, and 0x41 and block reads below 322 still give -32010. The init test checks the readable block's header content and empty body. The Profile-1 hash is applied by the node, not by the provider.
