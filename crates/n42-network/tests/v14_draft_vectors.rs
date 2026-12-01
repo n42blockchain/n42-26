@@ -669,3 +669,55 @@ fn v14_3_failed_aggregate_cache_keys() {
         );
     }
 }
+
+/// V14-3 through the node's own verification path: the engine's QC check
+/// (`verify_qc_with_profile`, H2-v4 domain) keys a failed check exactly as
+/// the vector says, caches only the failure, and a good QC sharing view,
+/// block and bitmap with the bad one is not hit.
+#[test]
+fn v14_3_engine_path_caches_only_the_failure() {
+    use n42_consensus::ValidatorSet;
+    use n42_consensus::protocol::failed_aggregate_cache::{
+        cache_key, canonical_bitmap, process_cache_contains, set_id as node_set_id,
+    };
+    use n42_consensus::protocol::quorum::{ConsensusSigningProfile, verify_qc_with_profile};
+
+    let v = vectors();
+    let id = identity(&v);
+    let infos: Vec<n42_chainspec::ValidatorInfo> = pubkeys(&v)
+        .into_iter()
+        .map(|bls_public_key| n42_chainspec::ValidatorInfo {
+            address: Default::default(),
+            bls_public_key,
+            p2p_peer_id: None,
+        })
+        .collect();
+    let set = ValidatorSet::new(&infos, 1);
+    let keys: Vec<[u8; 48]> = infos
+        .iter()
+        .map(|info| info.bls_public_key.to_bytes())
+        .collect();
+    let sid = node_set_id(keys.iter().map(|key| key.as_slice()));
+    assert_eq!(sid, hash(&v["set_id"]));
+    let profile = ConsensusSigningProfile::H2V4(id);
+    let c = &v["item3_failed_aggregate_cache"];
+    for name in ["bad", "good_other_bitmap", "good_same_bitmap"] {
+        let entry = &c[name];
+        let wire = qc(&entry["ssz"]);
+        let native = quorum_certificate_from_h2(wire.clone()).unwrap();
+        let bitmap = canonical_bitmap(native.signers.len(), |i| native.signers[i]);
+        assert_eq!(bitmap, wire.signers_bitmap, "{name}");
+        let msg = h2_v4_vote_signing_message(id, wire.view, wire.block_hash);
+        let key = cache_key(&sid, &msg, &wire.aggregate_signature, &bitmap);
+        assert_eq!(key, hash(&entry["cache_key"]), "{name}");
+        let ok = entry["aggregate_ok"].as_bool().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                verify_qc_with_profile(&native, &set, profile).is_ok(),
+                ok,
+                "{name}"
+            );
+        }
+        assert_eq!(process_cache_contains(&key), !ok, "{name}");
+    }
+}

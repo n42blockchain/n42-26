@@ -1,5 +1,6 @@
 mod bounded_fifo;
 mod decision;
+pub mod failed_aggregate_cache;
 mod late_evidence;
 mod pacemaker;
 mod proposal;
