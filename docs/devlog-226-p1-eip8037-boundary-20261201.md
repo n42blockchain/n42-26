@@ -120,5 +120,9 @@ EIP-3607 branch), and so does `IncludabilityFilter::admit`. Test:
 balance in both the follower (`SenderPlan::credit`) and the filter. Value received after the sender's
 first transaction does not count. gov5 HEAD 641d5153 does the same in `internal/deferred_includable.go`
 (lines 107-112, 222-223 and 341-347), since 84ecf827 (2026-09-19). Test:
-`a_block_may_fund_a_fresh_sender_and_spend_from_it`, which covers fund-then-spend accepted, one wei
+`current_behaviour_in_block_credit_funds_a_fresh_sender_to_flip_with_common_rule`, which covers fund-then-spend accepted, one wei
 short refused, and spend-then-fund refused, by both the follower and the filter.
+
+**Status of the credit rule.** It describes current behaviour only and is not the rule. Phase D section 16 (lines 453-454)
+refuses a recipient spending what it received in the same block, and a crediting transfer can fail at execution. The
+common includability rule (drafted by rs) will remove the credit, and the test will flip with it.

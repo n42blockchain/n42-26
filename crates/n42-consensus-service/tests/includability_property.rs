@@ -313,13 +313,19 @@ fn a_delegated_eoa_sender_is_refused_by_check_and_filter() {
     assert!(refusal.0.contains("has code"), "{refusal:?}");
 }
 
-/// A funds a fresh account B, then B spends, in one block. Value received
-/// before a sender's first transaction counts toward its balance, in the
-/// follower's check (`SenderPlan::credit`) and in the builder's filter alike
-/// (gov5 `deferredTxPlan` `credit`, since 84ecf827). Value received after a
-/// sender's first transaction does not count.
+/// CURRENT BEHAVIOUR, NOT THE RULE: this test pins what the pin and main do
+/// today and will flip when the common includability rule lands. Phase D
+/// section 16 refuses "a recipient spending what it received in the same
+/// block", and a crediting transfer can fail at execution, so the in-block
+/// credit is expected to go (coordinator n42-90, 2026-12-01).
+///
+/// Today: A funds a fresh account B, then B spends, in one block. Value
+/// received before a sender's first transaction counts toward its balance,
+/// in the follower's check (`SenderPlan::credit`) and in the builder's filter
+/// alike (ported from gov5 `deferredTxPlan` `credit`, 84ecf827). Value
+/// received after a sender's first transaction does not count.
 #[test]
-fn a_block_may_fund_a_fresh_sender_and_spend_from_it() {
+fn current_behaviour_in_block_credit_funds_a_fresh_sender_to_flip_with_common_rule() {
     let (a, b) = (Address::with_last_byte(0xa0), Address::with_last_byte(0xb0));
     let fee = U256::from(21_000u64 * BASE_FEE);
     let read = move |who: &Address| -> Result<Option<SenderState>, ()> {
