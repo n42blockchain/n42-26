@@ -145,3 +145,35 @@ targets of the three crates is clean.
 - The commit applies to the v1.3.1 pin `1e35881` unchanged (the vendored evm2 and every touched file
   are identical there); backport if the pin ships again.
 - If evm2 is ever re-vendored or bumped, the guard stays; upstream evm2 should take `checked_add`.
+
+## 6. Follow-up: guard coverage and 0x50 (branch test/upfront-cost-guard-coverage, from 0950478)
+
+Requested by the coordinator after approving #102 at 0950478. Tests only, in
+`crates/n42-execution/src/upfront_cost/tests.rs`:
+
+- `every_registered_type_is_guarded`: for every evm2 `SpecId` (FRONTIER through the last, by
+  `SpecId::next`) and the fast path on and off, every type byte 0x00-0xff that
+  `N42EvmFactory::n42_tx_registry` holds must be in `GUARDED_TYPES`. Then, on an Amsterdam chain,
+  every registered type must actually refuse an overflowing transaction through
+  `ConfigureEvm::evm_with_env` + `Evm::transact` ("lack of funds"). A type the test has no transaction
+  for fails with a message asking for one. The structural part catches a type that was registered but
+  not guarded. The behavioural part catches a handler re-registered after the guard.
+- `an_alt_sig_transaction_at_the_boundary`: a 0x50 Ed25519 transaction built with
+  `n42_tx_types::TxAltSig::sign_ed25519`. The key is derived in the test from
+  `keccak256("n42-26 upfront-cost test key, not a real key")`. The sender comes from `AltSigTx::verify`.
+  `execution::evm_tx_of` gives the EVM's type-2 view, and `max_upfront_cost` agrees on both views. The
+  test runs blocks through `BasicBlockExecutor`, fast path off and on, at three values: `2^256 - 1` and
+  `2^256 - 1 - gas cost + 1` make the block invalid; `2^256 - 1 - gas cost` with balance `2^256 - 1`
+  executes, and the recipient receives the value.
+
+Mutations (each restored afterwards):
+
+| Mutation | Fails |
+|---|---|
+| `GUARDED_TYPES` without 4 | `every_registered_type_is_guarded` ("type 0x04 is registered on PRAGUE … not guarded"), `every_type_…` (7702) |
+| stock type-1559 handler registered as type 5 before the guard | `every_registered_type_is_guarded` ("type 0x05 … not guarded") |
+| stock type-2 handler re-registered after the guard | `every_registered_type_is_guarded` ("type 0x02 … not guarded"), `an_alt_sig_…`, `n42_rs_vector_…`, `every_type_…` |
+| no guard | all overflow tests, including `an_alt_sig_…` |
+
+`cargo test -p n42-execution` passes (167). Clippy `-D warnings` on all targets of n42-execution and
+n42-node is clean.
