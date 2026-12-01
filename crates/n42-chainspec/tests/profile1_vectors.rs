@@ -262,6 +262,41 @@ fn forbidden_environment_names() {
     assert!(!found.iter().any(|name| name == "N42_DATA_DIR" || name == "N42_VALIDATOR_KEY"));
 }
 
+/// N2 (v1.3.1 audit): shared execution makes a follower load the leader's
+/// execution output instead of executing the block before it votes.
+#[test]
+fn shared_execution_is_forbidden() {
+    assert_eq!(
+        profile1_forbidden_env(["N42_SHARED_EXECUTION"]),
+        vec!["N42_SHARED_EXECUTION".to_owned()]
+    );
+}
+
+/// AM44 item 5: every switch that lets a voting node skip its own
+/// execution before a vote, or move its head without a commit anchor, is
+/// refused on Profile 1.
+#[test]
+fn switches_that_skip_execution_or_the_sync_anchor_are_forbidden() {
+    let names = [
+        // Skip or weaken the follower's own execution before its vote.
+        "N42_SKIP_STATE_ROOT",
+        "N42_DEFER_STATE_ROOT",
+        "N42_SKIP_TX_VERIFY",
+        "N42_COLOCATED_VOTE",
+        "N42_SHARED_EXECUTION",
+        "N42_QMDB_ADOPT_BUILT",
+        "N42_LEADER_INSERT_EXECUTED",
+        "N42_GOV5_STATE_ROOT_TRUST",
+        "N42_GOV5_QMDB_EXECUTION",
+        // Head or state without a commit anchor.
+        "N42_SYNC_ANCHOR",
+        "N42_GOV5_BOOTSTRAP_BUNDLE",
+        "N42_GOV5_GENESIS_BOOTSTRAP",
+        "N42_GOV5_REPLAY_IMPORT",
+    ];
+    assert_eq!(profile1_forbidden_env(names).len(), names.len());
+}
+
 #[test]
 fn v1_headers_hash_seal_hash_and_seal() {
     let vector = v1();

@@ -514,7 +514,11 @@ impl ConsensusService {
             // made canonical by the next forkchoice update. The reverse walk
             // treats it the same way.
             if !self
-                .import_h2_v4_catchup_block(block.source, decoded, view)
+                // The range client releases a block only below its anchor:
+                // a strict (commit) anchor under `enforce` (always on Profile
+                // 1, N42_SYNC_ANCHOR refused); `observe` is the documented
+                // non-Profile-1 measurement mode that also accepts loose ones.
+                .import_h2_v4_catchup_block(block.source, decoded, view, true)
                 .await
             {
                 let end = self

@@ -216,12 +216,22 @@ impl RoundState {
         self.last_commit_voted_view = view;
     }
 
+    /// Enters the voting phase. A view this node timed out stays timed
+    /// out: a late proposal must not reset the phase, or the next timer
+    /// expiry would count as a first timeout and raise `c` a second time
+    /// for the same view (AM33).
     pub fn enter_voting(&mut self) {
-        self.phase = Phase::Voting;
+        if self.phase != Phase::TimedOut {
+            self.phase = Phase::Voting;
+        }
     }
 
+    /// Enters the pre-commit phase; a timed-out view stays timed out (see
+    /// [`Self::enter_voting`]).
     pub fn enter_pre_commit(&mut self) {
-        self.phase = Phase::PreCommit;
+        if self.phase != Phase::TimedOut {
+            self.phase = Phase::PreCommit;
+        }
     }
 
     /// Marks the current view as committed and updates QC state.
