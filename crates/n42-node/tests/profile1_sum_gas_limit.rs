@@ -16,10 +16,7 @@
 use alloy_consensus::{BlockBody, EMPTY_ROOT_HASH, Header, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
-use alloy_rpc_types_engine::{
-    ExecutionData, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV1, ExecutionPayloadV2,
-    PayloadAttributes,
-};
+use alloy_rpc_types_engine::{ExecutionData, PayloadAttributes};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, CacheDB, EmptyDB},
@@ -354,33 +351,44 @@ fn proposal(chain: &Chain, txs: &[N42TxEnvelope], salt: u64) -> ExecutionData {
             excess_blob_gas: Some(0),
             parent_beacon_block_root: Some(B256::ZERO),
             slot_number: Some(1),
+            ommers_hash: B256::ZERO,
+            extra_data: n42_chainspec::profile1::profile1_extra(1, &[]),
             ..Default::default()
         },
         mobile_registry_root: B256::ZERO,
     };
     let hash = n42_consensus::remember_gov5_native_header(&header.encode());
-    ExecutionData {
-        payload: ExecutionPayload::V2(ExecutionPayloadV2 {
-            payload_inner: ExecutionPayloadV1 {
-                parent_hash: genesis_hash,
-                fee_recipient: chain.coinbase,
-                state_root: fields.state_root,
-                receipts_root: fields.receipts_root,
-                logs_bloom: fields.logs_bloom,
-                prev_randao: B256::ZERO,
-                block_number: 1,
-                gas_limit: GAS_LIMIT,
-                gas_used: fields.gas_used,
-                timestamp,
-                extra_data: Bytes::new(),
-                base_fee_per_gas: U256::from(875_000_000u64),
-                block_hash: hash,
-                transactions: raw,
-            },
-            withdrawals,
-        }),
-        sidecar: ExecutionPayloadSidecar::none(),
+    engine_payload(hash, &header.header, &raw, Some(withdrawals))
+}
+
+/// The Engine payload of the admitted `header` carrying `raw`, as the
+/// network layer builds it (`ExecutionData::from_block_unchecked`: a V3
+/// payload with the Cancun and Prague sidecar, the versioned hashes of the
+/// transactions included). A body that does not decode is put in as is.
+fn engine_payload(
+    hash: B256,
+    header: &Header,
+    raw: &[Bytes],
+    withdrawals: Option<Vec<alloy_eips::eip4895::Withdrawal>>,
+) -> ExecutionData {
+    use alloy_eips::Decodable2718 as _;
+    let decoded: Result<Vec<N42TxEnvelope>, _> = raw
+        .iter()
+        .map(|tx| N42TxEnvelope::decode_2718_exact(tx.as_ref()))
+        .collect();
+    let block = alloy_consensus::Block::<N42TxEnvelope> {
+        header: header.clone(),
+        body: alloy_consensus::BlockBody {
+            transactions: decoded.clone().unwrap_or_default(),
+            ommers: Vec::new(),
+            withdrawals: withdrawals.map(Into::into),
+        },
+    };
+    let mut data = ExecutionData::from_block_unchecked(hash, &block);
+    if decoded.is_err() {
+        data.payload.as_v1_mut().transactions = raw.to_vec();
     }
+    data
 }
 
 /// 1. Leader: three 170M transfers; 2 in block 1, the 3rd in block 2.

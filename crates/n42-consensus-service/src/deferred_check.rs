@@ -83,6 +83,13 @@ pub enum CheckId {
     /// The header's withdrawals root is not this node's rewards for the
     /// block.
     RewardsRoot,
+    /// The header import rebuilds from every payload field (with the
+    /// body's rewards root, `slotNumber` and the admitted registry root)
+    /// does not hash to the voted block hash.
+    PayloadHeader,
+    /// The header's `parentBeaconBlockRoot` is not the parent's committee
+    /// evidence root (gov5's committee-evidence link, checked by import).
+    CommitteeEvidence,
     /// The block import builds from the payload exceeds
     /// `hotstuff.maxBlockBytes` (AM2, the Profile-1 form of EIP-7934).
     BlockSize,
@@ -124,9 +131,11 @@ pub enum CheckId {
 
 impl CheckId {
     /// Every id, in evaluation order.
-    pub const ORDER: [Self; 20] = [
+    pub const ORDER: [Self; 22] = [
         Self::TxRoot,
         Self::RewardsRoot,
+        Self::PayloadHeader,
+        Self::CommitteeEvidence,
         Self::BlockSize,
         Self::TxDecode,
         Self::TxType,
@@ -152,6 +161,8 @@ impl CheckId {
         match self {
             Self::TxRoot => "tx_root",
             Self::RewardsRoot => "rewards_root",
+            Self::PayloadHeader => "payload_header",
+            Self::CommitteeEvidence => "committee_evidence",
             Self::BlockSize => "block_size",
             Self::TxDecode => "tx_decode",
             Self::TxType => "tx_type",
@@ -980,7 +991,7 @@ mod tests {
             "intrinsic_gas", "floor_gas", "execution_gas_cap", "block_gas", "authority_is_sender",
             "sender_code", "nonce", "balance",
         ];
-        let ours: Vec<&str> = CheckId::ORDER[3..].iter().map(|id| id.as_str()).collect();
+        let ours: Vec<&str> = CheckId::ORDER[5..].iter().map(|id| id.as_str()).collect();
         assert_eq!(ours, draft);
         for id in CheckId::ORDER {
             assert_eq!(CheckId::from_id(id.as_str()), Some(id));

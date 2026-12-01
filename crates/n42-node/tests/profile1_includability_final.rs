@@ -28,10 +28,7 @@ use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_eips::eip4895::Withdrawal;
 use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
-use alloy_rpc_types_engine::{
-    ExecutionData, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV1,
-    ExecutionPayloadV2, PayloadAttributes,
-};
+use alloy_rpc_types_engine::{ExecutionData, PayloadAttributes};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, CacheDB, EmptyDB},
@@ -410,6 +407,11 @@ struct Shape {
     /// The header commits to this node's rewards, the payload carries none.
     payload_without_rewards: bool,
     base_fee: Option<u64>,
+    /// The payload is built from a copy of the admitted header changed by
+    /// this (the voted hash stays the admitted header's).
+    tamper: Option<fn(&mut Header)>,
+    /// The admitted header's `parentBeaconBlockRoot` (zero otherwise).
+    parent_beacon_root: Option<B256>,
 }
 
 /// The proposal of genesis's child carrying `raw` transactions, its header
@@ -454,41 +456,55 @@ fn proposal(chain: &Chain, raw: &[Bytes], shape: Shape) -> ExecutionData {
             base_fee_per_gas: Some(base_fee),
             blob_gas_used: Some(0),
             excess_blob_gas: Some(0),
-            parent_beacon_block_root: Some(B256::ZERO),
+            parent_beacon_block_root: Some(shape.parent_beacon_root.unwrap_or_default()),
             slot_number: Some(1),
+            ommers_hash: B256::ZERO,
+            extra_data: n42_chainspec::profile1::profile1_extra(1, &[]),
             ..Default::default()
         },
         mobile_registry_root: B256::ZERO,
     };
     let hash = n42_consensus::remember_gov5_native_header(&header.encode());
-    let inner = ExecutionPayloadV1 {
-        parent_hash: genesis_hash,
-        fee_recipient: chain.coinbase,
-        state_root: fields.state_root,
-        receipts_root: fields.receipts_root,
-        logs_bloom: fields.logs_bloom,
-        prev_randao: B256::ZERO,
-        block_number: 1,
-        gas_limit: GAS_LIMIT,
-        gas_used: fields.gas_used,
-        timestamp,
-        extra_data: Bytes::new(),
-        base_fee_per_gas: U256::from(base_fee),
-        block_hash: hash,
-        transactions: raw.to_vec(),
-    };
-    let payload = if shape.payload_without_rewards {
-        ExecutionPayload::V1(inner)
-    } else {
-        ExecutionPayload::V2(ExecutionPayloadV2 {
-            payload_inner: inner,
-            withdrawals,
-        })
-    };
-    ExecutionData {
-        payload,
-        sidecar: ExecutionPayloadSidecar::none(),
+    let mut body_header = header.header.clone();
+    if let Some(tamper) = shape.tamper {
+        tamper(&mut body_header);
     }
+    engine_payload(
+        hash,
+        &body_header,
+        raw,
+        (!shape.payload_without_rewards).then_some(withdrawals),
+    )
+}
+
+/// The Engine payload of the admitted `header` carrying `raw`, as the
+/// network layer builds it (`ExecutionData::from_block_unchecked`: a V3
+/// payload with the Cancun and Prague sidecar, the versioned hashes of the
+/// transactions included). A body that does not decode is put in as is.
+fn engine_payload(
+    hash: B256,
+    header: &Header,
+    raw: &[Bytes],
+    withdrawals: Option<Vec<alloy_eips::eip4895::Withdrawal>>,
+) -> ExecutionData {
+    use alloy_eips::Decodable2718 as _;
+    let decoded: Result<Vec<N42TxEnvelope>, _> = raw
+        .iter()
+        .map(|tx| N42TxEnvelope::decode_2718_exact(tx.as_ref()))
+        .collect();
+    let block = alloy_consensus::Block::<N42TxEnvelope> {
+        header: header.clone(),
+        body: alloy_consensus::BlockBody {
+            transactions: decoded.clone().unwrap_or_default(),
+            ommers: Vec::new(),
+            withdrawals: withdrawals.map(Into::into),
+        },
+    };
+    let mut data = ExecutionData::from_block_unchecked(hash, &block);
+    if decoded.is_err() {
+        data.payload.as_v1_mut().transactions = raw.to_vec();
+    }
+    data
 }
 
 fn encode(txs: &[N42TxEnvelope]) -> Vec<Bytes> {
@@ -1272,6 +1288,97 @@ fn verdict_does_not_depend_on_arrival_order() {
 
 /// `tx_root`: the header commits to another body; `rewards_root`: the
 /// header and payload carry other rewards, or the payload drops them.
+/// `payload_header`: the voted header is honest, the payload is built
+/// from a copy with one field class changed. Import's own conversion does
+/// not rebuild the voted block from it, and the check refuses it before the
+/// vote; the unchanged payload is Checked.
+#[test]
+fn binding_payload_header_every_field_class() {
+    let chain = chain();
+    let s = &chain.spec;
+    let model = genesis_model(s);
+    let raw = encode(&[send(s, PAYER, 0, RECIPIENT, U256::from(1), 21_000)]);
+    let check = |shape| checker(&chain, &model).check(&proposal(&chain, &raw, shape));
+    assert_eq!(check(Shape::default()), DeferredCheck::Checked);
+    type Tamper = fn(&mut Header);
+    let cases: [(&str, Tamper); 12] = [
+        ("timestamp", |h| h.timestamp += 1),
+        ("gas limit", |h| h.gas_limit -= 1),
+        ("fee recipient", |h| {
+            h.beneficiary = Address::repeat_byte(0x99)
+        }),
+        ("extra data", |h| {
+            h.extra_data = n42_chainspec::profile1::profile1_extra(2, &[])
+        }),
+        ("prevRandao", |h| h.mix_hash = B256::repeat_byte(0x01)),
+        ("parent beacon root", |h| {
+            h.parent_beacon_block_root = Some(B256::repeat_byte(0x02))
+        }),
+        ("blob gas used", |h| h.blob_gas_used = Some(131_072)),
+        ("excess blob gas", |h| h.excess_blob_gas = Some(131_072)),
+        ("base fee", |h| {
+            h.base_fee_per_gas = h.base_fee_per_gas.map(|fee| fee + 1)
+        }),
+        ("state root", |h| h.state_root = B256::repeat_byte(0x03)),
+        ("gas used", |h| h.gas_used += 1),
+        ("requests hash", |h| {
+            h.requests_hash = Some(B256::repeat_byte(0x04))
+        }),
+    ];
+    for (field, tamper) in cases {
+        let verdict = check(Shape {
+            tamper: Some(tamper),
+            ..Default::default()
+        });
+        println!("{field}: {verdict:?}");
+        assert_eq!(
+            refused(&verdict),
+            Some(CheckId::PayloadHeader),
+            "{field}: {verdict:?}"
+        );
+    }
+}
+
+/// `committee_evidence`: genesis's child must carry a zero
+/// `parentBeaconBlockRoot` (no evidence over genesis); any other root fails
+/// import's committee-evidence link, and the check refuses it with the
+/// same pool and function before the vote.
+#[test]
+fn binding_committee_evidence() {
+    let chain = chain();
+    let s = &chain.spec;
+    let model = genesis_model(s);
+    let raw = encode(&[send(s, PAYER, 0, RECIPIENT, U256::from(1), 21_000)]);
+    let check = |shape| checker(&chain, &model).check(&proposal(&chain, &raw, shape));
+    assert_eq!(check(Shape::default()), DeferredCheck::Checked);
+    let verdict = check(Shape {
+        parent_beacon_root: Some(B256::repeat_byte(0x05)),
+        ..Default::default()
+    });
+    assert_eq!(
+        refused(&verdict),
+        Some(CheckId::CommitteeEvidence),
+        "{verdict:?}"
+    );
+    // Import refuses the same header: the consensus's own link check.
+    let pool = n42_consensus::shared_committee_pool(
+        &n42_consensus::CommitteePoolConfig::from_genesis(&s.genesis)
+            .expect("pool config")
+            .expect("Profile 1 has a committee pool"),
+    )
+    .expect("pool");
+    assert!(
+        pool.verify_parent_link(
+            1,
+            Some(B256::repeat_byte(0x05)),
+            0,
+            &s.genesis_hash(),
+            &chain.genesis_header.header.receipts_root,
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn binding_tx_root_and_rewards_root() {
     let chain = chain();

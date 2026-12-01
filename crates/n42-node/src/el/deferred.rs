@@ -85,6 +85,10 @@ const SERIAL_RECOVERY_MAX: usize = 32;
 
 type OpenState = dyn Fn(B256) -> Option<StateProviderBox> + Send + Sync;
 
+/// The committee pool of a chain's genesis (`hotstuff.committeePool`), or
+/// why it could not be derived.
+type CommitteePool = Result<Option<Arc<n42_consensus::SimulatedCommitteePool>>, String>;
+
 /// Checks proposed Profile-1 blocks without executing them.
 #[derive(Clone)]
 pub struct DeferredChecker {
@@ -94,6 +98,12 @@ pub struct DeferredChecker {
     /// ingress and the engine's payload conversion); `None` recovers every
     /// sender here.
     senders: Option<SenderRecoveryCache>,
+    /// The payload conversion import runs (`payload_header`).
+    payloads: crate::engine_validator::N42EngineValidator<ChainSpec>,
+    /// The committee pool import verifies `parentBeaconBlockRoot` with
+    /// (`committee_evidence`): the process-wide pool of the genesis,
+    /// derived on first use.
+    committee_pool: Arc<std::sync::OnceLock<CommitteePool>>,
 }
 
 /// Where a deferred check spent its time, in milliseconds.
@@ -153,10 +163,30 @@ impl DeferredChecker {
         open: impl Fn(B256) -> Option<StateProviderBox> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            payloads: crate::engine_validator::N42EngineValidator::new(
+                chain_spec.clone(),
+                n42_consensus::N42HeaderProfile::Gov5H2,
+            ),
             chain_spec,
             open: Arc::new(open),
             senders: None,
+            committee_pool: Arc::default(),
         }
+    }
+
+    /// The committee pool import's consensus uses: the same process-wide
+    /// pool of the genesis's `hotstuff.committeePool`
+    /// (`crate::components`), `None` when the genesis has none.
+    fn committee_pool(&self) -> &CommitteePool {
+        self.committee_pool.get_or_init(|| {
+            match n42_consensus::CommitteePoolConfig::from_genesis(self.chain_spec.genesis()) {
+                Ok(Some(config)) => n42_consensus::shared_committee_pool(&config)
+                    .map(Some)
+                    .map_err(|error| error.to_string()),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        })
     }
 
     /// Reads and fills reth's shared sender cache.
@@ -272,8 +302,8 @@ impl DeferredChecker {
         // The header/body binding, before the per-transaction rule: the body
         // checked is the one the voted hash commits to, and so are the
         // rewards.
-        if let Err(refusal) = self.check_binding(&header.header, payload) {
-            return DeferredCheck::Refused(refusal.to_string());
+        if let Err(verdict) = self.check_binding(&header.header, payload) {
+            return verdict;
         }
         // The rules model Profile 1's fork set (every fork and Amsterdam's
         // execution set from genesis); anything else waits for the import.
@@ -372,17 +402,33 @@ impl DeferredChecker {
         }
     }
 
-    /// The header/body binding ids: `tx_root` (the header's transactions
-    /// root is the root of the payload's transactions), `rewards_root` (the
-    /// header's withdrawals root is the rewards root of this node's rewards
-    /// for the block, and of the payload's withdrawals) and `block_size`
-    /// (the block import builds is within `hotstuff.maxBlockBytes`, AM2, as
-    /// the import measures it).
+    /// The header/body binding ids, in order: `tx_root` (the header's
+    /// transactions root is the root of the payload's transactions),
+    /// `rewards_root` (the header's withdrawals root is the rewards root of
+    /// this node's rewards for the block, and of the payload's
+    /// withdrawals), `payload_header` (import's own conversion of the
+    /// payload, every field, rebuilds the voted block), `committee_evidence`
+    /// (import's committee-evidence link of `parentBeaconBlockRoot`) and
+    /// `block_size` (the block import builds is within
+    /// `hotstuff.maxBlockBytes`, AM2, as the import measures it).
     pub(crate) fn check_binding(
         &self,
         header: &alloy_consensus::Header,
         payload: &ExecutionData,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), DeferredCheck> {
+        self.check_binding_ids(header, payload)
+            .map_err(|refusal| refusal.map_or_else(DeferredCheck::Retry, |refusal| {
+                DeferredCheck::Refused(refusal.to_string())
+            }))
+    }
+
+    /// [`Self::check_binding`]: `Err(Err(reason))` when it cannot decide.
+    fn check_binding_ids(
+        &self,
+        header: &alloy_consensus::Header,
+        payload: &ExecutionData,
+    ) -> Result<(), Result<Refusal, String>> {
+        let refuse = |id, message: String| Err(Ok(Refusal::new(id, None, message)));
         use crate::sinks::WithdrawalSource as _;
         let number = header.number;
         let transactions = &payload.payload.as_v1().transactions;
@@ -391,14 +437,13 @@ impl DeferredChecker {
             |tx: &alloy_primitives::Bytes, buf| buf.extend_from_slice(tx),
         );
         if root != header.transactions_root {
-            return Err(Refusal::new(
+            return refuse(
                 CheckId::TxRoot,
-                None,
                 format!(
                     "block {number}: the payload's transactions root {root}, the header commits {}",
                     header.transactions_root
                 ),
-            ));
+            );
         }
         let expected = n42_consensus::gov5_withdrawals_to_rewards(
             &crate::sinks::Gov5WithdrawalSource::from_genesis(
@@ -406,7 +451,7 @@ impl DeferredChecker {
                 header.beneficiary,
             )
             .map_err(|error| {
-                Refusal::new(CheckId::RewardsRoot, None, format!("no rewards rule: {error}"))
+                Ok(Refusal::new(CheckId::RewardsRoot, None, format!("no rewards rule: {error}")))
             })?
             .withdrawals_for_block(number),
         );
@@ -415,14 +460,76 @@ impl DeferredChecker {
             payload.payload.withdrawals().map_or(&[][..], Vec::as_slice),
         ));
         if header.withdrawals_root != Some(expected) || carried != expected {
-            return Err(Refusal::new(
+            return refuse(
                 CheckId::RewardsRoot,
-                None,
                 format!(
                     "block {number}: withdrawals root {:?}, the payload's rewards {carried}, this node's rewards {expected}",
                     header.withdrawals_root
                 ),
-            ));
+            );
+        }
+        // payload_header: import's own conversion (`N42EngineValidator::
+        // convert_payload_to_block`: the payload's every field, the
+        // sidecar's parent beacon root and requests, the body's rewards root,
+        // `slotNumber` and the admitted registry root) must rebuild the
+        // voted block. A body that does not decode cannot be rebuilt; stage
+        // 0 refuses it as `tx_decode`.
+        let hash = payload.block_hash();
+        let rebuilt = <crate::engine_validator::N42EngineValidator<ChainSpec> as
+            reth_engine_primitives::PayloadValidator<crate::engine_types::N42EngineTypes>>::convert_payload_to_block(
+            &self.payloads,
+            payload.clone(),
+        );
+        match rebuilt {
+            Ok(block) if block.hash() == hash => {}
+            Ok(block) => {
+                return refuse(
+                    CheckId::PayloadHeader,
+                    format!("block {number}: the payload rebuilds block {}, not {hash}", block.hash()),
+                );
+            }
+            Err(_)
+                if transactions.iter().any(|raw| {
+                    n42_tx_types::N42TxEnvelope::decode_2718_exact(raw.as_ref()).is_err()
+                }) => {}
+            Err(error) => {
+                return refuse(
+                    CheckId::PayloadHeader,
+                    format!("block {number}: the payload does not rebuild block {hash}: {error}"),
+                );
+            }
+        }
+        // committee_evidence: the link import verifies
+        // (`N42Consensus::validate_header_against_parent`), with the same
+        // pool and the parent's header fields import reads.
+        match self.committee_pool() {
+            Err(error) => return Err(Err(format!("committee pool: {error}"))),
+            Ok(None) => {}
+            Ok(Some(pool)) => {
+                let parent_number = number.saturating_sub(1);
+                let parent_receipts_root = if parent_number == 0 {
+                    self.chain_spec.genesis_header().receipts_root
+                } else {
+                    match n42_consensus::remembered_profile1_header(&header.parent_hash) {
+                        Some(parent) => parent.header.receipts_root,
+                        None => {
+                            return Err(Err(format!(
+                                "the header of parent {} is not admitted here",
+                                header.parent_hash
+                            )));
+                        }
+                    }
+                };
+                if let Err(error) = pool.verify_parent_link(
+                    number,
+                    header.parent_beacon_block_root,
+                    parent_number,
+                    &header.parent_hash,
+                    &parent_receipts_root,
+                ) {
+                    return refuse(CheckId::CommitteeEvidence, format!("block {number}: {error}"));
+                }
+            }
         }
         if let Some(limit) = n42_chainspec::profile1::profile1_config().and_then(|config| {
             n42_chainspec::profile1::block_rlp_size_limit(Some(config.max_block_bytes), true, usize::MAX)
@@ -433,11 +540,10 @@ impl DeferredChecker {
                 payload.payload.withdrawals().map(Vec::as_slice),
             );
             if length > limit {
-                return Err(Refusal::new(
+                return refuse(
                     CheckId::BlockSize,
-                    None,
                     format!("block {number}: {length} RLP bytes, above maxBlockBytes {limit}"),
-                ));
+                );
             }
         }
         Ok(())
