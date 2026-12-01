@@ -242,5 +242,6 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 
 - [devlog-223-v14-items-20261130](docs/devlog-223-v14-items-20261130.md) — v1.4 on n42-26: `--consensus.vote-floor` alias, strict QC/TC decode tests, journal replay skips off-chain records, V14-3 failed-aggregate cache in the engine's QC/TC checks.
 - [devlog-224-p1-env-allowlist-20261201](docs/devlog-224-p1-env-allowlist-20261201.md) — V14-4: a Profile-1 process accepts only allowlisted `N42_*`/`TWIG_*` names, in every `node` mode, every datadir command and `n42-init-snapshot`.
+- [devlog-226-p1-eip8037-boundary-20261201](docs/devlog-226-p1-eip8037-boundary-20261201.md) — EIP-8037 deploy-size table equals gov5 to the gas; the P1 builder packs four of five 64 KiB creates and the block imports.
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
