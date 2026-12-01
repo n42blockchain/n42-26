@@ -179,6 +179,11 @@ where
         txs: Vec<N42PooledTransaction>,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let outcomes = txs.into_iter().map(|tx| {
+            // Trusted, but an overflowing up-front cost is invalid on every
+            // chain (`n42_execution::upfront_cost`): refused, not pooled.
+            if let Err(error) = crate::native_pool::check_upfront_cost(&tx) {
+                return TransactionValidationOutcome::Invalid(tx, error);
+            }
             // Use tx nonce as state_nonce so the pool sees NO nonce gap.
             // ancestor(tx_nonce, state_nonce) returns None when equal → NO_NONCE_GAPS → Pending.
             let nonce = tx.transaction().nonce();
