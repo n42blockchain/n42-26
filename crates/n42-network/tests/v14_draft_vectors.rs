@@ -606,3 +606,44 @@ fn v14_3_engine_path_caches_only_the_failure() {
         assert_eq!(process_cache_contains(&key), !ok, "{name}");
     }
 }
+
+/// V14-3: the bitmap is part of the key. The aggregate of the valid
+/// `good_other_bitmap` QC (signers {1,2,3}) presented with bitmap {0,1,2}
+/// fails and is cached; the genuine QC, which has the same message and the
+/// same aggregate, must still verify on its first and every later check.
+/// A key without the bitmap would refuse it from the cache.
+#[test]
+fn v14_3_a_failure_does_not_refuse_the_same_aggregate_under_another_bitmap() {
+    use n42_consensus::ValidatorSet;
+    use n42_consensus::protocol::quorum::{ConsensusSigningProfile, verify_qc_with_profile};
+
+    let v = vectors();
+    let id = identity(&v);
+    let infos: Vec<n42_chainspec::ValidatorInfo> = pubkeys(&v)
+        .into_iter()
+        .map(|bls_public_key| n42_chainspec::ValidatorInfo {
+            address: Default::default(),
+            bls_public_key,
+            p2p_peer_id: None,
+        })
+        .collect();
+    let set = ValidatorSet::new(&infos, 1);
+    let profile = ConsensusSigningProfile::H2V4(id);
+    let entry = &v["item3_failed_aggregate_cache"]["good_other_bitmap"];
+    let genuine = quorum_certificate_from_h2(qc(&entry["ssz"])).unwrap();
+    assert!(genuine.signers[1] && genuine.signers[2] && genuine.signers[3]);
+    assert!(!genuine.signers[0]);
+
+    let mut moved = genuine.clone();
+    moved.signers.set(0, true);
+    moved.signers.set(3, false);
+    for _ in 0..2 {
+        assert!(verify_qc_with_profile(&moved, &set, profile).is_err());
+    }
+    for _ in 0..2 {
+        assert!(
+            verify_qc_with_profile(&genuine, &set, profile).is_ok(),
+            "the genuine bitmap is not refused by the other bitmap's failure"
+        );
+    }
+}
