@@ -1999,7 +1999,24 @@ fn main() {
         );
     }
 
-    let cli = Cli::<chainspec_parser::N42ChainSpecParser>::parse();
+    // v1.4: `--consensus.vote-floor` is the alias of N42_CONSENSUS_VOTE_FLOOR.
+    // reth's parser does not know it, so it is taken out first.
+    let args = match persistence::take_vote_floor_flag(std::env::args_os()) {
+        Ok((args, floor)) => {
+            if let Some(floor) = floor
+                && let Err(error) = persistence::set_operator_vote_floor_flag(floor)
+            {
+                eprintln!("Error: {error}");
+                std::process::exit(2);
+            }
+            args
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(2);
+        }
+    };
+    let cli = Cli::<chainspec_parser::N42ChainSpecParser>::parse_from(args);
     // AM39: a Profile-1 genesis with empty extraData parses (the pre-AM39
     // vectors replay) but initialises no datadir and starts no node. Checked
     // before the command runs, so before any datadir is opened. Every command
