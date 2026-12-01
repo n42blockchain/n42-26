@@ -1234,7 +1234,17 @@ impl ConsensusService {
                             since_block_data_ms = block_data_at.elapsed().as_millis() as u64,
                             "deferred check finished"
                         );
-                        let _ = checked_tx.send((hash, parent_hash, outcome)).await;
+                        // The payload goes back with the outcome: a Retry is
+                        // run again once its missing input arrives.
+                        let _ = checked_tx
+                            .send(super::DeferredCheckDone {
+                                hash,
+                                parent: parent_hash,
+                                outcome,
+                                payload: Some(payload),
+                                reruns: 0,
+                            })
+                            .await;
                     });
                 }
                 let has_staking_target =
@@ -1737,6 +1747,7 @@ impl ConsensusService {
         {
             error!(target: "n42::cl::exec_bridge", error = %e, "error processing BlockImported");
         }
+        self.rerun_deferred_checks_after(broadcast.block_hash);
 
         if !self.syncing_blocks.is_empty() {
             self.retry_syncing_blocks(engine_handle).await;
@@ -1908,6 +1919,7 @@ impl ConsensusService {
                             {
                                 error!(target: "n42::cl::exec_bridge", error = %e, "error processing BlockImported for retry");
                             }
+                            self.rerun_deferred_checks_after(retry_hash);
                         }
                         Ok(result)
                             if matches!(
