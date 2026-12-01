@@ -1,0 +1,15 @@
+[package]
+name = "n42-keygen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Writes N42 validator key files (BLS secret, libp2p node key) and prints their public values"
+
+[dependencies]
+n42-primitives.workspace = true
+libp2p.workspace = true
+getrandom = "0.4"
+hex.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
