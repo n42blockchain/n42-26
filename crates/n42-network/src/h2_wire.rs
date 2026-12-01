@@ -689,6 +689,74 @@ fn put_bytes(out: &mut Vec<u8>, data: &[u8]) -> Result<(), H2WireError> {
 
 #[cfg(test)]
 mod tests {
+    /// v1.4 (adopted at rs f47c51c8c): QC and TC decode is strict by itself:
+    /// a trailing byte or a set padding bit in any bitmap is refused, at
+    /// every nesting level, before any re-encode compare.
+    #[test]
+    fn v14_qc_and_tc_decode_is_strict() {
+        let bitmap = vec![5, 0, 0b0001_0111];
+        let qc = H2QuorumCertificate {
+            view: 7,
+            block_hash: B256::repeat_byte(3),
+            aggregate_signature: vec![1; 96],
+            signers_bitmap: bitmap.clone(),
+        };
+        let tc = H2TimeoutCertificate {
+            view: 9,
+            aggregate_signature: vec![2; 96],
+            signers_bitmap: bitmap,
+            high_qc: qc.clone(),
+        };
+        let qc_bytes = encode_h2_qc(&qc).unwrap();
+        let tc_bytes = encode_h2_tc(&tc).unwrap();
+        assert_eq!(decode_h2_qc(&qc_bytes).unwrap(), qc);
+        assert_eq!(decode_h2_tc(&tc_bytes).unwrap(), tc);
+
+        // A trailing byte, on the QC and on the TC.
+        for bytes in [&qc_bytes, &tc_bytes] {
+            let mut longer = bytes.clone();
+            longer.push(0);
+            let refused = if bytes == &qc_bytes {
+                decode_h2_qc(&longer).err()
+            } else {
+                decode_h2_tc(&longer).err()
+            };
+            assert_eq!(refused, Some(H2WireError::TrailingBytes));
+        }
+        // A padding bit (bit 5 of a 5-member bitmap): the QC's, the TC's own,
+        // and the HighQC's inside the TC.
+        let mut padded = qc.clone();
+        padded.signers_bitmap[2] |= 1 << 5;
+        let mut raw = qc_bytes.clone();
+        let at = raw.len() - 1;
+        raw[at] |= 1 << 5;
+        assert_eq!(decode_h2_qc(&raw).err(), Some(H2WireError::InvalidBitmap));
+        assert!(encode_h2_qc(&padded).is_err());
+        let mut tc_padded = tc.clone();
+        tc_padded.signers_bitmap[2] |= 1 << 5;
+        assert!(encode_h2_tc(&tc_padded).is_err());
+        // The TC's own bitmap ends at: view 8 + len 4 + sig 96 + len 4 + 3.
+        let mut raw = tc_bytes.clone();
+        raw[8 + 4 + 96 + 4 + 2] |= 1 << 5;
+        assert_eq!(decode_h2_tc(&raw).err(), Some(H2WireError::InvalidBitmap));
+        let mut raw = tc_bytes.clone();
+        let last = raw.len() - 1;
+        raw[last] |= 1 << 5;
+        assert_eq!(decode_h2_tc(&raw).err(), Some(H2WireError::InvalidBitmap));
+        // A trailing byte inside the nested HighQC: its length prefix grows.
+        let mut nested = qc_bytes.clone();
+        nested.push(0);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&tc.view.to_le_bytes());
+        raw.extend_from_slice(&96u32.to_le_bytes());
+        raw.extend_from_slice(&tc.aggregate_signature);
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&tc.signers_bitmap);
+        raw.extend_from_slice(&(nested.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&nested);
+        assert_eq!(decode_h2_tc(&raw).err(), Some(H2WireError::TrailingBytes));
+    }
+
     use super::*;
     use serde::Deserialize;
 
