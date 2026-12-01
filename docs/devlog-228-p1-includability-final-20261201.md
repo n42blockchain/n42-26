@@ -454,3 +454,37 @@ Results:
 
 - Name the side in the wire decode: give it the paid list, or let it defer the rewards compare to the check on P1.
 - Reuse #100's reward derivation once it is merged.
+
+## 11. Import vs gov5 on r3.1, block_size wire measure, intake evidence
+
+**Design decisions**
+- Coordinator ruling: B15 `block_size` is measured on the canonical gov5 wire encoding of the whole block, for both vote and import. There is now one function, `n42_consensus::profile1_wire` (`profile1_block_wire_length`, `profile1_sealed_block_wire_length`).
+  - It measures: the native header bytes, each transaction as an RLP string of its 2718 envelope (legacy included), the empty verifier list, and rewards as `[address, wei]`.
+  - It is used at import (adapter.rs, replacing reth `Block::rlp_length`), by the DeferredChecker, and by the builder. `n42_network` re-exports it. `block_rlp_length` is removed.
+- Vote-only rules stay vote-only: chain_id for legacy, declared block gas, authority_is_sender, sender_code, balance. No import path enforces them.
+
+**Implementation**
+- `crates/n42-node/tests/profile1_import_vectors.rs` runs each r3.1 vector in its own process, because the registries are process-wide. The steps are the gov5 wire decode, then the hash binding (`votedBlockHash`), the real `Profile1ImportGate` (all but the zero seal), the emulated committee link, `build_gov5_gossip_execution_data`, and reth `validate_block_with_state`.
+- Always-run tests:
+  - `block_size_at_import_is_the_wire_length`;
+  - `header_vectors_through_the_import_gate`;
+  - with `P1_IMPORT_ALL`, `committee_evidence_with_the_node_pool`, which uses the pool from `CommitteePoolConfig::from_genesis`. That pool refuses every vector, because the vector links are labels.
+
+**Results** (per-vector JSON in `crates/n42-consensus-service/testdata/p1_includability/`)
+
+| Build | Differences from gov5 import |
+|---|---|
+| pin 1e35881 | 9: block_size_one_over, rewards_root ×3, body_verifiers ×2, body_zkproof ×2, balance_value_overflow |
+| this branch (main + #100 + #101 + final rule) | 1: `refuse_balance_value_overflow` |
+| branch + `fix/upfront-cost-overflow` 0950478 (local merge) | 0 |
+
+- Mutation: restoring `block.rlp_length()` in adapter.rs fails `block_size_at_import_is_the_wire_length`.
+
+**Problems found:** three intake paths never run `validate_profile1_header`:
+- authenticated Engine API newPayload + FCU, which is bound only to the 24-element hash;
+- reth devp2p backfill;
+- CLI `import` / `import-era` / `stage`, built with EthBeaconConsensus.
+
+They are reported to the coordinator and are not changed here.
+
+**Next:** merge fix/upfront-cost-overflow; decide whether to close or gate the three paths above.
