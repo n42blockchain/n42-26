@@ -16,9 +16,7 @@
 use alloy_consensus::{BlockBody, EMPTY_ROOT_HASH, Header, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
-use alloy_rpc_types_engine::{
-    ExecutionData, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV1, PayloadAttributes,
-};
+use alloy_rpc_types_engine::{ExecutionData, PayloadAttributes};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, CacheDB, EmptyDB},
@@ -26,7 +24,7 @@ use evm2::{
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, Profile1Header, profile1_chain_spec};
 use n42_consensus::ExecutedFields;
-use n42_consensus_service::deferred_check::DeferredCheck;
+use n42_consensus_service::deferred_check::{CheckId, DeferredCheck};
 use n42_execution::{N42EvmConfig, N42EvmFactory};
 use n42_node::el::DeferredChecker;
 use n42_node::native_payload::default_n42_payload;
@@ -324,11 +322,22 @@ fn proposal(chain: &Chain, txs: &[N42TxEnvelope], salt: u64) -> ExecutionData {
     let genesis_hash = chain.genesis_header.hash();
     let fields = ExecutedFields::carried_by(&chain.genesis_header.header);
     let timestamp = chain.spec.genesis.timestamp + 1 + salt;
+    let raw: Vec<Bytes> = txs.iter().map(|tx| tx.encoded_2718().into()).collect();
+    // The header commits to the body (`tx_root`) and to this chain's rewards
+    // for the block (`rewards_root`), as the binding stage requires.
+    let rewards = [chain.coinbase, chain.config.dev_faucet_address].map(|address| n42_consensus::Gov5Reward {
+        address,
+        amount: chain.config.dev_block_reward,
+    });
+    let withdrawals = n42_consensus::gov5_rewards_to_withdrawals(&rewards).expect("gwei");
+    let transactions_root =
+        alloy_consensus::proofs::ordered_trie_root_with_encoder(&raw, |tx, buf| buf.extend_from_slice(tx));
     let header = Profile1Header {
         header: Header {
             parent_hash: genesis_hash,
-            transactions_root: EMPTY_ROOT_HASH,
-            withdrawals_root: Some(EMPTY_ROOT_HASH),
+            beneficiary: chain.coinbase,
+            transactions_root,
+            withdrawals_root: Some(n42_consensus::gov5_native_rewards_root(&rewards)),
             state_root: fields.state_root,
             receipts_root: fields.receipts_root,
             logs_bloom: fields.logs_bloom,
@@ -342,30 +351,44 @@ fn proposal(chain: &Chain, txs: &[N42TxEnvelope], salt: u64) -> ExecutionData {
             excess_blob_gas: Some(0),
             parent_beacon_block_root: Some(B256::ZERO),
             slot_number: Some(1),
+            ommers_hash: B256::ZERO,
+            extra_data: n42_chainspec::profile1::profile1_extra(1, &[]),
             ..Default::default()
         },
         mobile_registry_root: B256::ZERO,
     };
     let hash = n42_consensus::remember_gov5_native_header(&header.encode());
-    ExecutionData {
-        payload: ExecutionPayload::V1(ExecutionPayloadV1 {
-            parent_hash: genesis_hash,
-            fee_recipient: Address::ZERO,
-            state_root: fields.state_root,
-            receipts_root: fields.receipts_root,
-            logs_bloom: fields.logs_bloom,
-            prev_randao: B256::ZERO,
-            block_number: 1,
-            gas_limit: GAS_LIMIT,
-            gas_used: fields.gas_used,
-            timestamp,
-            extra_data: Bytes::new(),
-            base_fee_per_gas: U256::from(875_000_000u64),
-            block_hash: hash,
-            transactions: txs.iter().map(|tx| tx.encoded_2718().into()).collect(),
-        }),
-        sidecar: ExecutionPayloadSidecar::none(),
+    engine_payload(hash, &header.header, &raw, Some(withdrawals))
+}
+
+/// The Engine payload of the admitted `header` carrying `raw`, as the
+/// network layer builds it (`ExecutionData::from_block_unchecked`: a V3
+/// payload with the Cancun and Prague sidecar, the versioned hashes of the
+/// transactions included). A body that does not decode is put in as is.
+fn engine_payload(
+    hash: B256,
+    header: &Header,
+    raw: &[Bytes],
+    withdrawals: Option<Vec<alloy_eips::eip4895::Withdrawal>>,
+) -> ExecutionData {
+    use alloy_eips::Decodable2718 as _;
+    let decoded: Result<Vec<N42TxEnvelope>, _> = raw
+        .iter()
+        .map(|tx| N42TxEnvelope::decode_2718_exact(tx.as_ref()))
+        .collect();
+    let block = alloy_consensus::Block::<N42TxEnvelope> {
+        header: header.clone(),
+        body: alloy_consensus::BlockBody {
+            transactions: decoded.clone().unwrap_or_default(),
+            ommers: Vec::new(),
+            withdrawals: withdrawals.map(Into::into),
+        },
+    };
+    let mut data = ExecutionData::from_block_unchecked(hash, &block);
+    if decoded.is_err() {
+        data.payload.as_v1_mut().transactions = raw.to_vec();
     }
+    data
 }
 
 /// 1. Leader: three 170M transfers; 2 in block 1, the 3rd in block 2.
@@ -437,8 +460,9 @@ fn follower_refuses_three_170m_transfers_but_imports_them() {
     println!("check of the 3x170M block: {verdict:?}");
     assert_eq!(
         verdict,
-        DeferredCheck::Refused("deferred execution: block 1 exceeds its gas limit at tx 2".into())
+        DeferredCheck::Refused("block_gas: block 1: gas limits sum to 510000000, above 480000000".into())
     );
+    assert_eq!(verdict.check_id(), Some(CheckId::BlockGas));
     // Again (a re-delivery): the same verdict.
     assert_eq!(checker.check(&payload), verdict);
     // Two of them pass.
@@ -513,5 +537,5 @@ async fn exactly_480m_declared() {
     let with_small = checker.check(&proposal(&chain, &[big.clone(), small[0].clone()], 11));
     println!("plan: 480M alone {alone:?}; 480M + 21000 {with_small:?}");
     assert_eq!(alone, DeferredCheck::Checked);
-    assert!(matches!(with_small, DeferredCheck::Refused(_)));
+    assert_eq!(with_small.check_id(), Some(CheckId::BlockGas), "{with_small:?}");
 }
