@@ -183,3 +183,34 @@ agree) imports on the engine block path, with the rewards due and with 1000x the
   still pass.
 - M2, M1 plus the rewards rule gated on `slotNumber` again (the 9ecbf4b gate): the same 12 entries.
   The arbitrary-rewards block now passes all four hooks and the engine imports it.
+
+### newPayload binds only the Profile-1 header (second commit)
+- On a P1 chain, `N42EngineValidator::convert_payload_to_block` (engine_validator.rs:70) no longer tries
+  the gov5 H2 shapes. The same test as `is_profile1_chain`, the genesis declaring `n42Profile`
+  (:86, read from the payload validator's chain spec), gates it:
+  - a replay-v2 payload (32 zero bytes of extra) is refused at once (:89);
+  - any other payload goes straight to `bind_profile1_header` (:167); `bind_gov5_h2_header` and its
+    current, legacy and remembered-native shapes are never reached;
+  - the refusal (`not_profile1_shape`, :187) reads `profile 1 (B10-B12): payload <hash> does not
+    bind to a Profile-1 header; gov5 H2 and replay-v2 header shapes are not accepted on a Profile-1
+    chain`.
+- Non-P1 chains are unchanged. The engine_validator unit tests
+  `gov5_nonempty_body_survives_current_and_legacy_header_variants`,
+  `gov5_profile_preserves_legacy_difficulty_one_history`,
+  `gov5_profile_seals_native_headers_through_the_registry` and
+  `gov5_replay_v2_preserves_nonempty_body_and_exact_decoding` still pass.
+- Test `profile1_import.rs::profile1_new_payload_binds_only_the_profile1_header`. On the V1 P1
+  chain, block 1's sealed payload binds (the control). Four payloads of the same block are refused
+  with `profile 1 (B10-B12)`:
+  - the current H2 shape (difficulty 0, Ethereum withdrawals root);
+  - the legacy difficulty-1 shape;
+  - a remembered native header (`Gov5NativeHeader`, the gov5 root of the rewards due, every field
+    the payload's);
+  - the replay-v2 shape.
+- The slot test's newPayload case now expects `profile 1 (B10-B12)`: the engine validator refuses
+  the block before the consensus hooks see it.
+- Mutation, gate removed (`profile1 = false && ...`): the new test fails. The current, legacy and
+  remembered-native shapes all bind at conversion. Replay-v2 is refused by another rule (block hash
+  mismatch).
+- clippy is clean. Tests on n42-consensus, n42-node and n42-consensus-service: 35 binaries,
+  1332 passed, 0 failed.

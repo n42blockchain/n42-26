@@ -862,13 +862,15 @@ async fn profile1_block_import_refuses_headers_without_slot_number() -> eyre::Re
                     )),
                 Err(_) => {}
             }
+            // newPayload: the engine validator binds only the Profile-1
+            // header on this chain (B10-B12), before the consensus hooks.
             let verdict = engine.validate_block_with_state::<N42EngineTypes>(
                 BlockOrPayload::Payload(payload),
                 TreeCtx::new(&mut state, &canonical),
             );
             match verdict {
                 Ok(_) => failures.push(format!("no slotNumber, {name}: newPayload imports it")),
-                Err(refused) if !format!("{refused:?}").contains("profile 1 (B10)") => failures
+                Err(refused) if !format!("{refused:?}").contains("profile 1 (B10-B12)") => failures
                     .push(format!(
                         "no slotNumber, {name}: newPayload refuses by another rule: {refused:?}"
                     )),
@@ -878,5 +880,125 @@ async fn profile1_block_import_refuses_headers_without_slot_number() -> eyre::Re
         assert!(failures.is_empty(), "{failures:#?}");
         Ok(())
     })?;
+    Ok(())
+}
+
+/// B10-B12 at newPayload: on a Profile-1 chain the engine validator binds a
+/// payload to the 24-element Profile-1 header only. The gov5 H2 shapes it
+/// tries on other chains (current, legacy difficulty 1, the remembered
+/// native header) and replay-v2 are refused by name, even the remembered
+/// native header that carries the rewards due under the correct gov5 root
+/// and would otherwise bind. (Non-P1 chains keep binding them:
+/// `engine_validator` unit tests `gov5_nonempty_body_survives_current_and_legacy_header_variants`,
+/// `gov5_profile_seals_native_headers_through_the_registry`,
+/// `gov5_replay_v2_preserves_nonempty_body_and_exact_decoding`.)
+#[test]
+fn profile1_new_payload_binds_only_the_profile1_header() -> eyre::Result<()> {
+    use reth_engine_primitives::PayloadValidator;
+
+    let (spec, config, genesis_header) =
+        n42_chainspec::profile1::profile1_chain_spec(&genesis()).expect("Profile-1 genesis");
+    let spec = Arc::new(spec);
+    let genesis_hash = genesis_header.hash();
+    n42_consensus::remember_gov5_native_header(&genesis_header.encode());
+    n42_consensus::remember_executed_fields(
+        genesis_hash,
+        n42_consensus::ExecutedFields::carried_by(&genesis_header.header),
+    )?;
+    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+    assert_eq!(reth_db_common::init::init_genesis(&factory)?, genesis_hash);
+    let provider = BlockchainProvider::new(factory)?;
+    let evm = N42EvmConfig::new(spec.clone());
+    let mut tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+    let produced = produce(
+        &spec,
+        &config,
+        &evm,
+        &mut tree,
+        provider.state_by_block_hash(genesis_hash)?,
+        &genesis_header,
+        1,
+        v3_transactions("plain-transfer"),
+        &validator_keys(),
+        |_| {},
+    )?;
+    let validator = N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2);
+    let convert = |payload: ExecutionData| {
+        <N42EngineValidator<ChainSpec> as PayloadValidator<N42EngineTypes>>::convert_payload_to_block(
+            &validator, payload,
+        )
+    };
+
+    // Control: the Profile-1 payload binds to its sealed header.
+    let sealed = convert(produced.payload.clone())
+        .map_err(|e| eyre::eyre!("the Profile-1 payload is refused: {e:?}"))?;
+    assert_eq!(sealed.hash(), produced.header.hash());
+
+    let withdrawals = n42_consensus::gov5_rewards_to_withdrawals(&produced.rewards)?;
+    let body = BlockBody {
+        transactions: produced.transactions.clone(),
+        ommers: Vec::new(),
+        withdrawals: Some(Withdrawals::new(withdrawals.clone())),
+    };
+    let mut h2 = produced.header.header.clone();
+    h2.slot_number = None;
+    h2.ommers_hash = B256::ZERO;
+    let shape = |header: Header| {
+        let hash = header.hash_slow();
+        let block = Block {
+            header,
+            body: body.clone(),
+        };
+        ExecutionData::from_block_unchecked(hash, &block)
+    };
+    let mut cases = Vec::new();
+    // The current gov5 H2 shape: difficulty 0, the Ethereum withdrawals root
+    // the payload's own header carries.
+    let mut current = h2.clone();
+    current.withdrawals_root = Some(proofs::calculate_withdrawals_root(&withdrawals));
+    cases.push(("current gov5 H2 shape", shape(current.clone())));
+    let mut legacy = current;
+    legacy.difficulty = alloy_primitives::U256::from(1);
+    cases.push(("legacy difficulty-1 shape", shape(legacy)));
+    // The remembered native header: the gov5 rewards root of the rewards
+    // due, every field the payload's.
+    let native = n42_consensus::Gov5NativeHeader {
+        header: h2.clone(),
+        mobile_registry_root: Some(produced.header.mobile_registry_root),
+    };
+    assert_eq!(
+        h2.withdrawals_root,
+        Some(n42_consensus::gov5_native_rewards_root(&rewards(
+            &config,
+            config.validators[produced.leader].address
+        )))
+    );
+    let native_hash = n42_consensus::remember_gov5_native_header(&native.encode());
+    cases.push((
+        "remembered native header",
+        ExecutionData::from_block_unchecked(
+            native_hash,
+            &Block {
+                header: h2.clone(),
+                body: body.clone(),
+            },
+        ),
+    ));
+    let mut replay = h2;
+    replay.extra_data = alloy_primitives::Bytes::from(vec![0_u8; 32]);
+    replay.withdrawals_root = Some(alloy_primitives::keccak256([]));
+    cases.push(("replay-v2 shape", shape(replay)));
+
+    let mut failures = Vec::new();
+    for (name, payload) in cases {
+        match convert(payload) {
+            Ok(block) => failures.push(format!("{name}: binds as {}", block.hash())),
+            Err(error) if !error.to_string().contains("profile 1 (B10-B12)") => {
+                failures.push(format!("{name}: refused by another rule: {error}"))
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
     Ok(())
 }
