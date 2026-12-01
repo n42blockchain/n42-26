@@ -19,7 +19,9 @@
 //!    same block: no leaf, since it was absent before the block).
 //!
 //! Expected leaves after the block: C {0: 7, 1: 2, 2: 9}, D {0: 5}, and the
-//! account leaves of C, F and D with their runtime code hashes.
+//! account leaves of C, F and D with their runtime code hashes; the applied
+//! tree's root equals a fresh rebuild from the post-state. A mutation test
+//! shows the check catches gov5's bug.
 
 use alloy_consensus::{BlockBody, Header, TxLegacy};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
@@ -27,13 +29,16 @@ use evm2::evm::{AccountInfo, CacheDB, EmptyDB};
 use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, profile1_chain_spec};
 use n42_execution::N42EvmConfig;
 use n42_node::qmdb_state::{gov5_block_operations, profile1_write_rules_at};
+use n42_twig_core::qmdb_compat::QmdbOperation;
 use n42_twig_core::qmdb_compat::{encode_gov5_account_value, gov5_account_key, gov5_storage_key};
 use n42_twig_core::qmdb_leaf_tree::QmdbLeafTree;
 use n42_tx_types::{Block, N42TxEnvelope};
+use reth_chainspec::ChainSpec;
 use reth_ethereum_primitives::Transaction;
 use reth_evm::{BlockExecutor, BlockExecutorFactory, CommitChanges, ConfigureEvm};
 use reth_primitives_traits::RecoveredBlock;
 use reth_testing_utils::generators::sign_tx_with_key_pair;
+use reth_trie_common::bundle_state::BundleState;
 use secp256k1::{Keypair, SecretKey};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -98,8 +103,7 @@ fn b256(value: &Value) -> B256 {
     value.as_str().unwrap().parse().unwrap()
 }
 
-#[test]
-fn constructor_stored_slots_are_in_the_qmdb_write_set() {
+fn execute() -> Executed {
     let sample = sample();
     let env = &sample["env"];
     let config = &sample["config"];
@@ -217,39 +221,73 @@ fn constructor_stored_slots_are_in_the_qmdb_write_set() {
         );
     }
     let bundle = executor.into_state();
+    Executed {
+        bundle,
+        spec,
+        timestamp,
+        c,
+        d,
+        f,
+    }
+}
 
-    let operations = gov5_block_operations(&bundle, &[], &*spec, timestamp);
-    let value_of = |key: [u8; 32]| {
+struct Executed {
+    bundle: BundleState,
+    spec: Arc<ChainSpec>,
+    timestamp: u64,
+    c: Address,
+    d: Address,
+    f: Address,
+}
+
+/// Every check on the write set of `bundle`; the first that fails, as text.
+fn check(run: &Executed, bundle: &BundleState) -> Result<(), String> {
+    let (c, d, f) = (run.c, run.d, run.f);
+    let operations = gov5_block_operations(bundle, &[], &*run.spec, run.timestamp);
+    let value_of = |key: [u8; 32]| -> Result<Option<Option<Vec<u8>>>, String> {
         let matching: Vec<_> = operations.iter().filter(|op| op.key == key).collect();
-        assert!(matching.len() <= 1, "duplicate op");
-        matching.first().map(|op| op.value.clone())
+        if matching.len() > 1 {
+            return Err("duplicate op".into());
+        }
+        Ok(matching.first().map(|op| op.value.clone()))
     };
     let slot = |who: Address, slot: u64| gov5_storage_key(&who.into_array(), &word(slot));
     let leaf = |value: u64| Some(Some(word(value).to_vec()));
+    let expect = |what: &str, got: Option<Option<Vec<u8>>>, want: Option<Option<Vec<u8>>>| {
+        if got == want {
+            Ok(())
+        } else {
+            Err(format!("{what}: got {got:?}, want {want:?}"))
+        }
+    };
 
     // C: constructor slots, rewritten and new.
-    assert_eq!(
-        value_of(slot(c, 0)),
+    expect(
+        "C slot 0 (constructor 1, then 7)",
+        value_of(slot(c, 0))?,
         leaf(7),
-        "C slot 0: constructor 1, then 7"
-    );
-    assert_eq!(value_of(slot(c, 1)), leaf(2), "C slot 1: constructor only");
-    assert_eq!(
-        value_of(slot(c, 2)),
+    )?;
+    expect(
+        "C slot 1 (constructor only)",
+        value_of(slot(c, 1))?,
+        leaf(2),
+    )?;
+    expect(
+        "C slot 2 (after the creation)",
+        value_of(slot(c, 2))?,
         leaf(9),
-        "C slot 2: after the creation"
-    );
+    )?;
     // D: created by CREATE inside a call.
-    assert_eq!(
-        value_of(slot(d, 0)),
+    expect(
+        "D slot 0 (constructor 1, then 5)",
+        value_of(slot(d, 0))?,
         leaf(5),
-        "D slot 0: constructor 1, then 5"
-    );
-    assert_eq!(
-        value_of(slot(d, 1)),
+    )?;
+    expect(
+        "D slot 1 (stored then cleared, absent before: no op)",
+        value_of(slot(d, 1))?,
         None,
-        "D slot 1: stored then cleared, absent before: no op"
-    );
+    )?;
     // Account leaves carry the deployed runtime code.
     let runtime_hash = keccak256(RUNTIME);
     for (who, code_hash) in [
@@ -261,31 +299,115 @@ fn constructor_stored_slots_are_in_the_qmdb_write_set() {
             .state
             .get(&who)
             .and_then(|a| a.info.clone())
-            .expect("account");
-        assert_eq!(account.code_hash, code_hash, "{who}");
-        assert_eq!(
-            value_of(gov5_account_key(&who.into_array())),
+            .ok_or(format!("{who}: no account"))?;
+        if account.code_hash != code_hash {
+            return Err(format!("{who}: code hash"));
+        }
+        expect(
+            &format!("{who} account leaf"),
+            value_of(gov5_account_key(&who.into_array()))?,
             Some(Some(encode_gov5_account_value(
                 account.nonce,
                 &account.balance.to_be_bytes(),
-                &code_hash.0
+                &code_hash.0,
             ))),
-            "{who} account leaf"
-        );
+        )?;
     }
 
-    // The leaves land in the tree.
-    let mut tree = QmdbLeafTree::new();
-    let mut sorted = operations.clone();
-    sorted.sort_by_key(|op| op.key);
-    tree.apply_sorted_ops(sorted).expect("apply");
+    // The block's operations, applied to the (empty) pre-block tree.
+    let mut applied = QmdbLeafTree::new();
+    applied
+        .apply_sorted_ops(operations.clone())
+        .map_err(|e| format!("apply: {e:?}"))?;
     for (key, value) in [
         (slot(c, 0), 7),
         (slot(c, 1), 2),
         (slot(c, 2), 9),
         (slot(d, 0), 5),
     ] {
-        assert_eq!(tree.get(&key), Some(word(value).as_slice()));
+        if applied.get(&key) != Some(word(value).as_slice()) {
+            return Err(format!("tree value of {key:?}"));
+        }
     }
-    assert_eq!(tree.get(&slot(d, 1)), None);
+    if applied.get(&slot(d, 1)).is_some() {
+        return Err("tree holds D slot 1".into());
+    }
+
+    // A fresh rebuild from the executed post-state alone (every account
+    // the block left alive and every non-zero slot), not from the operation
+    // derivation, must give the same root.
+    let mut fresh = Vec::new();
+    for (address, account) in &run.bundle.state {
+        let Some(info) = &account.info else { continue };
+        let address = address.into_array();
+        fresh.push(QmdbOperation {
+            key: gov5_account_key(&address),
+            value: Some(encode_gov5_account_value(
+                info.nonce,
+                &info.balance.to_be_bytes(),
+                &info.code_hash.0,
+            )),
+        });
+        for (key, value) in &account.storage {
+            if !value.present_value.is_zero() {
+                fresh.push(QmdbOperation {
+                    key: gov5_storage_key(&address, &key.to_be_bytes()),
+                    value: Some(value.present_value.to_be_bytes::<32>().to_vec()),
+                });
+            }
+        }
+    }
+    let mut rebuilt = QmdbLeafTree::new();
+    rebuilt
+        .apply_sorted_ops(fresh)
+        .map_err(|e| format!("rebuild: {e:?}"))?;
+    if applied.root() != rebuilt.root() {
+        return Err("root differs from a fresh rebuild of the post-state".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn constructor_stored_slots_are_in_the_qmdb_write_set() {
+    let run = execute();
+    check(&run, &run.bundle).unwrap();
+}
+
+/// Mutation evidence: the bug gov5 found (a created account's slots compared
+/// against a value read after its constructor ran, instead of the 0 they
+/// had before the block) drops the constructor-only slot, and [`check`]
+/// catches it.
+///
+/// The literal mutation "take the original from the pre-block state reader"
+/// is a no-op here: before the block a created account has no storage, so
+/// the reader returns 0, the value the bundle already holds. The mutation
+/// that reproduces the drop takes the original from the state after the
+/// creation (the constructor's writes: slot 0 = 1, slot 1 = 2).
+#[test]
+fn constructor_slots_with_a_post_constructor_original_fail_the_check() {
+    let run = execute();
+    let mut mutated = run.bundle.clone();
+    for who in [run.c, run.d] {
+        let account = mutated.state.get_mut(&who).expect("created");
+        assert!(
+            account.original_info.is_none(),
+            "{who} created in the block"
+        );
+        for (key, constructor) in [(0u64, 1u64), (1, 2)] {
+            if let Some(slot) = account.storage.get_mut(&U256::from(key)) {
+                slot.previous_or_original_value = U256::from(constructor);
+            }
+        }
+    }
+    let error = check(&run, &mutated).expect_err("the mutation must fail the check");
+    assert!(error.starts_with("C slot 1"), "{error}");
+
+    // The literal pre-block-reader mutation changes nothing.
+    let mut literal = run.bundle.clone();
+    for who in [run.c, run.d] {
+        for slot in literal.state.get_mut(&who).unwrap().storage.values_mut() {
+            slot.previous_or_original_value = U256::ZERO;
+        }
+    }
+    assert_eq!(literal, run.bundle);
 }

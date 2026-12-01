@@ -162,3 +162,9 @@ Results:
 - The account leaves carry the runtime code hashes.
 
 The bug does not reproduce in n42-26. The bundle marks a created account's slots as changed (original value 0), and `push_account_operations` emits every changed slot.
+
+Follow-up requested by n42-58:
+- (1) The applied tree's root must equal the root of a fresh tree rebuilt from the executed post-state (every live account and every non-zero slot), built without the operation derivation.
+- (2) Mutation test `constructor_slots_with_a_post_constructor_original_fail_the_check`: the originals of the created accounts' slots are set to the constructor's values (that is, read after the constructor ran). C slot 1 then drops out of the write set and the check fails with "C slot 1".
+
+The literal mutation, taking the original from the pre-block state reader, is a no-op here. A created account has no storage before the block, so the reader returns 0, the same value the bundle already holds. The test asserts this too.
