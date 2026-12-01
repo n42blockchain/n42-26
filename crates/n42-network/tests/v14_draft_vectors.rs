@@ -14,11 +14,11 @@
 
 use alloy_primitives::{B256, keccak256};
 use n42_network::h2_bridge::quorum_certificate_from_h2;
-use n42_network::view_report::{self, REPORT_CAP, REPORT_FIXED, ViewReport};
 use n42_network::h2_wire::{
     H2Message, H2QuorumCertificate, H2TimeoutCertificate, decode_h2_qc, decode_h2_tc,
     decode_message, encode_h2_qc, encode_h2_tc, encode_message,
 };
+use n42_network::view_report::{self, REPORT_CAP, REPORT_FIXED, ViewReport};
 use n42_primitives::bls::AggregateSignature;
 use n42_primitives::consensus::{
     H2V4ChainIdentity, h2_v4_commit_signing_message, h2_v4_proposal_signing_message,
@@ -31,7 +31,6 @@ use sha2::{Digest, Sha256};
 /// SHA-256 of the vector file at f9a59cc6e.
 const VECTORS_SHA256: &str = "b18640d9fec42561f6eeca38493da0227304336dc312c3d10369c1616007dff7";
 const VECTORS: &str = include_str!("fixtures/v14-draft/v14_draft_vectors.json");
-
 
 fn vectors() -> Value {
     assert_eq!(
