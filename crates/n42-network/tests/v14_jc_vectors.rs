@@ -1,16 +1,21 @@
 //! n42-rs's v1.4 join-certificate amendment (`docs/V14_SPEC_DRAFT.md`, rs
-//! branch `docs/v14-jc-amend` fc80d6a48, schema `n42-v14-draft-vectors-3`;
+//! branch `docs/v14-jc-amend` 1071d87df, schema `n42-v14-draft-vectors-4`;
 //! `fixtures/v14-jc/v14_draft_vectors.json` is a byte-exact copy of
 //! `crates/n42/h2-wire/testdata/v14_draft_vectors.json` there).
 //!
 //! The view report's kind 4, the JC, is written here from the amendment's
 //! text: the grouped `jc_ssz` decode with its canonical rules, AggregateVerify
 //! over `(pk_i, base(4, view_i))` with the keys of one view summed, and
-//! check 5 as `min(view_i) >= v_m`. Kinds 1-3 still run through the node's
-//! library. Every entry's expected accept/refuse is recomputed, and every
-//! entry the amendment did not touch must equal schema 1 byte for byte.
+//! check 5 as `enter(cert) >= v_m`, where `enter` is QC: view + 1, TC:
+//! `view_after_tc(view)` (this node's own function), JC: `min(view_i)`.
+//! Kinds 1-3 still run through the node's library for checks 1-4. Every
+//! entry's expected accept/refuse is recomputed, the max-enter responder
+//! choice is replayed, the view-after-timeout tables are checked against the
+//! node's `view_after_tc`, and every entry the amendment did not touch must
+//! equal schema 1 byte for byte.
 
 use alloy_primitives::{B256, keccak256};
+use n42_network::h2_wire::{decode_h2_qc, decode_h2_tc};
 use n42_network::view_report::{self, REPORT_FIXED, ViewReport};
 use n42_primitives::bls::AggregateSignature;
 use n42_primitives::consensus::H2V4ChainIdentity;
@@ -18,8 +23,8 @@ use n42_primitives::{BlsPublicKey, BlsSignature};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of the vector file at fc80d6a48.
-const VECTORS_SHA256: &str = "fd29e27de6e815491b40eec1a6462df9766b6295948c4fbda016803b56fa2a01";
+/// SHA-256 of the vector file at 1071d87df.
+const VECTORS_SHA256: &str = "ac5172ec65773df68acd1afb1ba133c8794520b53222c0d4543dddd1dd492cc1";
 const VECTORS: &str = include_str!("fixtures/v14-jc/v14_draft_vectors.json");
 /// Schema 1, which the amendment extends.
 const SCHEMA1: &str = include_str!("fixtures/v14-draft/v14_draft_vectors.json");
@@ -36,7 +41,7 @@ fn vectors() -> Value {
         VECTORS_SHA256
     );
     let v: Value = serde_json::from_str(VECTORS).unwrap();
-    assert_eq!(v["schema"], "n42-v14-draft-vectors-3");
+    assert_eq!(v["schema"], "n42-v14-draft-vectors-4");
     v
 }
 
@@ -194,14 +199,35 @@ fn check(
     keys: &[BlsPublicKey],
     nonce: B256,
     body: &[u8],
-) -> Result<u64, String> {
+    schedule: Schedule,
+) -> Result<(u64, u64), String> {
     if body.len() > JC_REPORT_CAP {
         return Err("cap".into());
     }
     if body.len() < REPORT_FIXED || body.get(13) != Some(&JC_KIND) {
-        return view_report::check_report(id, &validator_set(keys), None, nonce, body)
+        // Checks 1-4 in the library. Its check 5 is `view + 1 >= v_m`, the
+        // last check, so a library "bound" means 1-4 passed; check 5 is then
+        // redone with `enter`. For a QC both read the same.
+        let library = view_report::check_report(id, &validator_set(keys), None, nonce, body)
             .map(|counted| counted.cert_view)
-            .map_err(|refusal| refusal.as_str().into());
+            .map_err(|refusal| refusal.as_str());
+        let view = match library {
+            Ok(view) => view,
+            Err("bound") => {
+                let report = ViewReport::decode(body).unwrap();
+                match report.kind {
+                    3 => decode_h2_tc(&report.cert).unwrap().view,
+                    _ => decode_h2_qc(&report.cert).unwrap().view,
+                }
+            }
+            Err(other) => return Err(other.into()),
+        };
+        let v_m = u64::from_le_bytes(body[5..13].try_into().unwrap());
+        let enter = schedule.enter(body[13], view, view);
+        if enter < v_m {
+            return Err("bound".into());
+        }
+        return Ok((view, enter));
     }
     // Check 1: the library's layout rules, under the amendment's cap.
     let cert_len = u32::from_le_bytes(body[46..50].try_into().unwrap()) as usize;
@@ -237,11 +263,48 @@ fn check(
     if !jc_verifies(id, keys, &jc) {
         return Err("certificate".into());
     }
-    // Check 5: cert.view + 1 >= v_m.
-    if jc.view() + 1 < report.v_m {
+    // Check 5: enter(JC) = min(view_i) >= v_m.
+    let enter = schedule.enter(JC_KIND, jc.view(), jc.groups[0].0);
+    if enter < report.v_m {
         return Err("bound".into());
     }
-    Ok(jc.view())
+    Ok((jc.view(), enter))
+}
+
+/// The leader rules a vector section runs under.
+#[derive(Clone, Copy, Debug)]
+struct Schedule {
+    tenure: u64,
+    epoch_length: u64,
+    rotate_from: Option<u64>,
+}
+
+impl Schedule {
+    /// Schema 1's rules: no rotation, so a TC enters view + 1.
+    const PLAIN: Self = Self {
+        tenure: 1,
+        epoch_length: 0,
+        rotate_from: None,
+    };
+
+    fn vat(&self, view: u64) -> u64 {
+        n42_consensus::view_after_tc(
+            view,
+            self.tenure,
+            self.epoch_length,
+            self.rotate_from.is_some_and(|from| view >= from),
+        )
+    }
+
+    /// `enter(cert)`: QC view + 1, TC view_after_tc(view), JC min(view_i).
+    fn enter(&self, kind: u8, view: u64, jc_min: u64) -> u64 {
+        match kind {
+            1 | 2 => view + 1,
+            3 => self.vat(view),
+            JC_KIND => jc_min,
+            other => panic!("kind {other}"),
+        }
+    }
 }
 
 fn reason_class(reason: &str) -> String {
@@ -255,10 +318,11 @@ fn reason_class(reason: &str) -> String {
         "JC aggregate" => "certificate".into(),
         r if r.starts_with("JC: ") => {
             let what = &r[4..];
-            let what = if what.contains("needs f+1") {
-                "entry count is not f+1"
-            } else {
-                what
+            let what = match what {
+                w if w.contains("needs f+1") => "entry count is not f+1",
+                "signer not a member" => "signer out of range",
+                "view 0" => "view zero",
+                w => w,
             };
             format!("cert decode: {what}")
         }
@@ -286,7 +350,7 @@ fn v14_jc_every_view_report_entry() {
         checked += 1;
         let body = bytes(&entry["response_body"]);
         let round_nonce = entry.get("checked_against_nonce").map_or(nonce, hash);
-        let got = check(id, &keys, round_nonce, &body);
+        let got = check(id, &keys, round_nonce, &body, Schedule::PLAIN).map(|(view, _)| view);
         if body.get(13) == Some(&JC_KIND) {
             jc_entries += 1;
         }
@@ -314,9 +378,9 @@ fn v14_jc_every_view_report_entry() {
             assert_eq!(got, Err(want), "{name}: {}", result["reason"]);
         }
     }
-    assert_eq!(checked, 30);
-    // The nine JC vectors plus `refuse_unknown_kind`, now a kind-4 body.
-    assert_eq!(jc_entries, 10);
+    assert_eq!(checked, 32);
+    // The eleven JC vectors plus `refuse_unknown_kind`, now a kind-4 body.
+    assert_eq!(jc_entries, 12);
 }
 
 #[test]
@@ -378,4 +442,176 @@ fn v14_jc_size_caps() {
     // A one-view JC at n = 4 is 112 bytes, a two-view one 122.
     assert_eq!(2 + 10 + 2 * 2 + 96, 112);
     assert_eq!(2 + 20 + 2 * 2 + 96, 122);
+}
+
+/// The tenure-8 section's rules.
+fn tenure8(section: &Value) -> Schedule {
+    Schedule {
+        tenure: number(&section["leader_tenure"]),
+        epoch_length: number(&section["epoch_length"]),
+        rotate_from: Some(number(&section["rotate_on_timeout_view"])),
+    }
+}
+
+fn result_of(value: &Value) -> Value {
+    // The generator writes some results as Python-style strings.
+    match value {
+        Value::String(text) => serde_json::from_str(
+            &text
+                .replace('\'', "\"")
+                .replace("True", "true")
+                .replace("False", "false"),
+        )
+        .unwrap(),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn v14_enter_tenure8_view_report_entries() {
+    let v = vectors();
+    let id = identity(&v);
+    let keys = pubkeys(&v);
+    let section = &v["item1_view_report_tenure8"];
+    let schedule = tenure8(section);
+    assert_eq!((schedule.tenure, schedule.epoch_length), (8, 200));
+    let nonce = hash(&section["nonce"]);
+    let mut checked = 0;
+    for (name, entry) in section.as_object().unwrap() {
+        let Some(result) = entry.get("result").map(result_of) else {
+            continue;
+        };
+        checked += 1;
+        let body = bytes(&entry["response_body"]);
+        let got = check(id, &keys, nonce, &body, schedule);
+        if result["accept"].as_bool().unwrap() {
+            assert_eq!(
+                got,
+                Ok((number(&result["cert_view"]), number(&result["enter"]))),
+                "{name}"
+            );
+        } else {
+            let want = reason_class(result["reason"].as_str().unwrap());
+            assert_eq!(got, Err(want), "{name}: {}", result["reason"]);
+        }
+    }
+    assert_eq!(checked, 7);
+    // Under schema 1's rules (no rotation) the rotated TC would be refused:
+    // the bound reads view + 1 there.
+    let rotated = bytes(&section["accept_tc_rotated"]["response_body"]);
+    assert_eq!(
+        check(id, &keys, nonce, &rotated, Schedule::PLAIN),
+        Err("bound".into())
+    );
+}
+
+/// QC > TC > JC on an enter and view tie: fewest pairings first.
+fn kind_rank(kind: u64) -> u8 {
+    match kind {
+        1 | 2 => 3,
+        3 => 2,
+        4 => 1,
+        other => panic!("kind {other}"),
+    }
+}
+
+#[test]
+fn v14_enter_responder_reports_the_max_enter_certificate() {
+    let v = vectors();
+    let id = identity(&v);
+    let keys = pubkeys(&v);
+    let section = &v["item1_view_report_tenure8"];
+    let schedule = tenure8(section);
+    let nonce = hash(&section["nonce"]);
+    let cases = section["responder"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for case in cases {
+        let name = case["case"].as_str().unwrap();
+        let held: Vec<(u64, u64, u64)> = case["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let (kind, view) = (number(&c["cert_kind"]), number(&c["view"]));
+                // A JC's min(view_i) is view + 1.
+                let enter = schedule.enter(kind as u8, view, view + 1);
+                assert_eq!(enter, number(&c["enter"]), "{name}: enter of {c}");
+                (kind, view, enter)
+            })
+            .collect();
+        let best = *held
+            .iter()
+            .max_by_key(|(kind, view, enter)| (*enter, *view, kind_rank(*kind)))
+            .unwrap();
+        let chosen = &case["chosen"];
+        assert_eq!(
+            best,
+            (
+                number(&chosen["cert_kind"]),
+                number(&chosen["view"]),
+                number(&chosen["enter"])
+            ),
+            "{name}"
+        );
+        let v_m = number(&case["current_view"]).min(best.2);
+        assert_eq!(v_m, number(&case["v_m"]), "{name}");
+        assert_eq!(
+            schedule.vat(best.2),
+            number(&case["floor_if_highest"]),
+            "{name}"
+        );
+        // What the highest-view rule would have picked, and its lower floor.
+        let by_view = *held
+            .iter()
+            .max_by_key(|(kind, view, _)| (*view, kind_rank(*kind)))
+            .unwrap();
+        let hv = &case["highest_view_choice"];
+        assert_eq!(
+            (by_view.0, by_view.1),
+            (number(&hv["cert_kind"]), number(&hv["view"])),
+            "{name}"
+        );
+        assert_eq!(schedule.vat(by_view.2), number(&hv["floor_if_highest"]));
+        // The report the responder sends is accepted with that enter.
+        let report = &case["report"];
+        let body = bytes(&report["response_body"]);
+        assert_eq!(
+            check(id, &keys, nonce, &body, schedule),
+            Ok((best.1, best.2)),
+            "{name}"
+        );
+        let decoded = ViewReport::decode(&body).unwrap();
+        assert_eq!(decoded.v_m, v_m, "{name}");
+        assert_eq!(u64::from(decoded.kind), best.0, "{name}");
+    }
+}
+
+#[test]
+fn v14_view_after_timeout_tables_match_this_node() {
+    let v = vectors();
+    let vat = &v["view_after_timeout"];
+    let mut rows = 0;
+    for row in vat["standard_10_4"].as_array().unwrap() {
+        let r = row.as_array().unwrap();
+        let (t, tenure, epoch) = (number(&r[0]), number(&r[1]), number(&r[2]));
+        let rotate = r[3].as_bool().unwrap();
+        assert_eq!(
+            n42_consensus::view_after_tc(t, tenure, epoch, rotate),
+            number(&r[4]),
+            "{row}"
+        );
+        rows += 1;
+    }
+    for (table, tenure, epoch) in [("tenure1", 1, 0), ("tenure8_epoch200", 8, 200)] {
+        for row in vat[table].as_array().unwrap() {
+            let r = row.as_array().unwrap();
+            assert_eq!(
+                n42_consensus::view_after_tc(number(&r[0]), tenure, epoch, true),
+                number(&r[1]),
+                "{table} {row}"
+            );
+            rows += 1;
+        }
+    }
+    assert_eq!(rows, 16 + 10 + 50);
 }
