@@ -212,6 +212,13 @@ pub trait ExecutionLayer: Send + Sync + 'static {
         crate::deferred_check::DeferredCheck::Unsupported
     }
 
+    /// Whether [`Self::deferred_check`] runs the check (never answers
+    /// `Unsupported`). On Profile 1 the Round-1 vote then waits for the
+    /// check's verdict instead of being released by the import.
+    fn runs_deferred_check(&self) -> bool {
+        false
+    }
+
     /// Range catch-up (Stage 2 of `docs/devlog-195`): verifies transaction
     /// senders into the caches this layer's payload conversion reads, ahead
     /// of the blocks' `new_payload`. `None` by default: the engine then

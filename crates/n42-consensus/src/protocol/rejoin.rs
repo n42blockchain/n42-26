@@ -104,9 +104,7 @@ impl ConsensusEngine {
             return Ok(None);
         }
         let block_hash = pending.block_hash;
-        let checked = self.vote_rules.round1_needs_execution()
-            && self.checked_parents.get(&block_hash).is_some();
-        if !self.imported_blocks.contains(&block_hash) && !checked {
+        if !self.round1_vote_evidence(block_hash) {
             tracing::info!(target: "n42::cl::rejoin", view, %block_hash, "AM42: standing proposal still executing; its import releases the vote");
             return Ok(Some(RejoinEntry::AwaitingProposal));
         }

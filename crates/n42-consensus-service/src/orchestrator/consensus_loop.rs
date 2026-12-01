@@ -2108,6 +2108,7 @@ impl ConsensusService {
                 error!(target: "n42::interop::h2v4", %hash, %error, "failed to release execution-gated H2 vote");
             }
         }
+        self.rerun_deferred_checks_after(hash);
 
         // If commit/finalize raced ahead of eager new_payload, re-drive the
         // committed FCU now that reth has explicitly accepted the payload. This
