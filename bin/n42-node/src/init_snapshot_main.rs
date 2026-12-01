@@ -1,5 +1,23 @@
-//! `n42-init-snapshot`: initialise an empty Reth datadir at a gov5 chain's
-//! applied head from gov5's `n42-reth-state-dump` output.
+//! `n42-init-snapshot`: initialise an empty Reth datadir at a checkpoint.
+//!
+//! Two modes:
+//!
+//! - **CP1** (`--bundle DIR`, Profile-1 genesis only): a committed pivot P
+//!   from an `n42-cp1-bundle/1` directory (n42-rs
+//!   `docs/CP1_CHECKPOINT_START.md`). Every file is verified before anything
+//!   is written (see `cp1.rs`): the manifest, the Commit QC under the genesis
+//!   validator set, the header chain, the FMT_03 tree's recomputed root
+//!   against header(P+1).stateRoot, and every row of the state dump against
+//!   that tree. No `N42_GOV5_*` variable and no trust switch is involved; a
+//!   Profile-1 forbidden variable in the environment refuses the run. Then
+//!   the execution layer is written at P (real headers for the 255 below P,
+//!   for `BLOCKHASH`), and beside it, in the node's data directory, the QMDB
+//!   base at P, P's executed fields (carried by header P+1), the native
+//!   headers, and `cp1-anchor.json` with q.
+//!
+//! - **gov5 applied head** (`--header --state --expected-hash
+//!   --genesis-range --genesis-hash`, chain 94): gov5's `n42-reth-state-dump`
+//!   output, as before.
 //!
 //! A gov5 chain that was seeded by replay-v2 (chain 94: 13.5 million blocks of
 //! folded mainnet state, empty bodies) cannot be re-executed from block zero,
@@ -11,6 +29,11 @@
 //! does the same work with the gov5 header codec and the QMDB root taken from
 //! the dump's own `{"root": …}` line, checked against the header and, when the
 //! caller supplies the authenticated genesis range, against block zero.
+
+#[path = "chainspec_parser.rs"]
+mod chainspec_parser;
+mod cp1;
+mod cp1_anchor;
 
 use alloy_genesis::GenesisAccount;
 use alloy_primitives::{Address, B256, U256, keccak256};
@@ -27,64 +50,62 @@ use reth_db_api::{
     tables,
     transaction::{DbTx, DbTxMut},
 };
-use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
 use reth_primitives_traits::SealedHeader;
 use reth_primitives_traits::{Account, Bytecode, StorageEntry};
 use reth_provider::{
-    BlockHashReader, BlockNumReader, DBProvider, DatabaseProviderFactory, StageCheckpointWriter,
-    StaticFileProviderFactory, StaticFileWriter,
+    BlockHashReader, BlockNumReader, BlockWriter, DBProvider, DatabaseProviderFactory,
+    StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter,
 };
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::StorageSettingsCache;
-use serde::Deserialize;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "n42-init-snapshot",
-    about = "Initialise an empty Reth datadir at a gov5 chain's applied head from a state dump"
+    about = "Initialise an empty Reth datadir at a checkpoint: a Profile-1 CP1 bundle, or a gov5 chain's applied head"
 )]
 struct Args {
     #[command(flatten)]
-    env: EnvironmentArgs<EthereumChainSpecParser>,
+    env: EnvironmentArgs<chainspec_parser::N42ChainSpecParser>,
+    /// A CP1 bundle directory (`n42-cp1-bundle/1`): Profile-1 chains only.
+    #[arg(
+        long,
+        value_name = "DIR",
+        conflicts_with_all = ["header", "state", "expected_hash", "genesis_range", "genesis_hash"]
+    )]
+    bundle: Option<PathBuf>,
+    /// CP1: the node's data directory (`N42_DATA_DIR`), which receives the
+    /// QMDB base, the executed fields, the native headers and
+    /// `cp1-anchor.json`. Defaults to the Reth datadir.
+    #[arg(long, value_name = "DIR", requires = "bundle")]
+    n42_data_dir: Option<PathBuf>,
     /// gov5's canonical header RLP for the applied head (raw or hex).
-    #[arg(long)]
-    header: PathBuf,
+    #[arg(long, required_unless_present = "bundle")]
+    header: Option<PathBuf>,
     /// gov5's reth init-state JSONL: a `{"root": …}` line followed by one
     /// account per line.
-    #[arg(long)]
-    state: PathBuf,
+    #[arg(long, required_unless_present = "bundle")]
+    state: Option<PathBuf>,
     /// The head's block hash as gov5 records it; refuses a header that does
     /// not hash to it.
-    #[arg(long)]
-    expected_hash: B256,
+    #[arg(long, required_unless_present = "bundle")]
+    expected_hash: Option<B256>,
     /// Authenticated gov5 genesis range (block zero). Binds Reth's block zero
     /// to gov5's genesis header and checks the configured alloc against its
     /// QMDB state root.
-    #[arg(long)]
-    genesis_range: PathBuf,
+    #[arg(long, required_unless_present = "bundle")]
+    genesis_range: Option<PathBuf>,
     /// The chain's genesis hash, which the genesis range must authenticate.
-    #[arg(long)]
-    genesis_hash: B256,
+    #[arg(long, required_unless_present = "bundle")]
+    genesis_hash: Option<B256>,
     /// Accounts written per database transaction.
     #[arg(long, default_value_t = 50_000)]
     chunk: usize,
-}
-
-#[derive(Deserialize)]
-struct RootLine {
-    root: B256,
-}
-
-#[derive(Deserialize)]
-struct AccountLine {
-    address: Address,
-    #[serde(flatten)]
-    account: GenesisAccount,
 }
 
 fn read_header(path: &Path) -> eyre::Result<Vec<u8>> {
@@ -98,7 +119,7 @@ fn read_header(path: &Path) -> eyre::Result<Vec<u8>> {
 }
 
 fn main() -> eyre::Result<()> {
-    let mut args = Args::parse();
+    let args = Args::parse();
     // V14-4: a Profile-1 genesis takes the same environment allowlist as a
     // node start, before any datadir is opened.
     if n42_chainspec::profile1::resolve_genesis_profile(&args.env.chain.genesis)
@@ -110,16 +131,493 @@ fn main() -> eyre::Result<()> {
     }
     let runner = reth_cli_runner::CliRunner::try_default_runtime()?;
     let runtime = runner.runtime();
+    let env_names = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .collect::<Vec<_>>();
+    run(args, runtime, &env_names)
+}
+
+fn run(args: Args, runtime: reth_tasks::Runtime, env_names: &[String]) -> eyre::Result<()> {
+    let profile1 = n42_chainspec::profile1::genesis_declares_profile(&args.env.chain.genesis);
+    match (&args.bundle, profile1) {
+        (Some(_), _) => cp1_init(args, runtime, env_names).map(|_| ()),
+        (None, true) => Err(eyre::eyre!(
+            "a Profile-1 chain starts at a checkpoint only from a CP1 bundle (--bundle)"
+        )),
+        (None, false) => gov5_init(args, runtime),
+    }
+}
+
+/// Files a node's data directory holds once it has run or been initialised;
+/// CP1 writes into a directory with none of them.
+const NODE_STATE_FILES: &[&str] = &[
+    "consensus_state.json",
+    "vote_log.bin",
+    "staking_state.json",
+    "executed_fields.log",
+    "profile1_halt.json",
+    "equivocations.jsonl",
+    n42_consensus_service::block_journal::BLOCK_JOURNAL_FILE,
+    n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE,
+    cp1_anchor::CP1_ANCHOR_FILE,
+];
+
+/// The QMDB branch checkpoint the node opens (`main.rs`); its base, WAL and
+/// replay files share the prefix.
+const QMDB_CHECKPOINT: &str = "gov5_qmdb_branches.bin";
+
+fn refuse_used_node_dir(dir: &Path) -> eyre::Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if NODE_STATE_FILES.contains(&name.as_ref()) || name.starts_with(QMDB_CHECKPOINT) {
+            return Err(eyre::eyre!(
+                "the node data directory {} already holds {name}; CP1 init needs an empty one",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a CP1 init wrote, for tests.
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct Cp1Written {
+    anchor: cp1_anchor::Cp1Anchor,
+    node_dir: PathBuf,
+}
+
+fn cp1_init(
+    args: Args,
+    runtime: reth_tasks::Runtime,
+    env_names: &[String],
+) -> eyre::Result<Cp1Written> {
+    let bundle = args.bundle.clone().expect("checked by run");
+    let started = std::time::Instant::now();
+    let chain = cp1::Cp1Chain::from_genesis(&args.env.chain.genesis)?;
+    cp1::refuse_forbidden_env(env_names)?;
+    if args.env.chain.genesis_hash() != chain.genesis_hash
+        || args.env.chain.chain().id() != chain.chain_id
+    {
+        return Err(eyre::eyre!(
+            "the chain spec has chain {} genesis {}, the Profile-1 genesis file gives chain {} genesis {}",
+            args.env.chain.chain().id(),
+            args.env.chain.genesis_hash(),
+            chain.chain_id,
+            chain.genesis_hash
+        ));
+    }
+    println!(
+        "genesis: chain {} genesis {} (computed from the genesis file), {} validators",
+        chain.chain_id,
+        chain.genesis_hash,
+        chain.validators.len()
+    );
+
+    // Everything is verified before anything is written.
+    let verified = cp1::verify_bundle(&bundle, &chain)?;
+    println!(
+        "bundle: {} manifest verified, every listed sha256 matches",
+        verified.manifest.format
+    );
+    let anchor = &verified.anchor;
+    let pivot = (anchor.pivot.number(), anchor.pivot.hash);
+    let root = anchor.post_state_root();
+    println!(
+        "bundle: pivot {} {}, state root {root} certified by a Commit QC (view {}) on block {} {}",
+        pivot.0, pivot.1, anchor.qc_view, anchor.qc_block.0, anchor.qc_block.1
+    );
+    println!(
+        "bundle: headers {}..={} linked, {} live QMDB keys ({} tombstones, {} dead twigs), {} accounts and {} slots each a leaf",
+        anchor.lowest,
+        anchor.qc_block.0,
+        verified.tree.len(),
+        verified.counts.tombstones,
+        verified.counts.dead_twigs,
+        verified.accounts,
+        verified.slots
+    );
+    println!(
+        "q = {} (highest verified certificate view in the bundle; a vote floor must be >= {})",
+        anchor.q,
+        anchor.q + 2
+    );
+
+    let Environment {
+        provider_factory,
+        data_dir,
+        ..
+    } = args.env.init::<N42Node>(AccessRights::RW, runtime)?;
+    let node_dir = args
+        .n42_data_dir
+        .clone()
+        .unwrap_or_else(|| data_dir.data_dir().to_path_buf());
+    refuse_used_node_dir(&node_dir)?;
+    std::fs::create_dir_all(&node_dir)?;
+
+    // The chain: dummy headers below max(P-255, 1), the real headers
+    // above, block P, and every stage checkpointed at P.
+    {
+        let provider_rw = provider_factory.database_provider_rw()?;
+        let last = provider_rw.last_block_number()?;
+        if last != 0 {
+            return Err(eyre::eyre!(
+                "the datadir is at block {last}; CP1 init needs a datadir without blocks"
+            ));
+        }
+        let sf = provider_rw.static_file_provider();
+        let below = pivot.0 - 1;
+        for segment in [
+            StaticFileSegment::Transactions,
+            StaticFileSegment::Receipts,
+            StaticFileSegment::TransactionSenders,
+        ] {
+            if sf.get_highest_static_file_block(segment).is_none() {
+                continue;
+            }
+            let mut writer = sf.latest_writer(segment)?;
+            for number in 1..=below {
+                writer.increment_block(number)?;
+            }
+        }
+        {
+            let mut writer = sf.latest_writer(StaticFileSegment::Headers)?;
+            for number in 1..anchor.lowest {
+                writer.append_header(
+                    &alloy_consensus::Header {
+                        number,
+                        ..Default::default()
+                    },
+                    &B256::ZERO,
+                )?;
+            }
+            for ancestor in &anchor.ancestors {
+                writer.append_header(&ancestor.header.header, &ancestor.hash)?;
+            }
+        }
+        // Found by hash too; the dummies below stay unindexed. Each real
+        // header also gets empty body indices: reth reads a header for RPC
+        // as a block (CP1 section 7 serves the real headers from
+        // `headersFrom`), and the history below P has no transactions. The
+        // dummies get none, so nothing reads them as blocks.
+        for ancestor in &anchor.ancestors {
+            provider_rw
+                .tx_ref()
+                .put::<tables::HeaderNumbers>(ancestor.hash, ancestor.number())?;
+            provider_rw.tx_ref().put::<tables::BlockBodyIndices>(
+                ancestor.number(),
+                reth_db_api::models::StoredBlockBodyIndices {
+                    first_tx_num: 0,
+                    tx_count: 0,
+                },
+            )?;
+        }
+        let head = SealedHeader::new(anchor.pivot.header.header.clone(), pivot.1);
+        let block = reth_primitives_traits::SealedBlock::<n42_tx_types::Block>::from_sealed_parts(
+            head,
+            Default::default(),
+        )
+        .try_recover()
+        .map_err(|error| eyre::eyre!("{error}"))?;
+        provider_rw.insert_block(&block)?;
+        sf.latest_writer(StaticFileSegment::Receipts)?
+            .increment_block(pivot.0)?;
+        for stage in StageId::ALL {
+            provider_rw.save_stage_checkpoint(stage, StageCheckpoint::new(pivot.0))?;
+        }
+        provider_factory.static_file_provider().commit()?;
+        provider_rw.commit()?;
+    }
+    fill_empty_changesets(&provider_factory, pivot.0)?;
+    {
+        let provider = provider_factory.database_provider_ro()?;
+        let stored = provider.block_hash(pivot.0)?;
+        if stored != Some(pivot.1) {
+            return Err(eyre::eyre!(
+                "canonical hash for block {} is {stored:?} after setup, expected {}",
+                pivot.0,
+                pivot.1
+            ));
+        }
+    }
+    println!(
+        "execution layer: block {} {} with {} real headers below it",
+        pivot.0,
+        pivot.1,
+        anchor.ancestors.len()
+    );
+
+    // The state, each row checked against the tree again as it is written.
+    let (accounts, slots) = {
+        let mut check = cp1::DumpCheck::new(&verified.tree);
+        let (accounts, slots) = import_state(
+            &provider_factory,
+            &bundle.join(cp1::STATE),
+            root,
+            args.chunk,
+            |line| check.row(&line.address, &line.account),
+        )?;
+        check.finish()?;
+        (accounts, slots)
+    };
+    println!("state: {accounts} accounts, {slots} slots written");
+
+    // Beside the execution layer, in the node's data directory.
+    let base = n42_node::qmdb_state_root::base_file_path(&node_dir.join(QMDB_CHECKPOINT));
+    write_qmdb_base(&base, &verified.tree, &chain, pivot, root)?;
+    println!("QMDB base at block {} -> {}", pivot.0, base.display());
+
+    let fields = n42_consensus::ExecutedFields::carried_by(&anchor.next.header.header);
+    n42_consensus::executed_fields::ExecutedFieldsRegistry::open(
+        &node_dir.join("executed_fields.log"),
+        chain.genesis_hash,
+    )?
+    .insert(pivot.1, fields)?;
+
+    let (store, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(
+        node_dir.join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
+    )?;
+    store.append_batch(
+        anchor
+            .ancestors
+            .iter()
+            .chain(std::iter::once(&anchor.pivot))
+            .map(|header| (header.number(), header.raw.as_slice())),
+    )?;
+
+    let record = cp1_anchor::Cp1Anchor {
+        format: cp1_anchor::CP1_ANCHOR_FORMAT.to_owned(),
+        chain_id: chain.chain_id,
+        genesis_hash: chain.genesis_hash,
+        pivot_number: pivot.0,
+        pivot_hash: pivot.1,
+        post_state_root: root,
+        anchor_block_number: anchor.qc_block.0,
+        anchor_block_hash: anchor.qc_block.1,
+        anchor_qc_view: anchor.qc_view,
+        q: anchor.q,
+        next_block_hash: Some(anchor.next.hash),
+    };
+    let path = record.write(&node_dir)?;
+    if cp1_anchor::Cp1Anchor::read(&node_dir)?.as_ref() != Some(&record) {
+        return Err(eyre::eyre!(
+            "{} does not read back as written",
+            path.display()
+        ));
+    }
+    println!(
+        "CP1 init done: block {} {} root {root}, q = {}, record {} ({:.0?})",
+        pivot.0,
+        pivot.1,
+        anchor.q,
+        path.display(),
+        started.elapsed()
+    );
+    Ok(Cp1Written {
+        anchor: record,
+        node_dir,
+    })
+}
+
+/// The leaf-form base file the node opens at a CP1 start: the verified tree
+/// at P, labelled with the chain and P (temporary file, fsync, rename).
+fn write_qmdb_base(
+    path: &Path,
+    tree: &n42_twig_core::qmdb_leaf_tree::QmdbLeafTree,
+    chain: &cp1::Cp1Chain,
+    pivot: (u64, B256),
+    root: B256,
+) -> eyre::Result<()> {
+    let tmp = path.with_extension("qmdb.tmp");
+    let file = File::create(&tmp)?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+    tree.write_leaf_form_v2(
+        &mut writer,
+        chain.chain_id,
+        &chain.genesis_hash.0,
+        pivot.0,
+        &pivot.1.0,
+        &root.0,
+    )
+    .map_err(|error| eyre::eyre!("QMDB base: {error}"))?;
+    writer
+        .into_inner()
+        .map_err(|error| eyre::eyre!("QMDB base: {error}"))?
+        .sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// The dummy chain fills only the body segments. The changeset segments
+/// must reach the head as well: the history invariants compare their tip
+/// with the index-history stage checkpoints and demand an unwind to block
+/// zero otherwise. A snapshot has no changes below its head, so every block
+/// up to and including the head gets an empty changeset.
+fn fill_empty_changesets<PF>(provider_factory: &PF, number: u64) -> eyre::Result<()>
+where
+    PF: StaticFileProviderFactory,
+{
+    let static_file_provider = provider_factory.static_file_provider();
+    for segment in [
+        StaticFileSegment::AccountChangeSets,
+        StaticFileSegment::StorageChangeSets,
+    ] {
+        let mut writer = static_file_provider.latest_writer(segment)?;
+        let from = writer.next_block_number();
+        for block in from..=number {
+            match segment {
+                StaticFileSegment::AccountChangeSets => {
+                    writer.append_account_changeset(Vec::new(), block)?
+                }
+                _ => writer.append_storage_changeset(Vec::new(), block)?,
+            }
+        }
+        println!("static files: {segment:?} filled with empty changesets {from}..={number}");
+    }
+    static_file_provider.commit()?;
+    Ok(())
+}
+
+/// Writes the accounts of a state dump in chunks: the dump's root line must
+/// be `root`; `check` sees every row before it is written. Returns (accounts,
+/// non-zero slots).
+///
+/// Reth's `insert_state` also writes changesets and history for the block,
+/// which the static-file changeset segments refuse for a block that is not
+/// the next one after their (empty) dummy range. A snapshot has no history
+/// below its head, so only the state tables the layout reads are written:
+/// hashed accounts/storage (both layouts) and the plain tables (legacy
+/// layout), plus bytecodes.
+fn import_state<PF>(
+    provider_factory: &PF,
+    path: &Path,
+    root: B256,
+    chunk_size: usize,
+    mut check: impl FnMut(&cp1::DumpLine) -> eyre::Result<()>,
+) -> eyre::Result<(u64, u64)>
+where
+    PF: DatabaseProviderFactory,
+    PF::Provider: StorageSettingsCache,
+{
+    let storage_v2 = provider_factory
+        .database_provider_ro()?
+        .cached_storage_settings()
+        .storage_v2;
+    println!(
+        "state layout: {}",
+        if storage_v2 {
+            "v2 (hashed only)"
+        } else {
+            "v1 (plain + hashed)"
+        }
+    );
+    let started = std::time::Instant::now();
+    let mut accounts = 0_u64;
+    let mut slots = 0_u64;
+    let mut chunk: Vec<(Address, GenesisAccount)> = Vec::with_capacity(chunk_size);
+    cp1::read_dump(path, root, |line| {
+        check(&line)?;
+        slots += line.account.storage.as_ref().map_or(0, |storage| {
+            storage.values().filter(|v| **v != B256::ZERO).count() as u64
+        });
+        accounts += 1;
+        chunk.push((line.address, line.account));
+        if chunk.len() >= chunk_size {
+            write_accounts(provider_factory, &mut chunk, storage_v2)?;
+            println!(
+                "state: {accounts} accounts, {slots} slots written ({:.0?})",
+                started.elapsed()
+            );
+        }
+        Ok(())
+    })?;
+    write_accounts(provider_factory, &mut chunk, storage_v2)?;
+    Ok((accounts, slots))
+}
+
+fn write_accounts<PF>(
+    provider_factory: &PF,
+    chunk: &mut Vec<(Address, GenesisAccount)>,
+    storage_v2: bool,
+) -> eyre::Result<()>
+where
+    PF: DatabaseProviderFactory,
+{
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let provider_rw = provider_factory.database_provider_rw()?;
+    let tx = provider_rw.tx_ref();
+    let mut hashed_storage = tx.cursor_dup_write::<tables::HashedStorages>()?;
+    let mut plain_storage = tx.cursor_dup_write::<tables::PlainStorageState>()?;
+    for (address, genesis_account) in chunk.iter() {
+        let bytecode_hash = match &genesis_account.code {
+            Some(code) => {
+                let bytecode = Bytecode::new_raw_checked(code.clone())
+                    .map_err(|error| eyre::eyre!("invalid bytecode for {address}: {error}"))?;
+                let hash = bytecode.hash_slow();
+                if tx.get::<tables::Bytecodes>(hash)?.is_none() {
+                    tx.put::<tables::Bytecodes>(hash, bytecode)?;
+                }
+                Some(hash)
+            }
+            None => None,
+        };
+        let account = Account {
+            nonce: genesis_account.nonce.unwrap_or_default(),
+            balance: genesis_account.balance,
+            bytecode_hash,
+        };
+        let hashed_address = keccak256(address);
+        tx.put::<tables::HashedAccounts>(hashed_address, account)?;
+        if !storage_v2 {
+            tx.put::<tables::PlainAccountState>(*address, account)?;
+        }
+        if let Some(storage) = &genesis_account.storage {
+            for (&key, &value) in storage {
+                let value = U256::from_be_bytes(value.0);
+                if value.is_zero() {
+                    continue;
+                }
+                hashed_storage.upsert(
+                    hashed_address,
+                    &StorageEntry {
+                        key: keccak256(key),
+                        value,
+                    },
+                )?;
+                if !storage_v2 {
+                    plain_storage.upsert(*address, &StorageEntry { key, value })?;
+                }
+            }
+        }
+    }
+    drop(hashed_storage);
+    drop(plain_storage);
+    provider_rw.commit()?;
+    chunk.clear();
+    Ok(())
+}
+
+fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
+    let header_path = args.header.clone().expect("required by clap");
+    let state_path = args.state.clone().expect("required by clap");
+    let expected_hash = args.expected_hash.expect("required by clap");
+    let genesis_range = args.genesis_range.clone().expect("required by clap");
+    let genesis_hash = args.genesis_hash.expect("required by clap");
 
     let chain_id = args.env.chain.chain().id();
-    let range_file = File::open(&args.genesis_range)?;
-    let range =
-        decode_finalized_range_stream(BufReader::new(range_file), chain_id, args.genesis_hash)
-            .map_err(|error| eyre::eyre!("genesis range authentication failed: {error}"))?;
+    let range_file = File::open(&genesis_range)?;
+    let range = decode_finalized_range_stream(BufReader::new(range_file), chain_id, genesis_hash)
+        .map_err(|error| eyre::eyre!("genesis range authentication failed: {error}"))?;
     let genesis_entry = range
         .entries()
         .first()
-        .filter(|entry| entry.number() == 0 && entry.block_hash() == args.genesis_hash)
+        .filter(|entry| entry.number() == 0 && entry.block_hash() == genesis_hash)
         .ok_or_else(|| eyre::eyre!("genesis range must start with authenticated block zero"))?;
     let native_root = B256::from(gov5_qmdb_genesis_tree(&args.env.chain.genesis)?.root());
     let replay_root = B256::from(
@@ -136,18 +634,17 @@ fn main() -> eyre::Result<()> {
         ));
     };
     println!(
-        "genesis: block 0 {} state root {genesis_state_root} reproduced by the {genesis_profile} alloc profile",
-        args.genesis_hash
+        "genesis: block 0 {genesis_hash} state root {genesis_state_root} reproduced by the {genesis_profile} alloc profile"
     );
     // Reth writes block zero from the chain spec; gov5's block zero carries a
     // QMDB state root and gov5's own field shape, so bind the spec to the
     // authenticated header and hash before the datadir is created.
     {
         let chain = Arc::make_mut(&mut args.env.chain);
-        chain.genesis_header = SealedHeader::new(genesis_entry.header().clone(), args.genesis_hash);
+        chain.genesis_header = SealedHeader::new(genesis_entry.header().clone(), genesis_hash);
     }
 
-    let raw_header = read_header(&args.header)?;
+    let raw_header = read_header(&header_path)?;
     let native = Gov5NativeHeader::decode(&raw_header)
         .map_err(|error| eyre::eyre!("head header does not decode as a gov5 header: {error}"))?;
     if native.encode() != raw_header {
@@ -156,10 +653,9 @@ fn main() -> eyre::Result<()> {
         ));
     }
     let hash = native.hash();
-    if hash != args.expected_hash {
+    if hash != expected_hash {
         return Err(eyre::eyre!(
-            "head header hashes to {hash}, expected {}",
-            args.expected_hash
+            "head header hashes to {hash}, expected {expected_hash}"
         ));
     }
     remember_gov5_native_header(&raw_header);
@@ -194,31 +690,7 @@ fn main() -> eyre::Result<()> {
         }
         provider_rw.commit()?;
     }
-    // The dummy chain fills only the body segments. The changeset segments
-    // must reach the head as well: the history invariants compare their tip
-    // with the index-history stage checkpoints and demand an unwind to block
-    // zero otherwise. A snapshot has no changes below its head, so every
-    // block up to and including the head gets an empty changeset.
-    {
-        let static_file_provider = provider_factory.static_file_provider();
-        for segment in [
-            StaticFileSegment::AccountChangeSets,
-            StaticFileSegment::StorageChangeSets,
-        ] {
-            let mut writer = static_file_provider.latest_writer(segment)?;
-            let from = writer.next_block_number();
-            for block in from..=number {
-                match segment {
-                    StaticFileSegment::AccountChangeSets => {
-                        writer.append_account_changeset(Vec::new(), block)?
-                    }
-                    _ => writer.append_storage_changeset(Vec::new(), block)?,
-                }
-            }
-            println!("static files: {segment:?} filled with empty changesets {from}..={number}");
-        }
-        static_file_provider.commit()?;
-    }
+    fill_empty_changesets(&provider_factory, number)?;
     {
         let provider = provider_factory.database_provider_ro()?;
         let stored = provider.block_hash(number)?;
@@ -229,121 +701,14 @@ fn main() -> eyre::Result<()> {
         }
     }
 
-    let reader = BufReader::new(File::open(&args.state)?);
-    let mut lines = reader.lines();
-    let first = lines
-        .next()
-        .ok_or_else(|| eyre::eyre!("state file is empty"))??;
-    let dump_root: RootLine = serde_json::from_str(&first)
-        .map_err(|error| eyre::eyre!("first state line must be {{\"root\": …}}: {error}"))?;
-    if dump_root.root != state_root {
-        return Err(eyre::eyre!(
-            "state dump root {} is not the head header's state root {state_root}",
-            dump_root.root
-        ));
-    }
-
-    // Reth's `insert_state` also writes changesets and history for the
-    // block, which the static-file changeset segments refuse for a block
-    // that is not the next one after their (empty) dummy range. A snapshot
-    // has no history below its head, so write only the state tables the
-    // layout reads: hashed accounts/storage (both layouts) and the plain
-    // tables (legacy layout), plus bytecodes.
-    let storage_v2 = provider_factory
-        .database_provider_ro()?
-        .cached_storage_settings()
-        .storage_v2;
-    println!(
-        "state layout: {}",
-        if storage_v2 {
-            "v2 (hashed only)"
-        } else {
-            "v1 (plain + hashed)"
-        }
-    );
     let started = std::time::Instant::now();
-    let mut accounts = 0_u64;
-    let mut slots = 0_u64;
-    let mut chunk: Vec<(Address, GenesisAccount)> = Vec::with_capacity(args.chunk);
-    let flush = |chunk: &mut Vec<(Address, GenesisAccount)>| -> eyre::Result<()> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        let provider_rw = provider_factory.database_provider_rw()?;
-        let tx = provider_rw.tx_ref();
-        let mut hashed_storage = tx.cursor_dup_write::<tables::HashedStorages>()?;
-        let mut plain_storage = tx.cursor_dup_write::<tables::PlainStorageState>()?;
-        for (address, genesis_account) in chunk.iter() {
-            let bytecode_hash = match &genesis_account.code {
-                Some(code) => {
-                    let bytecode = Bytecode::new_raw_checked(code.clone())
-                        .map_err(|error| eyre::eyre!("invalid bytecode for {address}: {error}"))?;
-                    let hash = bytecode.hash_slow();
-                    if tx.get::<tables::Bytecodes>(hash)?.is_none() {
-                        tx.put::<tables::Bytecodes>(hash, bytecode)?;
-                    }
-                    Some(hash)
-                }
-                None => None,
-            };
-            let account = Account {
-                nonce: genesis_account.nonce.unwrap_or_default(),
-                balance: genesis_account.balance,
-                bytecode_hash,
-            };
-            let hashed_address = keccak256(address);
-            tx.put::<tables::HashedAccounts>(hashed_address, account)?;
-            if !storage_v2 {
-                tx.put::<tables::PlainAccountState>(*address, account)?;
-            }
-            if let Some(storage) = &genesis_account.storage {
-                for (&key, &value) in storage {
-                    let value = U256::from_be_bytes(value.0);
-                    if value.is_zero() {
-                        continue;
-                    }
-                    hashed_storage.upsert(
-                        hashed_address,
-                        &StorageEntry {
-                            key: keccak256(key),
-                            value,
-                        },
-                    )?;
-                    if !storage_v2 {
-                        plain_storage.upsert(*address, &StorageEntry { key, value })?;
-                    }
-                }
-            }
-        }
-        drop(hashed_storage);
-        drop(plain_storage);
-        provider_rw.commit()?;
-        chunk.clear();
-        Ok(())
-    };
-    for line in lines {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let parsed: AccountLine = serde_json::from_str(&line)
-            .map_err(|error| eyre::eyre!("account line {}: {error}", accounts + 1))?;
-        slots += parsed
-            .account
-            .storage
-            .as_ref()
-            .map_or(0, |storage| storage.len() as u64);
-        accounts += 1;
-        chunk.push((parsed.address, parsed.account));
-        if chunk.len() >= args.chunk {
-            flush(&mut chunk)?;
-            println!(
-                "state: {accounts} accounts, {slots} slots written ({:.0?})",
-                started.elapsed()
-            );
-        }
-    }
-    flush(&mut chunk)?;
+    let (accounts, slots) = import_state(
+        &provider_factory,
+        &state_path,
+        state_root,
+        args.chunk,
+        |_| Ok(()),
+    )?;
 
     {
         let provider_rw = provider_factory.database_provider_rw()?;
@@ -359,3 +724,7 @@ fn main() -> eyre::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "init_snapshot_tests.rs"]
+mod tests;

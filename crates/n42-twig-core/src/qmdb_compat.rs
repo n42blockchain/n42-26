@@ -21,7 +21,7 @@ const PORTABLE_SNAPSHOT_MAGIC: &[u8; 8] = b"N42QMDB\x01";
 /// gov5 keeps only the live rows of its entry log, so the v1 slot log, which
 /// needs every dead slot's key and value, cannot be produced from it. The
 /// split commitment needs no more than the dead slots' leaf hashes.
-const PORTABLE_SNAPSHOT_MAGIC_V2: &[u8; 8] = b"N42QMDB\x02";
+const PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM: &[u8; 8] = b"N42QMDB\x02";
 const PORTABLE_SNAPSHOT_HEADER_SIZE_V2: usize = PORTABLE_SNAPSHOT_HEADER_SIZE + 8;
 const PORTABLE_TWIG_HOLLOW: u8 = 0;
 const PORTABLE_TWIG_LEAVES: u8 = 1;
@@ -440,7 +440,7 @@ impl QmdbPortableSnapshot {
     /// then the live entries as v1 entries without the flag, then the digest.
     fn encode_leaf_form(&self, form: &QmdbLeafForm) -> Result<Vec<u8>, QmdbPortableError> {
         let mut out = Vec::new();
-        out.extend_from_slice(PORTABLE_SNAPSHOT_MAGIC_V2);
+        out.extend_from_slice(PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM);
         out.extend_from_slice(&self.chain_id.to_le_bytes());
         out.extend_from_slice(&self.genesis_hash);
         out.extend_from_slice(&self.block_number.to_le_bytes());
@@ -603,7 +603,7 @@ impl QmdbPortableSnapshot {
         }
         let mut reader = PortableReader::new(payload);
         let magic = reader.take(PORTABLE_SNAPSHOT_MAGIC.len())?;
-        if magic == PORTABLE_SNAPSHOT_MAGIC_V2 {
+        if magic == PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM {
             if payload.len() < PORTABLE_SNAPSHOT_HEADER_SIZE_V2 {
                 return Err(QmdbPortableError::Truncated);
             }
@@ -2567,7 +2567,7 @@ mod leaf_form_tests {
             leaf_form: Some(tree.leaf_form()),
         };
         let encoded = portable.encode().unwrap();
-        assert_eq!(&encoded[..8], PORTABLE_SNAPSHOT_MAGIC_V2);
+        assert_eq!(&encoded[..8], PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM);
         let decoded = QmdbPortableSnapshot::decode(&encoded).unwrap();
         assert_eq!(decoded, portable);
         let built = decoded.verify_and_build(94, &genesis).unwrap();
