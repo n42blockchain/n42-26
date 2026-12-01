@@ -90,6 +90,12 @@ pub enum CheckId {
     /// The header's `parentBeaconBlockRoot` is not the parent's committee
     /// evidence root (gov5's committee-evidence link, checked by import).
     CommitteeEvidence,
+    /// A Profile-1 body whose verifier list is not empty (checked where the
+    /// wire body is decoded, `n42_network::decode_profile1_block_rlp`).
+    BodyVerifiers,
+    /// A Profile-1 body with a fifth element, an empty one included
+    /// (checked where the wire body is decoded).
+    BodyZkproof,
     /// The block import builds from the payload exceeds
     /// `hotstuff.maxBlockBytes` (AM2, the Profile-1 form of EIP-7934).
     BlockSize,
@@ -131,11 +137,13 @@ pub enum CheckId {
 
 impl CheckId {
     /// Every id, in evaluation order.
-    pub const ORDER: [Self; 22] = [
+    pub const ORDER: [Self; 24] = [
         Self::TxRoot,
         Self::RewardsRoot,
         Self::PayloadHeader,
         Self::CommitteeEvidence,
+        Self::BodyVerifiers,
+        Self::BodyZkproof,
         Self::BlockSize,
         Self::TxDecode,
         Self::TxType,
@@ -163,6 +171,8 @@ impl CheckId {
             Self::RewardsRoot => "rewards_root",
             Self::PayloadHeader => "payload_header",
             Self::CommitteeEvidence => "committee_evidence",
+            Self::BodyVerifiers => "body_verifiers",
+            Self::BodyZkproof => "body_zkproof",
             Self::BlockSize => "block_size",
             Self::TxDecode => "tx_decode",
             Self::TxType => "tx_type",
@@ -991,7 +1001,7 @@ mod tests {
             "intrinsic_gas", "floor_gas", "execution_gas_cap", "block_gas", "authority_is_sender",
             "sender_code", "nonce", "balance",
         ];
-        let ours: Vec<&str> = CheckId::ORDER[5..].iter().map(|id| id.as_str()).collect();
+        let ours: Vec<&str> = CheckId::ORDER[7..].iter().map(|id| id.as_str()).collect();
         assert_eq!(ours, draft);
         for id in CheckId::ORDER {
             assert_eq!(CheckId::from_id(id.as_str()), Some(id));

@@ -294,3 +294,77 @@ fn y_parity_outside_zero_or_one_is_refused_as_decode_or_signature() {
         println!("{case}: {}", id.unwrap_or("accept"));
     }
 }
+
+/// The ruled Profile-1 body shape is refused where the wire body is decoded
+/// (`n42_network::decode_profile1_block_rlp`: the gossip proposal before the
+/// vote; `decode_block_rlp_for`: range sync and import), and the refusal
+/// reads as the draft's id.
+#[test]
+fn body_shape_refusals_carry_the_draft_ids() {
+    let v1: Value = serde_json::from_slice(
+        &std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../n42-chainspec/testdata/profile1/V1/header_profile_v1.json"),
+        )
+        .expect("header vectors"),
+    )
+    .expect("json");
+    let raw: Bytes = v1["headers"][0]["rlp"]
+        .as_str()
+        .expect("rlp")
+        .parse()
+        .expect("hex");
+    let mut header = n42_chainspec::profile1::Profile1Header::decode(&raw).expect("header");
+    header.header.transactions_root = alloy_consensus::EMPTY_ROOT_HASH;
+    header.header.withdrawals_root = Some(n42_consensus::gov5_native_rewards_root(&[]));
+    let good = n42_network::encode_profile1_block_rlp(&header, &[], &[]);
+    assert!(n42_network::decode_profile1_block_rlp(&good).is_ok());
+    // `[header, transactions, verifiers, rewards]` -> another body.
+    let rebuild = |verifiers: &[u8], fifth: Option<&[u8]>| {
+        let mut payload = good.as_slice();
+        alloy_rlp::Header::decode(&mut payload).expect("outer");
+        let mut items: Vec<Vec<u8>> = Vec::new();
+        while !payload.is_empty() {
+            let mut after = payload;
+            let item = alloy_rlp::Header::decode(&mut after).expect("item");
+            let total = payload.len() - after.len() + item.payload_length;
+            items.push(payload[..total].to_vec());
+            payload = &payload[total..];
+        }
+        items[2] = verifiers.to_vec();
+        items.extend(fifth.map(<[u8]>::to_vec));
+        let body = items.concat();
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: body.len(),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&body);
+        out
+    };
+    assert_eq!(rebuild(&[0xc0], None), good);
+    for (verifiers, fifth, id) in [
+        (&[0xc0][..], Some(&[0x80][..]), CheckId::BodyZkproof),
+        (&[0xc0][..], Some(&[0xc0][..]), CheckId::BodyZkproof),
+        (
+            &[0xc0][..],
+            Some(&[0x82, 0x01, 0x02][..]),
+            CheckId::BodyZkproof,
+        ),
+        (&[0xc1, 0x80][..], None, CheckId::BodyVerifiers),
+        (&[0xc1, 0xc0][..], None, CheckId::BodyVerifiers),
+    ] {
+        let encoded = rebuild(verifiers, fifth);
+        for error in [
+            n42_network::decode_profile1_block_rlp(&encoded).expect_err("refused"),
+            n42_network::decode_block_rlp_for(&encoded, true).expect_err("refused"),
+        ] {
+            assert_eq!(
+                CheckId::of_reason(&error.to_string()),
+                Some(id),
+                "{verifiers:02x?} {fifth:02x?}: {error}"
+            );
+        }
+    }
+}
