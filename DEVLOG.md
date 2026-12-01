@@ -245,5 +245,6 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 - [devlog-224-p1-env-allowlist-20261201](docs/devlog-224-p1-env-allowlist-20261201.md) — V14-4: a Profile-1 process accepts only allowlisted `N42_*`/`TWIG_*` names, in every `node` mode, every datadir command and `n42-init-snapshot`.
 - [devlog-225-parallel-import-state-gas-20261201](docs/devlog-225-parallel-import-state-gas-20261201.md) — parallel import inclusion check follows the stock executor on EIP-8037 chains (regular and state counters).
 - [devlog-226-p1-eip8037-boundary-20261201](docs/devlog-226-p1-eip8037-boundary-20261201.md) — EIP-8037 deploy-size table equals gov5 to the gas; the P1 builder packs four of five 64 KiB creates and the block imports.
+- [devlog-229-p1-import-rewards-20261201](docs/devlog-229-p1-import-rewards-20261201.md) — P1 import refuses a block whose withdrawals are not exactly this node's rewards (B6); pin 1e35881 checked only body-vs-header; gov5 reward vectors (16) match.
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.

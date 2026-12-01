@@ -255,6 +255,34 @@ where
             && n42_chainspec::profile1::genesis_declares_profile(self.chain_spec.genesis())
     }
 
+    /// Profile 1 (B6, A8): a block's withdrawals are exactly the rewards this
+    /// node computes for it, `devBlockReward` to its coinbase and to the
+    /// faucet (`gov5_dev_reward_withdrawals`): same recipients, amounts,
+    /// count, order and index fields. The header and payload bindings only
+    /// tie the body to whatever the leader committed; gov5 refuses a block
+    /// whose rewards are not its own (`checkProfile1Rewards`), so this does
+    /// too. Other chains are not checked.
+    fn check_profile1_rewards(
+        &self,
+        header: &Header,
+        body: &<N42Block as reth_primitives_traits::Block>::Body,
+    ) -> Result<(), ConsensusError> {
+        if !self.is_profile1_header(header) {
+            return Ok(());
+        }
+        crate::gov5_rewards::check_profile1_reward_withdrawals(
+            self.chain_spec.genesis(),
+            header.beneficiary,
+            body.withdrawals.as_deref().map(Vec::as_slice),
+        )
+        .map_err(|reason| {
+            ConsensusError::other(std::io::Error::other(format!(
+                "profile 1 (B6): block {} withdrawals are not this node's rewards: {reason}",
+                header.number
+            )))
+        })
+    }
+
     /// Create a new N42 consensus adapter (without validator set).
     /// QC verification is skipped until `set_validator_set` is called.
     pub fn new(chain_spec: Arc<C>) -> Self {
@@ -451,6 +479,7 @@ where
         body: &<N42Block as reth_primitives_traits::Block>::Body,
         header: &SealedHeader<Header>,
     ) -> Result<(), ConsensusError> {
+        self.check_profile1_rewards(header.header(), body)?;
         if self.header_profile == N42HeaderProfile::Gov5H2 {
             let mut normalized = self
                 .normalize_header(header.header())
@@ -497,6 +526,7 @@ where
                 .map_err(|reason| ConsensusError::other(std::io::Error::other(reason)))?;
             }
         }
+        self.check_profile1_rewards(block.header(), block.body())?;
         if self.header_profile != N42HeaderProfile::Gov5H2 {
             return self
                 .inner
@@ -795,7 +825,7 @@ mod tests {
 
     #[test]
     fn gov5_replay_parent_validation_preserves_authenticated_outer_link() {
-        let gov5 = N42Consensus::new(Arc::new(ChainSpec::default()))
+        let gov5 = N42Consensus::new(Arc::new(ChainSpec::<Header>::default()))
             .with_header_profile(N42HeaderProfile::Gov5H2);
         let replay_header = |number, parent_hash, timestamp| Header {
             parent_hash,
@@ -1220,5 +1250,212 @@ mod tests {
         let result = extract_qc_from_extra_data(&Bytes::from_static(b"some other data"));
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    /// gov5's P1 reward vectors (`testdata/profile1/gov5/rewards`, a
+    /// byte-exact copy of gov5 4fadc0a8): every vector through this node's
+    /// derivation (list, per-item RLP, flat root) and through the import
+    /// check the block hooks call, which accepts the vector's list and refuses
+    /// every mutation of it.
+    #[test]
+    fn gov5_p1_reward_vectors_match_derivation_and_import_check() {
+        use alloy_eips::eip4895::Withdrawal;
+        use sha2::Digest;
+
+        let raw = include_bytes!("../testdata/profile1/gov5/rewards/p1_reward_vectors.json");
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(raw)),
+            "da66fe512e43009d6646bec6c062f8bcee1b7d90285e412a5f5021ce3a5388c8",
+            "the vector file is gov5's, byte for byte"
+        );
+        let file: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(file["schema"], "n42-p1-reward-vectors/1");
+        let base: serde_json::Value = serde_json::from_str(include_str!(
+            "../../n42-chainspec/testdata/profile1/V1/genesis_8s.json"
+        ))
+        .unwrap();
+        let unhex = |value: &serde_json::Value| {
+            hex::decode(value.as_str().unwrap().trim_start_matches("0x")).unwrap()
+        };
+        let chain = |name: &str| {
+            let config = file["configs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|config| config["name"] == name)
+                .unwrap();
+            let mut genesis = base.clone();
+            assert_eq!(genesis["config"]["chainId"], config["chainId"]);
+            genesis["config"]["hotstuff"]["devBlockReward"] = config["devBlockReward"].clone();
+            genesis["config"]["hotstuff"]["devFaucetAddress"] = config["devFaucetAddress"].clone();
+            let (spec, _, genesis_header) =
+                n42_chainspec::profile1::profile1_chain_spec(&genesis).unwrap();
+            let consensus =
+                N42Consensus::new(Arc::new(spec)).with_header_profile(N42HeaderProfile::Gov5H2);
+            (consensus, genesis_header)
+        };
+
+        // Genesis pays nothing and carries the Ethereum empty trie root.
+        let (_, genesis_header) = chain("standard");
+        assert_eq!(
+            Some(genesis_header.header.withdrawals_root.unwrap().to_string()),
+            file["genesis"]["withdrawalsRoot"]
+                .as_str()
+                .map(str::to_owned)
+        );
+        assert_eq!(
+            genesis_header.header.withdrawals_root,
+            Some(EMPTY_ROOT_HASH)
+        );
+
+        let vectors = file["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 16);
+        let mut unrefused = Vec::new();
+        for vector in vectors {
+            let name = vector["name"].as_str().unwrap();
+            let (consensus, _) = chain(vector["config"].as_str().unwrap());
+            let coinbase: Address = vector["header"]["coinbase"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let header = Header {
+                number: vector["header"]["number"].as_u64().unwrap(),
+                timestamp: vector["header"]["timestamp"].as_u64().unwrap(),
+                slot_number: vector["header"]["number"].as_u64(),
+                beneficiary: coinbase,
+                ..Default::default()
+            };
+            assert!(consensus.is_profile1_header(&header), "{name}");
+
+            // Derivation: the list, each item's RLP, the flat root.
+            let derived =
+                crate::gov5_rewards::gov5_dev_rewards(consensus.chain_spec.genesis(), coinbase)
+                    .unwrap();
+            let items = vector["rewards"].as_array().unwrap();
+            assert_eq!(derived.len(), items.len(), "{name}");
+            let mut preimage = Vec::new();
+            for (position, (reward, item)) in derived.iter().zip(items).enumerate() {
+                assert_eq!(item["index"].as_u64(), Some(position as u64), "{name}");
+                assert_eq!(
+                    reward.address.to_string().to_lowercase(),
+                    item["address"],
+                    "{name}"
+                );
+                assert_eq!(reward.amount.to_string(), item["amountWei"], "{name}");
+                assert_eq!(
+                    reward.amount.to_be_bytes_trimmed_vec(),
+                    unhex(&item["amountBytes"]),
+                    "{name}"
+                );
+                let rlp = unhex(&item["rlp"]);
+                assert_eq!(
+                    crate::gov5_rewards::gov5_native_rewards_root(std::slice::from_ref(reward)),
+                    keccak256(&rlp),
+                    "{name}: item RLP"
+                );
+                preimage.extend_from_slice(&rlp);
+            }
+            assert_eq!(preimage, unhex(&vector["preimage"]), "{name}");
+            let root: B256 = vector["withdrawalsRoot"].as_str().unwrap().parse().unwrap();
+            assert_eq!(keccak256(&preimage), root, "{name}: a flat hash");
+            assert_eq!(
+                crate::gov5_rewards::gov5_native_rewards_root(&derived),
+                root,
+                "{name}"
+            );
+
+            // The withdrawals the body must carry: gwei, index = position.
+            let due = crate::gov5_rewards::gov5_rewards_to_withdrawals(&derived).unwrap();
+            for (withdrawal, item) in due.iter().zip(items) {
+                assert_eq!(withdrawal.amount.to_string(), item["amountGwei"], "{name}");
+                assert_eq!(withdrawal.validator_index, 0, "{name}");
+            }
+            let body = |withdrawals: Option<Vec<Withdrawal>>| alloy_consensus::BlockBody {
+                transactions: Vec::new(),
+                ommers: Vec::new(),
+                withdrawals: withdrawals.map(Into::into),
+            };
+            consensus
+                .check_profile1_rewards(&header, &body(Some(due.clone())))
+                .unwrap_or_else(|error| panic!("{name}: the vector's list is refused: {error}"));
+
+            // Every mutation is refused.
+            let stranger = Address::repeat_byte(0x77);
+            let mut mutations: Vec<(&str, Option<Vec<Withdrawal>>)> = vec![
+                ("absent", None),
+                ("zero-amount entry added", {
+                    let mut w = due.clone();
+                    w.push(Withdrawal {
+                        index: w.len() as u64,
+                        validator_index: 0,
+                        address: stranger,
+                        amount: 0,
+                    });
+                    Some(w)
+                }),
+            ];
+            if !due.is_empty() {
+                let mut each = |label, change: &dyn Fn(&mut Vec<Withdrawal>)| {
+                    let mut w = due.clone();
+                    change(&mut w);
+                    mutations.push((label, Some(w)));
+                };
+                // At (2^64-1) gwei, +1 gwei does not fit a withdrawal: -2 instead.
+                each("amount +1 gwei", &|w| {
+                    w[0].amount = w[0].amount.checked_add(1).unwrap_or(u64::MAX - 1);
+                });
+                each("amount -1 gwei", &|w| w[1].amount -= 1);
+                each("recipient changed", &|w| w[0].address = stranger);
+                each("entry dropped", &|w| w.truncate(1));
+                each("entry added", &|w| w.push(Withdrawal { index: 2, ..w[1] }));
+                each("empty", &|w| w.clear());
+                each("withdrawal index", &|w| w[1].index = 7);
+                each("validator index", &|w| w[0].validator_index = 1);
+                if due[0].address != due[1].address {
+                    each("order swapped", &|w| {
+                        w.swap(0, 1);
+                        w[0].index = 0;
+                        w[1].index = 1;
+                    });
+                }
+            } else {
+                mutations.push((
+                    "entry where none is due",
+                    Some(vec![Withdrawal {
+                        index: 0,
+                        validator_index: 0,
+                        address: coinbase,
+                        amount: 1,
+                    }]),
+                ));
+            }
+            for (label, withdrawals) in mutations {
+                let refused = consensus.check_profile1_rewards(&header, &body(withdrawals));
+                if !refused.is_err_and(|error| error.to_string().contains("profile 1 (B6)")) {
+                    unrefused.push(format!("{name}: {label}"));
+                }
+            }
+        }
+        assert!(unrefused.is_empty(), "not refused: {unrefused:#?}");
+    }
+
+    /// Off Profile 1 the rewards rule does not apply: a gov5 H2 chain without
+    /// `n42Profile` keeps accepting whatever withdrawals its header commits.
+    #[test]
+    fn rewards_rule_is_profile1_only() {
+        let consensus = N42Consensus::new(Arc::new(ChainSpec::<Header>::default()))
+            .with_header_profile(N42HeaderProfile::Gov5H2);
+        let header = Header {
+            number: 1,
+            slot_number: Some(1),
+            ..Default::default()
+        };
+        let body = alloy_consensus::BlockBody::<n42_tx_types::N42TxEnvelope> {
+            transactions: Vec::new(),
+            ommers: Vec::new(),
+            withdrawals: None,
+        };
+        consensus.check_profile1_rewards(&header, &body).unwrap();
     }
 }
