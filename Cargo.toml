@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "bin/n42-decision-relay",
+    "bin/n42-keygen",
     "bin/n42-node",
     "bin/n42-consensus-standalone",
     "bin/n42-mobile-sim",
