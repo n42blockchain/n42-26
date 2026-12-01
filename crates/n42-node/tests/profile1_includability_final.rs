@@ -1618,3 +1618,86 @@ async fn builder_blocks_pass_the_check() {
             .unwrap_or_else(|error| panic!("{name}: the built block imports: {error}"));
     }
 }
+
+/// rs finding F8: a real 0x50 (Ed25519 AltSig) transaction in a Profile-1
+/// block is refused as `tx_type` by the pre-vote check (first in the block,
+/// or after a valid one), the builder's filter refuses it with the same id,
+/// and the builder leaves it out of the block it builds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn altsig_0x50_is_tx_type_in_the_check_and_the_builder() {
+    let chain = chain();
+    let s = &chain.spec;
+    let model = genesis_model(s);
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[0x50; 32]);
+    let altsig: N42TxEnvelope = N42TxEnvelope::AltSig(
+        n42_tx_types::TxAltSig {
+            chain_id: s.chain.id(),
+            nonce: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: FEE_CAP,
+            gas_limit: 21_000,
+            to: RECIPIENT,
+            value: U256::from(1),
+            input: Bytes::new(),
+            access_list: Default::default(),
+            alg_type: n42_tx_types::ALG_ED25519,
+            pubkey: Bytes::copy_from_slice(signing.verifying_key().as_bytes()),
+        }
+        .sign_ed25519(&signing),
+    );
+    assert_eq!(alloy_eips::Typed2718::ty(&altsig), 0x50);
+    let control = send(s, PAYER, 0, RECIPIENT, U256::from(1), 21_000);
+
+    // The pre-vote check.
+    let check = |txs: &[N42TxEnvelope]| {
+        checker(&chain, &model).check(&proposal(&chain, &encode(txs), Shape::default()))
+    };
+    assert_eq!(
+        check(std::slice::from_ref(&control)),
+        DeferredCheck::Checked
+    );
+    for txs in [vec![altsig.clone()], vec![control.clone(), altsig.clone()]] {
+        let verdict = check(&txs);
+        assert_eq!(refused(&verdict), Some(CheckId::TxType), "{verdict:?}");
+    }
+
+    // The builder's filter, directly.
+    let filter = n42_consensus_service::deferred_check::IncludabilityFilter::new(
+        n42_consensus_service::deferred_check::PlanHeader {
+            number: 1,
+            gas_limit: GAS_LIMIT,
+            base_fee: Some(BASE_FEE),
+            chain_id: s.chain.id(),
+        },
+    );
+    let sender = alloy_consensus::transaction::SignerRecoverable::recover_signer(&altsig)
+        .expect("the 0x50 signature verifies");
+    let refusal = filter
+        .admit(
+            &n42_consensus_service::deferred_check::plan_tx(&altsig, Ok(sender)),
+            |_| Ok::<_, ()>(None),
+        )
+        .expect_err("refused")
+        .expect_err("by the rule");
+    assert_eq!(refusal.id, CheckId::TxType, "{refusal}");
+
+    // The builder over a pool holding both.
+    let pool = pool();
+    for tx in [&altsig, &control] {
+        let recovered = SignedTransaction::try_into_recovered(tx.clone()).expect("recover");
+        pool.add_transaction(
+            TransactionOrigin::Local,
+            N42PooledTransaction::try_from_consensus(recovered).expect("pooled"),
+        )
+        .await
+        .expect("pooled");
+    }
+    let block = build(&chain, &pool);
+    let hashes: Vec<_> = block
+        .body()
+        .transactions
+        .iter()
+        .map(|tx| *tx.hash())
+        .collect();
+    assert_eq!(hashes, vec![*control.hash()]);
+}
