@@ -71,11 +71,26 @@ impl ConsensusEngine {
     }
 
     /// V14-1: a QC from a counted view report (verified by the requester
-    /// against this set) is adopted like an AM38 item-1 high QC: verified
-    /// again, and taken as the lock only when above it and not above the
-    /// current view.
-    pub fn adopt_view_report_qc(&mut self, qc: &QuorumCertificate) {
+    /// against this set) is adopted on every path AM38 item 1 requires:
+    /// verified again, then
+    /// - above the current view: the QC jump (lock on it, move to
+    ///   `qc.view + 1`, ask for sync), exactly as a far-future message's QC;
+    /// - above the lock and not above the view: taken as the lock.
+    pub fn adopt_view_report_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<()> {
+        if qc.view > self.round_state.current_view() {
+            match self.verify_qc_any_domain_or_known(qc) {
+                Ok(()) => {
+                    self.note_verified_qc(qc);
+                    self.jump_to_verified_qc(qc, qc.view)?;
+                }
+                Err(error) => {
+                    tracing::debug!(target: "n42::cl::engine", qc_view = qc.view, %error, "V14-1: report QC above the view does not verify");
+                }
+            }
+            return Ok(());
+        }
         self.adopt_qc_if_higher(qc, false);
+        Ok(())
     }
 
     /// V14-1: the highest-view TC this engine formed or verified.

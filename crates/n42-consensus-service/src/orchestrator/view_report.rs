@@ -237,9 +237,12 @@ impl ConsensusService {
         };
         // AM44 item 2: certificates of a counted report are verified; one
         // above the lock is adopted like an AM38 item-1 high QC.
-        match &counted.certificate {
+        let adopted = match &counted.certificate {
             ReportCertificate::Qc { qc, .. } => self.engine.adopt_view_report_qc(qc),
             ReportCertificate::Tc(tc) => self.engine.adopt_view_report_qc(&tc.high_qc),
+        };
+        if let Err(error) = adopted {
+            warn!(target: "n42::cl::rejoin", %peer, %error, "V14-1: adopting the report's QC failed");
         }
         let Some(rounds) = self
             .view_report
