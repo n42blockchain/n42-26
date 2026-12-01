@@ -678,3 +678,205 @@ async fn profile1_block_import_refuses_withdrawals_that_are_not_the_rewards() ->
     })?;
     Ok(())
 }
+
+/// B10 on block import: on a Profile-1 chain every header carries
+/// `slotNumber`. A block that is otherwise valid but omits it - the leader
+/// writes the block's own result, as a plain gov5 H2 header does, so
+/// execution and the QMDB root agree with it - is refused before execution
+/// by the consensus hooks and on the engine's block path, with the rewards
+/// due or with arbitrary ones. So is a block with `slotNumber` and
+/// arbitrary rewards (B6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile1_block_import_refuses_headers_without_slot_number() -> eyre::Result<()> {
+    use reth_consensus::{Consensus, HeaderValidator};
+
+    let (spec, config, genesis_header) =
+        n42_chainspec::profile1::profile1_chain_spec(&genesis()).expect("Profile-1 genesis");
+    let spec = Arc::new(spec);
+    let genesis_hash = genesis_header.hash();
+    n42_consensus::remember_gov5_native_header(&genesis_header.encode());
+    n42_consensus::remember_executed_fields(
+        genesis_hash,
+        n42_consensus::ExecutedFields::carried_by(&genesis_header.header),
+    )?;
+    let keys = validator_keys();
+    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+    assert_eq!(reth_db_common::init::init_genesis(&factory)?, genesis_hash);
+    let overlay = factory.overlay_manager().clone();
+    let provider = BlockchainProvider::new(factory.clone())?;
+    let genesis_tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+    let genesis_root = B256::from(genesis_tree.root());
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(Gov5QmdbStateRootStore::persistent(
+        genesis_hash,
+        genesis_root,
+        genesis_tree.snapshot(),
+        100,
+        directory.path().join("state.bin"),
+    )?);
+    let evm = N42EvmConfig::new(spec.clone());
+    let genesis_sealed: SealedHeader<Header> = spec.sealed_genesis_header();
+    let consensus = Arc::new(
+        n42_consensus::N42Consensus::new(spec.clone())
+            .with_header_profile(N42HeaderProfile::Gov5H2),
+    );
+
+    type Tamper = fn(&mut Vec<Withdrawal>);
+    let cases: [(&str, Tamper); 2] = [
+        ("rewards due", |_| {}),
+        ("arbitrary rewards", |w| w[0].amount *= 1000),
+    ];
+    tokio::task::block_in_place(|| -> eyre::Result<()> {
+        let tree_config = TreeConfig::default();
+        let mut state = EngineApiTreeState::new(
+            10,
+            10,
+            tree_config.invalid_header_hit_eviction_threshold(),
+            genesis_sealed.num_hash(),
+            reth_engine_tree::engine::EngineApiKind::Ethereum,
+            overlay.clone(),
+        );
+        let canonical = provider.canonical_in_memory_state();
+        let mut engine = BasicEngineValidator::new(
+            provider.clone(),
+            consensus.clone(),
+            evm.clone(),
+            N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2),
+            tree_config,
+            Box::new(reth_engine_primitives::NoopInvalidBlockHook::default()),
+            overlay.clone(),
+            reth_tasks::Runtime::test(),
+        )
+        .with_state_root_strategy(Arc::new(
+            n42_node::qmdb_state_root::Gov5QmdbStateRootStrategy::new(store.clone())
+                .with_chain_spec(spec.clone()),
+        ));
+        let mut failures = Vec::new();
+        for (name, tamper) in cases {
+            let mut tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+            let produced = produce(
+                &spec,
+                &config,
+                &evm,
+                &mut tree,
+                provider.state_by_block_hash(genesis_hash)?,
+                &genesis_header,
+                1,
+                v3_transactions("plain-transfer"),
+                &keys,
+                tamper,
+            )?;
+            let withdrawals = n42_consensus::gov5_rewards_to_withdrawals(&produced.rewards)?;
+            let body = BlockBody {
+                transactions: produced.transactions.clone(),
+                ommers: Vec::new(),
+                withdrawals: Some(Withdrawals::new(withdrawals)),
+            };
+            let senders = produced
+                .transactions
+                .iter()
+                .map(|tx| tx.try_recover())
+                .collect::<Result<Vec<_>, _>>()?;
+
+            // The sealed Profile-1 block: only the rewards can be wrong.
+            let sealed = Block {
+                header: produced.header.header.clone(),
+                body: body.clone(),
+            };
+            let sealed =
+                reth_primitives_traits::SealedBlock::new_unchecked(sealed, produced.header.hash());
+            if name == "arbitrary rewards" {
+                for (hook, verdict) in [
+                    (
+                        "validate_body_against_header",
+                        consensus
+                            .validate_body_against_header(sealed.body(), sealed.sealed_header()),
+                    ),
+                    (
+                        "validate_block_pre_execution",
+                        consensus.validate_block_pre_execution(&sealed),
+                    ),
+                ] {
+                    match verdict {
+                        Err(error) if error.to_string().contains("profile 1 (B6)") => {}
+                        other => failures.push(format!("slotted, {name}: {hook}: {other:?}")),
+                    }
+                }
+            }
+
+            // The same block without `slotNumber`, committing its own
+            // result the way a plain gov5 H2 header does.
+            let mut header = produced.header.header.clone();
+            header.slot_number = None;
+            header.state_root = produced.qmdb_root;
+            header.receipts_root = produced.own.receipts_root;
+            header.logs_bloom = produced.own.logs_bloom;
+            header.gas_used = produced.own.gas_used;
+            header.requests_hash = Some(produced.own.requests_hash);
+            // The Engine payload of the same block: its hash is the plain
+            // header's (no Profile-1 elements), which the engine validator
+            // binds as a gov5 H2 header with zero ommers hash.
+            let mut plain = Block {
+                header: header.clone(),
+                body: body.clone(),
+            };
+            plain.header.ommers_hash = B256::ZERO;
+            plain.header.withdrawals_root = Some(proofs::calculate_withdrawals_root(
+                plain.body.withdrawals.as_deref().unwrap(),
+            ));
+            let payload = ExecutionData::from_block_unchecked(plain.header.hash_slow(), &plain);
+            let block = RecoveredBlock::new_unhashed(Block { header, body }, senders);
+            let sealed_header = block.clone_sealed_header();
+            for (hook, verdict) in [
+                ("validate_header", consensus.validate_header(&sealed_header)),
+                (
+                    "validate_header_against_parent",
+                    consensus.validate_header_against_parent(&sealed_header, &genesis_sealed),
+                ),
+                (
+                    "validate_body_against_header",
+                    consensus.validate_body_against_header(block.body(), &sealed_header),
+                ),
+                (
+                    "validate_block_pre_execution",
+                    consensus.validate_block_pre_execution(block.sealed_block()),
+                ),
+            ] {
+                match verdict {
+                    Err(error) if error.to_string().contains("profile 1 (B10)") => {}
+                    other => failures.push(format!("no slotNumber, {name}: {hook}: {other:?}")),
+                }
+            }
+            let verdict = engine.validate_block_with_state::<N42EngineTypes>(
+                BlockOrPayload::Block(reth_primitives_traits::SealedBlockWith::new(
+                    block.into_sealed_block(),
+                    None,
+                )),
+                TreeCtx::new(&mut state, &canonical),
+            );
+            match verdict {
+                Ok(_) => failures.push(format!("no slotNumber, {name}: the engine imports it")),
+                Err(refused) if !format!("{refused:?}").contains("profile 1 (B10)") => failures
+                    .push(format!(
+                        "no slotNumber, {name}: the engine refuses by another rule: {refused:?}"
+                    )),
+                Err(_) => {}
+            }
+            let verdict = engine.validate_block_with_state::<N42EngineTypes>(
+                BlockOrPayload::Payload(payload),
+                TreeCtx::new(&mut state, &canonical),
+            );
+            match verdict {
+                Ok(_) => failures.push(format!("no slotNumber, {name}: newPayload imports it")),
+                Err(refused) if !format!("{refused:?}").contains("profile 1 (B10)") => failures
+                    .push(format!(
+                        "no slotNumber, {name}: newPayload refuses by another rule: {refused:?}"
+                    )),
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    })?;
+    Ok(())
+}
