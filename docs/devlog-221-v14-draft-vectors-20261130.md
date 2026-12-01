@@ -59,3 +59,20 @@ The code is the same as in 1e35881: main 8bd829b only adds devlog-219 on top of 
 
 - [x] Vector tests, the Profile-2 refusal test, clippy
 - [ ] PR (owner's go)
+
+## Coordinator rulings on this review (n42-58, 2026-11-30)
+
+- (a) and (b): accepted.
+- c1: "Reject at gossip" for a failed embedded QC is a SHOULD in v1.4. The MUST is that a failed aggregate is never acted on: never adopted, voted on or used as a certificate. n42-26's accept-then-drop in the engine meets the MUST. Moving the BLS check into gossip validation is an n42-26 structural item on the v1.5 list. No change now.
+- c2: V14-2 activates with Profile 2, and n42-26 implements it when it builds Profile 2. Review note: n42-26's leader fills justify, prepare_qc and tx_root_hash once, when it builds the proposal (`protocol/proposal.rs`), and `h2_bridge` copies them unchanged. Nothing is mutated after signing, so binding them in the V2 preimage costs n42-26 nothing.
+- c3: legacy (non-P1) geneses are outside v1.4. They keep floor 0 from a fresh datadir. Approved direction: keep `N42_CONSENSUS_VOTE_FLOOR` and add `--consensus.vote-floor` as an alias. It is on the n42-26 v1.4 list.
+- rs is asked to add the bytes of the swapped-certificate and low-certificate V14-1 refusals to the vectors. Once they land, replace the flag checks here with byte checks.
+
+## v1.4 list (n42-26)
+
+- [ ] `--consensus.vote-floor` CLI alias for `N42_CONSENSUS_VOTE_FLOOR`
+- [ ] V14-1 view report (req/resp on the gov5 stack), after adoption
+- [ ] V14-3 failed-aggregate cache
+- [ ] Byte checks for the two V14-1 refusals when rs publishes them
+- [ ] Journal replay: skip non-canonical records at or below the committed height, at debug level (from mxv131)
+- v1.5: BLS check of embedded QCs in gossip validation (Reject at gossip)
