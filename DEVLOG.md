@@ -244,5 +244,6 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 - [devlog-223-v14-items-20261130](docs/devlog-223-v14-items-20261130.md) — v1.4 on n42-26: `--consensus.vote-floor` alias, strict QC/TC decode tests, journal replay skips off-chain records, V14-3 failed-aggregate cache in the engine's QC/TC checks.
 - [devlog-224-p1-env-allowlist-20261201](docs/devlog-224-p1-env-allowlist-20261201.md) — V14-4: a Profile-1 process accepts only allowlisted `N42_*`/`TWIG_*` names, in every `node` mode, every datadir command and `n42-init-snapshot`.
 - [devlog-225-parallel-import-state-gas-20261201](docs/devlog-225-parallel-import-state-gas-20261201.md) — parallel import inclusion check follows the stock executor on EIP-8037 chains (regular and state counters).
+- [devlog-228-p1-includability-final-20261201](docs/devlog-228-p1-includability-final-20261201.md) — final Profile-1 includability rule: draft check ids in the pre-vote check and the builder, binding stage (`tx_root`, `rewards_root`, `block_size`), shortcut removed, n42-rs vectors 74/74.
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
