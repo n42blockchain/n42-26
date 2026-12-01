@@ -103,3 +103,22 @@ the import or commit path applies the sum rule.
 1. A `Retry` verdict is never re-run, so the import-gated Round-1 vote can go out for a refused block.
    Ruled: fix on main.
 2. The held commit vote is not gated by `refused_blocks`. Ruled: no change for now.
+
+## 6. Delegated senders and in-block credits (pin = main)
+
+These three files are unchanged between the pin and main: `deferred_check.rs`, `el/deferred.rs` and
+`native_payload.rs`.
+
+**Delegated sender.** Both the follower check and the builder filter read the sender as
+`el::sender_state(account)`, taking `code_hash = account.bytecode_hash` (`el/deferred.rs:66-70`). The
+builder gets it through `basic_account` (`native_payload.rs:221-222`). A 7702-delegated EOA has the
+designator's hash there, so `check_sender_states` refuses it as "has code" (`deferred_check.rs`
+EIP-3607 branch), and so does `IncludabilityFilter::admit`. Test:
+`a_delegated_eoa_sender_is_refused_by_check_and_filter`.
+
+**Credits.** Value the block pays a sender before its first transaction counts toward that sender's
+balance in both the follower (`SenderPlan::credit`) and the filter. Value received after the sender's
+first transaction does not count. gov5 HEAD 641d5153 does the same in `internal/deferred_includable.go`
+(lines 107-112, 222-223 and 341-347), since 84ecf827 (2026-09-19). Test:
+`a_block_may_fund_a_fresh_sender_and_spend_from_it`, which covers fund-then-spend accepted, one wei
+short refused, and spend-then-fund refused, by both the follower and the filter.

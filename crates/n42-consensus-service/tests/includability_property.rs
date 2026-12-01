@@ -259,3 +259,98 @@ fn three_170m_transfers_fit_two_per_block() {
         read_funded
     ));
 }
+
+fn plain(from: Address, nonce: u64, to: Address, value: U256) -> PlanTx {
+    PlanTx {
+        sender: Ok(from),
+        nonce,
+        gas_limit: 21_000,
+        max_fee_per_gas: BASE_FEE as u128,
+        max_priority_fee_per_gas: Some(0),
+        to: Some(to),
+        value,
+        blob_hashes: 0,
+        input: Bytes::new(),
+        access_list: None,
+        authorizations: 0,
+    }
+}
+
+fn header480() -> PlanHeader {
+    PlanHeader {
+        number: 7,
+        gas_limit: 480_000_000,
+        base_fee: Some(BASE_FEE),
+    }
+}
+
+/// An EIP-7702-delegated EOA: its code is the designator 0xef0100 ‖ address,
+/// so its code hash is not the empty one. Both the follower's check and the
+/// builder's filter refuse it as a sender with code (EIP-3607 as gov5
+/// applies it), so no n42-26 block carries one.
+#[test]
+fn a_delegated_eoa_sender_is_refused_by_check_and_filter() {
+    let delegated = Address::with_last_byte(0xd7);
+    let mut designator = vec![0xef, 0x01, 0x00];
+    designator.extend_from_slice(Address::with_last_byte(0x77).as_slice());
+    let code_hash = alloy_primitives::keccak256(&designator);
+    let read = move |who: &Address| -> Result<Option<SenderState>, ()> {
+        Ok((*who == delegated).then_some(SenderState {
+            nonce: 0,
+            balance: U256::from(10u64).pow(U256::from(18)),
+            code_hash: Some(code_hash),
+        }))
+    };
+    let tx = plain(delegated, 0, sender(0), U256::from(1u64));
+    let plan =
+        deferred_tx_plan(header480(), IntrinsicRules::ALL, std::slice::from_ref(&tx)).unwrap();
+    let refusal = check_sender_states(7, &plan, read)
+        .unwrap_err()
+        .unwrap_err();
+    assert!(refusal.0.contains("has code"), "{refusal:?}");
+    let filter = IncludabilityFilter::new(header480(), IntrinsicRules::ALL);
+    let refusal = filter.admit(&tx, read).unwrap_err().unwrap_err();
+    assert!(refusal.0.contains("has code"), "{refusal:?}");
+}
+
+/// A funds a fresh account B, then B spends, in one block. Value received
+/// before a sender's first transaction counts toward its balance, in the
+/// follower's check (`SenderPlan::credit`) and in the builder's filter alike
+/// (gov5 `deferredTxPlan` `credit`, since 84ecf827). Value received after a
+/// sender's first transaction does not count.
+#[test]
+fn a_block_may_fund_a_fresh_sender_and_spend_from_it() {
+    let (a, b) = (Address::with_last_byte(0xa0), Address::with_last_byte(0xb0));
+    let fee = U256::from(21_000u64 * BASE_FEE);
+    let read = move |who: &Address| -> Result<Option<SenderState>, ()> {
+        Ok((*who == a).then_some(SenderState {
+            nonce: 0,
+            balance: U256::from(10u64).pow(U256::from(18)),
+            code_hash: None,
+        }))
+    };
+    let fund = plain(a, 0, b, fee + U256::from(5u64));
+    let spend = plain(b, 0, a, U256::from(5u64));
+    let block = [fund.clone(), spend.clone()];
+    assert!(passes_vote_check(header480(), &block, read));
+    let mut filter = IncludabilityFilter::new(header480(), IntrinsicRules::ALL);
+    let funded = filter.admit(&fund, read).unwrap();
+    filter.commit(funded);
+    assert!(filter.admit(&spend, read).is_ok());
+    // One wei short: refused by both.
+    let short = plain(b, 0, a, U256::from(6u64));
+    assert!(!passes_vote_check(
+        header480(),
+        &[fund.clone(), short.clone()],
+        read
+    ));
+    assert!(filter.admit(&short, read).is_err());
+    // Spend first, fund after: the parent balance alone (zero) applies.
+    assert!(!passes_vote_check(
+        header480(),
+        &[spend.clone(), fund.clone()],
+        read
+    ));
+    let filter = IncludabilityFilter::new(header480(), IntrinsicRules::ALL);
+    assert!(filter.admit(&spend, read).is_err());
+}
