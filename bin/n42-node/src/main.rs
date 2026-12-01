@@ -1882,6 +1882,20 @@ where
         .map_err(refuse)
 }
 
+/// V14-4: on a Profile-1 genesis, refuses an environment that sets any
+/// `N42_*` or `TWIG_*` name outside the allowlist. Runs for every command that
+/// may open a datadir, before it runs (`node` checks again when it installs
+/// the profile). A genesis without a profile is not checked.
+fn refuse_profile1_env_for(genesis: &alloy_genesis::Genesis) -> eyre::Result<()> {
+    let resolved = n42_chainspec::profile1::resolve_genesis_profile(genesis)
+        .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    if resolved.is_some() {
+        n42_chainspec::profile1::refuse_profile1_env()
+            .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    }
+    Ok(())
+}
+
 /// Resolves the genesis production profile (`config.n42Profile`, mixed
 /// production standard P2) and installs it for the whole process. On Profile 1
 /// a node refuses to start when the environment sets a consensus value the
@@ -2119,6 +2133,7 @@ fn main() {
     if initialises_or_starts
         && let Some(chain) = cli.command.chain_spec()
         && let Err(error) = refuse_pre_am39_profile1_start(&chain.genesis)
+            .and_then(|()| refuse_profile1_env_for(&chain.genesis))
     {
         eprintln!("Error: {error:?}");
         std::process::exit(1);

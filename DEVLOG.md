@@ -242,4 +242,6 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 - [devlog-222-cp1-fmt03-reader-20261130](docs/devlog-222-cp1-fmt03-reader-20261130.md) — CP1: streaming FMT_03_TOMBSTONE (`N42QMDB\x03`) reader into the split QMDB tree (four n42-rs vectors match; 140M synthetic slots in 42 s, +1.3 GiB); `n42-init-snapshot --bundle` verifies an `n42-cp1-bundle/1` (genesis-set Commit QC on P+1.., header chain, FMT_03 root = header(P+1).stateRoot, dump row by row, AM10) and writes a P1 datadir at P plus QMDB base, executed fields, native headers and `cp1-anchor.json` (q); P1 node starts its QMDB base from it.
 
 - [devlog-223-v14-items-20261130](docs/devlog-223-v14-items-20261130.md) — v1.4 on n42-26: `--consensus.vote-floor` alias, strict QC/TC decode tests, journal replay skips off-chain records, V14-3 failed-aggregate cache in the engine's QC/TC checks.
+- [devlog-224-p1-env-allowlist-20261201](docs/devlog-224-p1-env-allowlist-20261201.md) — V14-4: a Profile-1 process accepts only allowlisted `N42_*`/`TWIG_*` names, in every `node` mode, every datadir command and `n42-init-snapshot`.
+
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
