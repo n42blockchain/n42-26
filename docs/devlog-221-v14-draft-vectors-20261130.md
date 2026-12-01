@@ -115,3 +115,9 @@ Rulings in this head that land on n42-26:
 - round 3, item B: every mode abstains without a journal, so a fresh legacy datadir no longer votes at floor 0. This reverses the earlier ruling c3 above, so it was sent back to n42-58 to confirm.
 - `--consensus.vote-floor` as an alias of `N42_CONSENSUS_VOTE_FLOOR`.
 All three are v1.4 implementation items and wait for adoption and the owner's go.
+
+## Item B settled (n42-58)
+
+Ruling c3 stands. In v1.4, legacy (non-P1) geneses keep their current behaviour: a fresh datadir votes at floor 0. n42-26 does not implement abstain-without-journal for legacy. Making legacy safe the same way (abstain, or W0 + 2) is on the v1.5 list for the owner, because it changes running legacy chains. rs will fix item B in the draft. The schema-1 re-check (24774b6) is accepted.
+
+Updated n42-26 v1.4 list: the `--consensus.vote-floor` alias; V14-1 (floor W0 + 2 always, on Profile 1); the V14-3 cache; skipping non-canonical journal records. v1.5: the gossip-time BLS check; legacy abstain or W0 + 2 (owner).
