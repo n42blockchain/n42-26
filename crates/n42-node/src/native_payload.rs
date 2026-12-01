@@ -193,7 +193,16 @@ where
     let withdrawals_rlp_length = attributes
         .withdrawals
         .as_ref()
-        .map(|withdrawals| withdrawals.length())
+        .map(|withdrawals| {
+            // On Profile 1 the wire block carries them as gov5 rewards (wei
+            // amounts, no indexes), which `maxBlockBytes` bounds (B15).
+            let rewards = n42_consensus::gov5_withdrawals_to_rewards(withdrawals);
+            let wire = n42_network::profile1_block_wire_length(0, &[], &rewards)
+                - n42_network::profile1_block_wire_length(0, &[], &[]);
+            withdrawals
+                .length()
+                .max(if profile1_chain { wire } else { 0 })
+        })
         .unwrap_or(0);
 
     // Profile 1 (design 3.3): every proposed block must pass the deferred
@@ -285,7 +294,17 @@ where
 
         // convert tx to a signed transaction
         let tx = pool_tx.to_consensus();
-        let tx_rlp_len = tx.inner().length();
+        // As the wire block carries it: an RLP string of the 2718 envelope
+        // (a legacy transaction's list included).
+        let tx_rlp_len = {
+            let payload_length = alloy_eips::eip2718::Encodable2718::encode_2718_len(tx.inner());
+            alloy_rlp::Header {
+                list: false,
+                payload_length,
+            }
+            .length()
+                + payload_length
+        };
         let estimated_block_size_with_tx =
             block_transactions_rlp_length + tx_rlp_len + withdrawals_rlp_length + header_allowance;
 
@@ -542,8 +561,8 @@ where
     })
 }
 
-/// The outer block list, the transaction list and the empty ommers list
-/// headers, at their largest.
+/// The outer block list and the transaction list headers at their largest,
+/// and the empty verifier (wire) or ommers (import) list.
 const BLOCK_LIST_HEADERS_RLP_LENGTH: usize = 2 * 9 + 1;
 
 /// The largest RLP encoding of a Profile-1 header: all 24 elements at their

@@ -16,6 +16,9 @@
 //! - `verdict_does_not_depend_on_arrival_order`: the same blocks checked
 //!   before and after the block's own result is filed.
 //! - `binding_*`: `tx_root` and `rewards_root`.
+//! - `r3_vectors_through_the_vote_path`: n42-rs's round-3.1 vectors (169,
+//!   stage H included) along the follower's vote path: the wire decode, the
+//!   header gate's form and link checks and `DeferredChecker::check`.
 //! - `builder_*`: the leader's builder on the shapes; its block passes the
 //!   check and imports (builder = check).
 //!
@@ -1419,9 +1422,11 @@ fn binding_tx_root_and_rewards_root() {
         payload_without_rewards: true,
         ..Default::default()
     });
+    // The header commits to the paid rewards, the body pays none: the body
+    // is the side that is wrong (`rewards_body`).
     assert_eq!(
         refused(&no_rewards),
-        Some(CheckId::RewardsRoot),
+        Some(CheckId::RewardsBody),
         "{no_rewards:?}"
     );
     // The binding comes before the per-transaction rule.
@@ -1700,4 +1705,350 @@ async fn altsig_0x50_is_tx_type_in_the_check_and_the_builder() {
         .map(|tx| *tx.hash())
         .collect();
     assert_eq!(hashes, vec![*control.hash()]);
+}
+
+// ------------------------------------------------------------ vectors, r3
+
+const VECTORS_R3_SHA256: &str = "d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac";
+
+fn vector_file_r3() -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../n42-consensus-service/testdata/p1_includability/p1_includability_vectors_r3.json",
+    );
+    let raw = std::fs::read(path).expect("the r3 vector file");
+    assert_eq!(
+        alloy_primitives::hex::encode(sha2::Sha256::digest(&raw)),
+        VECTORS_R3_SHA256
+    );
+    serde_json::from_slice(&raw).expect("json")
+}
+
+fn hex_bytes(value: &Value) -> Bytes {
+    value.as_str().expect("hex").parse().expect("bytes")
+}
+
+fn hex_b256(value: &Value) -> B256 {
+    value.as_str().expect("hex").parse().expect("b256")
+}
+
+/// The body's transactions: the raw list, or the expansion of its
+/// `transactionTemplate` (transaction `i` is the EIP-1559 transaction of the
+/// template's fields with nonce `nonceStart + i`, signed by `keys[from]`
+/// with RFC 6979 ECDSA), checked against the template's `first` and `last`.
+fn r3_transactions(file: &Value, vector: &Value) -> Vec<Bytes> {
+    let body = &vector["body"];
+    if let Some(raw) = body["transactions"].as_array() {
+        return raw.iter().map(hex_bytes).collect();
+    }
+    let template = &body["transactionTemplate"];
+    assert_eq!(template["type"], "0x2", "an EIP-1559 template");
+    assert_eq!(template["accessList"], Value::Array(Vec::new()));
+    let secret = hex_b256(&file["keys"][template["from"].as_str().expect("from")]["secret"]);
+    let quantity = |field: &str| -> U256 {
+        match template[field].as_u64() {
+            Some(number) => U256::from(number),
+            None => template[field]
+                .as_str()
+                .expect("hex")
+                .parse()
+                .expect("u256"),
+        }
+    };
+    let count: usize = quantity("count").to();
+    let nonce_start: u64 = quantity("nonceStart").to();
+    let transactions: Vec<Bytes> = (0..count)
+        .map(|i| {
+            let tx = TxEip1559 {
+                chain_id: quantity("chainId").to(),
+                nonce: nonce_start + i as u64,
+                gas_limit: quantity("gas").to(),
+                max_fee_per_gas: quantity("maxFeePerGas").to(),
+                max_priority_fee_per_gas: quantity("maxPriorityFeePerGas").to(),
+                to: TxKind::Call(template["to"].as_str().expect("to").parse().expect("to")),
+                value: quantity("value"),
+                access_list: Default::default(),
+                input: hex_bytes(&template["input"]),
+            };
+            use alloy_consensus::SignableTransaction as _;
+            let signature = sign_message(secret, tx.signature_hash()).expect("sign");
+            alloy_consensus::TxEnvelope::from(tx.into_signed(signature))
+                .encoded_2718()
+                .into()
+        })
+        .collect();
+    assert_eq!(transactions.first(), Some(&hex_bytes(&template["first"])));
+    assert_eq!(transactions.last(), Some(&hex_bytes(&template["last"])));
+    transactions
+}
+
+/// The wire block of an r3 vector: `[header, transactions, verifiers,
+/// rewards]` with the verifiers as the raw RLP items they are, and
+/// `zkproof` as a fifth element when it is not null (`"0x"` is the
+/// explicit empty encoding).
+fn r3_wire_block(vector: &Value, transactions: &[Bytes]) -> Vec<u8> {
+    use alloy_rlp::{Encodable as _, Header as RlpHeader};
+    let list = |items: &[Vec<u8>]| {
+        let payload: Vec<u8> = items.concat();
+        let mut out = Vec::new();
+        RlpHeader {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&payload);
+        out
+    };
+    let string = |bytes: &Bytes| {
+        let mut out = Vec::new();
+        bytes.encode(&mut out);
+        out
+    };
+    let body = &vector["body"];
+    let transactions: Vec<Vec<u8>> = transactions.iter().map(string).collect();
+    let verifiers: Vec<Vec<u8>> = body["verifiers"]
+        .as_array()
+        .expect("verifiers")
+        .iter()
+        .map(|item| hex_bytes(item).to_vec())
+        .collect();
+    let rewards: Vec<Vec<u8>> = body["rewards"]
+        .as_array()
+        .expect("rewards")
+        .iter()
+        .map(|reward| {
+            let address: Address = reward["address"]
+                .as_str()
+                .expect("address")
+                .parse()
+                .expect("address");
+            let amount: U256 = reward["amount"]
+                .as_str()
+                .expect("amount")
+                .parse()
+                .expect("amount");
+            let mut a = Vec::new();
+            address.encode(&mut a);
+            let mut b = Vec::new();
+            amount.encode(&mut b);
+            list(&[a, b])
+        })
+        .collect();
+    let mut items = vec![
+        hex_bytes(&vector["header"]["rlp"]).to_vec(),
+        list(&transactions),
+        list(&verifiers),
+        list(&rewards),
+    ];
+    if !body["zkproof"].is_null() {
+        items.push(string(&hex_bytes(&body["zkproof"])));
+    }
+    list(&items)
+}
+
+/// The ids an r3 vector accepts: `None` for accept, the violated set
+/// otherwise.
+fn r3_expected(vector: &Value) -> Option<Vec<String>> {
+    match vector["expected"]["result"].as_str() {
+        Some("accept") => None,
+        _ => Some(match &vector["expected"]["check"] {
+            Value::String(id) => vec![id.clone()],
+            Value::Array(ids) => ids
+                .iter()
+                .map(|id| id.as_str().expect("id").to_string())
+                .collect(),
+            other => panic!("check {other}"),
+        }),
+    }
+}
+
+/// One r3 vector along the follower's vote path: the wire decode of the
+/// gossiped block (`decode_profile1_block_rlp`: the header layout, the body
+/// shape, the transactions, the transactions and rewards roots), the
+/// proposal's hash against the block's, the header gate's form and link
+/// checks (`check_profile1_header_link`, `check_profile1_header_form`,
+/// `check_profile1_gas_used`: the pieces `validate_profile1_header` runs
+/// before the vote), the Engine payload the orchestrator builds
+/// (`build_gov5_gossip_execution_data`) and `DeferredChecker::check`. The
+/// seal, the proposer and the QC are not checked (the vectors' seal is zero;
+/// the draft argues them outside the rule). Returns the refusal's id, or
+/// `Err` for an outcome that is neither Checked nor an identified refusal.
+fn r3_vote_path(chain: &Chain, file: &Value, vector: &Value) -> Result<Option<String>, String> {
+    use n42_consensus_service::profile1_header::{
+        Profile1ParentLink, Profile1SlotGrid, check_profile1_gas_used, check_profile1_header_form,
+        check_profile1_header_link,
+    };
+    let wire = r3_wire_block(vector, &r3_transactions(file, vector));
+    let block = match n42_network::decode_profile1_block_rlp(&wire) {
+        Ok(block) => block,
+        Err(error) => {
+            return error
+                .check_id()
+                .map(|id| Some(id.to_string()))
+                .ok_or_else(|| format!("wire decode: {error}"));
+        }
+    };
+    let voted = hex_b256(&vector["votedBlockHash"]);
+    if voted != block.block_hash {
+        return Ok(Some(CheckId::PayloadHeader.as_str().to_string()));
+    }
+    let header = Profile1Header {
+        header: block.header.clone(),
+        mobile_registry_root: block.mobile_registry_root.expect("a Profile-1 header"),
+    };
+    let parent = &vector["parent"];
+    let link = Profile1ParentLink {
+        hash: hex_b256(&parent["hash"]),
+        number: parent["number"].as_u64().expect("number"),
+        timestamp: parent["timestamp"].as_u64().expect("timestamp"),
+        gas_limit: parent["gasLimit"].as_u64().expect("gasLimit"),
+        gas_used: parent["gasUsed"].as_u64().expect("gasUsed"),
+        base_fee: parent["baseFeePerGas"].as_u64(),
+    };
+    let grid = Profile1SlotGrid::new(
+        file["chain"]["genesisTimestamp"].as_u64().expect("G"),
+        file["chain"]["blockIntervalMs"].as_u64().expect("I"),
+    );
+    let gate = check_profile1_header_link(&header, &link, grid)
+        .and_then(|()| check_profile1_header_form(&header, GAS_LIMIT))
+        .and_then(|()| check_profile1_gas_used(&header, &link));
+    if let Err(error) = gate {
+        return error
+            .check_id()
+            .map(|id| Some(id.as_str().to_string()))
+            .ok_or_else(|| format!("header gate: {error}"));
+    }
+    let payload =
+        match n42_consensus_service::replay_import::build_gov5_gossip_execution_data(&block) {
+            Ok(payload) => payload,
+            Err(n42_consensus_service::ReplayImportPlanError::RewardsRoot(..)) => {
+                return Ok(Some(CheckId::RewardsRoot.as_str().to_string()));
+            }
+            Err(error) => return Err(format!("payload: {error}")),
+        };
+
+    // The parent this node executed, and its post-state.
+    let executed = &parent["executed"];
+    let _ = n42_consensus::remember_executed_fields(
+        link.hash,
+        ExecutedFields {
+            state_root: hex_b256(&executed["stateRoot"]),
+            receipts_root: hex_b256(&executed["receiptsRoot"]),
+            logs_bloom: executed["logsBloom"]
+                .as_str()
+                .expect("bloom")
+                .parse()
+                .expect("bloom"),
+            gas_used: executed["gasUsed"].as_u64().expect("gasUsed"),
+            requests_hash: hex_b256(&executed["requestsHash"]),
+        },
+    );
+    let model: Model = vector["parentState"]
+        .as_object()
+        .expect("state")
+        .iter()
+        .map(|(address, account)| {
+            let u = |field: &str| -> U256 {
+                account[field].as_str().expect("hex").parse().expect("u256")
+            };
+            let code = hex_bytes(&account["code"]);
+            (
+                address.parse().expect("address"),
+                Acct {
+                    nonce: u("nonce").to(),
+                    balance: u("balance"),
+                    code: (!code.is_empty()).then_some(code),
+                    storage: Default::default(),
+                },
+            )
+        })
+        .collect();
+    let parent_header = SealedHeader::new(
+        Header {
+            number: link.number,
+            timestamp: link.timestamp,
+            gas_limit: link.gas_limit,
+            ..Default::default()
+        },
+        link.hash,
+    );
+    let state = provider(chain, &model, &parent_header);
+    let committee_link = hex_b256(&parent["committeeLink"]);
+    let parent_hash = link.hash;
+    let checker = DeferredChecker::new(chain.spec.clone(), move |hash| {
+        state.state_by_block_hash(hash).ok()
+    })
+    .with_committee_link(move |_, parent| {
+        if parent == parent_hash {
+            Ok(Some(committee_link))
+        } else {
+            Err(format!("no committee link for parent {parent}"))
+        }
+    })
+    .with_max_block_bytes(vector["maxBlockBytes"].as_u64().expect("maxBlockBytes"));
+    assert_eq!(
+        n42_consensus::remember_gov5_native_header(&hex_bytes(&vector["header"]["rlp"])),
+        block.block_hash
+    );
+    let check = checker.check(&payload);
+    match &check {
+        DeferredCheck::Checked => Ok(None),
+        DeferredCheck::Refused(_) => check
+            .check_id()
+            .map(|id| Some(id.as_str().to_string()))
+            .ok_or_else(|| format!("{check:?}")),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+/// n42-rs's round-3.1 vectors (169, stage H included) along the vote path:
+/// the outcome binds, and a refusal's id must be in the vector's set.
+#[test]
+fn r3_vectors_through_the_vote_path() {
+    let chain = chain();
+    let file = vector_file_r3();
+    assert_eq!(file["schema"], "n42-p1-includability-vectors-3");
+    assert_eq!(
+        file["chain"]["chainId"].as_u64(),
+        Some(chain.spec.chain.id())
+    );
+    assert_eq!(file["chain"]["gasLimit"].as_u64(), Some(GAS_LIMIT));
+    assert_eq!(
+        file["chain"]["devBlockReward"].as_str().map(str::to_string),
+        Some(chain.config.dev_block_reward.to_string())
+    );
+    let vectors = file["vectors"].as_array().expect("vectors");
+    assert_eq!(vectors.len(), 169);
+    let (mut passed, mut mismatches) = (0, Vec::new());
+    for vector in vectors {
+        let name = vector["name"].as_str().expect("name");
+        let want = r3_expected(vector);
+        let got = r3_vote_path(&chain, &file, vector);
+        let agrees = match (&want, &got) {
+            (None, Ok(None)) => true,
+            (Some(set), Ok(Some(id))) => set.contains(id),
+            _ => false,
+        };
+        if agrees {
+            passed += 1;
+        } else {
+            mismatches.push(name);
+            println!("MISMATCH {name}: vector {want:?}, vote path {got:?}");
+        }
+    }
+    println!("r3 vote path: {passed} of {} vectors agree", vectors.len());
+    // Known, asserted exactly: a body whose rewards differ from the paid
+    // ones under a header that commits to the paid ones. The outcome agrees
+    // (refused), but the wire decode refuses it first, comparing the body's
+    // rewards root with the header's without the paid list, and names it
+    // `rewards_root`; the draft's id is `rewards_body`. The
+    // `DeferredChecker`'s own `check_rewards` names the side (n42-rs's import
+    // has the same limitation, its draft section 16).
+    assert_eq!(
+        mismatches,
+        [
+            "refuse_rewards_body_amount",
+            "refuse_rewards_body_dropped",
+            "refuse_rewards_body_added",
+        ]
+    );
 }

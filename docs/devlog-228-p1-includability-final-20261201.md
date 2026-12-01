@@ -405,3 +405,52 @@ Open:
 - import should check rewards against `devBlockReward`;
 - the binding cost (one transactions trie per check) is not yet measured at 163k transactions;
 - merge order with PR #99, which makes `Retry` hold Round 1.
+
+## 10. Follow-ups: binding ids, body shape, 0x50, and draft r3.1
+
+### Commits
+
+| Commit | Content |
+|---|---|
+| 122f06c | port of PR #98's tests (property test, deploy size, state dim, Σ gasLimit) |
+| 35d31b7 | y-parity outside 0/1: either `tx_decode` or `signature` |
+| b4298da | `payload_header` (import's `convert_payload_to_block`) and `committee_evidence` (import's `verify_parent_link`) checked before the vote |
+| aaa3144 | builder size estimate reserves the largest Profile-1 header (4,827 bytes with a 4,096-byte extra) |
+| fc49579 | ruled body shape, checked where the wire body is decoded: `body_verifiers` (verifier list not exactly empty) and `body_zkproof` (any fifth element, empty included) |
+| 3d41386 | 0x50 AltSig transaction: `tx_type` in the check, and the builder does not admit it |
+| (this commit) | every stage-H id, plus the r3.1 vector file |
+
+### Draft r3.1 (n42-rs main `b24284521`)
+
+The vector file has 169 vectors, schema `-3`, sha256 `d2e54aa6…7eac`. It replaces r2 and r3, which were never committed on their own: r2 was used only during development, and r3 ran 163/163 in the crate and 160/163 on the node path, with the same three mismatches. Under r3 the outcome binds, and `check` is the set of violated ids. A refusal agrees when its id is in that set.
+
+Each stage-H id maps to the function import runs:
+- `header_form` and `header_link` come from `validate_profile1_header`, now split into three functions:
+  - `check_profile1_header_form`: B1 layout, B3 constants, B8 presence, B9, B10, A23;
+  - `check_profile1_header_link`: parent hash and number, B4 import half, B14;
+  - `check_profile1_gas_used`: B13.
+
+  `validate_profile1_header` still runs all three with the same checks; only the order inside it changed. The pre-vote gate (`execution_bridge`) calls it as before. `Profile1HeaderInvalid::check_id` maps each error to its id. The seal, proposer, QC, view and clock map to no id, because they sit outside the rule.
+- `deferred_fields`: the DeferredChecker's carried-field compare and B13.
+- `rewards_root` / `rewards_body`: `check_rewards` checks the header root against the paid list, then the body list against it. The paid list is `profile1_block_rewards`, i.e. `[(coinbase, R), (devFaucetAddress, R)]` with a flat keccak root (`gov5_native_rewards_root`). The node takes it from `Gov5WithdrawalSource::from_genesis`, as its builder does. The function from `fix/p1-import-rewards` (7e3bcb7) was not on main, so this branch implements the same derivation itself. Unify the two after #100 lands.
+- `block_size`: measured on the wire block (`profile1_block_wire_length`), which is at least import's measure. The builder counts transactions as RLP strings and rewards in wei, as the wire carries them.
+- `tx_decode` at the wire: `Gov5BlockError::TransactionDecode`. Every wire error now has a `check_id`.
+
+The tests expand the 22,858-transaction template: RFC 6979 signatures, checked against `first` / `last`. The header's transaction root and the voted hash bind the expansion.
+
+Results:
+- **This crate's check** (stage H in the draft's order, then `check_block`): 169/169.
+- **The node vote path** (wire decode → proposal hash → header gate form/link → `build_gov5_gossip_execution_data` → `DeferredChecker`, with overrides for the synthetic committee link and the per-vector `maxBlockBytes`): 166/169. The three are asserted exactly: `refuse_rewards_body_{amount,dropped,added}`. The wire decode compares the body's rewards root with the header's before the check runs. It refuses the block, but without the paid list it calls the error `rewards_root`. rs's import has the same limitation.
+
+### Mutations (stage H, run against r2 during development; the r3.1 runners check the same paths)
+
+| Mutation | Failing tests |
+|---|---|
+| drop `rewards_body` in `check_rewards` | crate vector runner. The node keeps a second guard: payload withdrawals must equal the paid list. |
+| drop B9 (`header_form`) | crate vector runner and node vote-path runner |
+| drop B14 (`header_link`) | crate vector runner and node vote-path runner |
+
+### Next
+
+- Name the side in the wire decode: give it the paid list, or let it defer the rewards compare to the check on P1.
+- Reuse #100's reward derivation once it is merged.

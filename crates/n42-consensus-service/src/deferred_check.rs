@@ -73,32 +73,46 @@ pub const EXECUTION_GAS_CAP: u64 = 1 << 24;
 /// 0x50 alternative-signature transaction.
 pub const PROFILE1_TX_TYPES: [u8; 4] = [0, 1, 2, 4];
 
-/// The draft's check ids, in its evaluation order (section 3.3), after the
-/// header/body binding ids.
+/// The draft's check ids (n42-rs `docs/P1_INCLUDABILITY_DRAFT.md`, round 2),
+/// in its recommended order (section 3.3): stage H, the header and its
+/// binding to the body, then the per-transaction stages. The outcome binds;
+/// the order is informative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CheckId {
+    /// The block's wire RLP `[header, transactions, verifiers, rewards]`
+    /// exceeds `hotstuff.maxBlockBytes` (B15, AM2).
+    BlockSize,
+    /// The header import rebuilds from the payload (every field, with the
+    /// body's rewards root, `slotNumber` and the admitted registry root), or
+    /// the header the proposal carries, does not hash to the voted block
+    /// hash.
+    PayloadHeader,
+    /// The header alone breaks a Profile-1 rule (B1, B3, B5/B6/B8 presence,
+    /// B9-B12, A23).
+    HeaderForm,
+    /// The header does not link to its parent (parentHash, number, B4, B14).
+    HeaderLink,
+    /// The header's `parentBeaconBlockRoot` is not the parent's committee
+    /// evidence root (gov5's committee-evidence link, B5).
+    CommitteeEvidence,
+    /// A carried field (stateRoot, receiptsRoot, logsBloom, gasUsed,
+    /// requestsHash) is not this node's execution of the parent, or gasUsed
+    /// exceeds the parent's gasLimit (B13).
+    DeferredFields,
     /// The header's transactions root does not commit to the payload's
     /// transactions.
     TxRoot,
-    /// The header's withdrawals root is not this node's rewards for the
-    /// block.
+    /// The header's withdrawals root is not the rewards commitment of the
+    /// rewards the block pays (B6).
     RewardsRoot,
-    /// The header import rebuilds from every payload field (with the
-    /// body's rewards root, `slotNumber` and the admitted registry root)
-    /// does not hash to the voted block hash.
-    PayloadHeader,
-    /// The header's `parentBeaconBlockRoot` is not the parent's committee
-    /// evidence root (gov5's committee-evidence link, checked by import).
-    CommitteeEvidence,
+    /// The body's rewards are not exactly the rewards the block pays.
+    RewardsBody,
     /// A Profile-1 body whose verifier list is not empty (checked where the
     /// wire body is decoded, `n42_network::decode_profile1_block_rlp`).
     BodyVerifiers,
     /// A Profile-1 body with a fifth element, an empty one included
     /// (checked where the wire body is decoded).
     BodyZkproof,
-    /// The block import builds from the payload exceeds
-    /// `hotstuff.maxBlockBytes` (AM2, the Profile-1 form of EIP-7934).
-    BlockSize,
     /// Not exactly one EIP-2718 envelope of a known type.
     TxDecode,
     /// A type other than 0, 1, 2 or 4.
@@ -137,14 +151,18 @@ pub enum CheckId {
 
 impl CheckId {
     /// Every id, in evaluation order.
-    pub const ORDER: [Self; 24] = [
+    pub const ORDER: [Self; 28] = [
+        Self::BlockSize,
+        Self::PayloadHeader,
+        Self::HeaderForm,
+        Self::HeaderLink,
+        Self::CommitteeEvidence,
+        Self::DeferredFields,
         Self::TxRoot,
         Self::RewardsRoot,
-        Self::PayloadHeader,
-        Self::CommitteeEvidence,
+        Self::RewardsBody,
         Self::BodyVerifiers,
         Self::BodyZkproof,
-        Self::BlockSize,
         Self::TxDecode,
         Self::TxType,
         Self::ChainId,
@@ -167,13 +185,17 @@ impl CheckId {
     /// The draft's id.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::BlockSize => "block_size",
+            Self::PayloadHeader => "payload_header",
+            Self::HeaderForm => "header_form",
+            Self::HeaderLink => "header_link",
+            Self::CommitteeEvidence => "committee_evidence",
+            Self::DeferredFields => "deferred_fields",
             Self::TxRoot => "tx_root",
             Self::RewardsRoot => "rewards_root",
-            Self::PayloadHeader => "payload_header",
-            Self::CommitteeEvidence => "committee_evidence",
+            Self::RewardsBody => "rewards_body",
             Self::BodyVerifiers => "body_verifiers",
             Self::BodyZkproof => "body_zkproof",
-            Self::BlockSize => "block_size",
             Self::TxDecode => "tx_decode",
             Self::TxType => "tx_type",
             Self::ChainId => "chain_id",
@@ -625,6 +647,61 @@ fn check_alone(header: &PlanHeader, index: usize, from: Address, tx: &PlanTx) ->
     Ok(())
 }
 
+/// The rewards a Profile-1 block pays (the draft's derivation, gov5's
+/// `Finalize`): none when `reward` is zero; otherwise `(coinbase, reward)`,
+/// followed by `(faucet, reward)` when the faucet is set and non-zero. The
+/// node's builder and check derive the same list from the genesis
+/// (`n42_node::sinks::Gov5WithdrawalSource`).
+pub fn profile1_block_rewards(
+    coinbase: Address,
+    reward: U256,
+    faucet: Address,
+) -> Vec<n42_consensus::Gov5Reward> {
+    let mut rewards = Vec::new();
+    if !reward.is_zero() {
+        rewards.push(n42_consensus::Gov5Reward { address: coinbase, amount: reward });
+        if !faucet.is_zero() {
+            rewards.push(n42_consensus::Gov5Reward { address: faucet, amount: reward });
+        }
+    }
+    rewards
+}
+
+/// `rewards_root`, then `rewards_body`: the header's withdrawals root is the
+/// rewards commitment of `paid` (B6: `keccak256` of the concatenated
+/// `rlp([address, amount])`, one spelling), and the body's rewards are
+/// exactly `paid`, in order.
+pub fn check_rewards(
+    number: u64,
+    header_root: Option<B256>,
+    body: &[n42_consensus::Gov5Reward],
+    paid: &[n42_consensus::Gov5Reward],
+) -> Result<(), Refusal> {
+    let paid_root = n42_consensus::gov5_native_rewards_root(paid);
+    if header_root != Some(paid_root) {
+        return Err(Refusal::new(
+            CheckId::RewardsRoot,
+            None,
+            format!(
+                "block {number}: withdrawals root {header_root:?}, the rewards the block pays commit to {paid_root}"
+            ),
+        ));
+    }
+    if body != paid {
+        return Err(Refusal::new(
+            CheckId::RewardsBody,
+            None,
+            format!(
+                "block {number}: the body pays {} rewards (root {}), not the block's {}",
+                body.len(),
+                n42_consensus::gov5_native_rewards_root(body),
+                paid.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The block's stateless stages (0 to 3) in the draft's order.
 pub fn deferred_tx_plan(header: PlanHeader, txs: &[BlockTx]) -> Result<Plan, Refusal> {
     let number = header.number;
@@ -1001,14 +1078,14 @@ mod tests {
             "intrinsic_gas", "floor_gas", "execution_gas_cap", "block_gas", "authority_is_sender",
             "sender_code", "nonce", "balance",
         ];
-        let ours: Vec<&str> = CheckId::ORDER[7..].iter().map(|id| id.as_str()).collect();
+        let ours: Vec<&str> = CheckId::ORDER[11..].iter().map(|id| id.as_str()).collect();
         assert_eq!(ours, draft);
         for id in CheckId::ORDER {
             assert_eq!(CheckId::from_id(id.as_str()), Some(id));
             let refused = DeferredCheck::Refused(Refusal::new(id, None, "x").to_string());
             assert_eq!(refused.check_id(), Some(id));
         }
-        assert_eq!(DeferredCheck::Refused("carried state_root: no".into()).check_id(), None);
+        assert_eq!(DeferredCheck::Refused("state_root: no".into()).check_id(), None);
     }
 
     /// No credit: a sender paid earlier in the block is judged on its parent

@@ -104,7 +104,16 @@ pub struct DeferredChecker {
     /// (`committee_evidence`): the process-wide pool of the genesis,
     /// derived on first use.
     committee_pool: Arc<std::sync::OnceLock<CommitteePool>>,
+    /// Replaces the committee pool as the source of the parent's link
+    /// (`committee_evidence`), for a test whose parent is not a real block.
+    committee_link: Option<Arc<CommitteeLink>>,
+    /// Replaces the installed `hotstuff.maxBlockBytes` (`block_size`).
+    max_block_bytes: Option<u64>,
 }
+
+/// The committee link a child of `(number - 1, parent)` must carry as its
+/// `parentBeaconBlockRoot`; `None` for none (a child of genesis).
+type CommitteeLink = dyn Fn(u64, B256) -> Result<Option<B256>, String> + Send + Sync;
 
 /// Where a deferred check spent its time, in milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -171,7 +180,27 @@ impl DeferredChecker {
             open: Arc::new(open),
             senders: None,
             committee_pool: Arc::default(),
+            committee_link: None,
+            max_block_bytes: None,
         }
+    }
+
+    /// Takes the parent's committee link from `link` (child number, parent
+    /// hash) instead of the genesis's committee pool: for a test whose
+    /// parent is synthetic (n42-rs's vectors fix it by label).
+    pub fn with_committee_link(
+        mut self,
+        link: impl Fn(u64, B256) -> Result<Option<B256>, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.committee_link = Some(Arc::new(link));
+        self
+    }
+
+    /// Bounds blocks by `max_block_bytes` instead of the installed
+    /// `hotstuff.maxBlockBytes`.
+    pub fn with_max_block_bytes(mut self, max_block_bytes: u64) -> Self {
+        self.max_block_bytes = Some(max_block_bytes);
+        self
     }
 
     /// The committee pool import's consensus uses: the same process-wide
@@ -242,7 +271,11 @@ impl DeferredChecker {
         };
         metrics::counter!("n42_deferred_check_total", "outcome" => outcome).increment(1);
         if let DeferredCheck::Refused(reason) = &result {
-            let kind = if reason.starts_with("carried") { "deferred_result" } else { "includability" };
+            let kind = if CheckId::of_reason(reason) == Some(CheckId::DeferredFields) {
+                "deferred_result"
+            } else {
+                "includability"
+            };
             metrics::counter!("n42_blocks_refused_total", "reason" => kind).increment(1);
             tracing::warn!(target: "n42::profile1", %hash, %reason, "deferred check REFUSED the proposal");
         }
@@ -290,9 +323,14 @@ impl DeferredChecker {
         if let Some(field) = n42_consensus::ExecutedFields::carried_by(&header.header)
             .first_difference(&expected)
         {
-            return DeferredCheck::Refused(format!(
-                "carried {field} is not this node's result for parent {parent}"
-            ));
+            return DeferredCheck::Refused(
+                Refusal::new(
+                    CheckId::DeferredFields,
+                    None,
+                    format!("carried {field} is not this node's result for parent {parent}"),
+                )
+                .to_string(),
+            );
         }
 
         timings.carried_ms = elapsed_ms(started);
@@ -302,7 +340,7 @@ impl DeferredChecker {
         // The header/body binding, before the per-transaction rule: the body
         // checked is the one the voted hash commits to, and so are the
         // rewards.
-        if let Err(verdict) = self.check_binding(&header.header, payload) {
+        if let Err(verdict) = self.check_binding(&header, payload) {
             return verdict;
         }
         // The rules model Profile 1's fork set (every fork and Amsterdam's
@@ -413,7 +451,7 @@ impl DeferredChecker {
     /// `hotstuff.maxBlockBytes`, AM2, as the import measures it).
     pub(crate) fn check_binding(
         &self,
-        header: &alloy_consensus::Header,
+        header: &n42_chainspec::profile1::Profile1Header,
         payload: &ExecutionData,
     ) -> Result<(), DeferredCheck> {
         self.check_binding_ids(header, payload)
@@ -425,9 +463,10 @@ impl DeferredChecker {
     /// [`Self::check_binding`]: `Err(Err(reason))` when it cannot decide.
     fn check_binding_ids(
         &self,
-        header: &alloy_consensus::Header,
+        native: &n42_chainspec::profile1::Profile1Header,
         payload: &ExecutionData,
     ) -> Result<(), Result<Refusal, String>> {
+        let header = &native.header;
         let refuse = |id, message: String| Err(Ok(Refusal::new(id, None, message)));
         use crate::sinks::WithdrawalSource as _;
         let number = header.number;
@@ -445,27 +484,31 @@ impl DeferredChecker {
                 ),
             );
         }
-        let expected = n42_consensus::gov5_withdrawals_to_rewards(
-            &crate::sinks::Gov5WithdrawalSource::from_genesis(
-                self.chain_spec.genesis(),
-                header.beneficiary,
-            )
-            .map_err(|error| {
-                Ok(Refusal::new(CheckId::RewardsRoot, None, format!("no rewards rule: {error}")))
-            })?
-            .withdrawals_for_block(number),
-        );
-        let expected = n42_consensus::gov5_native_rewards_root(&expected);
-        let carried = n42_consensus::gov5_native_rewards_root(&n42_consensus::gov5_withdrawals_to_rewards(
-            payload.payload.withdrawals().map_or(&[][..], Vec::as_slice),
-        ));
-        if header.withdrawals_root != Some(expected) || carried != expected {
+        // rewards_root, rewards_body: the rewards the block pays (this
+        // node's derivation for the header's coinbase, the builder's own),
+        // against the header's commitment and the payload's withdrawals.
+        let paid = crate::sinks::Gov5WithdrawalSource::from_genesis(
+            self.chain_spec.genesis(),
+            header.beneficiary,
+        )
+        .map_err(|error| {
+            Ok(Refusal::new(CheckId::RewardsRoot, None, format!("no rewards rule: {error}")))
+        })?
+        .withdrawals_for_block(number);
+        let body = payload.payload.withdrawals().map_or(&[][..], Vec::as_slice);
+        n42_consensus_service::deferred_check::check_rewards(
+            number,
+            header.withdrawals_root,
+            &n42_consensus::gov5_withdrawals_to_rewards(body),
+            &n42_consensus::gov5_withdrawals_to_rewards(&paid),
+        )
+        .map_err(Ok)?;
+        // Withdrawals carry an index and a validator index a reward has not:
+        // the payload's are exactly the ones the paid rewards make.
+        if body != paid.as_slice() {
             return refuse(
-                CheckId::RewardsRoot,
-                format!(
-                    "block {number}: withdrawals root {:?}, the payload's rewards {carried}, this node's rewards {expected}",
-                    header.withdrawals_root
-                ),
+                CheckId::RewardsBody,
+                format!("block {number}: the payload's withdrawals are not the paid rewards'"),
             );
         }
         // payload_header: import's own conversion (`N42EngineValidator::
@@ -502,47 +545,69 @@ impl DeferredChecker {
         // committee_evidence: the link import verifies
         // (`N42Consensus::validate_header_against_parent`), with the same
         // pool and the parent's header fields import reads.
-        match self.committee_pool() {
-            Err(error) => return Err(Err(format!("committee pool: {error}"))),
-            Ok(None) => {}
-            Ok(Some(pool)) => {
-                let parent_number = number.saturating_sub(1);
-                let parent_receipts_root = if parent_number == 0 {
-                    self.chain_spec.genesis_header().receipts_root
-                } else {
-                    match n42_consensus::remembered_profile1_header(&header.parent_hash) {
-                        Some(parent) => parent.header.receipts_root,
-                        None => {
-                            return Err(Err(format!(
-                                "the header of parent {} is not admitted here",
-                                header.parent_hash
-                            )));
+        if let Some(link) = &self.committee_link {
+            let expected = link(number, header.parent_hash).map_err(Err)?;
+            if header.parent_beacon_block_root.unwrap_or_default() != expected.unwrap_or_default() {
+                return refuse(
+                    CheckId::CommitteeEvidence,
+                    format!(
+                        "block {number}: parentBeaconBlockRoot {:?}, the parent's link {expected:?}",
+                        header.parent_beacon_block_root
+                    ),
+                );
+            }
+        } else {
+            match self.committee_pool() {
+                Err(error) => return Err(Err(format!("committee pool: {error}"))),
+                Ok(None) => {}
+                Ok(Some(pool)) => {
+                    let parent_number = number.saturating_sub(1);
+                    let parent_receipts_root = if parent_number == 0 {
+                        self.chain_spec.genesis_header().receipts_root
+                    } else {
+                        match n42_consensus::remembered_profile1_header(&header.parent_hash) {
+                            Some(parent) => parent.header.receipts_root,
+                            None => {
+                                return Err(Err(format!(
+                                    "the header of parent {} is not admitted here",
+                                    header.parent_hash
+                                )));
+                            }
                         }
+                    };
+                    if let Err(error) = pool.verify_parent_link(
+                        number,
+                        header.parent_beacon_block_root,
+                        parent_number,
+                        &header.parent_hash,
+                        &parent_receipts_root,
+                    ) {
+                        return refuse(CheckId::CommitteeEvidence, format!("block {number}: {error}"));
                     }
-                };
-                if let Err(error) = pool.verify_parent_link(
-                    number,
-                    header.parent_beacon_block_root,
-                    parent_number,
-                    &header.parent_hash,
-                    &parent_receipts_root,
-                ) {
-                    return refuse(CheckId::CommitteeEvidence, format!("block {number}: {error}"));
                 }
             }
         }
-        if let Some(limit) = n42_chainspec::profile1::profile1_config().and_then(|config| {
-            n42_chainspec::profile1::block_rlp_size_limit(Some(config.max_block_bytes), true, usize::MAX)
-        }) {
-            let length = block_rlp_length(
-                header,
+        // block_size: the wire block `[header, transactions, verifiers,
+        // rewards]` within `hotstuff.maxBlockBytes` (B15). The wire form is
+        // at least import's `Block::rlp_length` (the 24-element header, the
+        // verifier list and wei amounts against gwei withdrawals), so a block
+        // within it is within import's cap too.
+        let limit = self.max_block_bytes.or_else(|| {
+            n42_chainspec::profile1::profile1_config().map(|config| config.max_block_bytes)
+        });
+        if let Some(limit) = limit {
+            let length = n42_network::profile1_block_wire_length(
+                native.encode().len(),
                 transactions,
-                payload.payload.withdrawals().map(Vec::as_slice),
+                &n42_consensus::gov5_withdrawals_to_rewards(body),
             );
-            if length > limit {
+            let import_length = block_rlp_length(header, transactions, Some(body));
+            if u64::try_from(length.max(import_length)).unwrap_or(u64::MAX) > limit {
                 return refuse(
                     CheckId::BlockSize,
-                    format!("block {number}: {length} RLP bytes, above maxBlockBytes {limit}"),
+                    format!(
+                        "block {number}: {length} wire bytes ({import_length} as imported), above maxBlockBytes {limit}"
+                    ),
                 );
             }
         }

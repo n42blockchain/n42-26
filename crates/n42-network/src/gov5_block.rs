@@ -47,6 +47,9 @@ pub enum Gov5BlockError {
     /// element, an empty one included).
     #[error("{id}: {reason}")]
     Profile1Body { id: &'static str, reason: String },
+    /// A transaction of the body is not exactly one EIP-2718 envelope.
+    #[error("tx_decode: transaction {index} does not decode")]
+    TransactionDecode { index: usize },
 }
 
 impl Gov5BlockError {
@@ -65,7 +68,28 @@ impl Gov5BlockError {
             | Self::PayloadReconstruction(_)
             | Self::PayloadHashMismatch
             | Self::UnexpectedBlockHash { .. }
-            | Self::Profile1Body { .. } => false,
+            | Self::Profile1Body { .. }
+            | Self::TransactionDecode { .. } => false,
+        }
+    }
+
+    /// The includability check id (the draft's) this refusal is, when it is
+    /// one: the header layout (`header_form`), a transaction
+    /// (`tx_decode`), the body's binding to the header (`tx_root`;
+    /// `rewards_root` for the body's rewards against the header's root,
+    /// which the check refines into `rewards_root` / `rewards_body` against
+    /// the rewards the block pays) and the body shape.
+    pub const fn check_id(&self) -> Option<&'static str> {
+        match self {
+            Self::HeaderProfile(_) => Some("header_form"),
+            Self::TransactionDecode { .. } => Some("tx_decode"),
+            Self::TransactionRootMismatch => Some("tx_root"),
+            Self::RewardsRootMismatch => Some("rewards_root"),
+            Self::Profile1Body { id, .. } => Some(id),
+            Self::InvalidRlp
+            | Self::PayloadReconstruction(_)
+            | Self::PayloadHashMismatch
+            | Self::UnexpectedBlockHash { .. } => None,
         }
     }
 }
@@ -859,6 +883,24 @@ pub fn encode_profile1_block_rlp(
     encode_block_wire(&header.encode(), &transactions, rewards)
 }
 
+/// The length of [`encode_profile1_block_rlp`]'s output for a header whose
+/// encoding is `header_rlp_length` bytes, the 2718 envelopes `transactions`
+/// and `rewards`, without encoding it: the wire size `hotstuff.maxBlockBytes`
+/// bounds (B15, the includability draft's `block_size`).
+pub fn profile1_block_wire_length(
+    header_rlp_length: usize,
+    transactions: &[Bytes],
+    rewards: &[Gov5Reward],
+) -> usize {
+    let list = |payload: usize| alloy_rlp::length_of_length(payload) + payload;
+    let transactions: usize = transactions.iter().map(|tx| tx.length()).sum();
+    let rewards: usize = rewards
+        .iter()
+        .map(|reward| list(reward.address.length() + reward.amount.length()))
+        .sum();
+    list(header_rlp_length + list(transactions) + list(0) + list(rewards))
+}
+
 /// `[header, transactions, verifiers (empty), rewards]` with the header
 /// already encoded.
 fn encode_block_wire(header_rlp: &[u8], transaction_bytes: &[Bytes], rewards: &[Gov5Reward]) -> Vec<u8> {
@@ -1137,11 +1179,12 @@ fn decode_transactions(encoded: &[u8]) -> Result<Vec<N42TxEnvelope>, Gov5BlockEr
     let mut transactions = Vec::new();
     while !payload.is_empty() {
         let encoded_tx = take_rlp_bytes(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
+        let index = transactions.len();
         let mut tx_cursor = encoded_tx;
-        let transaction =
-            N42TxEnvelope::decode_2718(&mut tx_cursor).map_err(|_| Gov5BlockError::InvalidRlp)?;
+        let transaction = N42TxEnvelope::decode_2718(&mut tx_cursor)
+            .map_err(|_| Gov5BlockError::TransactionDecode { index })?;
         if !tx_cursor.is_empty() {
-            return Err(Gov5BlockError::InvalidRlp);
+            return Err(Gov5BlockError::TransactionDecode { index });
         }
         transactions.push(transaction);
     }
@@ -2144,6 +2187,16 @@ mod tests {
         };
         assert_eq!(items.len(), 4);
         assert_eq!(items[2], [0xc0]);
+        assert_eq!(profile1_block_wire_length(header.encode().len(), &[], &[]), good.len());
+        let rewards = [
+            Gov5Reward { address: Address::repeat_byte(1), amount: U256::from(10u64).pow(U256::from(18)) },
+            Gov5Reward { address: Address::repeat_byte(2), amount: U256::from(1) },
+        ];
+        let txs = [Bytes::from(vec![0x02; 300]), Bytes::from(vec![0xc1, 0x80])];
+        assert_eq!(
+            profile1_block_wire_length(header.encode().len(), &txs, &rewards),
+            encode_block_wire(&header.encode(), &txs, &rewards).len()
+        );
         let wrap = |items: &[Vec<u8>]| {
             let payload = items.concat();
             let mut out = Vec::new();
