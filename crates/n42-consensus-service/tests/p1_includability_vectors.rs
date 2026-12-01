@@ -18,6 +18,9 @@ use sha2::Digest as _;
 
 const SHA256: &str = "33f7bec5ecc86989cce3cc5875e66993cb3d815bd3487b5bf12299a5391229ec";
 
+/// The ids acceptable for a signature whose y-parity is outside 0/1.
+const PARITY_IDS: [&str; 2] = ["tx_decode", "signature"];
+
 fn vectors() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/p1_includability/p1_includability_vectors.json");
@@ -120,6 +123,22 @@ fn every_vector_by_outcome_and_check_id() {
         };
         let got = run(vector, chain_id);
         let got_id = got.map(|(id, _)| id.as_str().to_string());
+        // A y-parity outside 0/1 does not decode in alloy, so n42-26
+        // reports `tx_decode` where the draft lists `signature`; the
+        // coordinator accepts either id for that case.
+        let parity_case = format!("{name} {}", vector["description"].as_str().unwrap_or(""))
+            .to_lowercase()
+            .contains("parity");
+        let want = match (want, got_id.as_deref()) {
+            (Some(want), Some(got))
+                if parity_case
+                    && PARITY_IDS.contains(&want.as_str())
+                    && PARITY_IDS.contains(&got) =>
+            {
+                Some(got.to_string())
+            }
+            (want, _) => want,
+        };
         // The index is informative; it is reported, not compared.
         let index_note = match (got, expected["index"].as_u64()) {
             (Some((_, got)), want) if got.map(|index| index as u64) != want => {
@@ -146,4 +165,132 @@ fn every_vector_by_outcome_and_check_id() {
         println!("MISMATCH {mismatch}");
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// `raw` with the RLP item at `index` of its list replaced by `item`
+/// (`raw` is a typed envelope when its first byte is below 0xc0).
+fn with_item(raw: &[u8], index: usize, item: &[u8]) -> Vec<u8> {
+    let (prefix, list) = if raw[0] < 0xc0 {
+        (&raw[..1], &raw[1..])
+    } else {
+        (&raw[..0], raw)
+    };
+    let mut body = list;
+    let header = alloy_rlp::Header::decode(&mut body).expect("list");
+    assert!(header.list);
+    let mut items: Vec<&[u8]> = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let mut after = rest;
+        let item = alloy_rlp::Header::decode(&mut after).expect("item");
+        let total = rest.len() - after.len() + item.payload_length;
+        // A single byte below 0x80 is its own encoding.
+        let total = if rest[0] < 0x80 { 1 } else { total };
+        items.push(&rest[..total]);
+        rest = &rest[total..];
+    }
+    items[index] = item;
+    let payload: Vec<u8> = items.concat();
+    let mut out = prefix.to_vec();
+    alloy_rlp::Header {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// The coordinator's ruling for the draft's "y-parity not 0/1" case
+/// (rs adds a vector at the schema bump): refused, as `tx_decode` or as
+/// `signature`. A typed transaction's y-parity is the third item from the
+/// end; a legacy one's `v` is 27/28 or EIP-155 `chain_id * 2 + 35 + y`, and
+/// `v` = 29..34 is neither.
+#[test]
+fn y_parity_outside_zero_or_one_is_refused_as_decode_or_signature() {
+    let file = vectors();
+    let chain_id = file["chain"]["chainId"].as_u64().expect("chain id");
+    let vectors = file["vectors"].as_array().expect("vectors");
+    let by_name = |name: &str| {
+        vectors
+            .iter()
+            .find(|vector| vector["name"] == name)
+            .expect("vector")
+            .clone()
+    };
+    let mut cases = Vec::new();
+    for name in [
+        "accept_one_transfer",
+        "accept_intrinsic_access_list_exact",
+        "accept_intrinsic_authorization_exact",
+    ] {
+        let vector = by_name(name);
+        let raw: Bytes = vector["transactions"][0]
+            .as_str()
+            .expect("hex")
+            .parse()
+            .expect("bytes");
+        let mut list = &raw[1..];
+        let items = {
+            let header = alloy_rlp::Header::decode(&mut list).expect("list");
+            let mut body = &list[..header.payload_length];
+            let mut count = 0;
+            while !body.is_empty() {
+                let mut after = body;
+                let item = alloy_rlp::Header::decode(&mut after).expect("item");
+                let total = if body[0] < 0x80 {
+                    1
+                } else {
+                    body.len() - after.len() + item.payload_length
+                };
+                body = &body[total..];
+                count += 1;
+            }
+            count
+        };
+        // Control: the rewrite keeps the transaction intact at its own
+        // parity, and at the other valid parity it still decodes (it then
+        // recovers another sender).
+        for parity in [&[0x80u8][..], &[0x01]] {
+            let same = with_item(&raw, items - 3, parity);
+            let mut control = vector.clone();
+            control["transactions"] = serde_json::json!([format!("0x{}", hex::encode(&same))]);
+            let got = run(&control, chain_id);
+            assert!(
+                (same == raw.as_ref() && got.is_none())
+                    || (same != raw.as_ref() && got.is_none_or(|(id, _)| id != CheckId::TxDecode)),
+                "{name}: control {got:?}"
+            );
+        }
+        for parity in [&[0x02u8][..], &[0x1b], &[0x81, 0xff]] {
+            cases.push((
+                format!("{name} y-parity {parity:02x?}"),
+                vector.clone(),
+                with_item(&raw, items - 3, parity),
+            ));
+        }
+    }
+    let legacy = by_name("accept_legacy_eip155");
+    let raw: Bytes = legacy["transactions"][0]
+        .as_str()
+        .expect("hex")
+        .parse()
+        .expect("bytes");
+    for v in [29u8, 30, 34] {
+        cases.push((
+            format!("accept_legacy_eip155 v {v}"),
+            legacy.clone(),
+            with_item(&raw, 6, &[v]),
+        ));
+    }
+    for (case, mut vector, raw) in cases {
+        vector["transactions"] = serde_json::json!([format!("0x{}", hex::encode(&raw))]);
+        let got = run(&vector, chain_id);
+        let id = got.map(|(id, _)| id.as_str());
+        assert!(
+            id.is_some_and(|id| PARITY_IDS.contains(&id)),
+            "{case}: {got:?}"
+        );
+        println!("{case}: {}", id.unwrap_or("accept"));
+    }
 }
