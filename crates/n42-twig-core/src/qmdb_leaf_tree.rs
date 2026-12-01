@@ -28,7 +28,11 @@ use crate::{Hash, NULL_HASH, TWIG_HEIGHT, TWIG_SIZE, hash_leaf, hash_node, null_
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 
-const PORTABLE_SNAPSHOT_MAGIC_V2: &[u8; 8] = b"N42QMDB\x02";
+mod fmt03;
+pub use fmt03::QmdbFmt03Counts;
+
+/// FMT_02_LEAF_FORM: gov5's leaf-form export. Not CP1's FMT_03 (`fmt03`).
+const PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM: &[u8; 8] = b"N42QMDB\x02";
 const PORTABLE_TWIG_HOLLOW: u8 = 0;
 const PORTABLE_TWIG_LEAVES: u8 = 1;
 const MAX_PORTABLE_VALUE_SIZE: usize = 16 << 20;
@@ -1104,7 +1108,7 @@ impl QmdbLeafTree {
         root: &Hash,
     ) -> Result<(), QmdbLeafFormIoError> {
         let mut out = DigestWriter::new(writer);
-        out.write_all(PORTABLE_SNAPSHOT_MAGIC_V2)?;
+        out.write_all(PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM)?;
         out.write_all(&chain_id.to_le_bytes())?;
         out.write_all(genesis_hash)?;
         out.write_all(&block_number.to_le_bytes())?;
@@ -1163,7 +1167,7 @@ impl QmdbLeafTree {
         let mut reader = DigestReader::new(reader);
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic)?;
-        if &magic != PORTABLE_SNAPSHOT_MAGIC_V2 {
+        if &magic != PORTABLE_SNAPSHOT_MAGIC_LEAF_FORM {
             return Err(QmdbLeafFormIoError::WrongMagic);
         }
         let chain_id = reader.u64()?;
@@ -1344,7 +1348,9 @@ impl LeafTreeBuilder {
         }
         let mut tree = QmdbLeafTree::new();
         tree.next_slot = next_slot;
-        tree.sealed.reserve(expected_twigs);
+        // The count comes from the file: reserve a bounded amount up front
+        // and let a lying header fail on its records, not on the allocation.
+        tree.sealed.reserve(expected_twigs.min(1 << 20));
         Ok(Self {
             tree,
             next_slot,
@@ -1464,6 +1470,22 @@ impl LeafTreeBuilder {
         if self.tree.twig_count() != self.expected_twigs {
             return Err(QmdbLeafTreeError::Inconsistent(format!(
                 "live slot {slot} arrived before every twig"
+            )));
+        }
+        self.push_live_in_pushed_twig(slot, key, value)
+    }
+
+    /// [`Self::push_live`] for a stream that interleaves twigs and their live
+    /// entries: the entry's twig must already have been pushed.
+    fn push_live_in_pushed_twig(
+        &mut self,
+        slot: u64,
+        key: Hash,
+        value: Vec<u8>,
+    ) -> Result<(), QmdbLeafTreeError> {
+        if slot as usize / TWIG_SIZE >= self.tree.twig_count() {
+            return Err(QmdbLeafTreeError::Inconsistent(format!(
+                "live slot {slot} arrived before its twig"
             )));
         }
         if slot >= self.next_slot {
@@ -1589,6 +1611,12 @@ impl<R: Read> DigestReader<R> {
         let mut buf = [0u8; 4];
         self.read_exact(&mut buf)?;
         Ok(u32::from_le_bytes(buf))
+    }
+
+    fn u16(&mut self) -> std::io::Result<u16> {
+        let mut buf = [0u8; 2];
+        self.read_exact(&mut buf)?;
+        Ok(u16::from_le_bytes(buf))
     }
 
     fn byte(&mut self) -> std::io::Result<u8> {
