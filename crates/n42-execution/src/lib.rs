@@ -18,6 +18,7 @@ pub mod read_log;
 pub mod restored_slots;
 pub mod sender_warmup;
 pub mod state_diff;
+pub mod upfront_cost;
 pub mod witness;
 
 pub use evm_config::{

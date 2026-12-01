@@ -21,6 +21,7 @@ use reth_transaction_pool::{
     CoinbaseTipOrdering, EthBlobTransactionSidecar, EthPoolTransaction, EthTransactionValidator,
     Pool, PoolTransaction, TransactionValidationTaskExecutor,
     blobstore::{BlobCellAvailability, PooledBlobSidecar},
+    error::{InvalidPoolTransactionError, PoolTransactionError},
 };
 use std::sync::Arc;
 
@@ -81,6 +82,34 @@ impl N42PooledTransaction {
     pub const fn blob_cell_availability(&self) -> Option<&BlobCellAvailability> {
         self.blob_cell_availability.as_ref()
     }
+}
+
+/// A transaction whose up-front cost (`gas_limit * max_fee_per_gas + value`,
+/// plus the blob cost) exceeds `2^256 - 1`: no balance covers it, and execution
+/// refuses it (`n42_execution::upfront_cost`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("up-front cost (gas limit * max fee + value + blob cost) exceeds 2^256 - 1")]
+pub struct UpfrontCostOverflow;
+
+impl PoolTransactionError for UpfrontCostOverflow {
+    fn is_bad_transaction(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The pool's admission check for an overflowing up-front cost: the
+/// validator's additional stateless check, and the trusted ingest's filter.
+pub fn check_upfront_cost(tx: &N42PooledTransaction) -> Result<(), InvalidPoolTransactionError> {
+    if n42_execution::upfront_cost::upfront_cost_overflows(tx) {
+        return Err(InvalidPoolTransactionError::Other(Box::new(
+            UpfrontCostOverflow,
+        )));
+    }
+    Ok(())
 }
 
 impl PoolTransaction for N42PooledTransaction {
