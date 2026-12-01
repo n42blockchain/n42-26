@@ -1,5 +1,5 @@
 //! n42-rs's v1.4 join-certificate amendment (`docs/V14_SPEC_DRAFT.md`, rs
-//! branch `docs/v14-jc-amend` 1071d87df, schema `n42-v14-draft-vectors-4`;
+//! branch `docs/v14-jc-amend` 958515a15, schema `n42-v14-draft-vectors-5`;
 //! `fixtures/v14-jc/v14_draft_vectors.json` is a byte-exact copy of
 //! `crates/n42/h2-wire/testdata/v14_draft_vectors.json` there).
 //!
@@ -16,15 +16,15 @@
 
 use alloy_primitives::{B256, keccak256};
 use n42_network::h2_wire::{decode_h2_qc, decode_h2_tc};
-use n42_network::view_report::{self, REPORT_FIXED, ViewReport};
+use n42_network::view_report::{self, REPORT_FIXED, ReportRefusal, ViewReport};
 use n42_primitives::bls::AggregateSignature;
 use n42_primitives::consensus::H2V4ChainIdentity;
 use n42_primitives::{BlsPublicKey, BlsSignature};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of the vector file at 1071d87df.
-const VECTORS_SHA256: &str = "ac5172ec65773df68acd1afb1ba133c8794520b53222c0d4543dddd1dd492cc1";
+/// SHA-256 of the vector file at 958515a15.
+const VECTORS_SHA256: &str = "63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20";
 const VECTORS: &str = include_str!("fixtures/v14-jc/v14_draft_vectors.json");
 /// Schema 1, which the amendment extends.
 const SCHEMA1: &str = include_str!("fixtures/v14-draft/v14_draft_vectors.json");
@@ -41,7 +41,7 @@ fn vectors() -> Value {
         VECTORS_SHA256
     );
     let v: Value = serde_json::from_str(VECTORS).unwrap();
-    assert_eq!(v["schema"], "n42-v14-draft-vectors-4");
+    assert_eq!(v["schema"], "n42-v14-draft-vectors-5");
     v
 }
 
@@ -200,9 +200,9 @@ fn check(
     nonce: B256,
     body: &[u8],
     schedule: Schedule,
-) -> Result<(u64, u64), String> {
+) -> Result<(u64, u64), &'static str> {
     if body.len() > JC_REPORT_CAP {
-        return Err("cap".into());
+        return Err("over_cap");
     }
     if body.len() < REPORT_FIXED || body.get(13) != Some(&JC_KIND) {
         // Checks 1-4 in the library. Its check 5 is `view + 1 >= v_m`, the
@@ -210,7 +210,7 @@ fn check(
         // redone with `enter`. For a QC both read the same.
         let library = view_report::check_report(id, &validator_set(keys), None, nonce, body)
             .map(|counted| counted.cert_view)
-            .map_err(|refusal| refusal.as_str());
+            .map_err(library_check_id);
         let view = match library {
             Ok(view) => view,
             Err("bound") => {
@@ -220,24 +220,23 @@ fn check(
                     _ => decode_h2_qc(&report.cert).unwrap().view,
                 }
             }
-            Err(other) => return Err(other.into()),
+            Err(other) => return Err(other),
         };
         let v_m = u64::from_le_bytes(body[5..13].try_into().unwrap());
         let enter = schedule.enter(body[13], view, view);
         if enter < v_m {
-            return Err("bound".into());
+            return Err("bound");
         }
         return Ok((view, enter));
     }
     // Check 1: the library's layout rules, under the amendment's cap.
     let cert_len = u32::from_le_bytes(body[46..50].try_into().unwrap()) as usize;
     match body.len().cmp(&(REPORT_FIXED + cert_len)) {
-        std::cmp::Ordering::Less => return Err("truncated".into()),
-        std::cmp::Ordering::Greater => return Err("trailing".into()),
+        std::cmp::Ordering::Less | std::cmp::Ordering::Greater => return Err("body_length"),
         std::cmp::Ordering::Equal => {}
     }
     if body[0] != 1 {
-        return Err("version".into());
+        return Err("version");
     }
     let report = ViewReport {
         member: u32::from_le_bytes(body[1..5].try_into().unwrap()),
@@ -248,27 +247,113 @@ fn check(
         signature: body[50 + cert_len..].try_into().unwrap(),
     };
     // Check 2.
-    let key = keys
-        .get(report.member as usize)
-        .ok_or_else(|| "member".to_owned())?;
+    let key = keys.get(report.member as usize).ok_or("non_member")?;
     // Check 3.
     let signature = BlsSignature::from_bytes(&report.signature).map_err(|_| "signature")?;
     key.verify_h2_v4_prevalidated(&report.preimage(id, nonce), &signature)
         .map_err(|_| "signature")?;
     // Check 4.
     if report.changes_hash != B256::ZERO {
-        return Err("changes".into());
+        return Err("changes_hash");
     }
-    let jc = decode_jc(&report.cert, keys.len()).map_err(|e| format!("cert decode: {e}"))?;
+    let jc = decode_jc(&report.cert, keys.len()).map_err(jc_check_id)?;
     if !jc_verifies(id, keys, &jc) {
-        return Err("certificate".into());
+        return Err("jc_aggregate");
     }
     // Check 5: enter(JC) = min(view_i) >= v_m.
     let enter = schedule.enter(JC_KIND, jc.view(), jc.groups[0].0);
     if enter < report.v_m {
-        return Err("bound".into());
+        return Err("bound");
     }
     Ok((jc.view(), enter))
+}
+
+/// The spec's check id (schema 5) of a refusal from the node's library.
+fn library_check_id(refusal: ReportRefusal) -> &'static str {
+    match refusal {
+        ReportRefusal::Cap => "over_cap",
+        ReportRefusal::Truncated | ReportRefusal::Trailing => "body_length",
+        ReportRefusal::Version => "version",
+        ReportRefusal::Kind => "unknown_kind",
+        ReportRefusal::Member | ReportRefusal::OwnIndex => "non_member",
+        ReportRefusal::Signature => "signature",
+        ReportRefusal::Changes => "changes_hash",
+        ReportRefusal::CertDecode => "cert_encoding",
+        ReportRefusal::QcAggregate => "qc_aggregate",
+        ReportRefusal::TcHighQc => "tc_high_qc",
+        ReportRefusal::TcAggregate => "tc_aggregate",
+        ReportRefusal::Bound => "bound",
+    }
+}
+
+/// The spec's check id of a JC decode refusal.
+fn jc_check_id(error: &'static str) -> &'static str {
+    match error {
+        "truncated" | "trailing bytes" => "jc_length",
+        "no group" => "jc_no_group",
+        "empty group" => "jc_empty_group",
+        "views not ascending" => "jc_view_order",
+        "signers not ascending" => "jc_signer_order",
+        "duplicate signer" => "jc_duplicate",
+        "entry count is not f+1" => "jc_count",
+        "signer out of range" => "jc_non_member",
+        "view zero" => "jc_view_zero",
+        other => panic!("unmapped JC error {other:?}"),
+    }
+}
+
+/// A refuse entry's `check`: one id, or the sorted set any of which is
+/// right.
+fn expected_check_ids(result: &Value) -> Vec<String> {
+    match &result["check"] {
+        Value::String(id) => vec![id.clone()],
+        Value::Array(ids) => ids
+            .iter()
+            .map(|id| id.as_str().unwrap().to_owned())
+            .collect(),
+        other => panic!("refuse entry without check id: {other}"),
+    }
+}
+
+/// Every check id of the spec's table.
+const CHECK_IDS: &[&str] = &[
+    "over_cap",
+    "body_length",
+    "version",
+    "non_member",
+    "signature",
+    "unknown_kind",
+    "changes_hash",
+    "cert_encoding",
+    "qc_aggregate",
+    "tc_aggregate",
+    "tc_high_qc",
+    "jc_length",
+    "jc_no_group",
+    "jc_empty_group",
+    "jc_view_order",
+    "jc_signer_order",
+    "jc_duplicate",
+    "jc_count",
+    "jc_non_member",
+    "jc_view_zero",
+    "jc_aggregate",
+    "bound",
+];
+
+fn assert_refused_by(name: &str, got: Result<(u64, u64), &'static str>, result: &Value) {
+    let want = expected_check_ids(result);
+    for id in &want {
+        assert!(CHECK_IDS.contains(&id.as_str()), "{name}: unknown id {id}");
+    }
+    match got {
+        Err(id) => assert!(
+            want.iter().any(|w| w == id),
+            "{name}: refused by {id}, expected one of {want:?} ({})",
+            result["reason"]
+        ),
+        Ok(accepted) => panic!("{name}: accepted {accepted:?}, expected one of {want:?}"),
+    }
 }
 
 /// The leader rules a vector section runs under.
@@ -307,33 +392,6 @@ impl Schedule {
     }
 }
 
-fn reason_class(reason: &str) -> String {
-    match reason {
-        r if r.contains("above the cap") => "cap".into(),
-        r if r.starts_with("version") => "version".into(),
-        r if r.contains("truncated") => "truncated".into(),
-        r if r.contains("trailing") => "trailing".into(),
-        r if r.starts_with("cert_kind") => "kind".into(),
-        r if r.contains("changes_hash must be zero") => "changes".into(),
-        "JC aggregate" => "certificate".into(),
-        r if r.starts_with("JC: ") => {
-            let what = &r[4..];
-            let what = match what {
-                w if w.contains("needs f+1") => "entry count is not f+1",
-                "signer not a member" => "signer out of range",
-                "view 0" => "view zero",
-                w => w,
-            };
-            format!("cert decode: {what}")
-        }
-        r if r.starts_with("cert:") => "cert decode".into(),
-        r if r.contains("certificate does not verify") => "certificate".into(),
-        r if r.starts_with("bound") => "bound".into(),
-        r if r.contains("signature") => "signature".into(),
-        other => panic!("unmapped reason {other:?}"),
-    }
-}
-
 #[test]
 fn v14_jc_every_view_report_entry() {
     let v = vectors();
@@ -344,18 +402,27 @@ fn v14_jc_every_view_report_entry() {
     assert_eq!(nonce, keccak256(b"n42-v14-vector-nonce"));
     let (mut checked, mut jc_entries) = (0, 0);
     for (name, entry) in r.as_object().unwrap() {
-        let Some(result) = entry.get("result") else {
+        let Some(result) = entry.get("result").map(result_of) else {
             continue;
         };
         checked += 1;
         let body = bytes(&entry["response_body"]);
         let round_nonce = entry.get("checked_against_nonce").map_or(nonce, hash);
-        let got = check(id, &keys, round_nonce, &body, Schedule::PLAIN).map(|(view, _)| view);
+        let got = check(id, &keys, round_nonce, &body, Schedule::PLAIN);
         if body.get(13) == Some(&JC_KIND) {
             jc_entries += 1;
         }
         if result["accept"].as_bool().unwrap() {
-            assert_eq!(got, Ok(number(&result["cert_view"])), "{name}");
+            assert_eq!(
+                got.map(|(view, _)| view),
+                Ok(number(&result["cert_view"])),
+                "{name}"
+            );
+            assert_eq!(
+                ViewReport::decode(&body).unwrap().v_m,
+                number(&entry["v_m"]),
+                "{name}"
+            );
             if body[13] == JC_KIND {
                 // One JC has one encoding: re-encoding the decoded groups
                 // gives the same bytes.
@@ -374,11 +441,10 @@ fn v14_jc_every_view_report_entry() {
                 assert_eq!(cert.len(), 2 + 10 * jc.groups.len() + 2 * 2 + 96);
             }
         } else {
-            let want = reason_class(result["reason"].as_str().unwrap());
-            assert_eq!(got, Err(want), "{name}: {}", result["reason"]);
+            assert_refused_by(name, got, &result);
         }
     }
-    assert_eq!(checked, 32);
+    assert_eq!(checked, 33);
     // The eleven JC vectors plus `refuse_unknown_kind`, now a kind-4 body.
     assert_eq!(jc_entries, 12);
 }
@@ -415,7 +481,12 @@ fn v14_jc_untouched_entries_equal_schema_1() {
             assert_eq!(bytes(&new1[name]["response_body"]).len(), JC_REPORT_CAP + 1);
             continue;
         }
-        assert_eq!(&new1[name], entry, "{name}");
+        // Schema 5 adds `check` to every refuse result; nothing else moves.
+        let mut stripped = new1[name].clone();
+        if let Some(result) = stripped.get_mut("result").and_then(Value::as_object_mut) {
+            result.remove("check");
+        }
+        assert_eq!(&stripped, entry, "{name}");
     }
     assert_eq!(
         new1["refuse_unknown_kind"]["result"]["reason"],
@@ -490,9 +561,13 @@ fn v14_enter_tenure8_view_report_entries() {
                 Ok((number(&result["cert_view"]), number(&result["enter"]))),
                 "{name}"
             );
+            assert_eq!(
+                ViewReport::decode(&body).unwrap().v_m,
+                number(&entry["v_m"]),
+                "{name}"
+            );
         } else {
-            let want = reason_class(result["reason"].as_str().unwrap());
-            assert_eq!(got, Err(want), "{name}: {}", result["reason"]);
+            assert_refused_by(name, got, &result);
         }
     }
     assert_eq!(checked, 7);
@@ -501,7 +576,7 @@ fn v14_enter_tenure8_view_report_entries() {
     let rotated = bytes(&section["accept_tc_rotated"]["response_body"]);
     assert_eq!(
         check(id, &keys, nonce, &rotated, Schedule::PLAIN),
-        Err("bound".into())
+        Err("bound")
     );
 }
 

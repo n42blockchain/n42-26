@@ -186,8 +186,14 @@ pub enum ReportRefusal {
     Changes,
     /// Check 4: the certificate does not decode canonically.
     CertDecode,
-    /// Check 4: the certificate does not verify.
-    Certificate,
+    /// Check 4, kinds 1-2: the QC aggregate does not verify in its domain
+    /// (or a Commit QC of view 0).
+    QcAggregate,
+    /// Check 4, kind 3: `high_qc.view >= tc.view`, or the HighQC is not an
+    /// admissible embedded QC.
+    TcHighQc,
+    /// Check 4, kind 3: the TC aggregate does not verify.
+    TcAggregate,
     /// Check 5: `cert.view + 1 < v_m`.
     Bound,
 }
@@ -199,7 +205,11 @@ impl ReportRefusal {
             Self::Cap | Self::Truncated | Self::Version | Self::Trailing | Self::Kind => 1,
             Self::Member | Self::OwnIndex => 2,
             Self::Signature => 3,
-            Self::Changes | Self::CertDecode | Self::Certificate => 4,
+            Self::Changes
+            | Self::CertDecode
+            | Self::QcAggregate
+            | Self::TcHighQc
+            | Self::TcAggregate => 4,
             Self::Bound => 5,
         }
     }
@@ -222,7 +232,9 @@ impl ReportRefusal {
             Self::Signature => "signature",
             Self::Changes => "changes",
             Self::CertDecode => "cert decode",
-            Self::Certificate => "certificate",
+            Self::QcAggregate => "QC aggregate",
+            Self::TcHighQc => "TC HighQC",
+            Self::TcAggregate => "TC aggregate",
             Self::Bound => "bound",
         }
     }
@@ -341,7 +353,7 @@ pub fn check_report(
             let genesis = is_genesis_qc(&wire);
             let qc = native_qc(wire)?;
             if !genesis && verify_qc_with_profile(&qc, set, profile).is_err() {
-                return Err(ReportRefusal::Certificate);
+                return Err(ReportRefusal::QcAggregate);
             }
             (
                 qc.view,
@@ -357,7 +369,7 @@ pub fn check_report(
                 || verify_h2_v4_commit_qc_with_changes(&qc, set, identity, &report.changes_hash)
                     .is_err()
             {
-                return Err(ReportRefusal::Certificate);
+                return Err(ReportRefusal::QcAggregate);
             }
             (
                 qc.view,
@@ -373,9 +385,11 @@ pub fn check_report(
             let tc = timeout_certificate_from_h2(wire).map_err(|_| ReportRefusal::CertDecode)?;
             if tc.high_qc.view >= tc.view
                 || !admissible_high_qc(&high_wire, &tc.high_qc, set, profile, report.changes_hash)
-                || verify_tc_with_profile(&tc, set, profile).is_err()
             {
-                return Err(ReportRefusal::Certificate);
+                return Err(ReportRefusal::TcHighQc);
+            }
+            if verify_tc_with_profile(&tc, set, profile).is_err() {
+                return Err(ReportRefusal::TcAggregate);
             }
             (tc.view, ReportCertificate::Tc(Box::new(tc)))
         }
@@ -1069,11 +1083,11 @@ mod tests {
             },
             nonce,
         );
-        assert_eq!(check(&relabelled).unwrap_err(), ReportRefusal::Certificate);
+        assert_eq!(check(&relabelled).unwrap_err(), ReportRefusal::QcAggregate);
         let mut bad_qc = vote_qc(40);
         bad_qc.aggregate_signature = vote_qc(39).aggregate_signature;
         let bad = report(1, 41, qc_candidate(&bad_qc, false), nonce);
-        assert_eq!(check(&bad).unwrap_err(), ReportRefusal::Certificate);
+        assert_eq!(check(&bad).unwrap_err(), ReportRefusal::QcAggregate);
         // Check 5: v_m above cert.view + 1 (built by hand: the responder never
         // signs it).
         let mut low = ViewReport::decode(&good).unwrap();
@@ -1092,7 +1106,9 @@ mod tests {
             (ReportRefusal::Signature, true),
             (ReportRefusal::Changes, true),
             (ReportRefusal::CertDecode, true),
-            (ReportRefusal::Certificate, true),
+            (ReportRefusal::QcAggregate, true),
+            (ReportRefusal::TcHighQc, true),
+            (ReportRefusal::TcAggregate, true),
             (ReportRefusal::Bound, false),
         ] {
             assert_eq!(refusal.penalized(), penalized, "{refusal}");

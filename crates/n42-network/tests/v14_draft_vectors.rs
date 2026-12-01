@@ -18,7 +18,7 @@ use n42_network::h2_wire::{
     H2Message, H2QuorumCertificate, H2TimeoutCertificate, decode_h2_qc, decode_h2_tc,
     decode_message, encode_h2_qc, encode_h2_tc, encode_message,
 };
-use n42_network::view_report::{self, REPORT_CAP, REPORT_FIXED, ViewReport};
+use n42_network::view_report::{self, REPORT_CAP, REPORT_FIXED, ReportRefusal, ViewReport};
 use n42_primitives::bls::AggregateSignature;
 use n42_primitives::consensus::{
     H2V4ChainIdentity, h2_v4_commit_signing_message, h2_v4_proposal_signing_message,
@@ -186,7 +186,13 @@ fn check_report(
 ) -> Result<u64, &'static str> {
     view_report::check_report(id, &validator_set(keys), None, nonce, body)
         .map(|counted| counted.cert_view)
-        .map_err(|refusal| refusal.as_str())
+        .map_err(|refusal| match refusal {
+            // Schema 1 names one class for every aggregate failure.
+            ReportRefusal::QcAggregate | ReportRefusal::TcHighQc | ReportRefusal::TcAggregate => {
+                "certificate"
+            }
+            other => other.as_str(),
+        })
 }
 
 /// Maps the generator's refusal reason to the class `check_report` returns.
