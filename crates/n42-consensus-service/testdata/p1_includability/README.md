@@ -40,3 +40,16 @@ Run by `tests/p1_includability_vectors.rs` (`r3_*`: this crate's stage-H and per
 checks) and by `crates/n42-node/tests/profile1_includability_final.rs`
 (`r3_vectors_through_the_vote_path`: the wire decode, the header gate's form and link checks and
 the node's `DeferredChecker`). r1 stays as it was.
+
+## Import results (r3.1)
+
+`n42_26_import_results_r3_*.json` record n42-26's IMPORT outcome on every r3.1 vector, in the
+format of gov5's `docs/P1_INCLUDABILITY_R3_RESULTS.json` (`n42Import` instead of `gov5Import`),
+written by `crates/n42-node/tests/profile1_import_vectors.rs` (`P1_IMPORT_ALL=1
+P1_IMPORT_OUT=...`):
+
+- `_pin_1e35881`: the pin, 9 outcomes differ from gov5's import;
+- `_branch`: this branch (main with #100, #101 and the final rule), 1 differs
+  (`refuse_balance_value_overflow`, fixed by `fix/upfront-cost-overflow`);
+- `_branch_with_costovf`: this branch with `fix/upfront-cost-overflow` 0950478 merged locally
+  (not on this branch), 0 differ.

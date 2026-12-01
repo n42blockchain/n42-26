@@ -1,0 +1,2123 @@
+{
+  "client": "n42-26 feat/p1-includability-final + fix/upfront-cost-overflow 0950478 (local trial merge)",
+  "count": 169,
+  "schema": "n42-26-p1-includability-import-results-1",
+  "vectors": [
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_empty_block"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_one_transfer"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_legacy_eip155"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_decode"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_type"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(Other(Custom { kind: Other, error: \"profile 1 (C2): blob transactions are not valid\" })), hash: 0x9f323964918ebe882322aa2ad9314e559d70de9d119c85f27e26f7b44c749df5, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_type_blob"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode",
+        "tx_type",
+        "chain_id"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(Other(Custom { kind: Other, error: \"profile 1 (C4): transaction type 0x50 is not valid\" })), hash: 0x3687fd38af50e906cae5aa7635b90d800505ef144764c661adb35ba76084351f, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_type_altsig"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode",
+        "signature"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "refuse_signature_y_parity_2"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode",
+        "tx_type"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_unknown_type_byte"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x5147ef618c0bd79f5e124ebf2d160de03fa53c01dc6ef29cae305e9b4abf59a4, error: EthInvalidTxError(InvalidChainId { expected: 1144, got: 1143 }) })), hash: 0x79f2eaedc4379eae146080243c07bba9753b736d8c0b0a0d41df994218276aa8, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1,",
+        "result": "refuse"
+      },
+      "name": "refuse_chain_id"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_legacy_without_chain_id"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "signature"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(Other(AnyError(Left(RecoveryError { source: Some(InvalidSignatureS) }))))), hash: 0x2014731c77aeb8e9c88bd72ba592d3fe266ad33a516b9b1c361cde5e70b9ab0b, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_signature_high_s"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_priority_fee_equal_fee_cap"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "priority_fee_above_fee_cap"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x9a79ff75aec294bcf8caa4a3701ecb4b1537460b96a16416528f18b438f0d5e0, error: EthInvalidTxError(PriorityFeeGreaterThanMaxFee) })), hash: 0x1bbcfb5068aef770c9b3b0f5c4398c6e2429d4f5285ee66a24abdc49b44985ea, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_priority_fee_above_fee_cap"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_fee_cap_equal_base_fee"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "fee_cap_below_base_fee"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x61a8162e30ca704b08f9cee21e3fdbeb595fd29ae8167e974d45f70731080fd2, error: EthInvalidTxError(FeeCapLessThanBaseFee { max_fee_per_gas: 999999999, base_fee: 1000000000 }) })), hash: 0x7674592cbb2d511ef2fd7ad55afd5f6427a25da32e1fffc3f7f2d4caaa3c95b6, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db",
+        "result": "refuse"
+      },
+      "name": "refuse_fee_cap_below_base_fee"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "empty_authorization_list"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x02adf0d9c5396ed1c284efb386b593daf4943867d0a3ea657ab9bd3efc4c7d3d, error: EthInvalidTxError(EmptyAuthorizationList) })), hash: 0xb85097a65fcc03085713ff83828329e86505a292a1d4aaaaa5fcc7cb7ab6726f, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_empty_authorization_list"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_initcode_at_cap"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "initcode_size"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x1c78c2eac2ce132cab465ecdc0a73b393e6cafe6ac8d8b016d4312653ca0ba71, error: EthInvalidTxError(CreateInitCodeSizeLimit { limit: 131072, got: 131073 }) })), hash: 0xc8be978a8408ad80317e79ac22b00e4114b002128cdf6b933f98b88c88e01bc1, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, n",
+        "result": "refuse"
+      },
+      "name": "refuse_initcode_over_cap"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce_max"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x897273ae371cb5985a9906c07c5a186fba6d6e7b6a87f6db79fc47c451e33609, error: EthInvalidTxError(NonceOverflow) })), hash: 0x10e1074365cb6cc628e05e0d5ff6d359d8fb9117c9bc04b81e5a2ca7055df409, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_nonce_max"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_intrinsic_transfer_exact"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "intrinsic_gas",
+        "floor_gas"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x300a2ad326d691da8575f8fae11e3405961ce5b8aab98b8f8ac8f424081291e5, error: EthInvalidTxError(IntrinsicGasTooLow { required: 21000, got: 20999 }) })), hash: 0x9dc040be17206e9be7fe8759321f806d0dc76ffa3bdb3c36a92ae1e897d1b3bd, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_t",
+        "result": "refuse"
+      },
+      "name": "refuse_intrinsic_transfer_short"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_intrinsic_self_transfer_exact"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "intrinsic_gas",
+        "floor_gas"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xcded948f080e0a4a42b013272ab88bf1f10c690d6d5f8d2978b2bea6db275c00, error: EthInvalidTxError(IntrinsicGasTooLow { required: 12000, got: 11999 }) })), hash: 0xf374b4235ecb3dd25f91b8dbe20c93d94d4621ef3de8f8c52062eb472fa34a42, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_t",
+        "result": "refuse"
+      },
+      "name": "refuse_intrinsic_self_transfer_short"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_floor_gas_exact"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "floor_gas"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xb0349b5b3198b66fdd6089b1a86fcf5e59f09d134d2551216a6d41e505446eee, error: EthInvalidTxError(GasLimitBelowFloor { required: 31384, got: 31383 }) })), hash: 0x25c4799ffcbbf141dcdbc0af076181adc55f42e7f5e9f3841ee66e234bd15599, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_t",
+        "result": "refuse"
+      },
+      "name": "refuse_floor_gas_short"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_intrinsic_access_list_exact"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "intrinsic_gas"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x9e3d60570074e73728030f1addd31c7453a70f6d79b03725f42bd70d388c2667, error: EthInvalidTxError(IntrinsicGasTooLow { required: 29228, got: 29227 }) })), hash: 0x2f6311a97bce366f822f543dfac11a15128ad0f0cf0ab1ac8ab82e195b9242b4, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_t",
+        "result": "refuse"
+      },
+      "name": "refuse_intrinsic_access_list_short"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_intrinsic_authorization_exact"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "intrinsic_gas"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x23d12b93c49d72deba7a306a9d907ed382e4395efc17125e2ff5c8aadcda0575, error: EthInvalidTxError(IntrinsicGasTooLow { required: 22816, got: 22815 }) })), hash: 0x7be6e12aba0db9051cf94e69b4e9381b77f59a8b653989e0932b1659e3a2a769, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_t",
+        "result": "refuse"
+      },
+      "name": "refuse_intrinsic_authorization_short"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_execution_gas_at_cap"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "execution_gas_cap"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x33f5fc3b1b42e6a1a74c6401e3abb625518e19c0adf11c021c353ddc95576551, error: EthInvalidTxError(IntrinsicGasGreaterThanCap { required: 16777240, cap: 16777216 }) })), hash: 0x7f4b0f817f51d5c777777ad7d3cf06e0182b22d0be5898d562b752197de34a97, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e0",
+        "result": "refuse"
+      },
+      "name": "refuse_execution_gas_over_cap"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_block_gas_at_limit"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_gas"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_block_gas_over_by_one"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_gas"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_three_170m_transfers"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_two_170m_one_140m"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_relayed_authorization"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x0de3103049b1e2c8845dfa158710e540d0abe66a03fbd034017d4ca984a3afec, error: EthInvalidTxError(InvalidNonce { expected: 1, got: 0 }) })), hash: 0x7844ad6af61f38f162efb070ca7676f84528ce64e63a679503804575082dd6e8, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 2, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_authority_then_sender"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_sender_then_authority"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_sender_then_authority_next_nonce"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xcc0484edec42314c5c2e47d788f141a34e4e21f3f2414f36627a80e37d582165, error: EthInvalidTxError(InvalidNonce { expected: 2, got: 1 }) })), hash: 0x814c40614b25356e891ff9bf583f178594445925d81e336a5428a985a004baf2, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 2, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_self_sponsored_authorization"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_self_sponsored_authorization_alone"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_unrecoverable_authorization_ignored"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "sender_code"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x0de3103049b1e2c8845dfa158710e540d0abe66a03fbd034017d4ca984a3afec, error: EthInvalidTxError(RejectCallerWithCode) })), hash: 0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_sender_with_code"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "sender_code"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_delegated_sender"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "sender_code"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_delegated_sender_second"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_nonces_contiguous"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_nonces_interleaved"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xe1c7705022f0c8a58003a386a32e52113a01a7cbbdace7c89f56c896622c7ccb, error: EthInvalidTxError(InvalidNonce { expected: 5, got: 6 }) })), hash: 0x803965aa08b21a4da1dc0b10d14c2d32380a0aa595606a0e807fb7905553cb1a, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_nonce_gap_first"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x1dc266907ad45c3183aabaa1980426203512f18abe79e3428a99945133d89ce8, error: EthInvalidTxError(InvalidNonce { expected: 5, got: 4 }) })), hash: 0xb07dfcb36d42536b3b44177c01e54402c20a92ce4bbbbc0f3de8a33aac1779b4, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_nonce_too_low"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x5b245385451584638551678b7c2b0395cc2abfec22be3a6189f4c0363d40d455, error: EthInvalidTxError(InvalidNonce { expected: 6, got: 5 }) })), hash: 0x4ff829e0c90f9a95c3b307c14ab47669e4cffed85b345b53d3430b99ff1304e3, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 2, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_nonce_duplicate"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x0e2357a08f7e001c9d528b2a5a76ff40facc74180ee030367a0d6bc2084234ef, error: EthInvalidTxError(InvalidNonce { expected: 6, got: 7 }) })), hash: 0x23d347097a31fd95e69de7286b36fa92199995d888beb4c1ac4b8879396f6aaa, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 3, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_nonce_gap_later"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce",
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xabb1ea687dcaa87f283a276cb415aa449bdef80bf8246295b391238dde02e93e, error: EthInvalidTxError(InvalidNonce { expected: 0, got: 1 }) })), hash: 0x3c031314609921cdbc24c9c7b0a8f417831b4445f89d6c2bd39cf525f23d8012, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_nonce_unknown_sender"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_balance_exact"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x0de3103049b1e2c8845dfa158710e540d0abe66a03fbd034017d4ca984a3afec, error: EthInvalidTxError(InsufficientFunds { fee: 42000000000001, balance: 42000000000000 }) })), hash: 0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1",
+        "result": "refuse"
+      },
+      "name": "refuse_balance_one_wei_short"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_balance_two_transactions_exact"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_balance_two_transactions_one_wei_short"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_balance_worst_case_at_fee_cap"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xbbfbeb13c9506592b68a60b579385284f638bcc0c0e123c3a16a09b9f4724bd9, error: EthInvalidTxError(InsufficientFunds { fee: 210000000000001, balance: 210000000000000 }) })), hash: 0xd3204bbc0f24d95b3c0b1b6d0f165667511da98d6ac003ff657ee4dada4ef5cf, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2",
+        "result": "refuse"
+      },
+      "name": "refuse_balance_worst_case_at_fee_cap"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xd18e7d406128f597158dda340bda4bb8d1c829c4d51a2949ffd1a7ee4ff5e549, error: EthInvalidTxError(InsufficientFunds { fee: 500042000000000000, balance: 0 }) })), hash: 0xabea78328e59285e59c38619f16a1653ae28a778761928253f0c5b090920d272, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "result": "refuse"
+      },
+      "name": "refuse_fund_then_spend"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_fund_then_spend_partial"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_spend_then_receive"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_binding_consistent"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_binding_empty_block"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_block_size_at_cap"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_size"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(BlockTooLarge { rlp_length: 1052, max_rlp_length: 1051 }), hash: 0xe25e622ef12b6a1b1bfc189743020d784d9c5c17df124395f52a50dec2df2fc5, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 2, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_block_size_one_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(OmmersHash(0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347))",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_ommers_hash_empty_list"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(Difficulty(1))",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_difficulty"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(GasLimit { got: 480000001, want: 480000000 })",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_gas_limit"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(BlobGas { used: Some(131072), excess: Some(0) })",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_blob_gas_used"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(BlobGas { used: Some(0), excess: Some(1) })",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_excess_blob_gas"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block header violates the interop profile: profile 1 header element 22 is not the empty gap 0x80",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_access_list_hash"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(SlotNumber { slot: Some(3), number: 2 })",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_slot_number"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block header violates the interop profile: profile 1 header element 24 (mobileRegistryRoot) is missing",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_no_registry_root"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form",
+        "deferred_fields"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block header violates the interop profile: profile 1 header element 21 (requestsHash) is malformed: unexpected length",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_no_requests_hash"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form",
+        "rewards_root"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block header violates the interop profile: profile 1 header element 17 (withdrawalsRoot) is malformed: unexpected length",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_no_withdrawals_root"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(Extra(TooShort(12)))",
+        "result": "refuse"
+      },
+      "name": "refuse_header_form_legacy_extra"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Provider(HeaderNotFound(Hash(0x1ff3f57f749291682ca2ef6a2a5e6027cf48deb069e234b50ca5b500def2048e))), hash: 0xab7804bcb26c8ce77f5d7450a50a4f080a2d9ec1a0eee6bb0460b7d101b8a667, number: 2, parent_hash: 0x1ff3f57f749291682ca2ef6a2a5e6027cf48deb069e234b50ca5b500def2048e, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "refuse_header_link_parent_hash"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(Parent(\"block 3 names parent 0x53c4a2c2f6f41289b1d6ba9eb54cd499bfaecd9bd3e8f57dd40c5b92f150169b, given parent is block 1 0x53c4a2c2f6f41289b1d6ba9eb54cd499bfaecd9bd3e8f57dd40c5b92f150169b\"))",
+        "result": "refuse"
+      },
+      "name": "refuse_header_link_number"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(TimeSameSlot { time: 1763966984, parent: 1763966984, interval_ms: 8000 })",
+        "result": "refuse"
+      },
+      "name": "refuse_header_link_timestamp_same_slot"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(TimeOffGrid { time: 1763966993, genesis: 1763966984, interval_ms: 8000 })",
+        "result": "refuse"
+      },
+      "name": "refuse_header_link_timestamp_off_grid"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "n42Import": {
+        "error": "import gate: Invalid(BaseFee { got: Some(2000000000), want: 1000000000 })",
+        "result": "refuse"
+      },
+      "name": "refuse_header_link_base_fee"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "payload_header"
+      ],
+      "n42Import": {
+        "error": "hash binding: block 0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537 is not the named block \"0x5547b64090ca2a092337fe56b9d7e7d0d0cdef80337a437775c9328b4a6da398\"",
+        "result": "refuse"
+      },
+      "name": "refuse_payload_header"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "committee_evidence"
+      ],
+      "n42Import": {
+        "error": "committee evidence (emulated): parentBeaconBlockRoot is not the parent's link",
+        "result": "refuse"
+      },
+      "name": "refuse_committee_evidence"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(BodyStateRootDiff(GotExpectedBoxed(GotExpected { got: 0x18262a892874b51015649f9524b5317653c05986a529c6a93287b9a22aeac978, expected: 0x18262a892874b51015649f9524b5317653c05986a529c6a93287b9a22aeac979 }))), hash: 0x4c77fb80f59a4afe2b9e0c79510d813c69d787aad8d689e555207ed1d27e1857, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82",
+        "result": "refuse"
+      },
+      "name": "refuse_deferred_state_root"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(BodyStateRootDiff(GotExpectedBoxed(GotExpected { got: 0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794b, expected: 0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a }))), hash: 0x598be8d60b8c2b6bcb25e463835c6179bce084e6fbc6b64beaf7ef7893728b68, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82",
+        "result": "refuse"
+      },
+      "name": "refuse_deferred_receipts_root"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(BodyStateRootDiff(GotExpectedBoxed(GotExpected { got: 0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794b, expected: 0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a }))), hash: 0xfb354047f8cc7ea054fcb21bc91eee742bcd5773aae6310b49bbbebbcf1c3e8a, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82",
+        "result": "refuse"
+      },
+      "name": "refuse_deferred_logs_bloom"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(BodyStateRootDiff(GotExpectedBoxed(GotExpected { got: 0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794b, expected: 0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a }))), hash: 0x3757ae4db66abec73d1e6160da9480e38356bcf86354c1e5b4342987f41f1b4f, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82",
+        "result": "refuse"
+      },
+      "name": "refuse_deferred_gas_used"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(BodyStateRootDiff(GotExpectedBoxed(GotExpected { got: 0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794b, expected: 0x6730573887c3338abbff7e21029a7edbe65e0c7af904949c61ae36869afe794a }))), hash: 0x5c1de7470290738311d1c0bb4fe7121173b92ec171ec3d09bd667d3b51c076c4, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82",
+        "result": "refuse"
+      },
+      "name": "refuse_deferred_requests_hash"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block transaction root mismatch",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_root_dropped_tx"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block transaction root mismatch",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_root_added_tx"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block transaction root mismatch",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_root_reordered"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block transaction root mismatch",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_root_swapped_body"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_root"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block rewards do not match the header commitment",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_root_header_only"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block rewards do not match the header commitment",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_body_amount"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block rewards do not match the header commitment",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_body_dropped"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block rewards do not match the header commitment",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_body_added"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_root",
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(Other(Custom { kind: Other, error: \"profile 1 (B6): block 2 withdrawals are not this node's rewards: 2 withdrawals carried, 2 expected; first difference at entry 0: expected Withdrawal { index: 0, validator_index: 0, address: 0x12df3ebeb22b47409534175aad0d46ca3dafd1d6, amount: 1000000000 }, got Withdrawal { index: 0, validator_index: 0, address: 0x",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_root_minted"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_root",
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(Other(Custom { kind: Other, error: \"profile 1 (B6): block 2 withdrawals are not this node's rewards: 2 withdrawals carried, 2 expected; first difference at entry 0: expected Withdrawal { index: 0, validator_index: 0, address: 0x12df3ebeb22b47409534175aad0d46ca3dafd1d6, amount: 1000000000 }, got Withdrawal { index: 0, validator_index: 0, address: 0x",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_root_order"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_root",
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(Other(Custom { kind: Other, error: \"profile 1 (B6): block 2 withdrawals are not this node's rewards: 0 withdrawals carried, 2 expected; first difference at entry 0: expected Withdrawal { index: 0, validator_index: 0, address: 0x12df3ebeb22b47409534175aad0d46ca3dafd1d6, amount: 1000000000 }, got none\" })), hash: 0x21488c12dc618621f37343bb431d0a3bea6",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_root_none_paid"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_root",
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block rewards do not match the header commitment",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_root_empty_trie_spelling"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_root",
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "payload: gov5 block 2 rewards do not match its withdrawals root: gov5 reward to 0x12DF3eBeB22b47409534175aAD0D46ca3daFd1D6 of 1000000000000000001 wei is not a whole number of gwei",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_root_not_whole_gwei"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_root",
+        "rewards_body"
+      ],
+      "n42Import": {
+        "error": "payload: gov5 block 2 rewards do not match its withdrawals root: gov5 reward to 0x12DF3eBeB22b47409534175aAD0D46ca3daFd1D6 of 18446744073709551616000000000 wei exceeds the withdrawal amount range",
+        "result": "refuse"
+      },
+      "name": "refuse_rewards_root_over_u64_gwei"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_more_transactions_than_gas_limit_over_21000"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "body_verifiers",
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: body_verifiers: the verifier list is not empty (50 RLP bytes)",
+        "result": "refuse"
+      },
+      "name": "refuse_body_verifiers"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "body_verifiers"
+      ],
+      "n42Import": {
+        "error": "wire decode: body_verifiers: the verifier list is not empty (74 RLP bytes)",
+        "result": "refuse"
+      },
+      "name": "refuse_body_verifiers_well_formed"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "body_zkproof"
+      ],
+      "n42Import": {
+        "error": "wire decode: body_zkproof: a fifth body element of 5 bytes",
+        "result": "refuse"
+      },
+      "name": "refuse_body_zkproof"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "body_zkproof"
+      ],
+      "n42Import": {
+        "error": "wire decode: body_zkproof: a fifth body element of 1 bytes",
+        "result": "refuse"
+      },
+      "name": "refuse_body_zkproof_explicit_empty"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root",
+        "chain_id"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block transaction root mismatch",
+        "result": "refuse"
+      },
+      "name": "order_binding_before_envelope"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link",
+        "tx_root"
+      ],
+      "n42Import": {
+        "error": "wire decode: gov5 block transaction root mismatch",
+        "result": "refuse"
+      },
+      "name": "order_header_before_body"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_high_s_authorization_of_a_sender"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_parity_2_authorization_of_a_sender"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_r_zero_authorization"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xbfd5af73922e5455bcd9e67fc52d8060102de5ae9d9acc16e71aa69242975767, error: EthInvalidTxError(InsufficientFunds { fee: 115792089237316195423570985008687907853269984665640564039457584007913129639935, balance: 115792089237316195423570985008687907853269984665640564039457584007913129639935 }) })), hash: 0x4e2265ab0ad7572ac1d",
+        "result": "refuse"
+      },
+      "name": "refuse_balance_value_overflow"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "refuse_balance_sum_overflow"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "accept_balance_max_fee_u128_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x217fd8daa7e40b4962a1e5d9fd7299a282bd63f5373d3e20a39911cf045b6f47, error: EthInvalidTxError(InsufficientFunds { fee: 7145929705339707732730866756067132440555001, balance: 7145929705339707732730866756067132440555000 }) })), hash: 0x1672d28718672250381430d21ff6d01be1c0e2f7a5aff72886e76d89d25ada32, number: 2, parent_hash:",
+        "result": "refuse"
+      },
+      "name": "refuse_balance_max_fee_u128_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_decode_fee_wider_than_128_bits"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "refuse_tx_decode_fee_near_2_256_over_gas"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce_max",
+        "nonce"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x897273ae371cb5985a9906c07c5a186fba6d6e7b6a87f6db79fc47c451e33609, error: EthInvalidTxError(NonceOverflow) })), hash: 0x10e1074365cb6cc628e05e0d5ff6d359d8fb9117c9bc04b81e5a2ca7055df409, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "width_nonce_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_nonce_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_gas",
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(TransactionGasLimitMoreThanAvailableBlockGas { transaction_gas_limit: 18446744073709551615, block_available_gas: 480000000 })), hash: 0x7b35f0245617b83c9909596ea72037063e914ca1690dd1922a8dca926c4d6809, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "width_gas_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_gas_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x66bbd5896b67faeb5c1460af6073cf2306d1ad17791d2eaec6b005916aa6765e, error: EthInvalidTxError(InvalidChainId { expected: 1144, got: 18446744073709551615 }) })), hash: 0x0183e6f0b3245b55a614ecb463f22e4446ae65eabaf999bda0b2cbdb8366c03f, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd",
+        "result": "refuse"
+      },
+      "name": "width_chain_id_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode",
+        "chain_id",
+        "signature"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_chain_id_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xbfd5af73922e5455bcd9e67fc52d8060102de5ae9d9acc16e71aa69242975767, error: EthInvalidTxError(InsufficientFunds { fee: 115792089237316195423570985008687907853269984665640564039457584007913129639935, balance: 100000000000000000000 }) })), hash: 0x4e2265ab0ad7572ac1de6d7898c42c9cc881a172a4c572975f0d3b53c2f3d96d, number: 2,",
+        "result": "refuse"
+      },
+      "name": "width_value_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_value_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x74e90dd8ad0462f3145116cff9f4be0a37507770095f1cb4a85cc5105a84a92c, error: EthInvalidTxError(InsufficientFunds { fee: 7145929705339707732730866756067132440555001, balance: 100000000000000000000 }) })), hash: 0xcc9469f422dd7e99de2fab38cfd2a7aa211180b5a90e0e1d3064caa7d01cf1be, number: 2, parent_hash: 0x78ac0a40d48dde4c5f4",
+        "result": "refuse"
+      },
+      "name": "width_tip_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_tip_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x217fd8daa7e40b4962a1e5d9fd7299a282bd63f5373d3e20a39911cf045b6f47, error: EthInvalidTxError(InsufficientFunds { fee: 7145929705339707732730866756067132440555001, balance: 100000000000000000000 }) })), hash: 0x1672d28718672250381430d21ff6d01be1c0e2f7a5aff72886e76d89d25ada32, number: 2, parent_hash: 0x78ac0a40d48dde4c5f4",
+        "result": "refuse"
+      },
+      "name": "width_fee_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_fee_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x09936ed0de37df92f628b7f1380f63cd97e8cdfa4523fa0a4bb28c9416378cb1, error: EthInvalidTxError(InsufficientFunds { fee: 7145929705339707732730866756067132440555001, balance: 100000000000000000000 }) })), hash: 0xd5d2e15e55c2ab4d2ef8812137f7e6ce9420ec66afbbd0f779ec834585dff2fd, number: 2, parent_hash: 0x78ac0a40d48dde4c5f4",
+        "result": "refuse"
+      },
+      "name": "width_gas_price_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_gas_price_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "signature"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(Other(AnyError(Left(RecoveryError { source: None }))))), hash: 0x7c169b9103be5af5d891bf99aff12c4653983de31de8c2a3c1f47dab11dc9b3b, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "width_tx_r_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_tx_r_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "signature"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(Other(AnyError(Left(RecoveryError { source: Some(InvalidSignatureS) }))))), hash: 0x16f4d017f4ef7457e725c4ce070f12102bdcf4f8832d3dfecbe848bc8816931f, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "width_tx_s_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_tx_s_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xc1f96c3b1bbba372977013f54a380cf9dc64d38a2d50cba9c5ae0ac1fe464249, error: EthInvalidTxError(InvalidChainId { expected: 1144, got: 18446744073709551615 }) })), hash: 0x207d1724de2e4519ae515f84b4f6626c26dc2b9feeac7fea5c33c1a4548197e6, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd",
+        "result": "refuse"
+      },
+      "name": "width_legacy_v_chain_id_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_type"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Consensus(Other(Custom { kind: Other, error: \"profile 1 (C2): blob transactions are not valid\" })), hash: 0xbc8a75960acdc31919490503921c25c7be41bc7895458cf1c3346d84aac3581a, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "width_blob_fee_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode",
+        "chain_id",
+        "signature"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_legacy_v_chain_id_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode",
+        "tx_type"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_blob_fee_over"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "width_access_list_exact"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_access_list_address_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_access_list_key_over"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "width_auth_chain_id_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_auth_chain_id_over"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "width_auth_nonce_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_auth_nonce_over"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "width_auth_y_parity_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_auth_y_parity_over"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "width_auth_r_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_auth_r_over"
+    },
+    {
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "n42Import": {
+        "result": "accept"
+      },
+      "name": "width_auth_s_max"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_auth_s_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "n42Import": {
+        "error": "wire decode: tx_decode: transaction 0 does not decode",
+        "result": "refuse"
+      },
+      "name": "width_auth_address_over"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xd18e7d406128f597158dda340bda4bb8d1c829c4d51a2949ffd1a7ee4ff5e549, error: EthInvalidTxError(InsufficientFunds { fee: 500042000000000000, balance: 0 }) })), hash: 0xabea78328e59285e59c38619f16a1653ae28a778761928253f0c5b090920d272, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "result": "refuse"
+      },
+      "name": "gov5_shape1_credit_to_fresh_account"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xd18e7d406128f597158dda340bda4bb8d1c829c4d51a2949ffd1a7ee4ff5e549, error: EthInvalidTxError(InsufficientFunds { fee: 500042000000000000, balance: 0 }) })), hash: 0x45de12f416467281dd360a16fc02e50d2f3750a2881fcf88cd6acebae7325fcf, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "result": "refuse"
+      },
+      "name": "gov5_shape2_credit_from_underfunded_type4"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender",
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xd18e7d406128f597158dda340bda4bb8d1c829c4d51a2949ffd1a7ee4ff5e549, error: EthInvalidTxError(InsufficientFunds { fee: 500042000000000000, balance: 0 }) })), hash: 0xd8ef95f875fad6feaaa423bcba7f2ee3db0fde1f63c724e28d276d1c00dac253, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7",
+        "result": "refuse"
+      },
+      "name": "gov5_shape3_credit_to_payee_delegated_in_block"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x0de3103049b1e2c8845dfa158710e540d0abe66a03fbd034017d4ca984a3afec, error: EthInvalidTxError(InvalidNonce { expected: 1, got: 0 }) })), hash: 0x7844ad6af61f38f162efb070ca7676f84528ce64e63a679503804575082dd6e8, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 2, .. })",
+        "result": "refuse"
+      },
+      "name": "gov5_shape4_authority_then_sender"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xcc0484edec42314c5c2e47d788f141a34e4e21f3f2414f36627a80e37d582165, error: EthInvalidTxError(InvalidNonce { expected: 2, got: 1 }) })), hash: 0x814c40614b25356e891ff9bf583f178594445925d81e336a5428a985a004baf2, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 2, .. })",
+        "result": "refuse"
+      },
+      "name": "gov5_shape4_self_sponsored"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "floor_gas"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xb1f5290208972933c1d6cd864bfb1b8ace5e679dc3b6ec4101fbd43dac142a74, error: EthInvalidTxError(GasLimitBelowFloor { required: 80536, got: 55960 }) })), hash: 0xcecfc67063be00c686105f33d240182505d521fd12575bad094d4189ef8bb663, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_t",
+        "result": "refuse"
+      },
+      "name": "gov5_shape5_gas_between_intrinsic_and_floor"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "execution_gas_cap"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x294d085ce1ce3fc3cfbeda01b196dc2e0842d52702ec448ce4f87bdf7d7d588c, error: EthInvalidTxError(IntrinsicGasGreaterThanCap { required: 17039384, cap: 16777216 }) })), hash: 0xec471a8f6b0d1d37de7ccdb31da330cba12cec94c1d96ee003f9d4394c807e69, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e0",
+        "result": "refuse"
+      },
+      "name": "gov5_shape5_floor_over_cap"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id",
+        "fee_cap_below_base_fee"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x61a8162e30ca704b08f9cee21e3fdbeb595fd29ae8167e974d45f70731080fd2, error: EthInvalidTxError(FeeCapLessThanBaseFee { max_fee_per_gas: 999999999, base_fee: 1000000000 }) })), hash: 0x2bbf09803b951917de99d5d421ec5c90c51230adadce35fb82e492efd2a581c9, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db",
+        "result": "refuse"
+      },
+      "name": "order_envelope_before_transaction"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "fee_cap_below_base_fee",
+        "intrinsic_gas",
+        "floor_gas"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x300a2ad326d691da8575f8fae11e3405961ce5b8aab98b8f8ac8f424081291e5, error: EthInvalidTxError(IntrinsicGasTooLow { required: 21000, got: 20999 }) })), hash: 0x1cac400a33ada8bb0beeb2258aeb794cea09f3dcac3a77ad94255998f61727da, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_t",
+        "result": "refuse"
+      },
+      "name": "order_transaction_lowest_index"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "priority_fee_above_fee_cap",
+        "fee_cap_below_base_fee"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x2fbd24091f890d94308fd414262244067f87c6d78bae3f691298e0846db21477, error: EthInvalidTxError(PriorityFeeGreaterThanMaxFee) })), hash: 0x7c70c38ddcc0136cb87a6ee65e506cc1cdfec516962bd831a56f882968dd8974, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "order_within_transaction"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "priority_fee_above_fee_cap",
+        "block_gas"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xf8c3f65febfd0b5ed6ca0beeec0d8ffbbc6f328cf6559b8ba9687531f130bf86, error: EthInvalidTxError(PriorityFeeGreaterThanMaxFee) })), hash: 0x34d21bb2b6d8bea77db7b8ef3514a45b3e01089fd5934a99250763cfb957c54b, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 3, .. })",
+        "result": "refuse"
+      },
+      "name": "order_transaction_before_block_gas"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_gas",
+        "nonce"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x71adef41ef210d18ded52fa5d3255e0b05aaf47af83226dca3993f84b5a09dd2, error: EthInvalidTxError(InvalidNonce { expected: 1, got: 2 }) })), hash: 0x25618292ce8878185649646ef987cd59fb4ee8db5f4791160ff73b4cd083ec9b, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 3, .. })",
+        "result": "refuse"
+      },
+      "name": "order_block_gas_before_state"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender",
+        "nonce"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0xb5463bef4015c92820029bf0f6f7fea866d85729218320cdd54604d028edc539, error: EthInvalidTxError(InvalidNonce { expected: 0, got: 3 }) })), hash: 0x39674f7a2ea0b1dca23d3328fbc27ccb29a86f8b60ddb8b268022e49e157dce8, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 3, .. })",
+        "result": "refuse"
+      },
+      "name": "order_authority_before_state"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "sender_code",
+        "nonce"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x58554dbce22b712e52e25104c0d36a888e44ef72dc25ff604a57897367f69598, error: EthInvalidTxError(RejectCallerWithCode) })), hash: 0x93dca1b564fa7efa0fa6f0670c441f41050b06abd017da412c31d6128b847bd9, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, num_txs: 1, .. })",
+        "result": "refuse"
+      },
+      "name": "order_code_before_nonce"
+    },
+    {
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce",
+        "balance"
+      ],
+      "n42Import": {
+        "error": "engine: Block(InsertBlockError { error: Execution(Validation(InvalidTx { hash: 0x3a800ade92d2318305ae887cd65338fe5c0987df28edda1b65c2da60cbad8313, error: EthInvalidTxError(InsufficientFunds { fee: 42000000000001, balance: 1 }) })), hash: 0xcee6ecbb928184b838221ca0c08aa70374388df5b3f90ed754b9f4d7416467fd, number: 2, parent_hash: 0x78ac0a40d48dde4c5f43e73ba60bb22a9d4149110fb82db3469c2c1e046fd1a7, nu",
+        "result": "refuse"
+      },
+      "name": "order_state_before_balance"
+    }
+  ],
+  "vectorsFile": "p1_includability_vectors_r3.json",
+  "vectorsSchema": "n42-p1-includability-vectors-3",
+  "vectorsSha256": "d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac"
+}

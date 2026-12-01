@@ -1,20 +1,23 @@
 //! n42-rs's Profile-1 includability vectors (r3.1) through the IMPORT path:
-//! each refuse vector as a committed block, through the gov5 wire decode
+//! each vector as a committed block, through the gov5 wire decode
 //! (`decode_profile1_block_rlp`), the Engine payload
 //! (`build_gov5_gossip_execution_data`) and reth's engine
 //! (`BasicEngineValidator::validate_block_with_state` with N42's consensus,
 //! engine validator and QMDB state-root strategy), as in `profile1_import.rs`.
-//! The vote rules (the deferred check) are not run: the list printed is the
-//! refuse vectors whose block the import ACCEPTS.
+//! The vote rules (the deferred check) are not run: the outcome is the
+//! import's alone.
 //!
 //! The parent is the vector's: a block 1 under the vector's fixed hash on top
 //! of a genesis whose alloc holds the vector's `parentState`, its result (the
 //! `executed` fields) filed for the deferred-field comparison. The genesis is
 //! V10's standard genesis on the vectors' slot grid (`genesisTimestamp`,
-//! `blockIntervalMs`). Not run: the Profile-1 import gate's seal, proposer and
-//! QC (the vectors' seal is zero) and the committee-evidence pool (the
-//! vectors' committee link is synthetic). The vectors' block hash is the
-//! header's, admitted as the gate would.
+//! `blockIntervalMs`, the vector's `maxBlockBytes`). Before the engine, what
+//! every orchestrator intake path does: the block must be the named one
+//! (`votedBlockHash`, the committed / proposed hash) and its header must pass
+//! the import gate (`validate_profile1_header`; all but the vectors' zero
+//! seal). The committee-evidence link is emulated with the vector's
+//! `committeeLink`; `committee_evidence_with_the_node_pool` runs the node's
+//! real pool on it.
 //!
 //! `P1_IMPORT_ALL=1` runs every vector, each in its own process (the
 //! executed-fields registry and the installed Profile-1 configuration are
@@ -292,9 +295,32 @@ fn import(file: &Value, vector: &Value) -> Result<(), String> {
         n42_consensus::remember_gov5_native_header(&header_rlp),
         decoded.block_hash
     );
+    // What every orchestrator intake path does before the engine: the
+    // block is the one the QC / proposal names (consensus_loop.rs, the
+    // committed hash; execution_bridge.rs, the payload hash), and its header
+    // passes the import gate (all but the zero seal).
+    if decoded.block_hash != hex_b256(&vector["votedBlockHash"]) {
+        return Err(format!(
+            "hash binding: block {} is not the named block {}",
+            decoded.block_hash, vector["votedBlockHash"]
+        ));
+    }
+    match gate_verdict(file, vector) {
+        Err(refusal) if !refusal.contains("Seal") => return Err(format!("import gate: {refusal}")),
+        _ => {}
+    }
+    // committee_evidence, emulated: the vectors' committee link is a label,
+    // so the pool (which `committee_evidence_with_the_node_pool` runs) is
+    // replaced by the vector's parent link unless `P1_IMPORT_POOL` is set.
+    if std::env::var("P1_IMPORT_POOL").is_err()
+        && decoded.header.parent_beacon_block_root != Some(hex_b256(&p["committeeLink"]))
+    {
+        return Err(
+            "committee evidence (emulated): parentBeaconBlockRoot is not the parent's link".into(),
+        );
+    }
     let payload = n42_consensus_service::replay_import::build_gov5_gossip_execution_data(&decoded)
         .map_err(|error| format!("payload: {error}"))?;
-    let _ = Profile1Header::decode(&header_rlp);
 
     tokio::task::block_in_place(|| -> Result<(), String> {
         let runtime = reth_tasks::Runtime::test();
@@ -463,6 +489,60 @@ fn committee_evidence_with_the_node_pool() {
     }
 }
 
+/// The vector's header through the real import gate
+/// (`Profile1ImportGate::admit_block` -> `validate_profile1_header`, which
+/// every orchestrator and observer intake path runs before the engine),
+/// seeded with the vector's parent as a Profile-1 header. The gate's
+/// validator set is the vector's proposer alone (so B3's proposer check
+/// passes), and the header is re-pointed at that parent (its `parentHash`
+/// only). The seal is checked last; the vectors' seal is zero.
+fn gate_verdict(file: &Value, vector: &Value) -> Result<(), String> {
+    let (_, mut config, genesis_header) =
+        n42_chainspec::profile1::profile1_chain_spec(&genesis(file, vector)).expect("genesis");
+    let mut header = Profile1Header::decode(&hex_bytes(&vector["header"]["rlp"]))
+        .map_err(|error| format!("the header does not decode as Profile 1: {error}"))?;
+    config.validators = vec![n42_chainspec::profile1::Profile1Validator {
+        address: header.header.beneficiary,
+        bls_key: config.validators[0].bls_key.clone(),
+    }];
+    let p = &vector["parent"];
+    let parent = Profile1Header {
+        header: Header {
+            parent_hash: genesis_header.hash(),
+            ommers_hash: B256::ZERO,
+            beneficiary: header.header.beneficiary,
+            number: quantity(&p["number"]),
+            timestamp: quantity(&p["timestamp"]),
+            gas_limit: quantity(&p["gasLimit"]),
+            gas_used: quantity(&p["gasUsed"]),
+            base_fee_per_gas: Some(quantity(&p["baseFeePerGas"])),
+            withdrawals_root: genesis_header.header.withdrawals_root,
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            requests_hash: genesis_header.header.requests_hash,
+            slot_number: Some(quantity(&p["number"])),
+            extra_data: n42_chainspec::profile1::profile1_extra(1, &[]),
+            ..Default::default()
+        },
+        mobile_registry_root: B256::ZERO,
+    };
+    let mut gate =
+        n42_consensus_service::profile1_header::Profile1ImportGate::new(&config, parent.clone())
+            .expect("gate");
+    header.header.parent_hash = parent.hash();
+    let block = n42_network::Gov5GossipBlock {
+        block_hash: header.hash(),
+        header: header.header.clone(),
+        transactions: Vec::new(),
+        rewards: Vec::new(),
+        mobile_registry_root: Some(header.mobile_registry_root),
+    };
+    gate.admit_block(&block)
+        .map(|_| ())
+        .map_err(|refusal| format!("{refusal:?}"))
+}
+
 /// The four header vectors through the real import gate
 /// (`Profile1ImportGate::admit_block` -> `validate_profile1_header`), seeded
 /// with the vector's parent as a Profile-1 header. The gate's validator set
@@ -489,57 +569,7 @@ fn header_vectors_through_the_import_gate() {
             .iter()
             .find(|vector| vector["name"] == name)
             .expect(name);
-        let (_, mut config, genesis_header) =
-            n42_chainspec::profile1::profile1_chain_spec(&genesis(&file, vector)).expect("genesis");
-        let header = Profile1Header::decode(&hex_bytes(&vector["header"]["rlp"]));
-        let mut header = match header {
-            Ok(header) => header,
-            Err(error) => {
-                println!("GATE {name}: the header does not decode as Profile 1: {error}");
-                assert!(name.starts_with("refuse_"));
-                continue;
-            }
-        };
-        config.validators = vec![n42_chainspec::profile1::Profile1Validator {
-            address: header.header.beneficiary,
-            bls_key: config.validators[0].bls_key.clone(),
-        }];
-        let p = &vector["parent"];
-        let parent = Profile1Header {
-            header: Header {
-                parent_hash: genesis_header.hash(),
-                ommers_hash: B256::ZERO,
-                beneficiary: header.header.beneficiary,
-                number: quantity(&p["number"]),
-                timestamp: quantity(&p["timestamp"]),
-                gas_limit: quantity(&p["gasLimit"]),
-                gas_used: quantity(&p["gasUsed"]),
-                base_fee_per_gas: Some(quantity(&p["baseFeePerGas"])),
-                withdrawals_root: genesis_header.header.withdrawals_root,
-                blob_gas_used: Some(0),
-                excess_blob_gas: Some(0),
-                parent_beacon_block_root: Some(B256::ZERO),
-                requests_hash: genesis_header.header.requests_hash,
-                slot_number: Some(quantity(&p["number"])),
-                extra_data: n42_chainspec::profile1::profile1_extra(1, &[]),
-                ..Default::default()
-            },
-            mobile_registry_root: B256::ZERO,
-        };
-        let mut gate = n42_consensus_service::profile1_header::Profile1ImportGate::new(
-            &config,
-            parent.clone(),
-        )
-        .expect("gate");
-        header.header.parent_hash = parent.hash();
-        let block = n42_network::Gov5GossipBlock {
-            block_hash: header.hash(),
-            header: header.header.clone(),
-            transactions: Vec::new(),
-            rewards: Vec::new(),
-            mobile_registry_root: Some(header.mobile_registry_root),
-        };
-        let verdict = gate.admit_block(&block);
+        let verdict = gate_verdict(&file, vector);
         println!("GATE {name}: {verdict:?}");
         let refusal = format!("{verdict:?}");
         assert!(verdict.is_err());
