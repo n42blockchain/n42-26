@@ -17,7 +17,10 @@
 //! be the same result the leader filed.
 
 use alloy_consensus::{BlockBody, EMPTY_OMMER_ROOT_HASH, Header, proofs};
-use alloy_eips::{eip2718::Decodable2718, eip4895::Withdrawals};
+use alloy_eips::{
+    eip2718::Decodable2718,
+    eip4895::{Withdrawal, Withdrawals},
+};
 use alloy_primitives::{Address, B256, Bloom};
 use alloy_rpc_types_engine::ExecutionData;
 use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, Profile1Header};
@@ -140,11 +143,15 @@ fn produce(
     view: u64,
     transactions: Vec<N42TxEnvelope>,
     keys: &[BlsSecretKey],
+    tamper: impl FnOnce(&mut Vec<Withdrawal>),
 ) -> eyre::Result<Produced> {
     let leader = (view % config.validators.len() as u64) as usize;
     let coinbase = config.validators[leader].address;
-    let rewards = rewards(config, coinbase);
-    let withdrawals = n42_consensus::gov5_rewards_to_withdrawals(&rewards)?;
+    // `tamper` stands for a leader paying other rewards: it builds,
+    // executes and seals the block over the withdrawals it chose.
+    let mut withdrawals = n42_consensus::gov5_rewards_to_withdrawals(&rewards(config, coinbase))?;
+    tamper(&mut withdrawals);
+    let rewards = n42_consensus::gov5_withdrawals_to_rewards(&withdrawals);
     let number = parent.header.number + 1;
     // AM27 (A17/B4): the next slot on the genesis grid.
     let timestamp = parent.header.timestamp + config.block_interval_ms / 1000;
@@ -345,6 +352,7 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
                 view,
                 v3_transactions(case),
                 &keys,
+                |_| {},
             )?;
             let hash = produced.header.hash();
             assert_eq!(produced.payload.block_hash(), hash);
@@ -509,4 +517,164 @@ fn profile1_block_import_refuses_transaction_types_outside_c1_c4() {
         checked += 1;
     }
     assert!(checked >= 8, "the decodable V4 cases were checked");
+}
+
+/// B6 / A8 on block import: a Profile-1 block whose withdrawals are not
+/// exactly this node's rewards for it (`devBlockReward` to its coinbase,
+/// then to the faucet; index = position, validator index 0) is refused
+/// before execution, even though its leader sealed a header committing to
+/// them. gov5 refuses the same blocks (`checkProfile1Rewards`); importing
+/// them would split the chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile1_block_import_refuses_withdrawals_that_are_not_the_rewards() -> eyre::Result<()> {
+    let (spec, config, genesis_header) =
+        n42_chainspec::profile1::profile1_chain_spec(&genesis()).expect("Profile-1 genesis");
+    let spec = Arc::new(spec);
+    let genesis_hash = genesis_header.hash();
+    n42_consensus::remember_gov5_native_header(&genesis_header.encode());
+    n42_consensus::remember_executed_fields(
+        genesis_hash,
+        n42_consensus::ExecutedFields::carried_by(&genesis_header.header),
+    )?;
+    let keys = validator_keys();
+    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+    assert_eq!(reth_db_common::init::init_genesis(&factory)?, genesis_hash);
+    let overlay = factory.overlay_manager().clone();
+    let provider = BlockchainProvider::new(factory.clone())?;
+    let genesis_tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+    let genesis_root = B256::from(genesis_tree.root());
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(Gov5QmdbStateRootStore::persistent(
+        genesis_hash,
+        genesis_root,
+        genesis_tree.snapshot(),
+        100,
+        directory.path().join("state.bin"),
+    )?);
+    let evm = N42EvmConfig::new(spec.clone());
+    let genesis_sealed: SealedHeader<Header> = spec.sealed_genesis_header();
+    assert!(
+        !config.dev_block_reward.is_zero(),
+        "rewards are due on every block"
+    );
+
+    type Tamper = fn(&mut Vec<Withdrawal>);
+    // The control comes last: the wrong-index blocks share its hash (the
+    // rewards root commits neither index field).
+    let cases: [(&str, Tamper, bool); 10] = [
+        ("wrong amount", |w| w[0].amount += 1, false),
+        ("wrong faucet amount", |w| w[1].amount -= 1, false),
+        (
+            "wrong recipient",
+            |w| w[0].address = Address::repeat_byte(0x77),
+            false,
+        ),
+        (
+            "extra entry",
+            |w| {
+                let extra = Withdrawal { index: 2, ..w[1] };
+                w.push(extra);
+            },
+            false,
+        ),
+        ("missing entry", |w| w.truncate(1), false),
+        (
+            "swapped order",
+            |w| {
+                w.swap(0, 1);
+                w[0].index = 0;
+                w[1].index = 1;
+            },
+            false,
+        ),
+        ("empty list where rewards are due", Vec::clear, false),
+        ("wrong withdrawal index", |w| w[1].index = 7, false),
+        ("wrong validator index", |w| w[0].validator_index = 3, false),
+        ("correct rewards", |_| {}, true),
+    ];
+
+    tokio::task::block_in_place(|| -> eyre::Result<()> {
+        let tree_config = TreeConfig::default();
+        let mut state = EngineApiTreeState::new(
+            10,
+            10,
+            tree_config.invalid_header_hit_eviction_threshold(),
+            genesis_sealed.num_hash(),
+            reth_engine_tree::engine::EngineApiKind::Ethereum,
+            overlay.clone(),
+        );
+        let canonical = provider.canonical_in_memory_state();
+        let mut engine = BasicEngineValidator::new(
+            provider.clone(),
+            Arc::new(
+                n42_consensus::N42Consensus::new(spec.clone())
+                    .with_header_profile(N42HeaderProfile::Gov5H2),
+            ),
+            evm.clone(),
+            N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2),
+            tree_config,
+            Box::new(reth_engine_primitives::NoopInvalidBlockHook::default()),
+            overlay.clone(),
+            reth_tasks::Runtime::test(),
+        )
+        .with_state_root_strategy(Arc::new(
+            n42_node::qmdb_state_root::Gov5QmdbStateRootStrategy::new(store.clone())
+                .with_chain_spec(spec.clone()),
+        ));
+        let mut failures = Vec::new();
+        for (name, tamper, valid) in cases {
+            // Each block is built on genesis from a fresh QMDB tree.
+            let mut tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+            let produced = produce(
+                &spec,
+                &config,
+                &evm,
+                &mut tree,
+                provider.state_by_block_hash(genesis_hash)?,
+                &genesis_header,
+                1,
+                v3_transactions("plain-transfer"),
+                &keys,
+                tamper,
+            )?;
+            let coinbase = config.validators[produced.leader].address;
+            let due = n42_consensus::gov5_rewards_to_withdrawals(&rewards(&config, coinbase))?;
+            assert_eq!(
+                valid,
+                produced.payload.payload.withdrawals() == Some(&due),
+                "{name}: the case carries the due withdrawals exactly when it is the control"
+            );
+            // The leader's header commits to what it paid: the block binds
+            // to its hash, so only the rewards rule can refuse it.
+            assert_eq!(
+                produced.header.header.withdrawals_root,
+                Some(n42_consensus::gov5_native_rewards_root(&produced.rewards)),
+                "{name}"
+            );
+            let verdict = engine.validate_block_with_state::<N42EngineTypes>(
+                BlockOrPayload::Payload(produced.payload),
+                TreeCtx::new(&mut state, &canonical),
+            );
+            if valid {
+                let checked =
+                    verdict.map_err(|e| eyre::eyre!("{name}: refused by the engine: {e:?}"))?;
+                assert_eq!(
+                    checked.executed_block.recovered_block().hash(),
+                    produced.header.hash()
+                );
+            } else {
+                // Every case is tried; the failures are reported together.
+                match verdict {
+                    Ok(_) => failures.push(format!("{name}: imported")),
+                    Err(refused) if !format!("{refused:?}").contains("profile 1 (B6)") => {
+                        failures.push(format!("{name}: refused by another rule: {refused:?}"))
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    })?;
+    Ok(())
 }

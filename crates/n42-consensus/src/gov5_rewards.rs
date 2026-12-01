@@ -81,6 +81,81 @@ pub fn gov5_rewards_to_withdrawals(
         .collect()
 }
 
+/// gov5's `Finalize` rewards for a block of `beneficiary` (A8, B6):
+/// `hotstuff.devBlockReward` to the coinbase and then to `devFaucetAddress`,
+/// none when the reward is zero and no faucet entry when the faucet is the
+/// zero address. Read from the genesis, so one rule serves the producer and
+/// block import.
+pub fn gov5_dev_rewards(
+    genesis: &alloy_genesis::Genesis,
+    beneficiary: Address,
+) -> Result<Vec<Gov5Reward>, String> {
+    let config = genesis
+        .config
+        .extra_fields
+        .get("hotstuff")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("native producer requires config.hotstuff")?;
+    let amount = config
+        .get("devBlockReward")
+        .ok_or("native producer requires devBlockReward")?;
+    let amount: U256 = amount
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| amount.to_string())
+        .parse()
+        .map_err(|_| "invalid devBlockReward")?;
+    let faucet: Address = config
+        .get("devFaucetAddress")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("native producer requires devFaucetAddress")?
+        .parse()
+        .map_err(|_| "invalid devFaucetAddress")?;
+    let mut rewards = Vec::new();
+    if !amount.is_zero() {
+        rewards.push(Gov5Reward {
+            address: beneficiary,
+            amount,
+        });
+        if !faucet.is_zero() {
+            rewards.push(Gov5Reward {
+                address: faucet,
+                amount,
+            });
+        }
+    }
+    Ok(rewards)
+}
+
+/// [`gov5_dev_rewards`] as the withdrawals a block of `beneficiary` must
+/// carry, exactly: position as index, validator index zero.
+pub fn gov5_dev_reward_withdrawals(
+    genesis: &alloy_genesis::Genesis,
+    beneficiary: Address,
+) -> Result<Vec<Withdrawal>, String> {
+    gov5_rewards_to_withdrawals(&gov5_dev_rewards(genesis, beneficiary)?)
+        .map_err(|error| error.to_string())
+}
+
+/// Profile 1 (B6): `carried`, a block's body withdrawals, must be exactly
+/// [`gov5_dev_reward_withdrawals`] for its coinbase. gov5 requires
+/// `hash(executed rewards) == hash(body rewards)` over the flat
+/// `[address, amount]` commitment; the list equality here implies it, and
+/// also pins the two EIP-4895 fields gov5 rewards do not have (index =
+/// position, validator index 0), which that hash does not cover.
+pub fn check_profile1_reward_withdrawals(
+    genesis: &alloy_genesis::Genesis,
+    beneficiary: Address,
+    carried: Option<&[Withdrawal]>,
+) -> Result<(), String> {
+    let expected = gov5_dev_reward_withdrawals(genesis, beneficiary)
+        .map_err(|error| format!("no rewards rule: {error}"))?;
+    match carried {
+        Some(carried) if carried == expected.as_slice() => Ok(()),
+        carried => Err(format!("carried {carried:?}, expected {expected:?}")),
+    }
+}
+
 /// The inverse of [`gov5_rewards_to_withdrawals`].
 pub fn gov5_withdrawals_to_rewards(withdrawals: &[Withdrawal]) -> Vec<Gov5Reward> {
     withdrawals
