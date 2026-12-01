@@ -76,3 +76,9 @@ The code is the same as in 1e35881: main 8bd829b only adds devlog-219 on top of 
 - [ ] Byte checks for the two V14-1 refusals when rs publishes them
 - [ ] Journal replay: skip non-canonical records at or below the committed height, at debug level (from mxv131)
 - v1.5: BLS check of embedded QCs in gossip validation (Reject at gossip)
+
+## Correction to ruling 1 (n42-58, later on 2026-11-30)
+
+- The V14-1 floor is always W0 + 2, also when W0 = 0 (genesis only), so the floor is then 2. rs showed that otherwise a correct key could vote twice in view 1. The genesis QC still counts as a valid certificate.
+- Floor 0 only comes from the operator knob, for a key that has never signed.
+- rs is posting a new draft head with changed V14-1/V14-2 vectors (kind 8, `N42VIEWRPT`, an explicit `changes_hash`). Re-check them after the box window (after 00:10). The fixture and the preimage builders in `v14_draft_vectors.rs` follow the new head then.
