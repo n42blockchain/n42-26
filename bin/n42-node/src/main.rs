@@ -2576,12 +2576,19 @@ fn main() {
             None
         };
         // CP1: the pivot `n42-init-snapshot` started this Profile-1 node at.
-        let cp1_start = if profile1_node {
+        let cp1_record = if profile1_node {
             cp1_anchor::Cp1Anchor::read(&data_dir)?
-                .map(|anchor| (anchor.pivot_number, anchor.pivot_hash))
         } else {
             None
         };
+        let cp1_start = cp1_record
+            .as_ref()
+            .map(|anchor| (anchor.pivot_number, anchor.pivot_hash));
+        // CP1 section 7: JSON-RPC serves no history below the snapshot.
+        let cp1_snapshot = cp1_record.as_ref().map(cp1_anchor::Cp1Anchor::snapshot_bounds);
+        if let Some(bounds) = &cp1_snapshot {
+            info!(target: "n42::cli", number = bounds.number, state_from = bounds.state_from, headers_from = bounds.headers_from, "CP1: JSON-RPC history starts at the snapshot (n42_lowestAvailableBlock)");
+        }
         // Checkpoint-anchored execution without a local QMDB forest: the
         // execution layer was initialised at a gov5 applied head by
         // `n42-init-snapshot`, every block is still fully executed, but the
@@ -2948,7 +2955,8 @@ fn main() {
         let mut n42_node = N42Node::new(consensus_state.clone())
             .with_validator_set_resolver(validator_set_resolver)
             .with_header_profile(header_profile)
-            .with_rpc_batches(rpc_batches);
+            .with_rpc_batches(rpc_batches)
+            .with_cp1_snapshot(cp1_snapshot);
         if let Some(bootstrap) = &qmdb_execution {
             n42_node::payload::set_builder_qmdb_store(bootstrap.store.clone());
             n42_node = n42_node.with_gov5_qmdb_state_root_store(bootstrap.store.clone());

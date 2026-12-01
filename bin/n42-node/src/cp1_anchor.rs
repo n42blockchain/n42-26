@@ -45,6 +45,28 @@ pub struct Cp1Anchor {
     /// The highest view of any certificate in the bundle that verified: the
     /// anchor QC and every QC embedded in the shipped headers.
     pub q: u64,
+    /// hash(P+1), the first block with a body (`n42_lowestAvailableBlock`).
+    /// Absent in records written before CP1 section 7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_block_hash: Option<B256>,
+}
+
+impl Cp1Anchor {
+    /// The JSON-RPC bounds of a node started at this record (section 7).
+    /// (Used by the node, not by the init binary.)
+    #[allow(dead_code)]
+    pub fn snapshot_bounds(&self) -> n42_node::cp1_rpc::SnapshotBounds {
+        n42_node::cp1_rpc::SnapshotBounds::at(
+            self.pivot_number,
+            self.next_block_hash.unwrap_or_else(|| {
+                if self.anchor_block_number == self.pivot_number + 1 {
+                    self.anchor_block_hash
+                } else {
+                    B256::ZERO
+                }
+            }),
+        )
+    }
 }
 
 impl Cp1Anchor {

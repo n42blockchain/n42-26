@@ -168,3 +168,36 @@ Follow-up requested by n42-58:
 - (2) Mutation test `constructor_slots_with_a_post_constructor_original_fail_the_check`: the originals of the created accounts' slots are set to the constructor's values (that is, read after the constructor ran). C slot 1 then drops out of the write set and the check fails with "C slot 1".
 
 The literal mutation, taking the original from the pre-block state reader, is a no-op here. A created account has no storage before the block, so the reader returns 0, the same value the bundle already holds. The test asserts this too.
+
+## CP1 section 7: no history below the snapshot
+
+Design: a jsonrpsee middleware, `n42_node::cp1_rpc::Cp1SnapshotLayer`. It is the innermost layer of `N42RpcMiddleware` (compat → batches → cp1 → router), so it decides before any provider is read and so reth's zero-hash dummy headers are never reached. With a concurrent batch it sees the batch call by call. With a sequential batch its own `batch` handles it: an untouched batch is forwarded whole, and a touched one is answered entry by entry, in order. A router-level method was considered and rejected: the gating must cover reth's own `eth_*`/`debug_*` methods, which only a middleware sees first.
+
+Bounds (`SnapshotBounds::at(H, hash(H+1))`):
+- `number = H+1`;
+- `stateFrom = H`;
+- `headersFrom = max(H-255, 1)`.
+
+They come from `cp1-anchor.json`, through `Cp1Anchor::snapshot_bounds`. The record gains `next_block_hash`, an optional field written by init. Older records fall back to the anchor block's hash when the QC names P+1.
+
+Behaviour:
+- `n42_lowestAvailableBlock` is answered by the layer. On a genesis-synced node all its fields are 0.
+- Each gated method has a kind and a parameter index:
+  - header methods (`eth_getHeaderByNumber`, `debug_getRawHeader`);
+  - block methods (`eth_getBlockByNumber`, receipts, raw block/receipts/txs, tx-by-index, `trace_block`, `debug_traceBlockByNumber`, …);
+  - state methods (`eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `debug_traceCall`, `eth_getStorageAt`, `eth_getProof`);
+  - `eth_getLogs` (`fromBlock` and `toBlock`).
+- A number below the kind's bound returns -32010 "block below the snapshot", with data `{requested, lowestAvailableBlock, stateFrom, headersFrom}`.
+- `earliest` is rewritten to the bound. EIP-1898 `{blockNumber}` objects are handled the same way.
+- `0x0` is served for headers and blocks (genesis), but refused for state and logs.
+- Requests by hash, tags other than `earliest`, and omitted blocks pass unchanged.
+
+`N42RpcMiddleware` lost `Copy`, since it now holds an `Arc`.
+
+Tests (`cp1_rpc::tests`, 6 in all):
+- the bounds;
+- refusals per kind;
+- genesis;
+- the `earliest` rewrites;
+- a live jsonrpsee server covering the method answer, the error object, a rewrite and a mixed batch;
+- a genesis-synced node.

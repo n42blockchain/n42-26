@@ -6,6 +6,7 @@ use crate::native_rpc::N42EthApiBuilder;
 use crate::payload::N42PayloadBuilder;
 use crate::pool::N42PoolBuilder;
 use crate::qmdb_state_root::{Gov5QmdbStateRootStore, N42EngineTreeValidatorBuilder};
+use crate::cp1_rpc::{Cp1SnapshotLayer, SnapshotBounds};
 use crate::rpc_batch::{ConcurrentBatchLayer, N42RpcMiddleware};
 use crate::rpc_compat::Gov5RpcCompatLayer;
 use n42_consensus::{N42HeaderProfile, ValidatorSetResolver};
@@ -42,6 +43,8 @@ pub struct N42Node {
     pub trusted_state_root: bool,
     /// How the calls of one JSON-RPC batch are scheduled.
     pub rpc_batches: ConcurrentBatchLayer,
+    /// CP1 section 7: the snapshot bounds of a checkpoint-started node.
+    pub cp1_snapshot: Option<SnapshotBounds>,
 }
 
 impl std::fmt::Debug for N42Node {
@@ -58,6 +61,7 @@ impl std::fmt::Debug for N42Node {
             )
             .field("trusted_state_root", &self.trusted_state_root)
             .field("rpc_batches", &self.rpc_batches)
+            .field("cp1_snapshot", &self.cp1_snapshot)
             .finish()
     }
 }
@@ -71,7 +75,14 @@ impl N42Node {
             qmdb_state_root_store: None,
             trusted_state_root: false,
             rpc_batches: ConcurrentBatchLayer::default(),
+            cp1_snapshot: None,
         }
+    }
+
+    /// Gate JSON-RPC history below a CP1 snapshot (section 7).
+    pub const fn with_cp1_snapshot(mut self, bounds: Option<SnapshotBounds>) -> Self {
+        self.cp1_snapshot = bounds;
+        self
     }
 
     /// Schedule a JSON-RPC batch's calls as the layer says (`N42_RPC_BATCH_CONCURRENCY`).
@@ -275,6 +286,7 @@ where
         let rpc_middleware = N42RpcMiddleware {
             compat: Gov5RpcCompatLayer::new(self.header_profile == N42HeaderProfile::Gov5H2),
             batches: self.rpc_batches,
+            cp1: Cp1SnapshotLayer::new(self.cp1_snapshot),
         };
         N42AddOns::new(RpcAddOns::new(
             N42EthApiBuilder,

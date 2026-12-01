@@ -380,6 +380,7 @@ fn cp1_init(
         anchor_block_hash: anchor.qc_block.1,
         anchor_qc_view: anchor.qc_view,
         q: anchor.q,
+        next_block_hash: Some(anchor.next.hash),
     };
     let path = record.write(&node_dir)?;
     if cp1_anchor::Cp1Anchor::read(&node_dir)?.as_ref() != Some(&record) {
