@@ -74,3 +74,12 @@ approval by sha.
 
 The runbook keeps its own `/proc/<pid>/environ` and cmdline check for the pinned 1e35881, which has only the
 denylist. rs writes that check from the audit file.
+
+## 5. TWIG_NO_SIMD: value 1 only (n42-58, 2026-12-01)
+
+`kernel()` in n42-twig-core tests only whether the variable is present, so `TWIG_NO_SIMD=0` selects the scalar
+kernel too. `PROFILE1_ALLOWED_ENV_VALUES` now fixes its value to `1`, and any other value refuses the start.
+`refuse_profile1_env` checks names first and values second (`refuse_profile1_env_vars`).
+
+Test `twig_no_simd_is_accepted_only_as_1` covers `1` (accepted) against `0`, empty, `true`, `yes` and `1 `
+(refused). Mutation: an empty value table fails it.

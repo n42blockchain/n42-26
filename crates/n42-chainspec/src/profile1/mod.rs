@@ -315,7 +315,53 @@ where
 /// name outside [`PROFILE1_ALLOWED_ENV`]. Names on the AM10 denylist are
 /// named as such in the message.
 pub fn refuse_profile1_env() -> Result<(), Profile1GenesisError> {
-    refuse_profile1_env_names(std::env::vars_os().map(|(name, _)| name))
+    refuse_profile1_env_vars(std::env::vars_os())
+}
+
+/// Allowed names whose value is fixed too: any other value refuses. A
+/// reader that tests only for presence (`TWIG_NO_SIMD` takes the scalar
+/// kernel for any value, even `0`) must not mean something an operator did
+/// not write.
+pub const PROFILE1_ALLOWED_ENV_VALUES: &[(&str, &[&str])] = &[("TWIG_NO_SIMD", &["1"])];
+
+/// [`refuse_profile1_env`] over given `(name, value)` pairs: the allowlist
+/// on the names, then [`PROFILE1_ALLOWED_ENV_VALUES`] on the values.
+pub fn refuse_profile1_env_vars<I, N, V>(vars: I) -> Result<(), Profile1GenesisError>
+where
+    I: IntoIterator<Item = (N, V)>,
+    N: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let vars: Vec<(N, V)> = vars.into_iter().collect();
+    refuse_profile1_env_names(vars.iter().map(|(name, _)| name.as_ref()))?;
+    let mut bad: Vec<String> = vars
+        .iter()
+        .filter_map(|(name, value)| {
+            let (allowed_name, values) = PROFILE1_ALLOWED_ENV_VALUES
+                .iter()
+                .find(|(allowed, _)| allowed.as_bytes() == name.as_ref().as_encoded_bytes())?;
+            let value = value.as_ref();
+            if values
+                .iter()
+                .any(|v| v.as_bytes() == value.as_encoded_bytes())
+            {
+                return None;
+            }
+            let accepted = values.join(", ");
+            Some(format!(
+                "{allowed_name}={} (accepted: {accepted})",
+                value.to_string_lossy()
+            ))
+        })
+        .collect();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    bad.sort_unstable();
+    Err(Profile1GenesisError(format!(
+        "environment sets an allowed variable to a value a Profile 1 process does not accept (V14-4): {}",
+        bad.join("; ")
+    )))
 }
 
 /// [`refuse_profile1_env`] over a given list of names.

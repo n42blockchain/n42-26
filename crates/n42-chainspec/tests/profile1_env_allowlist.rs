@@ -161,3 +161,17 @@ fn a_name_that_is_not_utf8_is_still_refused() {
     assert!(found[0].starts_with("N42_FAST"));
     assert!(refuse_profile1_env_names([name]).is_err());
 }
+
+#[test]
+fn twig_no_simd_is_accepted_only_as_1() {
+    use n42_chainspec::profile1::refuse_profile1_env_vars;
+    refuse_profile1_env_vars([("TWIG_NO_SIMD", "1"), ("N42_DATA_DIR", "/x")]).unwrap();
+    for value in ["0", "", "true", "yes", "1 "] {
+        let error = refuse_profile1_env_vars([("TWIG_NO_SIMD", value)]).unwrap_err();
+        assert!(error.0.contains("TWIG_NO_SIMD="), "{value:?}: {error:?}");
+    }
+    // Other allowed names keep any value; names are still checked first.
+    refuse_profile1_env_vars([("N42_ENABLE_DHT", "0"), ("N42_ENABLE_MDNS", "1")]).unwrap();
+    let error = refuse_profile1_env_vars([("N42_FAST_TRANSFER", "1")]).unwrap_err();
+    assert!(error.0.contains("N42_FAST_TRANSFER"), "{error:?}");
+}
