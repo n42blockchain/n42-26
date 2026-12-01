@@ -147,11 +147,11 @@ pub enum ConsensusEvent {
     /// both in one event prevents H2's extends-justify check from racing a
     /// separate metadata update.
     BlockImportedWithParent { block_hash: B256, parent_hash: B256 },
-    /// Profile 1, Phase B (design 3.5/3.6): the block passed the deferred
-    /// proposal check (its carried fields are this node's result for
-    /// `parent_hash` and its transactions are includable) before its import
-    /// completed. Releases the Round-1 vote only; the CommitVote still waits
-    /// for this node's execution (`BlockImportedWithParent`).
+    /// Profile 1 (design 3.5/3.6): the block passed the deferred proposal
+    /// check (its carried fields are this node's result for `parent_hash`
+    /// and its transactions are includable). The definite verdict the
+    /// Round-1 vote needs besides this node's import
+    /// (`BlockImportedWithParent`); it sends no vote on its own.
     BlockChecked { block_hash: B256, parent_hash: B256 },
     /// Profile 1: the deferred proposal check refused the block. Its Round-1
     /// vote is withheld even if its import later succeeds (gov5 votes on the
@@ -429,6 +429,13 @@ pub struct ConsensusEngine {
     /// Profile 1: blocks the deferred proposal check refused; never given
     /// the Round-1 vote.
     pub(super) refused_blocks: BoundedFifoMap<B256, ()>,
+    /// Profile 1: this node runs the deferred proposal check on every block
+    /// it is asked to vote on, so the Round-1 vote waits for its verdict
+    /// ("Checked", [`Self::checked_parents`]); the import alone no longer
+    /// releases it. Off (today's rule: the import releases the vote) when
+    /// the execution layer has no check. See
+    /// [`ConsensusEngine::set_round1_check_required`].
+    pub(super) round1_check_required: bool,
     /// AM38 item 9: the persisted current view this node restarted from. It
     /// never proposes in a view at or below it. Zero (no floor) on a fresh
     /// start; set by the node from the snapshot through
@@ -532,6 +539,7 @@ impl ConsensusEngine {
             durable_locked_qc: QuorumCertificate::genesis(),
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
+            round1_check_required: false,
             proposal_floor: 0,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
@@ -657,6 +665,7 @@ impl ConsensusEngine {
             durable_locked_qc,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
+            round1_check_required: false,
             proposal_floor: 0,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
@@ -695,6 +704,30 @@ impl ConsensusEngine {
     pub fn set_vote_rules(&mut self, rules: crate::VoteRules) {
         self.vote_rules = rules;
         self.sync_backoff_group();
+    }
+
+    /// Profile 1: whether the Round-1 vote waits for the deferred proposal
+    /// check's "Checked" verdict ([`ConsensusEvent::BlockChecked`]) instead
+    /// of being released by this node's import of the block. The node sets
+    /// it when its execution layer runs the check; without a check (it
+    /// reports `Unsupported`) the import keeps releasing the vote. No effect
+    /// off Profile 1. Call before the engine processes its first event.
+    pub fn set_round1_check_required(&mut self, required: bool) {
+        self.round1_check_required = required;
+    }
+
+    /// Whether the Round-1 vote waits for the deferred check's verdict
+    /// ([`Self::set_round1_check_required`]).
+    pub fn round1_check_required(&self) -> bool {
+        self.round1_check_required
+    }
+
+    /// The view and block of the proposal whose Round-1 vote is pending
+    /// (execution-gated profiles), if any.
+    pub fn pending_round1_proposal(&self) -> Option<(ViewNumber, B256)> {
+        self.pending_proposal
+            .as_ref()
+            .map(|pending| (pending.view, pending.block_hash))
     }
 
     /// A14: refuses to act under a signing profile the chain's rules do not
@@ -8891,5 +8924,192 @@ mod tests {
         assert_eq!(engine.consecutive_timeouts(), 0);
         assert_ne!(engine.round_state.phase(), Phase::TimedOut);
         assert!(am33b_own_timeouts(&drain(&mut rx), 0).is_empty());
+    }
+
+    // ── Gap 1: the Round-1 vote waits for the deferred check's verdict ──
+
+    /// A Profile-1 follower at view 5 that runs the deferred check, with a
+    /// proposal for `block` justified by a view-3 QC; returns the engine and
+    /// the justify block (the block's parent).
+    fn gap1_engine(
+        check_required: bool,
+        block: B256,
+    ) -> (ConsensusEngine, B256, mpsc::Receiver<EngineOutput>) {
+        let (mut engine, sks, vs, rx) = v131_profile1_engine_at(5);
+        engine.set_round1_check_required(check_required);
+        let justify = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        let parent = justify.block_hash;
+        let proposal = v131_proposal(&engine, 5, block, justify, &sks);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_ne!(engine.last_voted_view(), 5, "no vote on the proposal alone");
+        (engine, parent, rx)
+    }
+
+    fn gap1_import(engine: &mut ConsensusEngine, block: B256, parent: B256) {
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: parent,
+            })
+            .unwrap();
+    }
+
+    fn gap1_checked(engine: &mut ConsensusEngine, block: B256, parent: B256) {
+        engine
+            .process_event(ConsensusEvent::BlockChecked {
+                block_hash: block,
+                parent_hash: parent,
+            })
+            .unwrap();
+    }
+
+    /// The Round-1 votes among the engine's outputs so far.
+    fn gap1_votes(rx: &mut mpsc::Receiver<EngineOutput>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|output| {
+                matches!(
+                    output,
+                    EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
+                        | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(_))
+                )
+            })
+            .count()
+    }
+
+    /// Import first, then the verdict: one vote, when the verdict lands.
+    #[test]
+    fn gap1_import_then_checked_votes_once() {
+        let block = B256::repeat_byte(0x55);
+        let (mut engine, parent, mut rx) = gap1_engine(true, block);
+        gap1_import(&mut engine, block, parent);
+        assert_ne!(engine.last_voted_view(), 5, "the import alone does not vote");
+        gap1_checked(&mut engine, block, parent);
+        assert_eq!(engine.last_voted_view(), 5, "Checked and imported: vote");
+        gap1_import(&mut engine, block, parent);
+        gap1_checked(&mut engine, block, parent);
+        assert_eq!(gap1_votes(&mut rx), 1, "one Round-1 vote");
+    }
+
+    /// The verdict first, then the import: Checked alone sends no vote; the
+    /// import does, once.
+    #[test]
+    fn gap1_checked_then_import_votes_once() {
+        let block = B256::repeat_byte(0x55);
+        let (mut engine, parent, mut rx) = gap1_engine(true, block);
+        gap1_checked(&mut engine, block, parent);
+        assert_ne!(engine.last_voted_view(), 5, "Checked but not imported: no vote");
+        assert_eq!(gap1_votes(&mut rx), 0);
+        gap1_import(&mut engine, block, parent);
+        assert_eq!(engine.last_voted_view(), 5, "Checked and imported: vote");
+        gap1_checked(&mut engine, block, parent);
+        gap1_import(&mut engine, block, parent);
+        assert_eq!(gap1_votes(&mut rx), 1, "one Round-1 vote");
+    }
+
+    /// Checked before the proposal arrives: the proposal sends no vote on
+    /// the verdict alone; the import does.
+    #[test]
+    fn gap1_checked_before_the_proposal_waits_for_the_import() {
+        let (mut engine, sks, vs, _rx) = v131_profile1_engine_at(5);
+        engine.set_round1_check_required(true);
+        let block = B256::repeat_byte(0x55);
+        let justify = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        let parent = justify.block_hash;
+        gap1_checked(&mut engine, block, parent);
+        let proposal = v131_proposal(&engine, 5, block, justify, &sks);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_ne!(engine.last_voted_view(), 5, "Checked but not imported: no vote");
+        gap1_import(&mut engine, block, parent);
+        assert_eq!(engine.last_voted_view(), 5);
+    }
+
+    /// Imported and Checked before the proposal arrives: the proposal votes.
+    #[test]
+    fn gap1_imported_and_checked_before_the_proposal_votes_on_it() {
+        let (mut engine, sks, vs, _rx) = v131_profile1_engine_at(5);
+        engine.set_round1_check_required(true);
+        let block = B256::repeat_byte(0x55);
+        let justify = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        let parent = justify.block_hash;
+        gap1_import(&mut engine, block, parent);
+        gap1_checked(&mut engine, block, parent);
+        let proposal = v131_proposal(&engine, 5, block, justify, &sks);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_eq!(engine.last_voted_view(), 5);
+    }
+
+    /// Retry, then the re-run's Checked: the first run answered Retry (no
+    /// event reaches the engine), the import lands without a verdict (no
+    /// vote), the re-run after the parent's import answers Checked (vote).
+    #[test]
+    fn gap1_retry_then_rerun_checked_votes() {
+        let block = B256::repeat_byte(0x55);
+        let (mut engine, parent, mut rx) = gap1_engine(true, block);
+        gap1_import(&mut engine, block, parent);
+        assert_ne!(engine.last_voted_view(), 5, "Retry: no verdict, no vote");
+        gap1_checked(&mut engine, block, parent);
+        assert_eq!(engine.last_voted_view(), 5);
+        assert_eq!(gap1_votes(&mut rx), 1);
+    }
+
+    #[test]
+    fn gap1_import_then_refused_does_not_vote() {
+        let block = B256::repeat_byte(0x55);
+        let (mut engine, parent, _rx) = gap1_engine(true, block);
+        gap1_import(&mut engine, block, parent);
+        engine
+            .process_event(ConsensusEvent::BlockRefused(block))
+            .unwrap();
+        assert_ne!(engine.last_voted_view(), 5);
+        // A late pass for a refused block does not vote either.
+        gap1_checked(&mut engine, block, parent);
+        assert_ne!(engine.last_voted_view(), 5);
+    }
+
+    /// No verdict (the check answered Retry and never became decidable):
+    /// the import does not vote, and the pending proposal stays until the
+    /// view times out.
+    #[test]
+    fn gap1_import_without_a_verdict_does_not_vote() {
+        let block = B256::repeat_byte(0x55);
+        let (mut engine, parent, _rx) = gap1_engine(true, block);
+        gap1_import(&mut engine, block, parent);
+        assert_ne!(engine.last_voted_view(), 5);
+        assert_eq!(engine.pending_round1_proposal(), Some((5, block)));
+        // The rejoin path reads the same evidence.
+        assert!(!engine.round1_vote_evidence(block));
+    }
+
+    /// No check on this node (`Unsupported`): today's rule, the import
+    /// releases the vote.
+    #[test]
+    fn gap1_without_the_check_the_import_votes() {
+        let block = B256::repeat_byte(0x55);
+        let (mut engine, parent, _rx) = gap1_engine(false, block);
+        gap1_import(&mut engine, block, parent);
+        assert_eq!(engine.last_voted_view(), 5);
+    }
+
+    /// The flag has no effect off Profile 1: the import releases the vote.
+    #[test]
+    fn gap1_the_flag_is_inert_off_profile1() {
+        let (mut engine, _sks, _vs, _rx) = v131_profile1_engine_at(5);
+        engine.set_vote_rules(crate::VoteRules::TODAY);
+        engine.set_round1_check_required(true);
+        let block = B256::repeat_byte(0x55);
+        engine.imported_blocks.insert(block);
+        assert!(engine.round1_vote_evidence(block));
     }
 }

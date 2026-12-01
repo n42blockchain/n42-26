@@ -808,6 +808,181 @@ async fn phase_b_check_outcomes_reach_the_engine() {
     assert!(orch.output_rx.try_recv().is_err());
 }
 
+/// An execution layer whose deferred check answers from a script.
+struct ScriptedCheck {
+    outcomes: std::sync::Mutex<VecDeque<crate::deferred_check::DeferredCheck>>,
+    checked: std::sync::Mutex<Vec<B256>>,
+}
+
+impl ScriptedCheck {
+    fn new(outcomes: Vec<crate::deferred_check::DeferredCheck>) -> Arc<Self> {
+        Arc::new(Self {
+            outcomes: std::sync::Mutex::new(outcomes.into()),
+            checked: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn checked(&self) -> Vec<B256> {
+        self.checked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ExecutionLayer for ScriptedCheck {
+    async fn new_payload(
+        &self,
+        _payload: ExecutionData,
+    ) -> Result<PayloadStatus, crate::el::ElError> {
+        Ok(PayloadStatus::from_status(PayloadStatusEnum::Valid))
+    }
+
+    async fn fork_choice_updated(
+        &self,
+        _state: ForkchoiceState,
+    ) -> Result<ForkchoiceUpdated, crate::el::ElError> {
+        Ok(ForkchoiceUpdated::from_status(PayloadStatusEnum::Valid))
+    }
+
+    async fn fork_choice_updated_with_attrs(
+        &self,
+        _state: ForkchoiceState,
+        _attrs: PayloadAttributes,
+    ) -> Result<ForkchoiceUpdated, crate::el::ElError> {
+        Ok(ForkchoiceUpdated::from_status(PayloadStatusEnum::Valid))
+    }
+
+    async fn resolve_payload(
+        &self,
+        _id: PayloadId,
+        _kind: crate::el::ResolveKind,
+    ) -> Option<Result<crate::el::BuiltBlock, crate::el::ElError>> {
+        None
+    }
+
+    async fn deferred_check(
+        &self,
+        payload: &ExecutionData,
+    ) -> crate::deferred_check::DeferredCheck {
+        self.checked.lock().unwrap().push(payload.payload.block_hash());
+        self.outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| crate::deferred_check::DeferredCheck::Retry("script ended".into()))
+    }
+
+    fn runs_deferred_check(&self) -> bool {
+        true
+    }
+}
+
+fn retry_report(parent: B256, hash: B256, reruns: u8) -> DeferredCheckDone {
+    DeferredCheckDone {
+        hash,
+        parent,
+        outcome: crate::deferred_check::DeferredCheck::Retry("parent result not filed".into()),
+        payload: Some(test_execution_data(parent, hash)),
+        reruns,
+    }
+}
+
+/// The next deferred check report, or a failure after five seconds (a
+/// re-run that never starts must fail the test, not hang it).
+async fn next_check_report(orch: &mut ConsensusService) -> DeferredCheckDone {
+    tokio::time::timeout(Duration::from_secs(5), orch.deferred_check_rx.recv())
+        .await
+        .expect("the retried check runs again")
+        .unwrap()
+}
+
+/// Gap 1 in the orchestrator: a check that answered Retry runs again when
+/// its parent's import completes, and its new verdict reaches the engine
+/// path; a Retry reported after that import runs again at once; the
+/// re-runs are bounded.
+#[tokio::test]
+async fn gap1_a_retried_check_runs_again_once_its_parent_imports() {
+    use crate::deferred_check::DeferredCheck;
+    let (_, gate) = v1();
+    let (engine, output_rx) = make_test_engine();
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+    let el = ScriptedCheck::new(vec![
+        DeferredCheck::Checked,
+        DeferredCheck::Refused("nonce".into()),
+    ]);
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+    orch.el = Some(el.clone());
+    let mut orch = orch.with_profile1_gate(gate);
+
+    // Import-first order: the Retry waits for the parent.
+    let (parent, block) = (B256::repeat_byte(0x80), B256::repeat_byte(0x81));
+    orch.handle_deferred_check_report(retry_report(parent, block, 0));
+    orch.rerun_deferred_checks_after(B256::repeat_byte(0x7f));
+    tokio::task::yield_now().await;
+    assert!(el.checked().is_empty(), "not re-run before its parent imports");
+    assert_eq!(orch.deferred_check_retries.len(), 1);
+    orch.rerun_deferred_checks_after(parent);
+    let done = next_check_report(&mut orch).await;
+    assert_eq!((done.hash, done.parent, done.reruns), (block, parent, 1));
+    assert!(matches!(done.outcome, DeferredCheck::Checked));
+    assert_eq!(el.checked(), vec![block]);
+    assert!(orch.deferred_check_retries.is_empty());
+    orch.handle_deferred_check_report(done);
+
+    // Check-after-import order: the parent imported before the Retry
+    // landed; the check runs again at once.
+    let (parent, block) = (B256::repeat_byte(0x90), B256::repeat_byte(0x91));
+    orch.rerun_deferred_checks_after(parent);
+    orch.handle_deferred_check_report(retry_report(parent, block, 0));
+    let done = next_check_report(&mut orch).await;
+    assert_eq!((done.hash, done.reruns), (block, 1));
+    assert!(matches!(done.outcome, DeferredCheck::Refused(_)));
+    assert!(orch.deferred_check_retries.is_empty());
+
+    // Bounded: a check out of re-runs is neither kept nor run again.
+    let (parent, block) = (B256::repeat_byte(0xa0), B256::repeat_byte(0xa1));
+    orch.handle_deferred_check_report(retry_report(parent, block, MAX_DEFERRED_CHECK_RERUNS));
+    orch.rerun_deferred_checks_after(parent);
+    tokio::task::yield_now().await;
+    assert!(orch.deferred_check_retries.is_empty());
+    assert!(orch.deferred_check_rx.try_recv().is_err());
+    assert_eq!(el.checked().len(), 2);
+}
+
+/// Unsupported keeps today's rule: an execution layer without the check
+/// leaves the engine releasing the vote on the import; one that runs it
+/// makes the engine wait for the verdict. Off Profile 1 no Retry is kept.
+#[tokio::test]
+async fn gap1_the_verdict_wait_follows_the_execution_layer() {
+    let new_orch = || {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+    };
+    let gate = || v1().1;
+    let orch = new_orch().with_profile1_gate(gate());
+    assert!(!orch.engine.round1_check_required(), "no execution layer");
+
+    let mut orch = new_orch();
+    orch.el = Some(Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    )));
+    let orch = orch.with_profile1_gate(gate());
+    assert!(!orch.engine.round1_check_required(), "Unsupported: today's rule");
+
+    let mut orch = new_orch();
+    orch.el = Some(ScriptedCheck::new(Vec::new()));
+    let orch = orch.with_profile1_gate(gate());
+    assert!(orch.engine.round1_check_required());
+
+    let mut native = new_orch();
+    let (parent, block) = (B256::repeat_byte(0xb0), B256::repeat_byte(0xb1));
+    native.handle_deferred_check_report(retry_report(parent, block, 0));
+    assert!(native.deferred_check_retries.is_empty(), "no Profile 1, nothing kept");
+}
+
 /// gov5's V6 messages (every consensus message kind) in the engine's form.
 fn v6_messages() -> Vec<ConsensusMessage> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
