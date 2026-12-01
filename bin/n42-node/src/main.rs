@@ -4509,13 +4509,21 @@ fn main() {
                     profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
                 let vote_floor_plan =
                     persistence::plan_vote_floor(journal_state, operator_vote_floor, abstain_path);
+                // CP1 ruling 3: a checkpoint start votes only from q + 2 up.
+                let cp1_q = if profile1_node {
+                    cp1_anchor::Cp1Anchor::read(&data_dir)?.map(|anchor| anchor.q)
+                } else {
+                    None
+                };
+                persistence::check_cp1_vote_floor(vote_floor_plan, journal_state, cp1_q)
+                    .map_err(|e| eyre::eyre!("{e}"))?;
                 match vote_floor_plan {
                     persistence::VoteFloorPlan::Floor(floor) => {
                         vote_log.record_vote_floor(floor).map_err(|e| {
                             eyre::eyre!("failed to journal the vote floor {floor}: {e}")
                         })?;
                         consensus_engine.set_vote_floor(floor);
-                        info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, journal = ?journal_state, "AM43: effective vote floor {floor}");
+                        info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, cp1_q = ?cp1_q, journal = ?journal_state, "AM43: effective vote floor {floor}");
                     }
                     persistence::VoteFloorPlan::Abstain => {
                         vote_log

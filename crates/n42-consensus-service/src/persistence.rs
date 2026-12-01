@@ -566,6 +566,30 @@ pub fn operator_vote_floor_from_env() -> io::Result<Option<u64>> {
     }
 }
 
+/// CP1 ruling 3 (n42-rs `docs/CP1_CHECKPOINT_START.md` section 6): a node
+/// started from a checkpoint bundle without its journal may vote only with a
+/// floor of at least `q + 2`, where `q` is the highest view of any verified
+/// certificate in the bundle. The bundle proves the fleet reached view `q`,
+/// so this key may have signed up to `q + 1`. Abstaining stays allowed; a
+/// journal that already exists keeps its own floor.
+pub fn check_cp1_vote_floor(
+    plan: VoteFloorPlan,
+    journal: JournalState,
+    cp1_q: Option<u64>,
+) -> Result<(), String> {
+    let (Some(q), JournalState::Missing, VoteFloorPlan::Floor(floor)) = (cp1_q, journal, plan)
+    else {
+        return Ok(());
+    };
+    let bound = q.saturating_add(2);
+    if floor < bound {
+        return Err(format!(
+            "CP1: vote floor {floor} is below q + 2 = {bound} (q = {q}, the highest certificate view in the bundle); refusing to start"
+        ));
+    }
+    Ok(())
+}
+
 /// AM43: how a start sets the vote floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoteFloorPlan {
@@ -840,6 +864,22 @@ impl VoteLogWriter for FileVoteLog {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cp1_start_refuses_a_floor_below_q_plus_2() {
+        let missing = JournalState::Missing;
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(11), missing, Some(10)).is_err());
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(0), missing, Some(10)).is_err());
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(12), missing, Some(10)).is_ok());
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(99), missing, Some(10)).is_ok());
+        // Abstaining is always allowed; no CP1 record, no bound.
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Abstain, missing, Some(10)).is_ok());
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(0), missing, None).is_ok());
+        // Saturates at the top.
+        assert!(
+            check_cp1_vote_floor(VoteFloorPlan::Floor(u64::MAX), missing, Some(u64::MAX)).is_ok()
+        );
+    }
+
     use super::*;
     use n42_primitives::consensus::QuorumCertificate;
 

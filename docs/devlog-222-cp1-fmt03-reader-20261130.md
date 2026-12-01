@@ -138,3 +138,7 @@ The fixture (`cp1/fixture.rs`) is the AM39 test genesis with five deterministic 
 - [ ] Not run yet: a live start of a node from a CP1 datadir with range catch-up from P+1, in a devnet round with gov5/n42-rs (spec section 9.1). The P1 header gate seeds the head only when its registry root is zero, as today.
 - [ ] Floor ≥ q+2 from `cp1-anchor.json`, plus the start log (section 6).
 - [ ] Section 7: `n42_lowestAvailableBlock`, error -32010, no dummy header served.
+
+## CP1 floor bound q + 2 (ruling 3)
+
+`persistence::check_cp1_vote_floor`: when `cp1-anchor.json` is present on a Profile-1 node and the journal is missing, a floor plan below `q + 2` refuses the start. q is the highest verified certificate view in the bundle, recorded by init. Abstaining stays allowed (no floor source), and an existing journal keeps its own floor. The start log line "AM43: effective vote floor" now carries `cp1_q`. The fleet-view read from 2f+1 RPCs (the v1.3 transitional rule) is a runbook step and is not in the node, per the CP1 ruling. With V14-1 the floor will come from view reports and is bounded by the same check. Unit test: `a_cp1_start_refuses_a_floor_below_q_plus_2`.
