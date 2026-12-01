@@ -819,7 +819,12 @@ impl IncludabilityFilter {
     ) -> Result<Admitted, Result<E, Refusal>> {
         let number = self.header.number;
         let index = self.included;
-        let refuse = |id, message: String| Err(Err(Refusal::new(id, None, message)));
+        // The candidate's index in the block, except for the block-wide
+        // `block_gas`.
+        let refuse = |id, message: String| {
+            let at = (id != CheckId::BlockGas).then_some(index);
+            Err(Err(Refusal::new(id, at, message)))
+        };
         let from = check_envelope(&self.header, index, tx).map_err(Err)?;
         check_alone(&self.header, index, from, tx).map_err(Err)?;
         if u128::from(self.block_gas) + u128::from(tx.gas_limit) > u128::from(self.header.gas_limit) {
