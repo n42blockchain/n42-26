@@ -1,0 +1,456 @@
+//! A small Profile-1 chain and CP1 bundle for tests: an AM39 genesis whose
+//! five validators have deterministic BLS keys, headers 1..=P+k sealed by
+//! their leaders with a Commit QC of the parent embedded in each, a QMDB
+//! state after P with live, dead and retained-empty slots written as
+//! FMT_03_TOMBSTONE, the matching state dump, and the manifest.
+
+use super::*;
+use alloy_consensus::Header;
+use alloy_eips::eip1559::BaseFeeParams;
+use alloy_primitives::{Bytes, U256};
+use n42_network::h2_v4::commit_signing_message;
+use n42_network::h2_wire::encode_h2_qc;
+use n42_primitives::BlsSecretKey;
+use n42_primitives::bls::AggregateSignature;
+use n42_twig_core::hash_leaf;
+use n42_twig_core::qmdb_compat::{QmdbCompatTree, QmdbOperation};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+const VALIDATORS: usize = 5;
+
+pub(crate) fn keys() -> Vec<BlsSecretKey> {
+    (1..=VALIDATORS as u8)
+        .map(|seed| BlsSecretKey::key_gen(&[seed; 32]).unwrap())
+        .collect()
+}
+
+/// The AM39 test genesis with this fixture's validator keys and the
+/// configDigest recomputed. `chain_id` replaces the file's.
+pub(crate) fn genesis_text(chain_id: u64) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/n42-chainspec/testdata/profile1/am39/genesis-mxa1-am39.json");
+    let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let keys = keys();
+    let validators = raw["config"]["hotstuff"]["validators"]
+        .as_array_mut()
+        .unwrap();
+    validators.truncate(VALIDATORS);
+    assert_eq!(validators.len(), VALIDATORS);
+    for (validator, key) in validators.iter_mut().zip(&keys) {
+        validator["blsKey"] = json!(format!(
+            "0x{}",
+            alloy_primitives::hex::encode(key.public_key().to_bytes())
+        ));
+    }
+    raw["config"]["chainId"] = json!(chain_id);
+    let (digest, _) =
+        n42_chainspec::profile1::profile1_config_digest(raw["config"].as_object().unwrap())
+            .unwrap();
+    raw["extraData"] = json!(digest.to_string());
+    serde_json::to_string_pretty(&raw).unwrap()
+}
+
+pub(crate) fn genesis(chain_id: u64) -> Genesis {
+    let (spec, _, _) =
+        n42_chainspec::profile1::profile1_chain_spec_from_text(&genesis_text(chain_id)).unwrap();
+    spec.genesis
+}
+
+fn bitmap(count: usize, signers: &[usize]) -> Vec<u8> {
+    let mut bitmap = (count as u16).to_le_bytes().to_vec();
+    bitmap.resize(2 + count.div_ceil(8), 0);
+    for signer in signers {
+        bitmap[2 + signer / 8] |= 1 << (signer % 8);
+    }
+    bitmap
+}
+
+/// A commit-domain QC (zero changes hash) by validators 0..4 of `keys`.
+pub(crate) fn commit_qc(
+    keys: &[BlsSecretKey],
+    identity: H2V4ChainIdentity,
+    view: u64,
+    block_hash: B256,
+) -> H2QuorumCertificate {
+    let message = commit_signing_message(identity, view, block_hash, B256::ZERO);
+    let signers = [0, 1, 2, 3];
+    let signatures: Vec<_> = signers
+        .iter()
+        .map(|i| keys[*i].sign_h2_v4(&message))
+        .collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    H2QuorumCertificate {
+        view,
+        block_hash,
+        aggregate_signature: AggregateSignature::aggregate(&refs)
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+        signers_bitmap: bitmap(keys.len(), &signers),
+    }
+}
+
+/// The state after P, kept as accounts so the dump can be written from it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct State {
+    pub accounts: BTreeMap<Address, GenesisAccount>,
+    /// Accounts QMDB keeps as an empty leaf `[0]` (EIP-161) and reth drops.
+    pub retained_empty: Vec<Address>,
+}
+
+/// A test chain and its bundle.
+pub(crate) struct Fixture {
+    pub dir: tempfile::TempDir,
+    pub genesis: Genesis,
+    pub chain: Cp1Chain,
+    pub keys: Vec<BlsSecretKey>,
+    /// Headers 0..=P+k (0 is genesis).
+    pub headers: Vec<Profile1Header>,
+    pub p: u64,
+    pub k: u64,
+    pub state: State,
+    pub qmdb: Vec<u8>,
+    pub anchor_qc: H2QuorumCertificate,
+}
+
+impl Fixture {
+    /// Chain 1144 with pivot `p` and an anchor QC on block `p + k`.
+    pub(crate) fn new(p: u64, k: u64) -> Self {
+        Self::with_identity(p, k, None)
+    }
+
+    /// As [`Self::new`]; `qc_identity` signs the anchor QC under another
+    /// identity.
+    pub(crate) fn with_identity(p: u64, k: u64, qc_identity: Option<H2V4ChainIdentity>) -> Self {
+        let genesis = genesis(1144);
+        let chain = Cp1Chain::from_genesis(&genesis).unwrap();
+        let keys = keys();
+        let (tree, state) = build_state(&genesis);
+        let root = B256::from(tree.root());
+        let headers = build_headers(&chain, &keys, p, k, root);
+        let anchor = &headers[(p + k) as usize];
+        let anchor_qc = commit_qc(
+            &keys,
+            qc_identity.unwrap_or(chain.identity()),
+            p + k,
+            anchor.hash(),
+        );
+        let qmdb = encode_fmt03(
+            &tree,
+            chain.chain_id,
+            chain.genesis_hash,
+            p,
+            headers[p as usize].hash(),
+        );
+        let fixture = Self {
+            dir: tempfile::tempdir().unwrap(),
+            genesis,
+            chain,
+            keys,
+            headers,
+            p,
+            k,
+            state,
+            qmdb,
+            anchor_qc,
+        };
+        fixture.write();
+        fixture
+    }
+
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    pub(crate) fn root(&self) -> B256 {
+        self.headers[(self.p + 1) as usize].header.state_root
+    }
+
+    pub(crate) fn lowest(&self) -> u64 {
+        self.p.saturating_sub(CP1_ANCESTORS).max(1)
+    }
+
+    /// Writes every file and the manifest.
+    pub(crate) fn write(&self) {
+        let p = self.p as usize;
+        std::fs::write(self.path(HEADER), self.headers[p].encode()).unwrap();
+        std::fs::write(self.path(NEXT_HEADER), self.headers[p + 1].encode()).unwrap();
+        std::fs::write(self.path(QMDB), &self.qmdb).unwrap();
+        self.write_dump(&self.state);
+        let top = self.anchor_qc_block();
+        let raws: Vec<Vec<u8>> = (self.lowest()..=top)
+            .rev()
+            .map(|n| self.headers[n as usize].encode())
+            .collect();
+        std::fs::write(self.path(COMMIT_QC), encode_payload(&self.anchor_qc, &raws)).unwrap();
+        self.write_manifest(|_| {});
+    }
+
+    fn anchor_qc_block(&self) -> u64 {
+        self.headers
+            .iter()
+            .position(|h| h.hash() == self.anchor_qc.block_hash)
+            .map_or(self.p + self.k, |n| n as u64)
+    }
+
+    pub(crate) fn write_dump(&self, state: &State) {
+        let mut out = format!("{}\n", json!({ "root": self.root() }));
+        for (address, account) in &state.accounts {
+            let mut row = serde_json::to_value(account).unwrap();
+            row["address"] = json!(address);
+            out.push_str(&row.to_string());
+            out.push('\n');
+        }
+        std::fs::write(self.path(STATE), out).unwrap();
+    }
+
+    pub(crate) fn manifest(&self) -> Manifest {
+        let mut files = BTreeMap::new();
+        for name in DATA_FILES {
+            files.insert(name.to_owned(), sha256_file(&self.path(name)).unwrap());
+        }
+        Manifest {
+            format: FORMAT.to_owned(),
+            chain_id: self.chain.chain_id,
+            genesis_hash: self.chain.genesis_hash,
+            pivot_number: self.p,
+            pivot_hash: self.headers[self.p as usize].hash(),
+            post_state_root: self.root(),
+            deferred_depth: 1,
+            anchor_qc_view: self.anchor_qc.view,
+            anchor_block_number: self.anchor_qc_block(),
+            anchor_block_hash: self.anchor_qc.block_hash,
+            anchor_lowest_header: self.lowest(),
+            files_sha256: files,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Rewrites the manifest from the files as they are, after `edit`.
+    pub(crate) fn write_manifest(&self, edit: impl FnOnce(&mut Manifest)) {
+        let mut manifest = self.manifest();
+        edit(&mut manifest);
+        std::fs::write(
+            self.path(MANIFEST),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn verify(&self) -> eyre::Result<VerifiedBundle> {
+        verify_bundle(self.dir.path(), &self.chain)
+    }
+}
+
+fn encode_payload(qc: &H2QuorumCertificate, headers: &[Vec<u8>]) -> Vec<u8> {
+    let qc = encode_h2_qc(qc).unwrap();
+    let mut out = (qc.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(&qc);
+    out.extend_from_slice(&(headers.len() as u16).to_le_bytes());
+    for header in headers {
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        out.extend_from_slice(header);
+    }
+    out
+}
+
+/// Rewrites `commit-qc.bin` with `qc` and the headers from its block down to
+/// `lowest`.
+pub(crate) fn write_payload(fixture: &Fixture, qc: &H2QuorumCertificate, top: u64, lowest: u64) {
+    let raws: Vec<Vec<u8>> = (lowest..=top)
+        .rev()
+        .map(|n| fixture.headers[n as usize].encode())
+        .collect();
+    std::fs::write(fixture.path(COMMIT_QC), encode_payload(qc, &raws)).unwrap();
+}
+
+fn account(nonce: u64, balance: u64, code: Option<&[u8]>, storage: &[(u8, u8)]) -> GenesisAccount {
+    GenesisAccount {
+        nonce: (nonce != 0).then_some(nonce),
+        balance: U256::from(balance),
+        code: code.map(Bytes::copy_from_slice),
+        storage: (!storage.is_empty()).then(|| {
+            storage
+                .iter()
+                .map(|(slot, value)| (B256::with_last_byte(*slot), B256::with_last_byte(*value)))
+                .collect()
+        }),
+        private_key: None,
+    }
+}
+
+fn account_op(address: &Address, account: Option<&GenesisAccount>) -> QmdbOperation {
+    QmdbOperation {
+        key: gov5_account_key(&address.0.0),
+        value: account.map(|account| {
+            let code_hash = account
+                .code
+                .as_ref()
+                .map_or(alloy_primitives::KECCAK256_EMPTY, keccak256);
+            encode_gov5_account_value(
+                account.nonce.unwrap_or_default(),
+                &account.balance.to_be_bytes::<32>(),
+                &code_hash.0,
+            )
+        }),
+    }
+}
+
+fn slot_op(address: &Address, slot: u8, value: Option<u8>) -> QmdbOperation {
+    QmdbOperation {
+        key: gov5_storage_key(&address.0.0, &B256::with_last_byte(slot).0),
+        value: value.map(|value| B256::with_last_byte(value).to_vec()),
+    }
+}
+
+/// The genesis state, then two blocks of changes: a new contract with
+/// storage, a balance change (a dead slot), a slot written and then cleared
+/// (a dead slot and no key), and an account touched to empty (`[0]`).
+fn build_state(genesis: &Genesis) -> (QmdbCompatTree, State) {
+    let mut tree = n42_chainspec::profile1::qmdb_genesis_tree(genesis).unwrap();
+    let mut state = State::default();
+    for (address, account) in &genesis.alloc {
+        let empty = account.nonce.unwrap_or_default() == 0
+            && account.balance.is_zero()
+            && account.code.as_ref().is_none_or(|code| code.is_empty());
+        if !empty {
+            state.accounts.insert(*address, account.clone());
+        }
+    }
+    let contract = Address::repeat_byte(0xc1);
+    let changed = *state
+        .accounts
+        .iter()
+        .find(|(_, account)| account.code.is_none())
+        .unwrap()
+        .0;
+    let emptied = Address::repeat_byte(0xe0);
+
+    let new_contract = account(
+        1,
+        0,
+        Some(&[0x60, 0x00, 0x60, 0x00, 0xf3]),
+        &[(1, 7), (2, 9)],
+    );
+    let mut changed_account = state.accounts[&changed].clone();
+    changed_account.balance += U256::from(12345);
+    changed_account.nonce = Some(changed_account.nonce.unwrap_or_default() + 1);
+    tree.apply_sorted_ops([
+        account_op(&contract, Some(&new_contract)),
+        slot_op(&contract, 1, Some(7)),
+        slot_op(&contract, 2, Some(9)),
+        slot_op(&contract, 3, Some(4)),
+        account_op(&changed, Some(&changed_account)),
+        account_op(&emptied, Some(&account(1, 5, None, &[]))),
+    ])
+    .unwrap();
+    tree.apply_sorted_ops([
+        slot_op(&contract, 3, None),
+        account_op(&emptied, Some(&account(0, 0, None, &[]))),
+    ])
+    .unwrap();
+    state.accounts.insert(contract, new_contract);
+    state.accounts.insert(changed, changed_account);
+    state.retained_empty.push(emptied);
+    (tree, state)
+}
+
+/// The positional tree as FMT_03: live slots as kind 1, dead slots as kind-2
+/// tombstones.
+pub(crate) fn encode_fmt03(
+    tree: &QmdbCompatTree,
+    chain_id: u64,
+    genesis_hash: B256,
+    block_number: u64,
+    block_hash: B256,
+) -> Vec<u8> {
+    let snapshot = tree.snapshot();
+    let tombstones = snapshot
+        .entries
+        .iter()
+        .filter(|entry| !entry.active)
+        .count() as u64;
+    let mut out = FMT03_MAGIC.to_vec();
+    out.extend_from_slice(&chain_id.to_le_bytes());
+    out.extend_from_slice(genesis_hash.as_slice());
+    out.extend_from_slice(&block_number.to_le_bytes());
+    out.extend_from_slice(block_hash.as_slice());
+    out.extend_from_slice(&tree.root());
+    out.extend_from_slice(&snapshot.next_slot.to_le_bytes());
+    out.extend_from_slice(&(snapshot.entries.len() as u64).to_le_bytes());
+    out.extend_from_slice(&tombstones.to_le_bytes());
+    for (slot, entry) in snapshot.entries.iter().enumerate() {
+        out.extend_from_slice(&(slot as u64).to_le_bytes());
+        if entry.active {
+            out.push(1);
+            out.extend_from_slice(&entry.key);
+            out.extend_from_slice(&(entry.value.len() as u32).to_le_bytes());
+            out.extend_from_slice(&entry.value);
+        } else {
+            out.push(2);
+            out.extend_from_slice(&hash_leaf(&entry.key, &entry.value));
+        }
+    }
+    let digest = blake3::hash(&out);
+    out.extend_from_slice(digest.as_bytes());
+    out
+}
+
+/// Headers 0..=p+k: view = number, sealed by the view's leader, each
+/// embedding the Commit QC of its parent; header p+1 carries `root`.
+fn build_headers(
+    chain: &Cp1Chain,
+    keys: &[BlsSecretKey],
+    p: u64,
+    k: u64,
+    root: B256,
+) -> Vec<Profile1Header> {
+    let mut headers = vec![chain.genesis_header.clone()];
+    let interval = chain.config.block_interval_ms / 1000;
+    for number in 1..=p + k {
+        let parent = headers.last().unwrap().clone();
+        let view = number;
+        let leader = n42_consensus::leader_index(
+            view,
+            u64::from(chain.validators.len()),
+            chain.schedule.tenure,
+        ) as usize;
+        let qc = if number >= 2 {
+            encode_h2_qc(&commit_qc(keys, chain.identity(), view - 1, parent.hash())).unwrap()
+        } else {
+            Vec::new()
+        };
+        let mut header = Profile1Header {
+            header: Header {
+                parent_hash: parent.hash(),
+                ommers_hash: B256::ZERO,
+                beneficiary: chain.config.validators[leader].address,
+                state_root: if number == p + 1 {
+                    root
+                } else {
+                    B256::with_last_byte(number as u8)
+                },
+                transactions_root: alloy_consensus::EMPTY_ROOT_HASH,
+                receipts_root: alloy_consensus::EMPTY_ROOT_HASH,
+                number,
+                gas_limit: chain.config.gas_limit,
+                gas_used: 0,
+                timestamp: parent.header.timestamp + interval,
+                extra_data: n42_chainspec::profile1::profile1_extra(view, &qc),
+                base_fee_per_gas: parent.header.next_block_base_fee(BaseFeeParams::ethereum()),
+                withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+                blob_gas_used: Some(0),
+                excess_blob_gas: Some(0),
+                parent_beacon_block_root: Some(B256::ZERO),
+                requests_hash: Some(n42_chainspec::profile1::PROFILE1_REQUESTS_HASH),
+                slot_number: Some(number),
+                ..Default::default()
+            },
+            mobile_registry_root: B256::ZERO,
+        };
+        header.seal(&keys[leader]).unwrap();
+        headers.push(header);
+    }
+    headers
+}

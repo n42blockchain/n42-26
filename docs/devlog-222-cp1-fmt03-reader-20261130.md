@@ -67,3 +67,74 @@ The time includes generating the stream. A real 4-5 GB file read from disk adds 
 - [ ] Wire it into `n42-init-snapshot`, without `N42_GOV5_*` on P1, plus the state dump checked row by row against the tree.
 - [ ] Floor ≥ q+2 from the highest verified QC/TC view in the bundle, plus the start log.
 - [ ] Section 7: `n42_lowestAvailableBlock`, error -32010, and no dummy headers served.
+
+## Part 2: bundle verification and `n42-init-snapshot --bundle` (CP1 sections 2-5, 7)
+
+### Design decisions
+
+- **Verify everything, then write.** `cp1::verify_bundle` (`bin/n42-node/src/cp1.rs`) only reads. It runs the manifest check, the anchor check, the FMT_03 import and the full dump check before the datadir is opened. A refused bundle leaves no datadir behind (tested). The dump is read a second time while it is written, and every row is checked against the tree again.
+- **The genesis file is the only trust root.** The chain id and genesis hash come from the Profile-1 genesis header computed from the file, never from the bundle. AM39 (`check_profile1_start_genesis`) and Profile 1 itself are required. A genesis without `n42Profile` is refused for CP1, and a P1 genesis is refused for the old gov5 head mode.
+- **Reuse, with a CP1 bound.** The payload goes through `CommitQcPayload::decode_bounded` and `check_commit_qc_reply_bounded`, both new in `n42-network` with the network limit unchanged at 256. The anchor QC goes through `verify_h2_v4_sync_anchor`: commit domain, zero changes hash, quorum of the genesis set. Headers above P go through `validate_profile1_header`, the import gate's rules. Dump rows are checked with `encode_gov5_account_value`, `gov5_account_key` and `gov5_storage_key`. CP1's bound is `CP1_MAX_COMMIT_QC_HEADERS = 512`: the QC's block at most 256 above P, down to max(P-255, 1).
+- **Where the node starts from.** A Profile-1 node always took block zero as its QMDB execution base. That is the one node change: `load_profile1_execution_base` now looks for `cp1-anchor.json` in `N42_DATA_DIR`. If it is there, the base is the leaf-form file `gov5_qmdb_branches.bin.base.qmdb` written by init (`cp1_anchor::open_cp1_qmdb_store`). Its label (chain, genesis, P, hash P, root) must equal the record. P's executed fields must be in `executed_fields.log`, or the start is refused. The second part of the change: the start refusal "reth block N without a valid consensus snapshot" is lifted only when the reth head is exactly the recorded pivot (hash included). The engine then starts fresh, and AM43's abstain path governs its votes. Both changes are file-driven and P1-legal: no `N42_*` switch.
+
+### Implementation
+
+| What | Where |
+| --- | --- |
+| Manifest: format exactly `n42-cp1-bundle/1`, chain/genesis equal to the genesis file, depth 1, five data files listed, names without `/`, `\`, `..` or empty, every sha256 (streamed) | `cp1.rs` `check_manifest` |
+| Anchor: headers P and P+1 decoded as canonical Profile-1 encodings, P+1 is P's child; payload bounded and linked from the QC's block down to exactly max(P-255,1), block 1 extends G; QC names a block in P+1..=P+256 (a QC on P refused); QC verified; payload holds P and P+1 byte-identical to the two files; `validate_profile1_header` on every header above P (B1-B4, B8-B14, seal, embedded QC naming a carried ancestor); manifest anchor fields equal what was found | `cp1.rs` `check_anchor` |
+| q = max(anchor QC view, every embedded QC in the carried headers that verifies) | `cp1.rs` `check_anchor` |
+| State root: magic `\x01`/`\x02` named and refused, `read_fmt03`, label chain/genesis/P/hash(P), root = header(P+1).stateRoot | `cp1.rs` `check_qmdb` |
+| Dump: root line, ascending addresses, account leaf = gov5 encoding with keccak(code), non-zero slot = leaf, zero slot absent, coverage except retained `[0]` leaves | `cp1.rs` `DumpCheck`, `read_dump` |
+| AM10 in the init binary | `cp1.rs` `refuse_forbidden_env` (process env passed in by `main`) |
+| Empty target: node dir without consensus/QMDB files, reth datadir without blocks | `init_snapshot_main.rs` `refuse_used_node_dir`, `cp1_init` |
+| Execution layer: dummy headers below max(P-255,1), real headers with hashes and `HeaderNumbers` up to P-1, block P sealed with its Profile-1 hash, empty changesets to P, stage checkpoints, state tables | `init_snapshot_main.rs` `cp1_init`, `import_state` |
+| Node directory: QMDB base (leaf form v2, tmp+fsync+rename), P's executed fields = `ExecutedFields::carried_by(header P+1)`, native headers max(P-255,1)..=P, then `cp1-anchor.json` (pivot, hash, root, anchor block, QC view, q) last, read back | `init_snapshot_main.rs`, `cp1_anchor.rs` |
+| Node start from it | `main.rs` `load_profile1_cp1_base`, `cp1_start` / `cp1_fresh_start` |
+
+The init binary now parses `--chain` with the node's parser (`chainspec_parser.rs`), so a Profile-1 file gets its Profile-1 genesis hash. Other files go to reth's Ethereum parser as before. The gov5 head mode keeps its arguments and behaviour, and shares the state writer.
+
+### Problems
+
+- The CP1 payload exceeds the network's 256-header limit at P ≥ 256 (257 headers when the QC names P+1). It is decoded with a CP1 bound and the network limit is untouched (test `a_pivot_above_255_carries_exactly_255_ancestors`).
+- The bin's dead-code lint: `Cp1Anchor::write` and `open_cp1_qmdb_store` are shared between the two binaries through `mod cp1_anchor`. Init reads the record back after writing it.
+
+### Tests (`cargo test -p n42-node-bin --bin n42-init-snapshot`: 27 pass, 18 of them CP1)
+
+The fixture (`cp1/fixture.rs`) is the AM39 test genesis with five deterministic BLS keys and the digest recomputed. Headers 1..P+k are sealed by their leaders, each embedding its parent's Commit QC. The state has live slots, tombstones (a changed balance, a cleared slot) and a retained empty account, and is written as FMT_03. The dump and manifest match it.
+
+- **Accept:** P=3/k=1 gives q=4. P=3/k=3 gives a QC on block 6 with q=6. P=260 has 255 ancestors and a 257-header payload.
+- **Negatives:**
+  - a flipped byte in each of the five files (sha256);
+  - the old format name, chain id, genesis hash, depth, a missing listed file, bad file names, and manifest anchor/root/pivot mismatches;
+  - another genesis;
+  - a QC signed for another genesis, a vote-domain QC, a QC with two of five signers;
+  - a QC naming only P;
+  - a chain that stops above max(P-255,1), a wrong next header, a wrong header P, a non-canonical header encoding;
+  - a header above P sealed by the wrong key;
+  - FMT_01 and FMT_02 magic;
+  - a snapshot with another root, another chain label, another block;
+  - a damaged stream;
+  - a dump with one extra row, one missing row, a missing slot, a cleared slot written back, changed code, rows out of order, a wrong root line. A zero slot and the retained empty account written as rows are accepted;
+  - forbidden variables;
+  - a genesis without `n42Profile`.
+- **End to end:** init writes a datadir. Reth's head is block 3 with the Profile-1 hashes of 0..3, header 3 as stored, ancestors indexed by hash, and the dump's accounts in `HashedAccounts`. The QMDB store opens on the base, while a record with another root or chain is refused. The executed fields of P equal header P+1's carried fields, and the native headers 1..3 are stored. A second init is refused ("already holds"), and so is a fresh node dir over a used reth datadir ("at block 3"). A forbidden variable or a bad bundle is refused before any datadir exists. A P1 genesis has no gov5 mode.
+- `cargo test -p n42-network` passes (285 unit + integration). `cargo clippy -p n42-node-bin -p n42-network --all-targets -- -D warnings` is clean.
+
+### Ambiguities resolved toward refusal
+
+- The headers below P must reach **exactly** max(P-255, 1). n42-rs only checks the links.
+- The QC may name at most P+256.
+- Header files must be raw RLP in the canonical Profile-1 encoding. Hex is not accepted.
+- An empty account row (`[0]`) is accepted only where QMDB holds that leaf. A zero-balance row that QMDB has no leaf for is refused, as in n42-rs.
+- Headers below P are bound by hash links only, as in n42-rs. Their embedded QCs count toward q only when they verify.
+- The record and the QMDB files go to the node's data directory (`--n42-data-dir`, default the reth datadir).
+
+### Status and next
+
+- [x] Anchor and bundle checks (`n42-cp1-bundle/1`).
+- [x] `n42-init-snapshot --bundle` on Profile 1, without `N42_GOV5_*`, with the dump checked row by row.
+- [x] q computed and recorded in `cp1-anchor.json`. The node takes its QMDB base from it.
+- [ ] Not run yet: a live start of a node from a CP1 datadir with range catch-up from P+1, in a devnet round with gov5/n42-rs (spec section 9.1). The P1 header gate seeds the head only when its registry root is zero, as today.
+- [ ] Floor ≥ q+2 from `cp1-anchor.json`, plus the start log (section 6).
+- [ ] Section 7: `n42_lowestAvailableBlock`, error -32010, no dummy header served.
