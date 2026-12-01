@@ -239,6 +239,7 @@ impl RoundState {
         self.phase = Phase::Committed;
         if commit_qc.view > self.locked_qc.view {
             self.locked_qc = commit_qc.clone();
+            super::failed_aggregate_cache::prune_process_cache(commit_qc.view);
         }
         // Enforce monotonicity: last_committed_qc should never regress.
         if commit_qc.view >= self.last_committed_qc.view {
@@ -278,6 +279,7 @@ impl RoundState {
     pub fn update_locked_qc(&mut self, qc: &QuorumCertificate) {
         if qc.view > self.locked_qc.view {
             self.locked_qc = qc.clone();
+            super::failed_aggregate_cache::prune_process_cache(qc.view);
         }
     }
 

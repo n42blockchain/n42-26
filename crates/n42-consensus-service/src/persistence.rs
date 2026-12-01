@@ -550,9 +550,72 @@ pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
 /// harnesses; keep it exactly.
 pub const VOTE_FLOOR_ENV: &str = "N42_CONSENSUS_VOTE_FLOOR";
 
+/// v1.4: the command-line alias of [`VOTE_FLOOR_ENV`].
+pub const VOTE_FLOOR_FLAG: &str = "--consensus.vote-floor";
+
+static VOTE_FLOOR_FROM_FLAG: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Records the floor given as [`VOTE_FLOOR_FLAG`]. Called once, before the
+/// node starts; a second call is refused.
+pub fn set_operator_vote_floor_flag(floor: u64) -> io::Result<()> {
+    VOTE_FLOOR_FROM_FLAG.set(floor).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{VOTE_FLOOR_FLAG} given twice"),
+        )
+    })
+}
+
+/// Removes [`VOTE_FLOOR_FLAG`] (`--consensus.vote-floor N` or
+/// `--consensus.vote-floor=N`) from the command line, which reth's parser
+/// does not know, and returns the remaining arguments and the floor.
+pub fn take_vote_floor_flag(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> io::Result<(Vec<std::ffi::OsString>, Option<u64>)> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let parse = |value: &str| {
+        value.trim().parse::<u64>().map_err(|e| {
+            invalid(format!(
+                "{VOTE_FLOOR_FLAG} {value:?} is not a view number: {e}"
+            ))
+        })
+    };
+    let mut rest = Vec::new();
+    let mut floor = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_str();
+        let value = match text {
+            Some(text) if text == VOTE_FLOOR_FLAG => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invalid(format!("{VOTE_FLOOR_FLAG} needs a view number")))?;
+                let value = value
+                    .into_string()
+                    .map_err(|_| invalid(format!("{VOTE_FLOOR_FLAG} needs a view number")))?;
+                parse(&value)?
+            }
+            Some(text)
+                if text.starts_with(VOTE_FLOOR_FLAG)
+                    && text[VOTE_FLOOR_FLAG.len()..].starts_with('=') =>
+            {
+                parse(&text[VOTE_FLOOR_FLAG.len() + 1..])?
+            }
+            _ => {
+                rest.push(arg);
+                continue;
+            }
+        };
+        if floor.replace(value).is_some() {
+            return Err(invalid(format!("{VOTE_FLOOR_FLAG} given twice")));
+        }
+    }
+    Ok((rest, floor))
+}
+
 /// Reads [`VOTE_FLOOR_ENV`]. Unset or empty is `None`; anything but a view
 /// number is an error (a typo must not silently drop the floor).
-pub fn operator_vote_floor_from_env() -> io::Result<Option<u64>> {
+fn vote_floor_env() -> io::Result<Option<u64>> {
     match std::env::var(VOTE_FLOOR_ENV) {
         Ok(value) if value.trim().is_empty() => Ok(None),
         Ok(value) => value.trim().parse::<u64>().map(Some).map_err(|e| {
@@ -588,6 +651,22 @@ pub fn check_cp1_vote_floor(
         ));
     }
     Ok(())
+}
+
+/// The operator floor: [`VOTE_FLOOR_FLAG`] or [`VOTE_FLOOR_ENV`]. Both may
+/// be given only with the same value.
+pub fn operator_vote_floor_from_env() -> io::Result<Option<u64>> {
+    combine_operator_floor(VOTE_FLOOR_FROM_FLAG.get().copied(), vote_floor_env()?)
+}
+
+fn combine_operator_floor(flag: Option<u64>, env: Option<u64>) -> io::Result<Option<u64>> {
+    match (flag, env) {
+        (Some(flag), Some(env)) if flag != env => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{VOTE_FLOOR_FLAG} {flag} and {VOTE_FLOOR_ENV}={env} disagree"),
+        )),
+        (flag, env) => Ok(flag.or(env)),
+    }
 }
 
 /// AM43: how a start sets the vote floor.
@@ -878,6 +957,59 @@ mod tests {
         assert!(
             check_cp1_vote_floor(VoteFloorPlan::Floor(u64::MAX), missing, Some(u64::MAX)).is_ok()
         );
+    }
+
+    #[test]
+    fn the_vote_floor_flag_is_taken_out_of_the_command_line() {
+        let args = |list: &[&str]| {
+            list.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        let (rest, floor) = take_vote_floor_flag(args(&[
+            "n42-node",
+            "node",
+            "--consensus.vote-floor",
+            "212",
+            "--port",
+            "1",
+        ]))
+        .unwrap();
+        assert_eq!(
+            (rest, floor),
+            (args(&["n42-node", "node", "--port", "1"]), Some(212))
+        );
+        let (rest, floor) =
+            take_vote_floor_flag(args(&["n42-node", "--consensus.vote-floor=0"])).unwrap();
+        assert_eq!((rest, floor), (args(&["n42-node"]), Some(0)));
+        let (rest, floor) =
+            take_vote_floor_flag(args(&["n42-node", "--consensus.vote-floorx=3"])).unwrap();
+        assert_eq!(
+            (rest, floor),
+            (args(&["n42-node", "--consensus.vote-floorx=3"]), None)
+        );
+        for bad in [
+            &["n42-node", "--consensus.vote-floor"][..],
+            &["n42-node", "--consensus.vote-floor", "x"],
+            &["n42-node", "--consensus.vote-floor=-1"],
+            &[
+                "n42-node",
+                "--consensus.vote-floor=1",
+                "--consensus.vote-floor",
+                "1",
+            ],
+        ] {
+            assert!(take_vote_floor_flag(args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_flag_and_the_variable_must_agree() {
+        assert_eq!(combine_operator_floor(None, None).unwrap(), None);
+        assert_eq!(combine_operator_floor(Some(5), None).unwrap(), Some(5));
+        assert_eq!(combine_operator_floor(None, Some(5)).unwrap(), Some(5));
+        assert_eq!(combine_operator_floor(Some(5), Some(5)).unwrap(), Some(5));
+        assert!(combine_operator_floor(Some(5), Some(6)).is_err());
     }
 
     use super::*;
