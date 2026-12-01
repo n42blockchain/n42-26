@@ -82,3 +82,36 @@ The code is the same as in 1e35881: main 8bd829b only adds devlog-219 on top of 
 - The V14-1 floor is always W0 + 2, also when W0 = 0 (genesis only), so the floor is then 2. rs showed that otherwise a correct key could vote twice in view 1. The genesis QC still counts as a valid certificate.
 - Floor 0 only comes from the operator knob, for a key that has never signed.
 - rs is posting a new draft head with changed V14-1/V14-2 vectors (kind 8, `N42VIEWRPT`, an explicit `changes_hash`). Re-check them after the box window (after 00:10). The fixture and the preimage builders in `v14_draft_vectors.rs` follow the new head then.
+
+## Re-check on draft schema 1 (rs f9a59cc6e)
+
+rs's second head adds gov5's review and n42-58's round-2/3 rulings. V14-1 and V14-2 changed; V14-3 is byte-identical. The fixture is replaced (sha256 b18640d9…dff7), and `v14_draft_vectors.rs` is rewritten to read the draft as a client would:
+
+- V14-1: the test decodes every reply body with the draft's layout (tag `N42VIEWRPT`, an explicit changes_hash, the 130-byte preimage, the cap of 1,438 bytes). It then runs the requester's checks 1-5 in order (layout, member, signature over the round nonce, certificate, bound `cert.view + 1 >= v_m`), and compares the result for **all 20 entries**: 5 accepts with their W0 candidate, 15 refusals with the same reason class as the generator. They include:
+  - the genesis QC;
+  - a TC with a genesis HighQC;
+  - a Commit-domain QC with its changes_hash and with a wrong one;
+  - the relabelled TC;
+  - a non-zero changes_hash on kind 1;
+  - an unknown kind, version 2, truncated, trailing, over the cap;
+  - a bitmap padding bit.
+  The genesis QC is recognised the way the node's own `h2_bridge` maps it (view 0, zero hash, empty aggregate and bitmap). The bitmap padding refusal is the node's own canonical-bitmap check in `decode_h2_qc`.
+- Caps: this node's encoder gives 662 bytes for a QC and 1,292 for a TC at 4,096 validators, equal to the draft. `MAX_QC`/`MAX_HIGH_TC` admit both.
+- V14-2:
+  - the kind-8 message is refused by the v1.3 decoder;
+  - its kind-1 part decodes and re-encodes byte for byte, and its trailing `justify_changes_hash` is u32-prefixed;
+  - the 296-byte preimage equals the vector with A and with B;
+  - the V2 signature verifies with A only;
+  - the v1.3 signature is reproduced from sk_3 and survives the justify swap under v1.3, but not under V2.
+  The Profile-2 case is also checked: a Commit-domain justify that verifies only with its carried changes_hash, epoch 1, and a signature refused under another `justify_changes_hash`.
+- V14-3: unchanged; the 5 keys still match.
+
+To decode a TC this change adds `h2_wire::decode_h2_tc` / `encode_h2_tc`, public wrappers of the existing private codec, the same as `decode_h2_qc`. Nothing else changes in the node.
+
+Result: no mismatch.
+
+Rulings in this head that land on n42-26:
+- the floor is always W0 + 2 (2 at genesis);
+- round 3, item B: every mode abstains without a journal, so a fresh legacy datadir no longer votes at floor 0. This reverses the earlier ruling c3 above, so it was sent back to n42-58 to confirm.
+- `--consensus.vote-floor` as an alias of `N42_CONSENSUS_VOTE_FLOOR`.
+All three are v1.4 implementation items and wait for adoption and the owner's go.

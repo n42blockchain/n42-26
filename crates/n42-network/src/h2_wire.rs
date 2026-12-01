@@ -498,6 +498,18 @@ pub fn encode_h2_qc(value: &H2QuorumCertificate) -> Result<Vec<u8>, H2WireError>
     encode_qc(value)
 }
 
+/// Decodes a timeout certificate in gov5's canonical representation, the
+/// bytes a NewView carries as its `timeout_certificate`.
+pub fn decode_h2_tc(data: &[u8]) -> Result<H2TimeoutCertificate, H2WireError> {
+    decode_tc(data)
+}
+
+/// Encodes a timeout certificate in gov5's canonical representation; the
+/// inverse of [`decode_h2_tc`].
+pub fn encode_h2_tc(value: &H2TimeoutCertificate) -> Result<Vec<u8>, H2WireError> {
+    encode_tc(value)
+}
+
 fn encode_qc(value: &H2QuorumCertificate) -> Result<Vec<u8>, H2WireError> {
     validate_bitmap(&value.signers_bitmap)?;
     let mut out = Vec::new();
