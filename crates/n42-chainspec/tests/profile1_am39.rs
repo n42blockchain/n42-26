@@ -338,3 +338,49 @@ fn an_unknown_version_or_wrong_widths_cannot_reach_the_digest() {
     assert!(error.contains("is not 48 bytes of hex"), "{error}");
     assert_eq!(am39::PROFILE1_CONFIG_DIGEST_VERSION, 1);
 }
+
+/// v1.4 draft V14-2 assumes that a v1.3 build refuses a Profile-2 genesis, so
+/// that no chain mixes the v1.3 and ProposalV2 proposal rules. This node
+/// implements configDigest version 1 and `n42Profile` 1 only. A Profile-2
+/// genesis is refused at parse whichever way it is written: with
+/// `n42Profile: 2`, with a digest of another encoding version in
+/// `extraData`, or with both.
+#[test]
+fn a_profile_2_genesis_is_refused() {
+    let (_, v1_encoding) = profile1_config_digest(
+        json("genesis-mxa1-am39.json")["config"]
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(&v1_encoding[..9], b"N42P1CFG\x01");
+    // A version-2 pre-image: the same table with the version byte raised.
+    let mut v2_encoding = v1_encoding.clone();
+    v2_encoding[8] = 2;
+    let v2_digest = alloy_primitives::keccak256(&v2_encoding);
+    let v2_extra = format!("\"extraData\": \"{v2_digest}\"");
+    let v1_extra = format!("\"extraData\": \"{MXA1_DIGEST}\"");
+
+    // n42Profile 2, extraData still the v1 digest.
+    let error = refusal(&mutated("\"n42Profile\": 1,", "\"n42Profile\": 2,"));
+    assert!(error.contains("n42Profile 2 is not implemented"), "{error}");
+    // n42Profile 2 and a version-2 digest.
+    let profile2 =
+        mutated("\"n42Profile\": 1,", "\"n42Profile\": 2,").replacen(&v1_extra, &v2_extra, 1);
+    let error = refusal(&profile2);
+    assert!(error.contains("n42Profile 2 is not implemented"), "{error}");
+    // n42Profile 1 with a version-2 digest: extraData is not this config's digest.
+    let error = refusal(&mutated(&v1_extra, &v2_extra));
+    assert!(
+        error.contains("configDigest") || error.contains("extraData"),
+        "{error}"
+    );
+    // The parse path alone (what `--chain` runs) refuses all three too.
+    for text in [
+        mutated("\"n42Profile\": 1,", "\"n42Profile\": 2,"),
+        profile2,
+        mutated(&v1_extra, &v2_extra),
+    ] {
+        assert!(profile1_chain_spec_from_text(&text).is_err());
+    }
+}
