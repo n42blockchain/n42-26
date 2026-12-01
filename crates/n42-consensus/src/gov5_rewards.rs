@@ -150,10 +150,33 @@ pub fn check_profile1_reward_withdrawals(
 ) -> Result<(), String> {
     let expected = gov5_dev_reward_withdrawals(genesis, beneficiary)
         .map_err(|error| format!("no rewards rule: {error}"))?;
-    match carried {
-        Some(carried) if carried == expected.as_slice() => Ok(()),
-        carried => Err(format!("carried {carried:?}, expected {expected:?}")),
+    let Some(carried) = carried else {
+        return Err(format!(
+            "no withdrawals carried, {} expected",
+            expected.len()
+        ));
+    };
+    if carried == expected.as_slice() {
+        return Ok(());
     }
+    // The peer's list is not echoed back: its length and the first entry
+    // that differs say what is wrong.
+    let at = carried
+        .iter()
+        .zip(&expected)
+        .position(|(got, want)| got != want)
+        .unwrap_or(carried.len().min(expected.len()));
+    let entry = |list: &[Withdrawal]| {
+        list.get(at)
+            .map_or_else(|| "none".to_owned(), |withdrawal| format!("{withdrawal:?}"))
+    };
+    Err(format!(
+        "{} withdrawals carried, {} expected; first difference at entry {at}: expected {}, got {}",
+        carried.len(),
+        expected.len(),
+        entry(&expected),
+        entry(carried)
+    ))
 }
 
 /// The inverse of [`gov5_rewards_to_withdrawals`].
@@ -225,5 +248,52 @@ mod tests {
             gov5_rewards_to_withdrawals(std::slice::from_ref(&reward)),
             Err(Gov5RewardError::NotGweiAligned { .. })
         ));
+    }
+
+    /// The B6 refusal names the counts and the first differing entry,
+    /// never the peer's whole list.
+    #[test]
+    fn reward_refusal_names_the_first_difference() {
+        let mut genesis = alloy_genesis::Genesis::default();
+        let coinbase = address!("301631ce4b15f1a0d62a35d6c421dd5a845e555e");
+        let faucet = address!("42e9819036f61bf665d5f727e8c03121f12f586e");
+        genesis.config.extra_fields.insert(
+            "hotstuff".into(),
+            serde_json::json!({
+                "devBlockReward": ONE_ETH.to_string(),
+                "devFaucetAddress": faucet,
+            }),
+        );
+        let due = gov5_dev_reward_withdrawals(&genesis, coinbase).unwrap();
+        assert_eq!(
+            check_profile1_reward_withdrawals(&genesis, coinbase, Some(&due)),
+            Ok(())
+        );
+
+        let mut wrong = due.clone();
+        wrong[1].amount += 1;
+        wrong.extend(std::iter::repeat_n(wrong[0], 50));
+        let error =
+            check_profile1_reward_withdrawals(&genesis, coinbase, Some(&wrong)).unwrap_err();
+        assert!(
+            error.starts_with("52 withdrawals carried, 2 expected; first difference at entry 1: "),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("expected {:?}, got {:?}", due[1], wrong[1])),
+            "{error}"
+        );
+        assert_eq!(error.matches("Withdrawal").count(), 2, "{error}");
+
+        let error =
+            check_profile1_reward_withdrawals(&genesis, coinbase, Some(&due[..1])).unwrap_err();
+        assert!(
+            error.ends_with(&format!("at entry 1: expected {:?}, got none", due[1])),
+            "{error}"
+        );
+        assert_eq!(
+            check_profile1_reward_withdrawals(&genesis, coinbase, None).unwrap_err(),
+            "no withdrawals carried, 2 expected"
+        );
     }
 }
