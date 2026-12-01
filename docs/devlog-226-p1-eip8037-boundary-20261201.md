@@ -48,3 +48,39 @@ Simulated parts: a mock provider holding the genesis state, a mock validator in 
 
 Both files pass on main. Cases with declared limits that sum above the block (three transfers at 170M
 each) follow in this PR when ready.
+
+## 4. Builder filter = pre-vote check: property test
+
+gov5 found that its builder fills a block up to the gas actually used, while its pre-vote check limits the
+sum of declared gas limits. A gov5 leader can therefore build a block its own followers refuse. The
+standard (AM19, A13/E6) makes the declared-limit sum normative.
+
+In n42-26 the builder already applies the includability filter, `IncludabilityFilter`
+(n42-consensus-service `deferred_check.rs:408`), before its own two-dimension gas check
+(`native_payload.rs:193-236`, commit at `:414`). The filter and the follower check are not one function:
+- the filter calls `deferred_tx_plan` on each transaction alone for the stateless rules (sender recovery,
+  blob, fee cap vs tip and base fee, intrinsic gas);
+- it calls `check_sender_states` for the sender rules (code, nonce, funds);
+- it keeps its own running state: the sum of gas limits, per-sender next nonce and worst-case cost
+  (Σ gasLimit·feeCap + value), and credits from earlier transactions.
+
+There was one fixed case (`builder_filter_matches_the_check`) and no randomized test.
+
+New `crates/n42-consensus-service/tests/includability_property.rs`:
+- `every_block_the_filter_builds_passes_the_pre_vote_check` runs 4,000 seeded pools (splitmix64) of up to
+  24 transactions each. The pools have 6 senders (one with code), mostly in-order nonces with gaps and
+  repeats, gas limits from 12,000 to 480M on 480M / 30M / 100k blocks, fee caps under, at and over the
+  base fee, tips over the cap, creations, calldata, self-transfers and credits between senders. After
+  every admit, the block so far must pass `deferred_tx_plan` + `check_sender_states`. After every
+  refusal, the block plus the refused transaction must fail it, so the filter is exact and not only safe.
+  The test also requires enough coverage: more than 2,000 admitted, more than 2,000 refused, and more
+  than 200 gas-sum refusals.
+- `three_170m_transfers_fit_two_per_block`: the filter takes two of three 170M transfers and the plan
+  refuses all three ("exceeds its gas limit at tx 2"). A single 480M transfer is includable, and anything
+  after it is not.
+
+Four mutations of the filter are each caught:
+- dropping the gas-limit sum check (admits past the limit);
+- leaving gas out of the worst-case cost;
+- ignoring earlier credits (over-strict);
+- not advancing the nonce.
