@@ -2,8 +2,10 @@
 //! recomputed. A scale test for the reader: nothing is written anywhere.
 //!
 //! `N42_FMT03_FILE` names the file; `N42_FMT03_EXPECT`, when set, is
-//! `chain,genesis,block,block_hash,root,next_slot,live,tombstones` (hashes
-//! as hex, with or without 0x) and every field must match.
+//! `chain,genesis,block,block_hash,root,next_slot,live,dead_slots` (hashes
+//! as hex, with or without 0x) and every field must match. `dead_slots` is
+//! every slot that is not live: kind-0 and kind-2 records plus 2048 per
+//! kind-3 dead twig.
 //!
 //! `cargo test --release -p n42-twig-core --test fmt03_file -- --ignored --nocapture`
 
@@ -60,7 +62,10 @@ fn an_fmt03_file_streams_to_its_root() {
         assert_eq!(hex(&root), fields[4], "root");
         assert_eq!(header.next_slot.to_string(), fields[5], "next slot");
         assert_eq!(counts.live.to_string(), fields[6], "live");
-        assert_eq!(counts.tombstones.to_string(), fields[7], "tombstones");
+        let dead = counts.dead_with_payload
+            + counts.tombstones
+            + counts.dead_twigs * n42_twig_core::TWIG_SIZE as u64;
+        assert_eq!(dead.to_string(), fields[7], "dead slots");
         println!("all 8 expected fields match");
     }
 }
