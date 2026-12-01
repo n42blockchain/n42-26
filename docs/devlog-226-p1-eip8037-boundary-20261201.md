@@ -84,3 +84,22 @@ Four mutations of the filter are each caught:
 - leaving gas out of the worst-case cost;
 - ignoring earlier credits (over-strict);
 - not advancing the nonce.
+
+## 5. Declared-limit sum: leader, follower, import (`profile1_sum_gas_limit.rs`)
+
+This test uses the real builder, the real `DeferredChecker::check` and the stock import.
+
+**Leader.** With three 170M transfers pending, the leader builds two per block and puts the third in the
+next block.
+
+**Follower.** It refuses a three-transfer block from another client with "block 1 exceeds its gas limit
+at tx 2" and withholds the Round-1 vote. The same block still imports (gasUsed 63,000), because nothing on
+the import or commit path applies the sum rule.
+
+**Exactly 480M.** A single transfer declaring 480M is accepted (the comparison is strict >). 480M plus one
+21k transfer is refused.
+
+**Two gaps** were reported to the coordinator:
+1. A `Retry` verdict is never re-run, so the import-gated Round-1 vote can go out for a refused block.
+   Ruled: fix on main.
+2. The held commit vote is not gated by `refused_blocks`. Ruled: no change for now.
