@@ -949,6 +949,21 @@ pub(crate) async fn read_framed_payload<T>(
 where
     T: AsyncRead + Unpin + Send,
 {
+    read_framed_payload_within(io, max_wire, 0, max_decoded).await
+}
+
+/// [`read_framed_payload`] whose declared length must also be at least
+/// `min_decoded`; both bounds are checked on the varint, before any
+/// decompression.
+pub(crate) async fn read_framed_payload_within<T>(
+    io: &mut T,
+    max_wire: usize,
+    min_decoded: usize,
+    max_decoded: usize,
+) -> io::Result<Vec<u8>>
+where
+    T: AsyncRead + Unpin + Send,
+{
     let mut encoded = Vec::with_capacity(128);
     let declared_len = loop {
         if encoded.len() == 10 {
@@ -968,6 +983,12 @@ where
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             FRAMED_PAYLOAD_OVER_LIMIT,
+        ));
+    }
+    if declared_len < min_decoded {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Gov5 framed payload is below its decoded size floor",
         ));
     }
 

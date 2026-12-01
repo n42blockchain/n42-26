@@ -1,0 +1,318 @@
+//! V14-1 through four in-process orchestrators (no libp2p: the commands one
+//! node sends are handed to the others as network events). Node 0 starts
+//! without its journal and abstains; the other three answer its rounds; its
+//! floor W0 + 2 is journalled over the "unknown" marker and survives a
+//! restart.
+
+use super::*;
+use crate::persistence::{
+    FileVoteLog, VoteFloorPlan, classify_journal, load_vote_log, plan_vote_floor,
+};
+use n42_consensus::{VOTE_FLOOR_UNKNOWN, VoteLogWriter};
+use n42_network::h2_v4::H2V4ChainIdentity;
+use n42_primitives::consensus::h2_v4_vote_signing_message;
+
+const N: u8 = 4;
+
+fn identity() -> H2V4ChainIdentity {
+    H2V4ChainIdentity {
+        chain_id: 1143,
+        genesis_hash: B256::repeat_byte(0x42),
+    }
+}
+
+fn validator_set() -> ValidatorSet {
+    let validators: Vec<_> = (0..N)
+        .map(|i| ValidatorInfo {
+            address: Address::with_last_byte(i),
+            bls_public_key: test_key(i).public_key(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    ValidatorSet::new(&validators, 1)
+}
+
+/// A Vote-domain H2-v4 QC for `view`, signed by members 1, 2 and 3.
+fn vote_qc(view: u64) -> QuorumCertificate {
+    let block_hash = B256::repeat_byte(view as u8);
+    let message = h2_v4_vote_signing_message(identity(), view, block_hash);
+    let signatures: Vec<_> = (1..N).map(|i| test_key(i).sign_h2_v4(&message)).collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    QuorumCertificate {
+        view,
+        block_hash,
+        aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap(),
+        signers: (0..N).map(|i| i != 0).collect(),
+    }
+}
+
+struct Node {
+    orch: ConsensusService,
+    commands: mpsc::Receiver<NetworkCommand>,
+    peer: PeerId,
+    _outputs_tx: mpsc::Sender<NetworkEvent>,
+}
+
+fn node(engine: ConsensusEngine, output_rx: mpsc::Receiver<EngineOutput>) -> Node {
+    let (cmd_tx, commands) = mpsc::channel(64);
+    let (priority_tx, _priority_rx) = mpsc::channel(64);
+    let (net_tx, net_rx) = mpsc::channel(64);
+    let orch = ConsensusService::new(
+        engine,
+        Arc::new(NetworkHandle::new(cmd_tx, priority_tx)),
+        net_rx,
+        output_rx,
+    )
+    .with_h2_v4_participant(identity())
+    .with_view_report();
+    Node {
+        orch,
+        commands,
+        peer: PeerId::random(),
+        _outputs_tx: net_tx,
+    }
+}
+
+/// The journal-less start of `bin/n42-node` (AM43): the marker, then abstain.
+fn abstaining_node(vote_log_path: &std::path::Path) -> Node {
+    let journal = classify_journal(vote_log_path).unwrap();
+    let log = Arc::new(FileVoteLog::open(vote_log_path.to_path_buf()).unwrap());
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
+        0,
+        test_key(0),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        log.clone(),
+    );
+    match plan_vote_floor(journal, None, true) {
+        VoteFloorPlan::Abstain => {
+            log.record_vote_floor(VOTE_FLOOR_UNKNOWN).unwrap();
+            engine.abstain_without_vote_floor();
+        }
+        VoteFloorPlan::Floor(floor) => {
+            log.record_vote_floor(floor).unwrap();
+            engine.set_vote_floor(floor);
+        }
+        VoteFloorPlan::None => {}
+    }
+    node(engine, output_rx)
+}
+
+/// A responder in `view` holding `locked` (genesis or a verified QC).
+fn responder(index: u8, view: u64, locked: QuorumCertificate) -> Node {
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let engine = ConsensusEngine::with_recovered_state(
+        u32::from(index),
+        test_key(index),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        view,
+        locked,
+        QuorumCertificate::genesis(),
+        0,
+        0,
+    );
+    node(engine, output_rx)
+}
+
+fn drain(rx: &mut mpsc::Receiver<NetworkCommand>) -> Vec<NetworkCommand> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+/// Node 0's requests of the current round: `(peer, nonce)`.
+fn requests(requester: &mut Node) -> Vec<(PeerId, B256)> {
+    drain(&mut requester.commands)
+        .into_iter()
+        .filter_map(|command| match command {
+            NetworkCommand::RequestViewReport { peer, nonce } => Some((peer, nonce)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Hands one request to the responder and returns its body.
+async fn answer(responder: &mut Node, from: PeerId, nonce: B256) -> Option<Vec<u8>> {
+    responder
+        .orch
+        .handle_network_event(NetworkEvent::ViewReportRequest {
+            peer: from,
+            request_id: 7,
+            nonce,
+        })
+        .await;
+    drain(&mut responder.commands)
+        .into_iter()
+        .find_map(|command| match command {
+            NetworkCommand::RespondViewReport { request_id, body } => {
+                assert_eq!(request_id, 7);
+                Some(body)
+            }
+            _ => None,
+        })
+        .expect("the responder answers or declines")
+}
+
+async fn deliver(requester: &mut Node, from: PeerId, nonce: B256, body: Vec<u8>) {
+    requester
+        .orch
+        .handle_network_event(NetworkEvent::ViewReportResponse {
+            peer: from,
+            nonce,
+            outcome: Ok(body),
+        })
+        .await;
+}
+
+async fn connect(requester: &mut Node, peers: &[PeerId]) {
+    for peer in peers {
+        requester
+            .orch
+            .handle_network_event(NetworkEvent::PeerConnected(*peer))
+            .await;
+    }
+    drain(&mut requester.commands);
+}
+
+#[tokio::test]
+async fn v14_1_floor_from_three_members_is_journalled_and_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let mut requester = abstaining_node(&path);
+    assert!(requester.orch.engine.is_abstaining());
+    // Member 2 holds a QC for view 5 (in view 6); 1 and 3 genesis only.
+    let mut responders = [
+        responder(1, 1, QuorumCertificate::genesis()),
+        responder(2, 6, vote_qc(5)),
+        responder(3, 1, QuorumCertificate::genesis()),
+    ];
+    let peers: Vec<PeerId> = responders.iter().map(|r| r.peer).collect();
+    connect(&mut requester, &peers).await;
+    requester.orch.init_view_report_requester();
+    assert!(requester.orch.view_report_collecting());
+
+    // Round 1: only two members answer; it does not complete.
+    requester.orch.start_view_report_round();
+    let round1 = requests(&mut requester);
+    assert_eq!(round1.len(), 3, "every connected peer is asked");
+    let nonce1 = round1[0].1;
+    assert!(round1.iter().all(|(_, nonce)| *nonce == nonce1));
+    let late = answer(&mut responders[2], requester.peer, nonce1)
+        .await
+        .unwrap();
+    for i in 0..2 {
+        let body = answer(&mut responders[i], requester.peer, nonce1)
+            .await
+            .unwrap();
+        deliver(&mut requester, peers[i], nonce1, body).await;
+    }
+    assert!(requester.orch.engine.is_abstaining());
+
+    // A garbage reply in round 1 costs its sender one penalty (check 1).
+    deliver(&mut requester, peers[2], nonce1, vec![1, 2, 3]).await;
+    let penalties: Vec<_> = drain(&mut requester.commands)
+        .into_iter()
+        .filter(|c| matches!(c, NetworkCommand::PenalizeViewReportPeer { .. }))
+        .collect();
+    assert_eq!(penalties.len(), 1);
+
+    // Round 2 discards round 1: member 3's late round-1 reply is stale and
+    // the two round-1 counts do not carry over.
+    requester.orch.start_view_report_round();
+    let nonce2 = requests(&mut requester)[0].1;
+    assert_ne!(nonce1, nonce2);
+    deliver(&mut requester, peers[2], nonce1, late).await;
+    assert!(
+        requester.orch.engine.is_abstaining(),
+        "stale reply not counted"
+    );
+    assert!(
+        drain(&mut requester.commands).is_empty(),
+        "stale: no penalty"
+    );
+    for i in 0..3 {
+        let body = answer(&mut responders[i], requester.peer, nonce2)
+            .await
+            .unwrap();
+        deliver(&mut requester, peers[i], nonce2, body).await;
+    }
+
+    // W0 = 5 (member 2's QC), floor 7, journalled over the marker.
+    let engine = &requester.orch.engine;
+    assert!(!engine.is_abstaining());
+    assert_eq!(engine.vote_floor(), 7);
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 7);
+    assert!(!requester.orch.view_report_collecting());
+    assert_eq!(requester.orch.view_report_round_deadline(), None);
+    drop(requester);
+
+    // Restart without the knob: the journalled floor holds; no collection.
+    let mut restarted = abstaining_node(&path);
+    assert!(!restarted.orch.engine.is_abstaining());
+    assert_eq!(restarted.orch.engine.vote_floor(), 7);
+    restarted.orch.init_view_report_requester();
+    assert!(!restarted.orch.view_report_collecting());
+}
+
+#[tokio::test]
+async fn v14_1_genesis_only_fleet_gives_floor_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let mut requester = abstaining_node(&path);
+    let mut responders: Vec<Node> = (1..N)
+        .map(|i| responder(i, 1, QuorumCertificate::genesis()))
+        .collect();
+    let peers: Vec<PeerId> = responders.iter().map(|r| r.peer).collect();
+    connect(&mut requester, &peers).await;
+    requester.orch.init_view_report_requester();
+    requester.orch.start_view_report_round();
+    let nonce = requests(&mut requester)[0].1;
+    // The requester answers too (it reports its genesis QC), but its own
+    // report is never counted by itself.
+    let own = answer(&mut requester, peers[0], nonce).await.unwrap();
+    let own_peer = requester.peer;
+    deliver(&mut requester, own_peer, nonce, own).await;
+    for (i, responder) in responders.iter_mut().enumerate() {
+        let body = answer(responder, requester.peer, nonce).await.unwrap();
+        deliver(&mut requester, peers[i], nonce, body).await;
+    }
+    assert!(!requester.orch.engine.is_abstaining());
+    assert_eq!(requester.orch.engine.vote_floor(), 2);
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 2);
+}
+
+#[tokio::test]
+async fn v14_1_voting_node_does_not_collect_and_non_h2_node_does_not_serve() {
+    // A node with a floor (here: none needed) never asks.
+    let mut voter = responder(1, 1, QuorumCertificate::genesis());
+    voter.orch.init_view_report_requester();
+    assert!(!voter.orch.view_report_collecting());
+
+    // Without the H2-v4 profile there is nothing to sign: no reply.
+    let (engine, output_rx) = make_test_engine_with_validator_count(4, 1);
+    let (cmd_tx, mut commands) = mpsc::channel(8);
+    let (ptx, _prx) = mpsc::channel(8);
+    let (_net_tx, net_rx) = mpsc::channel(8);
+    let mut native = ConsensusService::new(
+        engine,
+        Arc::new(NetworkHandle::new(cmd_tx, ptx)),
+        net_rx,
+        output_rx,
+    )
+    .with_view_report();
+    native
+        .handle_network_event(NetworkEvent::ViewReportRequest {
+            peer: PeerId::random(),
+            request_id: 1,
+            nonce: B256::repeat_byte(1),
+        })
+        .await;
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        NetworkCommand::RespondViewReport { body: None, .. }
+    ));
+}

@@ -10,6 +10,7 @@ mod range_sync;
 mod rejoin;
 mod state_mgmt;
 mod view_jump_throttle;
+mod view_report;
 
 use crate::blob_port::BlobStorePort;
 use crate::consensus_state::{PoolDepthSnapshot, SharedConsensusState};
@@ -1399,6 +1400,8 @@ pub struct ConsensusService {
     tx_broadcast_rx: Option<mpsc::Receiver<Vec<u8>>>,
     committed_blocks: VecDeque<CommittedBlock>,
     connected_peers: HashSet<PeerId>,
+    /// V14-1 signed view report (Profile-1 validators): `None` disables it.
+    view_report: Option<view_report::ViewReportNode>,
     /// Pending leader-proposal quorum gate for a specific view.
     ///
     /// `LeaderBuildWaitMode::Direct` means the gate will call
@@ -3871,6 +3874,7 @@ impl ConsensusService {
             tx_broadcast_rx: None,
             committed_blocks: VecDeque::new(),
             connected_peers: HashSet::new(),
+            view_report: None,
             leader_build_waiting_view: None,
             leader_build_not_before: None,
             sync_in_flight: false,
@@ -4166,6 +4170,7 @@ impl ConsensusService {
             tx_broadcast_rx: None,
             committed_blocks: VecDeque::new(),
             connected_peers: HashSet::new(),
+            view_report: None,
             leader_build_waiting_view: None,
             leader_build_not_before: None,
             sync_in_flight: false,
@@ -4699,6 +4704,10 @@ impl ConsensusService {
             .set_validator_context(self.engine.my_index(), self.engine.validator_count())
             .await;
 
+        // V14-1: an abstaining start collects its vote floor from signed
+        // view reports.
+        self.init_view_report_requester();
+
         loop {
             if self.halted() {
                 self.idle_halted().await;
@@ -4801,6 +4810,16 @@ impl ConsensusService {
             };
             tokio::pin!(range_catchup_timer);
 
+            // V14-1: the next view-report round, only while collecting.
+            let view_report_deadline = self.view_report_round_deadline();
+            let view_report_timer = async {
+                match view_report_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(view_report_timer);
+
             // Biased select: consensus-critical channels are checked FIRST.
             // Without biased, tokio randomly permutes branch order on each poll,
             // causing consensus votes to compete with high-frequency TX events.
@@ -4870,6 +4889,10 @@ impl ConsensusService {
 
                 _ = &mut range_catchup_timer => {
                     self.drive_range_catchup().await;
+                }
+
+                _ = &mut view_report_timer => {
+                    self.start_view_report_round();
                 }
 
                 decoded = self.range_decoded.rx.recv(), if self.range_catchup.is_active() => {
@@ -5957,6 +5980,20 @@ impl ConsensusService {
                 outcome,
             } => {
                 self.handle_commit_qc_reply(source, request, outcome);
+            }
+            NetworkEvent::ViewReportRequest {
+                peer,
+                request_id,
+                nonce,
+            } => {
+                self.handle_view_report_request(peer, request_id, nonce);
+            }
+            NetworkEvent::ViewReportResponse {
+                peer,
+                nonce,
+                outcome,
+            } => {
+                self.handle_view_report_response(peer, nonce, outcome);
             }
             _ => {
                 // Verification receipts are handled by dedicated subsystems.
@@ -13530,4 +13567,7 @@ mod tests {
 
     /// AM43 interim: operator floor or abstain.
     mod am43_vote_floor;
+
+    /// V14-1: the vote floor from signed view reports.
+    mod v14_view_report;
 }

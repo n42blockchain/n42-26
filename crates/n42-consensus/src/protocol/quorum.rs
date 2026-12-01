@@ -719,6 +719,42 @@ pub fn verify_commit_qc_with_profile(
         })
 }
 
+/// V14-1: verifies a Commit-domain QC under H2-v4 with the `changes_hash`
+/// it is carried with. [`ConsensusSigningProfile::commit_message`] pins the
+/// H2-v4 hash to zero (no reconfiguration on a v4 chain); a view report
+/// carries the hash explicitly, so it is checked as signed. Zero gives the
+/// same bytes as [`verify_commit_qc_with_profile`]. Behind V14-3's cache.
+pub fn verify_h2_v4_commit_qc_with_changes(
+    qc: &QuorumCertificate,
+    validator_set: &ValidatorSet,
+    identity: H2V4ChainIdentity,
+    changes_hash: &B256,
+) -> ConsensusResult<()> {
+    let quorum_size = validator_set.quorum_size();
+    let signer_pks = collect_signer_keys(
+        &qc.signers,
+        validator_set,
+        quorum_size,
+        qc.view,
+        CertKind::QC,
+    )?;
+    let message = h2_v4_commit_signing_message(identity, qc.view, qc.block_hash, *changes_hash);
+    verify_aggregate_cached(
+        ConsensusSigningProfile::H2V4(identity),
+        validator_set,
+        &qc.signers,
+        qc.view,
+        &message,
+        &qc.aggregate_signature,
+        &signer_pks,
+    )
+    .then_some(())
+    .ok_or_else(|| ConsensusError::InvalidQC {
+        view: qc.view,
+        reason: "commit QC aggregated signature verification failed".to_string(),
+    })
+}
+
 /// Verifies a QC that may be either a PrepareQC (Round 1) or CommitQC (Round 2).
 ///
 /// Used when a QC is embedded as `high_qc` in a timeout message or `justify_qc`

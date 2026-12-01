@@ -440,6 +440,9 @@ pub struct ConsensusEngine {
     pub(super) round1_vote_justify_views: BoundedFifoMap<ViewNumber, (B256, ViewNumber)>,
     /// AM43 interim: when the abstain line was last logged.
     pub(super) last_abstain_log: Option<std::time::Instant>,
+    /// V14-1: the highest-view TC this engine formed or verified, served in
+    /// view reports next to the lock and the CommitQC.
+    pub(super) highest_verified_tc: Option<n42_primitives::consensus::TimeoutCertificate>,
 }
 
 impl ConsensusEngine {
@@ -535,6 +538,7 @@ impl ConsensusEngine {
             proposal_floor: 0,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
+            highest_verified_tc: None,
         };
         engine.sync_backoff_group();
         engine
@@ -660,6 +664,7 @@ impl ConsensusEngine {
             proposal_floor: 0,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
+            highest_verified_tc: None,
         };
         engine.sync_backoff_group();
         engine
@@ -8688,6 +8693,66 @@ mod tests {
         engine.set_vote_floor(15);
         engine.set_vote_floor(4);
         assert_eq!(engine.vote_floor(), 15);
+    }
+
+    /// V14-1: an abstaining engine takes the view-report floor once. It is
+    /// journalled before anything else, the abstention ends, the node votes
+    /// only above it, and no later floor changes it.
+    #[test]
+    fn v14_1_view_report_floor_is_journalled_once_and_ends_abstention() {
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        let log = Arc::new(RecordingVoteLog::default());
+        engine.set_vote_log(log.clone());
+        engine.abstain_without_vote_floor();
+        // Genesis-only W0: floor 2.
+        assert_eq!(engine.adopt_view_report_floor(2).unwrap(), Some(2));
+        assert!(!engine.is_abstaining());
+        assert_eq!(engine.vote_floor(), 2);
+        assert_eq!(*log.0.lock().unwrap(), vec!["floor:2".to_string()]);
+        // Final: neither raised nor lowered, nothing journalled.
+        assert_eq!(engine.adopt_view_report_floor(50).unwrap(), None);
+        assert_eq!(engine.adopt_view_report_floor(0).unwrap(), None);
+        assert_eq!(engine.vote_floor(), 2);
+        assert_eq!(log.0.lock().unwrap().len(), 1);
+        // No vote at the floor (view 1 <= 2).
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                e7a_native_proposal(1, B256::repeat_byte(0x49), 1, &sks),
+            )))
+            .unwrap();
+        assert!(e7a_votes(&drain(&mut rx)).is_empty(), "no vote at the floor");
+
+        // A floor already held is not lowered by the report's.
+        let (mut engine, _, _, _rx) = make_engine(4, 0);
+        engine.set_vote_floor(9);
+        engine.abstain_without_vote_floor();
+        assert_eq!(engine.adopt_view_report_floor(4).unwrap(), Some(9));
+        assert_eq!(engine.vote_floor(), 9);
+    }
+
+    /// V14-1: the report signature is H2-v4 only, over phase 7.
+    #[test]
+    fn v14_1_view_report_signature() {
+        let (mut engine, sks, _, _rx) = make_engine(4, 2);
+        let nonce = B256::repeat_byte(0x51);
+        let digest = B256::repeat_byte(0x52);
+        assert!(engine.sign_view_report(41, nonce, digest).is_none(), "native profile");
+        let identity = H2V4ChainIdentity {
+            chain_id: 1143,
+            genesis_hash: B256::repeat_byte(0x53),
+        };
+        engine.enable_h2_v4_signing(identity);
+        let signature = engine.sign_view_report(41, nonce, digest).unwrap();
+        let message = n42_primitives::consensus::h2_v4_view_report_signing_message(
+            identity, 41, nonce, digest,
+        );
+        assert_eq!(&message[..8], b"N42H2V4\x07");
+        let key = sks[2].public_key();
+        assert!(key.verify_h2_v4_prevalidated(&message, &signature).is_ok());
+        let other = n42_primitives::consensus::h2_v4_view_report_signing_message(
+            identity, 42, nonce, digest,
+        );
+        assert!(key.verify_h2_v4_prevalidated(&other, &signature).is_err());
     }
 
     // ── AM33(b): f+1 Timeouts for the current view make a member time it out ──

@@ -512,6 +512,7 @@ impl ConsensusEngine {
         // Verify TC's high_qc signature to prevent injection of forged QCs.
         self.verify_embedded_qc(&nv.timeout_cert.high_qc)?;
         self.note_verified_qc(&nv.timeout_cert.high_qc);
+        self.note_verified_tc(&nv.timeout_cert);
 
         self.round_state.update_locked_qc(&nv.timeout_cert.high_qc);
 
@@ -546,6 +547,7 @@ impl ConsensusEngine {
                 let high_qc = high_qc.clone();
                 self.note_verified_qc(&high_qc);
                 self.round_state.update_locked_qc(&high_qc);
+                self.note_verified_tc(&nv.timeout_cert);
             }
             Err(error) => {
                 tracing::debug!(target: "n42::cl::timeout",
@@ -613,6 +615,7 @@ impl ConsensusEngine {
         );
 
         self.round_state.update_locked_qc(&tc.high_qc);
+        self.note_verified_tc(&tc);
 
         // A verified timeout quorum advances locally even if the next leader
         // is offline. Only that leader may sign and announce NewView.
