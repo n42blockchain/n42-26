@@ -99,6 +99,15 @@ fn read_header(path: &Path) -> eyre::Result<Vec<u8>> {
 
 fn main() -> eyre::Result<()> {
     let mut args = Args::parse();
+    // V14-4: a Profile-1 genesis takes the same environment allowlist as a
+    // node start, before any datadir is opened.
+    if n42_chainspec::profile1::resolve_genesis_profile(&args.env.chain.genesis)
+        .map_err(|error| eyre::eyre!("refusing to start: {error}"))?
+        .is_some()
+    {
+        n42_chainspec::profile1::refuse_profile1_env()
+            .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    }
     let runner = reth_cli_runner::CliRunner::try_default_runtime()?;
     let runtime = runner.runtime();
 
