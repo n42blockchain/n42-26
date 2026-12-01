@@ -310,14 +310,14 @@ impl Synthetic {
         while self.buf.len() < 1 << 16 && self.next < self.slots {
             let slot = self.next;
             self.buf.extend_from_slice(&slot.to_le_bytes());
-            if slot % TWIG_SIZE as u64 == 0 && self.dead_twig(slot / TWIG_SIZE as u64) {
+            if slot.is_multiple_of(TWIG_SIZE as u64) && self.dead_twig(slot / TWIG_SIZE as u64) {
                 self.buf.push(3);
                 self.buf
                     .extend_from_slice(&(TWIG_SIZE as u16).to_le_bytes());
                 self.buf
                     .extend_from_slice(blake3::hash(&slot.to_le_bytes()).as_bytes());
                 self.next += TWIG_SIZE as u64;
-            } else if slot % 16 == 0 {
+            } else if slot.is_multiple_of(16) {
                 self.buf.push(1);
                 self.buf.extend_from_slice(
                     blake3::hash(&[&b"key"[..], &slot.to_le_bytes()].concat()).as_bytes(),
