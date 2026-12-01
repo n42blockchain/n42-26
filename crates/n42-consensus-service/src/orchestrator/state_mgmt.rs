@@ -242,6 +242,25 @@ impl ConsensusService {
         true
     }
 
+    /// N5 (AM38 item 9): a NewView announces the view it leads to. It
+    /// leaves only after that view is persisted: otherwise a restart would
+    /// restore a lower view, and this node could lead the announced view
+    /// again. The persist is tried here first; with no state file (tests,
+    /// tools) nothing is withheld.
+    pub(super) fn withhold_unpersisted_new_view(&self, view: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.state_file.is_none() {
+            return false;
+        }
+        self.persist_view_change();
+        if self.persisted_view.load(Relaxed) >= view {
+            return false;
+        }
+        counter!("n42_unpersisted_new_view_withheld_total").increment(1);
+        warn!(target: "n42::cl::sync", view, "view not persisted; withholding this node's NewView (AM38/E15)");
+        true
+    }
+
     /// AM38 item 9: persist the current view and `c` once the view moved
     /// above the last snapshot without a commit writing one (a TC, a NewView,
     /// the f+1 timeout join, a QC jump). One small fsynced write per such

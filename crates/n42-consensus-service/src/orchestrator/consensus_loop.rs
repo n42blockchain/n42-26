@@ -171,6 +171,12 @@ impl ConsensusService {
         {
             return;
         }
+        // N5: a NewView leaves only once the view it announces is persisted.
+        if let EngineOutput::BroadcastMessage(ConsensusMessage::NewView(new_view)) = &output
+            && self.withhold_unpersisted_new_view(new_view.view)
+        {
+            return;
+        }
         match output {
             EngineOutput::BroadcastMessage(msg) => {
                 if self.h2_v4_identity.is_some() {
@@ -1805,7 +1811,7 @@ impl ConsensusService {
         }
     }
 
-    fn record_eager_execution_validated(&mut self, hash: B256) {
+    pub(super) fn record_eager_execution_validated(&mut self, hash: B256) {
         const MAX_EAGER_VALIDATED_BLOCKS: usize = 32;
         if self.eager_execution_validated.contains(&hash) {
             return;

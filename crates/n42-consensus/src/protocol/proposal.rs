@@ -397,6 +397,7 @@ impl ConsensusEngine {
                     );
                     e
                 })?;
+            self.note_verified_qc(&proposal.justify_qc);
         }
 
         if !self.round_state.is_safe_to_vote(&proposal.justify_qc) {
@@ -407,6 +408,9 @@ impl ConsensusEngine {
         }
 
         self.round_state.update_locked_qc(&proposal.justify_qc);
+        // The proposer's signature and the justify verified, and the
+        // proposal is safe: its own block is authenticated for its view.
+        self.note_verified_binding(proposal.block_hash, view);
 
         // Chained mode: process piggybacked PrepareQC if present.
         if let Some(ref piggybacked_qc) = proposal.prepare_qc {
@@ -422,6 +426,7 @@ impl ConsensusEngine {
                         qc_view = piggybacked_qc.view,
                         "accepted piggybacked PrepareQC from proposal"
                     );
+                    self.note_verified_qc(piggybacked_qc);
                     self.round_state.update_locked_qc(piggybacked_qc);
                 }
                 Err(e) => {
@@ -474,12 +479,26 @@ impl ConsensusEngine {
         // hash. Keep the native profile's established optimistic path intact.
         // Profile 1 (A13, AM19, AM23) is always execution-gated.
         if self.signing_profile.is_gov5() || self.vote_rules.round1_needs_execution() {
-            self.pending_proposal = Some(super::state_machine::PendingProposal {
-                view,
-                block_hash: proposal.block_hash,
-                justify_block: proposal.justify_qc.block_hash,
-                justify_view: proposal.justify_qc.view,
+            // N6: the proposer's signature covers (view, block, changes), not
+            // the justify. A relayed copy of the same signed proposal may
+            // carry another valid justify; the vote waiting for the import
+            // stays bound to the first one, or the copy could make the
+            // deferred vote fail its extends-justify check.
+            let same_commitment = self.pending_proposal.as_ref().is_some_and(|pending| {
+                pending.view == view && pending.block_hash == proposal.block_hash
             });
+            if same_commitment {
+                tracing::debug!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash,
+                    justify_view = proposal.justify_qc.view,
+                    "repeated proposal: keeping the first justify for the pending vote");
+            } else {
+                self.pending_proposal = Some(super::state_machine::PendingProposal {
+                    view,
+                    block_hash: proposal.block_hash,
+                    justify_block: proposal.justify_qc.block_hash,
+                    justify_view: proposal.justify_qc.view,
+                });
+            }
             let checked = self.vote_rules.round1_needs_execution()
                 && self.checked_parents.get(&proposal.block_hash).is_some();
             if self.refused_blocks.get(&proposal.block_hash).is_some() {
@@ -542,6 +561,7 @@ impl ConsensusEngine {
 
         let qc_set = self.resolve_qc_validator_set(&pqc.qc)?;
         super::quorum::verify_qc_with_profile(&pqc.qc, qc_set, self.signing_profile)?;
+        self.note_verified_qc(&pqc.qc);
         self.round_state.update_locked_qc(&pqc.qc);
         self.round_state.enter_pre_commit();
 
@@ -721,7 +741,7 @@ impl ConsensusEngine {
             && self.round_state.may_vote_in(pending.view)
         {
             let view = pending.view;
-            if self.extends_justify(block_hash) {
+            if self.deferred_vote_is_safe() && self.extends_justify(block_hash) {
                 // A follower (observer) runs the same gate but never signs;
                 // say so instead of claiming a vote went out.
                 if self.is_local_validator_active_for_view(view) {
@@ -793,7 +813,7 @@ impl ConsensusEngine {
             && self.round_state.may_vote_in(pending.view)
         {
             let view = pending.view;
-            if self.extends_justify(block_hash) {
+            if self.deferred_vote_is_safe() && self.extends_justify(block_hash) {
                 tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "checked vote: deferred check passed before the import, sending vote");
                 self.send_vote(view, block_hash)?;
             }
@@ -808,6 +828,35 @@ impl ConsensusEngine {
             self.checked_parents.remove(&block_hash);
             self.refused_blocks.insert(block_hash, ());
         }
+    }
+
+    /// N4: the HotStuff-2 voting rule again when a deferred Round-1 vote is
+    /// released. The lock can rise between the proposal and its import (a
+    /// later verified QC, AM38 item 1). The vote stays safe when the justify
+    /// is at or above the new lock, or when the lock is on the proposal's
+    /// own block or on its justify block (the proposal extends the lock; a
+    /// PrepareQC of this very proposal arriving before its import is the
+    /// common case, gov5 `round2_gate`). Otherwise it is withheld.
+    pub(super) fn deferred_vote_is_safe(&self) -> bool {
+        let Some(pending) = self.pending_proposal.as_ref() else {
+            return true;
+        };
+        let locked = self.round_state.locked_qc();
+        let locked_view = locked.view;
+        if pending.justify_view >= locked_view
+            || locked.block_hash == pending.block_hash
+            || locked.block_hash == pending.justify_block
+        {
+            return true;
+        }
+        tracing::warn!(target: "n42::interop::h2v4",
+            view = pending.view,
+            block_hash = %pending.block_hash,
+            justify_view = pending.justify_view,
+            locked_view,
+            "deferred Round-1 vote withheld: the lock rose above the proposal's justify"
+        );
+        false
     }
 
     /// The extends rule: a proposal's block has to be a child of the block its

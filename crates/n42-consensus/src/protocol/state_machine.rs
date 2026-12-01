@@ -411,6 +411,12 @@ pub struct ConsensusEngine {
     /// AM35: the leader's R2 self-vote `(view, block_hash)` held because the
     /// block could not yet be made durable here.
     pub(super) held_self_commit_vote: Option<(ViewNumber, B256)>,
+    /// N1: `(block_hash, view)` of every block this engine authenticated
+    /// since the last [`Self::take_verified_block_bindings`]: a verified
+    /// proposal signature, or a QC (PrepareQC, CommitQC, justify, high QC)
+    /// whose aggregate signature verified. The outer node binds block bodies
+    /// only to these, never to a hash a message merely names.
+    pub(super) verified_block_bindings: Vec<(B256, ViewNumber)>,
     /// AM35: the highest lock this node has made durable through
     /// `VoteLogWriter::record_lock`, which runs only after the locked block
     /// is durable. The in-memory lock (`round_state.locked_qc()`) moves as
@@ -522,6 +528,7 @@ impl ConsensusEngine {
             vote_rules: crate::VoteRules::installed(),
             held_prepare_qc: None,
             held_self_commit_vote: None,
+            verified_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
@@ -646,6 +653,7 @@ impl ConsensusEngine {
             vote_rules: crate::VoteRules::installed(),
             held_prepare_qc: None,
             held_self_commit_vote: None,
+            verified_block_bindings: Vec::new(),
             durable_locked_qc,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
@@ -1057,6 +1065,96 @@ impl ConsensusEngine {
         self.round_state.locked_qc()
     }
 
+    /// N1: the blocks this engine authenticated since the last call (see
+    /// `verified_block_bindings`), oldest first. The outer node takes them
+    /// after each processed message.
+    pub fn take_verified_block_bindings(&mut self) -> Vec<(B256, ViewNumber)> {
+        std::mem::take(&mut self.verified_block_bindings)
+    }
+
+    /// N1: records that `block_hash` is authenticated for `view`. View 0
+    /// and the zero hash are the genesis placeholder and are not recorded.
+    pub(super) fn note_verified_binding(&mut self, block_hash: B256, view: ViewNumber) {
+        const MAX_VERIFIED_BINDINGS: usize = 256;
+        if view == 0 || block_hash == B256::ZERO {
+            return;
+        }
+        if self.verified_block_bindings.len() >= MAX_VERIFIED_BINDINGS {
+            self.verified_block_bindings.remove(0);
+        }
+        self.verified_block_bindings.push((block_hash, view));
+    }
+
+    /// N1: records the block a verified QC certifies.
+    pub(super) fn note_verified_qc(&mut self, qc: &QuorumCertificate) {
+        self.note_verified_binding(qc.block_hash, qc.view);
+    }
+
+    /// AM38 item 1 (N3/N7): adopts the QCs a late message carries. A
+    /// message of a view this node already left is not processed, but its
+    /// QC is self-authenticating and may be above the lock: a late
+    /// Timeout's high QC, a late PrepareQC, and a late Proposal's justify
+    /// and piggybacked PrepareQC. A late Decide and a late NewView adopt
+    /// theirs in `process_decide` and `process_new_view`.
+    pub(super) fn adopt_late_qcs(&mut self, msg: &ConsensusMessage) {
+        match msg {
+            ConsensusMessage::Timeout(timeout) => self.adopt_qc_if_higher(&timeout.high_qc, false),
+            ConsensusMessage::PrepareQC(pqc) => {
+                if pqc.qc.view == pqc.view && pqc.qc.block_hash == pqc.block_hash {
+                    self.adopt_qc_if_higher(&pqc.qc, true);
+                }
+            }
+            ConsensusMessage::Proposal(proposal) => {
+                self.adopt_qc_if_higher(&proposal.justify_qc, false);
+                if let Some(qc) = proposal.prepare_qc.as_ref() {
+                    self.adopt_qc_if_higher(qc, true);
+                }
+            }
+            ConsensusMessage::Vote(_)
+            | ConsensusMessage::CommitVote(_)
+            | ConsensusMessage::Decide(_)
+            | ConsensusMessage::NewView(_) => {}
+        }
+    }
+
+    /// Verifies `qc` and adopts it as the lock when it is above the lock.
+    /// The BLS check runs only for a QC above the lock, so repeated copies
+    /// cost nothing. `prepare_only` limits the check to the prepare domain
+    /// (a PrepareQC); otherwise a prepare or a commit QC is accepted (a
+    /// justify or a high QC).
+    pub(super) fn adopt_qc_if_higher(&mut self, qc: &QuorumCertificate, prepare_only: bool) {
+        // A QC above the current view is not adopted as the lock: a lock
+        // above the view could not be snapshotted (see `process_timeout`);
+        // such a QC moves the view through the QC jump path instead.
+        if qc.view == 0
+            || qc.view <= self.round_state.locked_qc().view
+            || qc.view > self.round_state.current_view()
+        {
+            return;
+        }
+        let verified = if prepare_only {
+            self.resolve_qc_validator_set(qc).and_then(|set| {
+                super::quorum::verify_qc_with_profile(qc, set, self.signing_profile)
+            })
+        } else {
+            self.verify_qc_any_domain_or_known(qc)
+        };
+        match verified {
+            Ok(()) => {
+                tracing::debug!(target: "n42::cl::engine",
+                    qc_view = qc.view,
+                    locked_view = self.round_state.locked_qc().view,
+                    "adopting a verified QC above the lock from a message not otherwise processed (AM38)"
+                );
+                self.note_verified_qc(qc);
+                self.round_state.update_locked_qc(qc);
+            }
+            Err(error) => {
+                tracing::debug!(target: "n42::cl::engine", qc_view = qc.view, %error, "ignoring a QC that does not verify");
+            }
+        }
+    }
+
     /// AM35: the highest lock already made durable by `record_lock` (after
     /// its block was made durable). Snapshots persist this, never the
     /// in-memory [`Self::locked_qc`], so a restart can only adopt a lock
@@ -1389,6 +1487,9 @@ impl ConsensusEngine {
         {
             // Evidence only: a late message never reaches a collector.
             self.note_late_message(&msg, authenticated_proof)?;
+            // AM38 item 1 (N3/N7): a late message's QC may still be above
+            // the lock; verify it and adopt it.
+            self.adopt_late_qcs(&msg);
             if let ConsensusMessage::Proposal(ref proposal) = msg
                 && self.recover_late_committed_proposal(proposal)?
             {
@@ -1521,6 +1622,7 @@ impl ConsensusEngine {
             }
             return Ok(false);
         }
+        self.note_verified_qc(qc);
 
         // A QC proves that a quorum reached qc.view, so its successor is the highest
         // view justified by this message. The outer msg_view may have only one signer;
@@ -7662,6 +7764,325 @@ mod tests {
             None
         );
         assert_eq!(engine.round1_vote_justify_view(4, &block), None);
+    }
+
+    // ── v1.3.1 audit ──
+
+    /// A Profile-1 follower (index 3 of 4) at `view`: H2-v4 signing and
+    /// execution-gated Round 1.
+    fn v131_profile1_engine_at(
+        view: ViewNumber,
+    ) -> (
+        ConsensusEngine,
+        Vec<n42_primitives::BlsSecretKey>,
+        ValidatorSet,
+        mpsc::Receiver<EngineOutput>,
+    ) {
+        let (mut engine, sks, vs, rx, _log) = am38_engine_at(view);
+        enable_test_h2(&mut engine);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        (engine, sks, vs, rx)
+    }
+
+    fn v131_proposal(
+        engine: &ConsensusEngine,
+        view: ViewNumber,
+        block_hash: B256,
+        justify_qc: QuorumCertificate,
+        sks: &[n42_primitives::BlsSecretKey],
+    ) -> Proposal {
+        let leader = engine.leader_index_for_view(view);
+        let message = engine
+            .signing_profile
+            .proposal_message(view, block_hash, &None);
+        Proposal {
+            view,
+            block_hash,
+            justify_qc,
+            proposer: leader,
+            signature: engine.signing_profile.sign(&sks[leader as usize], &message),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        }
+    }
+
+    /// A Timeout signed under the engine's signing profile (`signer` may
+    /// differ from `sender` to forge the sender signature).
+    fn v131_timeout(
+        engine: &ConsensusEngine,
+        view: ViewNumber,
+        sender: u32,
+        signer: u32,
+        high_qc: QuorumCertificate,
+        sks: &[n42_primitives::BlsSecretKey],
+    ) -> ConsensusMessage {
+        let message = engine.signing_profile.timeout_message(view);
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc,
+            sender,
+            signature: engine.signing_profile.sign(&sks[signer as usize], &message),
+        })
+    }
+
+    /// N4: a deferred Round-1 vote re-checks the voting rule when the
+    /// import releases it; a lock that rose above the justify withholds it.
+    #[test]
+    fn n4_a_deferred_vote_is_withheld_once_the_lock_rises_above_its_justify() {
+        let (mut engine, sks, vs, _rx) = v131_profile1_engine_at(5);
+        let block = B256::repeat_byte(0x55);
+        let justify = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        let proposal = v131_proposal(&engine, 5, block, justify.clone(), &sks);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_ne!(engine.last_voted_view(), 5, "waiting for the import");
+
+        // A verified current-view Timeout raises the lock to view 4.
+        let qc4 = am33_qc(&engine, 4, B256::repeat_byte(0x44), false, &sks, &vs);
+        let timeout = v131_timeout(&engine, 5, 0, 0, qc4, &sks);
+        engine
+            .process_event(ConsensusEvent::Message(timeout))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 4);
+
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: justify.block_hash,
+            })
+            .unwrap();
+        assert_ne!(engine.last_voted_view(), 5, "justify 3 is below lock 4");
+        assert_eq!(engine.round1_vote_justify_view(5, &block), None);
+    }
+
+    /// N4: a lock on the proposal's own block (its PrepareQC arrived before
+    /// the import, gov5 `round2_gate`) does not withhold the deferred vote.
+    #[test]
+    fn n4_a_lock_on_the_proposed_block_itself_keeps_the_deferred_vote() {
+        let (mut engine, sks, vs, _rx) = v131_profile1_engine_at(5);
+        let block = B256::repeat_byte(0x55);
+        let justify = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                v131_proposal(&engine, 5, block, justify.clone(), &sks),
+            )))
+            .unwrap();
+        let own = am33_qc(&engine, 5, block, false, &sks, &vs);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                PrepareQC {
+                    view: 5,
+                    block_hash: block,
+                    qc: own,
+                },
+            )))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 5);
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: justify.block_hash,
+            })
+            .unwrap();
+        assert_eq!(engine.last_voted_view(), 5, "the lock is on this block");
+    }
+
+    /// N6: a relayed copy of the same signed proposal (the signature covers
+    /// view and block, not the justify) with another verified justify at
+    /// or above the lock does not replace the justify the pending vote is
+    /// bound to. The copy's justify here is a second QC at the same view
+    /// (only possible with an equivocating quorum; a higher one would raise
+    /// the lock and withhold the vote under N4 anyway).
+    #[test]
+    fn n6_a_repeated_proposal_keeps_the_first_justify_for_the_pending_vote() {
+        let (mut engine, sks, vs, _rx) = v131_profile1_engine_at(5);
+        let block = B256::repeat_byte(0x55);
+        let first = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+        let other = am33_qc(&engine, 3, B256::repeat_byte(0x34), false, &sks, &vs);
+        let pending = |engine: &ConsensusEngine| {
+            engine
+                .pending_proposal
+                .as_ref()
+                .map(|pending| (pending.justify_block, pending.justify_view))
+        };
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                v131_proposal(&engine, 5, block, first.clone(), &sks),
+            )))
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                v131_proposal(&engine, 5, block, other, &sks),
+            )))
+            .unwrap();
+        assert_eq!(
+            pending(&engine),
+            Some((first.block_hash, 3)),
+            "the copy does not replace the first justify"
+        );
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: first.block_hash,
+            })
+            .unwrap();
+        assert_eq!(engine.last_voted_view(), 5, "the deferred vote is released");
+        assert_eq!(engine.round1_vote_justify_view(5, &block), Some(3));
+    }
+
+    /// AM33 (rs self-check): a proposal that arrives after this node timed
+    /// the view out does not reset the timed-out phase, so the next timer
+    /// expiry is a repeat and `c` is counted once for the view.
+    #[test]
+    fn am33_a_late_proposal_after_a_timeout_does_not_count_the_view_twice() {
+        let (mut engine, sks, _vs, _rx, _log) = am38_engine_at(5);
+        engine.on_timeout().unwrap();
+        assert_eq!(engine.consecutive_timeouts(), 1);
+        assert_eq!(engine.current_phase(), Phase::TimedOut);
+        let leader = engine.leader_index_for_view(5);
+        let proposal = e7a_native_proposal(5, B256::repeat_byte(0x55), leader, &sks);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .unwrap();
+        assert_eq!(engine.current_phase(), Phase::TimedOut);
+        engine.on_timeout().unwrap();
+        assert_eq!(engine.consecutive_timeouts(), 1, "one view, one count");
+        assert_eq!(engine.current_view(), 5);
+    }
+
+    /// N1: a stale message is dropped without the checks a current one
+    /// gets, so nothing it names is reported as authenticated, and a
+    /// forged QC in it changes nothing.
+    #[test]
+    fn n1_a_stale_message_reports_no_binding_it_did_not_verify() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let mut forged = build_test_prepare_qc(3, B256::repeat_byte(0x33), &sks, &vs, &[0, 1, 2]);
+        forged.block_hash = B256::repeat_byte(0x34);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(4, 0, forged, &sks)))
+            .unwrap();
+        assert!(engine.take_verified_block_bindings().is_empty());
+        assert_eq!(engine.locked_qc().view, 0);
+
+        // The same forged QC in a current-view Timeout is refused too.
+        let mut forged = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        forged.block_hash = B256::repeat_byte(0x45);
+        assert!(
+            engine
+                .process_event(ConsensusEvent::Message(am38_timeout(5, 0, forged, &sks)))
+                .is_err()
+        );
+        assert!(engine.take_verified_block_bindings().is_empty());
+    }
+
+    /// N1: a verified QC is reported once for the outer block pull.
+    #[test]
+    fn n1_a_verified_timeout_qc_is_reported_as_a_binding() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(5, 0, qc4, &sks)))
+            .unwrap();
+        assert_eq!(
+            engine.take_verified_block_bindings(),
+            vec![(B256::repeat_byte(0x44), 4)]
+        );
+        assert!(engine.take_verified_block_bindings().is_empty());
+    }
+
+    /// N3: a Timeout of a view this node already left still gives its
+    /// verified high QC to the lock (AM38 item 1).
+    #[test]
+    fn n3_a_late_timeout_high_qc_is_adopted() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc3 = build_test_prepare_qc(3, B256::repeat_byte(0x33), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(am38_timeout(4, 0, qc3, &sks)))
+            .unwrap();
+        assert_eq!(engine.current_view(), 5);
+        assert_eq!(engine.locked_qc().view, 3);
+        assert_eq!(engine.locked_qc().block_hash, B256::repeat_byte(0x33));
+        assert_eq!(
+            engine.take_verified_block_bindings(),
+            vec![(B256::repeat_byte(0x33), 3)]
+        );
+    }
+
+    /// N7: a late Proposal's justify and a late PrepareQC are adopted.
+    #[test]
+    fn n7_a_late_proposal_justify_and_a_late_prepare_qc_are_adopted() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(7);
+        let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        let leader = engine.leader_index_for_view(5);
+        let msg =
+            crate::protocol::quorum::proposal_signing_message(5, &B256::repeat_byte(0x55), &None);
+        let late_proposal = Proposal {
+            view: 5,
+            block_hash: B256::repeat_byte(0x55),
+            justify_qc: qc4,
+            proposer: leader,
+            signature: sks[leader as usize].sign(&msg),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                late_proposal,
+            )))
+            .unwrap();
+        assert_eq!(engine.locked_qc().view, 4);
+
+        let qc5 = build_test_prepare_qc(5, B256::repeat_byte(0x55), &sks, &vs, &[0, 1, 2]);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                PrepareQC {
+                    view: 5,
+                    block_hash: B256::repeat_byte(0x55),
+                    qc: qc5,
+                },
+            )))
+            .unwrap();
+        assert_eq!(engine.current_view(), 7);
+        assert_eq!(engine.locked_qc().view, 5);
+        assert_eq!(engine.locked_qc().block_hash, B256::repeat_byte(0x55));
+    }
+
+    /// N7: the high QC is self-authenticating; a Timeout whose sender
+    /// signature fails is refused, but its verified QC is adopted.
+    #[test]
+    fn n7_a_timeout_with_a_bad_sender_signature_still_gives_its_high_qc() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
+        let msg = crate::protocol::quorum::timeout_signing_message(5);
+        let forged_sender = ConsensusMessage::Timeout(TimeoutMessage {
+            view: 5,
+            high_qc: qc4,
+            sender: 0,
+            signature: sks[1].sign(&msg),
+        });
+        assert!(
+            engine
+                .process_event(ConsensusEvent::Message(forged_sender))
+                .is_err()
+        );
+        assert_eq!(engine.locked_qc().view, 4);
+    }
+
+    /// N7: a QC above the current view is never adopted as the lock from a
+    /// message that is not otherwise processed (it could not be persisted).
+    #[test]
+    fn n7_a_qc_above_the_view_is_not_adopted_by_the_late_path() {
+        let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
+        let qc9 = build_test_prepare_qc(9, B256::repeat_byte(0x99), &sks, &vs, &[0, 1, 2]);
+        engine.adopt_qc_if_higher(&qc9, true);
+        assert_eq!(engine.locked_qc().view, 0);
     }
 
     // ── E7a: no vote after a Timeout ──

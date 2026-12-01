@@ -19,6 +19,7 @@ impl ConsensusEngine {
         match self.verify_stale_decide(decide) {
             Ok(()) => {
                 tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "adopting the CommitQC of a stale Decide as the lock (AM38)");
+                self.note_verified_qc(&decide.commit_qc);
                 self.round_state.update_locked_qc(&decide.commit_qc);
             }
             Err(error) => {
@@ -107,6 +108,7 @@ impl ConsensusEngine {
             &decide.validator_changes_hash,
             self.signing_profile,
         )?;
+        self.note_verified_qc(&decide.commit_qc);
 
         // Cache the committed block's changes hash so a late Proposal for the same
         // block can still recover validator_changes after this Decide advances the view.
