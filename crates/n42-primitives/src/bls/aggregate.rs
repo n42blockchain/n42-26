@@ -55,6 +55,39 @@ impl AggregateSignature {
         }
         Ok(())
     }
+
+    /// AggregateVerify in the H2-v4 (POP) ciphersuite over several messages:
+    /// each group is one message and the keys that signed it. The keys of a
+    /// group are summed, so there is one pairing per group plus one. Repeated
+    /// messages across groups are sound because every key is a
+    /// proof-of-possession key; callers that need distinct messages check
+    /// that themselves. An empty group list or an empty group is refused.
+    pub fn verify_h2_v4_multi_message(
+        groups: &[(&[u8], Vec<&BlsPublicKey>)],
+        signature: &BlsSignature,
+    ) -> Result<(), BlsError> {
+        if groups.is_empty() || groups.iter().any(|(_, keys)| keys.is_empty()) {
+            return Err(BlsError::VerificationFailed(
+                BLST_ERROR::BLST_AGGR_TYPE_MISMATCH,
+            ));
+        }
+        let mut summed = Vec::with_capacity(groups.len());
+        for (_, keys) in groups {
+            let pks: Vec<&blst::min_pk::PublicKey> = keys.iter().map(|pk| pk.inner()).collect();
+            let sum = blst::min_pk::AggregatePublicKey::aggregate(&pks, false)
+                .map_err(BlsError::VerificationFailed)?;
+            summed.push(sum.to_public_key());
+        }
+        let messages: Vec<&[u8]> = groups.iter().map(|(message, _)| *message).collect();
+        let keys: Vec<&blst::min_pk::PublicKey> = summed.iter().collect();
+        let result = signature
+            .inner()
+            .aggregate_verify(true, &messages, H2_V4_DST, &keys, false);
+        if result != BLST_ERROR::BLST_SUCCESS {
+            return Err(BlsError::VerificationFailed(result));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
