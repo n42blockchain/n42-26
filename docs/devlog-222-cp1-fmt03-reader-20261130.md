@@ -201,3 +201,10 @@ Tests (`cp1_rpc::tests`, 6 in all):
 - the `earliest` rewrites;
 - a live jsonrpsee server covering the method answer, the error object, a rewrite and a mixed batch;
 - a genesis-synced node.
+
+Ruling (n42-58; CP1 §7 at n42-rs a9a0741b8): on a genesis-synced node, `n42_lowestAvailableBlock.hash` is the genesis hash, because `hash` is always hash(`number`). It is never a zero sentinel. The change:
+- `SnapshotBounds::genesis(genesis_hash)` holds zero numbers and gates nothing;
+- the node binary now always installs bounds: the CP1 record's bounds, or genesis bounds built from the chain spec;
+- the test `a_genesis_synced_node_reports_zero_and_gates_nothing` asserts the genesis hash.
+
+A by-hash request below the snapshot returns null, as confirmed in the same ruling.

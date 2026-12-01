@@ -43,7 +43,9 @@ pub struct N42Node {
     pub trusted_state_root: bool,
     /// How the calls of one JSON-RPC batch are scheduled.
     pub rpc_batches: ConcurrentBatchLayer,
-    /// CP1 section 7: the snapshot bounds of a checkpoint-started node.
+    /// CP1 section 7: the JSON-RPC history bounds. The node binary always
+    /// sets them ([`SnapshotBounds::genesis`] on a genesis-synced node);
+    /// `None` (library tests) answers with a zero hash.
     pub cp1_snapshot: Option<SnapshotBounds>,
 }
 
@@ -80,8 +82,8 @@ impl N42Node {
     }
 
     /// Gate JSON-RPC history below a CP1 snapshot (section 7).
-    pub const fn with_cp1_snapshot(mut self, bounds: Option<SnapshotBounds>) -> Self {
-        self.cp1_snapshot = bounds;
+    pub const fn with_cp1_snapshot(mut self, bounds: SnapshotBounds) -> Self {
+        self.cp1_snapshot = Some(bounds);
         self
     }
 
@@ -286,7 +288,10 @@ where
         let rpc_middleware = N42RpcMiddleware {
             compat: Gov5RpcCompatLayer::new(self.header_profile == N42HeaderProfile::Gov5H2),
             batches: self.rpc_batches,
-            cp1: Cp1SnapshotLayer::new(self.cp1_snapshot),
+            cp1: Cp1SnapshotLayer::new(
+                self.cp1_snapshot
+                    .unwrap_or(SnapshotBounds::genesis(alloy_primitives::B256::ZERO)),
+            ),
         };
         N42AddOns::new(RpcAddOns::new(
             N42EthApiBuilder,

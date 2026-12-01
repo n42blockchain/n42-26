@@ -2585,8 +2585,13 @@ fn main() {
             .as_ref()
             .map(|anchor| (anchor.pivot_number, anchor.pivot_hash));
         // CP1 section 7: JSON-RPC serves no history below the snapshot.
-        let cp1_snapshot = cp1_record.as_ref().map(cp1_anchor::Cp1Anchor::snapshot_bounds);
-        if let Some(bounds) = &cp1_snapshot {
+        let cp1_snapshot = cp1_record
+            .as_ref()
+            .map(cp1_anchor::Cp1Anchor::snapshot_bounds)
+            .unwrap_or_else(|| {
+                n42_node::cp1_rpc::SnapshotBounds::genesis(builder.config().chain.genesis_hash())
+            });
+        if let Some(bounds) = cp1_record.as_ref().map(|_| &cp1_snapshot) {
             info!(target: "n42::cli", number = bounds.number, state_from = bounds.state_from, headers_from = bounds.headers_from, "CP1: JSON-RPC history starts at the snapshot (n42_lowestAvailableBlock)");
         }
         // Checkpoint-anchored execution without a local QMDB forest: the

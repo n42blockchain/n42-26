@@ -8,8 +8,8 @@
 //! method router and, before any provider is read:
 //!
 //! - answers `n42_lowestAvailableBlock` with
-//!   `{number, hash, stateFrom, headersFrom}` (all zero on a node synced
-//!   from genesis);
+//!   `{number, hash, stateFrom, headersFrom}` (on a node synced from
+//!   genesis: zeros and the genesis hash, so `hash` is always hash(`number`));
 //! - fails a request for a block, header, receipt, log or state below what
 //!   the node holds with `-32010` "block below the snapshot" and
 //!   `data = {requested, lowestAvailableBlock, stateFrom, headersFrom}`;
@@ -68,16 +68,28 @@ impl SnapshotBounds {
         }
     }
 
-    fn lowest_available_block(bounds: Option<&Self>) -> Value {
-        let (number, hash, state_from, headers_from) = match bounds {
-            Some(b) => (b.number, b.hash, b.state_from, b.headers_from),
-            None => (0, B256::ZERO, 0, 0),
-        };
+    /// The bounds of a node synced from genesis: every field 0 and the hash
+    /// the genesis hash (`hash` is always hash(`number`); ruling at n42-rs
+    /// a9a0741b8). Nothing is gated.
+    pub fn genesis(genesis_hash: B256) -> Self {
+        Self {
+            number: 0,
+            hash: genesis_hash,
+            state_from: 0,
+            headers_from: 0,
+        }
+    }
+
+    fn is_snapshot(&self) -> bool {
+        self.number > 0
+    }
+
+    fn lowest_available_block(&self) -> Value {
         json!({
-            "number": format!("{number:#x}"),
-            "hash": hash,
-            "stateFrom": format!("{state_from:#x}"),
-            "headersFrom": format!("{headers_from:#x}"),
+            "number": format!("{:#x}", self.number),
+            "hash": self.hash,
+            "stateFrom": format!("{:#x}", self.state_from),
+            "headersFrom": format!("{:#x}", self.headers_from),
         })
     }
 
@@ -250,16 +262,17 @@ fn gate(method: &str, params: Option<&RawValue>, bounds: &SnapshotBounds) -> Gat
     }
 }
 
-/// The middleware layer; `None` on a node synced from genesis.
-#[derive(Clone, Debug, Default)]
+/// The middleware layer: [`SnapshotBounds::at`] on a CP1 node,
+/// [`SnapshotBounds::genesis`] on a node synced from genesis.
+#[derive(Clone, Debug)]
 pub struct Cp1SnapshotLayer {
-    bounds: Option<Arc<SnapshotBounds>>,
+    bounds: Arc<SnapshotBounds>,
 }
 
 impl Cp1SnapshotLayer {
-    pub fn new(bounds: Option<SnapshotBounds>) -> Self {
+    pub fn new(bounds: SnapshotBounds) -> Self {
         Self {
-            bounds: bounds.map(Arc::new),
+            bounds: Arc::new(bounds),
         }
     }
 }
@@ -278,7 +291,7 @@ impl<S> Layer<S> for Cp1SnapshotLayer {
 #[derive(Clone, Debug)]
 pub struct Cp1SnapshotService<S> {
     inner: S,
-    bounds: Option<Arc<SnapshotBounds>>,
+    bounds: Arc<SnapshotBounds>,
 }
 
 /// What [`Cp1SnapshotService::call`] does with a request.
@@ -290,16 +303,17 @@ enum Action {
 impl<S> Cp1SnapshotService<S> {
     fn action(&self, request: &Request<'_>) -> Action {
         if request.method == LOWEST_AVAILABLE_BLOCK_METHOD {
-            let value = SnapshotBounds::lowest_available_block(self.bounds.as_deref());
+            let value = self.bounds.lowest_available_block();
             return Action::Answer(MethodResponse::response(
                 request.id.clone().into_owned(),
                 ResponsePayload::success(value),
                 usize::MAX,
             ));
         }
-        let Some(bounds) = self.bounds.as_deref() else {
+        let bounds = &*self.bounds;
+        if !bounds.is_snapshot() {
             return Action::Forward(None);
-        };
+        }
         match gate(&request.method, request.params.as_deref(), bounds) {
             Gate::Pass => Action::Forward(None),
             Gate::Rewrite(params) => match serde_json::value::to_raw_value(&params) {

@@ -146,7 +146,7 @@ fn earliest_maps_to_the_lowest_block_of_the_kind() {
 
 /// A server whose `eth_getBlockByNumber` and `eth_getBalance` echo their
 /// parameters, behind the layer.
-async fn server(bounds: Option<SnapshotBounds>) -> (String, ServerHandle) {
+async fn server(bounds: SnapshotBounds) -> (String, ServerHandle) {
     let mut module = RpcModule::new(());
     for method in ["eth_getBlockByNumber", "eth_getBalance"] {
         module
@@ -185,7 +185,7 @@ fn call(id: u64, method: &str, params: Value) -> Value {
 
 #[tokio::test]
 async fn the_layer_answers_refuses_and_rewrites() {
-    let (url, _handle) = server(Some(bounds())).await;
+    let (url, _handle) = server(bounds()).await;
     let lowest = post(&url, call(1, LOWEST_AVAILABLE_BLOCK_METHOD, json!([]))).await;
     assert_eq!(
         lowest["result"],
@@ -237,11 +237,13 @@ async fn the_layer_answers_refuses_and_rewrites() {
 
 #[tokio::test]
 async fn a_genesis_synced_node_reports_zero_and_gates_nothing() {
-    let (url, _handle) = server(None).await;
+    let genesis = B256::repeat_byte(0x9e);
+    let (url, _handle) = server(SnapshotBounds::genesis(genesis)).await;
     let lowest = post(&url, call(1, LOWEST_AVAILABLE_BLOCK_METHOD, json!([]))).await;
+    // hash is always hash(number): the genesis hash, never a zero sentinel.
     assert_eq!(
         lowest["result"],
-        json!({"number": "0x0", "hash": B256::ZERO, "stateFrom": "0x0", "headersFrom": "0x0"})
+        json!({"number": "0x0", "hash": genesis, "stateFrom": "0x0", "headersFrom": "0x0"})
     );
     let passed = post(
         &url,
