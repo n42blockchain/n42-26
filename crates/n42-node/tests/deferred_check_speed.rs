@@ -4,11 +4,12 @@
 //!
 //! Bench: `cargo test --release -p n42-node --test deferred_check_speed -- --ignored --nocapture`
 
-use alloy_consensus::{EMPTY_ROOT_HASH, Header, TxEip1559, transaction::TxHashRef as _};
+use alloy_consensus::{Header, TxEip1559, transaction::TxHashRef as _};
 use alloy_eips::eip2718::{Decodable2718 as _, Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use alloy_rpc_types_engine::{
     ExecutionData, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV1,
+    ExecutionPayloadV2,
 };
 use n42_chainspec::profile1::Profile1Header;
 use n42_consensus::ExecutedFields;
@@ -67,6 +68,9 @@ struct Node {
     carried: ExecutedFields,
     keys: Vec<(Keypair, Address)>,
     checker: DeferredChecker,
+    /// The rewards of a block with coinbase zero (A8), which the header
+    /// commits to.
+    rewards: Vec<alloy_eips::eip4895::Withdrawal>,
 }
 
 fn node(senders: u64) -> Node {
@@ -84,6 +88,12 @@ fn node(senders: u64) -> Node {
     let (spec, _config, genesis_header) =
         n42_chainspec::profile1::profile1_chain_spec(&genesis).expect("Profile-1 genesis");
     let spec = Arc::new(spec);
+    let rewards = {
+        use n42_node::sinks::WithdrawalSource as _;
+        n42_node::sinks::Gov5WithdrawalSource::from_genesis(&spec.genesis, Address::ZERO)
+            .unwrap()
+            .withdrawals_for_block(1)
+    };
     let genesis_hash = genesis_header.hash();
     n42_consensus::remember_gov5_native_header(&genesis_header.encode());
     let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
@@ -104,6 +114,7 @@ fn node(senders: u64) -> Node {
         carried,
         keys,
         checker,
+        rewards,
     }
 }
 
@@ -114,8 +125,13 @@ fn proposal(node: &Node, transactions: &[Bytes], salt: u64) -> ExecutionData {
     let header = Profile1Header {
         header: Header {
             parent_hash: node.genesis_hash,
-            transactions_root: EMPTY_ROOT_HASH,
-            withdrawals_root: Some(EMPTY_ROOT_HASH),
+            transactions_root: alloy_consensus::proofs::ordered_trie_root_with_encoder(
+                transactions,
+                |tx, buf| buf.extend_from_slice(tx),
+            ),
+            withdrawals_root: Some(n42_consensus::gov5_native_rewards_root(
+                &n42_consensus::gov5_withdrawals_to_rewards(&node.rewards),
+            )),
             state_root: fields.state_root,
             receipts_root: fields.receipts_root,
             logs_bloom: fields.logs_bloom,
@@ -136,21 +152,24 @@ fn proposal(node: &Node, transactions: &[Bytes], salt: u64) -> ExecutionData {
     let hash = n42_consensus::remember_gov5_native_header(&header.encode());
     assert_eq!(hash, header.hash());
     ExecutionData {
-        payload: ExecutionPayload::V1(ExecutionPayloadV1 {
-            parent_hash: node.genesis_hash,
-            fee_recipient: Address::ZERO,
-            state_root: fields.state_root,
-            receipts_root: fields.receipts_root,
-            logs_bloom: fields.logs_bloom,
-            prev_randao: B256::ZERO,
-            block_number: 1,
-            gas_limit: 480_000_000,
-            gas_used: fields.gas_used,
-            timestamp: 8 + salt,
-            extra_data: Bytes::new(),
-            base_fee_per_gas: U256::from(BASE_FEE),
-            block_hash: hash,
-            transactions: transactions.to_vec(),
+        payload: ExecutionPayload::V2(ExecutionPayloadV2 {
+            payload_inner: ExecutionPayloadV1 {
+                parent_hash: node.genesis_hash,
+                fee_recipient: Address::ZERO,
+                state_root: fields.state_root,
+                receipts_root: fields.receipts_root,
+                logs_bloom: fields.logs_bloom,
+                prev_randao: B256::ZERO,
+                block_number: 1,
+                gas_limit: 480_000_000,
+                gas_used: fields.gas_used,
+                timestamp: 8 + salt,
+                extra_data: Bytes::new(),
+                base_fee_per_gas: U256::from(BASE_FEE),
+                block_hash: hash,
+                transactions: transactions.to_vec(),
+            },
+            withdrawals: node.rewards.clone(),
         }),
         sidecar: ExecutionPayloadSidecar::none(),
     }
@@ -226,7 +245,8 @@ fn sender_cache_gives_the_same_verdicts() {
     bad_signature[11] = raw.into();
     cases.push(("signature", bad_signature));
     // A transaction that does not decode after one whose signature does
-    // not recover: the decode failure is the one reported.
+    // not recover: stage 0 runs by transaction index, so the signature
+    // (tx 1) is the one reported (draft section 3.3).
     let mut undecodable = encoded(&txs);
     undecodable[1] = encoded(&[unrecoverable])[0].clone();
     undecodable[20] = Bytes::from(vec![0x02, 0xc0]);
@@ -242,7 +262,7 @@ fn sender_cache_gives_the_same_verdicts() {
             let DeferredCheck::Refused(reason) = &plain else {
                 unreachable!()
             };
-            assert!(reason.contains("tx 20 does not decode"), "{reason}");
+            assert!(reason.starts_with("signature: block 1 tx 1:"), "{reason}");
         }
         assert_eq!(cached.check(&payload), plain, "{what}");
         // And once more, with whatever the first pass cached.

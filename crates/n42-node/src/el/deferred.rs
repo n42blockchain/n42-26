@@ -6,14 +6,13 @@
 
 use std::sync::Arc;
 
-use alloy_consensus::Transaction as _;
 use alloy_consensus::transaction::SignerRecoverable as _;
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ExecutionData;
 use n42_consensus_service::deferred_check::{
-    DeferredCheck, IntrinsicRules, PlanHeader, PlanTx, SenderState, check_sender_states,
-    deferred_tx_plan,
+    BlockTx, CheckId, DeferredCheck, IntrinsicRules, PlanHeader, PlanTx, Refusal, SenderState,
+    check_sender_states, deferred_tx_plan, envelope_refused,
 };
 use rayon::prelude::*;
 use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks};
@@ -37,29 +36,38 @@ pub(crate) fn intrinsic_rules<C: EthChainSpec + EthereumHardforks + ?Sized>(
     }
 }
 
-/// gov5's view of a transaction for the deferred plan.
+/// The check's view of a transaction (authorities recovered).
 pub(crate) fn plan_tx(
     tx: &n42_tx_types::N42TxEnvelope,
     sender: Result<alloy_primitives::Address, String>,
 ) -> PlanTx {
-    PlanTx {
-        sender,
-        nonce: tx.nonce(),
-        gas_limit: tx.gas_limit(),
-        max_fee_per_gas: tx.max_fee_per_gas(),
-        max_priority_fee_per_gas: tx.max_priority_fee_per_gas(),
-        to: tx.kind().to().copied(),
-        value: tx.value(),
-        blob_hashes: tx.blob_versioned_hashes().map_or(0, <[B256]>::len),
-        input: tx.input().clone(),
-        access_list: tx.access_list().map(|list| {
-            (
-                list.len() as u64,
-                list.iter().map(|item| item.storage_keys.len() as u64).sum(),
-            )
-        }),
-        authorizations: tx.authorization_list().map_or(0, |list| list.len() as u64),
+    n42_consensus_service::deferred_check::plan_tx(tx, sender)
+}
+
+/// The RLP length of the block import builds from a payload (the header,
+/// its transactions as `raw` 2718 envelopes, no ommers, `withdrawals`),
+/// as `Block::rlp_length` measures it, without decoding the transactions.
+pub fn block_rlp_length(
+    header: &alloy_consensus::Header,
+    raw: &[alloy_primitives::Bytes],
+    withdrawals: Option<&[alloy_eips::eip4895::Withdrawal]>,
+) -> usize {
+    use alloy_rlp::Encodable as _;
+    let list = |payload: usize| alloy_rlp::length_of_length(payload) + payload;
+    // A legacy transaction is an RLP list in the body; a typed one is the
+    // RLP string of its envelope.
+    let transactions: usize = raw
+        .iter()
+        .map(|tx| match tx.first() {
+            Some(byte) if *byte >= 0xc0 => tx.len(),
+            _ => tx.as_ref().length(),
+        })
+        .sum();
+    let mut payload = header.length() + list(transactions) + list(0);
+    if let Some(withdrawals) = withdrawals {
+        payload += withdrawals.to_vec().length();
     }
+    list(payload)
 }
 
 /// A sender's state as the deferred rules read it.
@@ -220,12 +228,12 @@ impl DeferredChecker {
         let started = std::time::Instant::now();
         let hash = payload.block_hash();
         let parent = payload.parent_hash();
-        // A block this node has executed: its post-state reads its own
-        // transactions' nonces as used. It passed full validation (gov5
-        // skips the check for an applied block).
-        if n42_consensus::executed_fields(&hash).is_some() {
-            return DeferredCheck::Checked;
-        }
+        // The rule runs whatever the arrival order: a block this node has
+        // already imported (or built) is judged exactly as one it has not.
+        // The rule reads the parent's post-state by the parent's hash, never
+        // the latest state, so the block's own execution does not change the
+        // verdict (gov5's skip of an applied block guarded a read of the
+        // latest state, which this check does not make).
         let Some(header) = n42_consensus::remembered_profile1_header(&hash) else {
             return DeferredCheck::Retry("the block's header is not admitted here".into());
         };
@@ -258,45 +266,57 @@ impl DeferredChecker {
         }
 
         timings.carried_ms = elapsed_ms(started);
+        let number = header.header.number;
+        let transactions = &payload.payload.as_v1().transactions;
 
-        // Decode on this thread (the lowest undecodable index is refused
-        // before any sender is looked at, as before), take the senders the
-        // ingress or the import already recovered, and recover only the rest
-        // in parallel: a block of gossiped transactions never waits for the
-        // rayon pool the import is busy in.
+        // The header/body binding, before the per-transaction rule: the body
+        // checked is the one the voted hash commits to, and so are the
+        // rewards.
+        if let Err(refusal) = self.check_binding(&header.header, payload) {
+            return DeferredCheck::Refused(refusal.to_string());
+        }
+        // The rules model Profile 1's fork set (every fork and Amsterdam's
+        // execution set from genesis); anything else waits for the import.
+        if self.rules(number, header.header.timestamp) != IntrinsicRules::ALL {
+            return DeferredCheck::Retry(
+                "the includability rule models Profile 1's Amsterdam fork set only".into(),
+            );
+        }
+
+        // Decode on this thread, take the senders the ingress or the import
+        // already recovered, and recover only the rest in parallel: a block
+        // of gossiped transactions never waits for the rayon pool the import
+        // is busy in. A transaction stage 0 refuses before its signature
+        // (type, chain id) is not recovered.
         let senders_started = std::time::Instant::now();
         let chain_id = self.chain_spec.chain().id();
-        let transactions = &payload.payload.as_v1().transactions;
         let cache = self.senders.as_ref();
-        let mut txs = Vec::with_capacity(transactions.len());
-        for (index, raw) in transactions.iter().enumerate() {
-            match n42_tx_types::N42TxEnvelope::decode_2718_exact(raw.as_ref()) {
-                Ok(tx) => txs.push(tx),
-                Err(error) => {
-                    timings.senders_ms = elapsed_ms(senders_started);
-                    return DeferredCheck::Refused(format!(
-                        "deferred execution: block {} tx {index} does not decode: {error}",
-                        header.header.number
-                    ));
-                }
-            }
-        }
-        timings.transactions = txs.len();
-        let mut senders: Vec<Option<Result<alloy_primitives::Address, String>>> = txs
+        let decoded: Vec<Result<n42_tx_types::N42TxEnvelope, String>> = transactions
             .iter()
-            .map(|tx| match tx.chain_id() {
-                Some(id) if id != chain_id => Some(Err(format!(
-                    "invalid chain id for signer: have {id} want {chain_id}"
-                ))),
-                _ => cached_sender(cache, tx).map(Ok),
+            .map(|raw| {
+                n42_tx_types::N42TxEnvelope::decode_2718_exact(raw.as_ref())
+                    .map_err(|error| error.to_string())
             })
             .collect();
-        let misses: Vec<usize> = (0..txs.len())
+        timings.transactions = decoded.len();
+        let mut senders: Vec<Option<Result<alloy_primitives::Address, String>>> = decoded
+            .iter()
+            .map(|tx| match tx {
+                Err(_) => Some(Err("does not decode".into())),
+                Ok(tx) if envelope_refused(tx, chain_id) => {
+                    Some(Err("type or chain id refused".into()))
+                }
+                Ok(tx) => cached_sender(cache, tx).map(Ok),
+            })
+            .collect();
+        let misses: Vec<usize> = (0..decoded.len())
             .filter(|&index| senders[index].is_none())
             .collect();
-        timings.cached_senders = txs.len() - misses.len();
-        let recover =
-            |&index: &usize| recover_sender(cache, &txs[index]).map_err(|error| error.to_string());
+        timings.cached_senders = decoded.len() - misses.len();
+        let recover = |&index: &usize| match &decoded[index] {
+            Ok(tx) => recover_sender(cache, tx).map_err(|error| error.to_string()),
+            Err(error) => Err(error.clone()),
+        };
         // A few misses (a lossy cache slot, a transaction that skipped the
         // ingress) cost less here than a wait for a busy pool.
         let recovered: Vec<_> = if misses.len() <= SERIAL_RECOVERY_MAX {
@@ -307,24 +327,27 @@ impl DeferredChecker {
         for (index, sender) in misses.into_iter().zip(recovered) {
             senders[index] = Some(sender);
         }
-        let plan_txs: Vec<PlanTx> = txs
+        let block_txs: Vec<BlockTx> = decoded
             .iter()
             .zip(senders)
-            .map(|(tx, sender)| plan_tx(tx, sender.expect("every sender is cached or recovered")))
+            .map(|(tx, sender)| {
+                let sender = sender.expect("every sender is cached, recovered or refused");
+                tx.as_ref().map(|tx| plan_tx(tx, sender)).map_err(Clone::clone)
+            })
             .collect();
         timings.senders_ms = elapsed_ms(senders_started);
         let plan_started = std::time::Instant::now();
         let plan_header = PlanHeader {
-            number: header.header.number,
+            number,
             gas_limit: header.header.gas_limit,
             base_fee: header.header.base_fee_per_gas,
+            chain_id,
         };
-        let rules = self.rules(header.header.number, header.header.timestamp);
-        let plan = deferred_tx_plan(plan_header, rules, &plan_txs);
+        let plan = deferred_tx_plan(plan_header, &block_txs);
         timings.plan_ms = elapsed_ms(plan_started);
         let plan = match plan {
             Ok(plan) => plan,
-            Err(refusal) => return DeferredCheck::Refused(refusal.0),
+            Err(refusal) => return DeferredCheck::Refused(refusal.to_string()),
         };
         if plan.is_empty() {
             return DeferredCheck::Checked;
@@ -336,7 +359,7 @@ impl DeferredChecker {
             return DeferredCheck::Retry(format!("the post-state of parent {parent} is not open here"));
         };
         let state_started = std::time::Instant::now();
-        let checked = check_sender_states(header.header.number, &plan, |address| {
+        let checked = check_sender_states(number, &plan, |address| {
             state
                 .basic_account(address)
                 .map(|account| account.map(sender_state))
@@ -345,7 +368,78 @@ impl DeferredChecker {
         match checked {
             Ok(()) => DeferredCheck::Checked,
             Err(Ok(error)) => DeferredCheck::Retry(format!("state read: {error}")),
-            Err(Err(refusal)) => DeferredCheck::Refused(refusal.0),
+            Err(Err(refusal)) => DeferredCheck::Refused(refusal.to_string()),
         }
+    }
+
+    /// The header/body binding ids: `tx_root` (the header's transactions
+    /// root is the root of the payload's transactions), `rewards_root` (the
+    /// header's withdrawals root is the rewards root of this node's rewards
+    /// for the block, and of the payload's withdrawals) and `block_size`
+    /// (the block import builds is within `hotstuff.maxBlockBytes`, AM2, as
+    /// the import measures it).
+    pub(crate) fn check_binding(
+        &self,
+        header: &alloy_consensus::Header,
+        payload: &ExecutionData,
+    ) -> Result<(), Refusal> {
+        use crate::sinks::WithdrawalSource as _;
+        let number = header.number;
+        let transactions = &payload.payload.as_v1().transactions;
+        let root = alloy_consensus::proofs::ordered_trie_root_with_encoder(
+            transactions,
+            |tx: &alloy_primitives::Bytes, buf| buf.extend_from_slice(tx),
+        );
+        if root != header.transactions_root {
+            return Err(Refusal::new(
+                CheckId::TxRoot,
+                None,
+                format!(
+                    "block {number}: the payload's transactions root {root}, the header commits {}",
+                    header.transactions_root
+                ),
+            ));
+        }
+        let expected = n42_consensus::gov5_withdrawals_to_rewards(
+            &crate::sinks::Gov5WithdrawalSource::from_genesis(
+                self.chain_spec.genesis(),
+                header.beneficiary,
+            )
+            .map_err(|error| {
+                Refusal::new(CheckId::RewardsRoot, None, format!("no rewards rule: {error}"))
+            })?
+            .withdrawals_for_block(number),
+        );
+        let expected = n42_consensus::gov5_native_rewards_root(&expected);
+        let carried = n42_consensus::gov5_native_rewards_root(&n42_consensus::gov5_withdrawals_to_rewards(
+            payload.payload.withdrawals().map_or(&[][..], Vec::as_slice),
+        ));
+        if header.withdrawals_root != Some(expected) || carried != expected {
+            return Err(Refusal::new(
+                CheckId::RewardsRoot,
+                None,
+                format!(
+                    "block {number}: withdrawals root {:?}, the payload's rewards {carried}, this node's rewards {expected}",
+                    header.withdrawals_root
+                ),
+            ));
+        }
+        if let Some(limit) = n42_chainspec::profile1::profile1_config().and_then(|config| {
+            n42_chainspec::profile1::block_rlp_size_limit(Some(config.max_block_bytes), true, usize::MAX)
+        }) {
+            let length = block_rlp_length(
+                header,
+                transactions,
+                payload.payload.withdrawals().map(Vec::as_slice),
+            );
+            if length > limit {
+                return Err(Refusal::new(
+                    CheckId::BlockSize,
+                    None,
+                    format!("block {number}: {length} RLP bytes, above maxBlockBytes {limit}"),
+                ));
+            }
+        }
+        Ok(())
     }
 }

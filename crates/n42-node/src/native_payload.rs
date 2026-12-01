@@ -190,21 +190,25 @@ where
     // proposal check of gov5 and n42-26 followers, which judges the block's
     // transactions against the parent's post-state without executing them.
     // The builder applies the same rules as it packs.
-    let mut includability = n42_chainspec::profile1::genesis_declares_profile(chain_spec.genesis())
-        .then(|| {
-            n42_consensus_service::deferred_check::IncludabilityFilter::new(
-                n42_consensus_service::deferred_check::PlanHeader {
-                    number: parent_header.number + 1,
-                    gas_limit,
-                    base_fee: Some(base_fee),
-                },
-                crate::el::intrinsic_rules(
-                    chain_spec.as_ref(),
-                    parent_header.number + 1,
-                    attributes.timestamp(),
-                ),
-            )
-        });
+    // The rule models Profile 1's fork set; a block outside it is checked by
+    // its import instead (the follower's check retries).
+    let mut includability =
+        (n42_chainspec::profile1::genesis_declares_profile(chain_spec.genesis())
+            && crate::el::intrinsic_rules(
+                chain_spec.as_ref(),
+                parent_header.number + 1,
+                attributes.timestamp(),
+            ) == n42_consensus_service::deferred_check::IntrinsicRules::ALL)
+            .then(|| {
+                n42_consensus_service::deferred_check::IncludabilityFilter::new(
+                    n42_consensus_service::deferred_check::PlanHeader {
+                        number: parent_header.number + 1,
+                        gas_limit,
+                        base_fee: Some(base_fee),
+                        chain_id: chain_spec.chain().id(),
+                    },
+                )
+            });
 
     while let Some(pool_tx) = best_txs.next() {
         // check if the job was cancelled, if so we can exit early
@@ -224,7 +228,7 @@ where
                     Ok(admitted) => Some(admitted),
                     Err(Ok(error)) => return Err(PayloadBuilderError::other(error)),
                     Err(Err(refusal)) => {
-                        trace!(target: "payload_builder", tx = ?pool_tx.hash(), reason = %refusal.0, "not includable under deferred execution");
+                        trace!(target: "payload_builder", tx = ?pool_tx.hash(), reason = %refusal, "not includable under deferred execution");
                         metrics::counter!("n42_builder_not_includable_total").increment(1);
                         best_txs.mark_invalid(
                             &pool_tx,
