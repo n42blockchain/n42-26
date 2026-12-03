@@ -201,6 +201,8 @@ impl ConsensusEngine {
         // BoundedFifoMap caps the entries and evicts in real insertion order.
         self.pending_changes_hashes.insert(block_hash, changes_hash);
 
+        // v1.4 entry record: durable before the first signature in `view`.
+        self.ensure_view_entry_durable(view)?;
         // Signature covers changes_hash to prevent Byzantine relay from swapping changes.
         let prop_msg = self
             .signing_profile
@@ -271,6 +273,7 @@ impl ConsensusEngine {
             );
             return Ok(());
         }
+        self.ensure_view_entry_durable(view)?;
         self.round_state.record_vote(view);
         // Persist the leader self-vote with the same crash-safety contract as
         // send_vote(); a fsync failure aborts the proposal.
@@ -666,6 +669,8 @@ impl ConsensusEngine {
         // (we err on the side of not voting rather than double-voting). The
         // vote_log fsync MUST succeed before we sign — otherwise a crash after
         // signing but before record could let the recovered node re-vote.
+        // The v1.4 entry record for `view` is durable before the watermark.
+        self.ensure_view_entry_durable(view)?;
         self.round_state.record_vote(view);
         self.vote_log.record_vote(view)?;
 

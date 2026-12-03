@@ -130,6 +130,21 @@ pub fn quorum_certificate_to_h2(
     qc_to_h2(qc)
 }
 
+/// Converts a native timeout certificate into gov5's H2 representation.
+pub fn timeout_certificate_to_h2(
+    tc: &TimeoutCertificate,
+) -> Result<H2TimeoutCertificate, H2BridgeError> {
+    tc_to_h2(tc)
+}
+
+/// Converts a decoded gov5 timeout certificate into the native form, as
+/// strictly as [`quorum_certificate_from_h2`].
+pub fn timeout_certificate_from_h2(
+    tc: H2TimeoutCertificate,
+) -> Result<TimeoutCertificate, H2BridgeError> {
+    tc_from_h2(tc)
+}
+
 fn tc_to_h2(tc: &TimeoutCertificate) -> Result<H2TimeoutCertificate, H2BridgeError> {
     Ok(H2TimeoutCertificate {
         view: tc.view,

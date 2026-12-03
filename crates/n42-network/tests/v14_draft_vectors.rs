@@ -4,11 +4,13 @@
 //! `crates/n42/h2-wire/testdata/v14_draft_vectors.json`), checked with this
 //! node's own H2 codec, H2-v4 domains and BLS.
 //!
-//! The node implements no v1.4 item yet. The draft's new pieces (the view
-//! report body and its checks, the ProposalV2 preimage and kind-8 payload,
-//! the failed-aggregate cache key) are written here from the draft's text, and
-//! every vector's expected accept/refuse is recomputed by them, so a mismatch
-//! shows where two readings of the text differ.
+//! V14-1's view report runs through the node's own library
+//! (`n42_network::view_report`: body layout, preimage and checks 1-5 through
+//! the engine's certificate verification). The draft's other new pieces (the
+//! ProposalV2 preimage and kind-8 payload, the failed-aggregate cache key) are
+//! written here from the draft's text, and every vector's expected
+//! accept/refuse is recomputed by them, so a mismatch shows where two readings
+//! of the text differ.
 
 use alloy_primitives::{B256, keccak256};
 use n42_network::h2_bridge::quorum_certificate_from_h2;
@@ -16,10 +18,11 @@ use n42_network::h2_wire::{
     H2Message, H2QuorumCertificate, H2TimeoutCertificate, decode_h2_qc, decode_h2_tc,
     decode_message, encode_h2_qc, encode_h2_tc, encode_message,
 };
+use n42_network::view_report::{self, REPORT_CAP, REPORT_FIXED, ReportRefusal, ViewReport};
 use n42_primitives::bls::AggregateSignature;
 use n42_primitives::consensus::{
     H2V4ChainIdentity, h2_v4_commit_signing_message, h2_v4_proposal_signing_message,
-    h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
+    h2_v4_vote_signing_message,
 };
 use n42_primitives::{BlsPublicKey, BlsSecretKey, BlsSignature};
 use serde_json::Value;
@@ -28,12 +31,6 @@ use sha2::{Digest, Sha256};
 /// SHA-256 of the vector file at f9a59cc6e.
 const VECTORS_SHA256: &str = "b18640d9fec42561f6eeca38493da0227304336dc312c3d10369c1616007dff7";
 const VECTORS: &str = include_str!("fixtures/v14-draft/v14_draft_vectors.json");
-
-/// View report: version, member, v_m, kind, changes_hash, cert_len.
-const REPORT_HEADER: usize = 1 + 4 + 8 + 1 + 32 + 4;
-const REPORT_FIXED: usize = REPORT_HEADER + 96;
-/// The draft's body cap at 4,096 validators (REPORT_FIXED + the largest TC).
-const REPORT_CAP: usize = 1438;
 
 fn vectors() -> Value {
     assert_eq!(
@@ -128,20 +125,6 @@ fn aggregate_verifies(
     AggregateSignature::verify_h2_v4_aggregate(message, &aggregate, &signer_keys).is_ok()
 }
 
-/// The gov5 genesis QC (view 0, zero block, no aggregate, no bitmap), as this
-/// node's bridge maps it to its own genesis sentinel.
-fn is_genesis_qc(qc: &H2QuorumCertificate) -> bool {
-    let genesis = qc.view == 0
-        && qc.block_hash == B256::ZERO
-        && qc.aggregate_signature.is_empty()
-        && qc.signers_bitmap.is_empty();
-    if genesis {
-        let native = quorum_certificate_from_h2(qc.clone()).unwrap();
-        assert_eq!((native.view, native.block_hash), (0, B256::ZERO));
-    }
-    genesis
-}
-
 fn vote_qc_verifies(
     id: H2V4ChainIdentity,
     keys: &[BlsPublicKey],
@@ -180,131 +163,36 @@ fn qc(value: &Value) -> H2QuorumCertificate {
 
 // ---------------------------------------------------------------- V14-1
 
-struct Report {
-    member: u32,
-    v_m: u64,
-    kind: u8,
-    changes: B256,
-    cert: Vec<u8>,
-    signature: [u8; 96],
+/// The validator set of the vectors (n = 4, f = 1), as the engine holds it.
+fn validator_set(keys: &[BlsPublicKey]) -> n42_consensus::ValidatorSet {
+    let infos: Vec<n42_chainspec::ValidatorInfo> = keys
+        .iter()
+        .map(|key| n42_chainspec::ValidatorInfo {
+            address: Default::default(),
+            bls_public_key: key.clone(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    n42_consensus::ValidatorSet::new(&infos, 1)
 }
 
-/// Check 1: caps and layout.
-fn decode_report(body: &[u8]) -> Result<Report, &'static str> {
-    if body.len() > REPORT_CAP {
-        return Err("cap");
-    }
-    if body.len() < REPORT_FIXED {
-        return Err("truncated");
-    }
-    if body[0] != 1 {
-        return Err("version");
-    }
-    let cert_len = u32::from_le_bytes(body[46..50].try_into().unwrap()) as usize;
-    let total = REPORT_FIXED + cert_len;
-    if body.len() < total {
-        return Err("truncated");
-    }
-    if body.len() > total {
-        return Err("trailing");
-    }
-    Ok(Report {
-        member: u32::from_le_bytes(body[1..5].try_into().unwrap()),
-        v_m: u64::from_le_bytes(body[5..13].try_into().unwrap()),
-        kind: body[13],
-        changes: B256::from_slice(&body[14..46]),
-        cert: body[50..50 + cert_len].to_vec(),
-        signature: body[50 + cert_len..].try_into().unwrap(),
-    })
-}
-
-fn report_preimage(id: H2V4ChainIdentity, nonce: B256, report: &Report) -> Vec<u8> {
-    let mut digest_input = vec![report.kind];
-    digest_input.extend_from_slice(report.changes.as_slice());
-    digest_input.extend_from_slice(&report.cert);
-    let mut out = base(id, 7, report.v_m);
-    out.extend_from_slice(b"N42VIEWRPT");
-    out.extend_from_slice(nonce.as_slice());
-    out.extend_from_slice(keccak256(&digest_input).as_slice());
-    out
-}
-
-/// The requester's checks 1-5 of the draft. Returns the certificate's view, or
-/// the class of the refusal.
+/// The requester's checks 1-5 (library code). Returns the certificate's
+/// view, or the class of the refusal. The vectors have no "own" index.
 fn check_report(
     id: H2V4ChainIdentity,
     keys: &[BlsPublicKey],
     nonce: B256,
     body: &[u8],
 ) -> Result<u64, &'static str> {
-    let report = decode_report(body)?;
-    if !(1..=3).contains(&report.kind) {
-        return Err("kind");
-    }
-    // Check 2: a member of the set (this test has no "own" index).
-    let Some(key) = keys.get(report.member as usize) else {
-        return Err("member");
-    };
-    // Check 3: the signature over this round's nonce.
-    let sig = BlsSignature::from_bytes(&report.signature).map_err(|_| "signature")?;
-    if key
-        .verify_h2_v4_prevalidated(&report_preimage(id, nonce, &report), &sig)
-        .is_err()
-    {
-        return Err("signature");
-    }
-    // Check 4: the certificate, canonical and verified in its domain.
-    let cert_view = match report.kind {
-        1 => {
-            if report.changes != B256::ZERO {
-                return Err("changes");
+    view_report::check_report(id, &validator_set(keys), None, nonce, body)
+        .map(|counted| counted.cert_view)
+        .map_err(|refusal| match refusal {
+            // Schema 1 names one class for every aggregate failure.
+            ReportRefusal::QcAggregate | ReportRefusal::TcHighQc | ReportRefusal::TcAggregate => {
+                "certificate"
             }
-            let qc = decode_h2_qc(&report.cert).map_err(|_| "cert decode")?;
-            if !(is_genesis_qc(&qc) || vote_qc_verifies(id, keys, &qc)) {
-                return Err("certificate");
-            }
-            qc.view
-        }
-        2 => {
-            let qc = decode_h2_qc(&report.cert).map_err(|_| "cert decode")?;
-            if !commit_qc_verifies(id, keys, &qc, report.changes) {
-                return Err("certificate");
-            }
-            qc.view
-        }
-        _ => {
-            let tc = decode_h2_tc(&report.cert).map_err(|_| "cert decode")?;
-            if !tc_verifies(id, keys, &tc, report.changes) {
-                return Err("certificate");
-            }
-            tc.view
-        }
-    };
-    // Check 5: cert.view + 1 >= v_m.
-    if cert_view + 1 < report.v_m {
-        return Err("bound");
-    }
-    Ok(cert_view)
-}
-
-fn tc_verifies(
-    id: H2V4ChainIdentity,
-    keys: &[BlsPublicKey],
-    tc: &H2TimeoutCertificate,
-    changes: B256,
-) -> bool {
-    let high = &tc.high_qc;
-    let high_ok = high.view < tc.view
-        && (is_genesis_qc(high)
-            || (changes == B256::ZERO && vote_qc_verifies(id, keys, high))
-            || commit_qc_verifies(id, keys, high, changes));
-    high_ok
-        && aggregate_verifies(
-            keys,
-            &h2_v4_timeout_signing_message(id, tc.view),
-            &tc.aggregate_signature,
-            &tc.signers_bitmap,
-        )
+            other => other.as_str(),
+        })
 }
 
 /// Maps the generator's refusal reason to the class `check_report` returns.
@@ -397,7 +285,7 @@ fn v14_1_every_view_report_entry() {
         if result["accept"].as_bool().unwrap() {
             assert_eq!(got, Ok(number(&result["cert_view"])), "{name}");
             // The body's fields and the preimage equal the entry's.
-            let report = decode_report(&body).unwrap();
+            let report = ViewReport::decode(&body).unwrap();
             assert_eq!(u64::from(report.member), number(&entry["member"]), "{name}");
             assert_eq!(report.v_m, number(&entry["v_m"]), "{name}");
             assert_eq!(
@@ -405,15 +293,17 @@ fn v14_1_every_view_report_entry() {
                 number(&entry["cert_kind"]),
                 "{name}"
             );
-            assert_eq!(report.changes, hash(&entry["changes_hash"]), "{name}");
+            assert_eq!(report.changes_hash, hash(&entry["changes_hash"]), "{name}");
             assert_eq!(report.cert, bytes(&entry["cert"]), "{name}");
             assert_eq!(
                 report.signature.to_vec(),
                 bytes(&entry["signature"]),
                 "{name}"
             );
-            let preimage = report_preimage(id, nonce, &report);
+            let preimage = report.preimage(id, nonce).to_vec();
             assert_eq!(preimage.len(), 130, "{name}");
+            // The body re-encodes byte for byte.
+            assert_eq!(report.encode(), body, "{name}");
             assert_eq!(preimage, bytes(&entry["preimage"]), "{name}");
             // Certificates re-encode byte for byte.
             match report.kind {

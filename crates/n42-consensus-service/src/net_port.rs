@@ -68,6 +68,22 @@ pub trait ConsensusNetwork: Send + Sync {
     /// committed; `commit_qc/1` serves it as the persisted committed QC.
     fn note_committed_qc(&self, _wire: Vec<u8>) {}
 
+    /// V14-1: ask `peer` for a view report signed over `nonce`; the answer
+    /// arrives as `NetworkEvent::ViewReportResponse`.
+    fn request_view_report(
+        &self,
+        _peer: PeerId,
+        _nonce: alloy_primitives::B256,
+    ) -> Result<(), NetworkError> {
+        Err(NetworkError::ChannelClosed)
+    }
+
+    /// V14-1: answer a `NetworkEvent::ViewReportRequest` (`None`: no reply).
+    fn respond_view_report(&self, _request_id: u64, _body: Option<Vec<u8>>) {}
+
+    /// V14-1: a reply failed check 1, 3 or 4 (one gossip-Reject weight).
+    fn penalize_view_report_peer(&self, _peer: PeerId, _reason: &'static str) {}
+
     /// Hand the network a committed block imported without its own CommitQC
     /// (range catch-up below a commit anchor), for the served committed head.
     fn note_committed_block(&self, _hash: alloy_primitives::B256) {}
@@ -179,6 +195,22 @@ impl ConsensusNetwork for NetworkHandle {
 
     fn note_committed_qc(&self, wire: Vec<u8>) {
         let _ = NetworkHandle::note_committed_qc(self, wire);
+    }
+
+    fn request_view_report(
+        &self,
+        peer: PeerId,
+        nonce: alloy_primitives::B256,
+    ) -> Result<(), NetworkError> {
+        NetworkHandle::request_view_report(self, peer, nonce)
+    }
+
+    fn respond_view_report(&self, request_id: u64, body: Option<Vec<u8>>) {
+        let _ = NetworkHandle::respond_view_report(self, request_id, body);
+    }
+
+    fn penalize_view_report_peer(&self, peer: PeerId, reason: &'static str) {
+        let _ = NetworkHandle::penalize_view_report_peer(self, peer, reason);
     }
 
     fn note_committed_block(&self, hash: alloy_primitives::B256) {
