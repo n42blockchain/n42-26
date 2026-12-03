@@ -391,23 +391,25 @@ fn body_shape_refusals_carry_the_draft_ids() {
     }
 }
 
-// ------------------------------------------------------------------ round 3
+// ------------------------------------------------------------- rounds 3 and 4
 
-const SHA256_R3: &str = "d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac";
+/// Round 4 (schema 4): round 3.1's 169 vectors unchanged, each with its
+/// IMPORT outcome (`import.result`), plus two open vectors.
+const SHA256_R4: &str = "e8f60b12b54a06c5e65dbfb99de5b2ec95b4d6a31a9948c48a9f6ed4c9e972fa";
 
 /// `hotstuff.devFaucetAddress` of the vectors' chain (gov5's standard
 /// genesis, `n42-node/testdata/profile1/gov5/V10`); the file names the
 /// reward, not the faucet.
 const DEV_FAUCET: Address = alloy_primitives::address!("42e9819036f61bF665D5f727E8C03121f12f586e");
 
-fn vectors_r3() -> Value {
+fn vectors_r4() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/p1_includability/p1_includability_vectors_r3.json");
-    let raw = std::fs::read(path).expect("the r3 vector file");
+        .join("testdata/p1_includability/p1_includability_vectors_r4.json");
+    let raw = std::fs::read(path).expect("the r4 vector file");
     assert_eq!(
         hex::encode(sha2::Sha256::digest(&raw)),
-        SHA256_R3,
-        "the pinned r3 file"
+        SHA256_R4,
+        "the pinned r4 file"
     );
     serde_json::from_slice(&raw).expect("json")
 }
@@ -540,7 +542,7 @@ fn wire_block(vector: &Value, transactions: &[Bytes]) -> Vec<u8> {
 
 /// Stage H through this crate's functions, in the draft's order. The
 /// committee link is compared with the vector's (the node's pool cannot
-/// derive a synthetic parent's; `r3_vectors_through_the_vote_path` in
+/// derive a synthetic parent's; `r4_vectors_through_the_vote_path` in
 /// n42-node runs the `DeferredChecker`, which owns it).
 fn r3_stage_h(file: &Value, vector: &Value, raw: &[Bytes]) -> Result<(), String> {
     use n42_chainspec::profile1::Profile1Header;
@@ -640,10 +642,13 @@ fn r3_stage_h(file: &Value, vector: &Value, raw: &[Bytes]) -> Result<(), String>
     Ok(())
 }
 
+/// Every r4 vector through this crate's check: the vote outcome binds, and a
+/// refusal's id must be in the vector's set. An `open` vector (`expected`
+/// and `import` both `open`) binds nothing; its outcome is printed.
 #[test]
-fn r3_every_vector_by_outcome_and_check_set() {
-    let file = vectors_r3();
-    assert_eq!(file["schema"], "n42-p1-includability-vectors-3");
+fn r4_every_vector_by_outcome_and_check_set() {
+    let file = vectors_r4();
+    assert_eq!(file["schema"], "n42-p1-includability-vectors-4");
     let chain_id = file["chain"]["chainId"].as_u64().expect("chain id");
     let order: Vec<&str> = file["checkOrder"]
         .as_array()
@@ -652,14 +657,21 @@ fn r3_every_vector_by_outcome_and_check_set() {
         .map(|id| id.as_str().expect("id"))
         .collect();
     let ours: Vec<&str> = CheckId::ORDER.iter().map(|id| id.as_str()).collect();
-    assert_eq!(ours, order, "the r3 file's order is ours, every id");
+    assert_eq!(ours, order, "the r4 file's order is ours, every id");
     let vectors = file["vectors"].as_array().expect("vectors");
-    assert_eq!(vectors.len(), 169);
-    let (mut passed, mut mismatches) = (0, Vec::new());
+    assert_eq!(vectors.len(), 171);
+    let (mut passed, mut open, mut mismatches) = (0, 0, Vec::new());
     for vector in vectors {
         let name = vector["name"].as_str().expect("name");
-        let want: Option<Vec<String>> = match vector["expected"]["result"].as_str() {
-            Some("accept") => None,
+        let outcome = vector["expected"]["result"].as_str();
+        let import = vector["import"]["result"].as_str();
+        assert!(
+            matches!(import, Some("accept" | "refuse" | "open")),
+            "{name}: import {import:?}"
+        );
+        assert_eq!(outcome == Some("open"), import == Some("open"), "{name}");
+        let want: Option<Vec<String>> = match outcome {
+            Some("accept" | "open") => None,
             _ => Some(match &vector["expected"]["check"] {
                 Value::String(id) => vec![id.clone()],
                 Value::Array(ids) => ids
@@ -677,6 +689,11 @@ fn r3_every_vector_by_outcome_and_check_set() {
                 run_txs(vector, &raw, chain_id).map(|(id, _)| id.as_str().to_string())
             }
         };
+        if outcome == Some("open") {
+            open += 1;
+            println!("OPEN {name}: n42-26 vote {got:?}");
+            continue;
+        }
         let agrees = match (&want, &got) {
             (None, None) => true,
             (Some(set), Some(id)) => set.contains(id),
@@ -688,7 +705,11 @@ fn r3_every_vector_by_outcome_and_check_set() {
             mismatches.push(format!("{name}: vector {want:?}, n42-26 {got:?}"));
         }
     }
-    println!("p1 includability r3: {passed} of {} agree", vectors.len());
+    println!(
+        "p1 includability r4: {passed} of {} agree, {open} open",
+        vectors.len()
+    );
+    assert_eq!(open, 2);
     for mismatch in &mismatches {
         println!("MISMATCH {mismatch}");
     }
