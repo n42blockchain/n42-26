@@ -16,8 +16,8 @@
 //! - `verdict_does_not_depend_on_arrival_order`: the same blocks checked
 //!   before and after the block's own result is filed.
 //! - `binding_*`: `tx_root` and `rewards_root`.
-//! - `r4_vectors_through_the_vote_path`: n42-rs's round-4 vectors (171,
-//!   two open; stage H included) along the follower's vote path: the wire decode, the
+//! - `r5_vectors_through_the_vote_path`: n42-rs's round-5 vectors (171,
+//!   stage H included) along the follower's vote path: the wire decode, the
 //!   header gate's form and link checks and `DeferredChecker::check`.
 //! - `builder_*`: the leader's builder on the shapes; its block passes the
 //!   check and imports (builder = check).
@@ -1715,20 +1715,20 @@ async fn altsig_0x50_is_tx_type_in_the_check_and_the_builder() {
     assert_eq!(hashes, vec![*control.hash()]);
 }
 
-// ------------------------------------------------------- vectors, r3 and r4
+// --------------------------------------------------- vectors, r3 to r5
 
-/// Round 4 (schema 4): round 3.1's 169 vectors unchanged, each with its
-/// IMPORT outcome, plus two open vectors.
-const VECTORS_R4_SHA256: &str = "e8f60b12b54a06c5e65dbfb99de5b2ec95b4d6a31a9948c48a9f6ed4c9e972fa";
+/// Round 5 (schema 5): round 3.1's 169 vectors unchanged, each with its
+/// IMPORT outcome, plus the two balance-saturation vectors (accept).
+const VECTORS_R5_SHA256: &str = "1579105f5eb766b2b1b048e33cbddaeb7be6e25570d10b793df165824440fdcc";
 
-fn vector_file_r4() -> Value {
+fn vector_file_r5() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
-        "../n42-consensus-service/testdata/p1_includability/p1_includability_vectors_r4.json",
+        "../n42-consensus-service/testdata/p1_includability/p1_includability_vectors_r5.json",
     );
-    let raw = std::fs::read(path).expect("the r4 vector file");
+    let raw = std::fs::read(path).expect("the r5 vector file");
     assert_eq!(
         alloy_primitives::hex::encode(sha2::Sha256::digest(&raw)),
-        VECTORS_R4_SHA256
+        VECTORS_R5_SHA256
     );
     serde_json::from_slice(&raw).expect("json")
 }
@@ -1855,11 +1855,11 @@ fn r3_wire_block(vector: &Value, transactions: &[Bytes]) -> Vec<u8> {
     list(&items)
 }
 
-/// The ids an r3 / r4 vector accepts: `None` for accept (and for an open
-/// vector, which binds nothing), the violated set otherwise.
+/// The ids an r3 / r5 vector accepts: `None` for accept, the violated set
+/// otherwise.
 fn r3_expected(vector: &Value) -> Option<Vec<String>> {
     match vector["expected"]["result"].as_str() {
-        Some("accept" | "open") => None,
+        Some("accept") => None,
         _ => Some(match &vector["expected"]["check"] {
             Value::String(id) => vec![id.clone()],
             Value::Array(ids) => ids
@@ -2010,14 +2010,13 @@ fn r3_vote_path(chain: &Chain, file: &Value, vector: &Value) -> Result<Option<St
     }
 }
 
-/// n42-rs's round-4 vectors (171, stage H included) along the vote path:
-/// the outcome binds, and a refusal's id must be in the vector's set. The
-/// two open vectors bind nothing; their vote outcome is printed.
+/// n42-rs's round-5 vectors (171, stage H included) along the vote path:
+/// the outcome binds, and a refusal's id must be in the vector's set.
 #[test]
-fn r4_vectors_through_the_vote_path() {
+fn r5_vectors_through_the_vote_path() {
     let chain = chain();
-    let file = vector_file_r4();
-    assert_eq!(file["schema"], "n42-p1-includability-vectors-4");
+    let file = vector_file_r5();
+    assert_eq!(file["schema"], "n42-p1-includability-vectors-5");
     assert_eq!(
         file["chain"]["chainId"].as_u64(),
         Some(chain.spec.chain.id())
@@ -2029,16 +2028,11 @@ fn r4_vectors_through_the_vote_path() {
     );
     let vectors = file["vectors"].as_array().expect("vectors");
     assert_eq!(vectors.len(), 171);
-    let (mut passed, mut open, mut mismatches) = (0, 0, Vec::new());
+    let (mut passed, mut mismatches) = (0, Vec::new());
     for vector in vectors {
         let name = vector["name"].as_str().expect("name");
         let want = r3_expected(vector);
         let got = r3_vote_path(&chain, &file, vector);
-        if vector["expected"]["result"] == "open" {
-            open += 1;
-            println!("OPEN {name}: vote path {got:?}");
-            continue;
-        }
         let agrees = match (&want, &got) {
             (None, Ok(None)) => true,
             (Some(set), Ok(Some(id))) => set.contains(id),
@@ -2051,11 +2045,7 @@ fn r4_vectors_through_the_vote_path() {
             println!("MISMATCH {name}: vector {want:?}, vote path {got:?}");
         }
     }
-    println!(
-        "r4 vote path: {passed} of {} vectors agree, {open} open",
-        vectors.len()
-    );
-    assert_eq!(open, 2);
+    println!("r5 vote path: {passed} of {} vectors agree", vectors.len());
     // Known, asserted exactly: a body whose rewards differ from the paid
     // ones under a header that commits to the paid ones. The outcome agrees
     // (refused), but the wire decode refuses it first, comparing the body's

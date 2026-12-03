@@ -65,3 +65,55 @@ history. They start from the fresh genesis forests `0xa99b36a5…867d` and `0x72
 The open vectors stay unruled. If the owners rule a wrap (gov5's `uint256.Add`), the vendored
 evm2's saturating credit (`apply_balance_increments`, the transfer path) would need to change.
 That is not done on this branch.
+
+## Round 5 (n42-rs main a2c18b286)
+
+### Input
+
+The vector file is `p1_includability_vectors_r5.json`, sha256
+`1579105f5eb766b2b1b048e33cbddaeb7be6e25570d10b793df165824440fdcc`, schema
+`n42-p1-includability-vectors-5`, 171 vectors.
+
+- Vote `expected`: 38 accept, 133 refuse.
+- `import.result`: 49 accept, 122 refuse. 11 vectors refuse at the vote and accept at import.
+- Draft section 2.2 (normative, coordinator ruling): a balance credit that would pass 2^256 - 1
+  saturates.
+- r4's open vectors are renamed `accept_transfer_to_max_balance` and
+  `accept_reward_to_max_balance`. Both are accept / accept, each with `expectedPostStateRoot`.
+  Their blocks and parent states are r4's.
+- The other 169 vectors are byte-identical to r4's.
+
+### Changes
+
+- Both vote-side tests pin r5 (`r5_every_vector_by_outcome_and_check_set`,
+  `r5_vectors_through_the_vote_path`). Their open-vector handling is removed; every vector binds.
+- Import harness:
+  - It defaults to r5. A vector with `expectedPostStateRoot` reports its post state as r4's open
+    vectors did.
+  - New test `saturation_vectors_post_state_root` runs even without `P1_IMPORT_ALL`. For each such
+    vector it asserts import accept, a fresh-forest post-state root equal to
+    `expectedPostStateRoot`, and every credited account at 2^256 - 1.
+  - `all_vectors_through_the_import` counts a post-state mismatch as a disagreement.
+  - Results schema `-3` adds `expectedPostStateRoot`, `postStateAgrees` and `postStateDiffers`.
+- r3 and r4, and their result files, are unchanged.
+
+### Results (pin 2d323a1)
+
+| Side | Agree | Differ |
+|------|-------|--------|
+| Vote, this crate's check | 171 of 171 | 0 |
+| Vote, node vote path | 168 + 3 ruled `rewards_body` | 0 |
+| Import outcome | 171 of 171 | 0 |
+| Saturation post state (root and balance) | 2 of 2 | 0 |
+
+| Vector | Credited post balance | Fresh-forest root = `expectedPostStateRoot` |
+|--------|-----------------------|---------------------------------------------|
+| `accept_transfer_to_max_balance` | bob 2^256 - 1 | `0xa41e7cb6d488de49532860192ed1d2b1591a8ce7155c3b10eac871ade592f3d7` |
+| `accept_reward_to_max_balance` | coinbase 2^256 - 1 | `0xee358ccc911bd456207300929bb105d5bbfe9d528bf12121e45820255d10cc4f` |
+
+The incremental roots and the header roots are as in round 4. Per-vector results:
+`n42_26_import_results_r5_pin_2d323a1.json`.
+
+n42-26 already saturates through the vendored evm2: `State::transfer` on the transfer path (`src/evm/state/mod.rs:743`),
+`apply_balance_increments` for the reward withdrawal (`src/block/ethereum/execution.rs:629`). Section 2.2 therefore needs no node change.
+gov5 wraps today and moves to saturation at its next pin.
