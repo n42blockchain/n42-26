@@ -316,3 +316,94 @@ async fn v14_1_voting_node_does_not_collect_and_non_h2_node_does_not_serve() {
         NetworkCommand::RespondViewReport { body: None, .. }
     ));
 }
+
+/// v1.4 entry record: a member whose journal is unbacked (it signed in
+/// view 12 but holds no durable certificate entering 12: a first upgrade)
+/// keeps its vote log but sends no view report, so it is not counted
+/// towards 2f+1. Once it enters a view by a certificate with enter >= S and
+/// signs there (the entry record is written first), it answers again.
+#[tokio::test]
+async fn v14_1_unbacked_member_withholds_its_report_until_an_entry_backs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let requester_path = dir.path().join("requester_vote_log.bin");
+    let mut requester = abstaining_node(&requester_path);
+
+    let member_dir = dir.path().join("member1");
+    let member_path = member_dir.join("vote_log.bin");
+    let log = Arc::new(FileVoteLog::open(member_path.clone()).unwrap());
+    log.record_vote(12).unwrap();
+    let journal = classify_journal(&member_path).unwrap();
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        1,
+        test_key(1),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        12,
+        vote_qc(10),
+        QuorumCertificate::genesis(),
+        0,
+        12,
+        12,
+        log,
+    );
+    let mut unbacked = node(engine, output_rx);
+    let (start, _) =
+        crate::view_entry::restore_view_entry(&mut unbacked.orch.engine, &member_path, journal);
+    assert_eq!(
+        start,
+        n42_consensus::ViewEntryStart::Unbacked {
+            enter: 11,
+            signed: 12
+        }
+    );
+
+    let mut others = [
+        responder(2, 1, QuorumCertificate::genesis()),
+        responder(3, 1, QuorumCertificate::genesis()),
+    ];
+    let peers = [unbacked.peer, others[0].peer, others[1].peer];
+    connect(&mut requester, &peers).await;
+    requester.orch.init_view_report_requester();
+    requester.orch.start_view_report_round();
+    let nonce = requests(&mut requester)[0].1;
+    assert_eq!(
+        answer(&mut unbacked, requester.peer, nonce).await,
+        None,
+        "an unbacked member does not answer"
+    );
+    for (i, other) in others.iter_mut().enumerate() {
+        let body = answer(other, requester.peer, nonce).await.unwrap();
+        deliver(&mut requester, peers[i + 1], nonce, body).await;
+    }
+    assert!(
+        requester.orch.engine.is_abstaining(),
+        "two members are not 2f+1"
+    );
+
+    // A verified QC for 13 moves it to 14; its Timeout there writes the
+    // entry (enter 14 >= S) first, and it answers again.
+    unbacked
+        .orch
+        .engine
+        .adopt_view_report_qc(&vote_qc(13))
+        .unwrap();
+    assert_eq!(unbacked.orch.engine.current_view(), 14);
+    assert!(!unbacked.orch.engine.view_reports_backed(), "no entry yet");
+    unbacked.orch.engine.on_timeout().unwrap();
+    assert!(unbacked.orch.engine.view_reports_backed());
+    assert_eq!(
+        crate::view_entry::load_view_entry(&member_path)
+            .certificate()
+            .map(|cert| unbacked.orch.engine.entry_enter(&cert)),
+        Some(14)
+    );
+    let body = answer(&mut unbacked, requester.peer, nonce)
+        .await
+        .expect("a backed member answers");
+    deliver(&mut requester, peers[0], nonce, body).await;
+    assert!(!requester.orch.engine.is_abstaining());
+    assert_eq!(requester.orch.engine.vote_floor(), 15, "W0 = 13, floor 15");
+}

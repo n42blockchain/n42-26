@@ -114,6 +114,17 @@ impl ConsensusEngine {
                 return Ok(false);
             }
             let recovery_view = recovery_timeout.view;
+            // v1.4 entry record: the f+1 verified Timeouts are this join's
+            // certificate (a JC with every entry in `recovery_view`).
+            match collector.build_join_certificate(threshold) {
+                Ok(jc) => {
+                    self.offer_entry_certificate(super::view_entry::EntryCertificate::Jc(jc));
+                }
+                Err(error) => {
+                    tracing::warn!(target: "n42::cl::timeout", view = recovery_view, %error,
+                        "f+1 join without a join certificate");
+                }
+            }
             self.advance_to_view(recovery_view)?;
             // Buffered certificates may already have advanced beyond the
             // target. Do not time out that newer view on this older report.
@@ -292,6 +303,8 @@ impl ConsensusEngine {
     /// order `send_vote` uses for R1 votes.
     fn journal_timeout(&mut self, view: ViewNumber) -> ConsensusResult<()> {
         self.round_state.record_timeout(view);
+        // v1.4 entry record: durable before the Timeout(view) watermark.
+        self.ensure_view_entry_durable(view)?;
         self.vote_log.record_timeout(view)
     }
 
@@ -513,6 +526,9 @@ impl ConsensusEngine {
         self.verify_embedded_qc(&nv.timeout_cert.high_qc)?;
         self.note_verified_qc(&nv.timeout_cert.high_qc);
         self.note_verified_tc(&nv.timeout_cert);
+        self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
+            nv.timeout_cert.clone(),
+        )));
 
         self.round_state.update_locked_qc(&nv.timeout_cert.high_qc);
 
@@ -616,10 +632,16 @@ impl ConsensusEngine {
 
         self.round_state.update_locked_qc(&tc.high_qc);
         self.note_verified_tc(&tc);
+        // v1.4 entry record: this TC enters `next_view`.
+        self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
+            tc.clone(),
+        )));
 
         // A verified timeout quorum advances locally even if the next leader
         // is offline. Only that leader may sign and announce NewView.
         if self.is_leader_for_view(next_view) {
+            // The entry record is durable before NewView(next_view) is signed.
+            self.ensure_view_entry_durable(next_view)?;
             let nv_message = self.signing_profile.new_view_message(next_view);
             let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
 

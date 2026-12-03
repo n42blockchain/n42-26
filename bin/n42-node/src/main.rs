@@ -4582,6 +4582,29 @@ fn main() {
                         info!(target: "n42::cli", journal = ?journal_state, "AM43: effective vote floor 0 (journal vote clocks only)");
                     }
                 }
+                // v1.4 entry record (view_entry.bin): E = the largest enter()
+                // over the snapshot's QCs, the durable lock and the record;
+                // S = the highest view the vote log says was signed. A torn
+                // or damaged record reads as absent and never refuses the
+                // start; E < S signs by the vote log but withholds V14-1
+                // view reports until a durable entry backs them.
+                let (view_entry_start, view_entry) =
+                    n42_consensus_service::view_entry::restore_view_entry(
+                        &mut consensus_engine,
+                        &vote_log_path,
+                        journal_state,
+                    );
+                if view_entry.present && view_entry.best.is_none() {
+                    warn!(target: "n42::cli", slots = ?view_entry.slots, read_error = ?view_entry.read_error, "view_entry.bin has no valid slot; treated as absent");
+                }
+                match view_entry_start {
+                    n42_consensus::ViewEntryStart::Unbacked { enter, signed } => {
+                        warn!(target: "n42::cli", enter, signed, "view entry journal: unbacked (first upgrade, or a pin interlude); signing by the vote log, V14-1 view reports withheld until an entry with enter >= {signed} is durable");
+                    }
+                    state => {
+                        info!(target: "n42::cli", ?state, "view entry journal");
+                    }
+                }
 
                 let tx_chan_size = if low_mem { 256 } else { 4096 };
                 let (tx_import_tx, tx_import_rx) =

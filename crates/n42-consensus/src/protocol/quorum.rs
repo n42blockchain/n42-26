@@ -426,6 +426,38 @@ impl TimeoutCollector {
         self.timeouts.len() >= quorum_size
     }
 
+    /// v1.4 entry record: the join certificate of the f+1 join, from the
+    /// `entries` lowest-indexed Timeouts whose signatures were verified on
+    /// arrival. Every entry is for this collector's view, so the JC enters
+    /// that view. Fails when fewer than `entries` verified Timeouts are held.
+    pub fn build_join_certificate(
+        &self,
+        entries: usize,
+    ) -> ConsensusResult<super::view_entry::JoinCertificate> {
+        let mut signers: Vec<u32> = self.verified.iter().copied().collect();
+        signers.sort_unstable();
+        signers.truncate(entries);
+        if entries == 0 || signers.len() < entries {
+            return Err(ConsensusError::InsufficientVotes {
+                view: self.view,
+                have: signers.len(),
+                need: entries,
+            });
+        }
+        let signatures: Vec<&BlsSignature> = signers
+            .iter()
+            .filter_map(|signer| self.timeouts.get(signer).map(|(sig, _)| sig))
+            .collect();
+        let aggregate_signature = AggregateSignature::aggregate(&signatures)?;
+        Ok(super::view_entry::JoinCertificate {
+            entries: signers
+                .into_iter()
+                .map(|signer| (signer, self.view))
+                .collect(),
+            aggregate_signature,
+        })
+    }
+
     /// Builds a TimeoutCertificate from collected timeout signatures.
     ///
     /// Timeout messages with invalid signatures are skipped (defense-in-depth).

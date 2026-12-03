@@ -4,7 +4,8 @@
 //! Responder: a Profile-1 validator answers each (rate-limited) request with
 //! its highest verified certificate: the lock, the last CommitQC or the
 //! highest TC it formed or verified, the QC on a tie, signed over the
-//! requester's nonce with its consensus key.
+//! requester's nonce with its consensus key. A node whose entry journal
+//! does not back its vote log (`view_entry.bin`, E < S) does not answer.
 //!
 //! Requester: a Profile-1 validator that starts abstaining (AM43: journal
 //! missing and no operator floor) asks every member in rounds. The first
@@ -125,6 +126,18 @@ impl ConsensusService {
     fn build_view_report(&mut self, nonce: B256) -> Option<Vec<u8>> {
         self.view_report.as_ref()?;
         self.h2_v4_identity?;
+        // v1.4 entry record: an unbacked node (it signed past every durable
+        // entry certificate, e.g. its first start after the upgrade) sends
+        // no report until a durable entry with enter >= S backs it again.
+        if !self.engine.view_reports_backed() {
+            debug!(
+                target: "n42::cl::rejoin",
+                entry_enter = self.engine.durable_entry_enter(),
+                signed = self.engine.signed_watermark(),
+                "V14-1: view report withheld, the entry journal does not back it yet"
+            );
+            return None;
+        }
         let mut candidates = Vec::with_capacity(3);
         let qcs = [
             self.engine.locked_qc().clone(),

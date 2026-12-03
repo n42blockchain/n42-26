@@ -450,6 +450,9 @@ pub struct ConsensusEngine {
     /// V14-1: the highest-view TC this engine formed or verified, served in
     /// view reports next to the lock and the CommitQC.
     pub(super) highest_verified_tc: Option<n42_primitives::consensus::TimeoutCertificate>,
+    /// v1.4 entry record: the certificate this node entered its view by and
+    /// what the entry journal holds (`protocol::view_entry`).
+    pub(super) view_entry: super::view_entry::ViewEntryState,
 }
 
 impl ConsensusEngine {
@@ -547,6 +550,7 @@ impl ConsensusEngine {
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             highest_verified_tc: None,
+            view_entry: Default::default(),
         };
         engine.sync_backoff_group();
         engine
@@ -674,6 +678,7 @@ impl ConsensusEngine {
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             highest_verified_tc: None,
+            view_entry: Default::default(),
         };
         engine.sync_backoff_group();
         engine
@@ -1248,6 +1253,9 @@ impl ConsensusEngine {
         role: &'static str,
     ) -> ConsensusResult<Option<B256>> {
         let started = Instant::now();
+        // v1.4 entry record: durable before the lock, the R2 watermark and
+        // the CommitVote signature.
+        self.ensure_view_entry_durable(view)?;
         let lock = self.round_state.locked_qc().clone();
         let mut targets = vec![block_hash];
         if lock.block_hash != block_hash && lock.view > 0 {
