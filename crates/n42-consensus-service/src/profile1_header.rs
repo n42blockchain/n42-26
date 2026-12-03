@@ -293,36 +293,46 @@ pub fn check_profile1_header_leader(
     Ok(())
 }
 
-/// The import-time checks of a Profile-1 header against its parent.
-/// `is_ancestor(hash)` answers whether `hash` is the parent or one of its
-/// ancestors (B1: the embedded QC names an ancestor of the block).
-pub fn validate_profile1_header(
+/// The parent fields a Profile-1 header links to: what `header_link` and B13
+/// read (the includability draft's stage H gives a block's parent this way).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile1ParentLink {
+    pub hash: B256,
+    pub number: u64,
+    pub timestamp: u64,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+    pub base_fee: Option<u64>,
+}
+
+impl Profile1ParentLink {
+    /// The link fields of `parent`.
+    pub fn of(parent: &Profile1Header) -> Self {
+        let p = &parent.header;
+        Self {
+            hash: parent.hash(),
+            number: p.number,
+            timestamp: p.timestamp,
+            gas_limit: p.gas_limit,
+            gas_used: p.gas_used,
+            base_fee: p.base_fee_per_gas,
+        }
+    }
+}
+
+/// `header_form`: the rules a Profile-1 header breaks on its own. B1 (the
+/// extra layout), B3 (difficulty, nonce, mixHash and ommersHash zero), B8
+/// (requestsHash present), B9 (blob gas fields zero), B10 (slotNumber =
+/// number) and A23 (gasLimit). The 24-element layout itself (B5, B6, B11,
+/// B12) is the decoder's ([`Profile1Header::decode`]).
+pub fn check_profile1_header_form(
     header: &Profile1Header,
-    parent: &Profile1Header,
-    rules: &Profile1HeaderRules<'_>,
-    is_ancestor: impl Fn(B256) -> bool,
-) -> Result<Profile1HeaderView, Profile1HeaderInvalid> {
+    gas_limit: u64,
+) -> Result<(), Profile1HeaderInvalid> {
     let h = &header.header;
-    let p = &parent.header;
-    let parent_hash = parent.hash();
-    if h.parent_hash != parent_hash || Some(h.number) != p.number.checked_add(1) {
-        return Err(Profile1HeaderInvalid::Parent(format!(
-            "block {} names parent {}, given parent is block {} {}",
-            h.number, h.parent_hash, p.number, parent_hash
-        )));
-    }
-
     // B1: one extra layout.
-    let extra = header.extra().map_err(Profile1HeaderInvalid::Extra)?;
-    let parent_view = profile1_header_view(parent)?;
-    if extra.view <= parent_view {
-        return Err(Profile1HeaderInvalid::Parent(format!(
-            "view {} is not above the parent's view {parent_view}",
-            extra.view
-        )));
-    }
-
-    // B3: constant fields and the proposer.
+    header.extra().map_err(Profile1HeaderInvalid::Extra)?;
+    // B3: constant fields.
     if h.difficulty != U256::ZERO {
         return Err(Profile1HeaderInvalid::Difficulty(h.difficulty));
     }
@@ -335,26 +345,9 @@ pub fn validate_profile1_header(
     if h.ommers_hash != B256::ZERO {
         return Err(Profile1HeaderInvalid::OmmersHash(h.ommers_hash));
     }
-    let n = u64::from(rules.validators.len());
-    let leader = leader_index(extra.view, n, rules.schedule.tenure);
-    let leader_address = *rules
-        .validators
-        .get_address(leader)
-        .map_err(|error| Profile1HeaderInvalid::Qc(error.to_string()))?;
-    if h.beneficiary != leader_address {
-        return Err(Profile1HeaderInvalid::Proposer {
-            coinbase: h.beneficiary,
-            view: extra.view,
-            leader: leader_address,
-        });
-    }
-
-    // B4 (import half, AM27): not before the parent, on the slot grid, and
-    // in a later slot than the parent's (`time >= parent.time + I`).
-    check_profile1_import_time(h.timestamp, p.timestamp, rules.grid)?;
     // B8: present. Its value is a deferred field (AM25: N−1's EIP-7685
-    // requests hash), compared with this node's execution of the parent on
-    // import (the QMDB state-root job), not here.
+    // requests hash), compared with this node's execution of the parent
+    // (the deferred check and the QMDB state-root job), not here.
     if h.requests_hash.is_none() {
         return Err(Profile1HeaderInvalid::RequestsHash(h.requests_hash));
     }
@@ -372,27 +365,145 @@ pub fn validate_profile1_header(
             number: h.number,
         });
     }
-    // A23 and B13's bound.
-    if h.gas_limit != rules.gas_limit {
+    // A23.
+    if h.gas_limit != gas_limit {
         return Err(Profile1HeaderInvalid::GasLimit {
             got: h.gas_limit,
-            want: rules.gas_limit,
+            want: gas_limit,
         });
     }
-    if h.gas_used > p.gas_limit {
-        return Err(Profile1HeaderInvalid::GasUsed {
-            used: h.gas_used,
-            limit: p.gas_limit,
-        });
+    Ok(())
+}
+
+/// `header_link`: against the parent, parentHash and number = parent + 1, B4
+/// (import half: on the slot grid, a later slot than the parent's) and B14
+/// (the EIP-1559 base fee from the parent header as written).
+pub fn check_profile1_header_link(
+    header: &Profile1Header,
+    parent: &Profile1ParentLink,
+    grid: Profile1SlotGrid,
+) -> Result<(), Profile1HeaderInvalid> {
+    let h = &header.header;
+    if h.parent_hash != parent.hash || Some(h.number) != parent.number.checked_add(1) {
+        return Err(Profile1HeaderInvalid::Parent(format!(
+            "block {} names parent {}, given parent is block {} {}",
+            h.number, h.parent_hash, parent.number, parent.hash
+        )));
     }
+    // B4 (import half, AM27): not before the parent, on the slot grid, and
+    // in a later slot than the parent's (`time >= parent.time + I`).
+    check_profile1_import_time(h.timestamp, parent.timestamp, grid)?;
     // B14: from the parent header as written.
-    let want = p
-        .next_block_base_fee(BaseFeeParams::ethereum())
+    let want = parent
+        .base_fee
+        .map(|base_fee| {
+            alloy_eips::eip1559::calc_next_block_base_fee(
+                parent.gas_used,
+                parent.gas_limit,
+                base_fee,
+                BaseFeeParams::ethereum(),
+            )
+        })
         .ok_or_else(|| Profile1HeaderInvalid::Parent("parent has no base fee".to_owned()))?;
     if h.base_fee_per_gas != Some(want) {
         return Err(Profile1HeaderInvalid::BaseFee {
             got: h.base_fee_per_gas,
             want,
+        });
+    }
+    Ok(())
+}
+
+/// B13: gasUsed (the parent's, carried at depth 1) within the parent's
+/// gasLimit; the draft lists it under `deferred_fields`.
+pub fn check_profile1_gas_used(
+    header: &Profile1Header,
+    parent: &Profile1ParentLink,
+) -> Result<(), Profile1HeaderInvalid> {
+    if header.header.gas_used > parent.gas_limit {
+        return Err(Profile1HeaderInvalid::GasUsed {
+            used: header.header.gas_used,
+            limit: parent.gas_limit,
+        });
+    }
+    Ok(())
+}
+
+impl Profile1HeaderInvalid {
+    /// The includability check id of this refusal (the draft's stage H):
+    /// `header_form`, `header_link` or `deferred_fields` (B13). `None` for
+    /// the rules the draft argues outside the check (the seal, the proposer,
+    /// the QC, the view and the live clock bound).
+    pub const fn check_id(&self) -> Option<crate::deferred_check::CheckId> {
+        use crate::deferred_check::CheckId;
+        match self {
+            Self::Extra(_)
+            | Self::Difficulty(_)
+            | Self::Nonce
+            | Self::MixHash(_)
+            | Self::OmmersHash(_)
+            | Self::RequestsHash(_)
+            | Self::BlobGas { .. }
+            | Self::SlotNumber { .. }
+            | Self::GasLimit { .. } => Some(CheckId::HeaderForm),
+            Self::Parent(_)
+            | Self::TimeBeforeParent { .. }
+            | Self::TimeOffGrid { .. }
+            | Self::TimeSameSlot { .. }
+            | Self::BaseFee { .. } => Some(CheckId::HeaderLink),
+            Self::GasUsed { .. } => Some(CheckId::DeferredFields),
+            Self::Qc(_)
+            | Self::Seal(_)
+            | Self::Proposer { .. }
+            | Self::TimeFuture { .. }
+            | Self::HeaderViewBound { .. }
+            | Self::HeaderLeader { .. } => None,
+        }
+    }
+}
+
+/// The import-time checks of a Profile-1 header against its parent.
+/// `is_ancestor(hash)` answers whether `hash` is the parent or one of its
+/// ancestors (B1: the embedded QC names an ancestor of the block).
+///
+/// The includability draft's stage H runs the same pieces:
+/// [`check_profile1_header_link`] (`header_link`),
+/// [`check_profile1_header_form`] (`header_form`) and
+/// [`check_profile1_gas_used`] (B13, `deferred_fields`).
+pub fn validate_profile1_header(
+    header: &Profile1Header,
+    parent: &Profile1Header,
+    rules: &Profile1HeaderRules<'_>,
+    is_ancestor: impl Fn(B256) -> bool,
+) -> Result<Profile1HeaderView, Profile1HeaderInvalid> {
+    let h = &header.header;
+    let link = Profile1ParentLink::of(parent);
+    check_profile1_header_link(header, &link, rules.grid)?;
+    check_profile1_header_form(header, rules.gas_limit)?;
+    check_profile1_gas_used(header, &link)?;
+
+    // B1: the view is above the parent's.
+    let extra = header.extra().map_err(Profile1HeaderInvalid::Extra)?;
+    let parent_view = profile1_header_view(parent)?;
+    if extra.view <= parent_view {
+        return Err(Profile1HeaderInvalid::Parent(format!(
+            "view {} is not above the parent's view {parent_view}",
+            extra.view
+        )));
+    }
+
+    // B3: the proposer.
+    let n = u64::from(rules.validators.len());
+    let leader = leader_index(extra.view, n, rules.schedule.tenure);
+    let leader_address = *rules
+        .validators
+        .get_address(leader)
+        .map_err(|error| Profile1HeaderInvalid::Qc(error.to_string()))?;
+    if h.beneficiary != leader_address {
+        return Err(Profile1HeaderInvalid::Proposer {
+            coinbase: h.beneficiary,
+            view: extra.view,
+            leader: leader_address,
         });
     }
 

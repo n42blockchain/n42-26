@@ -23,7 +23,7 @@ use evm2::{
 };
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, profile1_chain_spec};
-use n42_consensus_service::deferred_check::{IntrinsicRules, PlanHeader, PlanTx, deferred_tx_plan};
+use n42_consensus_service::deferred_check::{BlockTx, PlanHeader, deferred_tx_plan, plan_tx};
 use n42_execution::{N42EvmConfig, N42EvmFactory};
 use n42_node::native_payload::default_n42_payload;
 use n42_node::native_pool::N42PooledTransaction;
@@ -313,25 +313,11 @@ async fn five_65536_byte_creates_build_a_block_of_four_that_imports() {
 
     // The followers' includability rule (gov5 deferredTxPlan) on the block.
     let plan = |txs: &[N42TxEnvelope]| {
-        let txs: Vec<PlanTx> = txs
-            .iter()
-            .map(|tx| PlanTx {
-                sender: tx.recover_signer().map_err(|e| e.to_string()),
-                nonce: alloy_consensus::Transaction::nonce(tx),
-                gas_limit: alloy_consensus::Transaction::gas_limit(tx),
-                max_fee_per_gas: alloy_consensus::Transaction::max_fee_per_gas(tx),
-                max_priority_fee_per_gas: alloy_consensus::Transaction::max_priority_fee_per_gas(tx),
-                to: alloy_consensus::Transaction::kind(tx).to().copied(),
-                value: alloy_consensus::Transaction::value(tx),
-                blob_hashes: 0,
-                input: alloy_consensus::Transaction::input(tx).clone(),
-                access_list: Some((0, 0)),
-                authorizations: 0,
-            })
-            .collect();
+        let txs: Vec<BlockTx> =
+            txs.iter().map(|tx| Ok(plan_tx(tx, tx.recover_signer().map_err(|e| e.to_string())))).collect();
+        let chain_id = chain.spec.chain().id();
         deferred_tx_plan(
-            PlanHeader { number: 1, gas_limit: header.gas_limit, base_fee: header.base_fee_per_gas },
-            IntrinsicRules::ALL,
+            PlanHeader { number: 1, gas_limit: header.gas_limit, base_fee: header.base_fee_per_gas, chain_id },
             &txs,
         )
     };

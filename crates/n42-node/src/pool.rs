@@ -154,14 +154,21 @@ where
             validator_builder = validator_builder.no_eip4844();
             info!(target: "n42::pool", "profile 1: blob transactions are not admitted (C2)");
         }
-        let validator = validator_builder
+        let mut validator = validator_builder
             .with_local_transactions_config(ctx.pool_config().local_transactions_config.clone())
             .set_tx_fee_cap(ctx.config().rpc.rpc_tx_fee_cap)
             .with_max_tx_input_bytes(ctx.config().txpool.max_tx_input_bytes)
             .with_max_tx_gas_limit(ctx.config().txpool.max_tx_gas_limit)
             .with_minimum_priority_fee(ctx.config().txpool.minimum_priority_fee)
-            .with_additional_tasks(additional_tasks)
-            .build_with_tasks(pool_runtime.clone(), blob_store.clone());
+            .build::<N42PooledTransaction, _>(blob_store.clone());
+        // A transaction whose up-front cost overflows 256 bits is invalid
+        // (execution refuses it, `n42_execution::upfront_cost`); reth's pool
+        // saturates the cost, so it is refused here.
+        validator.set_additional_stateless_validation(|_origin, tx| {
+            crate::native_pool::check_upfront_cost(tx)
+        });
+        let validator =
+            TransactionValidationTaskExecutor::spawn(validator, pool_runtime, additional_tasks);
 
         let pool_config = idc_pool_config(&ctx.pool_config());
 

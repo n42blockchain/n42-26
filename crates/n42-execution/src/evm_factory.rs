@@ -72,17 +72,19 @@ impl N42EvmFactory {
     /// The transaction registry N42 EVMs execute with.
     ///
     /// Ethereum's handlers, with the transfer fast path over types 0, 1 and
-    /// 2 when [`Self::fast_transfers`] is set (see `fast_transfer`).
+    /// 2 when [`Self::fast_transfers`] is set (see `fast_transfer`), every
+    /// one behind the up-front cost overflow check (see `upfront_cost`).
     pub fn n42_tx_registry(
         &self,
         spec: SpecId,
     ) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
         let base = self.inner.tx_registry(spec);
-        if self.fast_transfers {
+        let base = if self.fast_transfers {
             crate::fast_transfer::registry(spec, base)
         } else {
             base
-        }
+        };
+        crate::upfront_cost::guard_registry(base)
     }
 }
 
