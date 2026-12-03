@@ -44,6 +44,7 @@ use crate::sync_v11::{
     GOV5_BODIES_BY_RANGE_V2_PROTOCOL, RangeV2Request, RangeV2Response, RangeV2Verdict,
     check_range_v2_reply, range_v2_response, result_code,
 };
+use crate::view_report::{ServeLimiter, ViewReportRequest, ViewReportResponse};
 use crate::transport::{
     N42Behaviour, N42BehaviourEvent, deterministic_validator_peer_id, quic_udp_port,
     requested_quic_udp_socket_buffer_bytes, tune_quic_udp_socket_buffers,
@@ -651,6 +652,24 @@ pub enum NetworkCommand {
         number: u64,
         hash: B256,
     },
+    /// V14-1: ask a peer for a view report signed over `nonce`. The answer
+    /// arrives as [`NetworkEvent::ViewReportResponse`].
+    RequestViewReport {
+        peer: PeerId,
+        nonce: B256,
+    },
+    /// V14-1: answer the [`NetworkEvent::ViewReportRequest`] `request_id`
+    /// with `body`; `None` sends no reply (the stream closes).
+    RespondViewReport {
+        request_id: u64,
+        body: Option<Vec<u8>>,
+    },
+    /// V14-1: a reply failed check 1, 3 or 4: one gossip-Reject-weight
+    /// penalty against `peer`.
+    PenalizeViewReportPeer {
+        peer: PeerId,
+        reason: &'static str,
+    },
     /// The node committed a block: `wire` is its CommitQC in the gov5 QC wire
     /// form, served by `commit_qc/1` as the persisted committed QC.
     NoteCommittedQc {
@@ -747,6 +766,20 @@ pub enum NetworkEvent {
         source: PeerId,
         request: CommitQcRequest,
         outcome: Gov5CommitQcOutcome,
+    },
+    /// V14-1: a peer asks for this node's view report over `nonce`. Answer
+    /// with [`NetworkHandle::respond_view_report`]. Already rate limited.
+    ViewReportRequest {
+        peer: PeerId,
+        request_id: u64,
+        nonce: B256,
+    },
+    /// V14-1: the reply to a [`NetworkCommand::RequestViewReport`] for
+    /// `nonce`: the body (untrusted, capped) or why there was none.
+    ViewReportResponse {
+        peer: PeerId,
+        nonce: B256,
+        outcome: Result<Vec<u8>, String>,
     },
     /// A peer on this genesis reported its (unauthenticated) head height in a
     /// Gov5 status exchange. Used only to size catch-up fetches.
@@ -1182,6 +1215,29 @@ impl NetworkHandle {
         self.send(NetworkCommand::RequestGov5CommitQc { peer, number, hash })
     }
 
+    /// V14-1: ask `peer` for a view report signed over `nonce`.
+    pub fn request_view_report(&self, peer: PeerId, nonce: B256) -> Result<(), NetworkError> {
+        self.send(NetworkCommand::RequestViewReport { peer, nonce })
+    }
+
+    /// V14-1: answer a view-report request (`None`: no reply).
+    pub fn respond_view_report(
+        &self,
+        request_id: u64,
+        body: Option<Vec<u8>>,
+    ) -> Result<(), NetworkError> {
+        self.send(NetworkCommand::RespondViewReport { request_id, body })
+    }
+
+    /// V14-1: penalize a peer whose reply failed check 1, 3 or 4.
+    pub fn penalize_view_report_peer(
+        &self,
+        peer: PeerId,
+        reason: &'static str,
+    ) -> Result<(), NetworkError> {
+        self.send(NetworkCommand::PenalizeViewReportPeer { peer, reason })
+    }
+
     /// Record the CommitQC (gov5 QC wire) of the latest committed block, for
     /// `commit_qc/1` serving.
     pub fn note_committed_qc(&self, wire: Vec<u8>) -> Result<(), NetworkError> {
@@ -1278,6 +1334,25 @@ pub struct NetworkService {
     /// Outbound `commit_qc/1` requests.
     pending_gov5_commit_qc_requests:
         HashMap<libp2p::request_response::OutboundRequestId, (PeerId, CommitQcRequest)>,
+    /// V14-1: whether this node answers view reports (a Profile-1
+    /// participant; the node layer signs each reply).
+    view_report_serving: bool,
+    /// V14-1: one reply per peer and second.
+    view_report_limiter: ServeLimiter,
+    /// V14-1: inbound requests handed to the node layer, by local id.
+    pending_view_report_channels: HashMap<
+        u64,
+        (
+            Instant,
+            libp2p::request_response::ResponseChannel<ViewReportResponse>,
+        ),
+    >,
+    next_view_report_id: u64,
+    /// V14-1: outbound requests and the nonce each carried.
+    pending_view_report_requests:
+        HashMap<libp2p::request_response::OutboundRequestId, (PeerId, B256)>,
+    /// V14-1: penalties per peer (replies that failed check 1, 3 or 4).
+    view_report_penalties: HashMap<PeerId, u64>,
     block_announce_topic_hash: gossipsub::TopicHash,
     mempool_topic_hash: gossipsub::TopicHash,
     blob_sidecar_topic_hash: gossipsub::TopicHash,
@@ -1843,6 +1918,12 @@ impl NetworkService {
             gov5_commit_qc_windows: HashMap::new(),
             pending_gov5_commit_qcs: HashMap::new(),
             pending_gov5_commit_qc_requests: HashMap::new(),
+            view_report_serving: h2_v4_participant && profile1_max_block_bytes.is_some(),
+            view_report_limiter: ServeLimiter::default(),
+            pending_view_report_channels: HashMap::new(),
+            next_view_report_id: 0,
+            pending_view_report_requests: HashMap::new(),
+            view_report_penalties: HashMap::new(),
             block_announce_topic_hash,
             mempool_topic_hash,
             blob_sidecar_topic_hash,
@@ -2235,6 +2316,9 @@ impl NetworkService {
             }
             SwarmEvent::Behaviour(N42BehaviourEvent::Gov5Status(event)) => {
                 self.handle_gov5_status_event(event);
+            }
+            SwarmEvent::Behaviour(N42BehaviourEvent::ViewReport(event)) => {
+                self.handle_view_report_event(event);
             }
             SwarmEvent::Behaviour(N42BehaviourEvent::Gov5HotstuffDirect(event)) => {
                 self.handle_gov5_hotstuff_direct_event(event);
@@ -4965,6 +5049,87 @@ impl NetworkService {
         }
     }
 
+    /// V14-1 `/rpc/view_report/1/ssz_snappy`: inbound requests go to the
+    /// node layer (it signs), at most one per peer and second; replies go
+    /// back with the nonce of the request they answer.
+    fn handle_view_report_event(
+        &mut self,
+        event: libp2p::request_response::Event<ViewReportRequest, ViewReportResponse>,
+    ) {
+        use libp2p::request_response::{Event, Message};
+        /// Requests waiting for the node layer at most (each is answered or
+        /// dropped well within the requester's 5 s).
+        const MAX_PENDING: usize = 1024;
+        const PENDING_FOR: Duration = Duration::from_secs(5);
+        match event {
+            Event::Message {
+                peer,
+                message: Message::Request {
+                    request, channel, ..
+                },
+                ..
+            } => {
+                let now = Instant::now();
+                if !self.view_report_serving || !self.view_report_limiter.admit(peer, now) {
+                    // No reply: the channel drops and the stream closes.
+                    metrics::counter!("n42_view_report_requests_dropped_total").increment(1);
+                    return;
+                }
+                self.pending_view_report_channels
+                    .retain(|_, (at, _)| now.saturating_duration_since(*at) < PENDING_FOR);
+                if self.pending_view_report_channels.len() >= MAX_PENDING {
+                    metrics::counter!("n42_view_report_requests_dropped_total").increment(1);
+                    return;
+                }
+                let request_id = self.next_view_report_id;
+                self.next_view_report_id = self.next_view_report_id.wrapping_add(1);
+                self.pending_view_report_channels
+                    .insert(request_id, (now, channel));
+                self.emit_event(NetworkEvent::ViewReportRequest {
+                    peer,
+                    request_id,
+                    nonce: request.0,
+                });
+            }
+            Event::Message {
+                peer,
+                message: Message::Response {
+                    request_id,
+                    response,
+                },
+                ..
+            } => {
+                let Some((_, nonce)) = self.pending_view_report_requests.remove(&request_id)
+                else {
+                    return;
+                };
+                self.emit_event(NetworkEvent::ViewReportResponse {
+                    peer,
+                    nonce,
+                    outcome: Ok(response.0),
+                });
+            }
+            Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                let Some((_, nonce)) = self.pending_view_report_requests.remove(&request_id)
+                else {
+                    return;
+                };
+                tracing::debug!(target: "n42::net", %peer, %error, "view report: no reply");
+                self.emit_event(NetworkEvent::ViewReportResponse {
+                    peer,
+                    nonce,
+                    outcome: Err(error.to_string()),
+                });
+            }
+            Event::InboundFailure { .. } | Event::ResponseSent { .. } => {}
+        }
+    }
+
     fn handle_gov5_status_event(
         &mut self,
         event: libp2p::request_response::Event<Gov5Status, Gov5Status>,
@@ -5653,6 +5818,43 @@ impl NetworkService {
                     .send_request(&peer, request);
                 self.pending_gov5_commit_qc_requests
                     .insert(request_id, (peer, request));
+            }
+            NetworkCommand::RequestViewReport { peer, nonce } => {
+                let request_id = self
+                    .swarm
+                    .behaviour_mut()
+                    .view_report
+                    .send_request(&peer, ViewReportRequest(nonce));
+                self.pending_view_report_requests
+                    .insert(request_id, (peer, nonce));
+            }
+            NetworkCommand::RespondViewReport { request_id, body } => {
+                let Some((_, channel)) = self.pending_view_report_channels.remove(&request_id)
+                else {
+                    return;
+                };
+                // No body: dropping the channel closes the stream unanswered.
+                if let Some(body) = body {
+                    let _ = self
+                        .swarm
+                        .behaviour_mut()
+                        .view_report
+                        .send_response(channel, ViewReportResponse(body));
+                    metrics::counter!("n42_view_report_served_total").increment(1);
+                }
+            }
+            NetworkCommand::PenalizeViewReportPeer { peer, reason } => {
+                let count = self.view_report_penalties.entry(peer).or_default();
+                *count += 1;
+                // The weight of one gossip Reject: counted and logged as the
+                // AM36 verdicts are, per peer.
+                metrics::counter!(
+                    "n42_profile1_gossip_validation_total",
+                    "verdict" => "reject",
+                    "topic" => crate::view_report::VIEW_REPORT_PROTOCOL
+                )
+                .increment(1);
+                tracing::info!(target: "n42::net", %peer, reason, penalties = *count, "V14-1 view report reply refused, peer penalized");
             }
             NetworkCommand::NoteCommittedBlock { hash } => {
                 if let Some(reader) = &self.gov5_canonical_blocks {
@@ -7730,5 +7932,122 @@ mod tests {
                 .iter()
                 .all(|addr| outcome.listen.contains(addr))
         );
+    }
+}
+
+/// V14-1 over a real libp2p connection: two Profile-1 participant services.
+#[cfg(test)]
+mod view_report_tests {
+    use super::*;
+
+    fn participant(
+        genesis: B256,
+    ) -> (
+        NetworkService,
+        NetworkHandle,
+        mpsc::Receiver<NetworkEvent>,
+        PeerId,
+    ) {
+        let mut config = crate::transport::TransportConfig::for_network_size(4);
+        config.profile1_max_block_bytes = Some(64 << 20);
+        let swarm = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            config,
+            0,
+            genesis,
+        )
+        .unwrap();
+        let peer = *swarm.local_peer_id();
+        let (service, handle, _consensus_rx, data_rx) = NetworkService::new_profile1_participant(
+            swarm,
+            HashMap::new(),
+            false,
+            1143,
+            genesis,
+            64 << 20,
+        )
+        .unwrap();
+        (service, handle, data_rx, peer)
+    }
+
+    #[tokio::test]
+    async fn view_report_request_and_reply_over_libp2p_with_rate_limit() {
+        let genesis = B256::repeat_byte(0x42);
+        let (mut server, server_handle, mut server_rx, server_peer) = participant(genesis);
+        let (client, client_handle, mut client_rx, _) = participant(genesis);
+        server
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    server.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        let server_task = tokio::spawn(server.run());
+        let client_task = tokio::spawn(client.run());
+        client_handle.dial(addr).unwrap();
+
+        // Ask until the connection is up and the request reaches the server.
+        let nonce = B256::repeat_byte(0x77);
+        let body = vec![0xAB; 300];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let reply = loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    assert!(tokio::time::Instant::now() < deadline, "no view report exchange");
+                    client_handle.request_view_report(server_peer, nonce).unwrap();
+                }
+                Some(event) = server_rx.recv() => {
+                    if let NetworkEvent::ViewReportRequest { request_id, nonce: got, .. } = event {
+                        assert_eq!(got, nonce);
+                        server_handle.respond_view_report(request_id, Some(body.clone())).unwrap();
+                    }
+                }
+                Some(event) = client_rx.recv() => {
+                    if let NetworkEvent::ViewReportResponse { peer, nonce: got, outcome: Ok(reply) } = event {
+                        assert_eq!((peer, got), (server_peer, nonce));
+                        break reply;
+                    }
+                }
+            }
+        };
+        assert_eq!(reply, body);
+
+        // A second request within the second: no reply (the server never
+        // sees it), and the client hears a no-reply.
+        client_handle
+            .request_view_report(server_peer, B256::repeat_byte(0x78))
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                tokio::select! {
+                    Some(event) = server_rx.recv() => {
+                        assert!(
+                            !matches!(event, NetworkEvent::ViewReportRequest { .. }),
+                            "rate limit: the request is not handed up"
+                        );
+                    }
+                    Some(event) = client_rx.recv() => {
+                        if let NetworkEvent::ViewReportResponse { nonce, outcome, .. } = event
+                            && nonce == B256::repeat_byte(0x78)
+                        {
+                            break outcome;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the client hears the outcome");
+        assert!(outcome.is_err(), "a rate-limited request gets no reply");
+        server_task.abort();
+        client_task.abort();
     }
 }

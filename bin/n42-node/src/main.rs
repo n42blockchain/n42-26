@@ -4555,11 +4555,11 @@ fn main() {
                 };
                 // E7a: the journalled timeout view holds on every start path.
                 consensus_engine.set_timeout_floor(last_timeout_view_from_disk);
-                // AM43 (interim rule): a start without its journal votes only
-                // with the operator floor N42_CONSENSUS_VOTE_FLOOR; without it
-                // the node abstains. Journalled before any message this node
-                // signs. TODO(AM43 W0): W0 from the nonce-signed status
-                // extension (n42-rs standard AM43 rule 1, vector V14).
+                // AM43: a start without its journal votes with the operator
+                // floor N42_CONSENSUS_VOTE_FLOOR when given; without it the
+                // node abstains, journalled before any message it signs, and
+                // (Profile 1, V14-1) the orchestrator collects W0 from signed
+                // view reports and journals the floor W0 + 2 over the marker.
                 let abstain_path =
                     profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
                 let vote_floor_plan =
@@ -4584,12 +4584,35 @@ fn main() {
                         vote_log
                             .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
                             .map_err(|e| eyre::eyre!("failed to journal the unknown vote floor: {e}"))?;
-                        info!(target: "n42::cli", "AM43: effective vote floor none; set N42_CONSENSUS_VOTE_FLOOR to vote");
+                        info!(target: "n42::cli", "AM43: effective vote floor none yet; collecting W0 from view reports (V14-1), or set --consensus.vote-floor");
                         // Logs "journal missing, no floor source, abstaining".
                         consensus_engine.abstain_without_vote_floor();
                     }
                     persistence::VoteFloorPlan::None => {
                         info!(target: "n42::cli", journal = ?journal_state, "AM43: effective vote floor 0 (journal vote clocks only)");
+                    }
+                }
+                // v1.4 entry record (view_entry.bin): E = the largest enter()
+                // over the snapshot's QCs, the durable lock and the record;
+                // S = the highest view the vote log says was signed. A torn
+                // or damaged record reads as absent and never refuses the
+                // start; E < S signs by the vote log but withholds V14-1
+                // view reports until a durable entry backs them.
+                let (view_entry_start, view_entry) =
+                    n42_consensus_service::view_entry::restore_view_entry(
+                        &mut consensus_engine,
+                        &vote_log_path,
+                        journal_state,
+                    );
+                if view_entry.present && view_entry.best.is_none() {
+                    warn!(target: "n42::cli", slots = ?view_entry.slots, read_error = ?view_entry.read_error, "view_entry.bin has no valid slot; treated as absent");
+                }
+                match view_entry_start {
+                    n42_consensus::ViewEntryStart::Unbacked { enter, signed } => {
+                        warn!(target: "n42::cli", enter, signed, "view entry journal: unbacked (first upgrade, or a pin interlude); signing by the vote log, V14-1 view reports withheld until an entry with enter >= {signed} is durable");
+                    }
+                    state => {
+                        info!(target: "n42::cli", ?state, "view entry journal");
                     }
                 }
 
@@ -4894,6 +4917,12 @@ fn main() {
                         genesis_hash: interop_genesis_hash,
                     };
                     orchestrator = orchestrator.with_h2_v4_participant(identity);
+                    // V14-1: a Profile-1 validator serves signed view
+                    // reports, and an abstaining start (AM43 below) collects
+                    // its vote floor W0 + 2 from them.
+                    if profile1.is_some() && !follower_mode {
+                        orchestrator = orchestrator.with_view_report();
+                    }
                     if trusted_state_root_base.is_some() {
                         orchestrator = orchestrator.with_leader_disabled();
                     }

@@ -6,6 +6,7 @@ pub use h2_v4::{
     new_view_signing_message as h2_v4_new_view_signing_message,
     proposal_signing_message as h2_v4_proposal_signing_message,
     timeout_signing_message as h2_v4_timeout_signing_message,
+    view_report_signing_message as h2_v4_view_report_signing_message,
     vote_signing_message as h2_v4_vote_signing_message,
 };
 pub use messages::{

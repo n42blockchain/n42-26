@@ -1,4 +1,4 @@
-//! n42-rs's Profile-1 includability vectors (r3.1) through the IMPORT path:
+//! n42-rs's Profile-1 includability vectors (r5) through the IMPORT path:
 //! each vector as a committed block, through the gov5 wire decode
 //! (`decode_profile1_block_rlp`), the Engine payload
 //! (`build_gov5_gossip_execution_data`) and reth's engine
@@ -22,8 +22,25 @@
 //! `P1_IMPORT_ALL=1` runs every vector, each in its own process (the
 //! executed-fields registry and the installed Profile-1 configuration are
 //! process-wide); `P1_IMPORT_OUT` names the JSON results file;
-//! `P1_IMPORT_VECTORS` names the vector file (default: this branch's r3.1
-//! copy). Without `P1_IMPORT_ALL` the file runs nothing.
+//! `P1_IMPORT_VECTORS` names the vector file (default: this branch's r5
+//! copy). Without `P1_IMPORT_ALL` only the gate, block-size and
+//! saturation tests run.
+//!
+//! Schema 4 gives each vector its expected IMPORT outcome (`import.result`:
+//! accept / refuse, no id), which binds; the vote `expected` is the vote
+//! side's. An `open` vector binds nothing: the harness reports the import
+//! outcome and, when it imports, the post-state balance of each account the
+//! vector's parent state holds at 2^256 - 1, the full-state QMDB root this
+//! node computes for the block (`compute_and_commit_own`, filed as the
+//! block's executed `stateRoot`) and the header `stateRoot` the import
+//! validates (the parent's, deferred execution depth 1).
+//!
+//! Schema 5 turns round 4's two open vectors into accept / accept (draft
+//! section 2.2: a balance credit saturates at 2^256 - 1), each with an
+//! `expectedPostStateRoot`, the QMDB root of the whole post-state as a fresh
+//! forest. The harness checks it against its fresh-forest root, and the
+//! credited balance against 2^256 - 1
+//! (`saturation_vectors_post_state_root`, and in `all_vectors_through_the_import`).
 
 use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes, U256};
@@ -57,7 +74,7 @@ fn vectors_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             manifest().join(
-            "../n42-consensus-service/testdata/p1_includability/p1_includability_vectors_r3.json",
+            "../n42-consensus-service/testdata/p1_includability/p1_includability_vectors_r5.json",
         )
         })
 }
@@ -240,8 +257,64 @@ impl n42_consensus::Profile1HeaderCheck for UnsealedGate {
     }
 }
 
-/// The import verdict on one vector: `Ok(())` when the block imports.
-fn import(file: &Value, vector: &Value) -> Result<(), String> {
+/// What an imported block left behind, for an open or saturation vector's
+/// report.
+struct Imported {
+    block_hash: B256,
+    header_state_root: B256,
+    /// The post-state balance of each account the parent state holds at
+    /// 2^256 - 1: the execution output's (`Some`), or `None` when the output
+    /// does not carry the account (the block left it unchanged, so its
+    /// post-state balance is the parent's).
+    credited: Vec<(alloy_primitives::Address, Option<U256>)>,
+    /// The QMDB store's root for the block, and for its parent (the
+    /// genesis alloc with the vector's parent state).
+    qmdb_root: Option<B256>,
+    parent_qmdb_root: B256,
+    /// The block's own executed `stateRoot`, as filed for its child.
+    executed_state_root: Option<B256>,
+    /// The QMDB root of the whole post-state built as a fresh forest (the
+    /// genesis allocation with the vector's parent state and the block's
+    /// changes, through `gov5_qmdb_genesis_tree`): the form n42-rs's
+    /// `p1_open_vectors.rs` reports, comparable between clients that build
+    /// it the same way. The incremental root above is what a live chain
+    /// carries.
+    fresh_forest_root: B256,
+}
+
+/// `genesis`'s allocation with `state` (the block's execution output)
+/// applied: the block's post-state as an allocation.
+fn post_state_genesis(
+    genesis: &alloy_genesis::Genesis,
+    state: &reth_trie_common::bundle_state::BundleState,
+) -> alloy_genesis::Genesis {
+    let mut post = genesis.clone();
+    for (address, account) in &state.state {
+        let Some(info) = &account.info else {
+            post.alloc.remove(address);
+            continue;
+        };
+        let entry = post.alloc.entry(*address).or_default();
+        entry.balance = info.balance;
+        entry.nonce = Some(info.nonce);
+        let storage = entry.storage.get_or_insert_with(Default::default);
+        for (slot, value) in &account.storage {
+            let key = B256::from(slot.to_be_bytes::<32>());
+            if value.present_value.is_zero() {
+                storage.remove(&key);
+            } else {
+                storage.insert(key, B256::from(value.present_value.to_be_bytes::<32>()));
+            }
+        }
+        if storage.is_empty() {
+            entry.storage = None;
+        }
+    }
+    post
+}
+
+/// The import verdict on one vector: `Ok` when the block imports.
+fn import(file: &Value, vector: &Value) -> Result<Imported, String> {
     let (spec, config, genesis_header) =
         n42_chainspec::profile1::profile1_chain_spec(&genesis(file, vector))
             .map_err(|error| format!("genesis: {error}"))?;
@@ -353,7 +426,9 @@ fn import(file: &Value, vector: &Value) -> Result<(), String> {
         bls_key: config.validators[0].bls_key.clone(),
     }];
 
-    tokio::task::block_in_place(|| -> Result<(), String> {
+    let block_hash = decoded.block_hash;
+    let header_state_root = decoded.header.state_root;
+    let output = tokio::task::block_in_place(|| -> Result<_, String> {
         let runtime = reth_tasks::Runtime::test();
         let tree_config = TreeConfig::default();
         let genesis_sealed: SealedHeader<Header> = spec.sealed_genesis_header();
@@ -428,8 +503,49 @@ fn import(file: &Value, vector: &Value) -> Result<(), String> {
                 BlockOrPayload::Payload(payload),
                 TreeCtx::new(&mut state, &canonical),
             )
-            .map(|_| ())
+            .map(|output| output.executed_block.execution_output.clone())
             .map_err(|error| format!("engine: {error:?}"))
+    })?;
+    let max = U256::MAX;
+    let credited = vector["parentState"]
+        .as_object()
+        .expect("state")
+        .iter()
+        .filter(|(_, account)| {
+            account["balance"]
+                .as_str()
+                .and_then(|b| b.parse::<U256>().ok())
+                == Some(max)
+        })
+        .map(|(address, _)| {
+            let address: alloy_primitives::Address = address.parse().expect("address");
+            let balance = output
+                .state
+                .state
+                .get(&address)
+                .and_then(|account| account.info.as_ref())
+                .map(|info| info.balance);
+            (address, balance)
+        })
+        .collect();
+    Ok(Imported {
+        block_hash,
+        header_state_root,
+        credited,
+        qmdb_root: store
+            .root_for(block_hash)
+            .map_err(|e| format!("store: {e}"))?,
+        parent_qmdb_root: B256::from(tree.root()),
+        fresh_forest_root: B256::from(
+            n42_node::qmdb_state::gov5_qmdb_genesis_tree(&post_state_genesis(
+                &spec.genesis,
+                &output.state,
+            ))
+            .map_err(|e| format!("qmdb: {e}"))?
+            .root(),
+        ),
+        executed_state_root: n42_consensus::executed_fields(&block_hash)
+            .map(|fields| fields.state_root),
     })
 }
 
@@ -449,8 +565,30 @@ async fn one_vector_through_the_import() {
         .iter()
         .find(|vector| vector["name"] == only.as_str())
         .unwrap_or_else(|| panic!("no vector {only}"));
+    // Round 4's open vectors and round 5's saturation vectors report the
+    // post state.
+    let post_state =
+        vector["import"]["result"] == "open" || !vector["expectedPostStateRoot"].is_null();
     let verdict = match import(&file, vector) {
-        Ok(()) => serde_json::json!({ "result": "accept" }),
+        Ok(imported) if post_state => serde_json::json!({
+            "result": "accept",
+            "blockHash": imported.block_hash,
+            "headerStateRoot": imported.header_state_root,
+            "qmdbStateRoot": imported.qmdb_root,
+            "parentQmdbStateRoot": imported.parent_qmdb_root,
+            "freshForestPostStateRoot": imported.fresh_forest_root,
+            "executedStateRoot": imported.executed_state_root,
+            "credited": imported
+                .credited
+                .iter()
+                .map(|(address, balance)| serde_json::json!({
+                    "address": address,
+                    "inExecutionOutput": balance.is_some(),
+                    "postBalance": balance.unwrap_or(U256::MAX),
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        Ok(_) => serde_json::json!({ "result": "accept" }),
         Err(error) => serde_json::json!({
             "result": "refuse",
             "error": error.chars().take(400).collect::<String>(),
@@ -625,9 +763,66 @@ fn header_vectors_through_the_import_gate() {
     }
 }
 
+/// Whether an imported saturation vector's post state is the vector's: the
+/// fresh-forest root is `expectedPostStateRoot` and every credited account
+/// holds 2^256 - 1 (draft section 2.2). `None` for a vector without an
+/// `expectedPostStateRoot`.
+fn post_state_agrees(vector: &Value, import: &Value) -> Option<bool> {
+    let expected = vector["expectedPostStateRoot"].as_str()?;
+    let max = format!("{:#x}", U256::MAX);
+    let credited = import["credited"].as_array().cloned().unwrap_or_default();
+    Some(
+        import["result"] == "accept"
+            && import["freshForestPostStateRoot"].as_str() == Some(expected)
+            && !credited.is_empty()
+            && credited
+                .iter()
+                .all(|account| account["postBalance"].as_str() == Some(max.as_str())),
+    )
+}
+
+/// The vectors carrying `expectedPostStateRoot` (r5: the two balance
+/// saturation vectors) through the import, each in its own process: the
+/// block imports, the credited balance stays at 2^256 - 1 and the
+/// fresh-forest root of the post-state is the vector's.
+#[test]
+fn saturation_vectors_post_state_root() {
+    if std::env::var("P1_IMPORT_ONLY").is_ok() {
+        return;
+    }
+    let file = vectors();
+    let exe = std::env::current_exe().expect("this test binary");
+    let saturation: Vec<&Value> = file["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .filter(|vector| !vector["expectedPostStateRoot"].is_null())
+        .collect();
+    if file["schema"] == "n42-p1-includability-vectors-5" {
+        assert_eq!(saturation.len(), 2);
+    }
+    for vector in saturation {
+        let name = vector["name"].as_str().expect("name");
+        let import = import_in_child(&exe, name, &[]);
+        println!("SATURATION {name}: {import}");
+        assert_eq!(import["result"], "accept", "{name}: {import}");
+        assert_eq!(
+            import["freshForestPostStateRoot"], vector["expectedPostStateRoot"],
+            "{name}: the post-state root"
+        );
+        assert_eq!(
+            post_state_agrees(vector, &import),
+            Some(true),
+            "{name}: {import}"
+        );
+    }
+}
+
 /// Every vector through the import, each in its own process; writes the
 /// per-vector results to `P1_IMPORT_OUT` (when set) and prints the vectors
-/// whose import outcome is not the vector's.
+/// whose import outcome is not the vector's `import.result` (schema 4; the
+/// vote `expected.result` for an older file), and the saturation vectors
+/// whose post state is not the vector's. Open vectors (r4) are reported.
 #[test]
 fn all_vectors_through_the_import() {
     if std::env::var("P1_IMPORT_ONLY").is_ok() || std::env::var("P1_IMPORT_ALL").is_err() {
@@ -637,16 +832,26 @@ fn all_vectors_through_the_import() {
     let exe = std::env::current_exe().expect("this test binary");
     let mut results = Vec::new();
     let (mut refused_accepts, mut accepted_refuses) = (Vec::new(), Vec::new());
+    let (mut agree, mut open, mut post_state_differs) = (0, Vec::new(), Vec::new());
     for vector in file["vectors"].as_array().expect("vectors") {
         let name = vector["name"].as_str().expect("name");
         let import = import_in_child(&exe, name, &[]);
         let expected = vector["expected"]["result"].as_str().expect("result");
+        let expected_import = vector["import"]["result"].as_str().unwrap_or(expected);
         let got = import["result"].as_str().expect("result").to_string();
-        println!("{name}: expected {expected}, import {got}");
-        match (expected, got.as_str()) {
+        println!("{name}: expected import {expected_import} (vote {expected}), import {got}");
+        match (expected_import, got.as_str()) {
             ("accept", "refuse") => refused_accepts.push(name.to_string()),
             ("refuse", "accept") => accepted_refuses.push(name.to_string()),
-            _ => {}
+            ("open", _) => {
+                println!("OPEN {name}: {import}");
+                open.push(name.to_string());
+            }
+            _ if post_state_agrees(vector, &import) == Some(false) => {
+                println!("POST STATE DIFFERS {name}: {import}");
+                post_state_differs.push(name.to_string());
+            }
+            _ => agree += 1,
         }
         let expected_set = match &vector["expected"]["check"] {
             Value::String(id) => vec![Value::from(id.clone())],
@@ -657,9 +862,18 @@ fn all_vectors_through_the_import() {
             "name": name,
             "expected": { "result": expected },
             "expectedSet": expected_set,
+            "expectedImport": { "result": expected_import },
+            "expectedPostStateRoot": vector["expectedPostStateRoot"],
+            "postStateAgrees": post_state_agrees(vector, &import),
             "n42Import": import,
         }));
     }
+    println!(
+        "import: {agree} agree, {} differ, {} open",
+        accepted_refuses.len() + refused_accepts.len() + post_state_differs.len(),
+        open.len()
+    );
+    println!("POST STATE DIFFERS on these vectors: {post_state_differs:?}");
     println!("IMPORT ACCEPTS these refuse vectors: {accepted_refuses:?}");
     println!("IMPORT REFUSES these accept vectors: {refused_accepts:?}");
     if let Ok(out) = std::env::var("P1_IMPORT_OUT") {
@@ -669,11 +883,16 @@ fn all_vectors_through_the_import() {
             alloy_primitives::hex::encode(sha2::Sha256::digest(&raw))
         };
         let report = serde_json::json!({
-            "schema": "n42-26-p1-includability-import-results-1",
-            "vectorsFile": "p1_includability_vectors_r3.json",
+            "schema": "n42-26-p1-includability-import-results-3",
+            "vectorsFile": vectors_path().file_name().expect("file").to_string_lossy(),
             "vectorsSha256": sha,
             "vectorsSchema": file["schema"],
             "count": results.len(),
+            "agree": agree,
+            "importAcceptsRefuseVectors": accepted_refuses,
+            "importRefusesAcceptVectors": refused_accepts,
+            "postStateDiffers": post_state_differs,
+            "open": open,
             "client": std::env::var("P1_IMPORT_CLIENT").unwrap_or_else(|_| "n42-26".into()),
             "vectors": results,
         });

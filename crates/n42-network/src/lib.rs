@@ -22,6 +22,7 @@ pub mod sync_v11;
 pub mod test_hooks;
 pub mod transport;
 pub mod tx_forward;
+pub mod view_report;
 
 pub use block_direct::MAX_BLOCK_DIRECT_SIZE;
 pub use compact_receipts::{

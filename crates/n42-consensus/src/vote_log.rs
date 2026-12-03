@@ -13,6 +13,7 @@
 //! See `Plan #1` in `~/.claude/plans/atomic-dreaming-hare.md`.
 
 use crate::error::{ConsensusError, ConsensusResult};
+use crate::protocol::view_entry::EntryCertificate;
 use alloy_primitives::B256;
 use n42_primitives::consensus::QuorumCertificate;
 
@@ -79,6 +80,14 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         _block_hash: B256,
     ) -> ConsensusResult<BlockDurability> {
         Ok(BlockDurability::Durable)
+    }
+
+    /// v1.4 entry record: durably record the certificate the node entered
+    /// its view by (`view_entry.bin`). The engine calls it before the first
+    /// signature in a view and before that view's vote-log watermark. MUST
+    /// `fsync` before returning; on `Err` the engine does not sign.
+    fn record_view_entry(&self, _cert: &EntryCertificate) -> ConsensusResult<()> {
+        Ok(())
     }
 }
 

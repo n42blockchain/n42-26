@@ -8,11 +8,16 @@
 //! the "no floor" marker) is journalled before any message the node signs,
 //! and no proposal is made at or below the floor.
 //!
-//! TODO(AM43 W0): collect W0 through the nonce-signed status extension of
-//! the standard (n42-rs `docs/MIXED_PRODUCTION_STANDARD.md`, AM43 rule 1,
-//! vector V14) and set the floor to W0 + 2 instead of abstaining.
+//! V14-1 (signed view report) ends the abstention: the orchestrator collects
+//! W0 from 2f+1 other members' nonce-signed reports and hands W0 + 2 to
+//! [`ConsensusEngine::adopt_view_report_floor`], which journals it first.
 
-use n42_primitives::consensus::ViewNumber;
+use alloy_primitives::B256;
+use n42_primitives::BlsSignature;
+use n42_primitives::consensus::{QuorumCertificate, TimeoutCertificate, ViewNumber};
+
+use super::quorum::ConsensusSigningProfile;
+use crate::error::ConsensusResult;
 
 use super::state_machine::ConsensusEngine;
 
@@ -44,6 +49,86 @@ impl ConsensusEngine {
 
     pub fn is_abstaining(&self) -> bool {
         self.round_state.abstaining()
+    }
+
+    /// V14-1: the floor `W0 + 2` from a completed view-report round. Only
+    /// an abstaining engine takes it, once: the floor (raised by any floor
+    /// already held) is journalled over [`crate::VOTE_FLOOR_UNKNOWN`] before
+    /// the engine may vote, and from then on it is final. Returns the floor
+    /// set, or `None` when the engine was not abstaining.
+    pub fn adopt_view_report_floor(
+        &mut self,
+        floor: ViewNumber,
+    ) -> ConsensusResult<Option<ViewNumber>> {
+        if !self.round_state.abstaining() {
+            return Ok(None);
+        }
+        let floor = floor.max(self.round_state.vote_floor());
+        self.vote_log.record_vote_floor(floor)?;
+        self.round_state.raise_vote_floor(floor);
+        self.round_state.set_abstaining(false);
+        Ok(Some(floor))
+    }
+
+    /// V14-1: a QC from a counted view report (verified by the requester
+    /// against this set) is adopted on every path AM38 item 1 requires:
+    /// verified again, then
+    /// - above the current view: the QC jump (lock on it, move to
+    ///   `qc.view + 1`, ask for sync), exactly as a far-future message's QC;
+    /// - above the lock and not above the view: taken as the lock.
+    pub fn adopt_view_report_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<()> {
+        if qc.view > self.round_state.current_view() {
+            match self.verify_qc_any_domain_or_known(qc) {
+                Ok(()) => {
+                    self.note_verified_qc(qc);
+                    self.jump_to_verified_qc(qc, qc.view)?;
+                }
+                Err(error) => {
+                    tracing::debug!(target: "n42::cl::engine", qc_view = qc.view, %error, "V14-1: report QC above the view does not verify");
+                }
+            }
+            return Ok(());
+        }
+        self.adopt_qc_if_higher(qc, false);
+        Ok(())
+    }
+
+    /// V14-1: the highest-view TC this engine formed or verified.
+    pub fn highest_verified_tc(&self) -> Option<&TimeoutCertificate> {
+        self.highest_verified_tc.as_ref()
+    }
+
+    /// Records `tc` (formed here or verified) when its view is the highest.
+    pub(super) fn note_verified_tc(&mut self, tc: &TimeoutCertificate) {
+        if self
+            .highest_verified_tc
+            .as_ref()
+            .is_none_or(|held| tc.view > held.view)
+        {
+            self.highest_verified_tc = Some(tc.clone());
+        }
+    }
+
+    /// V14-1: signs a view report with this member's consensus key over
+    /// `base(7, v_m) || "N42VIEWRPT" || nonce || cert_digest`. Phase 7 is
+    /// no vote, commit, timeout or proposal domain, so the signature has
+    /// no safety meaning here. H2-v4 signing only; `None` otherwise.
+    pub fn sign_view_report(
+        &self,
+        v_m: ViewNumber,
+        nonce: B256,
+        cert_digest: B256,
+    ) -> Option<BlsSignature> {
+        let ConsensusSigningProfile::H2V4(identity) = self.signing_profile else {
+            return None;
+        };
+        let message = n42_primitives::consensus::h2_v4_view_report_signing_message(
+            identity,
+            v_m,
+            nonce,
+            cert_digest,
+        );
+        Some(self.secret_key.sign_h2_v4(&message))
     }
 
     /// Logs [`ABSTAIN_LOG`] at start and then at most once per minute.

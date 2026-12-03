@@ -33,6 +33,7 @@ pub mod range_catchup;
 pub mod replay_import;
 pub mod sinks;
 pub mod validator_peers;
+pub mod view_entry;
 
 pub use observer::ObserverOrchestrator;
 pub use orchestrator::ConsensusService;
