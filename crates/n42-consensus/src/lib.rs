@@ -20,6 +20,7 @@ pub mod rotor;
 pub mod validator;
 pub mod vote_log;
 pub mod deferred_depth;
+pub mod deferred_mismatch;
 pub mod executed_fields;
 pub mod vote_rules;
 
@@ -34,6 +35,10 @@ pub use committee_pool::{
     ConsensusEvidence as CommitteeConsensusEvidence, SimulatedCommitteePool, shared_committee_pool,
 };
 pub use error::ConsensusError as N42ConsensusError;
+pub use deferred_mismatch::{
+    DEFERRED_MISMATCH_TARGET, DEFERRED_MISMATCH_TOKEN, MismatchSite, ProposalContext,
+    deferred_mismatch_lines, log_deferred_mismatch, note_proposal_context, proposal_context,
+};
 pub use executed_fields::{
     CarriedMismatch, ExecutedFields, ExecutedFieldsError, RestartError, carried_mismatch, executed_fields, record_carried_mismatch, require_head_result, install_executed_fields_log,
     remember_executed_fields, wait_for_executed_fields,

@@ -294,9 +294,19 @@ impl DeferredChecker {
             Ok(expected) => expected,
             Err(error) => return DeferredCheck::Retry(error.to_string()),
         };
-        if let Some(field) = n42_consensus::ExecutedFields::carried_by(&header.header)
-            .first_difference(&expected)
-        {
+        let carried = n42_consensus::ExecutedFields::carried_by(&header.header);
+        if let Some(field) = carried.first_difference(&expected) {
+            // The cross-client divergence line, one per differing field,
+            // before the refusal reaches the vote (P1 draft 13.2).
+            n42_consensus::log_deferred_mismatch(
+                &n42_consensus::MismatchSite::of_header(
+                    &header.header,
+                    hash,
+                    n42_consensus::proposal_context(&hash),
+                ),
+                &carried,
+                &expected,
+            );
             return DeferredCheck::Refused(
                 Refusal::new(
                     CheckId::DeferredFields,
