@@ -1,25 +1,27 @@
 //! n42-rs's v1.4 join-certificate amendment (`docs/V14_SPEC_DRAFT.md`, rs
 //! branch `docs/v14-jc-amend` 958515a15, schema `n42-v14-draft-vectors-5`;
 //! `fixtures/v14-jc/v14_draft_vectors.json` is a byte-exact copy of
-//! `crates/n42/h2-wire/testdata/v14_draft_vectors.json` there).
+//! `crates/n42/h2-wire/testdata/v14_draft_vectors.json` there, unchanged at
+//! rs main 50dec4f0f).
 //!
-//! The view report's kind 4, the JC, is written here from the amendment's
-//! text: the grouped `jc_ssz` decode with its canonical rules, AggregateVerify
-//! over `(pk_i, base(4, view_i))` with the keys of one view summed, and
-//! check 5 as `enter(cert) >= v_m`, where `enter` is QC: view + 1, TC:
-//! `view_after_tc(view)` (this node's own function), JC: `min(view_i)`.
-//! Kinds 1-3 still run through the node's library for checks 1-4. Every
-//! entry's expected accept/refuse is recomputed, the max-enter responder
-//! choice is replayed, the view-after-timeout tables are checked against the
-//! node's `view_after_tc`, and every entry the amendment did not touch must
-//! equal schema 1 byte for byte.
+//! Every entry runs through the node's production requester check
+//! (`n42_network::view_report::check_report`): kinds 1-4, the grouped
+//! `jc_ssz` decode with its canonical rules, AggregateVerify over
+//! `(pk_i, base(4, view_i))`, and check 5 as `enter(cert) >= v_m` under the
+//! section's leader rule. A refusal must carry the entry's check id. Each
+//! accepted JC is also decoded by an independent reading of the amendment's
+//! text below and must re-encode byte for byte through both. The max-enter
+//! responder choice is replayed, the view-after-timeout tables are checked
+//! against the node's `view_after_tc`, and every entry the amendment did not
+//! touch must equal schema 1 byte for byte.
 
 use alloy_primitives::{B256, keccak256};
-use n42_network::h2_wire::{decode_h2_qc, decode_h2_tc};
-use n42_network::view_report::{self, REPORT_FIXED, ReportRefusal, ViewReport};
-use n42_primitives::bls::AggregateSignature;
+use n42_consensus::LeaderSchedule;
+use n42_network::view_report::{
+    self, EnterRule, REPORT_CAP, REPORT_FIXED, ReportRefusal, ViewReport, WireJoinCertificate,
+};
+use n42_primitives::BlsPublicKey;
 use n42_primitives::consensus::H2V4ChainIdentity;
-use n42_primitives::{BlsPublicKey, BlsSignature};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -32,8 +34,6 @@ const SCHEMA1: &str = include_str!("fixtures/v14-draft/v14_draft_vectors.json");
 /// The amendment's response cap at 4,096 validators.
 const JC_REPORT_CAP: usize = 16_636;
 const JC_KIND: u8 = 4;
-/// The Timeout phase byte of `base(phase, view)`.
-const TIMEOUT_PHASE: u8 = 4;
 
 fn vectors() -> Value {
     assert_eq!(
@@ -75,16 +75,6 @@ fn pubkeys(v: &Value) -> Vec<BlsPublicKey> {
         .iter()
         .map(|pk| BlsPublicKey::from_bytes(&bytes(pk).try_into().unwrap()).unwrap())
         .collect()
-}
-
-/// `base(phase, view)`, the 56-byte H2-v4 domain.
-fn base(identity: H2V4ChainIdentity, phase: u8, view: u64) -> Vec<u8> {
-    let mut out = b"N42H2V4".to_vec();
-    out.push(phase);
-    out.extend_from_slice(&identity.chain_id.to_le_bytes());
-    out.extend_from_slice(identity.genesis_hash.as_slice());
-    out.extend_from_slice(&view.to_le_bytes());
-    out
 }
 
 fn validator_set(keys: &[BlsPublicKey]) -> n42_consensus::ValidatorSet {
@@ -168,32 +158,10 @@ fn decode_jc(cert: &[u8], n: usize) -> Result<JoinCertificate, &'static str> {
     Ok(JoinCertificate { groups, aggregate })
 }
 
-fn jc_verifies(id: H2V4ChainIdentity, keys: &[BlsPublicKey], jc: &JoinCertificate) -> bool {
-    let Ok(aggregate) = BlsSignature::from_bytes(&jc.aggregate) else {
-        return false;
-    };
-    let messages: Vec<Vec<u8>> = jc
-        .groups
-        .iter()
-        .map(|(view, _)| base(id, TIMEOUT_PHASE, *view))
-        .collect();
-    let groups: Vec<(&[u8], Vec<&BlsPublicKey>)> = jc
-        .groups
-        .iter()
-        .zip(&messages)
-        .map(|((_, signers), message)| {
-            (
-                message.as_slice(),
-                signers.iter().map(|s| &keys[*s as usize]).collect(),
-            )
-        })
-        .collect();
-    AggregateSignature::verify_h2_v4_multi_message(&groups, &aggregate).is_ok()
-}
-
-/// The amendment's view-report check: kind 4 from the text above, kinds 1-3
-/// through the node's library. Returns the certificate view or the refusal
-/// class.
+/// The requester's checks 1-5, all in the node's library
+/// (`view_report::check_report`, kinds 1-4, check 5 as `enter >= v_m` under
+/// the section's rule). Returns `(cert_view, enter)` or the refusal's check
+/// id.
 fn check(
     id: H2V4ChainIdentity,
     keys: &[BlsPublicKey],
@@ -201,105 +169,9 @@ fn check(
     body: &[u8],
     schedule: Schedule,
 ) -> Result<(u64, u64), &'static str> {
-    if body.len() > JC_REPORT_CAP {
-        return Err("over_cap");
-    }
-    if body.len() < REPORT_FIXED || body.get(13) != Some(&JC_KIND) {
-        // Checks 1-4 in the library. Its check 5 is `view + 1 >= v_m`, the
-        // last check, so a library "bound" means 1-4 passed; check 5 is then
-        // redone with `enter`. For a QC both read the same.
-        let library = view_report::check_report(id, &validator_set(keys), None, nonce, body)
-            .map(|counted| counted.cert_view)
-            .map_err(library_check_id);
-        let view = match library {
-            Ok(view) => view,
-            Err("bound") => {
-                let report = ViewReport::decode(body).unwrap();
-                match report.kind {
-                    3 => decode_h2_tc(&report.cert).unwrap().view,
-                    _ => decode_h2_qc(&report.cert).unwrap().view,
-                }
-            }
-            Err(other) => return Err(other),
-        };
-        let v_m = u64::from_le_bytes(body[5..13].try_into().unwrap());
-        let enter = schedule.enter(body[13], view, view);
-        if enter < v_m {
-            return Err("bound");
-        }
-        return Ok((view, enter));
-    }
-    // Check 1: the library's layout rules, under the amendment's cap.
-    let cert_len = u32::from_le_bytes(body[46..50].try_into().unwrap()) as usize;
-    match body.len().cmp(&(REPORT_FIXED + cert_len)) {
-        std::cmp::Ordering::Less | std::cmp::Ordering::Greater => return Err("body_length"),
-        std::cmp::Ordering::Equal => {}
-    }
-    if body[0] != 1 {
-        return Err("version");
-    }
-    let report = ViewReport {
-        member: u32::from_le_bytes(body[1..5].try_into().unwrap()),
-        v_m: u64::from_le_bytes(body[5..13].try_into().unwrap()),
-        kind: body[13],
-        changes_hash: B256::from_slice(&body[14..46]),
-        cert: body[50..50 + cert_len].to_vec(),
-        signature: body[50 + cert_len..].try_into().unwrap(),
-    };
-    // Check 2.
-    let key = keys.get(report.member as usize).ok_or("non_member")?;
-    // Check 3.
-    let signature = BlsSignature::from_bytes(&report.signature).map_err(|_| "signature")?;
-    key.verify_h2_v4_prevalidated(&report.preimage(id, nonce), &signature)
-        .map_err(|_| "signature")?;
-    // Check 4.
-    if report.changes_hash != B256::ZERO {
-        return Err("changes_hash");
-    }
-    let jc = decode_jc(&report.cert, keys.len()).map_err(jc_check_id)?;
-    if !jc_verifies(id, keys, &jc) {
-        return Err("jc_aggregate");
-    }
-    // Check 5: enter(JC) = min(view_i) >= v_m.
-    let enter = schedule.enter(JC_KIND, jc.view(), jc.groups[0].0);
-    if enter < report.v_m {
-        return Err("bound");
-    }
-    Ok((jc.view(), enter))
-}
-
-/// The spec's check id (schema 5) of a refusal from the node's library.
-fn library_check_id(refusal: ReportRefusal) -> &'static str {
-    match refusal {
-        ReportRefusal::Cap => "over_cap",
-        ReportRefusal::Truncated | ReportRefusal::Trailing => "body_length",
-        ReportRefusal::Version => "version",
-        ReportRefusal::Kind => "unknown_kind",
-        ReportRefusal::Member | ReportRefusal::OwnIndex => "non_member",
-        ReportRefusal::Signature => "signature",
-        ReportRefusal::Changes => "changes_hash",
-        ReportRefusal::CertDecode => "cert_encoding",
-        ReportRefusal::QcAggregate => "qc_aggregate",
-        ReportRefusal::TcHighQc => "tc_high_qc",
-        ReportRefusal::TcAggregate => "tc_aggregate",
-        ReportRefusal::Bound => "bound",
-    }
-}
-
-/// The spec's check id of a JC decode refusal.
-fn jc_check_id(error: &'static str) -> &'static str {
-    match error {
-        "truncated" | "trailing bytes" => "jc_length",
-        "no group" => "jc_no_group",
-        "empty group" => "jc_empty_group",
-        "views not ascending" => "jc_view_order",
-        "signers not ascending" => "jc_signer_order",
-        "duplicate signer" => "jc_duplicate",
-        "entry count is not f+1" => "jc_count",
-        "signer out of range" => "jc_non_member",
-        "view zero" => "jc_view_zero",
-        other => panic!("unmapped JC error {other:?}"),
-    }
+    view_report::check_report(id, &validator_set(keys), None, nonce, body, schedule.rule())
+        .map(|counted| (counted.cert_view, counted.enter))
+        .map_err(ReportRefusal::check_id)
 }
 
 /// A refuse entry's `check`: one id, or the sorted set any of which is
@@ -372,6 +244,17 @@ impl Schedule {
         rotate_from: None,
     };
 
+    /// The library's rule for this schedule.
+    fn rule(&self) -> EnterRule {
+        EnterRule {
+            schedule: LeaderSchedule {
+                tenure: self.tenure,
+                rotate_on_timeout_from: self.rotate_from,
+            },
+            epoch_length: self.epoch_length,
+        }
+    }
+
     fn vat(&self, view: u64) -> u64 {
         n42_consensus::view_after_tc(
             view,
@@ -428,6 +311,13 @@ fn v14_jc_every_view_report_entry() {
                 // gives the same bytes.
                 let cert = bytes(&entry["cert"]);
                 let jc = decode_jc(&cert, keys.len()).unwrap();
+                // The library reads the same groups and re-encodes the same
+                // bytes.
+                let wire = WireJoinCertificate::decode(&cert, keys.len()).unwrap();
+                assert_eq!(wire.groups, jc.groups, "{name}");
+                assert_eq!(wire.encode(), cert, "{name}");
+                assert_eq!(wire.view(), jc.view(), "{name}");
+                assert_eq!(jc.view(), number(&result["cert_view"]), "{name}");
                 let mut again = (jc.groups.len() as u16).to_le_bytes().to_vec();
                 for (view, signers) in &jc.groups {
                     again.extend_from_slice(&view.to_le_bytes());
@@ -510,6 +400,7 @@ fn v14_jc_size_caps() {
         number(&caps["response_body_cap"])
     );
     assert_eq!(REPORT_FIXED + largest, JC_REPORT_CAP);
+    assert_eq!(REPORT_CAP, JC_REPORT_CAP, "the production cap");
     // A one-view JC at n = 4 is 112 bytes, a two-view one 122.
     assert_eq!(2 + 10 + 2 * 2 + 96, 112);
     assert_eq!(2 + 20 + 2 * 2 + 96, 122);

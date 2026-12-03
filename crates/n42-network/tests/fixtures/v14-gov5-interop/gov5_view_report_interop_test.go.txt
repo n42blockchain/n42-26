@@ -1,0 +1,200 @@
+// Generator of gov5_view_reports.json (n42-26 V14-1 interop fixture).
+//
+// It is NOT part of the n42-26 build. To regenerate, extract gov5 at
+// b7bce74f read-only (`git -C <gov5> archive b7bce74f | tar -x -C <dir>`),
+// copy this file to <dir>/internal/consensus/hotstuff/zz_n42_26_interop_test.go
+// and run, from <dir>:
+//
+//   N42_26_INTEROP_OUT=/path/gov5_view_reports.json \
+//     go test ./internal/consensus/hotstuff -run TestN42_26InteropFixture -count=1
+//
+// Every body is built by gov5's own responder (ConsensusEngine.BuildViewReport)
+// and framed by gov5's own writers (p2p.WriteViewReportRequest and
+// p2p.WriteViewReportResponse); gov5's VerifyViewReport accepts each before it
+// is written. The keys are random per run, so the public keys are written too.
+//
+// With N42_26_INTEROP_IN set to n42-26's fixture (n42_26_view_reports.json),
+// TestN42_26InteropVerify runs gov5's p2p reader and VerifyViewReport over
+// the replies n42-26's encoder produced.
+
+package hotstuff
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"testing"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto/bls"
+	"github.com/n42blockchain/N42/internal/p2p"
+)
+
+type interopEntry struct {
+	Name     string `json:"name"`
+	Member   uint32 `json:"member"`
+	Kind     byte   `json:"cert_kind"`
+	CertView uint64 `json:"cert_view"`
+	Enter    uint64 `json:"enter"`
+	VM       uint64 `json:"v_m"`
+	Tenure   uint64 `json:"leader_tenure"`
+	Body     string `json:"response_body"`
+	Framed   string `json:"framed_response"`
+}
+
+type interopFixture struct {
+	Source        string         `json:"source"`
+	ChainID       uint64         `json:"chain_id"`
+	GenesisHash   string         `json:"genesis_hash"`
+	Pubkeys       []string       `json:"pubkeys"`
+	Nonce         string         `json:"nonce"`
+	FramedRequest string         `json:"framed_request"`
+	Entries       []interopEntry `json:"entries"`
+}
+
+func TestN42_26InteropFixture(t *testing.T) {
+	out := os.Getenv("N42_26_INTEROP_OUT")
+	if out == "" {
+		t.Skip("N42_26_INTEROP_OUT not set")
+	}
+	setup := newTestSetup(t, 4)
+	id := p1TestIdentity
+	nonce := types.Hash{0x6e, 0x34, 0x32, 0x2d, 0x32, 0x36}
+	fx := interopFixture{
+		Source:      "gov5 b7bce74f BuildViewReport + p2p.WriteViewReport{Request,Response}",
+		ChainID:     id.ChainID,
+		GenesisHash: "0x" + hex.EncodeToString(id.GenesisHash[:]),
+		Nonce:       "0x" + hex.EncodeToString(nonce[:]),
+	}
+	for _, pk := range setup.pubKeys {
+		fx.Pubkeys = append(fx.Pubkeys, "0x"+hex.EncodeToString(pk.Marshal()))
+	}
+	var req bytes.Buffer
+	if err := p2p.WriteViewReportRequest(&req, nonce); err != nil {
+		t.Fatal(err)
+	}
+	fx.FramedRequest = "0x" + hex.EncodeToString(req.Bytes())
+
+	rotate := func(e *ConsensusEngine, tenure uint64) {
+		e.mu.Lock()
+		e.leaderTenure = tenure
+		e.rotateOnTimeout = tenure > 1
+		e.rotateOnTimeoutFrom = 0
+		e.mu.Unlock()
+	}
+	add := func(name string, e *ConsensusEngine, tenure uint64) {
+		t.Helper()
+		body, err := e.BuildViewReport(nonce)
+		if err != nil {
+			t.Fatalf("%s: build: %v", name, err)
+		}
+		rep, err := VerifyViewReport(body, nonce, 3, id, setup.vs, e.EnterRule())
+		if err != nil {
+			t.Fatalf("%s: gov5 refuses its own report: %v", name, err)
+		}
+		var framed bytes.Buffer
+		if err := p2p.WriteViewReportResponse(&framed, body); err != nil {
+			t.Fatal(err)
+		}
+		fx.Entries = append(fx.Entries, interopEntry{
+			Name: name, Member: rep.Member, Kind: rep.Kind, CertView: uint64(rep.CertView),
+			Enter: uint64(rep.Enter), VM: rep.VM, Tenure: tenure,
+			Body:   "0x" + hex.EncodeToString(body),
+			Framed: "0x" + hex.EncodeToString(framed.Bytes()),
+		})
+	}
+
+	// Kind 1: the genesis QC, and a Vote-domain lock.
+	add("genesis_qc", v14Responder(t, setup, 0, 0, GenesisQC()), 1)
+	add("vote_qc", v14Responder(t, setup, 1, 30, p1VoteQC(t, setup, id, 20, types.Hash{0x20})), 1)
+	// Kind 2: a Commit-domain lock, zero changes_hash.
+	add("commit_qc", v14Responder(t, setup, 2, 21, p1CommitQC(t, setup, id, 20, types.Hash{0x20})), 1)
+	// Kind 3: a TC above the lock.
+	tcEngine := v14Responder(t, setup, 1, 26, p1VoteQC(t, setup, id, 20, types.Hash{0x20}))
+	tc25 := p1TC(t, setup, 25, p1VoteQC(t, setup, id, 20, types.Hash{0x20}))
+	tcEngine.RestoreEntryCertificates(&tc25, nil)
+	add("tc", tcEngine, 1)
+	// Kind 3 at tenure 8: TC(40) enters 48 and beats the QC(41) lock (42).
+	t8 := v14Responder(t, setup, 2, 48, p1VoteQC(t, setup, id, 41, types.Hash{0x41}))
+	rotate(t8, 8)
+	tc40 := p1TC(t, setup, 40, p1VoteQC(t, setup, id, 39, types.Hash{0x39}))
+	t8.RestoreEntryCertificates(&tc40, nil)
+	add("tc_tenure8_max_enter", t8, 8)
+	// Kind 4: the JC of an f+1 join (views 31 and 33), above the lock.
+	jc, err := FormJC([]*TimeoutMessage{p1FutureTimeout(setup, 1, 31), p1FutureTimeout(setup, 3, 33)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jcEngine := v14Responder(t, setup, 0, 31, p1VoteQC(t, setup, id, 20, types.Hash{0x20}))
+	jcEngine.RestoreEntryCertificates(nil, jc)
+	add("jc", jcEngine, 1)
+
+	data, err := json.MarshalIndent(fx, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestN42_26InteropVerify(t *testing.T) {
+	in := os.Getenv("N42_26_INTEROP_IN")
+	if in == "" {
+		t.Skip("N42_26_INTEROP_IN not set")
+	}
+	raw, err := os.ReadFile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fx interopFixture
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		t.Fatal(err)
+	}
+	unhex := func(s string) []byte {
+		b, err := hex.DecodeString(s[2:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	var id H2V4ChainIdentity
+	id.ChainID = fx.ChainID
+	copy(id.GenesisHash[:], unhex(fx.GenesisHash))
+	var validators []ValidatorInfo
+	for i, pk := range fx.Pubkeys {
+		key, err := bls.PublicKeyFromBytes(unhex(pk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var addr types.Address
+		addr[0] = byte(i + 1)
+		validators = append(validators, ValidatorInfo{Address: addr, PublicKey: key})
+	}
+	vs := NewValidatorSet(validators, uint32((len(validators)-1)/3))
+	var nonce types.Hash
+	copy(nonce[:], unhex(fx.Nonce))
+	got, err := p2p.ReadViewReportRequest(bytes.NewReader(unhex(fx.FramedRequest)))
+	if err != nil || got != nonce {
+		t.Fatalf("request: %x %v", got, err)
+	}
+	for _, en := range fx.Entries {
+		body, err := p2p.ReadViewReportResponse(bytes.NewReader(unhex(en.Framed)))
+		if err != nil {
+			t.Fatalf("%s: framing: %v", en.Name, err)
+		}
+		if !bytes.Equal(body, unhex(en.Body)) {
+			t.Fatalf("%s: framed body differs", en.Name)
+		}
+		rule := EnterRule{Tenure: en.Tenure, Rotate: en.Tenure > 1}
+		rep, err := VerifyViewReport(body, nonce, 0, id, vs, rule)
+		if err != nil {
+			t.Fatalf("%s: gov5 refuses n42-26's report: %v", en.Name, err)
+		}
+		if rep.Kind != en.Kind || uint64(rep.CertView) != en.CertView || uint64(rep.Enter) != en.Enter || rep.VM != en.VM {
+			t.Fatalf("%s: kind %d view %d enter %d v_m %d, want %+v", en.Name, rep.Kind, rep.CertView, rep.Enter, rep.VM, en)
+		}
+		t.Logf("%s: gov5 accepts n42-26's kind-%d report (view %d, enter %d, v_m %d)", en.Name, rep.Kind, rep.CertView, rep.Enter, rep.VM)
+	}
+}

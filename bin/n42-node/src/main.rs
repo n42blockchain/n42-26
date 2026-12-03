@@ -4548,8 +4548,8 @@ fn main() {
                 // AM43: a start without its journal votes with the operator
                 // floor N42_CONSENSUS_VOTE_FLOOR when given; without it the
                 // node abstains, journalled before any message it signs, and
-                // (Profile 1, V14-1) the orchestrator collects W0 from signed
-                // view reports and journals the floor W0 + 2 over the marker.
+                // (Profile 1, V14-1) the orchestrator collects N0 from signed
+                // view reports and journals the floor VAT(N0) over the marker.
                 let abstain_path =
                     profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
                 let vote_floor_plan =
@@ -4909,7 +4909,7 @@ fn main() {
                     orchestrator = orchestrator.with_h2_v4_participant(identity);
                     // V14-1: a Profile-1 validator serves signed view
                     // reports, and an abstaining start (AM43 below) collects
-                    // its vote floor W0 + 2 from them.
+                    // its vote floor VAT(N0) from them.
                     if profile1.is_some() && !follower_mode {
                         orchestrator = orchestrator.with_view_report();
                     }

@@ -1,16 +1,21 @@
 //! V14-1 through four in-process orchestrators (no libp2p: the commands one
 //! node sends are handed to the others as network events). Node 0 starts
 //! without its journal and abstains; the other three answer its rounds; its
-//! floor W0 + 2 is journalled over the "unknown" marker and survives a
-//! restart.
+//! floor VAT(N0) (W0 + 2 at tenure 1) is journalled over the "unknown"
+//! marker and survives a restart.
 
 use super::*;
 use crate::persistence::{
     FileVoteLog, VoteFloorPlan, classify_journal, load_vote_log, plan_vote_floor,
 };
-use n42_consensus::{VOTE_FLOOR_UNKNOWN, VoteLogWriter};
+use n42_consensus::{
+    EntryCertificate, JoinCertificate, LeaderSchedule, VOTE_FLOOR_UNKNOWN, VoteLogWriter,
+};
 use n42_network::h2_v4::H2V4ChainIdentity;
-use n42_primitives::consensus::h2_v4_vote_signing_message;
+use n42_network::view_report::{ReportCertKind, ViewReport};
+use n42_primitives::consensus::{
+    TimeoutCertificate, h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
+};
 
 const N: u8 = 4;
 
@@ -392,6 +397,14 @@ async fn v14_1_unbacked_member_withholds_its_report_until_an_entry_backs_it() {
         .unwrap();
     assert_eq!(unbacked.orch.engine.current_view(), 14);
     assert!(!unbacked.orch.engine.view_reports_backed(), "no entry yet");
+    // It now HOLDS a verified certificate entering 14 >= S, but this node
+    // takes the stricter form of the silence rule: it answers only once such
+    // a certificate is journalled.
+    assert_eq!(
+        answer(&mut unbacked, requester.peer, nonce).await,
+        None,
+        "held but not journalled: still silent"
+    );
     unbacked.orch.engine.on_timeout().unwrap();
     assert!(unbacked.orch.engine.view_reports_backed());
     assert_eq!(
@@ -406,4 +419,111 @@ async fn v14_1_unbacked_member_withholds_its_report_until_an_entry_backs_it() {
     deliver(&mut requester, peers[0], nonce, body).await;
     assert!(!requester.orch.engine.is_abstaining());
     assert_eq!(requester.orch.engine.vote_floor(), 15, "W0 = 13, floor 15");
+}
+
+fn tenure8() -> LeaderSchedule {
+    LeaderSchedule {
+        tenure: 8,
+        rotate_on_timeout_from: Some(0),
+    }
+}
+
+/// A TC for `view` (members 1, 2 and 3) whose HighQC is `vote_qc(view - 1)`.
+fn timeout_cert(view: u64) -> TimeoutCertificate {
+    let message = h2_v4_timeout_signing_message(identity(), view);
+    let signatures: Vec<_> = (1..N).map(|i| test_key(i).sign_h2_v4(&message)).collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    TimeoutCertificate {
+        view,
+        aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap(),
+        signers: (0..N).map(|i| i != 0).collect(),
+        high_qc: vote_qc(view - 1),
+    }
+}
+
+/// A JC of `(signer, view)` Timeouts.
+fn join_cert(entries: &[(u32, u64)]) -> JoinCertificate {
+    let signatures: Vec<_> = entries
+        .iter()
+        .map(|(signer, view)| {
+            test_key(*signer as u8).sign_h2_v4(&h2_v4_timeout_signing_message(identity(), *view))
+        })
+        .collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    JoinCertificate {
+        entries: entries.to_vec(),
+        aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap(),
+    }
+}
+
+/// Tenure 8 (rotation from view 0): member 1 entered 48 by TC(40) and is
+/// locked on QC(41), of a higher view but entering only 42; member 2's best
+/// certificate is the JC of an f+1 join into 57; member 3 holds the genesis
+/// QC. Each reports its
+/// maximal-enter certificate (kinds 3, 4 and 1 on the wire), the requester
+/// counts all three, and its floor is VAT(N0) = VAT(57) = 64, where the
+/// pre-amendment rule (W0 + 2 = 58) would be too low.
+#[tokio::test]
+async fn v14_1_tenure8_reports_by_max_enter_and_the_floor_is_vat_of_n0() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let mut requester = abstaining_node(&path);
+    requester.orch.engine.set_leader_schedule(tenure8());
+
+    let held = |index: u8, view: u64, lock: QuorumCertificate, entry: Option<EntryCertificate>| {
+        let mut node = responder(index, view, lock);
+        node.orch.engine.set_leader_schedule(tenure8());
+        if let Some(entry) = entry {
+            node.orch.engine.restore_view_entry(Some(entry), true);
+        }
+        node
+    };
+    let mut responders = [
+        held(
+            1,
+            48,
+            vote_qc(41),
+            Some(EntryCertificate::Tc(Box::new(timeout_cert(40)))),
+        ),
+        held(
+            2,
+            57,
+            QuorumCertificate::genesis(),
+            Some(EntryCertificate::Jc(join_cert(&[(3, 57), (1, 57)]))),
+        ),
+        held(3, 1, QuorumCertificate::genesis(), None),
+    ];
+    let peers: Vec<PeerId> = responders.iter().map(|r| r.peer).collect();
+    connect(&mut requester, &peers).await;
+    requester.orch.init_view_report_requester();
+    requester.orch.start_view_report_round();
+    let nonce = requests(&mut requester)[0].1;
+    let expected = [
+        (ReportCertKind::Tc, 40, 48),
+        (ReportCertKind::Jc, 56, 57),
+        (ReportCertKind::VoteQc, 0, 1),
+    ];
+    for (i, responder) in responders.iter_mut().enumerate() {
+        let body = answer(responder, requester.peer, nonce).await.unwrap();
+        let report = ViewReport::decode(&body).unwrap();
+        let (kind, _view, v_m) = expected[i];
+        assert_eq!(
+            (report.kind, report.v_m),
+            (kind as u8, v_m),
+            "member {}",
+            i + 1
+        );
+        deliver(&mut requester, peers[i], nonce, body).await;
+        assert!(
+            drain(&mut requester.commands)
+                .iter()
+                .all(|c| !matches!(c, NetworkCommand::PenalizeViewReportPeer { .. })),
+            "member {}: counted, not penalized",
+            i + 1
+        );
+    }
+    let engine = &requester.orch.engine;
+    assert!(!engine.is_abstaining());
+    assert_eq!(engine.vote_floor(), 64, "VAT(57) at tenure 8");
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 64);
 }

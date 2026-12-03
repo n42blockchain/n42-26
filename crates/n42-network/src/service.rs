@@ -5049,6 +5049,16 @@ impl NetworkService {
         }
     }
 
+    /// Whether `peer` is known to be a member: a configured validator
+    /// binding, or a peer authenticated as a validator.
+    fn is_known_validator_peer(&self, peer: &PeerId) -> bool {
+        self.authenticated_peer_validator_map.contains_key(peer)
+            || self
+                .expected_validator_peer_ids
+                .values()
+                .any(|expected| expected == peer)
+    }
+
     /// V14-1 `/rpc/view_report/1/ssz_snappy`: inbound requests go to the
     /// node layer (it signs), at most one per peer and second; replies go
     /// back with the nonce of the request they answer.
@@ -5070,14 +5080,24 @@ impl NetworkService {
                 ..
             } => {
                 let now = Instant::now();
-                if !self.view_report_serving || !self.view_report_limiter.admit(peer, now) {
+                // Any peer is answered (n42-90, 2026-12-03); known members
+                // (configured bindings from `ValidatorInfo.p2p_peer_id`, or
+                // peers authenticated as a validator) are never evicted from
+                // the limiter to make room for strangers.
+                let known_member = self.is_known_validator_peer(&peer);
+                if !self.view_report_serving
+                    || !self.view_report_limiter.admit(peer, known_member, now)
+                {
                     // No reply: the channel drops and the stream closes.
                     metrics::counter!("n42_view_report_requests_dropped_total").increment(1);
                     return;
                 }
                 self.pending_view_report_channels
                     .retain(|_, (at, _)| now.saturating_duration_since(*at) < PENDING_FOR);
-                if self.pending_view_report_channels.len() >= MAX_PENDING {
+                // The pending bound applies to strangers only: a member's
+                // request is never dropped for room (no global limit that
+                // can starve a member; members are bounded by the set).
+                if self.pending_view_report_channels.len() >= MAX_PENDING && !known_member {
                     metrics::counter!("n42_view_report_requests_dropped_total").increment(1);
                     return;
                 }
