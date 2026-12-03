@@ -2846,6 +2846,18 @@ impl Gov5QmdbStateRootJob {
                 expected = ?expected,
                 "REJECTING block: its deferred execution fields are not this node's result for its parent"
             );
+            // The cross-client divergence line beside it (P1 draft 13.2):
+            // the proposal's view and leader when the consensus side noted
+            // them for this hash, `unknown` on range sync.
+            n42_consensus::log_deferred_mismatch(
+                &n42_consensus::MismatchSite::of_header(
+                    block.header(),
+                    block.hash(),
+                    n42_consensus::proposal_context(&block.hash()),
+                ),
+                &carried,
+                &expected,
+            );
             // Kept for E12: a commit of this block is a deferred-execution fault.
             n42_consensus::record_carried_mismatch(
                 block.hash(),

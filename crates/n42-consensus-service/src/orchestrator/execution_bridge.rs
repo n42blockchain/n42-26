@@ -1092,6 +1092,17 @@ impl ConsensusService {
             }
         }
 
+        // The proposal's view and leader, for the divergence line the
+        // deferred check and the import write if this block's carried fields
+        // are not this node's result for its parent (P1 draft 13.2).
+        n42_consensus::note_proposal_context(
+            hash,
+            n42_consensus::ProposalContext::new(
+                broadcast.view,
+                self.engine.leader_index_of_view(broadcast.view),
+            ),
+        );
+
         // Follower eager import: start new_payload in parallel with consensus voting. No
         // forkchoice update runs here; finalize_committed_block moves forkchoice after the
         // commit, by which time the block is likely already in reth (Case A), avoiding the
