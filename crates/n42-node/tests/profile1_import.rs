@@ -48,6 +48,9 @@ use reth_storage_api::StateProviderFactory;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 
+#[path = "common/mismatch_log.rs"]
+mod mismatch_log;
+
 fn read_json(path: PathBuf) -> Value {
     serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
         .expect("json")
@@ -271,6 +274,7 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
     let spec = Arc::new(spec);
     let genesis_hash = genesis_header.hash();
     assert_eq!(spec.genesis_hash(), genesis_hash);
+    mismatch_log::install();
     n42_consensus::remember_gov5_native_header(&genesis_header.encode());
     n42_consensus::remember_executed_fields(
         genesis_hash,
@@ -402,6 +406,15 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
             moved.payload.as_v1_mut().timestamp += 1;
             assert!(!n42_network::profile1_seal_preserves_execution_input(&produced.standard, &moved));
             let tampered_hash = tampered.payload.block_hash();
+            let coinbase = tampered.payload.payload.as_v1().fee_recipient;
+            // The consensus side notes the proposal's view and leader for
+            // the import; blocks 1 and 3 go through without one (range sync).
+            if view == 2 {
+                n42_consensus::note_proposal_context(
+                    tampered_hash,
+                    n42_consensus::ProposalContext::new(view, produced.leader as u32),
+                );
+            }
             let refused = engine.validate_block_with_state::<N42EngineTypes>(
                 BlockOrPayload::Payload(tampered.payload),
                 TreeCtx::new(&mut state, &canonical),
@@ -409,6 +422,28 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
             assert!(
                 format!("{refused:?}").contains("BodyStateRootDiff"),
                 "a wrong QMDB root is refused as such: {refused:?}"
+            );
+            // The import writes the cross-client divergence line for the one
+            // differing field (P1 draft 13.2).
+            let tail = if view == 2 {
+                format!("leader_index={} view=2", produced.leader)
+            } else {
+                "leader_index=unknown view=unknown".to_owned()
+            };
+            assert_eq!(
+                mismatch_log::lines_for(tampered_hash),
+                [format!(
+                    "N42_DEFERRED_MISMATCH number={view} hash={} parent_number={} parent_hash={} \
+                     field=state_root carried=0x{} own={} coinbase={} {tail}",
+                    alloy_primitives::hex::encode_prefixed(tampered_hash),
+                    view - 1,
+                    alloy_primitives::hex::encode_prefixed(parent.hash()),
+                    "fe".repeat(32),
+                    alloy_primitives::hex::encode_prefixed(
+                        n42_consensus::executed_fields(&parent.hash()).unwrap().state_root
+                    ),
+                    alloy_primitives::hex::encode_prefixed(coinbase),
+                )]
             );
             assert_eq!(store.root_for(tampered_hash)?, None);
 
