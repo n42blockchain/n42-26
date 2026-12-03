@@ -6,14 +6,13 @@
 
 use std::sync::Arc;
 
-use alloy_consensus::Transaction as _;
 use alloy_consensus::transaction::SignerRecoverable as _;
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ExecutionData;
 use n42_consensus_service::deferred_check::{
-    DeferredCheck, IntrinsicRules, PlanHeader, PlanTx, SenderState, check_sender_states,
-    deferred_tx_plan,
+    BlockTx, CheckId, DeferredCheck, IntrinsicRules, PlanHeader, PlanTx, Refusal, SenderState,
+    check_sender_states, deferred_tx_plan, envelope_refused,
 };
 use rayon::prelude::*;
 use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks};
@@ -37,29 +36,12 @@ pub(crate) fn intrinsic_rules<C: EthChainSpec + EthereumHardforks + ?Sized>(
     }
 }
 
-/// gov5's view of a transaction for the deferred plan.
+/// The check's view of a transaction (authorities recovered).
 pub(crate) fn plan_tx(
     tx: &n42_tx_types::N42TxEnvelope,
     sender: Result<alloy_primitives::Address, String>,
 ) -> PlanTx {
-    PlanTx {
-        sender,
-        nonce: tx.nonce(),
-        gas_limit: tx.gas_limit(),
-        max_fee_per_gas: tx.max_fee_per_gas(),
-        max_priority_fee_per_gas: tx.max_priority_fee_per_gas(),
-        to: tx.kind().to().copied(),
-        value: tx.value(),
-        blob_hashes: tx.blob_versioned_hashes().map_or(0, <[B256]>::len),
-        input: tx.input().clone(),
-        access_list: tx.access_list().map(|list| {
-            (
-                list.len() as u64,
-                list.iter().map(|item| item.storage_keys.len() as u64).sum(),
-            )
-        }),
-        authorizations: tx.authorization_list().map_or(0, |list| list.len() as u64),
-    }
+    n42_consensus_service::deferred_check::plan_tx(tx, sender)
 }
 
 /// A sender's state as the deferred rules read it.
@@ -77,6 +59,10 @@ const SERIAL_RECOVERY_MAX: usize = 32;
 
 type OpenState = dyn Fn(B256) -> Option<StateProviderBox> + Send + Sync;
 
+/// The committee pool of a chain's genesis (`hotstuff.committeePool`), or
+/// why it could not be derived.
+type CommitteePool = Result<Option<Arc<n42_consensus::SimulatedCommitteePool>>, String>;
+
 /// Checks proposed Profile-1 blocks without executing them.
 #[derive(Clone)]
 pub struct DeferredChecker {
@@ -86,7 +72,22 @@ pub struct DeferredChecker {
     /// ingress and the engine's payload conversion); `None` recovers every
     /// sender here.
     senders: Option<SenderRecoveryCache>,
+    /// The payload conversion import runs (`payload_header`).
+    payloads: crate::engine_validator::N42EngineValidator<ChainSpec>,
+    /// The committee pool import verifies `parentBeaconBlockRoot` with
+    /// (`committee_evidence`): the process-wide pool of the genesis,
+    /// derived on first use.
+    committee_pool: Arc<std::sync::OnceLock<CommitteePool>>,
+    /// Replaces the committee pool as the source of the parent's link
+    /// (`committee_evidence`), for a test whose parent is not a real block.
+    committee_link: Option<Arc<CommitteeLink>>,
+    /// Replaces the installed `hotstuff.maxBlockBytes` (`block_size`).
+    max_block_bytes: Option<u64>,
 }
+
+/// The committee link a child of `(number - 1, parent)` must carry as its
+/// `parentBeaconBlockRoot`; `None` for none (a child of genesis).
+type CommitteeLink = dyn Fn(u64, B256) -> Result<Option<B256>, String> + Send + Sync;
 
 /// Where a deferred check spent its time, in milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -145,10 +146,50 @@ impl DeferredChecker {
         open: impl Fn(B256) -> Option<StateProviderBox> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            payloads: crate::engine_validator::N42EngineValidator::new(
+                chain_spec.clone(),
+                n42_consensus::N42HeaderProfile::Gov5H2,
+            ),
             chain_spec,
             open: Arc::new(open),
             senders: None,
+            committee_pool: Arc::default(),
+            committee_link: None,
+            max_block_bytes: None,
         }
+    }
+
+    /// Takes the parent's committee link from `link` (child number, parent
+    /// hash) instead of the genesis's committee pool: for a test whose
+    /// parent is synthetic (n42-rs's vectors fix it by label).
+    pub fn with_committee_link(
+        mut self,
+        link: impl Fn(u64, B256) -> Result<Option<B256>, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.committee_link = Some(Arc::new(link));
+        self
+    }
+
+    /// Bounds blocks by `max_block_bytes` instead of the installed
+    /// `hotstuff.maxBlockBytes`.
+    pub fn with_max_block_bytes(mut self, max_block_bytes: u64) -> Self {
+        self.max_block_bytes = Some(max_block_bytes);
+        self
+    }
+
+    /// The committee pool import's consensus uses: the same process-wide
+    /// pool of the genesis's `hotstuff.committeePool`
+    /// (`crate::components`), `None` when the genesis has none.
+    fn committee_pool(&self) -> &CommitteePool {
+        self.committee_pool.get_or_init(|| {
+            match n42_consensus::CommitteePoolConfig::from_genesis(self.chain_spec.genesis()) {
+                Ok(Some(config)) => n42_consensus::shared_committee_pool(&config)
+                    .map(Some)
+                    .map_err(|error| error.to_string()),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        })
     }
 
     /// Reads and fills reth's shared sender cache.
@@ -204,7 +245,11 @@ impl DeferredChecker {
         };
         metrics::counter!("n42_deferred_check_total", "outcome" => outcome).increment(1);
         if let DeferredCheck::Refused(reason) = &result {
-            let kind = if reason.starts_with("carried") { "deferred_result" } else { "includability" };
+            let kind = if CheckId::of_reason(reason) == Some(CheckId::DeferredFields) {
+                "deferred_result"
+            } else {
+                "includability"
+            };
             metrics::counter!("n42_blocks_refused_total", "reason" => kind).increment(1);
             tracing::warn!(target: "n42::profile1", %hash, %reason, "deferred check REFUSED the proposal");
         }
@@ -220,12 +265,12 @@ impl DeferredChecker {
         let started = std::time::Instant::now();
         let hash = payload.block_hash();
         let parent = payload.parent_hash();
-        // A block this node has executed: its post-state reads its own
-        // transactions' nonces as used. It passed full validation (gov5
-        // skips the check for an applied block).
-        if n42_consensus::executed_fields(&hash).is_some() {
-            return DeferredCheck::Checked;
-        }
+        // The rule runs whatever the arrival order: a block this node has
+        // already imported (or built) is judged exactly as one it has not.
+        // The rule reads the parent's post-state by the parent's hash, never
+        // the latest state, so the block's own execution does not change the
+        // verdict (gov5's skip of an applied block guarded a read of the
+        // latest state, which this check does not make).
         let Some(header) = n42_consensus::remembered_profile1_header(&hash) else {
             return DeferredCheck::Retry("the block's header is not admitted here".into());
         };
@@ -252,51 +297,68 @@ impl DeferredChecker {
         if let Some(field) = n42_consensus::ExecutedFields::carried_by(&header.header)
             .first_difference(&expected)
         {
-            return DeferredCheck::Refused(format!(
-                "carried {field} is not this node's result for parent {parent}"
-            ));
+            return DeferredCheck::Refused(
+                Refusal::new(
+                    CheckId::DeferredFields,
+                    None,
+                    format!("carried {field} is not this node's result for parent {parent}"),
+                )
+                .to_string(),
+            );
         }
 
         timings.carried_ms = elapsed_ms(started);
+        let number = header.header.number;
+        let transactions = &payload.payload.as_v1().transactions;
 
-        // Decode on this thread (the lowest undecodable index is refused
-        // before any sender is looked at, as before), take the senders the
-        // ingress or the import already recovered, and recover only the rest
-        // in parallel: a block of gossiped transactions never waits for the
-        // rayon pool the import is busy in.
+        // The header/body binding, before the per-transaction rule: the body
+        // checked is the one the voted hash commits to, and so are the
+        // rewards.
+        if let Err(verdict) = self.check_binding(&header, payload) {
+            return verdict;
+        }
+        // The rules model Profile 1's fork set (every fork and Amsterdam's
+        // execution set from genesis); anything else waits for the import.
+        if self.rules(number, header.header.timestamp) != IntrinsicRules::ALL {
+            return DeferredCheck::Retry(
+                "the includability rule models Profile 1's Amsterdam fork set only".into(),
+            );
+        }
+
+        // Decode on this thread, take the senders the ingress or the import
+        // already recovered, and recover only the rest in parallel: a block
+        // of gossiped transactions never waits for the rayon pool the import
+        // is busy in. A transaction stage 0 refuses before its signature
+        // (type, chain id) is not recovered.
         let senders_started = std::time::Instant::now();
         let chain_id = self.chain_spec.chain().id();
-        let transactions = &payload.payload.as_v1().transactions;
         let cache = self.senders.as_ref();
-        let mut txs = Vec::with_capacity(transactions.len());
-        for (index, raw) in transactions.iter().enumerate() {
-            match n42_tx_types::N42TxEnvelope::decode_2718_exact(raw.as_ref()) {
-                Ok(tx) => txs.push(tx),
-                Err(error) => {
-                    timings.senders_ms = elapsed_ms(senders_started);
-                    return DeferredCheck::Refused(format!(
-                        "deferred execution: block {} tx {index} does not decode: {error}",
-                        header.header.number
-                    ));
-                }
-            }
-        }
-        timings.transactions = txs.len();
-        let mut senders: Vec<Option<Result<alloy_primitives::Address, String>>> = txs
+        let decoded: Vec<Result<n42_tx_types::N42TxEnvelope, String>> = transactions
             .iter()
-            .map(|tx| match tx.chain_id() {
-                Some(id) if id != chain_id => Some(Err(format!(
-                    "invalid chain id for signer: have {id} want {chain_id}"
-                ))),
-                _ => cached_sender(cache, tx).map(Ok),
+            .map(|raw| {
+                n42_tx_types::N42TxEnvelope::decode_2718_exact(raw.as_ref())
+                    .map_err(|error| error.to_string())
             })
             .collect();
-        let misses: Vec<usize> = (0..txs.len())
+        timings.transactions = decoded.len();
+        let mut senders: Vec<Option<Result<alloy_primitives::Address, String>>> = decoded
+            .iter()
+            .map(|tx| match tx {
+                Err(_) => Some(Err("does not decode".into())),
+                Ok(tx) if envelope_refused(tx, chain_id) => {
+                    Some(Err("type or chain id refused".into()))
+                }
+                Ok(tx) => cached_sender(cache, tx).map(Ok),
+            })
+            .collect();
+        let misses: Vec<usize> = (0..decoded.len())
             .filter(|&index| senders[index].is_none())
             .collect();
-        timings.cached_senders = txs.len() - misses.len();
-        let recover =
-            |&index: &usize| recover_sender(cache, &txs[index]).map_err(|error| error.to_string());
+        timings.cached_senders = decoded.len() - misses.len();
+        let recover = |&index: &usize| match &decoded[index] {
+            Ok(tx) => recover_sender(cache, tx).map_err(|error| error.to_string()),
+            Err(error) => Err(error.clone()),
+        };
         // A few misses (a lossy cache slot, a transaction that skipped the
         // ingress) cost less here than a wait for a busy pool.
         let recovered: Vec<_> = if misses.len() <= SERIAL_RECOVERY_MAX {
@@ -307,24 +369,27 @@ impl DeferredChecker {
         for (index, sender) in misses.into_iter().zip(recovered) {
             senders[index] = Some(sender);
         }
-        let plan_txs: Vec<PlanTx> = txs
+        let block_txs: Vec<BlockTx> = decoded
             .iter()
             .zip(senders)
-            .map(|(tx, sender)| plan_tx(tx, sender.expect("every sender is cached or recovered")))
+            .map(|(tx, sender)| {
+                let sender = sender.expect("every sender is cached, recovered or refused");
+                tx.as_ref().map(|tx| plan_tx(tx, sender)).map_err(Clone::clone)
+            })
             .collect();
         timings.senders_ms = elapsed_ms(senders_started);
         let plan_started = std::time::Instant::now();
         let plan_header = PlanHeader {
-            number: header.header.number,
+            number,
             gas_limit: header.header.gas_limit,
             base_fee: header.header.base_fee_per_gas,
+            chain_id,
         };
-        let rules = self.rules(header.header.number, header.header.timestamp);
-        let plan = deferred_tx_plan(plan_header, rules, &plan_txs);
+        let plan = deferred_tx_plan(plan_header, &block_txs);
         timings.plan_ms = elapsed_ms(plan_started);
         let plan = match plan {
             Ok(plan) => plan,
-            Err(refusal) => return DeferredCheck::Refused(refusal.0),
+            Err(refusal) => return DeferredCheck::Refused(refusal.to_string()),
         };
         if plan.is_empty() {
             return DeferredCheck::Checked;
@@ -336,7 +401,7 @@ impl DeferredChecker {
             return DeferredCheck::Retry(format!("the post-state of parent {parent} is not open here"));
         };
         let state_started = std::time::Instant::now();
-        let checked = check_sender_states(header.header.number, &plan, |address| {
+        let checked = check_sender_states(number, &plan, |address| {
             state
                 .basic_account(address)
                 .map(|account| account.map(sender_state))
@@ -345,7 +410,178 @@ impl DeferredChecker {
         match checked {
             Ok(()) => DeferredCheck::Checked,
             Err(Ok(error)) => DeferredCheck::Retry(format!("state read: {error}")),
-            Err(Err(refusal)) => DeferredCheck::Refused(refusal.0),
+            Err(Err(refusal)) => DeferredCheck::Refused(refusal.to_string()),
         }
+    }
+
+    /// The header/body binding ids, in order: `tx_root` (the header's
+    /// transactions root is the root of the payload's transactions),
+    /// `rewards_root` (the header's withdrawals root is the rewards root of
+    /// this node's rewards for the block, and of the payload's
+    /// withdrawals), `payload_header` (import's own conversion of the
+    /// payload, every field, rebuilds the voted block), `committee_evidence`
+    /// (import's committee-evidence link of `parentBeaconBlockRoot`) and
+    /// `block_size` (the block import builds is within
+    /// `hotstuff.maxBlockBytes`, AM2, as the import measures it).
+    pub(crate) fn check_binding(
+        &self,
+        header: &n42_chainspec::profile1::Profile1Header,
+        payload: &ExecutionData,
+    ) -> Result<(), DeferredCheck> {
+        self.check_binding_ids(header, payload)
+            .map_err(|refusal| refusal.map_or_else(DeferredCheck::Retry, |refusal| {
+                DeferredCheck::Refused(refusal.to_string())
+            }))
+    }
+
+    /// [`Self::check_binding`]: `Err(Err(reason))` when it cannot decide.
+    fn check_binding_ids(
+        &self,
+        native: &n42_chainspec::profile1::Profile1Header,
+        payload: &ExecutionData,
+    ) -> Result<(), Result<Refusal, String>> {
+        let header = &native.header;
+        let refuse = |id, message: String| Err(Ok(Refusal::new(id, None, message)));
+        use crate::sinks::WithdrawalSource as _;
+        let number = header.number;
+        let transactions = &payload.payload.as_v1().transactions;
+        let root = alloy_consensus::proofs::ordered_trie_root_with_encoder(
+            transactions,
+            |tx: &alloy_primitives::Bytes, buf| buf.extend_from_slice(tx),
+        );
+        if root != header.transactions_root {
+            return refuse(
+                CheckId::TxRoot,
+                format!(
+                    "block {number}: the payload's transactions root {root}, the header commits {}",
+                    header.transactions_root
+                ),
+            );
+        }
+        // rewards_root, rewards_body: the rewards the block pays (this
+        // node's derivation for the header's coinbase, the builder's own),
+        // against the header's commitment and the payload's withdrawals.
+        let paid = crate::sinks::Gov5WithdrawalSource::from_genesis(
+            self.chain_spec.genesis(),
+            header.beneficiary,
+        )
+        .map_err(|error| {
+            Ok(Refusal::new(CheckId::RewardsRoot, None, format!("no rewards rule: {error}")))
+        })?
+        .withdrawals_for_block(number);
+        let body = payload.payload.withdrawals().map_or(&[][..], Vec::as_slice);
+        n42_consensus_service::deferred_check::check_rewards(
+            number,
+            header.withdrawals_root,
+            &n42_consensus::gov5_withdrawals_to_rewards(body),
+            &n42_consensus::gov5_withdrawals_to_rewards(&paid),
+        )
+        .map_err(Ok)?;
+        // Withdrawals carry an index and a validator index a reward has not:
+        // the payload's are exactly the ones the paid rewards make.
+        if body != paid.as_slice() {
+            return refuse(
+                CheckId::RewardsBody,
+                format!("block {number}: the payload's withdrawals are not the paid rewards'"),
+            );
+        }
+        // payload_header: import's own conversion (`N42EngineValidator::
+        // convert_payload_to_block`: the payload's every field, the
+        // sidecar's parent beacon root and requests, the body's rewards root,
+        // `slotNumber` and the admitted registry root) must rebuild the
+        // voted block. A body that does not decode cannot be rebuilt; stage
+        // 0 refuses it as `tx_decode`.
+        let hash = payload.block_hash();
+        let rebuilt = <crate::engine_validator::N42EngineValidator<ChainSpec> as
+            reth_engine_primitives::PayloadValidator<crate::engine_types::N42EngineTypes>>::convert_payload_to_block(
+            &self.payloads,
+            payload.clone(),
+        );
+        match rebuilt {
+            Ok(block) if block.hash() == hash => {}
+            Ok(block) => {
+                return refuse(
+                    CheckId::PayloadHeader,
+                    format!("block {number}: the payload rebuilds block {}, not {hash}", block.hash()),
+                );
+            }
+            Err(_)
+                if transactions.iter().any(|raw| {
+                    n42_tx_types::N42TxEnvelope::decode_2718_exact(raw.as_ref()).is_err()
+                }) => {}
+            Err(error) => {
+                return refuse(
+                    CheckId::PayloadHeader,
+                    format!("block {number}: the payload does not rebuild block {hash}: {error}"),
+                );
+            }
+        }
+        // committee_evidence: the link import verifies
+        // (`N42Consensus::validate_header_against_parent`), with the same
+        // pool and the parent's header fields import reads.
+        if let Some(link) = &self.committee_link {
+            let expected = link(number, header.parent_hash).map_err(Err)?;
+            if header.parent_beacon_block_root.unwrap_or_default() != expected.unwrap_or_default() {
+                return refuse(
+                    CheckId::CommitteeEvidence,
+                    format!(
+                        "block {number}: parentBeaconBlockRoot {:?}, the parent's link {expected:?}",
+                        header.parent_beacon_block_root
+                    ),
+                );
+            }
+        } else {
+            match self.committee_pool() {
+                Err(error) => return Err(Err(format!("committee pool: {error}"))),
+                Ok(None) => {}
+                Ok(Some(pool)) => {
+                    let parent_number = number.saturating_sub(1);
+                    let parent_receipts_root = if parent_number == 0 {
+                        self.chain_spec.genesis_header().receipts_root
+                    } else {
+                        match n42_consensus::remembered_profile1_header(&header.parent_hash) {
+                            Some(parent) => parent.header.receipts_root,
+                            None => {
+                                return Err(Err(format!(
+                                    "the header of parent {} is not admitted here",
+                                    header.parent_hash
+                                )));
+                            }
+                        }
+                    };
+                    if let Err(error) = pool.verify_parent_link(
+                        number,
+                        header.parent_beacon_block_root,
+                        parent_number,
+                        &header.parent_hash,
+                        &parent_receipts_root,
+                    ) {
+                        return refuse(CheckId::CommitteeEvidence, format!("block {number}: {error}"));
+                    }
+                }
+            }
+        }
+        // block_size: the gov5 wire block `[header, transactions,
+        // verifiers, rewards]` within `hotstuff.maxBlockBytes` (B15), the
+        // measure import applies too (`n42_consensus::profile1_wire`).
+        let limit = self.max_block_bytes.or_else(|| {
+            n42_chainspec::profile1::profile1_config().map(|config| config.max_block_bytes)
+        });
+        if let Some(limit) = limit {
+            let header_length = n42_consensus::gov5_native_header_rlp(&payload.block_hash())
+                .map_or_else(|| native.encode().len(), |raw| raw.len());
+            let length = n42_consensus::profile1_block_wire_length(
+                header_length,
+                transactions,
+                &n42_consensus::gov5_withdrawals_to_rewards(body),
+            );
+            if u64::try_from(length).unwrap_or(u64::MAX) > limit {
+                return refuse(
+                    CheckId::BlockSize,
+                    format!("block {number}: {length} wire bytes, above maxBlockBytes {limit}"),
+                );
+            }
+        }
+        Ok(())
     }
 }

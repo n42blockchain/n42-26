@@ -41,6 +41,15 @@ pub enum Gov5BlockError {
     PayloadHashMismatch,
     #[error("gov5 block fetch hash mismatch: requested {expected}, got {actual}")]
     UnexpectedBlockHash { expected: B256, actual: B256 },
+    /// A Profile-1 body outside the ruled shape `[header, transactions,
+    /// verifiers, rewards]`: `id` is the includability check id
+    /// (`body_verifiers`: a non-empty verifier list; `body_zkproof`: a fifth
+    /// element, an empty one included).
+    #[error("{id}: {reason}")]
+    Profile1Body { id: &'static str, reason: String },
+    /// A transaction of the body is not exactly one EIP-2718 envelope.
+    #[error("tx_decode: transaction {index} does not decode")]
+    TransactionDecode { index: usize },
 }
 
 impl Gov5BlockError {
@@ -58,7 +67,29 @@ impl Gov5BlockError {
             | Self::RewardsRootMismatch
             | Self::PayloadReconstruction(_)
             | Self::PayloadHashMismatch
-            | Self::UnexpectedBlockHash { .. } => false,
+            | Self::UnexpectedBlockHash { .. }
+            | Self::Profile1Body { .. }
+            | Self::TransactionDecode { .. } => false,
+        }
+    }
+
+    /// The includability check id (the draft's) this refusal is, when it is
+    /// one: the header layout (`header_form`), a transaction
+    /// (`tx_decode`), the body's binding to the header (`tx_root`;
+    /// `rewards_root` for the body's rewards against the header's root,
+    /// which the check refines into `rewards_root` / `rewards_body` against
+    /// the rewards the block pays) and the body shape.
+    pub const fn check_id(&self) -> Option<&'static str> {
+        match self {
+            Self::HeaderProfile(_) => Some("header_form"),
+            Self::TransactionDecode { .. } => Some("tx_decode"),
+            Self::TransactionRootMismatch => Some("tx_root"),
+            Self::RewardsRootMismatch => Some("rewards_root"),
+            Self::Profile1Body { id, .. } => Some(id),
+            Self::InvalidRlp
+            | Self::PayloadReconstruction(_)
+            | Self::PayloadHashMismatch
+            | Self::UnexpectedBlockHash { .. } => None,
         }
     }
 }
@@ -852,6 +883,10 @@ pub fn encode_profile1_block_rlp(
     encode_block_wire(&header.encode(), &transactions, rewards)
 }
 
+/// The wire length `hotstuff.maxBlockBytes` bounds (B15): the vote's and
+/// import's one measure, kept in `n42_consensus::profile1_wire`.
+pub use n42_consensus::profile1_block_wire_length;
+
 /// `[header, transactions, verifiers (empty), rewards]` with the header
 /// already encoded.
 fn encode_block_wire(header_rlp: &[u8], transaction_bytes: &[Bytes], rewards: &[Gov5Reward]) -> Vec<u8> {
@@ -986,7 +1021,7 @@ pub fn decode_gov5_block_rlp(encoded: &[u8]) -> Result<Gov5GossipBlock, Gov5Bloc
     let header = native.header;
     validate_gov5_interop_header(&header)
         .map_err(|error| Gov5BlockError::HeaderProfile(error.to_string()))?;
-    decode_gov5_block_body(payload, header_rlp, header, native.mobile_registry_root)
+    decode_gov5_block_body(payload, header_rlp, header, native.mobile_registry_root, false)
 }
 
 /// Decodes a block of a Profile-1 chain: the gov5 wire form of
@@ -1007,7 +1042,7 @@ pub fn decode_profile1_block_rlp(encoded: &[u8]) -> Result<Gov5GossipBlock, Gov5
         header,
         mobile_registry_root,
     } = profile1;
-    decode_gov5_block_body(payload, header_rlp, header, Some(mobile_registry_root))
+    decode_gov5_block_body(payload, header_rlp, header, Some(mobile_registry_root), true)
 }
 
 /// Decodes with the header layout of the chain: Profile 1 when `profile1`.
@@ -1023,11 +1058,13 @@ pub fn decode_block_rlp_for(
 }
 
 /// The body items after the header, checked against the decoded header.
+/// A Profile-1 body has exactly four elements and an empty verifier list.
 fn decode_gov5_block_body(
     mut payload: &[u8],
     header_rlp: &[u8],
     header: Header,
     mobile_registry_root: Option<B256>,
+    profile1: bool,
 ) -> Result<Gov5GossipBlock, Gov5BlockError> {
     let transactions_rlp = take_rlp_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
     let transactions = decode_transactions(transactions_rlp)?;
@@ -1035,9 +1072,27 @@ fn decode_gov5_block_body(
     // Gov5's blockRLP always has verifier and reward lists, followed by an
     // optional ZK proof. Consume their canonical RLP items so trailing bytes or
     // schema-shifted bodies cannot be mistaken for an execution block.
-    take_rlp_list_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
+    let verifiers = take_rlp_list_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
     let rewards_rlp = take_rlp_list_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
     let rewards = decode_rewards(rewards_rlp)?;
+    if profile1 {
+        // Ruled body shape (rs draft r2, stage H): the verifier list is
+        // empty and the fifth slot is absent, an explicit empty encoding
+        // included. Checked before the vote (the gossip decode) and on
+        // import (range sync and served blocks decode here too).
+        if verifiers.len() != 1 {
+            return Err(Gov5BlockError::Profile1Body {
+                id: "body_verifiers",
+                reason: format!("the verifier list is not empty ({} RLP bytes)", verifiers.len()),
+            });
+        }
+        if !payload.is_empty() {
+            return Err(Gov5BlockError::Profile1Body {
+                id: "body_zkproof",
+                reason: format!("a fifth body element of {} bytes", payload.len()),
+            });
+        }
+    }
     if !payload.is_empty() {
         take_rlp_bytes(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
     }
@@ -1110,11 +1165,12 @@ fn decode_transactions(encoded: &[u8]) -> Result<Vec<N42TxEnvelope>, Gov5BlockEr
     let mut transactions = Vec::new();
     while !payload.is_empty() {
         let encoded_tx = take_rlp_bytes(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
+        let index = transactions.len();
         let mut tx_cursor = encoded_tx;
-        let transaction =
-            N42TxEnvelope::decode_2718(&mut tx_cursor).map_err(|_| Gov5BlockError::InvalidRlp)?;
+        let transaction = N42TxEnvelope::decode_2718(&mut tx_cursor)
+            .map_err(|_| Gov5BlockError::TransactionDecode { index })?;
         if !tx_cursor.is_empty() {
-            return Err(Gov5BlockError::InvalidRlp);
+            return Err(Gov5BlockError::TransactionDecode { index });
         }
         transactions.push(transaction);
     }
@@ -2080,5 +2136,81 @@ mod tests {
             bad_hash, expected,
             "a different transaction root yields a different block"
         );
+    }
+
+    /// The ruled Profile-1 body `[header, transactions, verifiers, rewards]`:
+    /// a fifth element (`body_zkproof`, an empty string or list included)
+    /// and a non-empty verifier list (`body_verifiers`) are refused by the
+    /// decode every path runs: the gossip proposal (before the vote), range
+    /// sync and served blocks (import), and the wire decode of either layout.
+    #[test]
+    fn profile1_body_shape_is_four_elements_with_no_verifiers() {
+        let v1: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../n42-chainspec/testdata/profile1/V1/header_profile_v1.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let raw = alloy_primitives::hex::decode(v1["headers"][0]["rlp"].as_str().unwrap()).unwrap();
+        let mut header = Profile1Header::decode(&raw).unwrap();
+        header.header.transactions_root = alloy_consensus::EMPTY_ROOT_HASH;
+        header.header.withdrawals_root = Some(n42_consensus::gov5_native_rewards_root(&[]));
+        let good = encode_profile1_block_rlp(&header, &[], &[]);
+        assert!(decode_profile1_block_rlp(&good).is_ok());
+        assert!(decode_block_rlp_for(&good, true).is_ok());
+        assert!(decode_wire_block_rlp(&good).is_ok());
+        // The body items after the outer list header.
+        let items = {
+            let mut payload = good.as_slice();
+            RlpHeader::decode(&mut payload).unwrap();
+            let mut items = Vec::new();
+            while !payload.is_empty() {
+                items.push(take_rlp_item(&mut payload).unwrap().to_vec());
+            }
+            items
+        };
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[2], [0xc0]);
+        assert_eq!(profile1_block_wire_length(header.encode().len(), &[], &[]), good.len());
+        let rewards = [
+            Gov5Reward { address: Address::repeat_byte(1), amount: U256::from(10u64).pow(U256::from(18)) },
+            Gov5Reward { address: Address::repeat_byte(2), amount: U256::from(1) },
+        ];
+        let txs = [Bytes::from(vec![0x02; 300]), Bytes::from(vec![0xc1, 0x80])];
+        assert_eq!(
+            profile1_block_wire_length(header.encode().len(), &txs, &rewards),
+            encode_block_wire(&header.encode(), &txs, &rewards).len()
+        );
+        let wrap = |items: &[Vec<u8>]| {
+            let payload = items.concat();
+            let mut out = Vec::new();
+            RlpHeader { list: true, payload_length: payload.len() }.encode(&mut out);
+            out.extend_from_slice(&payload);
+            out
+        };
+        let id = |encoded: &[u8]| match decode_profile1_block_rlp(encoded) {
+            Err(Gov5BlockError::Profile1Body { id, .. }) => Some(id),
+            other => panic!("{other:?}"),
+        };
+        for fifth in [vec![0x80], vec![0xc0], vec![0x83, 1, 2, 3], vec![0xc1, 0x01]] {
+            let mut five = items.clone();
+            five.push(fifth.clone());
+            let encoded = wrap(&five);
+            assert_eq!(id(&encoded), Some("body_zkproof"), "fifth {fifth:02x?}");
+            assert!(decode_block_rlp_for(&encoded, true).is_err());
+            assert!(decode_wire_block_rlp(&encoded).is_err());
+        }
+        for verifiers in [vec![0xc1, 0x80], vec![0xc2, 0xc1, 0x01], vec![0xc1, 0xc0]] {
+            let mut listed = items.clone();
+            listed[2] = verifiers.clone();
+            let encoded = wrap(&listed);
+            assert_eq!(id(&encoded), Some("body_verifiers"), "verifiers {verifiers:02x?}");
+            assert!(decode_block_rlp_for(&encoded, true).is_err());
+            assert!(decode_wire_block_rlp(&encoded).is_err());
+        }
+        // gov5's own layout keeps its optional fifth element.
+        assert_eq!(wrap(&items), good);
     }
 }

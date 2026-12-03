@@ -2,13 +2,22 @@
 //! shapes the deferred includability check accepts but execution refuses
 //! (devlog-226 / branch test/includability-soundness).
 //!
-//! For each shape the real `DeferredChecker::check` returns Checked and the
-//! stock import (`BasicBlockExecutor` over `N42EvmConfig`) fails, so the
-//! node never reports `BlockImportedWithParent` (its `new_payload` is not
-//! Valid). The block is then fed to a Profile-1 consensus engine that runs
-//! the check (`set_round1_check_required(true)`): its proposal, the check's
-//! verdict (`BlockChecked`), and no import. No Round-1 vote is cast. A
-//! control block (Checked and imported) does get the vote on the same path.
+//! Under the final includability rule (devlog-228) the real
+//! `DeferredChecker::check` now refuses each shape with a named check id,
+//! and the stock import (`BasicBlockExecutor` over `N42EvmConfig`) fails, so
+//! the node never reports `BlockImportedWithParent`. The block is fed to a
+//! Profile-1 consensus engine that runs the check
+//! (`set_round1_check_required(true)`): its proposal, the check's verdict
+//! (`BlockRefused`), and no import. No Round-1 vote is cast. A control block
+//! (Checked and imported) does get the vote on the same path.
+//!
+//! The backstop itself (a block the check passes but whose import fails
+//! gets no vote) is kept at engine level in
+//! `backstop_checked_but_not_imported_gets_no_vote`: `BlockChecked`
+//! without `BlockImportedWithParent`.
+//!
+//! The proposals commit to their real transaction and rewards roots, so
+//! the binding stage passes and the per-transaction stages decide.
 //!
 //! Real: `DeferredChecker` with the header and parent-result registries it
 //! reads, `N42EvmConfig` / `BasicBlockExecutor`, `ConsensusEngine` with
@@ -22,9 +31,7 @@ use alloy_consensus::{BlockBody, EMPTY_ROOT_HASH, Header, TxEip1559, TxEip7702};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
-use alloy_rpc_types_engine::{
-    ExecutionData, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV1,
-};
+use alloy_rpc_types_engine::ExecutionData;
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, CacheDB, EmptyDB},
@@ -36,7 +43,7 @@ use n42_consensus::{
     ConsensusEngine, ConsensusEvent, EngineOutput, ExecutedFields, LeaderSchedule, ValidatorSet,
     VoteRules,
 };
-use n42_consensus_service::deferred_check::DeferredCheck;
+use n42_consensus_service::deferred_check::{CheckId, DeferredCheck};
 use n42_execution::{N42EvmConfig, N42EvmFactory};
 use n42_node::el::DeferredChecker;
 use n42_primitives::{
@@ -271,18 +278,24 @@ fn set_code(spec: &ChainSpec, auths: Vec<SignedAuthorization>) -> N42TxEnvelope 
     .into()
 }
 
-/// Block 1 on genesis carrying `txs`, for the stock import.
-fn hand_block(chain: &Chain, txs: Vec<N42TxEnvelope>) -> RecoveredBlock<Block> {
-    let senders = txs
-        .iter()
-        .map(|tx| tx.try_recover().expect("sender"))
-        .collect();
+/// The rewards this chain pays at every block (A8): `devBlockReward` to
+/// the coinbase and to the faucet.
+fn rewards(chain: &Chain) -> Vec<alloy_eips::eip4895::Withdrawal> {
     let rewards = [chain.coinbase, chain.config.dev_faucet_address].map(|address| {
         n42_consensus::Gov5Reward {
             address,
             amount: chain.config.dev_block_reward,
         }
     });
+    n42_consensus::gov5_rewards_to_withdrawals(&rewards).expect("gwei")
+}
+
+/// Block 1 on genesis carrying `txs`, for the stock import.
+fn hand_block(chain: &Chain, txs: Vec<N42TxEnvelope>) -> RecoveredBlock<Block> {
+    let senders = txs
+        .iter()
+        .map(|tx| tx.try_recover().expect("sender"))
+        .collect();
     let header = Header {
         number: 1,
         timestamp: chain.spec.genesis.timestamp + 1,
@@ -304,11 +317,7 @@ fn hand_block(chain: &Chain, txs: Vec<N42TxEnvelope>) -> RecoveredBlock<Block> {
             body: BlockBody {
                 transactions: txs,
                 ommers: vec![],
-                withdrawals: Some(
-                    n42_consensus::gov5_rewards_to_withdrawals(&rewards)
-                        .expect("gwei")
-                        .into(),
-                ),
+                withdrawals: Some(rewards(chain).into()),
             },
         },
         senders,
@@ -316,16 +325,29 @@ fn hand_block(chain: &Chain, txs: Vec<N42TxEnvelope>) -> RecoveredBlock<Block> {
 }
 
 /// The proposal of genesis's child carrying `txs`, its header admitted as
-/// the follower's proposal path does. `salt` makes each proposal distinct.
+/// the follower's proposal path does. The header commits to the
+/// transactions and to this chain's rewards (the binding stage passes);
+/// `salt` makes each proposal distinct. The payload is built as the network
+/// layer builds it (`ExecutionData::from_block_unchecked`).
 fn proposal(chain: &Chain, txs: &[N42TxEnvelope], salt: u64) -> ExecutionData {
     let genesis_hash = chain.genesis_header.hash();
     let fields = ExecutedFields::carried_by(&chain.genesis_header.header);
     let timestamp = chain.spec.genesis.timestamp + 1 + salt;
+    let raw: Vec<Bytes> = txs.iter().map(|tx| tx.encoded_2718().into()).collect();
+    let transactions_root =
+        alloy_consensus::proofs::ordered_trie_root_with_encoder(&raw, |tx, buf| {
+            buf.extend_from_slice(tx)
+        });
+    let withdrawals = rewards(chain);
+    let withdrawals_root = n42_consensus::gov5_native_rewards_root(
+        &n42_consensus::gov5_withdrawals_to_rewards(&withdrawals),
+    );
     let header = Profile1Header {
         header: Header {
             parent_hash: genesis_hash,
-            transactions_root: EMPTY_ROOT_HASH,
-            withdrawals_root: Some(EMPTY_ROOT_HASH),
+            beneficiary: chain.coinbase,
+            transactions_root,
+            withdrawals_root: Some(withdrawals_root),
             state_root: fields.state_root,
             receipts_root: fields.receipts_root,
             logs_bloom: fields.logs_bloom,
@@ -339,30 +361,22 @@ fn proposal(chain: &Chain, txs: &[N42TxEnvelope], salt: u64) -> ExecutionData {
             excess_blob_gas: Some(0),
             parent_beacon_block_root: Some(B256::ZERO),
             slot_number: Some(1),
+            ommers_hash: B256::ZERO,
+            extra_data: n42_chainspec::profile1::profile1_extra(1, &[]),
             ..Default::default()
         },
         mobile_registry_root: B256::ZERO,
     };
     let hash = n42_consensus::remember_gov5_native_header(&header.encode());
-    ExecutionData {
-        payload: ExecutionPayload::V1(ExecutionPayloadV1 {
-            parent_hash: genesis_hash,
-            fee_recipient: Address::ZERO,
-            state_root: fields.state_root,
-            receipts_root: fields.receipts_root,
-            logs_bloom: fields.logs_bloom,
-            prev_randao: B256::ZERO,
-            block_number: 1,
-            gas_limit: GAS_LIMIT,
-            gas_used: fields.gas_used,
-            timestamp,
-            extra_data: Bytes::new(),
-            base_fee_per_gas: U256::from(BASE_FEE),
-            block_hash: hash,
-            transactions: txs.iter().map(|tx| tx.encoded_2718().into()).collect(),
-        }),
-        sidecar: ExecutionPayloadSidecar::none(),
-    }
+    let block = alloy_consensus::Block::<N42TxEnvelope> {
+        header: header.header,
+        body: alloy_consensus::BlockBody {
+            transactions: txs.to_vec(),
+            ommers: Vec::new(),
+            withdrawals: Some(withdrawals.into()),
+        },
+    };
+    ExecutionData::from_block_unchecked(hash, &block)
 }
 
 /// The follower's pre-vote verdict on genesis's child carrying `txs`.
@@ -610,16 +624,13 @@ fn engine_votes(
     round1_votes(&mut rx)
 }
 
-/// One unsound shape: the check passes, the import fails, no vote.
-fn assert_no_vote(chain: &Chain, name: &str, txs: &[N42TxEnvelope], salt: u64) {
+/// One unsound shape: the final rule refuses it with `id`, the import
+/// fails, and no Round-1 vote is cast.
+fn assert_no_vote(chain: &Chain, name: &str, txs: &[N42TxEnvelope], salt: u64, id: CheckId) {
     let (check, block) = checked_block(chain, txs, salt);
     let result = import(chain, txs, false);
     report(name, &check, &result);
-    assert_eq!(
-        check,
-        DeferredCheck::Checked,
-        "{name}: the check accepts the block"
-    );
+    assert_eq!(check.check_id(), Some(id), "{name}: {check:?}");
     assert!(result.is_err(), "{name}: the import refuses the block");
     assert_eq!(
         engine_votes(chain, block, &check, &result),
@@ -628,8 +639,36 @@ fn assert_no_vote(chain: &Chain, name: &str, txs: &[N42TxEnvelope], salt: u64) {
     );
 }
 
+/// The backstop (devlog-227), at engine level: a block whose check verdict
+/// is Checked but whose import never reports Valid (no
+/// `BlockImportedWithParent`) gets no Round-1 vote; once the import is
+/// reported, it does.
+#[test]
+fn backstop_checked_but_not_imported_gets_no_vote() {
+    let chain = chain();
+    let block = B256::repeat_byte(0x42);
+    let parent = chain.spec.genesis_hash();
+    let (mut engine, mut rx) = engine_with_proposal(&chain, block);
+    engine
+        .process_event(ConsensusEvent::BlockChecked {
+            block_hash: block,
+            parent_hash: parent,
+        })
+        .expect("checked");
+    assert_eq!(round1_votes(&mut rx), 0, "checked, not imported: no vote");
+    engine
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash: block,
+            parent_hash: parent,
+        })
+        .expect("imported");
+    assert_eq!(round1_votes(&mut rx), 1, "checked and imported: the vote");
+}
+
 /// Control: a block the check passes and the import accepts gets the vote
-/// on the same path (the harness can vote).
+/// on the same path (the harness can vote). Under the final rule a sender's
+/// worst-case cost is bounded by its parent balance, so the control's
+/// senders are funded at genesis (an in-block credit no longer counts).
 #[test]
 fn control_checked_and_imported_votes() {
     let chain = chain();
@@ -646,7 +685,7 @@ fn control_checked_and_imported_votes() {
         ),
         send(
             &chain.spec,
-            FRESH,
+            SPONSOR,
             0,
             RECIPIENT,
             value / U256::from(2),
@@ -689,7 +728,7 @@ fn shape_1a_credit_to_a_fresh_account_at_21000() {
             1_000_000_000,
         ),
     ];
-    assert_no_vote(&chain, "1a", &txs, 200);
+    assert_no_vote(&chain, "1a", &txs, 200, CheckId::Balance);
 }
 
 /// Type-4 payer halting on authorization gas: the payer's gasLimit covers
@@ -717,7 +756,13 @@ fn shape_type4_payer_halts_on_authorization_gas() {
         21_000,
         1_000_000_000,
     );
-    assert_no_vote(&chain, "type-4 payer", &[payer, spend], 210);
+    assert_no_vote(
+        &chain,
+        "type-4 payer",
+        &[payer, spend],
+        210,
+        CheckId::Balance,
+    );
 }
 
 /// Payee delegated in-block to reverting code: the payment reverts, the
@@ -743,7 +788,13 @@ fn shape_payee_delegated_in_block_to_reverting_code() {
             1_000_000_000,
         ),
     ];
-    assert_no_vote(&chain, "delegated payee", &txs, 220);
+    assert_no_vote(
+        &chain,
+        "delegated payee",
+        &txs,
+        220,
+        CheckId::AuthorityIsSender,
+    );
 }
 
 /// 2a: an EIP-7702 authority that is also a sender; the authorization
@@ -766,7 +817,7 @@ fn shape_2a_authority_that_is_also_a_sender() {
             1_000_000_000,
         ),
     ];
-    assert_no_vote(&chain, "2a", &txs, 230);
+    assert_no_vote(&chain, "2a", &txs, 230, CheckId::AuthorityIsSender);
 }
 
 /// Calldata floor: B1 (gasLimit at the check's intrinsic gas, below the
@@ -781,9 +832,12 @@ fn shape_calldata_floor_b1_b2() {
         B1_CHECK_INTRINSIC,
         1_000_000_000,
     );
-    assert_no_vote(&chain, "B1", &[b1], 240);
-    for (salt, gas) in [(241, B2_GAS), (242, 1u64 << 24)] {
+    assert_no_vote(&chain, "B1", &[b1], 240, CheckId::FloorGas);
+    for (salt, gas, id) in [
+        (241, B2_GAS, CheckId::ExecutionGasCap),
+        (242, 1u64 << 24, CheckId::FloorGas),
+    ] {
         let b2 = calldata_tx(&chain.spec, PAYER, B2_LEN, gas, 1_000_000_000);
-        assert_no_vote(&chain, &format!("B2 gas {gas}"), &[b2], salt);
+        assert_no_vote(&chain, &format!("B2 gas {gas}"), &[b2], salt, id);
     }
 }

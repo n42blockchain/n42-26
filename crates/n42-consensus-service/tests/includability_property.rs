@@ -9,7 +9,7 @@
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use n42_consensus_service::deferred_check::{
-    IncludabilityFilter, IntrinsicRules, PlanHeader, PlanTx, SenderState, check_sender_states,
+    BlockTx, CheckId, IncludabilityFilter, PlanHeader, PlanTx, Refusal, SenderState, check_block,
     deferred_tx_plan,
 };
 
@@ -36,6 +36,7 @@ impl Rng {
 
 const SENDERS: usize = 6;
 const BASE_FEE: u64 = 1_000_000_000;
+const CHAIN_ID: u64 = 4242;
 
 fn sender(i: usize) -> Address {
     Address::with_last_byte(0x10 + i as u8)
@@ -121,10 +122,31 @@ fn random_tx(rng: &mut Rng, next_nonce: &mut [u64; SENDERS]) -> PlanTx {
         max_priority_fee_per_gas: tip,
         to,
         value,
-        blob_hashes: 0,
+        tx_type: 2,
+        chain_id: Some(CHAIN_ID),
+        authorities: Vec::new(),
         input,
         access_list: None,
         authorizations: 0,
+    }
+}
+
+/// The block's transactions as the check takes them: all decoded.
+fn block(txs: &[PlanTx]) -> Vec<BlockTx> {
+    txs.iter().cloned().map(Ok).collect()
+}
+
+/// The follower's verdict: `None` when the block passes, the refusal
+/// otherwise.
+fn vote_check(
+    header: PlanHeader,
+    txs: &[PlanTx],
+    read: impl Fn(&Address) -> Result<Option<SenderState>, ()> + Copy,
+) -> Option<Refusal> {
+    match check_block(header, &block(txs), read) {
+        Ok(()) => None,
+        Err(Ok(())) => unreachable!("reads do not fail"),
+        Err(Err(refusal)) => Some(refusal),
     }
 }
 
@@ -133,15 +155,14 @@ fn passes_vote_check(
     txs: &[PlanTx],
     read: impl Fn(&Address) -> Result<Option<SenderState>, ()> + Copy,
 ) -> bool {
-    match deferred_tx_plan(header, IntrinsicRules::ALL, txs) {
-        Ok(plan) => check_sender_states(header.number, &plan, read) == Ok(()),
-        Err(_) => false,
-    }
+    vote_check(header, txs, read).is_none()
 }
 
 #[test]
 fn every_block_the_filter_builds_passes_the_pre_vote_check() {
-    const SEEDS: u64 = 4_000;
+    // 5,000 seeds: without the in-block credit fewer transactions are
+    // included per seed, and the floors below stay as they were.
+    const SEEDS: u64 = 5_000;
     let (mut included_total, mut refused_total, mut gas_refusals) = (0usize, 0usize, 0usize);
     for seed in 0..SEEDS {
         let mut rng = Rng(seed);
@@ -150,12 +171,13 @@ fn every_block_the_filter_builds_passes_the_pre_vote_check() {
             number: 7,
             gas_limit: rng.pick(&[480_000_000, 30_000_000, 100_000]),
             base_fee: Some(BASE_FEE),
+            chain_id: CHAIN_ID,
         };
         let mut next_nonce: [u64; SENDERS] = std::array::from_fn(|i| (seed >> (i * 2)) & 1);
         let pool: Vec<PlanTx> = (0..rng.below(24) + 1)
             .map(|_| random_tx(&mut rng, &mut next_nonce))
             .collect();
-        let mut filter = IncludabilityFilter::new(header, IntrinsicRules::ALL);
+        let mut filter = IncludabilityFilter::new(header);
         let mut included: Vec<PlanTx> = Vec::new();
         for tx in &pool {
             match filter.admit(tx, read) {
@@ -170,17 +192,29 @@ fn every_block_the_filter_builds_passes_the_pre_vote_check() {
                 Err(Ok(())) => unreachable!("reads do not fail"),
                 Err(Err(refusal)) => {
                     refused_total += 1;
-                    if refusal.0.contains("exceeds its gas limit") {
+                    if refusal.id == CheckId::BlockGas {
                         gas_refusals += 1;
                     }
                     // Exact, not only safe: the refused transaction would
-                    // make the block fail the check.
+                    // make the block fail the check, by the same id at the
+                    // same index.
                     let mut with = included.clone();
                     with.push(tx.clone());
-                    assert!(
-                        !passes_vote_check(header, &with, read),
-                        "seed {seed}: the filter refused {tx:?} ({}) but the check accepts it",
-                        refusal.0
+                    let check = vote_check(header, &with, read).unwrap_or_else(|| {
+                        panic!("seed {seed}: the filter refused {tx:?} ({refusal}) but the check accepts it")
+                    });
+                    // The check reports `block_gas` for the block and
+                    // `balance` at the sender's first transaction; every
+                    // other id at the refused transaction itself.
+                    let index = match refusal.id {
+                        CheckId::BlockGas => None,
+                        CheckId::Balance => with.iter().position(|t| t.sender == tx.sender),
+                        _ => refusal.index,
+                    };
+                    assert_eq!(
+                        (check.id, check.index),
+                        (refusal.id, index),
+                        "seed {seed}: filter {refusal}, check {check}"
                     );
                 }
             }
@@ -191,10 +225,12 @@ fn every_block_the_filter_builds_passes_the_pre_vote_check() {
     assert!(included_total > 2_000, "{included_total} included");
     assert!(refused_total > 2_000, "{refused_total} refused");
     assert!(gas_refusals > 200, "{gas_refusals} gas-limit-sum refusals");
+    println!("{included_total} included, {refused_total} refused, {gas_refusals} block_gas");
 }
 
 /// The coordinator's case: three transfers of gasLimit 170M (Σ 510M) on a
-/// 480M block. The filter takes two; the check refuses all three.
+/// 480M block. The filter takes two; the check refuses all three as
+/// `block_gas`.
 #[test]
 fn three_170m_transfers_fit_two_per_block() {
     let read = state(0);
@@ -202,6 +238,7 @@ fn three_170m_transfers_fit_two_per_block() {
         number: 7,
         gas_limit: 480_000_000,
         base_fee: Some(BASE_FEE),
+        chain_id: CHAIN_ID,
     };
     let transfer = |i: usize| PlanTx {
         sender: Ok(sender(i)),
@@ -211,7 +248,9 @@ fn three_170m_transfers_fit_two_per_block() {
         max_priority_fee_per_gas: Some(0),
         to: Some(sender(0)),
         value: U256::from(1u64),
-        blob_hashes: 0,
+        tx_type: 2,
+        chain_id: Some(CHAIN_ID),
+        authorities: Vec::new(),
         input: Bytes::new(),
         access_list: None,
         authorizations: 0,
@@ -228,7 +267,7 @@ fn three_170m_transfers_fit_two_per_block() {
         Ok(account)
     };
     let txs = [transfer(2), transfer(3), transfer(4)];
-    let mut filter = IncludabilityFilter::new(header, IntrinsicRules::ALL);
+    let mut filter = IncludabilityFilter::new(header);
     let mut included = Vec::new();
     for tx in &txs {
         if let Ok(admitted) = filter.admit(tx, read_funded) {
@@ -238,10 +277,11 @@ fn three_170m_transfers_fit_two_per_block() {
     }
     assert_eq!(included.len(), 2);
     assert!(passes_vote_check(header, &included, read_funded));
-    let refusal = deferred_tx_plan(header, IntrinsicRules::ALL, &txs).unwrap_err();
-    assert!(
-        refusal.0.contains("block 7 exceeds its gas limit at tx 2"),
-        "{refusal:?}"
+    let refusal = deferred_tx_plan(header, &block(&txs)).unwrap_err();
+    assert_eq!(
+        (refusal.id, refusal.index),
+        (CheckId::BlockGas, None),
+        "{refusal}"
     );
     // Exactly the block gas limit is includable.
     let full = PlanTx {
@@ -269,7 +309,9 @@ fn plain(from: Address, nonce: u64, to: Address, value: U256) -> PlanTx {
         max_priority_fee_per_gas: Some(0),
         to: Some(to),
         value,
-        blob_hashes: 0,
+        tx_type: 2,
+        chain_id: Some(CHAIN_ID),
+        authorities: Vec::new(),
         input: Bytes::new(),
         access_list: None,
         authorizations: 0,
@@ -281,6 +323,7 @@ fn header480() -> PlanHeader {
         number: 7,
         gas_limit: 480_000_000,
         base_fee: Some(BASE_FEE),
+        chain_id: CHAIN_ID,
     }
 }
 
@@ -302,30 +345,24 @@ fn a_delegated_eoa_sender_is_refused_by_check_and_filter() {
         }))
     };
     let tx = plain(delegated, 0, sender(0), U256::from(1u64));
-    let plan =
-        deferred_tx_plan(header480(), IntrinsicRules::ALL, std::slice::from_ref(&tx)).unwrap();
-    let refusal = check_sender_states(7, &plan, read)
-        .unwrap_err()
-        .unwrap_err();
-    assert!(refusal.0.contains("has code"), "{refusal:?}");
-    let filter = IncludabilityFilter::new(header480(), IntrinsicRules::ALL);
+    let refusal = vote_check(header480(), std::slice::from_ref(&tx), read).unwrap();
+    assert_eq!(
+        (refusal.id, refusal.index),
+        (CheckId::SenderCode, Some(0)),
+        "{refusal}"
+    );
+    let filter = IncludabilityFilter::new(header480());
     let refusal = filter.admit(&tx, read).unwrap_err().unwrap_err();
-    assert!(refusal.0.contains("has code"), "{refusal:?}");
+    assert_eq!(refusal.id, CheckId::SenderCode, "{refusal}");
 }
 
-/// CURRENT BEHAVIOUR, NOT THE RULE: this test pins what the pin and main do
-/// today and will flip when the common includability rule lands. Phase D
-/// section 16 refuses "a recipient spending what it received in the same
-/// block", and a crediting transfer can fail at execution, so the in-block
-/// credit is expected to go (coordinator n42-90, 2026-12-01).
-///
-/// Today: A funds a fresh account B, then B spends, in one block. Value
-/// received before a sender's first transaction counts toward its balance,
-/// in the follower's check (`SenderPlan::credit`) and in the builder's filter
-/// alike (ported from gov5 `deferredTxPlan` `credit`, 84ecf827). Value
-/// received after a sender's first transaction does not count.
+/// No in-block credit: A funds a fresh account B, then B spends, in one
+/// block. The rule checks each sender against its parent balance alone
+/// (draft `balance`), so B, with nothing at the parent, is refused by the
+/// follower's check and by the builder's filter, whatever the order and
+/// however much A sends.
 #[test]
-fn current_behaviour_in_block_credit_funds_a_fresh_sender_to_flip_with_common_rule() {
+fn in_block_credit_does_not_fund_a_fresh_sender() {
     let (a, b) = (Address::with_last_byte(0xa0), Address::with_last_byte(0xb0));
     let fee = U256::from(21_000u64 * BASE_FEE);
     let read = move |who: &Address| -> Result<Option<SenderState>, ()> {
@@ -337,26 +374,32 @@ fn current_behaviour_in_block_credit_funds_a_fresh_sender_to_flip_with_common_ru
     };
     let fund = plain(a, 0, b, fee + U256::from(5u64));
     let spend = plain(b, 0, a, U256::from(5u64));
-    let block = [fund.clone(), spend.clone()];
-    assert!(passes_vote_check(header480(), &block, read));
-    let mut filter = IncludabilityFilter::new(header480(), IntrinsicRules::ALL);
+    // Fund first, spend after: refused, B's balance at tx 1.
+    let refusal = vote_check(header480(), &[fund.clone(), spend.clone()], read).unwrap();
+    assert_eq!(
+        (refusal.id, refusal.index),
+        (CheckId::Balance, Some(1)),
+        "{refusal}"
+    );
+    let mut filter = IncludabilityFilter::new(header480());
     let funded = filter.admit(&fund, read).unwrap();
     filter.commit(funded);
-    assert!(filter.admit(&spend, read).is_ok());
-    // One wei short: refused by both.
-    let short = plain(b, 0, a, U256::from(6u64));
-    assert!(!passes_vote_check(
+    let refusal = filter.admit(&spend, read).unwrap_err().unwrap_err();
+    assert_eq!(refusal.id, CheckId::Balance, "{refusal}");
+    // The funding alone stays includable.
+    assert!(passes_vote_check(
         header480(),
-        &[fund.clone(), short.clone()],
+        std::slice::from_ref(&fund),
         read
     ));
-    assert!(filter.admit(&short, read).is_err());
-    // Spend first, fund after: the parent balance alone (zero) applies.
-    assert!(!passes_vote_check(
-        header480(),
-        &[spend.clone(), fund.clone()],
-        read
-    ));
-    let filter = IncludabilityFilter::new(header480(), IntrinsicRules::ALL);
-    assert!(filter.admit(&spend, read).is_err());
+    // Spend first, fund after: refused the same way, at tx 0.
+    let refusal = vote_check(header480(), &[spend.clone(), fund.clone()], read).unwrap();
+    assert_eq!(
+        (refusal.id, refusal.index),
+        (CheckId::Balance, Some(0)),
+        "{refusal}"
+    );
+    let filter = IncludabilityFilter::new(header480());
+    let refusal = filter.admit(&spend, read).unwrap_err().unwrap_err();
+    assert_eq!(refusal.id, CheckId::Balance, "{refusal}");
 }

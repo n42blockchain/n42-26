@@ -236,7 +236,7 @@ where
     /// on Ethereum: a live Prague header without one fails the inner rule.
     fn normalize_header(&self, header: &Header) -> Result<Header, N42HeaderProfileError> {
         let mut normalized = normalized_gov5_header(header)?;
-        if self.is_profile1_header(header) {
+        if self.is_profile1_chain() {
             // Profile 1 (B10, AM1): the header carries `slotNumber` while
             // reth's Amsterdam hardfork is off on the chain spec, so the inner
             // Ethereum rules would refuse it (`SlotNumberUnexpected`). The
@@ -247,12 +247,38 @@ where
         Ok(normalized)
     }
 
-    /// Whether `header` is a Profile-1 header on a Profile-1 chain: the
-    /// chain's genesis declares `n42Profile` and the header carries the
-    /// `slotNumber` element (no legacy gov5 layout has it).
-    fn is_profile1_header(&self, header: &Header) -> bool {
-        header.slot_number.is_some()
-            && n42_chainspec::profile1::genesis_declares_profile(self.chain_spec.genesis())
+    /// Whether the chain is a Profile-1 chain: its genesis declares
+    /// `n42Profile`. Every Profile-1 rule here keys on the chain, never on
+    /// the header's shape, so a header that omits a Profile-1 element is
+    /// refused ([`Self::check_profile1_slot`]) instead of being read as
+    /// another layout.
+    fn is_profile1_chain(&self) -> bool {
+        n42_chainspec::profile1::genesis_declares_profile(self.chain_spec.genesis())
+    }
+
+    /// Profile 1 (B10, B12): every header carries `slotNumber`, equal to its
+    /// number. The Profile-1 decoders and header gate enforce it on the
+    /// orchestrator's paths; this is the same rule for every reth import
+    /// path (engine block insert, downloaders, file import, p2p fetch).
+    fn check_profile1_slot(&self, header: &Header) -> Result<(), ConsensusError> {
+        if !self.is_profile1_chain() || header.slot_number == Some(header.number) {
+            return Ok(());
+        }
+        Err(ConsensusError::other(std::io::Error::other(format!(
+            "profile 1 (B10): block {} header carries slotNumber {:?}, must carry its number",
+            header.number, header.slot_number
+        ))))
+    }
+
+    /// The Profile-1 rules on a block: [`Self::check_profile1_slot`], then
+    /// [`Self::check_profile1_rewards`].
+    fn check_profile1_block(
+        &self,
+        header: &Header,
+        body: &<N42Block as reth_primitives_traits::Block>::Body,
+    ) -> Result<(), ConsensusError> {
+        self.check_profile1_slot(header)?;
+        self.check_profile1_rewards(header, body)
     }
 
     /// Profile 1 (B6, A8): a block's withdrawals are exactly the rewards this
@@ -267,7 +293,7 @@ where
         header: &Header,
         body: &<N42Block as reth_primitives_traits::Block>::Body,
     ) -> Result<(), ConsensusError> {
-        if !self.is_profile1_header(header) {
+        if !self.is_profile1_chain() {
             return Ok(());
         }
         crate::gov5_rewards::check_profile1_reward_withdrawals(
@@ -375,8 +401,7 @@ where
         receipt_root_bloom: Option<reth_consensus::ReceiptRootBloom>,
         block_access_list_hash: Option<B256>,
     ) -> Result<(), ConsensusError> {
-        if self.header_profile == N42HeaderProfile::Gov5H2 && self.is_profile1_header(block.header())
-        {
+        if self.header_profile == N42HeaderProfile::Gov5H2 && self.is_profile1_chain() {
             // Profile 1 (A10/AM25): header N carries N−1's result, so N's own
             // receipts root, bloom, gas and requests hash are not in N's
             // header. They are compared with what N's child carries: the
@@ -479,7 +504,7 @@ where
         body: &<N42Block as reth_primitives_traits::Block>::Body,
         header: &SealedHeader<Header>,
     ) -> Result<(), ConsensusError> {
-        self.check_profile1_rewards(header.header(), body)?;
+        self.check_profile1_block(header.header(), body)?;
         if self.header_profile == N42HeaderProfile::Gov5H2 {
             let mut normalized = self
                 .normalize_header(header.header())
@@ -526,7 +551,7 @@ where
                 .map_err(|reason| ConsensusError::other(std::io::Error::other(reason)))?;
             }
         }
-        self.check_profile1_rewards(block.header(), block.body())?;
+        self.check_profile1_block(block.header(), block.body())?;
         if self.header_profile != N42HeaderProfile::Gov5H2 {
             return self
                 .inner
@@ -545,18 +570,22 @@ where
         // neither is checked on a copy without its transactions.
         //
         // AM2: on Profile 1 `hotstuff.maxBlockBytes` is the only size bound;
-        // the inner 8 MiB check never sees the transactions.
+        // the inner 8 MiB check never sees the transactions. B15 measures the
+        // block's gov5 wire encoding, as the vote does
+        // (`profile1_block_wire_length_of`), never reth's normalised block.
         let profile1_max_block_bytes =
             n42_chainspec::profile1::profile1_config().map(|config| config.max_block_bytes);
         if let Some(max) = profile1_max_block_bytes
             && let Some(limit) =
                 n42_chainspec::profile1::block_rlp_size_limit(Some(max), true, usize::MAX)
-            && block.rlp_length() > limit
         {
-            return Err(ConsensusError::BlockTooLarge {
-                rlp_length: block.rlp_length(),
-                max_rlp_length: limit,
-            });
+            let wire_length = crate::profile1_wire::profile1_sealed_block_wire_length(block);
+            if wire_length > limit {
+                return Err(ConsensusError::BlockTooLarge {
+                    rlp_length: wire_length,
+                    max_rlp_length: limit,
+                });
+            }
         }
         let needs_transactions = (profile1_max_block_bytes.is_none()
             && self
@@ -596,6 +625,7 @@ where
     C: EthChainSpec<Header = Header> + EthereumHardforks + Debug + Send + Sync,
 {
     fn validate_header(&self, header: &SealedHeader<Header>) -> Result<(), ConsensusError> {
+        self.check_profile1_slot(header.header())?;
         if self.header_profile == N42HeaderProfile::Gov5H2 {
             let normalized = self
                 .normalize_header(header.header())
@@ -612,6 +642,7 @@ where
         header: &SealedHeader<Header>,
         parent: &SealedHeader<Header>,
     ) -> Result<(), ConsensusError> {
+        self.check_profile1_slot(header.header())?;
         if self.header_profile == N42HeaderProfile::Gov5H2 {
             if parent.hash() != header.parent_hash {
                 return Err(ConsensusError::ParentHashMismatch(
@@ -654,7 +685,7 @@ where
                     ConsensusError::other(error)
                 })?;
             }
-            let profile1 = self.is_profile1_header(header.header());
+            let profile1 = self.is_profile1_chain();
             let mut header = self
                 .normalize_header(header.header())
                 .map_err(ConsensusError::other)?;
@@ -1326,7 +1357,8 @@ mod tests {
                 beneficiary: coinbase,
                 ..Default::default()
             };
-            assert!(consensus.is_profile1_header(&header), "{name}");
+            assert!(consensus.is_profile1_chain(), "{name}");
+            consensus.check_profile1_slot(&header).unwrap();
 
             // Derivation: the list, each item's RLP, the flat root.
             let derived =

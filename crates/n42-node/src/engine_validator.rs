@@ -81,6 +81,14 @@ where
         let expected_hash = payload.block_hash();
         let original_extra = payload.payload.as_v1().extra_data.clone();
         let replay_v2_shape = original_extra.as_ref() == [0_u8; 32];
+        // Profile 1 (B10-B12): on a Profile-1 chain the 24-element header is
+        // the only header; no gov5 H2 or replay-v2 shape is tried.
+        let profile1 = n42_chainspec::profile1::genesis_declares_profile(
+            reth_chainspec::EthChainSpec::genesis(self.payload.chain_spec().as_ref()),
+        );
+        if profile1 && replay_v2_shape {
+            return Err(not_profile1_shape(expected_hash));
+        }
         if !replay_v2_shape {
             validate_gov5_header_extra(&original_extra).map_err(NewPayloadError::other)?;
         }
@@ -156,8 +164,31 @@ where
         let standard = standard?;
         drop(standard_timer);
         let _native_timer = PayloadConversionTimer::new("native_header_bind");
+        if profile1 {
+            let mut block = standard.into_block();
+            block.header.extra_data = original_extra;
+            let header = bind_profile1_header(&block, expected_hash)
+                .ok_or_else(|| not_profile1_shape(expected_hash))?;
+            return Ok(SealedBlock::new_unchecked(
+                N42Block {
+                    header,
+                    body: block.body,
+                },
+                expected_hash,
+            ));
+        }
         bind_gov5_h2_header(standard.into_block(), original_extra, expected_hash)
     }
+}
+
+/// The refusal of a payload on a Profile-1 chain whose hash is not that of a
+/// Profile-1 header: the gov5 H2 shapes (current, legacy difficulty,
+/// remembered native) and replay-v2 are not headers of such a chain.
+fn not_profile1_shape(expected_hash: B256) -> NewPayloadError {
+    NewPayloadError::other(std::io::Error::other(format!(
+        "profile 1 (B10-B12): payload {expected_hash} does not bind to a Profile-1 header; \
+         gov5 H2 and replay-v2 header shapes are not accepted on a Profile-1 chain"
+    )))
 }
 
 /// Gives a block rebuilt from a payload the gov5 H2 header `expected_hash`
