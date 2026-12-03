@@ -3,6 +3,7 @@ mod cp1_anchor;
 #[cfg(all(feature = "jemalloc-prof", unix))]
 mod heap_profile;
 mod keystore;
+mod p1_cli_intake;
 #[cfg(feature = "pprof")]
 mod pprof_capture;
 mod secret_file;
@@ -2134,6 +2135,15 @@ fn main() {
         && let Some(chain) = cli.command.chain_spec()
         && let Err(error) = refuse_pre_am39_profile1_start(&chain.genesis)
             .and_then(|()| refuse_profile1_env_for(&chain.genesis))
+    {
+        eprintln!("Error: {error:?}");
+        std::process::exit(1);
+    }
+    // Profile 1: the commands that import blocks or state with reth's
+    // Ethereum components, outside the header gate, are refused.
+    if let Some(chain) = cli.command.chain_spec()
+        && let Err(error) =
+            p1_cli_intake::refuse_profile1_ungated_intake(&cli.command, &chain.genesis)
     {
         eprintln!("Error: {error:?}");
         std::process::exit(1);

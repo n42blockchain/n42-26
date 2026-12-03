@@ -217,6 +217,29 @@ fn genesis(file: &Value, vector: &Value) -> Value {
     genesis
 }
 
+/// The reth header gate without B2: the vectors carry a zero seal (the
+/// orchestrator gate, `gate_verdict`, is run the same way).
+#[derive(Debug)]
+struct UnsealedGate(Arc<dyn n42_consensus::Profile1HeaderCheck>);
+
+impl n42_consensus::Profile1HeaderCheck for UnsealedGate {
+    fn check_header_against_parent(
+        &self,
+        header: &Header,
+        hash: B256,
+        parent: &Header,
+        parent_hash: B256,
+    ) -> Result<(), String> {
+        match self
+            .0
+            .check_header_against_parent(header, hash, parent, parent_hash)
+        {
+            Err(refusal) if refusal.contains("(B2)") => Ok(()),
+            verdict => verdict,
+        }
+    }
+}
+
 /// The import verdict on one vector: `Ok(())` when the block imports.
 fn import(file: &Value, vector: &Value) -> Result<(), String> {
     let (spec, config, genesis_header) =
@@ -321,6 +344,14 @@ fn import(file: &Value, vector: &Value) -> Result<(), String> {
     }
     let payload = n42_consensus_service::replay_import::build_gov5_gossip_execution_data(&decoded)
         .map_err(|error| format!("payload: {error}"))?;
+    // The reth header gate on the same terms as `gate_verdict`: the vector's
+    // proposer is the validator set (B3), and the zero seal is let through
+    // by `UnsealedGate` (B2).
+    let mut gate_config = config.clone();
+    gate_config.validators = vec![n42_chainspec::profile1::Profile1Validator {
+        address: decoded.header.beneficiary,
+        bls_key: config.validators[0].bls_key.clone(),
+    }];
 
     tokio::task::block_in_place(|| -> Result<(), String> {
         let runtime = reth_tasks::Runtime::test();
@@ -360,7 +391,14 @@ fn import(file: &Value, vector: &Value) -> Result<(), String> {
             provider.clone(),
             Arc::new({
                 let consensus = n42_consensus::N42Consensus::new(spec.clone())
-                    .with_header_profile(N42HeaderProfile::Gov5H2);
+                    .with_header_profile(N42HeaderProfile::Gov5H2)
+                    .with_profile1_header_gate(Arc::new(UnsealedGate(Arc::new(
+                        n42_consensus_service::profile1_reth_gate::Profile1ConsensusGate::new(
+                            &gate_config,
+                            &genesis_header,
+                        )
+                        .expect("gate"),
+                    ))));
                 // `P1_IMPORT_POOL`: the committee pool the node attaches
                 // (components.rs `build_consensus`), from the genesis.
                 if std::env::var("P1_IMPORT_POOL").is_ok() {

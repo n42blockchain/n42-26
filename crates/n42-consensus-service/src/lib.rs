@@ -28,6 +28,7 @@ pub mod observer;
 pub mod orchestrator;
 pub mod persistence;
 pub mod profile1_header;
+pub mod profile1_reth_gate;
 pub mod range_catchup;
 pub mod replay_import;
 pub mod sinks;

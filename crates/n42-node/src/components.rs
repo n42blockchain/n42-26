@@ -147,9 +147,29 @@ where
         if let Some(pool) = committee_pool {
             consensus = consensus.with_committee_pool(pool);
         }
+        if let Some(gate) = profile1_header_gate(ctx.chain_spec().genesis())? {
+            info!(
+                target: "n42::profile1",
+                "profile 1 header gate installed on reth's consensus hooks (newPayload, engine downloads, devp2p sync)"
+            );
+            consensus = consensus.with_profile1_header_gate(gate);
+        }
 
         Ok(Arc::new(consensus))
     }
+}
+
+/// The Profile-1 header gate reth's consensus hooks run
+/// ([`n42_consensus::Profile1HeaderCheck`]) for `genesis`: `Some` on a
+/// Profile-1 chain, `None` on any other. A Profile-1 genesis whose gate
+/// cannot be built is an error: such a node must not start without it.
+pub fn profile1_header_gate(
+    genesis: &alloy_genesis::Genesis,
+) -> eyre::Result<Option<Arc<dyn n42_consensus::Profile1HeaderCheck>>> {
+    let gate =
+        n42_consensus_service::profile1_reth_gate::Profile1ConsensusGate::from_genesis(genesis)
+            .map_err(|error| eyre::eyre!("profile 1 header gate: {error}"))?;
+    Ok(gate.map(|gate| Arc::new(gate) as Arc<dyn n42_consensus::Profile1HeaderCheck>))
 }
 
 #[cfg(test)]

@@ -186,6 +186,28 @@ fn normalize_gov5_rewards(
 
 pub type ValidatorSetResolver = Arc<dyn Fn(u64) -> Option<Arc<ValidatorSet>> + Send + Sync>;
 
+/// The Profile-1 header gate (`validate_profile1_header`: B1-B4, B8-B10,
+/// B13, B14, A23) as reth's consensus hooks run it. It lives with the
+/// orchestrator's import gate in `n42-consensus-service`, above this crate,
+/// and is handed in through [`N42Consensus::with_profile1_header_gate`].
+///
+/// reth calls [`HeaderValidator::validate_header_against_parent`] on every
+/// path that brings in a block: newPayload and blocks the engine downloads
+/// after a forkchoice update (`spawn_convert_and_validate`), the devp2p
+/// header downloaders of pipeline / backfill sync and the file client. So
+/// one check there covers every reth intake path.
+pub trait Profile1HeaderCheck: Send + Sync + Debug {
+    /// Checks `header`, sealed by reth under `hash`, against its parent
+    /// `parent`, sealed under `parent_hash`. The error is the refusal text.
+    fn check_header_against_parent(
+        &self,
+        header: &Header,
+        hash: B256,
+        parent: &Header,
+        parent_hash: B256,
+    ) -> Result<(), String>;
+}
+
 /// N42 consensus adapter that integrates with the reth node builder.
 ///
 /// Wraps `EthBeaconConsensus` for standard Ethereum validation (gas limits,
@@ -212,6 +234,9 @@ pub struct N42Consensus<C = ChainSpec> {
     committee_pool: Option<Arc<SimulatedCommitteePool>>,
     /// The fork schedule, for the Prague fill-in of gov5 headers.
     chain_spec: Arc<C>,
+    /// The Profile-1 header gate; required on a Profile-1 chain, where a
+    /// header is refused while none is installed.
+    profile1_header_gate: Option<Arc<dyn Profile1HeaderCheck>>,
 }
 
 impl<C> std::fmt::Debug for N42Consensus<C> {
@@ -224,6 +249,10 @@ impl<C> std::fmt::Debug for N42Consensus<C> {
             )
             .field("header_profile", &self.header_profile)
             .field("has_committee_pool", &self.committee_pool.is_some())
+            .field(
+                "has_profile1_header_gate",
+                &self.profile1_header_gate.is_some(),
+            )
             .finish()
     }
 }
@@ -268,6 +297,40 @@ where
             "profile 1 (B10): block {} header carries slotNumber {:?}, must carry its number",
             header.number, header.slot_number
         ))))
+    }
+
+    /// Profile 1: the header gate ([`Profile1HeaderCheck`]) on `header`
+    /// against `parent`, the same `validate_profile1_header` the
+    /// orchestrator's import gate runs. A Profile-1 chain without an
+    /// installed gate refuses every header: a consensus built without it
+    /// must not import unchecked blocks. Other chains are not checked.
+    fn check_profile1_header(
+        &self,
+        header: &SealedHeader<Header>,
+        parent: &SealedHeader<Header>,
+    ) -> Result<(), ConsensusError> {
+        if !self.is_profile1_chain() {
+            return Ok(());
+        }
+        let refusal = match &self.profile1_header_gate {
+            Some(gate) => gate
+                .check_header_against_parent(
+                    header.header(),
+                    header.hash(),
+                    parent.header(),
+                    parent.hash(),
+                )
+                .err(),
+            None => Some("no Profile-1 header gate is installed".to_owned()),
+        };
+        match refusal {
+            None => Ok(()),
+            Some(reason) => Err(ConsensusError::other(std::io::Error::other(format!(
+                "profile 1 header gate: block {} {}: {reason}",
+                header.number,
+                header.hash()
+            )))),
+        }
     }
 
     /// The Profile-1 rules on a block: [`Self::check_profile1_slot`], then
@@ -319,6 +382,7 @@ where
             validator_set_resolver: None,
             header_profile: N42HeaderProfile::Ethereum,
             committee_pool: None,
+            profile1_header_gate: None,
         }
     }
 
@@ -352,6 +416,7 @@ where
             validator_set_resolver,
             header_profile: N42HeaderProfile::Ethereum,
             committee_pool: None,
+            profile1_header_gate: None,
         }
     }
 
@@ -366,6 +431,13 @@ where
     /// profile. Inert under the Ethereum profile.
     pub fn with_committee_pool(mut self, pool: Arc<SimulatedCommitteePool>) -> Self {
         self.committee_pool = Some(pool);
+        self
+    }
+
+    /// Installs the Profile-1 header gate ([`Profile1HeaderCheck`]). Inert
+    /// on a chain that is not a Profile-1 chain.
+    pub fn with_profile1_header_gate(mut self, gate: Arc<dyn Profile1HeaderCheck>) -> Self {
+        self.profile1_header_gate = Some(gate);
         self
     }
 
@@ -643,6 +715,7 @@ where
         parent: &SealedHeader<Header>,
     ) -> Result<(), ConsensusError> {
         self.check_profile1_slot(header.header())?;
+        self.check_profile1_header(header, parent)?;
         if self.header_profile == N42HeaderProfile::Gov5H2 {
             if parent.hash() != header.parent_hash {
                 return Err(ConsensusError::ParentHashMismatch(
@@ -1489,5 +1562,100 @@ mod tests {
             withdrawals: None,
         };
         consensus.check_profile1_rewards(&header, &body).unwrap();
+    }
+
+    /// A gate that refuses every header, to see where it is consulted.
+    #[derive(Debug)]
+    struct RefusingGate;
+
+    impl Profile1HeaderCheck for RefusingGate {
+        fn check_header_against_parent(
+            &self,
+            _: &Header,
+            _: B256,
+            _: &Header,
+            _: B256,
+        ) -> Result<(), String> {
+            Err("refused by the test gate".to_owned())
+        }
+    }
+
+    /// The Profile-1 header gate runs in `validate_header_against_parent`
+    /// on a Profile-1 chain only: there a consensus without a gate refuses
+    /// every header, and an installed gate's verdict is the hook's. On any
+    /// other chain an installed gate is never consulted.
+    #[test]
+    fn profile1_header_gate_runs_on_profile1_chains_only() {
+        let genesis: serde_json::Value = serde_json::from_str(include_str!(
+            "../../n42-chainspec/testdata/profile1/V1/genesis_8s.json"
+        ))
+        .unwrap();
+        let (spec, _, genesis_header) =
+            n42_chainspec::profile1::profile1_chain_spec(&genesis).unwrap();
+        let spec = Arc::new(spec);
+        let parent = SealedHeader::new(genesis_header.header.clone(), genesis_header.hash());
+        let child = SealedHeader::seal_slow(Header {
+            number: 1,
+            slot_number: Some(1),
+            parent_hash: parent.hash(),
+            ..genesis_header.header.clone()
+        });
+        let ungated = N42Consensus::new(spec.clone()).with_header_profile(N42HeaderProfile::Gov5H2);
+        let refused = ungated
+            .validate_header_against_parent(&child, &parent)
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("no Profile-1 header gate is installed"),
+            "{refused}"
+        );
+        let gated = ungated.with_profile1_header_gate(Arc::new(RefusingGate));
+        let refused = gated
+            .validate_header_against_parent(&child, &parent)
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("refused by the test gate"),
+            "{refused}"
+        );
+
+        // Not a Profile-1 chain: the same verdict with or without a gate.
+        let replay_header = |number, parent_hash, timestamp| Header {
+            parent_hash,
+            ommers_hash: EMPTY_OMMER_ROOT_HASH,
+            difficulty: U256::ZERO,
+            number,
+            gas_limit: 30_000_000,
+            timestamp,
+            extra_data: Bytes::from(vec![0_u8; 32]),
+            base_fee_per_gas: Some(0),
+            withdrawals_root: Some(keccak256([])),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            requests_hash: Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH),
+            ..Default::default()
+        };
+        let parent = SealedHeader::seal_slow(replay_header(1, B256::repeat_byte(0x11), 4));
+        let child = SealedHeader::seal_slow(replay_header(2, parent.hash(), 8));
+        for profile in [N42HeaderProfile::Ethereum, N42HeaderProfile::Gov5H2] {
+            let plain = N42Consensus::new(Arc::new(ChainSpec::<Header>::default()))
+                .with_header_profile(profile);
+            let gated = plain
+                .clone()
+                .with_profile1_header_gate(Arc::new(RefusingGate));
+            assert!(!gated.is_profile1_chain());
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    gated.validate_header_against_parent(&child, &parent)
+                ),
+                format!(
+                    "{:?}",
+                    plain.validate_header_against_parent(&child, &parent)
+                ),
+                "{profile:?}"
+            );
+        }
     }
 }

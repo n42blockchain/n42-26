@@ -323,7 +323,12 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
             provider.clone(),
             Arc::new(
                 n42_consensus::N42Consensus::new(spec.clone())
-                    .with_header_profile(N42HeaderProfile::Gov5H2),
+                    .with_header_profile(N42HeaderProfile::Gov5H2)
+                    .with_profile1_header_gate(
+                        n42_node::profile1_header_gate(&spec.genesis)
+                            .expect("gate")
+                            .expect("a Profile-1 genesis"),
+                    ),
             ),
             evm.clone(),
             N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2),
@@ -608,7 +613,12 @@ async fn profile1_block_import_refuses_withdrawals_that_are_not_the_rewards() ->
             provider.clone(),
             Arc::new(
                 n42_consensus::N42Consensus::new(spec.clone())
-                    .with_header_profile(N42HeaderProfile::Gov5H2),
+                    .with_header_profile(N42HeaderProfile::Gov5H2)
+                    .with_profile1_header_gate(
+                        n42_node::profile1_header_gate(&spec.genesis)
+                            .expect("gate")
+                            .expect("a Profile-1 genesis"),
+                    ),
             ),
             evm.clone(),
             N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2),
@@ -679,6 +689,215 @@ async fn profile1_block_import_refuses_withdrawals_that_are_not_the_rewards() ->
     Ok(())
 }
 
+/// The Profile-1 header gate on reth's own intake paths (devlog-232): a
+/// block that binds to its Profile-1 hash and executes, but whose header
+/// fails `validate_profile1_header` (here B2: sealed by a validator that does
+/// not lead its view), is refused by
+/// - newPayload (`BlockOrPayload::Payload`, the authenticated Engine API),
+/// - a block the engine downloads after a forkchoice update to an unknown
+///   head (`BlockOrPayload::Block` under its Profile-1 hash),
+/// - the hook the devp2p header downloaders and the file client call
+///   (`validate_header_against_parent`),
+///
+/// while the valid block passes each of them. The valid block in the shape
+/// devp2p and the file client hand reth (sealed under its Ethereum header
+/// hash) is no Profile-1 block and is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile1_header_gate_runs_on_every_reth_intake_path() -> eyre::Result<()> {
+    use reth_consensus::HeaderValidator;
+
+    let (spec, config, genesis_header) =
+        n42_chainspec::profile1::profile1_chain_spec(&genesis()).expect("Profile-1 genesis");
+    let spec = Arc::new(spec);
+    let genesis_hash = genesis_header.hash();
+    n42_consensus::remember_gov5_native_header(&genesis_header.encode());
+    n42_consensus::remember_executed_fields(
+        genesis_hash,
+        n42_consensus::ExecutedFields::carried_by(&genesis_header.header),
+    )?;
+    let keys = validator_keys();
+    // Every leader's key replaced by the next validator's.
+    let mut wrong_keys = validator_keys();
+    wrong_keys.rotate_left(1);
+    let factory = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+    assert_eq!(reth_db_common::init::init_genesis(&factory)?, genesis_hash);
+    let overlay = factory.overlay_manager().clone();
+    let provider = BlockchainProvider::new(factory.clone())?;
+    let genesis_tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+    let genesis_root = B256::from(genesis_tree.root());
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(Gov5QmdbStateRootStore::persistent(
+        genesis_hash,
+        genesis_root,
+        genesis_tree.snapshot(),
+        100,
+        directory.path().join("state.bin"),
+    )?);
+    let evm = N42EvmConfig::new(spec.clone());
+    let genesis_sealed: SealedHeader<Header> = spec.sealed_genesis_header();
+    let consensus = Arc::new(
+        n42_consensus::N42Consensus::new(spec.clone())
+            .with_header_profile(N42HeaderProfile::Gov5H2)
+            .with_profile1_header_gate(
+                n42_node::profile1_header_gate(&spec.genesis)?.expect("a Profile-1 genesis"),
+            ),
+    );
+
+    tokio::task::block_in_place(|| -> eyre::Result<()> {
+        let tree_config = TreeConfig::default();
+        let mut state = EngineApiTreeState::new(
+            10,
+            10,
+            tree_config.invalid_header_hit_eviction_threshold(),
+            genesis_sealed.num_hash(),
+            reth_engine_tree::engine::EngineApiKind::Ethereum,
+            overlay.clone(),
+        );
+        let canonical = provider.canonical_in_memory_state();
+        let mut engine = BasicEngineValidator::new(
+            provider.clone(),
+            consensus.clone(),
+            evm.clone(),
+            N42EngineValidator::new(spec.clone(), N42HeaderProfile::Gov5H2),
+            tree_config,
+            Box::new(reth_engine_primitives::NoopInvalidBlockHook::default()),
+            overlay.clone(),
+            reth_tasks::Runtime::test(),
+        )
+        .with_state_root_strategy(Arc::new(
+            n42_node::qmdb_state_root::Gov5QmdbStateRootStrategy::new(store.clone())
+                .with_chain_spec(spec.clone()),
+        ));
+        let block_of = |produced: &Produced, hash: Option<B256>| -> eyre::Result<_> {
+            let block = Block {
+                header: produced.header.header.clone(),
+                body: BlockBody {
+                    transactions: produced.transactions.clone(),
+                    ommers: Vec::new(),
+                    withdrawals: Some(Withdrawals::new(
+                        n42_consensus::gov5_rewards_to_withdrawals(&produced.rewards)?,
+                    )),
+                },
+            };
+            Ok(match hash {
+                Some(hash) => reth_primitives_traits::SealedBlock::new_unchecked(block, hash),
+                None => reth_primitives_traits::Block::seal_slow(block),
+            })
+        };
+        let mut failures = Vec::new();
+        let gate_refusal = |verdict: String, path: &str, rule: &str, failures: &mut Vec<String>| {
+            if !(verdict.contains("profile 1 header gate") && verdict.contains(rule)) {
+                failures.push(format!(
+                    "{path}: not refused by the gate ({rule}): {verdict}"
+                ));
+            }
+        };
+
+        // Each block is built on genesis from a fresh QMDB tree.
+        let produce_with = |keys: &[BlsSecretKey]| {
+            let mut tree = n42_node::qmdb_state::gov5_qmdb_genesis_tree(&spec.genesis)?;
+            produce(
+                &spec,
+                &config,
+                &evm,
+                &mut tree,
+                provider.state_by_block_hash(genesis_hash)?,
+                &genesis_header,
+                1,
+                v3_transactions("plain-transfer"),
+                keys,
+                |_| {},
+            )
+        };
+        let bad = produce_with(&wrong_keys)?;
+        let good = produce_with(&keys)?;
+        assert_ne!(bad.header.hash(), good.header.hash());
+
+        // devp2p / file client: the hook their header validation calls.
+        let bad_sealed = SealedHeader::new(bad.header.header.clone(), bad.header.hash());
+        gate_refusal(
+            format!(
+                "{:?}",
+                consensus.validate_header_against_parent(&bad_sealed, &genesis_sealed)
+            ),
+            "validate_header_against_parent",
+            "(B2)",
+            &mut failures,
+        );
+        let good_sealed = SealedHeader::new(good.header.header.clone(), good.header.hash());
+        if let Err(error) = consensus.validate_header_against_parent(&good_sealed, &genesis_sealed)
+        {
+            failures.push(format!(
+                "validate_header_against_parent: valid block refused: {error}"
+            ));
+        }
+        let ethereum_sealed = SealedHeader::seal_slow(good.header.header.clone());
+        assert_ne!(ethereum_sealed.hash(), good.header.hash());
+        gate_refusal(
+            format!(
+                "{:?}",
+                consensus.validate_header_against_parent(&ethereum_sealed, &genesis_sealed)
+            ),
+            "validate_header_against_parent, Ethereum hash",
+            "not held under its Profile-1 header hash",
+            &mut failures,
+        );
+
+        // A block the engine downloads (forkchoice update to an unknown head).
+        let verdict = engine.validate_block_with_state::<N42EngineTypes>(
+            BlockOrPayload::Block(reth_primitives_traits::SealedBlockWith::new(
+                block_of(&bad, Some(bad.header.hash()))?,
+                None,
+            )),
+            TreeCtx::new(&mut state, &canonical),
+        );
+        gate_refusal(
+            format!("{:?}", verdict.err()),
+            "engine block",
+            "(B2)",
+            &mut failures,
+        );
+        let verdict = engine.validate_block_with_state::<N42EngineTypes>(
+            BlockOrPayload::Block(reth_primitives_traits::SealedBlockWith::new(
+                block_of(&good, None)?,
+                None,
+            )),
+            TreeCtx::new(&mut state, &canonical),
+        );
+        gate_refusal(
+            format!("{:?}", verdict.err()),
+            "engine block, Ethereum hash",
+            "not held under its Profile-1 header hash",
+            &mut failures,
+        );
+
+        // newPayload.
+        let verdict = engine.validate_block_with_state::<N42EngineTypes>(
+            BlockOrPayload::Payload(bad.payload.clone()),
+            TreeCtx::new(&mut state, &canonical),
+        );
+        gate_refusal(
+            format!("{:?}", verdict.err()),
+            "newPayload",
+            "(B2)",
+            &mut failures,
+        );
+        match engine.validate_block_with_state::<N42EngineTypes>(
+            BlockOrPayload::Payload(good.payload.clone()),
+            TreeCtx::new(&mut state, &canonical),
+        ) {
+            Ok(checked) => assert_eq!(
+                checked.executed_block.recovered_block().hash(),
+                good.header.hash()
+            ),
+            Err(error) => failures.push(format!("newPayload: valid block refused: {error:?}")),
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// B10 on block import: on a Profile-1 chain every header carries
 /// `slotNumber`. A block that is otherwise valid but omits it - the leader
 /// writes the block's own result, as a plain gov5 H2 header does, so
@@ -718,7 +937,12 @@ async fn profile1_block_import_refuses_headers_without_slot_number() -> eyre::Re
     let genesis_sealed: SealedHeader<Header> = spec.sealed_genesis_header();
     let consensus = Arc::new(
         n42_consensus::N42Consensus::new(spec.clone())
-            .with_header_profile(N42HeaderProfile::Gov5H2),
+            .with_header_profile(N42HeaderProfile::Gov5H2)
+            .with_profile1_header_gate(
+                n42_node::profile1_header_gate(&spec.genesis)
+                    .expect("gate")
+                    .expect("a Profile-1 genesis"),
+            ),
     );
 
     type Tamper = fn(&mut Vec<Withdrawal>);

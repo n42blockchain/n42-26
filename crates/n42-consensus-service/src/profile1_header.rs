@@ -476,15 +476,34 @@ pub fn validate_profile1_header(
     rules: &Profile1HeaderRules<'_>,
     is_ancestor: impl Fn(B256) -> bool,
 ) -> Result<Profile1HeaderView, Profile1HeaderInvalid> {
+    let parent_view = profile1_header_view(parent)?;
+    validate_profile1_header_on_link(
+        header,
+        &Profile1ParentLink::of(parent),
+        parent_view,
+        rules,
+        is_ancestor,
+    )
+}
+
+/// [`validate_profile1_header`] against the parent's link fields and view
+/// instead of its full header: for a caller that holds the parent under its
+/// authenticated hash but not its 24-element encoding (reth's stored header
+/// lacks `mobileRegistryRoot`).
+pub fn validate_profile1_header_on_link(
+    header: &Profile1Header,
+    link: &Profile1ParentLink,
+    parent_view: u64,
+    rules: &Profile1HeaderRules<'_>,
+    is_ancestor: impl Fn(B256) -> bool,
+) -> Result<Profile1HeaderView, Profile1HeaderInvalid> {
     let h = &header.header;
-    let link = Profile1ParentLink::of(parent);
-    check_profile1_header_link(header, &link, rules.grid)?;
+    check_profile1_header_link(header, link, rules.grid)?;
     check_profile1_header_form(header, rules.gas_limit)?;
-    check_profile1_gas_used(header, &link)?;
+    check_profile1_gas_used(header, link)?;
 
     // B1: the view is above the parent's.
     let extra = header.extra().map_err(Profile1HeaderInvalid::Extra)?;
-    let parent_view = profile1_header_view(parent)?;
     if extra.view <= parent_view {
         return Err(Profile1HeaderInvalid::Parent(format!(
             "view {} is not above the parent's view {parent_view}",
@@ -740,21 +759,32 @@ pub(crate) fn b1_ancestry<'a>(
     parent_hash: B256,
     target: B256,
 ) -> B1Ancestry {
-    let target_number = lookup(&target).map(|known| known.header.number);
+    b1_ancestry_by(
+        |hash| lookup(hash).map(|known| (known.header.number, known.header.parent_hash)),
+        parent_hash,
+        target,
+    )
+}
+
+/// [`b1_ancestry`] over a lookup of `(number, parentHash)` by hash.
+pub(crate) fn b1_ancestry_by(
+    lookup: impl Fn(&B256) -> Option<(u64, B256)>,
+    parent_hash: B256,
+    target: B256,
+) -> B1Ancestry {
+    let target_number = lookup(&target).map(|(number, _)| number);
     let mut cursor = parent_hash;
     for _ in 0..PROFILE1_ANCESTRY_DEPTH {
         if cursor == target {
             return B1Ancestry::Ancestor;
         }
-        let Some(ancestor) = lookup(&cursor) else {
+        let Some((number, parent)) = lookup(&cursor) else {
             return B1Ancestry::Undecided(cursor);
         };
-        if target_number.is_some_and(|number| ancestor.header.number <= number)
-            || ancestor.header.number == 0
-        {
+        if target_number.is_some_and(|target_number| number <= target_number) || number == 0 {
             return B1Ancestry::NotAncestor;
         }
-        cursor = ancestor.header.parent_hash;
+        cursor = parent;
     }
     B1Ancestry::Undecided(cursor)
 }
