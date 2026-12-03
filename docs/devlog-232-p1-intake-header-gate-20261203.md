@@ -161,12 +161,116 @@ run every command as before.
 ## Follow-ups
 
 - Every engine-path block of a Profile-1 node now verifies the seal and the
-  embedded QC twice (orchestrator gate and reth gate), a few ms of BLS work on
-  a blocking thread per block. If it shows in profiles, a hash-keyed cache of
-  headers the orchestrator gate admitted could let the reth gate skip them.
+  embedded QC twice (orchestrator gate and reth gate). This was measured
+  below at ~1.5 ms per block, within noise of main. If it ever shows in
+  profiles, the parked skip-cache draft would let the reth gate skip headers
+  the orchestrator gate admitted.
 - The reth gate's B1 ancestry is lenient when undecided; a provider-backed
   header lookup would decide more walks after a restart.
 - devp2p cannot carry a Profile-1 chain (the eth wire header is not the
   24-element header and is hashed differently). If peer sync over reth's
   network is ever wanted, it needs a Profile-1 header type in reth's
   primitives: a reth-level change, out of scope here.
+
+## Cost of the second seal/QC check (2026-12-03)
+
+The reth gate repeats on every engine-path block the seal and QC
+verification the orchestrator gate already did. This section measures what
+that costs.
+
+**Method.** The devlog-227 latency method, one arm per binary:
+
+- A fresh 4-validator Profile-1 devnet: chain 42917, 1 s blocks, base timeout
+  4 s, tenure 1.
+- Load: `n42-stress --target-tps 1000 --duration 300 --accounts 2000
+  --batch-size 100 --concurrency 64` over the four RPCs. This gave 1,196
+  tx/block over 302 blocks in both arms, with no RPC errors.
+- Logging: `RUST_LOG` with `n42::profile1=debug,n42::cl::engine=debug`, and
+  `N42_CONSENSUS_VOTE_FLOOR=1`.
+- Follower votes over views 40-330, 873 per arm.
+- Nodes on CPUs 64-98,100-111 and stress on 112-127. Release binaries built
+  the same way (`taskset -c 128-191`).
+- The two arms:
+  - main 2d323a1
+  - the branch at ec0b26e, which is 2572216 plus timing only: a
+    `n42_profile1_reth_gate_ms` histogram and a debug line on target
+    `n42::profile1::reth_gate`
+
+Scripts and logs are in `/data/n42-build/p1gate-perf/` (`run.sh`,
+`analyze.py`, `main/`, `branch/`).
+
+| ms (p50 / p90 / p99) | main 2d323a1 | branch ec0b26e |
+|---|---|---|
+| reth gate per check (debug lines, all nodes) | - | 1.43 / 1.77 / 2.93 (n = 1,373, max 4.26) |
+| reth gate, `n42_profile1_reth_gate_ms` node0 | - | 1.50 / 1.79 / 1.95 (count 343) |
+| Checked -> Round-1 vote sent | 7.22 / 10.75 / 41.35 | 7.46 / 10.52 / 13.02 |
+| proposal received -> Round-1 vote sent | 17.63 / 22.16 / 53.75 | 17.57 / 20.82 / 24.26 |
+| proposal received -> Committed (followers) | 30.12 / 36.67 / 146.39 | 30.34 / 33.64 / 37.95 |
+| view length (voted views) | 1000.57 / 1008.23 / 1181.64 | 1000.18 / 1006.09 / 1014.31 |
+
+**What the numbers show.**
+
+- The gate runs once per block per node (343 checks on a node for 343
+  blocks) and costs about 1.5 ms.
+- In both arms the Round-1 vote waits for `block_imported`, so the check is
+  on the vote path. Even so, the p50 shift is within noise: +0.24 ms
+  Checked -> vote and -0.06 ms proposal -> vote.
+- Commit latency moves by +0.22 ms at p50.
+- The tails differ, but in the branch's favour (main had a few slow views).
+  They are run-to-run noise, not an effect of the gate.
+- `n42_profile1_reth_gate_ancestry_undecided_total` stayed at zero.
+
+**Decision.** At 1,200 tx/block on 1 s views the double check is not
+visible, so the skip-cache stays out of the PR. A draft is kept in
+`/data/n42-build/p1gate-perf/skip-cache-draft/` in case larger committees or
+slower hosts make the gate show up. It is a process-global, bounded set of
+hashes the orchestrator gate admitted; after binding the header to its hash,
+the reth gate would skip a hash in that set.
+
+**Problems along the way.** Three earlier main-arm attempts were discarded:
+
+- n42-stress signs for chain 4242 unless `N42_CHAIN_ID` is set. Every send
+  was refused and the blocks were empty.
+- The launcher recorded wrapper-shell pids instead of the node pids.
+- The first port plan (31500-32003) overlapped the mixed round's body ports
+  31700-31703 and was stopped on request. The arms reported above ran on
+  41500-42003.
+
+## AM37 crash/restart set (2026-12-03)
+
+This is the standard set for a PR that touches block intake, run on the
+release binary of ec0b26e: 2572216 plus the timing histogram and debug line
+only (sha256 `4becfb242aae57a4...`).
+
+- Harness: `/data/n42-build/am35e2e-f2-n42-26`. The existing scripts were
+  copied, not edited: `net-p1g.sh` with BASE 40800, and the `-p1g` copies of
+  run/cont/arm15/am37.
+- Driver scripts: `tools/p1gateleg.sh`, then `tools/p1gateleg2.sh`.
+- Every member ran with `N42_CONSENSUS_VOTE_FLOOR=0` on CPUs 64-98,100-127.
+- Tally log: `p1gate.log`.
+
+| case | result |
+|---|---|
+| arm15: 15 whole-set kills (5 after commit, 5 on the leader's R2, 5 on a follower's R2) | 15/15 pass; fullchain equal and locked != committed in every case |
+| AM37 lag 1 (lagging member + whole-set kill under load, txhash) | pass. Laggard head 60 at restart, at head in 3.55 s. 0 refused, 0 stalled, 0 fetch failures. Common height 202, no mismatches. txhash pass |
+| F8: 5 kills on the first "commit vote released after durable lock" | 5/5 pass; fullchain equal and locked != committed in every case |
+
+**Problem: the first lag and F8 tries failed in the harness, not in the
+node.**
+
+- In both tries node1's RPC server failed to bind 127.0.0.1:40816 with
+  EADDRINUSE: once at the lag restart under load, once at the first F8 start.
+- Cause: the new port range 40000-49999 lies inside the kernel's ephemeral
+  range (32768-60999). A client socket, or its TIME_WAIT, can hold a node
+  port. The old BASE 23800 was below that range.
+- Fix: `p1gateleg2.sh` reran both cases after waiting until no socket in any
+  state used 40800-40823. Both then passed.
+- The try-1 logs are kept in `p1g-try1/`.
+- Any harness that runs inside the ephemeral range needs this wait, or
+  ports reserved with `net.ipv4.ip_local_reserved_ports`.
+
+## Status (perf and AM37)
+
+- [x] Double seal/QC check measured: ~1.5 ms per block, no visible vote or
+  commit latency cost; no skip-cache
+- [x] AM37 set: arm15 15/15, lag pass, F8 5/5
