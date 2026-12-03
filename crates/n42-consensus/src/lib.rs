@@ -13,6 +13,7 @@ pub mod error;
 pub mod extra_data;
 pub mod gov5_native_header;
 pub mod gov5_rewards;
+pub mod profile1_wire;
 pub mod protocol;
 mod receipt;
 pub mod rotor;
@@ -43,7 +44,8 @@ pub use gov5_native_header::{
     remembered_gov5_native_header, remembered_profile1_header,
 };
 pub use gov5_rewards::{
-    Gov5Reward, Gov5RewardError, gov5_native_rewards_root, gov5_rewards_to_withdrawals,
+    Gov5Reward, Gov5RewardError, check_profile1_reward_withdrawals, gov5_dev_reward_withdrawals,
+    gov5_dev_rewards, gov5_native_rewards_root, gov5_rewards_to_withdrawals,
     gov5_withdrawals_to_rewards,
 };
 pub use protocol::quorum::{
@@ -53,6 +55,9 @@ pub use protocol::state_machine::{AuthenticatedConsensusMessage, FUTURE_VIEW_WIN
 pub use protocol::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EquivocationKind, EquivocationProof,
     RejoinEntry, SignedMessage, ViewTiming,
+};
+pub use profile1_wire::{
+    profile1_block_wire_length, profile1_block_wire_length_of, profile1_sealed_block_wire_length,
 };
 pub use receipt::{gov5_native_receipt_rlp, gov5_native_receipts_root};
 pub use validator::{

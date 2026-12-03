@@ -2,6 +2,7 @@ pub mod attestation_store;
 pub mod blob_port;
 pub mod build_on_output;
 mod components;
+pub mod cp1_rpc;
 pub mod el;
 pub mod engine_types;
 pub mod engine_validator;

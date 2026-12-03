@@ -59,8 +59,8 @@ deferred check, engine import, E14 tags, E12 halt) and never votes, times out, p
 | `N42_P2P_KEY` | optional 32-byte hex ed25519 secret; random when unset. Fix it when validators must trust the follower |
 | `N42_CONSENSUS_PORT` | QUIC and gov5 TCP listen port (`N42_GOV5_TCP_PORT` is refused on Profile 1, AM10) |
 | `N42_DATA_DIR`, `N42_STARHUB_PORT`, `N42_LISTEN_IP` | as for a validator |
-| `N42_ALLOW_DETERMINISTIC_P2P` | `1` only when the validators use the deterministic test identities |
 
 Range catch-up: an n42-26 validator answers `bodies_by_range` only to peers it trusts, so its
-`N42_TRUSTED_PEERS` must list the follower (fixed `N42_P2P_KEY`). Every AM10 forbidden variable is
-still refused. A local run with four validators and two followers is in devlog-190 §12.
+`N42_TRUSTED_PEERS` must list the follower (fixed `N42_P2P_KEY`). Since V14-4 a Profile-1 process
+accepts only the `N42_*`/`TWIG_*` names in `PROFILE1_ALLOWED_ENV` (n42-chainspec `profile1`); any other
+such name, including `N42_ALLOW_DETERMINISTIC_P2P` and every AM10 variable, refuses the start. A local run with four validators and two followers is in devlog-190 §12.

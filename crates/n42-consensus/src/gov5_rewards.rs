@@ -81,6 +81,104 @@ pub fn gov5_rewards_to_withdrawals(
         .collect()
 }
 
+/// gov5's `Finalize` rewards for a block of `beneficiary` (A8, B6):
+/// `hotstuff.devBlockReward` to the coinbase and then to `devFaucetAddress`,
+/// none when the reward is zero and no faucet entry when the faucet is the
+/// zero address. Read from the genesis, so one rule serves the producer and
+/// block import.
+pub fn gov5_dev_rewards(
+    genesis: &alloy_genesis::Genesis,
+    beneficiary: Address,
+) -> Result<Vec<Gov5Reward>, String> {
+    let config = genesis
+        .config
+        .extra_fields
+        .get("hotstuff")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("native producer requires config.hotstuff")?;
+    let amount = config
+        .get("devBlockReward")
+        .ok_or("native producer requires devBlockReward")?;
+    let amount: U256 = amount
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| amount.to_string())
+        .parse()
+        .map_err(|_| "invalid devBlockReward")?;
+    let faucet: Address = config
+        .get("devFaucetAddress")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("native producer requires devFaucetAddress")?
+        .parse()
+        .map_err(|_| "invalid devFaucetAddress")?;
+    let mut rewards = Vec::new();
+    if !amount.is_zero() {
+        rewards.push(Gov5Reward {
+            address: beneficiary,
+            amount,
+        });
+        if !faucet.is_zero() {
+            rewards.push(Gov5Reward {
+                address: faucet,
+                amount,
+            });
+        }
+    }
+    Ok(rewards)
+}
+
+/// [`gov5_dev_rewards`] as the withdrawals a block of `beneficiary` must
+/// carry, exactly: position as index, validator index zero.
+pub fn gov5_dev_reward_withdrawals(
+    genesis: &alloy_genesis::Genesis,
+    beneficiary: Address,
+) -> Result<Vec<Withdrawal>, String> {
+    gov5_rewards_to_withdrawals(&gov5_dev_rewards(genesis, beneficiary)?)
+        .map_err(|error| error.to_string())
+}
+
+/// Profile 1 (B6): `carried`, a block's body withdrawals, must be exactly
+/// [`gov5_dev_reward_withdrawals`] for its coinbase. gov5 requires
+/// `hash(executed rewards) == hash(body rewards)` over the flat
+/// `[address, amount]` commitment; the list equality here implies it, and
+/// also pins the two EIP-4895 fields gov5 rewards do not have (index =
+/// position, validator index 0), which that hash does not cover.
+pub fn check_profile1_reward_withdrawals(
+    genesis: &alloy_genesis::Genesis,
+    beneficiary: Address,
+    carried: Option<&[Withdrawal]>,
+) -> Result<(), String> {
+    let expected = gov5_dev_reward_withdrawals(genesis, beneficiary)
+        .map_err(|error| format!("no rewards rule: {error}"))?;
+    let Some(carried) = carried else {
+        return Err(format!(
+            "no withdrawals carried, {} expected",
+            expected.len()
+        ));
+    };
+    if carried == expected.as_slice() {
+        return Ok(());
+    }
+    // The peer's list is not echoed back: its length and the first entry
+    // that differs say what is wrong.
+    let at = carried
+        .iter()
+        .zip(&expected)
+        .position(|(got, want)| got != want)
+        .unwrap_or(carried.len().min(expected.len()));
+    let entry = |list: &[Withdrawal]| {
+        list.get(at)
+            .map_or_else(|| "none".to_owned(), |withdrawal| format!("{withdrawal:?}"))
+    };
+    Err(format!(
+        "{} withdrawals carried, {} expected; first difference at entry {at}: expected {}, got {}",
+        carried.len(),
+        expected.len(),
+        entry(&expected),
+        entry(carried)
+    ))
+}
+
 /// The inverse of [`gov5_rewards_to_withdrawals`].
 pub fn gov5_withdrawals_to_rewards(withdrawals: &[Withdrawal]) -> Vec<Gov5Reward> {
     withdrawals
@@ -150,5 +248,52 @@ mod tests {
             gov5_rewards_to_withdrawals(std::slice::from_ref(&reward)),
             Err(Gov5RewardError::NotGweiAligned { .. })
         ));
+    }
+
+    /// The B6 refusal names the counts and the first differing entry,
+    /// never the peer's whole list.
+    #[test]
+    fn reward_refusal_names_the_first_difference() {
+        let mut genesis = alloy_genesis::Genesis::default();
+        let coinbase = address!("301631ce4b15f1a0d62a35d6c421dd5a845e555e");
+        let faucet = address!("42e9819036f61bf665d5f727e8c03121f12f586e");
+        genesis.config.extra_fields.insert(
+            "hotstuff".into(),
+            serde_json::json!({
+                "devBlockReward": ONE_ETH.to_string(),
+                "devFaucetAddress": faucet,
+            }),
+        );
+        let due = gov5_dev_reward_withdrawals(&genesis, coinbase).unwrap();
+        assert_eq!(
+            check_profile1_reward_withdrawals(&genesis, coinbase, Some(&due)),
+            Ok(())
+        );
+
+        let mut wrong = due.clone();
+        wrong[1].amount += 1;
+        wrong.extend(std::iter::repeat_n(wrong[0], 50));
+        let error =
+            check_profile1_reward_withdrawals(&genesis, coinbase, Some(&wrong)).unwrap_err();
+        assert!(
+            error.starts_with("52 withdrawals carried, 2 expected; first difference at entry 1: "),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("expected {:?}, got {:?}", due[1], wrong[1])),
+            "{error}"
+        );
+        assert_eq!(error.matches("Withdrawal").count(), 2, "{error}");
+
+        let error =
+            check_profile1_reward_withdrawals(&genesis, coinbase, Some(&due[..1])).unwrap_err();
+        assert!(
+            error.ends_with(&format!("at entry 1: expected {:?}, got none", due[1])),
+            "{error}"
+        );
+        assert_eq!(
+            check_profile1_reward_withdrawals(&genesis, coinbase, None).unwrap_err(),
+            "no withdrawals carried, 2 expected"
+        );
     }
 }

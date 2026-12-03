@@ -239,18 +239,153 @@ where
     found
 }
 
-/// AM10: refuses when this process's environment sets a forbidden variable.
+/// V14-4: the only `N42_*` (and `TWIG_*`) environment variables a Profile-1
+/// process accepts, each with why it is safe. Every other name with those
+/// prefixes refuses the start: an unlisted switch is an unreviewed mode, and
+/// a denylist only ever names the ones somebody already found.
+pub const PROFILE1_ALLOWED_ENV: &[(&str, &str)] = &[
+    // Keys: which key this process holds, never how it signs.
+    ("N42_VALIDATOR_KEY", "the member's BLS key, hex or @file"),
+    (
+        "N42_KEYSTORE_PATH",
+        "the member's BLS key from an encrypted keystore",
+    ),
+    (
+        "N42_KEYSTORE_PASSWORD",
+        "the keystore's password, inline or @file",
+    ),
+    ("N42_P2P_KEY", "the libp2p identity the peers pin"),
+    ("N42_FOLLOWER_MODE", "keyless, non-voting follower (AM6)"),
+    // Local durable state and the AM43 operator floor.
+    (
+        "N42_DATA_DIR",
+        "where the vote log, block journal and QMDB store live",
+    ),
+    ("N42_CONSENSUS_VOTE_FLOOR", "AM43 operator vote floor"),
+    // Transport: who to dial and where to listen.
+    ("N42_TRUSTED_PEERS", "the members' addresses to dial"),
+    ("N42_CONSENSUS_PORT", "consensus listen port"),
+    ("N42_STARHUB_PORT", "mobile hub listen port"),
+    ("N42_LISTEN_IP", "listen address"),
+    ("N42_ENABLE_MDNS", "local discovery on or off"),
+    ("N42_ENABLE_DHT", "DHT discovery on or off"),
+    ("N42_NO_AUTO_CONNECT", "dial only the trusted peers"),
+    (
+        "N42_H2_IDENTIFY_PRIVATE",
+        "do not advertise private addresses",
+    ),
+    // Observability.
+    ("N42_ENABLE_HTTP_RPC", "serve the HTTP RPC"),
+    ("N42_MEM_LOG_SECS", "memory log interval"),
+    // Hashing kernel: byte-identical by construction (n42-twig-core simd).
+    ("TWIG_NO_SIMD", "scalar blake3 for the QMDB twig hashes"),
+];
+
+/// Prefixes the allowlist governs.
+const PROFILE1_GOVERNED_ENV_PREFIXES: &[&[u8]] = &[b"N42_", b"TWIG_"];
+
+/// The names among `names` that a Profile-1 process refuses: every name with
+/// a governed prefix (`N42_`, `TWIG_`) that [`PROFILE1_ALLOWED_ENV`] does not
+/// list. Names are compared as bytes, so one that is not valid UTF-8 is still
+/// caught (shown lossily). Sorted, without duplicates.
+pub fn profile1_disallowed_env<I, S>(names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut found: Vec<String> = names
+        .into_iter()
+        .filter(|name| {
+            let bytes = name.as_ref().as_encoded_bytes();
+            PROFILE1_GOVERNED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| bytes.starts_with(prefix))
+                && !PROFILE1_ALLOWED_ENV
+                    .iter()
+                    .any(|(allowed, _)| allowed.as_bytes() == bytes)
+        })
+        .map(|name| name.as_ref().to_string_lossy().into_owned())
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// AM10 and V14-4: refuses when this process's environment sets any governed
+/// name outside [`PROFILE1_ALLOWED_ENV`]. Names on the AM10 denylist are
+/// named as such in the message.
 pub fn refuse_profile1_env() -> Result<(), Profile1GenesisError> {
-    let found = profile1_forbidden_env(
-        std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()),
-    );
+    refuse_profile1_env_vars(std::env::vars_os())
+}
+
+/// Allowed names whose value is fixed too: any other value refuses. A
+/// reader that tests only for presence (`TWIG_NO_SIMD` takes the scalar
+/// kernel for any value, even `0`) must not mean something an operator did
+/// not write.
+pub const PROFILE1_ALLOWED_ENV_VALUES: &[(&str, &[&str])] = &[("TWIG_NO_SIMD", &["1"])];
+
+/// [`refuse_profile1_env`] over given `(name, value)` pairs: the allowlist
+/// on the names, then [`PROFILE1_ALLOWED_ENV_VALUES`] on the values.
+pub fn refuse_profile1_env_vars<I, N, V>(vars: I) -> Result<(), Profile1GenesisError>
+where
+    I: IntoIterator<Item = (N, V)>,
+    N: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let vars: Vec<(N, V)> = vars.into_iter().collect();
+    refuse_profile1_env_names(vars.iter().map(|(name, _)| name.as_ref()))?;
+    let mut bad: Vec<String> = vars
+        .iter()
+        .filter_map(|(name, value)| {
+            let (allowed_name, values) = PROFILE1_ALLOWED_ENV_VALUES
+                .iter()
+                .find(|(allowed, _)| allowed.as_bytes() == name.as_ref().as_encoded_bytes())?;
+            let value = value.as_ref();
+            if values
+                .iter()
+                .any(|v| v.as_bytes() == value.as_encoded_bytes())
+            {
+                return None;
+            }
+            let accepted = values.join(", ");
+            Some(format!(
+                "{allowed_name}={} (accepted: {accepted})",
+                value.to_string_lossy()
+            ))
+        })
+        .collect();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    bad.sort_unstable();
+    Err(Profile1GenesisError(format!(
+        "environment sets an allowed variable to a value a Profile 1 process does not accept (V14-4): {}",
+        bad.join("; ")
+    )))
+}
+
+/// [`refuse_profile1_env`] over a given list of names.
+pub fn refuse_profile1_env_names<I, S>(names: I) -> Result<(), Profile1GenesisError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let found = profile1_disallowed_env(names);
     if found.is_empty() {
         return Ok(());
     }
-    Err(Profile1GenesisError(format!(
-        "environment sets consensus value(s) a Profile 1 chain reads only from its genesis (J4): {}",
+    let forbidden = profile1_forbidden_env(found.iter());
+    let mut message = format!(
+        "environment sets variable(s) a Profile 1 process does not accept (V14-4 allowlist): {}",
         found.join(", ")
-    )))
+    );
+    if !forbidden.is_empty() {
+        message.push_str(&format!(
+            "; of these, set a consensus value the genesis owns (J4, AM10): {}",
+            forbidden.join(", ")
+        ));
+    }
+    Err(Profile1GenesisError(message))
 }
 
 /// gov5's deterministic block-zero QMDB state of a genesis alloc: accounts

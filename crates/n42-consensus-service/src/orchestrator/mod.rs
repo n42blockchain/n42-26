@@ -1138,8 +1138,34 @@ impl Drop for EagerImportInFlight {
 }
 type StateDiffReady = (B256, n42_execution::state_diff::StateDiff);
 type CommitExecutionTimeout = (u64, B256);
-/// `(block, parent, outcome)` of a Profile-1 deferred proposal check.
-type DeferredCheckDone = (B256, B256, crate::deferred_check::DeferredCheck);
+/// The outcome of a Profile-1 deferred proposal check of `hash`.
+pub(super) struct DeferredCheckDone {
+    pub(super) hash: B256,
+    pub(super) parent: B256,
+    pub(super) outcome: crate::deferred_check::DeferredCheck,
+    /// The checked payload, kept to run a Retry again (`None`: no re-run).
+    pub(super) payload: Option<ExecutionData>,
+    /// How many times this check has already been run again.
+    pub(super) reruns: u8,
+}
+
+/// Profile 1: a deferred check that answered Retry, waiting for the import
+/// of `parent` to run again.
+pub(super) struct RetriedDeferredCheck {
+    pub(super) hash: B256,
+    pub(super) parent: B256,
+    pub(super) payload: ExecutionData,
+    pub(super) reruns: u8,
+}
+
+/// Retried checks kept at once; the oldest is dropped first (its block then
+/// gets no Round-1 vote here, and the view times out without it).
+const MAX_RETRIED_DEFERRED_CHECKS: usize = 32;
+/// Recent imports a Retry is matched against when it lands after them.
+const MAX_DEFERRED_CHECK_INPUTS: usize = 64;
+/// Re-runs of one check: a Retry whose input is present (a transient state
+/// read error) is run again at once, but not forever.
+const MAX_DEFERRED_CHECK_RERUNS: u8 = 3;
 
 type EagerImportDone = (
     B256,
@@ -1478,6 +1504,12 @@ pub struct ConsensusService {
     /// import report `(block, parent, outcome)` here.
     deferred_check_tx: mpsc::Sender<DeferredCheckDone>,
     deferred_check_rx: mpsc::Receiver<DeferredCheckDone>,
+    /// Profile 1: checks that answered Retry, run again when the import of
+    /// their parent completes ([`Self::rerun_deferred_checks_after`]).
+    deferred_check_retries: VecDeque<RetriedDeferredCheck>,
+    /// Profile 1: the latest blocks whose import completed here, so that a
+    /// Retry reported after its parent's import is run again at once.
+    deferred_check_inputs: VecDeque<B256>,
     /// Wakes a committed lifecycle that did not receive `new_payload(Valid)`
     /// within the bounded grace period. The timer runs outside the consensus
     /// loop; its handler starts the retained-data import/catch-up fallback.
@@ -2515,6 +2547,7 @@ impl ConsensusService {
         ) {
             error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not release execution-gated vote for Gov5 catch-up block");
         }
+        self.rerun_deferred_checks_after(block_hash);
         true
     }
 
@@ -3903,6 +3936,8 @@ impl ConsensusService {
             eager_import_done_rx,
             deferred_check_tx,
             deferred_check_rx,
+            deferred_check_retries: VecDeque::new(),
+            deferred_check_inputs: VecDeque::new(),
             commit_execution_timeout_tx,
             commit_execution_timeout_rx,
             state_diff_ready_tx,
@@ -4199,6 +4234,8 @@ impl ConsensusService {
             eager_import_done_rx,
             deferred_check_tx,
             deferred_check_rx,
+            deferred_check_retries: VecDeque::new(),
+            deferred_check_inputs: VecDeque::new(),
             commit_execution_timeout_tx,
             commit_execution_timeout_rx,
             state_diff_ready_tx,
@@ -4279,6 +4316,11 @@ impl ConsensusService {
     /// [`validate_profile1_header`]: crate::profile1_header::validate_profile1_header
     pub fn with_profile1_gate(mut self, gate: crate::profile1_header::Profile1ImportGate) -> Self {
         self.profile1 = Some(gate);
+        // The Round-1 vote waits for the deferred check's verdict when the
+        // execution layer runs the check; without one (it reports
+        // `Unsupported`) the import keeps releasing it.
+        let check = self.el.as_ref().is_some_and(|el| el.runs_deferred_check());
+        self.engine.set_round1_check_required(check);
         // §3: a pulled block executes only once a commit-domain CommitQC
         // names it or a descendant (N42_SYNC_ANCHOR is refused, AM10).
         self.range_catchup.enforce_anchors();
@@ -4406,10 +4448,104 @@ impl ConsensusService {
         }
     }
 
-    /// Profile 1, Phase B: a deferred check that ran beside the import. A
-    /// pass releases the Round-1 vote before the import completes; a
-    /// refusal withholds it; anything else leaves the vote to the import
-    /// (Phase A).
+    /// Profile 1: a deferred check's report. A Retry (the check is not
+    /// decidable yet: the parent's result is not filed or its post-state is
+    /// not open) is kept and run again when the parent's import completes
+    /// ([`Self::rerun_deferred_checks_after`]), or at once when that import
+    /// already completed. The Round-1 vote waits for the definite verdict
+    /// (see `round1_vote_evidence` in n42-consensus). A check that never
+    /// becomes decidable (the parent never imports here, the re-runs run
+    /// out, the entry is evicted) leaves the block without this node's
+    /// Round-1 vote: nothing here blocks the round, the view timer still
+    /// fires and the view times out as with any missing vote.
+    pub(super) fn handle_deferred_check_report(&mut self, done: DeferredCheckDone) {
+        let DeferredCheckDone {
+            hash,
+            parent,
+            outcome,
+            payload,
+            reruns,
+        } = done;
+        if let crate::deferred_check::DeferredCheck::Retry(_) = &outcome
+            && let Some(payload) = payload
+            && self.profile1.is_some()
+            && !self.halted()
+        {
+            let retry = RetriedDeferredCheck {
+                hash,
+                parent,
+                payload,
+                reruns,
+            };
+            if reruns >= MAX_DEFERRED_CHECK_RERUNS {
+                warn!(target: "n42::profile1", %hash, %parent, reruns, "deferred check still not decidable; this node casts no Round-1 vote on the block");
+            } else if self.deferred_check_inputs.contains(&parent) {
+                // The parent's import completed before this Retry landed.
+                self.spawn_deferred_check_rerun(retry);
+            } else {
+                self.deferred_check_retries.retain(|kept| kept.hash != hash);
+                if self.deferred_check_retries.len() >= MAX_RETRIED_DEFERRED_CHECKS
+                    && let Some(dropped) = self.deferred_check_retries.pop_front()
+                {
+                    warn!(target: "n42::profile1", hash = %dropped.hash, "retried deferred check dropped; this node casts no Round-1 vote on the block");
+                }
+                self.deferred_check_retries.push_back(retry);
+            }
+        }
+        self.handle_deferred_check_done(hash, parent, outcome);
+    }
+
+    /// Profile 1: the import of `imported` completed here, so its result is
+    /// filed and its post-state open: every check that answered Retry
+    /// waiting for it runs again.
+    pub(super) fn rerun_deferred_checks_after(&mut self, imported: B256) {
+        if self.profile1.is_none() {
+            return;
+        }
+        if self.deferred_check_inputs.len() >= MAX_DEFERRED_CHECK_INPUTS {
+            self.deferred_check_inputs.pop_front();
+        }
+        self.deferred_check_inputs.push_back(imported);
+        if self.halted() {
+            return;
+        }
+        let (waiting, kept): (VecDeque<_>, VecDeque<_>) =
+            std::mem::take(&mut self.deferred_check_retries)
+                .into_iter()
+                .partition(|retry| retry.parent == imported);
+        self.deferred_check_retries = kept;
+        for retry in waiting {
+            self.spawn_deferred_check_rerun(retry);
+        }
+    }
+
+    /// Runs a retried deferred check again; its outcome comes back through
+    /// `deferred_check_rx` like the first run's.
+    fn spawn_deferred_check_rerun(&self, retry: RetriedDeferredCheck) {
+        let Some(el) = self.el.clone() else {
+            return;
+        };
+        let tx = self.deferred_check_tx.clone();
+        metrics::counter!("n42_deferred_check_reruns_total").increment(1);
+        tokio::spawn(async move {
+            let outcome = el.deferred_check(&retry.payload).await;
+            debug!(target: "n42::profile1", hash = %retry.hash, reruns = retry.reruns + 1, ?outcome, "deferred check run again");
+            let _ = tx
+                .send(DeferredCheckDone {
+                    hash: retry.hash,
+                    parent: retry.parent,
+                    outcome,
+                    payload: Some(retry.payload),
+                    reruns: retry.reruns + 1,
+                })
+                .await;
+        });
+    }
+
+    /// Profile 1: a deferred check that ran beside the import. A pass is
+    /// the verdict the Round-1 vote needs with the import; a refusal
+    /// withholds the vote; anything else leaves the vote waiting (a Retry
+    /// is run again by [`Self::handle_deferred_check_report`]).
     pub(super) fn handle_deferred_check_done(
         &mut self,
         hash: B256,
@@ -4427,7 +4563,7 @@ impl ConsensusService {
                 n42_consensus::ConsensusEvent::BlockRefused(hash)
             }
             DeferredCheck::Retry(reason) => {
-                debug!(target: "n42::profile1", %hash, %reason, "deferred check not decidable yet; the vote waits for the import");
+                debug!(target: "n42::profile1", %hash, %reason, "deferred check not decidable yet; it runs again once its parent imports");
                 return;
             }
             DeferredCheck::Unsupported => return,
@@ -5029,8 +5165,8 @@ impl ConsensusService {
                 }
 
                 checked = self.deferred_check_rx.recv() => {
-                    if let Some((hash, parent, outcome)) = checked {
-                        self.handle_deferred_check_done(hash, parent, outcome);
+                    if let Some(done) = checked {
+                        self.handle_deferred_check_report(done);
                     }
                 }
 

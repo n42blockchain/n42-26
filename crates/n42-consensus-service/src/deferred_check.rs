@@ -1,25 +1,41 @@
-//! Includability under deferred execution (Profile 1, A13): every
-//! transaction of a proposed block must be includable against the parent's
-//! post-state, the rule that keeps execution from ever failing a committed
-//! block whose header only carries the parent's result.
+//! Includability under deferred execution (Profile 1, A13): the pre-vote
+//! check of a proposed block against the parent's post-state, the rule that
+//! keeps execution from ever failing a block that gathered a PrepareQC.
 //!
-//! A port of gov5 `internal/deferred_includable.go` (wt-p1vote 0ce45012):
-//! [`deferred_tx_plan`] is `deferredTxPlan` (the stateless rules: block gas,
-//! no blob transactions, fee cap against the tip and the base fee, intrinsic
-//! gas under the block's fork rules, grouping by sender in first-appearance
-//! order with the value earlier transactions of the block pay each sender),
-//! and [`check_sender_states`] is `checkSenderStates` (EIP-3607, contiguous
-//! nonces from the state, worst-case cost `gas * feeCap + value` within the
-//! balance plus the block's earlier credits). [`intrinsic_gas`] is gov5's
-//! `IntrinsicGas`, including the EIP-2780 decomposition under Amsterdam.
-//! Error texts follow gov5's so refusals read the same on both clients.
+//! The rule is n42-rs `docs/P1_INCLUDABILITY_DRAFT.md` (rule content final,
+//! n42-90 2026-12-01; vectors `n42-p1-includability-vectors-1`, copied to
+//! `testdata/p1_includability/`). Every refusal carries the draft's check id
+//! ([`CheckId`]); a block failing several conditions reports the first in
+//! the draft's total order (section 3.3):
 //!
-//! gov5 skips the check for a block it has already applied (its post-state
-//! would read the block's own nonces as used); callers do the same.
+//! - stage 0, the envelope, by transaction index: `tx_decode`, `tx_type`,
+//!   `chain_id`, `signature`;
+//! - stage 1, the transaction alone, by index: `priority_fee_above_fee_cap`,
+//!   `fee_cap_below_base_fee`, `empty_authorization_list`, `initcode_size`,
+//!   `nonce_max`, `intrinsic_gas`, `floor_gas`, `execution_gas_cap`;
+//! - stage 2, the block: `block_gas` (the sum of gas limits);
+//! - stage 3, the block: `authority_is_sender` (any recovered EIP-7702
+//!   authority that is also a sender of the block, either order, the
+//!   transaction's own sender included);
+//! - stage 4, the parent state by index: `sender_code`, `nonce`;
+//! - stage 5, the parent state per sender: `balance`, from the parent
+//!   balance alone (no credit from the block).
+//!
+//! [`deferred_tx_plan`] runs stages 0 to 3, [`check_sender_states`] stages
+//! 4 and 5, and [`IncludabilityFilter`] applies the same rule to the block a
+//! leader builds. The header/body binding ids (`tx_root`, `rewards_root`,
+//! `block_size`) are checked before these, by the caller that has the
+//! header (`n42-node` `el/deferred.rs`). Every sum is computed without wrapping.
+//!
+//! The numbers are evm2's under `SpecId::AMSTERDAM` (rev 66687c18, vendored
+//! at `vendor/dependency-repairs/evm2-66687c18`); the rule models Profile 1's
+//! fork set only ([`IntrinsicRules::ALL`]).
 
 use alloy_primitives::{Address, B256, U256};
 
-/// gov5 `params` constants used by [`intrinsic_gas`].
+/// gov5 `params` constants used by [`intrinsic_gas`], and the Amsterdam
+/// floor prices. Each Amsterdam value is evm2's (`src/version/mod.rs`
+/// AMSTERDAM table, `src/interpreter/gas.rs`).
 mod gas {
     pub const TX: u64 = 21_000;
     pub const TX_CONTRACT_CREATION: u64 = 53_000;
@@ -40,6 +56,206 @@ mod gas {
     pub const ACCESS_LIST_BYTES_SURCHARGE_EIP7981: u64 = 64;
     pub const ACCESS_LIST_ADDRESS_BYTES: u64 = 20;
     pub const ACCESS_LIST_STORAGE_KEY_BYTES: u64 = 32;
+    /// EIP-7976: 4 floor tokens per calldata byte (zero or not) at 16 gas.
+    pub const FLOOR_PER_CALLDATA_BYTE_EIP7976: u64 = 64;
+    /// EIP-7981: 4 floor tokens per access-list byte at 16 gas.
+    pub const FLOOR_PER_ACCESS_LIST_BYTE_EIP7981: u64 = 64;
+}
+
+/// EIP-7954 (Amsterdam): the largest top-level initcode, `2 * 0x10000`.
+pub const MAX_INITCODE_SIZE: usize = 131_072;
+
+/// EIP-8037: the regular-gas cap that binds `max(intrinsic, floor)`
+/// (evm2 `MAX_TX_GAS_LIMIT_OSAKA`, `2^24`).
+pub const EXECUTION_GAS_CAP: u64 = 1 << 24;
+
+/// The transaction types Profile 1 admits: no blob transaction (D4), no
+/// 0x50 alternative-signature transaction.
+pub const PROFILE1_TX_TYPES: [u8; 4] = [0, 1, 2, 4];
+
+/// The draft's check ids (n42-rs `docs/P1_INCLUDABILITY_DRAFT.md`, round 2),
+/// in its recommended order (section 3.3): stage H, the header and its
+/// binding to the body, then the per-transaction stages. The outcome binds;
+/// the order is informative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CheckId {
+    /// The block's wire RLP `[header, transactions, verifiers, rewards]`
+    /// exceeds `hotstuff.maxBlockBytes` (B15, AM2).
+    BlockSize,
+    /// The header import rebuilds from the payload (every field, with the
+    /// body's rewards root, `slotNumber` and the admitted registry root), or
+    /// the header the proposal carries, does not hash to the voted block
+    /// hash.
+    PayloadHeader,
+    /// The header alone breaks a Profile-1 rule (B1, B3, B5/B6/B8 presence,
+    /// B9-B12, A23).
+    HeaderForm,
+    /// The header does not link to its parent (parentHash, number, B4, B14).
+    HeaderLink,
+    /// The header's `parentBeaconBlockRoot` is not the parent's committee
+    /// evidence root (gov5's committee-evidence link, B5).
+    CommitteeEvidence,
+    /// A carried field (stateRoot, receiptsRoot, logsBloom, gasUsed,
+    /// requestsHash) is not this node's execution of the parent, or gasUsed
+    /// exceeds the parent's gasLimit (B13).
+    DeferredFields,
+    /// The header's transactions root does not commit to the payload's
+    /// transactions.
+    TxRoot,
+    /// The header's withdrawals root is not the rewards commitment of the
+    /// rewards the block pays (B6).
+    RewardsRoot,
+    /// The body's rewards are not exactly the rewards the block pays.
+    RewardsBody,
+    /// A Profile-1 body whose verifier list is not empty (checked where the
+    /// wire body is decoded, `n42_network::decode_profile1_block_rlp`).
+    BodyVerifiers,
+    /// A Profile-1 body with a fifth element, an empty one included
+    /// (checked where the wire body is decoded).
+    BodyZkproof,
+    /// Not exactly one EIP-2718 envelope of a known type.
+    TxDecode,
+    /// A type other than 0, 1, 2 or 4.
+    TxType,
+    /// A chain id other than the chain's, or none (pre-EIP-155).
+    ChainId,
+    /// The sender does not recover.
+    Signature,
+    /// `maxPriorityFeePerGas > maxFeePerGas`.
+    PriorityFeeAboveFeeCap,
+    /// `maxFeePerGas < baseFeePerGas`.
+    FeeCapBelowBaseFee,
+    /// A type-4 transaction without authorizations.
+    EmptyAuthorizationList,
+    /// A creation whose initcode exceeds [`MAX_INITCODE_SIZE`].
+    InitcodeSize,
+    /// Nonce `2^64 - 1` (EIP-2681).
+    NonceMax,
+    /// `gasLimit < intrinsic`.
+    IntrinsicGas,
+    /// `gasLimit < floor` (EIP-7623 as EIP-7976 sets it).
+    FloorGas,
+    /// `max(intrinsic, floor) > 2^24` (EIP-8037).
+    ExecutionGasCap,
+    /// `sum(gasLimit) > header.gasLimit`.
+    BlockGas,
+    /// A recovered authority is also a sender of the block.
+    AuthorityIsSender,
+    /// The sender has code in the parent state (a delegation included).
+    SenderCode,
+    /// The nonce does not follow the sender's parent nonce.
+    Nonce,
+    /// The sender's worst case exceeds its parent balance.
+    Balance,
+}
+
+impl CheckId {
+    /// Every id, in evaluation order.
+    pub const ORDER: [Self; 28] = [
+        Self::BlockSize,
+        Self::PayloadHeader,
+        Self::HeaderForm,
+        Self::HeaderLink,
+        Self::CommitteeEvidence,
+        Self::DeferredFields,
+        Self::TxRoot,
+        Self::RewardsRoot,
+        Self::RewardsBody,
+        Self::BodyVerifiers,
+        Self::BodyZkproof,
+        Self::TxDecode,
+        Self::TxType,
+        Self::ChainId,
+        Self::Signature,
+        Self::PriorityFeeAboveFeeCap,
+        Self::FeeCapBelowBaseFee,
+        Self::EmptyAuthorizationList,
+        Self::InitcodeSize,
+        Self::NonceMax,
+        Self::IntrinsicGas,
+        Self::FloorGas,
+        Self::ExecutionGasCap,
+        Self::BlockGas,
+        Self::AuthorityIsSender,
+        Self::SenderCode,
+        Self::Nonce,
+        Self::Balance,
+    ];
+
+    /// The draft's id.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BlockSize => "block_size",
+            Self::PayloadHeader => "payload_header",
+            Self::HeaderForm => "header_form",
+            Self::HeaderLink => "header_link",
+            Self::CommitteeEvidence => "committee_evidence",
+            Self::DeferredFields => "deferred_fields",
+            Self::TxRoot => "tx_root",
+            Self::RewardsRoot => "rewards_root",
+            Self::RewardsBody => "rewards_body",
+            Self::BodyVerifiers => "body_verifiers",
+            Self::BodyZkproof => "body_zkproof",
+            Self::TxDecode => "tx_decode",
+            Self::TxType => "tx_type",
+            Self::ChainId => "chain_id",
+            Self::Signature => "signature",
+            Self::PriorityFeeAboveFeeCap => "priority_fee_above_fee_cap",
+            Self::FeeCapBelowBaseFee => "fee_cap_below_base_fee",
+            Self::EmptyAuthorizationList => "empty_authorization_list",
+            Self::InitcodeSize => "initcode_size",
+            Self::NonceMax => "nonce_max",
+            Self::IntrinsicGas => "intrinsic_gas",
+            Self::FloorGas => "floor_gas",
+            Self::ExecutionGasCap => "execution_gas_cap",
+            Self::BlockGas => "block_gas",
+            Self::AuthorityIsSender => "authority_is_sender",
+            Self::SenderCode => "sender_code",
+            Self::Nonce => "nonce",
+            Self::Balance => "balance",
+        }
+    }
+
+    /// The id named `id`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ORDER.into_iter().find(|check| check.as_str() == id)
+    }
+
+    /// The id a [`DeferredCheck::Refused`] reason starts with (`"<id>: ..."`),
+    /// `None` for a refusal that is not one of the rule's (a carried field).
+    pub fn of_reason(reason: &str) -> Option<Self> {
+        Self::from_id(reason.split_once(':')?.0)
+    }
+}
+
+impl std::fmt::Display for CheckId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A refusal: the check id, the transaction index it was found at (`None`
+/// for a block-level id), and a text for the log.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{id}: {message}")]
+pub struct Refusal {
+    /// The check that refused.
+    pub id: CheckId,
+    /// The transaction index, for a per-transaction id.
+    pub index: Option<usize>,
+    /// What was found.
+    pub message: String,
+}
+
+impl Refusal {
+    /// A refusal by `id` at `index`.
+    pub fn new(id: CheckId, index: Option<usize>, message: impl Into<String>) -> Self {
+        Self {
+            id,
+            index,
+            message: message.into(),
+        }
+    }
 }
 
 /// The fork rules intrinsic gas depends on, at the block's number and time.
@@ -88,19 +304,28 @@ pub struct IntrinsicInput<'a> {
 /// gov5 `ErrGasUintOverflow`.
 pub const GAS_UINT_OVERFLOW: &str = "gas uint64 overflow";
 
-/// gov5 `IntrinsicGas`.
-pub fn intrinsic_gas(tx: IntrinsicInput<'_>, rules: IntrinsicRules) -> Result<u64, &'static str> {
-    let mut gas = if rules.glamsterdam {
-        let mut gas = gas::TX_BASE_EIP2780;
-        if tx.create {
-            gas += gas::CREATE_ACCESS_EIP8038;
-        } else if !tx.self_transfer {
-            gas += gas::TX_COLD_ACCOUNT_EIP2780;
-            if tx.has_value {
-                gas += gas::TX_VALUE_EIP2780;
-            }
+/// The EIP-2780 base, `to`-based and `value`-based charges (evm2
+/// `eip2780_base_to_value_gas`): the intrinsic base and the floor's base.
+fn eip2780_base(tx: &IntrinsicInput<'_>) -> u64 {
+    let mut gas = gas::TX_BASE_EIP2780;
+    if tx.create {
+        gas += gas::CREATE_ACCESS_EIP8038;
+    } else if !tx.self_transfer {
+        gas += gas::TX_COLD_ACCOUNT_EIP2780;
+        if tx.has_value {
+            gas += gas::TX_VALUE_EIP2780;
         }
-        gas
+    }
+    gas
+}
+
+/// gov5 `IntrinsicGas` (evm2 `intrinsic_and_floor_gas` plus
+/// `eip7702_authorization_gas` under Amsterdam); `Err` when it exceeds
+/// `u64`, which no gas limit covers.
+pub fn intrinsic_gas(tx: IntrinsicInput<'_>, rules: IntrinsicRules) -> Result<u64, &'static str> {
+    let overflow = || GAS_UINT_OVERFLOW;
+    let mut gas = if rules.glamsterdam {
+        eip2780_base(&tx)
     } else if tx.create && rules.homestead {
         gas::TX_CONTRACT_CREATION
     } else {
@@ -114,25 +339,20 @@ pub fn intrinsic_gas(tx: IntrinsicInput<'_>, rules: IntrinsicRules) -> Result<u6
         } else {
             gas::TX_DATA_NON_ZERO_FRONTIER
         };
-        if (u64::MAX - gas) / non_zero_gas < non_zero {
-            return Err(GAS_UINT_OVERFLOW);
-        }
-        gas += non_zero * non_zero_gas;
-        let zero = data_len - non_zero;
-        if (u64::MAX - gas) / gas::TX_DATA_ZERO < zero {
-            return Err(GAS_UINT_OVERFLOW);
-        }
-        gas += zero * gas::TX_DATA_ZERO;
+        gas = non_zero
+            .checked_mul(non_zero_gas)
+            .and_then(|data| gas.checked_add(data))
+            .ok_or_else(overflow)?;
+        gas = (data_len - non_zero)
+            .checked_mul(gas::TX_DATA_ZERO)
+            .and_then(|data| gas.checked_add(data))
+            .ok_or_else(overflow)?;
         if tx.create && rules.shanghai {
-            let words = if data_len > u64::MAX - 31 {
-                u64::MAX / 32 + 1
-            } else {
-                data_len.div_ceil(32)
-            };
-            if (u64::MAX - gas) / gas::INIT_CODE_WORD < words {
-                return Err(GAS_UINT_OVERFLOW);
-            }
-            gas += words * gas::INIT_CODE_WORD;
+            gas = data_len
+                .div_ceil(32)
+                .checked_mul(gas::INIT_CODE_WORD)
+                .and_then(|words| gas.checked_add(words))
+                .ok_or_else(overflow)?;
         }
     }
     if let Some((addresses, keys)) = tx.access_list {
@@ -141,15 +361,20 @@ pub fn intrinsic_gas(tx: IntrinsicInput<'_>, rules: IntrinsicRules) -> Result<u6
                 gas::TX_ACCESS_LIST_ADDRESS_EIP8038
                     + gas::ACCESS_LIST_ADDRESS_BYTES * gas::ACCESS_LIST_BYTES_SURCHARGE_EIP7981,
                 gas::TX_ACCESS_LIST_STORAGE_KEY_EIP8038
-                    + gas::ACCESS_LIST_STORAGE_KEY_BYTES * gas::ACCESS_LIST_BYTES_SURCHARGE_EIP7981,
+                    + gas::ACCESS_LIST_STORAGE_KEY_BYTES
+                        * gas::ACCESS_LIST_BYTES_SURCHARGE_EIP7981,
             )
         } else {
             (gas::TX_ACCESS_LIST_ADDRESS, gas::TX_ACCESS_LIST_STORAGE_KEY)
         };
-        // gov5 adds these without an overflow check; wrapping keeps its
-        // arithmetic (an access list that large cannot be in a block).
-        gas = gas.wrapping_add(addresses.wrapping_mul(address_gas));
-        gas = gas.wrapping_add(keys.wrapping_mul(key_gas));
+        gas = addresses
+            .checked_mul(address_gas)
+            .and_then(|list| gas.checked_add(list))
+            .ok_or_else(overflow)?;
+        gas = keys
+            .checked_mul(key_gas)
+            .and_then(|list| gas.checked_add(list))
+            .ok_or_else(overflow)?;
     }
     if rules.prague && tx.authorizations > 0 {
         let per_auth = if rules.glamsterdam {
@@ -157,17 +382,36 @@ pub fn intrinsic_gas(tx: IntrinsicInput<'_>, rules: IntrinsicRules) -> Result<u6
         } else {
             gas::PER_EMPTY_ACCOUNT
         };
-        if (u64::MAX - gas) / per_auth < tx.authorizations {
-            return Err(GAS_UINT_OVERFLOW);
-        }
-        gas += tx.authorizations * per_auth;
+        gas = tx
+            .authorizations
+            .checked_mul(per_auth)
+            .and_then(|auths| gas.checked_add(auths))
+            .ok_or_else(overflow)?;
     }
     Ok(gas)
 }
 
-/// One transaction as the plan reads it.
+/// The Amsterdam calldata floor (EIP-7623 as EIP-7976 and EIP-7981 set it;
+/// evm2 `intrinsic_and_floor_gas` + `tx_floor_cost_with_base`): the
+/// EIP-2780 base plus 64 gas per calldata byte and per access-list byte.
+/// No initcode words, no authorizations. `None` when it exceeds `u64`.
+pub fn floor_gas(tx: IntrinsicInput<'_>) -> Option<u64> {
+    let (addresses, keys) = tx.access_list.unwrap_or_default();
+    let list_bytes = addresses
+        .checked_mul(gas::ACCESS_LIST_ADDRESS_BYTES)?
+        .checked_add(keys.checked_mul(gas::ACCESS_LIST_STORAGE_KEY_BYTES)?)?;
+    let calldata = (tx.data.len() as u64).checked_mul(gas::FLOOR_PER_CALLDATA_BYTE_EIP7976)?;
+    let list = list_bytes.checked_mul(gas::FLOOR_PER_ACCESS_LIST_BYTE_EIP7981)?;
+    eip2780_base(&tx).checked_add(calldata)?.checked_add(list)
+}
+
+/// One transaction as the check reads it (stage 0 decoded it).
 #[derive(Debug, Clone)]
 pub struct PlanTx {
+    /// EIP-2718 type.
+    pub tx_type: u8,
+    /// Chain id; `None` for a pre-EIP-155 legacy transaction.
+    pub chain_id: Option<u64>,
     /// Its sender, recovered by the caller, or why it could not be.
     pub sender: Result<Address, String>,
     /// Nonce.
@@ -176,23 +420,86 @@ pub struct PlanTx {
     pub gas_limit: u64,
     /// Fee cap (the gas price of a legacy or EIP-2930 transaction).
     pub max_fee_per_gas: u128,
-    /// Tip cap; `None` reads as the fee cap.
+    /// Tip cap; `None` for a legacy or EIP-2930 transaction.
     pub max_priority_fee_per_gas: Option<u128>,
     /// Recipient; `None` creates a contract.
     pub to: Option<Address>,
     /// Value.
     pub value: U256,
-    /// Number of blob hashes.
-    pub blob_hashes: usize,
     /// Calldata or init code.
     pub input: alloy_primitives::Bytes,
     /// `(addresses, storage keys)` of the access list.
     pub access_list: Option<(u64, u64)>,
     /// Number of EIP-7702 authorizations.
     pub authorizations: u64,
+    /// The authorities that recover ([`recover_authority`]), in tuple order;
+    /// a tuple that does not recover is left out.
+    pub authorities: Vec<Address>,
 }
 
-/// What the plan reads of the header.
+/// One transaction of a block: decoded, or why it does not decode.
+pub type BlockTx = Result<PlanTx, String>;
+
+/// secp256k1's group order `n`.
+const SECP256K1_N: U256 = alloy_primitives::uint!(
+    0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256
+);
+
+/// The authority of an EIP-7702 tuple, by the coordinator's ruling (draft
+/// F3): it recovers iff y-parity is 0 or 1, `0 < r < n`, `0 < s <= n/2`,
+/// and secp256k1 recovery succeeds. evm2's executor applies the same bounds
+/// (`ethereum/lazy_eip7702.rs` `recover_authority`).
+pub fn recover_authority(auth: &alloy_eips::eip7702::SignedAuthorization) -> Option<Address> {
+    let half = SECP256K1_N >> 1;
+    let (r, s) = (auth.r(), auth.s());
+    if auth.y_parity() > 1 || r.is_zero() || r >= SECP256K1_N || s.is_zero() || s > half {
+        return None;
+    }
+    auth.signature()
+        .ok()?
+        .recover_address_from_prehash(&auth.signature_hash())
+        .ok()
+}
+
+/// The check's view of a decoded transaction with its sender (stage 0 is
+/// left to [`deferred_tx_plan`]): authorities are recovered here.
+pub fn plan_tx(tx: &n42_tx_types::N42TxEnvelope, sender: Result<Address, String>) -> PlanTx {
+    use alloy_consensus::Transaction as _;
+    use alloy_eips::Typed2718 as _;
+    PlanTx {
+        tx_type: tx.ty(),
+        chain_id: tx.chain_id(),
+        sender,
+        nonce: tx.nonce(),
+        gas_limit: tx.gas_limit(),
+        max_fee_per_gas: tx.max_fee_per_gas(),
+        max_priority_fee_per_gas: tx.max_priority_fee_per_gas(),
+        to: tx.kind().to().copied(),
+        value: tx.value(),
+        input: tx.input().clone(),
+        access_list: tx.access_list().map(|list| {
+            (
+                list.len() as u64,
+                list.iter().map(|item| item.storage_keys.len() as u64).sum(),
+            )
+        }),
+        authorizations: tx.authorization_list().map_or(0, |list| list.len() as u64),
+        authorities: tx
+            .authorization_list()
+            .map(|list| list.iter().filter_map(recover_authority).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// Whether stage 0 would refuse a decoded `tx` before its signature (its
+/// type or chain id): the caller then need not recover its sender.
+pub fn envelope_refused(tx: &n42_tx_types::N42TxEnvelope, chain_id: u64) -> bool {
+    use alloy_consensus::Transaction as _;
+    use alloy_eips::Typed2718 as _;
+    !PROFILE1_TX_TYPES.contains(&tx.ty()) || tx.chain_id() != Some(chain_id)
+}
+
+/// What the check reads of the header.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanHeader {
     /// Block number.
@@ -201,121 +508,264 @@ pub struct PlanHeader {
     pub gas_limit: u64,
     /// Base fee.
     pub base_fee: Option<u64>,
+    /// The chain's id.
+    pub chain_id: u64,
 }
 
-/// One sender's transactions in block order (gov5 `deferredSender`).
+/// One sender of the block, in first-appearance order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SenderPlan {
     /// Sender.
     pub address: Address,
-    /// `(nonce, gas limit, fee cap, value)` of each transaction.
-    pub txs: Vec<(u64, u64, u128, U256)>,
-    /// What the block pays the sender before its first transaction.
-    pub credit: U256,
+    /// The index of its first transaction.
+    pub first_index: usize,
+    /// `sum(gasLimit * maxFeePerGas + value)` over its transactions; `None`
+    /// when the sum exceeds `U256` (no balance covers it).
+    pub cost: Option<U256>,
 }
 
-/// A refusal; the text says which rule.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct Refusal(pub String);
+/// The stateless result of a block: its senders and, per transaction in
+/// block order, `(sender slot, nonce)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// The senders in first-appearance order.
+    pub senders: Vec<SenderPlan>,
+    /// Per transaction: its sender's slot in `senders`, and its nonce.
+    pub txs: Vec<(usize, u64)>,
+}
 
-/// gov5 `deferredTxPlan`.
-pub fn deferred_tx_plan(
-    header: PlanHeader,
-    rules: IntrinsicRules,
-    txs: &[PlanTx],
-) -> Result<Vec<SenderPlan>, Refusal> {
-    let number = header.number;
-    let refuse = |message: String| Err(Refusal(message));
-    if txs.is_empty() {
-        return Ok(Vec::new());
+impl Plan {
+    /// Whether the block has no transaction.
+    pub fn is_empty(&self) -> bool {
+        self.txs.is_empty()
     }
-    // gov5 recovers all senders first and reports the lowest failing index.
-    if let Some((index, error)) = txs
-        .iter()
-        .enumerate()
-        .find_map(|(index, tx)| tx.sender.as_ref().err().map(|error| (index, error)))
+}
+
+/// Stage 0 for one decoded transaction at `index`.
+fn check_envelope(header: &PlanHeader, index: usize, tx: &PlanTx) -> Result<Address, Refusal> {
+    let number = header.number;
+    let at = |id, message: String| Err(Refusal::new(id, Some(index), message));
+    if !PROFILE1_TX_TYPES.contains(&tx.tx_type) {
+        return at(
+            CheckId::TxType,
+            format!("block {number} tx {index}: type {:#x} is not includable on Profile 1", tx.tx_type),
+        );
+    }
+    match tx.chain_id {
+        Some(id) if id == header.chain_id => {}
+        Some(id) => {
+            return at(
+                CheckId::ChainId,
+                format!("block {number} tx {index}: chain id {id}, want {}", header.chain_id),
+            );
+        }
+        None => {
+            return at(
+                CheckId::ChainId,
+                format!("block {number} tx {index}: no chain id (pre-EIP-155)"),
+            );
+        }
+    }
+    match &tx.sender {
+        Ok(sender) => Ok(*sender),
+        Err(error) => at(
+            CheckId::Signature,
+            format!("block {number} tx {index}: sender does not recover: {error}"),
+        ),
+    }
+}
+
+/// Stage 1 for one transaction at `index` whose sender is `from`.
+fn check_alone(header: &PlanHeader, index: usize, from: Address, tx: &PlanTx) -> Result<(), Refusal> {
+    let number = header.number;
+    let at = |id, message: String| Err(Refusal::new(id, Some(index), message));
+    let fee_cap = tx.max_fee_per_gas;
+    if let Some(tip) = tx.max_priority_fee_per_gas
+        && tip > fee_cap
     {
-        return refuse(format!(
-            "deferred execution: block {number} tx {index} sender: {error}"
+        return at(
+            CheckId::PriorityFeeAboveFeeCap,
+            format!("block {number} tx {index}: tip {tip} above fee cap {fee_cap}"),
+        );
+    }
+    if let Some(base_fee) = header.base_fee
+        && fee_cap < u128::from(base_fee)
+    {
+        return at(
+            CheckId::FeeCapBelowBaseFee,
+            format!("block {number} tx {index}: fee cap {fee_cap} below base fee {base_fee}"),
+        );
+    }
+    if tx.tx_type == 4 && tx.authorizations == 0 {
+        return at(
+            CheckId::EmptyAuthorizationList,
+            format!("block {number} tx {index}: type-4 transaction without authorizations"),
+        );
+    }
+    if tx.to.is_none() && tx.input.len() > MAX_INITCODE_SIZE {
+        return at(
+            CheckId::InitcodeSize,
+            format!("block {number} tx {index}: initcode of {} bytes", tx.input.len()),
+        );
+    }
+    if tx.nonce == u64::MAX {
+        return at(CheckId::NonceMax, format!("block {number} tx {index}: nonce 2^64-1"));
+    }
+    let input = IntrinsicInput {
+        data: &tx.input,
+        access_list: tx.access_list,
+        authorizations: tx.authorizations,
+        create: tx.to.is_none(),
+        has_value: !tx.value.is_zero(),
+        self_transfer: tx.to == Some(from),
+    };
+    let intrinsic = match intrinsic_gas(input, IntrinsicRules::ALL) {
+        Ok(intrinsic) if intrinsic <= tx.gas_limit => intrinsic,
+        intrinsic => {
+            return at(
+                CheckId::IntrinsicGas,
+                format!("block {number} tx {index}: intrinsic gas {intrinsic:?} exceeds gas limit {}", tx.gas_limit),
+            );
+        }
+    };
+    let floor = match floor_gas(input) {
+        Some(floor) if floor <= tx.gas_limit => floor,
+        floor => {
+            return at(
+                CheckId::FloorGas,
+                format!("block {number} tx {index}: calldata floor {floor:?} exceeds gas limit {}", tx.gas_limit),
+            );
+        }
+    };
+    let needed = intrinsic.max(floor);
+    if needed > EXECUTION_GAS_CAP {
+        return at(
+            CheckId::ExecutionGasCap,
+            format!("block {number} tx {index}: max(intrinsic, floor) {needed} exceeds 2^24"),
+        );
+    }
+    Ok(())
+}
+
+/// The rewards a Profile-1 block pays (the draft's derivation, gov5's
+/// `Finalize`): none when `reward` is zero; otherwise `(coinbase, reward)`,
+/// followed by `(faucet, reward)` when the faucet is set and non-zero. The
+/// node's builder and check derive the same list from the genesis
+/// (`n42_node::sinks::Gov5WithdrawalSource`).
+pub fn profile1_block_rewards(
+    coinbase: Address,
+    reward: U256,
+    faucet: Address,
+) -> Vec<n42_consensus::Gov5Reward> {
+    let mut rewards = Vec::new();
+    if !reward.is_zero() {
+        rewards.push(n42_consensus::Gov5Reward { address: coinbase, amount: reward });
+        if !faucet.is_zero() {
+            rewards.push(n42_consensus::Gov5Reward { address: faucet, amount: reward });
+        }
+    }
+    rewards
+}
+
+/// `rewards_root`, then `rewards_body`: the header's withdrawals root is the
+/// rewards commitment of `paid` (B6: `keccak256` of the concatenated
+/// `rlp([address, amount])`, one spelling), and the body's rewards are
+/// exactly `paid`, in order.
+pub fn check_rewards(
+    number: u64,
+    header_root: Option<B256>,
+    body: &[n42_consensus::Gov5Reward],
+    paid: &[n42_consensus::Gov5Reward],
+) -> Result<(), Refusal> {
+    let paid_root = n42_consensus::gov5_native_rewards_root(paid);
+    if header_root != Some(paid_root) {
+        return Err(Refusal::new(
+            CheckId::RewardsRoot,
+            None,
+            format!(
+                "block {number}: withdrawals root {header_root:?}, the rewards the block pays commit to {paid_root}"
+            ),
         ));
     }
-    let mut block_gas: u64 = 0;
-    let mut by_sender: std::collections::HashMap<Address, usize> = Default::default();
-    let mut incoming: std::collections::HashMap<Address, U256> = Default::default();
-    let mut plan: Vec<SenderPlan> = Vec::new();
+    if body != paid {
+        return Err(Refusal::new(
+            CheckId::RewardsBody,
+            None,
+            format!(
+                "block {number}: the body pays {} rewards (root {}), not the block's {}",
+                body.len(),
+                n42_consensus::gov5_native_rewards_root(body),
+                paid.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The block's stateless stages (0 to 3) in the draft's order.
+pub fn deferred_tx_plan(header: PlanHeader, txs: &[BlockTx]) -> Result<Plan, Refusal> {
+    let number = header.number;
+    // Stage 0, by transaction index.
+    let mut decoded = Vec::with_capacity(txs.len());
     for (index, tx) in txs.iter().enumerate() {
-        let from = *tx.sender.as_ref().expect("checked above");
-        if tx.gas_limit > header.gas_limit.wrapping_sub(block_gas) {
-            return refuse(format!(
-                "deferred execution: block {number} exceeds its gas limit at tx {index}"
+        let tx = tx.as_ref().map_err(|error| {
+            Refusal::new(
+                CheckId::TxDecode,
+                Some(index),
+                format!("block {number} tx {index} does not decode: {error}"),
+            )
+        })?;
+        decoded.push((check_envelope(&header, index, tx)?, tx));
+    }
+    // Stage 1, by transaction index.
+    for (index, (from, tx)) in decoded.iter().enumerate() {
+        check_alone(&header, index, *from, tx)?;
+    }
+    // Stage 2: the sum of gas limits (u128: no wrap).
+    let block_gas: u128 = decoded.iter().map(|(_, tx)| u128::from(tx.gas_limit)).sum();
+    if block_gas > u128::from(header.gas_limit) {
+        return Err(Refusal::new(
+            CheckId::BlockGas,
+            None,
+            format!("block {number}: gas limits sum to {block_gas}, above {}", header.gas_limit),
+        ));
+    }
+    // Stage 3: no recovered authority sends in the block.
+    let senders: std::collections::HashSet<Address> =
+        decoded.iter().map(|(from, _)| *from).collect();
+    for (index, (_, tx)) in decoded.iter().enumerate() {
+        if let Some(authority) = tx.authorities.iter().find(|authority| senders.contains(*authority)) {
+            return Err(Refusal::new(
+                CheckId::AuthorityIsSender,
+                Some(index),
+                format!("block {number} tx {index}: authority {authority} is a sender of the block"),
             ));
-        }
-        block_gas += tx.gas_limit;
-        if tx.blob_hashes > 0 {
-            return refuse(format!(
-                "deferred execution: block {number} tx {index}: blob transactions are not includable under deferred execution"
-            ));
-        }
-        let fee_cap = tx.max_fee_per_gas;
-        let tip = tx.max_priority_fee_per_gas.unwrap_or(fee_cap);
-        if fee_cap < tip {
-            return refuse(format!(
-                "deferred execution: block {number} tx {index}: max priority fee per gas higher than max fee per gas: address {from}, tip: {tip}, gasFeeCap: {fee_cap}"
-            ));
-        }
-        if let Some(base_fee) = header.base_fee
-            && fee_cap < u128::from(base_fee)
-        {
-            return refuse(format!(
-                "deferred execution: block {number} tx {index}: max fee per gas less than block base fee: address {from}, gasFeeCap: {fee_cap} baseFee: {base_fee}"
-            ));
-        }
-        let create = tx.to.is_none();
-        let has_value = !tx.value.is_zero();
-        let self_transfer = tx.to == Some(from);
-        let intrinsic = intrinsic_gas(
-            IntrinsicInput {
-                data: &tx.input,
-                access_list: tx.access_list,
-                authorizations: tx.authorizations,
-                create,
-                has_value,
-                self_transfer,
-            },
-            rules,
-        )
-        .map_err(|error| Refusal(format!("deferred execution: block {number} tx {index}: {error}")))?;
-        if intrinsic > tx.gas_limit {
-            return refuse(format!(
-                "deferred execution: block {number} tx {index}: intrinsic gas {intrinsic} exceeds gas limit {}",
-                tx.gas_limit
-            ));
-        }
-        let at = *by_sender.entry(from).or_insert_with(|| {
-            plan.push(SenderPlan {
-                address: from,
-                txs: Vec::new(),
-                credit: incoming.get(&from).copied().unwrap_or_default(),
-            });
-            plan.len() - 1
-        });
-        plan[at]
-            .txs
-            .push((tx.nonce, tx.gas_limit, tx.max_fee_per_gas, tx.value));
-        // What this transaction pays its recipient, for senders that appear
-        // later in the block. A self-transfer changes nothing, a creation
-        // has no recipient.
-        if let Some(to) = tx.to
-            && has_value
-            && !self_transfer
-        {
-            let credit = incoming.entry(to).or_default();
-            // Unreachable with real balances; no credit rather than a claim.
-            *credit = credit.checked_add(tx.value).unwrap_or_default();
         }
     }
+    let mut plan = Plan::default();
+    let mut slots: std::collections::HashMap<Address, usize> = Default::default();
+    for (index, (from, tx)) in decoded.iter().enumerate() {
+        let slot = *slots.entry(*from).or_insert_with(|| {
+            plan.senders.push(SenderPlan {
+                address: *from,
+                first_index: index,
+                cost: Some(U256::ZERO),
+            });
+            plan.senders.len() - 1
+        });
+        let sender = &mut plan.senders[slot];
+        sender.cost = sender.cost.and_then(|cost| cost.checked_add(worst_case(tx)?));
+        plan.txs.push((slot, tx.nonce));
+    }
     Ok(plan)
+}
+
+/// `gasLimit * maxFeePerGas + value` (no blob gas on Profile 1); `None`
+/// beyond `U256`.
+fn worst_case(tx: &PlanTx) -> Option<U256> {
+    U256::from(tx.gas_limit)
+        .checked_mul(U256::from(tx.max_fee_per_gas))?
+        .checked_add(tx.value)
 }
 
 /// What the check reads of a sender in the parent's post-state.
@@ -329,118 +779,131 @@ pub struct SenderState {
     pub code_hash: Option<B256>,
 }
 
+impl SenderState {
+    /// Whether the account has code, an EIP-7702 delegation included.
+    pub fn has_code(&self) -> bool {
+        self.code_hash
+            .is_some_and(|hash| hash != B256::ZERO && hash != EMPTY_CODE_HASH)
+    }
+}
+
 /// keccak256 of empty code.
 const EMPTY_CODE_HASH: B256 =
     alloy_primitives::b256!("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
 
-/// gov5 `checkSenderStates`: `read` gives a sender's state in the parent's
-/// post-state (`None` for an account that does not exist). A read error is
-/// returned as `Err(Ok(error))`, a refusal as `Err(Err(refusal))`.
+/// Stages 4 and 5 against the parent's post-state: `read` gives a sender's
+/// state there (`None` for an account that does not exist: nonce 0,
+/// balance 0, no code), once per sender. A read error is returned as
+/// `Err(Ok(error))`, a refusal as `Err(Err(refusal))`.
 pub fn check_sender_states<E>(
     number: u64,
-    plan: &[SenderPlan],
+    plan: &Plan,
     mut read: impl FnMut(&Address) -> Result<Option<SenderState>, E>,
 ) -> Result<(), Result<E, Refusal>> {
-    let refuse = |message: String| Err(Err(Refusal(message)));
-    for sender in plan {
-        let from = sender.address;
-        let short = alloy_primitives::hex::encode(&from.as_slice()[..4]);
-        let account = read(&from).map_err(Ok)?;
-        let (mut nonce, mut balance) = (0u64, U256::ZERO);
-        if let Some(account) = account {
-            nonce = account.nonce;
-            balance = account.balance;
-            // EIP-3607: a sender with code cannot originate.
-            if let Some(code_hash) = account.code_hash
-                && code_hash != B256::ZERO
-                && code_hash != EMPTY_CODE_HASH
-            {
-                return refuse(format!(
-                    "deferred execution: block {number} sender {short} has code"
-                ));
+    let mut states: Vec<Option<SenderState>> = vec![None; plan.senders.len()];
+    let mut next_nonce: Vec<u64> = vec![0; plan.senders.len()];
+    // Stage 4, by transaction index.
+    for (index, &(slot, nonce)) in plan.txs.iter().enumerate() {
+        let address = plan.senders[slot].address;
+        if states[slot].is_none() {
+            let state = read(&address).map_err(Ok)?.unwrap_or_default();
+            if state.has_code() {
+                return Err(Err(Refusal::new(
+                    CheckId::SenderCode,
+                    Some(index),
+                    format!("block {number} tx {index}: sender {address} has code"),
+                )));
             }
+            next_nonce[slot] = state.nonce;
+            states[slot] = Some(state);
         }
-        let mut cost = U256::ZERO;
-        for &(tx_nonce, gas_limit, fee_cap, value) in &sender.txs {
-            if tx_nonce != nonce {
-                return refuse(format!(
-                    "deferred execution: block {number} sender {short} nonce {tx_nonce}, state expects {nonce}"
-                ));
-            }
-            if nonce == u64::MAX {
-                return refuse(format!(
-                    "deferred execution: block {number} sender {short} nonce at its maximum"
-                ));
-            }
-            nonce += 1;
-            let Some(gas_cost) = U256::from(gas_limit).checked_mul(U256::from(fee_cap)) else {
-                return refuse(format!(
-                    "deferred execution: block {number} sender {short} gas cost overflows"
-                ));
-            };
-            let Some(next) = cost.checked_add(gas_cost).and_then(|cost| cost.checked_add(value))
-            else {
-                return refuse(format!(
-                    "deferred execution: block {number} sender {short} cost overflows"
-                ));
-            };
-            cost = next;
+        if nonce != next_nonce[slot] {
+            return Err(Err(Refusal::new(
+                CheckId::Nonce,
+                Some(index),
+                format!(
+                    "block {number} tx {index}: sender {address} nonce {nonce}, expected {}",
+                    next_nonce[slot]
+                ),
+            )));
         }
-        if !sender.credit.is_zero() {
-            balance = balance.checked_add(sender.credit).unwrap_or(U256::MAX);
-        }
-        if cost > balance {
-            return refuse(format!(
-                "deferred execution: block {number} sender {short} worst-case cost {cost} exceeds balance {balance}"
-            ));
+        // Stage 1 refused nonce 2^64-1, so this does not wrap.
+        next_nonce[slot] = nonce + 1;
+    }
+    // Stage 5, per sender in first-appearance order: the parent balance
+    // alone.
+    for (slot, sender) in plan.senders.iter().enumerate() {
+        let balance = states[slot].map(|state| state.balance).unwrap_or_default();
+        if sender.cost.is_none_or(|cost| cost > balance) {
+            let cost = sender
+                .cost
+                .map_or_else(|| "more than 2^256".to_string(), |cost| cost.to_string());
+            return Err(Err(Refusal::new(
+                CheckId::Balance,
+                Some(sender.first_index),
+                format!(
+                    "block {number}: sender {} worst-case cost {cost} exceeds its parent balance {balance}",
+                    sender.address
+                ),
+            )));
         }
     }
     Ok(())
 }
 
-/// The builder's includability filter (design 3.3): the same rules as
-/// [`deferred_tx_plan`] + [`check_sender_states`], applied one transaction
-/// at a time to the block being built, so that every block this node
-/// proposes passes the check on gov5 and on n42-26 followers. A transaction
-/// is [`IncludabilityFilter::admit`]ted (checked, nothing changed) and then,
-/// once the builder has executed it, [`IncludabilityFilter::commit`]ted.
+/// The whole per-transaction rule (stages 0 to 5) on a block.
+pub fn check_block<E>(
+    header: PlanHeader,
+    txs: &[BlockTx],
+    read: impl FnMut(&Address) -> Result<Option<SenderState>, E>,
+) -> Result<(), Result<E, Refusal>> {
+    let plan = deferred_tx_plan(header, txs).map_err(Err)?;
+    check_sender_states(header.number, &plan, read)
+}
+
+/// The builder's includability filter (design 3.3): the rule of
+/// [`check_block`] applied one transaction at a time to the block being
+/// built, so that every block this node proposes passes the check. A
+/// transaction is [`IncludabilityFilter::admit`]ted (checked, nothing
+/// changed) and then, once the builder has executed it,
+/// [`IncludabilityFilter::commit`]ted.
 #[derive(Debug)]
 pub struct IncludabilityFilter {
     header: PlanHeader,
-    rules: IntrinsicRules,
     block_gas: u64,
+    included: usize,
     senders: std::collections::HashMap<Address, SenderTrack>,
-    incoming: std::collections::HashMap<Address, U256>,
+    authorities: std::collections::HashSet<Address>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct SenderTrack {
     next_nonce: u64,
-    /// Balance in the parent's post-state plus the block's earlier credits
-    /// to the sender at its first transaction (saturating).
-    funds: U256,
+    /// The parent balance.
+    balance: U256,
+    /// The worst case of the sender's committed transactions.
     cost: U256,
 }
 
 /// A transaction that passed [`IncludabilityFilter::admit`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[must_use]
 pub struct Admitted {
     sender: Address,
     gas_limit: u64,
     track: SenderTrack,
-    credit_to: Option<(Address, U256)>,
+    authorities: Vec<Address>,
 }
 
 impl IncludabilityFilter {
-    /// A filter for the block `header` under `rules`.
-    pub fn new(header: PlanHeader, rules: IntrinsicRules) -> Self {
+    /// A filter for the block `header`.
+    pub fn new(header: PlanHeader) -> Self {
         Self {
             header,
-            rules,
             block_gas: 0,
+            included: 0,
             senders: Default::default(),
-            incoming: Default::default(),
+            authorities: Default::default(),
         }
     }
 
@@ -453,101 +916,73 @@ impl IncludabilityFilter {
         read: impl FnOnce(&Address) -> Result<Option<SenderState>, E>,
     ) -> Result<Admitted, Result<E, Refusal>> {
         let number = self.header.number;
-        let index = "next";
-        let refuse = |message: String| Err(Err(Refusal(message)));
-        let from = match &tx.sender {
-            Ok(from) => *from,
-            Err(error) => {
-                return refuse(format!("deferred execution: block {number} tx {index} sender: {error}"));
-            }
+        let index = self.included;
+        // The candidate's index in the block, except for the block-wide
+        // `block_gas`.
+        let refuse = |id, message: String| {
+            let at = (id != CheckId::BlockGas).then_some(index);
+            Err(Err(Refusal::new(id, at, message)))
         };
-        if tx.gas_limit > self.header.gas_limit.saturating_sub(self.block_gas) {
-            return refuse(format!(
-                "deferred execution: block {number} exceeds its gas limit at tx {index}"
-            ));
+        let from = check_envelope(&self.header, index, tx).map_err(Err)?;
+        check_alone(&self.header, index, from, tx).map_err(Err)?;
+        if u128::from(self.block_gas) + u128::from(tx.gas_limit) > u128::from(self.header.gas_limit) {
+            return refuse(CheckId::BlockGas, format!("block {number}: the gas limits would exceed the block's"));
         }
-        // The stateless rules, exactly as the plan applies them.
-        let single = deferred_tx_plan(
-            PlanHeader {
-                gas_limit: tx.gas_limit,
-                ..self.header
-            },
-            self.rules,
-            std::slice::from_ref(tx),
-        )
-        .map_err(Err)?;
-        debug_assert_eq!(single.len(), 1);
+        if self.authorities.contains(&from)
+            || tx
+                .authorities
+                .iter()
+                .any(|authority| *authority == from || self.senders.contains_key(authority))
+        {
+            return refuse(
+                CheckId::AuthorityIsSender,
+                format!("block {number}: an authority of the block would also be a sender"),
+            );
+        }
         let mut track = match self.senders.get(&from) {
             Some(track) => *track,
             None => {
-                let mut track = SenderTrack {
-                    next_nonce: 0,
-                    funds: U256::ZERO,
+                let state = read(&from).map_err(Ok)?.unwrap_or_default();
+                if state.has_code() {
+                    return refuse(CheckId::SenderCode, format!("block {number}: sender {from} has code"));
+                }
+                SenderTrack {
+                    next_nonce: state.nonce,
+                    balance: state.balance,
                     cost: U256::ZERO,
-                };
-                if let Some(account) = read(&from).map_err(Ok)? {
-                    if let Some(code_hash) = account.code_hash
-                        && code_hash != B256::ZERO
-                        && code_hash != EMPTY_CODE_HASH
-                    {
-                        let short = alloy_primitives::hex::encode(&from.as_slice()[..4]);
-                        return refuse(format!(
-                            "deferred execution: block {number} sender {short} has code"
-                        ));
-                    }
-                    track.next_nonce = account.nonce;
-                    track.funds = account.balance;
                 }
-                if let Some(credit) = self.incoming.get(&from) {
-                    track.funds = track.funds.checked_add(*credit).unwrap_or(U256::MAX);
-                }
-                track
             }
         };
-        let plan = SenderPlan {
-            address: from,
-            txs: vec![(tx.nonce, tx.gas_limit, tx.max_fee_per_gas, tx.value)],
-            credit: U256::ZERO,
-        };
-        // The sender's earlier transactions are accounted in `track`: check
-        // this one against what is left.
-        let state = SenderState {
-            nonce: track.next_nonce,
-            balance: track.funds.saturating_sub(track.cost),
-            code_hash: None,
-        };
-        if track.cost > track.funds {
-            return refuse(format!(
-                "deferred execution: block {number} sender worst-case cost exceeds balance"
-            ));
+        if tx.nonce != track.next_nonce {
+            return refuse(
+                CheckId::Nonce,
+                format!("block {number}: sender {from} nonce {}, expected {}", tx.nonce, track.next_nonce),
+            );
         }
-        check_sender_states::<std::convert::Infallible>(number, &[plan], |_| Ok(Some(state)))
-            .map_err(|error| match error {
-                Ok(never) => match never {},
-                Err(refusal) => Err(refusal),
-            })?;
+        match worst_case(tx).and_then(|cost| track.cost.checked_add(cost)) {
+            Some(cost) if cost <= track.balance => track.cost = cost,
+            _ => {
+                return refuse(
+                    CheckId::Balance,
+                    format!("block {number}: sender {from} worst case exceeds its parent balance"),
+                );
+            }
+        }
         track.next_nonce += 1;
-        track.cost += U256::from(tx.gas_limit) * U256::from(tx.max_fee_per_gas) + tx.value;
-        let credit_to = match tx.to {
-            Some(to) if !tx.value.is_zero() && to != from => Some((to, tx.value)),
-            _ => None,
-        };
         Ok(Admitted {
             sender: from,
             gas_limit: tx.gas_limit,
             track,
-            credit_to,
+            authorities: tx.authorities.clone(),
         })
     }
 
     /// Records an admitted transaction the builder included.
     pub fn commit(&mut self, admitted: Admitted) {
         self.block_gas += admitted.gas_limit;
+        self.included += 1;
         self.senders.insert(admitted.sender, admitted.track);
-        if let Some((to, value)) = admitted.credit_to {
-            let credit = self.incoming.entry(to).or_default();
-            *credit = credit.checked_add(value).unwrap_or_default();
-        }
+        self.authorities.extend(admitted.authorities);
     }
 }
 
@@ -561,23 +996,38 @@ pub enum DeferredCheck {
     /// Not decidable yet (the parent's result or post-state is not here):
     /// the vote waits for the block's import instead.
     Retry(String),
-    /// The block is refused; the Round-1 vote is withheld.
+    /// The block is refused; the Round-1 vote is withheld. A refusal by the
+    /// includability rule reads `"<check id>: ..."` ([`CheckId::of_reason`]).
     Refused(String),
     /// This execution layer cannot check (not a Profile-1 node).
     Unsupported,
+}
+
+impl DeferredCheck {
+    /// The rule's check id of a refusal.
+    pub fn check_id(&self) -> Option<CheckId> {
+        match self {
+            Self::Refused(reason) => CheckId::of_reason(reason),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const CHAIN: u64 = 1144;
+
     fn address(byte: u8) -> Address {
         Address::repeat_byte(byte)
     }
 
-    /// A 21000-gas EIP-1559 transfer (gov5 `signTo`: tip 1, fee cap 1 gwei).
+    /// A 21000-gas EIP-1559 transfer (tip 1, fee cap 1 gwei).
     fn transfer(from: Address, nonce: u64, to: Address, value: u64) -> PlanTx {
         PlanTx {
+            tx_type: 2,
+            chain_id: Some(CHAIN),
             sender: Ok(from),
             nonce,
             gas_limit: 21_000,
@@ -585,10 +1035,10 @@ mod tests {
             max_priority_fee_per_gas: Some(1),
             to: Some(to),
             value: U256::from(value),
-            blob_hashes: 0,
             input: Default::default(),
             access_list: None,
             authorizations: 0,
+            authorities: Vec::new(),
         }
     }
 
@@ -597,145 +1047,164 @@ mod tests {
             number: 10,
             gas_limit,
             base_fee: Some(base_fee),
+            chain_id: CHAIN,
         }
     }
 
-    /// gov5 `buildSignedTxs`: one transfer from each of `n` senders.
-    fn many(n: usize) -> Vec<PlanTx> {
-        (0..n)
-            .map(|i| {
-                let mut from = [0u8; 20];
-                from[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
-                transfer(Address::from(from), 0, address(0xee), 1)
-            })
-            .collect()
+    fn ok(txs: Vec<PlanTx>) -> Vec<BlockTx> {
+        txs.into_iter().map(Ok).collect()
     }
 
-    /// gov5 `TestDeferredTxPlanRecoversWithoutFrom`: one entry per sender,
-    /// in block order.
-    #[test]
-    fn plan_groups_senders_in_block_order() {
-        let txs = many(3000);
-        let plan = deferred_tx_plan(header(21_000 * 4000, 1_000_000_000), IntrinsicRules::ALL, &txs)
-            .unwrap();
-        assert_eq!(plan.len(), txs.len());
-        for (sender, tx) in plan.iter().zip(&txs) {
-            assert_eq!(Ok(sender.address), tx.sender);
-            assert_eq!(sender.txs.len(), 1);
-        }
-        // Two transactions of one sender stay together, in order.
-        let (a, b) = (address(1), address(2));
-        let txs = [transfer(a, 0, b, 1), transfer(b, 0, a, 1), transfer(a, 1, b, 1)];
-        let plan = deferred_tx_plan(header(21_000 * 10, 1), IntrinsicRules::ALL, &txs).unwrap();
-        assert_eq!(plan.iter().map(|sender| sender.address).collect::<Vec<_>>(), vec![a, b]);
-        assert_eq!(plan[0].txs.iter().map(|tx| tx.0).collect::<Vec<_>>(), vec![0, 1]);
+    fn rich(_: &Address) -> Result<Option<SenderState>, ()> {
+        Ok(Some(SenderState {
+            nonce: 0,
+            balance: U256::MAX >> 1,
+            code_hash: None,
+        }))
     }
 
-    /// gov5 `TestDeferredTxPlanStatelessRules` and
-    /// `TestAuditDeferredPlanRejectsGasOverflow`, as a table.
-    #[test]
-    fn plan_stateless_rules() {
-        let txs = many(3000);
-        let mut bad = txs.clone();
-        bad[2800].sender = Err("invalid signature".into());
-        bad[100].sender = Err("invalid signature".into());
-        let mut overflow = vec![transfer(address(7), 0, address(1), 0), transfer(address(7), 1, address(1), 0)];
-        overflow[1].gas_limit = u64::MAX;
-        let mut tip_above = vec![transfer(address(7), 0, address(1), 0)];
-        tip_above[0].max_priority_fee_per_gas = Some(2_000_000_000);
-        let mut blob = vec![transfer(address(7), 0, address(1), 0)];
-        blob[0].blob_hashes = 1;
-        let mut short_gas = vec![transfer(address(7), 0, address(1), 1)];
-        short_gas[0].gas_limit = 20_999;
-        let cases: Vec<(&str, PlanHeader, Vec<PlanTx>, &str)> = vec![
-            ("fee cap below the base fee", header(21_000 * 4000, 2_000_000_000), txs.clone(), "less than block base fee"),
-            ("block gas limit", header(21_000 * 10, 1), txs.clone(), "exceeds its gas limit at tx 10"),
-            ("lowest failing sender index", header(21_000 * 4000, 1), bad, "tx 100 sender"),
-            ("gas overflow", header(u64::MAX, 1_000_000_000), overflow, "gas limit"),
-            ("tip above fee cap", header(21_000, 1), tip_above, "higher than max fee per gas"),
-            ("blob transaction", header(21_000, 1), blob, "blob transactions are not includable"),
-            ("intrinsic gas", header(21_000, 1), short_gas, "intrinsic gas 21000 exceeds gas limit 20999"),
-        ];
-        for (name, header, txs, expected) in cases {
-            let error = deferred_tx_plan(header, IntrinsicRules::ALL, &txs).unwrap_err();
-            assert!(error.0.contains(expected), "{name}: {error}");
-        }
-    }
-
-    /// gov5 `TestDeferredTxPlanCreditsEarlierPaymentsInTheBlock` and
-    /// `TestDeferredTxPlanIgnoresLaterPayments`.
-    #[test]
-    fn plan_credits_earlier_payments_only() {
-        let (payer, spender, sink) = (address(0xa1), address(0xa2), address(0xcc));
-        let fund = transfer(payer, 0, spender, 5_000_000);
-        let spend = transfer(spender, 0, sink, 1);
-        let plan = deferred_tx_plan(header(21_000 * 10, 1_000_000_000), IntrinsicRules::ALL, &[fund.clone(), spend.clone()]).unwrap();
-        let credit = plan.iter().find(|sender| sender.address == spender).unwrap().credit;
-        assert_eq!(credit, U256::from(5_000_000));
-        let plan = deferred_tx_plan(header(21_000 * 10, 1_000_000_000), IntrinsicRules::ALL, &[spend, fund]).unwrap();
-        assert!(plan.iter().find(|sender| sender.address == spender).unwrap().credit.is_zero());
-        // A self-transfer and a creation credit nobody.
-        let mut create = transfer(payer, 1, sink, 9);
-        create.to = None;
-        create.gas_limit = 100_000;
-        let plan = deferred_tx_plan(
-            header(1_000_000, 1),
-            IntrinsicRules::ALL,
-            &[transfer(sink, 0, sink, 5), create, transfer(sink, 1, payer, 1)],
-        )
-        .unwrap();
-        assert!(plan.iter().all(|sender| sender.credit.is_zero()));
-    }
-
-    #[test]
-    fn sender_states() {
-        let (a, b) = (address(0xa1), address(0xb2));
-        let worst = U256::from(21_000u64 * 1_000_000_000 + 1);
-        let plan = |txs: Vec<PlanTx>| deferred_tx_plan(header(21_000 * 10, 1), IntrinsicRules::ALL, &txs).unwrap();
-        let state = |nonce, balance: U256, code: Option<B256>| move |_: &Address| -> Result<Option<SenderState>, ()> {
-            Ok(Some(SenderState { nonce, balance, code_hash: code }))
-        };
-        let refusal = |result: Result<(), Result<(), Refusal>>| match result {
-            Err(Err(refusal)) => refusal.0,
+    fn id(result: Result<(), Result<(), Refusal>>) -> (CheckId, Option<usize>) {
+        match result {
+            Err(Err(refusal)) => (refusal.id, refusal.index),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ids_round_trip_in_the_draft_order() {
+        let draft = [
+            "tx_decode", "tx_type", "chain_id", "signature", "priority_fee_above_fee_cap",
+            "fee_cap_below_base_fee", "empty_authorization_list", "initcode_size", "nonce_max",
+            "intrinsic_gas", "floor_gas", "execution_gas_cap", "block_gas", "authority_is_sender",
+            "sender_code", "nonce", "balance",
+        ];
+        let ours: Vec<&str> = CheckId::ORDER[11..].iter().map(|id| id.as_str()).collect();
+        assert_eq!(ours, draft);
+        for id in CheckId::ORDER {
+            assert_eq!(CheckId::from_id(id.as_str()), Some(id));
+            let refused = DeferredCheck::Refused(Refusal::new(id, None, "x").to_string());
+            assert_eq!(refused.check_id(), Some(id));
+        }
+        assert_eq!(DeferredCheck::Refused("state_root: no".into()).check_id(), None);
+    }
+
+    /// No credit: a sender paid earlier in the block is judged on its parent
+    /// balance alone (draft section 4; this inverts the gov5 port's credit).
+    #[test]
+    fn no_in_block_credit() {
+        let (payer, spender, sink) = (address(0xa1), address(0xa2), address(0xcc));
+        let one = U256::from(21_000u64 * 1_000_000_000 + 1);
+        let txs = ok(vec![
+            transfer(payer, 0, spender, 1_000_000_000_000_000_000),
+            transfer(spender, 0, sink, 1),
+        ]);
+        let state = move |who: &Address| -> Result<Option<SenderState>, ()> {
+            Ok((*who == payer).then_some(SenderState {
+                nonce: 0,
+                balance: U256::from(10u64).pow(U256::from(20)),
+                code_hash: None,
+            }))
         };
-        // Includable: nonce from the state, worst case covered.
-        assert_eq!(check_sender_states(10, &plan(vec![transfer(a, 3, b, 1)]), state(3, worst, None)), Ok(()));
-        assert_eq!(check_sender_states(10, &plan(vec![transfer(a, 3, b, 1)]), state(3, worst, Some(EMPTY_CODE_HASH))), Ok(()));
-        // Nonce gap and reuse.
-        assert!(refusal(check_sender_states(10, &plan(vec![transfer(a, 4, b, 1)]), state(3, worst, None))).contains("nonce 4, state expects 3"));
-        assert!(refusal(check_sender_states(10, &plan(vec![transfer(a, 3, b, 1), transfer(a, 5, b, 1)]), state(3, worst * U256::from(2), None))).contains("nonce 5, state expects 4"));
-        // Worst-case cost: gas * fee cap + value, summed over the sender.
-        assert!(refusal(check_sender_states(10, &plan(vec![transfer(a, 3, b, 1)]), state(3, worst - U256::from(1), None))).contains("worst-case cost"));
-        // EIP-3607.
-        assert!(refusal(check_sender_states(10, &plan(vec![transfer(a, 3, b, 1)]), state(3, worst, Some(B256::repeat_byte(1))))).contains("has code"));
-        // A sender that does not exist has nonce 0 and nothing to pay with.
-        let missing = |_: &Address| -> Result<Option<SenderState>, ()> { Ok(None) };
-        assert!(refusal(check_sender_states(10, &plan(vec![transfer(a, 0, b, 1)]), missing)).contains("worst-case cost"));
-        // ... unless the block paid it first.
-        let txs = plan(vec![transfer(b, 0, a, 1_000_000_000_000_000), transfer(a, 0, b, 1)]);
-        let rich_b = |who: &Address| -> Result<Option<SenderState>, ()> {
-            Ok((*who == b).then_some(SenderState { nonce: 0, balance: U256::MAX >> 1, code_hash: None }))
+        assert_eq!(id(check_block(header(21_000 * 10, 1), &txs, state)), (CheckId::Balance, Some(1)));
+        // The spender funded at the parent: accepted.
+        let funded = move |who: &Address| -> Result<Option<SenderState>, ()> {
+            Ok(Some(SenderState { nonce: 0, balance: if *who == payer { U256::MAX >> 1 } else { one }, code_hash: None }))
         };
-        assert_eq!(check_sender_states(10, &txs, rich_b), Ok(()));
-        // Nonce at its maximum.
-        assert!(refusal(check_sender_states(10, &plan(vec![transfer(a, u64::MAX, b, 1)]), state(u64::MAX, worst, None))).contains("nonce at its maximum"));
+        assert_eq!(check_block(header(21_000 * 10, 1), &txs, funded), Ok(()));
+    }
+
+    #[test]
+    fn authorities_and_code() {
+        let (a, b, c) = (address(0xa1), address(0xb2), address(0xc3));
+        let mut set_code = transfer(b, 0, c, 0);
+        set_code.tx_type = 4;
+        set_code.gas_limit = 100_000;
+        set_code.authorizations = 1;
+        set_code.authorities = vec![a];
+        let hdr = header(1_000_000, 1);
+        // Either order, and self-sponsored.
+        let both = ok(vec![set_code.clone(), transfer(a, 0, c, 1)]);
+        assert_eq!(id(check_block(hdr, &both, rich)), (CheckId::AuthorityIsSender, Some(0)));
+        let reverse = ok(vec![transfer(a, 0, c, 1), set_code.clone()]);
+        assert_eq!(id(check_block(hdr, &reverse, rich)), (CheckId::AuthorityIsSender, Some(1)));
+        let mut own = set_code.clone();
+        own.authorities = vec![b];
+        assert_eq!(id(check_block(hdr, &ok(vec![own]), rich)), (CheckId::AuthorityIsSender, Some(0)));
+        // A relayed authorization alone is fine.
+        assert_eq!(check_block(hdr, &ok(vec![set_code]), rich), Ok(()));
+        // Code, a delegation included, refuses at the sender's first tx.
+        let coded = |_: &Address| -> Result<Option<SenderState>, ()> {
+            Ok(Some(SenderState { nonce: 0, balance: U256::MAX, code_hash: Some(B256::repeat_byte(1)) }))
+        };
+        assert_eq!(id(check_block(hdr, &ok(vec![transfer(a, 1, c, 1)]), coded)), (CheckId::SenderCode, Some(0)));
+    }
+
+    #[test]
+    fn gas_rules() {
+        let (a, c) = (address(0xa1), address(0xc3));
+        let hdr = header(480_000_000, 1);
+        let mut floor = transfer(a, 0, c, 0);
+        floor.input = vec![0xff; 256].into();
+        // Intrinsic 15,000 + 16 x 256; floor 15,000 + 64 x 256.
+        floor.gas_limit = 15_000 + 64 * 256;
+        assert_eq!(check_block(hdr, &ok(vec![floor.clone()]), rich), Ok(()));
+        floor.gas_limit -= 1;
+        assert_eq!(id(check_block(hdr, &ok(vec![floor.clone()]), rich)), (CheckId::FloorGas, Some(0)));
+        floor.gas_limit = 15_000 + 16 * 256 - 1;
+        assert_eq!(id(check_block(hdr, &ok(vec![floor.clone()]), rich)), (CheckId::IntrinsicGas, Some(0)));
+        // The 2^24 cap binds max(intrinsic, floor), not the gas limit.
+        let mut big = transfer(a, 0, c, 0);
+        big.gas_limit = 40_000_000;
+        big.input = vec![0; ((EXECUTION_GAS_CAP - 15_000) / 64) as usize].into();
+        assert_eq!(check_block(hdr, &ok(vec![big.clone()]), rich), Ok(()));
+        big.input = vec![0; ((EXECUTION_GAS_CAP - 15_000) / 64 + 1) as usize].into();
+        assert_eq!(id(check_block(hdr, &ok(vec![big]), rich)), (CheckId::ExecutionGasCap, Some(0)));
+        // Block gas is the sum, after stage 1 of every transaction.
+        let mut fat = vec![transfer(a, 0, c, 0), transfer(a, 1, c, 0), transfer(a, 2, c, 0)];
+        for tx in &mut fat {
+            tx.gas_limit = 170_000_000;
+        }
+        assert_eq!(id(check_block(hdr, &ok(fat.clone()), rich)), (CheckId::BlockGas, None));
+        fat[2].max_priority_fee_per_gas = Some(u128::MAX);
+        assert_eq!(id(check_block(hdr, &ok(fat), rich)), (CheckId::PriorityFeeAboveFeeCap, Some(2)));
+        // Nonce 2^64-1 is stateless.
+        let mut max = transfer(a, u64::MAX, c, 0);
+        max.chain_id = Some(CHAIN);
+        assert_eq!(id(check_block(hdr, &ok(vec![max]), rich)), (CheckId::NonceMax, Some(0)));
+        // A sum beyond U256 refuses as balance, never wraps.
+        let mut huge = transfer(a, 0, c, 0);
+        huge.value = U256::MAX;
+        assert_eq!(id(check_block(hdr, &ok(vec![huge]), rich)), (CheckId::Balance, Some(0)));
+    }
+
+    #[test]
+    fn stage_order() {
+        let (a, c) = (address(0xa1), address(0xc3));
+        let hdr = header(480_000_000, 1);
+        let mut low = transfer(a, 0, c, 0);
+        low.max_fee_per_gas = 0;
+        let mut wrong_chain = transfer(a, 1, c, 0);
+        wrong_chain.chain_id = Some(1);
+        assert_eq!(id(check_block(hdr, &ok(vec![low.clone(), wrong_chain]), rich)), (CheckId::ChainId, Some(1)));
+        let txs = vec![Ok(low), Err("bad rlp".to_string())];
+        assert_eq!(id(check_block(hdr, &txs, rich)), (CheckId::TxDecode, Some(1)));
+        let mut legacy = transfer(a, 0, c, 0);
+        legacy.tx_type = 0;
+        legacy.chain_id = None;
+        legacy.max_priority_fee_per_gas = None;
+        assert_eq!(id(check_block(hdr, &ok(vec![legacy]), rich)), (CheckId::ChainId, Some(0)));
         // A read error is not a refusal.
         let failing = |_: &Address| -> Result<Option<SenderState>, &str> { Err("io") };
-        assert_eq!(check_sender_states(10, &plan(vec![transfer(a, 0, b, 1)]), failing), Err(Ok("io")));
+        assert_eq!(check_block(hdr, &ok(vec![transfer(a, 0, c, 1)]), failing), Err(Ok("io")));
     }
 
-    /// The builder's filter admits exactly a set the follower's check
-    /// passes: a sender's worst case summed over its transactions (where
-    /// execution, charging the gas actually used, would take both), credits
-    /// from earlier transactions only, the sum of gas limits, nonce order.
-    /// A refused transaction leaves no trace: a later one from the same
-    /// sender is judged afresh.
+    /// The builder's filter admits exactly a set the check passes; a refused
+    /// transaction leaves no trace.
     #[test]
     fn builder_filter_matches_the_check() {
         let (a, b, c) = (address(0xa1), address(0xb2), address(0xc3));
         let one = U256::from(21_000u64 * 1_000_000_000 + 1);
-        let header = header(21_000 * 5, 1);
+        let hdr = header(21_000 * 4 + 100_000 - 1, 1);
         let balances = move |who: &Address| -> Result<Option<SenderState>, ()> {
             Ok(Some(SenderState {
                 nonce: 0,
@@ -744,39 +1213,45 @@ mod tests {
             }))
         };
         let one_tx = 21_000u64 * 1_000_000_000 + 1;
+        let mut auth_of_a = transfer(b, 1, c, 0);
+        auth_of_a.tx_type = 4;
+        auth_of_a.gas_limit = 100_000;
+        auth_of_a.authorizations = 1;
+        auth_of_a.authorities = vec![a];
+        let mut auth_of_c = auth_of_a.clone();
+        auth_of_c.authorities = vec![c];
         let candidates = [
             transfer(a, 0, b, 1),      // admitted
             transfer(a, 1, b, 1),      // a's worst case for two exceeds its balance
-            transfer(c, 0, a, 1),      // c has nothing yet
-            transfer(b, 0, c, one_tx), // pays c enough for one transfer
-            transfer(c, 0, a, 1),      // admitted: the earlier credit counts
-            transfer(b, 2, a, 1),      // nonce gap
-            transfer(b, 1, a, 1),      // admitted
-            transfer(b, 2, a, 1),      // admitted: block gas now 5 x 21000
+            transfer(b, 0, c, one_tx), // admitted: pays c
+            transfer(c, 0, a, 1),      // no credit: c has nothing at the parent
+            auth_of_a,                 // a is a sender
+            auth_of_c,                 // admitted: c sends nothing
+            transfer(c, 0, a, 1),      // c is an authority now
+            transfer(b, 3, a, 1),      // nonce gap
+            transfer(b, 2, a, 1),      // admitted
             transfer(b, 3, a, 1),      // the sum of gas limits is full
         ];
-        let mut filter = IncludabilityFilter::new(header, IntrinsicRules::ALL);
+        let mut filter = IncludabilityFilter::new(hdr);
         let mut included = Vec::new();
         let mut verdicts = Vec::new();
         for tx in &candidates {
             match filter.admit(tx, balances) {
                 Ok(admitted) => {
                     filter.commit(admitted);
-                    included.push(tx.clone());
-                    verdicts.push(true);
+                    included.push(Ok(tx.clone()));
+                    verdicts.push(None);
                 }
-                Err(Err(_)) => verdicts.push(false),
+                Err(Err(refusal)) => verdicts.push(Some(refusal.id)),
                 Err(Ok(())) => unreachable!(),
             }
         }
-        assert_eq!(verdicts, [true, false, false, true, true, false, true, true, false]);
-        let plan = deferred_tx_plan(header, IntrinsicRules::ALL, &included).unwrap();
-        assert_eq!(check_sender_states(10, &plan, balances), Ok(()), "the built block passes the check");
-        // A credit before the sender's first transaction is counted.
-        let mut filter = IncludabilityFilter::new(header, IntrinsicRules::ALL);
-        let funded = filter.admit(&transfer(b, 0, c, one_tx), balances).unwrap();
-        filter.commit(funded);
-        assert!(filter.admit(&transfer(c, 0, a, 1), balances).is_ok());
+        use CheckId::*;
+        assert_eq!(
+            verdicts,
+            [None, Some(Balance), None, Some(Balance), Some(AuthorityIsSender), None, Some(AuthorityIsSender), Some(Nonce), None, Some(BlockGas)]
+        );
+        assert_eq!(check_block(hdr, &included, balances), Ok(()), "the built block passes the check");
     }
 
     /// gov5 `IntrinsicGas` under Amsterdam (EIP-2780) and before it.
@@ -811,5 +1286,13 @@ mod tests {
         for (name, input, rules, expected) in cases {
             assert_eq!(intrinsic_gas(input, rules), Ok(expected), "{name}");
         }
+        // No wrap: an access list beyond u64 is an overflow, not a small sum.
+        let huge = IntrinsicInput { access_list: Some((u64::MAX / 1000, 0)), ..call(b"", true, false) };
+        assert_eq!(intrinsic_gas(huge, all), Err(GAS_UINT_OVERFLOW));
+        assert_eq!(floor_gas(huge), None);
+        // The floor: base + 64 per calldata byte (zero or not) and access-list byte.
+        assert_eq!(floor_gas(call(&[0, 7], false, false)), Some(15_000 + 128));
+        assert_eq!(floor_gas(IntrinsicInput { access_list: Some((1, 1)), ..call(b"", true, false) }), Some(21_000 + 52 * 64));
+        assert_eq!(floor_gas(create(&[1; 33])), Some(24_000 + 33 * 64));
     }
 }

@@ -894,6 +894,15 @@ impl CommitQcPayload {
     }
 
     pub fn decode(encoded: &[u8]) -> io::Result<Self> {
+        Self::decode_bounded(encoded, MAX_COMMIT_QC_HEADERS)
+    }
+
+    /// [`Self::decode`] with another bound on the header count. A CP1
+    /// bundle (n42-rs `docs/CP1_CHECKPOINT_START.md` section 2) carries the
+    /// same payload from the QC's block down to `max(P-255, 1)`, so a QC on
+    /// `P+k` comes with up to `k+256` headers; the network limit stays
+    /// [`MAX_COMMIT_QC_HEADERS`].
+    pub fn decode_bounded(encoded: &[u8], max_headers: usize) -> io::Result<Self> {
         let mut cursor = encoded;
         let mut take = |len: usize| -> io::Result<&[u8]> {
             if cursor.len() < len {
@@ -909,8 +918,10 @@ impl CommitQcPayload {
         }
         let qc_wire = take(qc_len)?.to_vec();
         let count = u16::from_le_bytes(take(2)?.try_into().expect("two bytes")) as usize;
-        if count > MAX_COMMIT_QC_HEADERS {
-            return Err(invalid_data("commit_qc carries more than 256 headers"));
+        if count > max_headers {
+            return Err(invalid_data(format!(
+                "commit_qc carries {count} headers, more than {max_headers}"
+            )));
         }
         let mut headers = Vec::with_capacity(count);
         for _ in 0..count {
@@ -1184,6 +1195,16 @@ pub fn check_commit_qc_reply(
     request: &CommitQcRequest,
     payload: &CommitQcPayload,
 ) -> Result<CommitQcAnchor, &'static str> {
+    check_commit_qc_reply_bounded(request, payload, MAX_COMMIT_QC_HEADERS)
+}
+
+/// [`check_commit_qc_reply`] with another bound on the header count (see
+/// [`CommitQcPayload::decode_bounded`]).
+pub fn check_commit_qc_reply_bounded(
+    request: &CommitQcRequest,
+    payload: &CommitQcPayload,
+    max_headers: usize,
+) -> Result<CommitQcAnchor, &'static str> {
     let qc = decode_h2_qc(&payload.qc_wire).map_err(|_| "QC does not decode")?;
     if qc.view == 0 || qc.block_hash == B256::ZERO {
         return Err("QC is the genesis sentinel");
@@ -1192,8 +1213,8 @@ pub fn check_commit_qc_reply(
     if qc.view == u64::MAX {
         return Err("QC is for view 2^64-1 (AM34)");
     }
-    if payload.headers.len() > MAX_COMMIT_QC_HEADERS {
-        return Err("more than 256 headers");
+    if payload.headers.len() > max_headers {
+        return Err("more headers than the bound");
     }
     let mut chain: Vec<(u64, B256)> = Vec::with_capacity(payload.headers.len());
     let mut expected_hash = qc.block_hash;

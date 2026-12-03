@@ -499,15 +499,14 @@ impl ConsensusEngine {
                     justify_view: proposal.justify_qc.view,
                 });
             }
-            let checked = self.vote_rules.round1_needs_execution()
-                && self.checked_parents.get(&proposal.block_hash).is_some();
+            let checked = self.checked_parents.get(&proposal.block_hash).is_some();
             if self.refused_blocks.get(&proposal.block_hash).is_some() {
                 tracing::warn!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, "Round-1 vote withheld: the deferred check refused the block");
-            } else if self.imported_blocks.contains(&proposal.block_hash) || checked {
+            } else if self.round1_vote_evidence(proposal.block_hash) {
                 if !self.extends_justify(proposal.block_hash) {
                     return Ok(());
                 }
-                tracing::info!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, checked, "import-gated vote: block already execution-validated or checked");
+                tracing::info!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, checked, "import-gated vote: block already execution-validated (and checked where required)");
                 self.send_vote(view, proposal.block_hash)?;
             } else {
                 tracing::info!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, "import-gated vote: waiting for execution validation");
@@ -732,26 +731,7 @@ impl ConsensusEngine {
             self.imported_parents.remove(&block_hash);
         }
 
-        let gated = self.signing_profile.is_gov5() || self.vote_rules.round1_needs_execution();
-        if gated
-            && self.refused_blocks.get(&block_hash).is_none()
-            && let Some(pending) = self.pending_proposal.as_ref()
-            && pending.view == self.round_state.current_view()
-            && pending.block_hash == block_hash
-            && self.round_state.may_vote_in(pending.view)
-        {
-            let view = pending.view;
-            if self.deferred_vote_is_safe() && self.extends_justify(block_hash) {
-                // A follower (observer) runs the same gate but never signs;
-                // say so instead of claiming a vote went out.
-                if self.is_local_validator_active_for_view(view) {
-                    tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "import-gated vote: execution validated, sending vote");
-                } else {
-                    tracing::debug!(target: "n42::interop::h2v4", view, %block_hash, "execution validated; observer, no vote");
-                }
-                self.send_vote(view, block_hash)?;
-            }
-        }
+        self.release_import_gated_vote(block_hash)?;
 
         // The commit vote held for this block's execution (Profile 1).
         if self
@@ -795,9 +775,42 @@ impl ConsensusEngine {
         Ok(())
     }
 
-    /// Profile 1, Phase B: the deferred check passed for `block_hash` before
-    /// its import. Releases the pending Round-1 vote under the same extends
-    /// rule as an import; the CommitVote still waits for the import.
+    /// The import-gated Round-1 vote on the pending proposal for
+    /// `block_hash`, once [`Self::round1_vote_evidence`] holds (execution-
+    /// gated profiles: gov5 H2 and Profile 1). The one place this vote is
+    /// released after the proposal arrived.
+    fn release_import_gated_vote(&mut self, block_hash: B256) -> ConsensusResult<()> {
+        let gated = self.signing_profile.is_gov5() || self.vote_rules.round1_needs_execution();
+        if gated
+            && self.refused_blocks.get(&block_hash).is_none()
+            && self.round1_vote_evidence(block_hash)
+            && let Some(pending) = self.pending_proposal.as_ref()
+            && pending.view == self.round_state.current_view()
+            && pending.block_hash == block_hash
+            && self.round_state.may_vote_in(pending.view)
+        {
+            let view = pending.view;
+            if self.deferred_vote_is_safe() && self.extends_justify(block_hash) {
+                // A follower (observer) runs the same gate but never signs;
+                // say so instead of claiming a vote went out.
+                if self.is_local_validator_active_for_view(view) {
+                    tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "import-gated vote: execution validated, sending vote");
+                } else {
+                    tracing::debug!(target: "n42::interop::h2v4", view, %block_hash, "execution validated; observer, no vote");
+                }
+                self.send_vote(view, block_hash)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Profile 1: the deferred check passed for `block_hash`. Records the
+    /// verdict ("Checked") and sends no vote of its own: a check that passes
+    /// before the import releases nothing (the vote waits for the import's
+    /// Valid). When the import is already in, both halves of the evidence
+    /// are now present and the import-gated vote goes out through the same
+    /// gate as the import's ([`Self::release_import_gated_vote`]); otherwise
+    /// the import releases it when it lands.
     pub(super) fn on_block_checked(
         &mut self,
         block_hash: B256,
@@ -807,18 +820,27 @@ impl ConsensusEngine {
             return Ok(());
         }
         self.checked_parents.insert(block_hash, parent_hash);
-        if let Some(pending) = self.pending_proposal.as_ref()
-            && pending.view == self.round_state.current_view()
-            && pending.block_hash == block_hash
-            && self.round_state.may_vote_in(pending.view)
-        {
-            let view = pending.view;
-            if self.deferred_vote_is_safe() && self.extends_justify(block_hash) {
-                tracing::info!(target: "n42::interop::h2v4", view, %block_hash, "checked vote: deferred check passed before the import, sending vote");
-                self.send_vote(view, block_hash)?;
-            }
+        self.release_import_gated_vote(block_hash)
+    }
+
+    /// Whether this node holds the evidence a Round-1 vote on `block_hash`
+    /// needs (execution-gated profiles; the refusal is checked apart).
+    ///
+    /// Always this node's import of the block (`new_payload` Valid; on
+    /// Profile 1 only an import reported with its parent counts). Profile 1
+    /// with the deferred check ([`Self::round1_check_required`]) also needs
+    /// the check's definite "Checked" verdict: a check that was not
+    /// decidable yet ("Retry") is run again by the node once its missing
+    /// input arrives, and the import must not vote on a block that check
+    /// would refuse. A block whose check never becomes decidable gets no
+    /// Round-1 vote here; the view timer is untouched, so the view still
+    /// times out and the round moves on without this vote.
+    pub(super) fn round1_vote_evidence(&self, block_hash: B256) -> bool {
+        let imported = self.imported_blocks.contains(&block_hash);
+        if self.vote_rules.round1_needs_execution() && self.round1_check_required {
+            return imported && self.checked_parents.get(&block_hash).is_some();
         }
-        Ok(())
+        imported
     }
 
     /// Profile 1: the deferred check refused `block_hash`; its Round-1 vote

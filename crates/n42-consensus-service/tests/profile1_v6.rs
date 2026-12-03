@@ -1250,13 +1250,15 @@ fn v6_profile1_refuses_validator_set_changes() {
 
 // ------------------------------------------------------- Phase B (PR 6) --
 
-/// Phase B (design 3.6): the deferred check passing before the import
-/// releases Round 1 (gov5's vote, byte for byte); the CommitVote still waits
-/// for this node's execution of the block.
+/// Profile 1 with the deferred check (devlog-227): the check's pass alone
+/// sends no Round-1 vote; the vote (gov5's, byte for byte) goes out once
+/// this node's import is Valid as well, and the CommitVote follows the
+/// execution.
 #[test]
-fn phase_b_round1_on_the_check_commit_vote_on_the_execution() {
+fn phase_b_round1_on_the_check_and_the_execution() {
     let v6 = load();
     let (mut engine, mut rx) = v6.engine(0);
+    engine.set_round1_check_required(true);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     let ConsensusMessage::Proposal(p) = &proposal else {
         panic!("a proposal")
@@ -1267,8 +1269,10 @@ fn phase_b_round1_on_the_check_commit_vote_on_the_execution() {
     engine
         .process_event(ConsensusEvent::BlockChecked { block_hash: block, parent_hash: parent })
         .expect("checked");
+    assert!(votes(&outputs(&mut rx)).is_empty(), "Checked but not imported: no Round 1");
+    engine.process_event(executed(block, parent)).expect("the execution");
     let cast = votes(&outputs(&mut rx));
-    assert_eq!(cast.len(), 1, "Round 1 on the check, before the import");
+    assert_eq!(cast.len(), 1, "Round 1 on the check and the execution");
     let H2Message::Vote(want) = v6.wire("prepare_vote_v2") else {
         panic!("a vote")
     };
@@ -1276,11 +1280,6 @@ fn phase_b_round1_on_the_check_commit_vote_on_the_execution() {
 
     let pqc = v6.engine_message(v6.wire("prepare_qc_v2")).expect("bridged");
     engine.process_event(ConsensusEvent::Message(pqc)).expect("prepare_qc_v2");
-    assert!(
-        commit_votes(&outputs(&mut rx)).is_empty(),
-        "the check is not execution: no commit vote"
-    );
-    engine.process_event(executed(block, parent)).expect("the execution");
     let out = outputs(&mut rx);
     assert_eq!(commit_votes(&out).len(), 1, "the commit vote on the execution");
     assert!(votes(&out).is_empty(), "no second Round 1");
@@ -1369,7 +1368,8 @@ fn am35_commit_vote_waits_for_the_block_journal_after_the_execution() {
 }
 
 /// A check that names another parent than the justify block releases
-/// nothing (AM19), and the check before the proposal counts on arrival.
+/// nothing (AM19), and a check before the proposal counts on arrival once
+/// the import is in as well (devlog-227: Checked alone never votes).
 #[test]
 fn phase_b_extends_rule_and_check_before_the_proposal() {
     let v6 = load();
@@ -1378,20 +1378,35 @@ fn phase_b_extends_rule_and_check_before_the_proposal() {
         panic!("a proposal")
     };
     let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+    let other = B256::repeat_byte(0x99);
 
     let (mut engine, mut rx) = v6.engine(0);
+    engine.set_round1_check_required(true);
     engine.process_event(ConsensusEvent::Message(proposal.clone())).expect("accepted");
     engine
-        .process_event(ConsensusEvent::BlockChecked { block_hash: block, parent_hash: B256::repeat_byte(0x99) })
+        .process_event(ConsensusEvent::BlockChecked { block_hash: block, parent_hash: other })
         .expect("checked on another parent");
+    engine.process_event(executed(block, other)).expect("executed on another parent");
     assert!(votes(&outputs(&mut rx)).is_empty(), "AM19");
 
     let (mut engine, mut rx) = v6.engine(0);
+    engine.set_round1_check_required(true);
     engine
         .process_event(ConsensusEvent::BlockChecked { block_hash: block, parent_hash: parent })
         .expect("checked first");
+    engine.process_event(ConsensusEvent::Message(proposal.clone())).expect("accepted");
+    assert!(votes(&outputs(&mut rx)).is_empty(), "Checked but not imported: no Round 1");
+    engine.process_event(executed(block, parent)).expect("the execution");
+    assert_eq!(votes(&outputs(&mut rx)).len(), 1, "Round 1 once the import is in");
+
+    let (mut engine, mut rx) = v6.engine(0);
+    engine.set_round1_check_required(true);
+    engine
+        .process_event(ConsensusEvent::BlockChecked { block_hash: block, parent_hash: parent })
+        .expect("checked first");
+    engine.process_event(executed(block, parent)).expect("the execution");
     engine.process_event(ConsensusEvent::Message(proposal)).expect("accepted");
-    assert_eq!(votes(&outputs(&mut rx)).len(), 1, "Round 1 on the proposal of a checked block");
+    assert_eq!(votes(&outputs(&mut rx)).len(), 1, "Round 1 on the proposal of a checked, imported block");
 }
 
 /// A block the check refused never gets Round 1, even once it executes

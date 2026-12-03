@@ -180,31 +180,54 @@ where
     // cap at every fork; other chains keep the cap from Osaka on.
     let block_size_limit =
         n42_chainspec::profile1::installed_block_rlp_size_limit(is_osaka, MAX_RLP_BLOCK_SIZE);
+    // The header allowance of the size estimate. A Profile-1 block is
+    // sealed after the build with the QC in its extra data (up to 4,096
+    // bytes) and the 24-element header, so the largest such header is
+    // reserved; elsewhere reth's 1 KiB.
+    let profile1_chain = n42_chainspec::profile1::genesis_declares_profile(chain_spec.genesis());
+    let header_allowance = if profile1_chain {
+        profile1_max_header_rlp_length() + BLOCK_LIST_HEADERS_RLP_LENGTH
+    } else {
+        1024
+    };
     let withdrawals_rlp_length = attributes
         .withdrawals
         .as_ref()
-        .map(|withdrawals| withdrawals.length())
+        .map(|withdrawals| {
+            // On Profile 1 the wire block carries them as gov5 rewards (wei
+            // amounts, no indexes), which `maxBlockBytes` bounds (B15).
+            let rewards = n42_consensus::gov5_withdrawals_to_rewards(withdrawals);
+            let wire = n42_consensus::profile1_block_wire_length(0, &[], &rewards)
+                - n42_consensus::profile1_block_wire_length(0, &[], &[]);
+            withdrawals
+                .length()
+                .max(if profile1_chain { wire } else { 0 })
+        })
         .unwrap_or(0);
 
     // Profile 1 (design 3.3): every proposed block must pass the deferred
     // proposal check of gov5 and n42-26 followers, which judges the block's
     // transactions against the parent's post-state without executing them.
     // The builder applies the same rules as it packs.
-    let mut includability = n42_chainspec::profile1::genesis_declares_profile(chain_spec.genesis())
-        .then(|| {
-            n42_consensus_service::deferred_check::IncludabilityFilter::new(
-                n42_consensus_service::deferred_check::PlanHeader {
-                    number: parent_header.number + 1,
-                    gas_limit,
-                    base_fee: Some(base_fee),
-                },
-                crate::el::intrinsic_rules(
-                    chain_spec.as_ref(),
-                    parent_header.number + 1,
-                    attributes.timestamp(),
-                ),
-            )
-        });
+    // The rule models Profile 1's fork set; a block outside it is checked by
+    // its import instead (the follower's check retries).
+    let mut includability =
+        (n42_chainspec::profile1::genesis_declares_profile(chain_spec.genesis())
+            && crate::el::intrinsic_rules(
+                chain_spec.as_ref(),
+                parent_header.number + 1,
+                attributes.timestamp(),
+            ) == n42_consensus_service::deferred_check::IntrinsicRules::ALL)
+            .then(|| {
+                n42_consensus_service::deferred_check::IncludabilityFilter::new(
+                    n42_consensus_service::deferred_check::PlanHeader {
+                        number: parent_header.number + 1,
+                        gas_limit,
+                        base_fee: Some(base_fee),
+                        chain_id: chain_spec.chain().id(),
+                    },
+                )
+            });
 
     while let Some(pool_tx) = best_txs.next() {
         // check if the job was cancelled, if so we can exit early
@@ -224,7 +247,7 @@ where
                     Ok(admitted) => Some(admitted),
                     Err(Ok(error)) => return Err(PayloadBuilderError::other(error)),
                     Err(Err(refusal)) => {
-                        trace!(target: "payload_builder", tx = ?pool_tx.hash(), reason = %refusal.0, "not includable under deferred execution");
+                        trace!(target: "payload_builder", tx = ?pool_tx.hash(), reason = %refusal, "not includable under deferred execution");
                         metrics::counter!("n42_builder_not_includable_total").increment(1);
                         best_txs.mark_invalid(
                             &pool_tx,
@@ -271,9 +294,19 @@ where
 
         // convert tx to a signed transaction
         let tx = pool_tx.to_consensus();
-        let tx_rlp_len = tx.inner().length();
+        // As the wire block carries it: an RLP string of the 2718 envelope
+        // (a legacy transaction's list included).
+        let tx_rlp_len = {
+            let payload_length = alloy_eips::eip2718::Encodable2718::encode_2718_len(tx.inner());
+            alloy_rlp::Header {
+                list: false,
+                payload_length,
+            }
+            .length()
+                + payload_length
+        };
         let estimated_block_size_with_tx =
-            block_transactions_rlp_length + tx_rlp_len + withdrawals_rlp_length + 1024; // 1Kb of overhead for the block header
+            block_transactions_rlp_length + tx_rlp_len + withdrawals_rlp_length + header_allowance;
 
         if let Some(limit) = block_size_limit
             && estimated_block_size_with_tx > limit
@@ -501,11 +534,26 @@ where
         "sealed built block"
     );
 
+    // On Profile 1 the block is measured as the gov5 wire block (B15, the
+    // vote's and import's measure) with the largest header it can be sealed
+    // with.
+    let sealed_rlp_length = if profile1_chain {
+        n42_consensus::profile1_sealed_block_wire_length(&block)
+            - n42_chainspec::profile1::Profile1Header {
+                header: block.header().clone(),
+                mobile_registry_root: alloy_primitives::B256::ZERO,
+            }
+            .encode()
+            .len()
+            + profile1_max_header_rlp_length()
+    } else {
+        block.rlp_length()
+    };
     if let Some(limit) = block_size_limit
-        && block.rlp_length() > limit
+        && sealed_rlp_length > limit
     {
         return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
-            rlp_length: block.rlp_length(),
+            rlp_length: sealed_rlp_length,
             max_rlp_length: limit,
         }));
     }
@@ -518,5 +566,49 @@ where
     Ok(BuildOutcome::Better {
         payload,
         cached_reads,
+    })
+}
+
+/// The outer block list and the transaction list headers at their largest,
+/// and the empty verifier (wire) or ommers (import) list.
+const BLOCK_LIST_HEADERS_RLP_LENGTH: usize = 2 * 9 + 1;
+
+/// The largest RLP encoding of a Profile-1 header: all 24 elements at their
+/// widest, the extra data at its 4,096-byte cap (gov5's QC envelope).
+pub fn profile1_max_header_rlp_length() -> usize {
+    use alloy_primitives::{B64, B256, Bloom, Bytes};
+    static LENGTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LENGTH.get_or_init(|| {
+        let root = B256::repeat_byte(0xff);
+        n42_chainspec::profile1::Profile1Header {
+            header: alloy_consensus::Header {
+                parent_hash: root,
+                ommers_hash: root,
+                beneficiary: alloy_primitives::Address::repeat_byte(0xff),
+                state_root: root,
+                transactions_root: root,
+                receipts_root: root,
+                logs_bloom: Bloom::repeat_byte(0xff),
+                difficulty: U256::MAX,
+                number: u64::MAX,
+                gas_limit: u64::MAX,
+                gas_used: u64::MAX,
+                timestamp: u64::MAX,
+                extra_data: Bytes::from(vec![0xff; n42_consensus::MAX_GOV5_HEADER_EXTRA_BYTES]),
+                mix_hash: root,
+                nonce: B64::repeat_byte(0xff),
+                base_fee_per_gas: Some(u64::MAX),
+                withdrawals_root: Some(root),
+                blob_gas_used: Some(u64::MAX),
+                excess_blob_gas: Some(u64::MAX),
+                parent_beacon_block_root: Some(root),
+                requests_hash: Some(root),
+                block_access_list_hash: None,
+                slot_number: Some(u64::MAX),
+            },
+            mobile_registry_root: root,
+        }
+        .encode()
+        .len()
     })
 }
