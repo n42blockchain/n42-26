@@ -172,11 +172,22 @@ impl Profile1HeaderCheck for Profile1ConsensusGate {
         parent: &Header,
         parent_hash: B256,
     ) -> Result<(), String> {
-        self.check(header, hash, parent, parent_hash)
-            .map_err(|refusal| {
-                log_profile1_refusal(hash, PATH, &refusal);
-                refusal.to_string()
-            })
+        let started = std::time::Instant::now();
+        let verdict = self.check(header, hash, parent, parent_hash);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        metrics::histogram!("n42_profile1_reth_gate_ms").record(elapsed_ms);
+        tracing::debug!(
+            target: "n42::profile1::reth_gate",
+            number = header.number,
+            %hash,
+            elapsed_ms,
+            admitted = verdict.is_ok(),
+            "profile 1 reth header gate"
+        );
+        verdict.map_err(|refusal| {
+            log_profile1_refusal(hash, PATH, &refusal);
+            refusal.to_string()
+        })
     }
 }
 
