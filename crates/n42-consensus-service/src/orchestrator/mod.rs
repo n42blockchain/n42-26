@@ -1149,12 +1149,28 @@ pub(super) struct DeferredCheckDone {
 }
 
 /// Profile 1: a deferred check that answered Retry, waiting for the import
-/// of `parent` to run again.
+/// of `parent` to run again. Its re-run count is the block's, in
+/// [`DeferredCheckLedger`].
 pub(super) struct RetriedDeferredCheck {
     pub(super) hash: B256,
     pub(super) parent: B256,
     pub(super) payload: ExecutionData,
+}
+
+/// Profile 1: what the deferred check of one block has done, whichever run
+/// reported. The cap and the stale-report rule are per block: a block can
+/// be checked more than once (its block data comes again after it left
+/// `pending_block_data`, or an earlier run reports late), and each report
+/// used to carry its own re-run count.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DeferredCheckLedger {
+    /// Re-runs started for the block (at most [`MAX_DEFERRED_CHECK_RERUNS`]).
     pub(super) reruns: u8,
+    /// A re-run of the block is running; its report is the one to act on.
+    pub(super) rerun_in_flight: bool,
+    /// A definite verdict (Checked or Refused) was reported; a later Retry
+    /// is from a stale run.
+    pub(super) decided: bool,
 }
 
 /// Retried checks kept at once; the oldest is dropped first (its block then
@@ -1162,9 +1178,12 @@ pub(super) struct RetriedDeferredCheck {
 const MAX_RETRIED_DEFERRED_CHECKS: usize = 32;
 /// Recent imports a Retry is matched against when it lands after them.
 const MAX_DEFERRED_CHECK_INPUTS: usize = 64;
-/// Re-runs of one check: a Retry whose input is present (a transient state
-/// read error) is run again at once, but not forever.
+/// Re-runs of one block's check: a Retry whose input is present (a
+/// transient state read error) is run again at once, but not forever.
 const MAX_DEFERRED_CHECK_RERUNS: u8 = 3;
+/// Blocks whose deferred-check ledger is kept; the oldest is forgotten
+/// first (long after its view ended).
+const MAX_DEFERRED_CHECK_LEDGER: usize = 256;
 
 type EagerImportDone = (
     B256,
@@ -1507,6 +1526,9 @@ pub struct ConsensusService {
     /// Profile 1: the latest blocks whose import completed here, so that a
     /// Retry reported after its parent's import is run again at once.
     deferred_check_inputs: VecDeque<B256>,
+    /// Profile 1: per checked block, its re-runs and verdict
+    /// ([`DeferredCheckLedger`]), oldest first.
+    deferred_check_ledger: VecDeque<(B256, DeferredCheckLedger)>,
     /// Wakes a committed lifecycle that did not receive `new_payload(Valid)`
     /// within the bounded grace period. The timer runs outside the consensus
     /// loop; its handler starts the retained-data import/catch-up fallback.
@@ -3934,6 +3956,7 @@ impl ConsensusService {
             deferred_check_rx,
             deferred_check_retries: VecDeque::new(),
             deferred_check_inputs: VecDeque::new(),
+            deferred_check_ledger: VecDeque::new(),
             commit_execution_timeout_tx,
             commit_execution_timeout_rx,
             state_diff_ready_tx,
@@ -4231,6 +4254,7 @@ impl ConsensusService {
             deferred_check_rx,
             deferred_check_retries: VecDeque::new(),
             deferred_check_inputs: VecDeque::new(),
+            deferred_check_ledger: VecDeque::new(),
             commit_execution_timeout_tx,
             commit_execution_timeout_rx,
             state_diff_ready_tx,
@@ -4453,7 +4477,13 @@ impl ConsensusService {
     /// out, the entry is evicted) leaves the block without this node's
     /// Round-1 vote: nothing here blocks the round, the view timer still
     /// fires and the view times out as with any missing vote.
+    ///
+    /// Re-runs are counted per block ([`DeferredCheckLedger`]), whichever
+    /// run reported: at most one re-run of a block runs at a time, a Retry
+    /// that lands while one runs is left to that re-run, and a Retry after
+    /// the block's definite verdict (a stale run) is not run again.
     pub(super) fn handle_deferred_check_report(&mut self, done: DeferredCheckDone) {
+        use crate::deferred_check::DeferredCheck;
         let DeferredCheckDone {
             hash,
             parent,
@@ -4461,33 +4491,78 @@ impl ConsensusService {
             payload,
             reruns,
         } = done;
-        if let crate::deferred_check::DeferredCheck::Retry(_) = &outcome
-            && let Some(payload) = payload
-            && self.profile1.is_some()
-            && !self.halted()
-        {
-            let retry = RetriedDeferredCheck {
-                hash,
-                parent,
-                payload,
-                reruns,
-            };
-            if reruns >= MAX_DEFERRED_CHECK_RERUNS {
-                warn!(target: "n42::profile1", %hash, %parent, reruns, "deferred check still not decidable; this node casts no Round-1 vote on the block");
-            } else if self.deferred_check_inputs.contains(&parent) {
-                // The parent's import completed before this Retry landed.
-                self.spawn_deferred_check_rerun(retry);
-            } else {
-                self.deferred_check_retries.retain(|kept| kept.hash != hash);
-                if self.deferred_check_retries.len() >= MAX_RETRIED_DEFERRED_CHECKS
-                    && let Some(dropped) = self.deferred_check_retries.pop_front()
-                {
-                    warn!(target: "n42::profile1", hash = %dropped.hash, "retried deferred check dropped; this node casts no Round-1 vote on the block");
-                }
-                self.deferred_check_retries.push_back(retry);
+        if self.profile1.is_some() {
+            let mut ledger = self.deferred_check_ledger(hash);
+            // A report from a re-run ends the one running (one at a time).
+            if reruns > 0 {
+                ledger.rerun_in_flight = false;
             }
+            ledger.reruns = ledger.reruns.max(reruns);
+            match &outcome {
+                DeferredCheck::Checked | DeferredCheck::Refused(_) => {
+                    ledger.decided = true;
+                    self.deferred_check_retries.retain(|kept| kept.hash != hash);
+                }
+                DeferredCheck::Retry(_) if ledger.decided => {
+                    debug!(target: "n42::profile1", %hash, "stale Retry after the block's verdict; not run again");
+                }
+                DeferredCheck::Retry(_) if ledger.rerun_in_flight => {
+                    debug!(target: "n42::profile1", %hash, "Retry while a re-run of the block runs; that re-run reports");
+                }
+                DeferredCheck::Retry(_) => {
+                    if let Some(payload) = payload
+                        && !self.halted()
+                    {
+                        let retry = RetriedDeferredCheck {
+                            hash,
+                            parent,
+                            payload,
+                        };
+                        if ledger.reruns >= MAX_DEFERRED_CHECK_RERUNS {
+                            warn!(target: "n42::profile1", %hash, %parent, reruns = ledger.reruns, "deferred check still not decidable; this node casts no Round-1 vote on the block");
+                        } else if self.deferred_check_inputs.contains(&parent) {
+                            // The parent's import completed before this
+                            // Retry landed.
+                            self.spawn_deferred_check_rerun(retry, &mut ledger);
+                        } else {
+                            self.deferred_check_retries.retain(|kept| kept.hash != hash);
+                            if self.deferred_check_retries.len() >= MAX_RETRIED_DEFERRED_CHECKS
+                                && let Some(dropped) = self.deferred_check_retries.pop_front()
+                            {
+                                warn!(target: "n42::profile1", hash = %dropped.hash, "retried deferred check dropped; this node casts no Round-1 vote on the block");
+                            }
+                            self.deferred_check_retries.push_back(retry);
+                        }
+                    }
+                }
+                DeferredCheck::Unsupported => {}
+            }
+            self.set_deferred_check_ledger(hash, ledger);
         }
         self.handle_deferred_check_done(hash, parent, outcome);
+    }
+
+    /// The deferred-check ledger of `hash` (empty for a block not seen).
+    fn deferred_check_ledger(&self, hash: B256) -> DeferredCheckLedger {
+        self.deferred_check_ledger
+            .iter()
+            .find(|(kept, _)| *kept == hash)
+            .map(|(_, ledger)| *ledger)
+            .unwrap_or_default()
+    }
+
+    /// Files `ledger` for `hash`, forgetting the oldest block when full.
+    fn set_deferred_check_ledger(&mut self, hash: B256, ledger: DeferredCheckLedger) {
+        if let Some((_, kept)) =
+            self.deferred_check_ledger.iter_mut().find(|(kept, _)| *kept == hash)
+        {
+            *kept = ledger;
+            return;
+        }
+        if self.deferred_check_ledger.len() >= MAX_DEFERRED_CHECK_LEDGER {
+            self.deferred_check_ledger.pop_front();
+        }
+        self.deferred_check_ledger.push_back((hash, ledger));
     }
 
     /// Profile 1: the import of `imported` completed here, so its result is
@@ -4510,28 +4585,46 @@ impl ConsensusService {
                 .partition(|retry| retry.parent == imported);
         self.deferred_check_retries = kept;
         for retry in waiting {
-            self.spawn_deferred_check_rerun(retry);
+            // The ledger may have moved on since the Retry was kept.
+            let mut ledger = self.deferred_check_ledger(retry.hash);
+            if ledger.decided
+                || ledger.rerun_in_flight
+                || ledger.reruns >= MAX_DEFERRED_CHECK_RERUNS
+            {
+                continue;
+            }
+            let hash = retry.hash;
+            self.spawn_deferred_check_rerun(retry, &mut ledger);
+            self.set_deferred_check_ledger(hash, ledger);
         }
     }
 
-    /// Runs a retried deferred check again; its outcome comes back through
-    /// `deferred_check_rx` like the first run's.
-    fn spawn_deferred_check_rerun(&self, retry: RetriedDeferredCheck) {
+    /// Runs a retried deferred check again, counting the re-run in the
+    /// block's `ledger`; its outcome comes back through `deferred_check_rx`
+    /// like the first run's.
+    fn spawn_deferred_check_rerun(
+        &self,
+        retry: RetriedDeferredCheck,
+        ledger: &mut DeferredCheckLedger,
+    ) {
         let Some(el) = self.el.clone() else {
             return;
         };
+        ledger.reruns += 1;
+        ledger.rerun_in_flight = true;
+        let reruns = ledger.reruns;
         let tx = self.deferred_check_tx.clone();
         metrics::counter!("n42_deferred_check_reruns_total").increment(1);
         tokio::spawn(async move {
             let outcome = el.deferred_check(&retry.payload).await;
-            debug!(target: "n42::profile1", hash = %retry.hash, reruns = retry.reruns + 1, ?outcome, "deferred check run again");
+            debug!(target: "n42::profile1", hash = %retry.hash, reruns, ?outcome, "deferred check run again");
             let _ = tx
                 .send(DeferredCheckDone {
                     hash: retry.hash,
                     parent: retry.parent,
                     outcome,
                     payload: Some(retry.payload),
-                    reruns: retry.reruns + 1,
+                    reruns,
                 })
                 .await;
         });
