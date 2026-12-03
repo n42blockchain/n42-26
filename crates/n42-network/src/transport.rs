@@ -104,6 +104,8 @@ pub struct N42Behaviour {
     pub gov5_commit_qc: libp2p::request_response::Behaviour<Gov5CommitQcCodec>,
     /// Gov5 chain-status handshake, enabled only on the TCP interop observer.
     pub gov5_status: libp2p::request_response::Behaviour<Gov5StatusCodec>,
+    /// V14-1 signed view report, on Profile-1 validator swarms only.
+    pub view_report: libp2p::request_response::Behaviour<crate::view_report::ViewReportCodec>,
     /// Gov5 raw one-way Rotor/direct consensus stream.
     pub gov5_hotstuff_direct: libp2p::request_response::Behaviour<Gov5HotstuffDirectCodec>,
     /// Transaction forwarding from non-leader validators to current leader.
@@ -722,6 +724,22 @@ fn build_swarm_with_transports(
                 .with_request_timeout(Duration::from_secs(10)),
         );
 
+        // V14-1: a Profile-1 validator serves and asks view reports. Other
+        // swarms do not list the protocol, so a peer sees a no-reply.
+        let view_report = libp2p::request_response::Behaviour::new(
+            (enable_gov5_tcp
+                && validator_index.is_some()
+                && config.profile1_max_block_bytes.is_some())
+            .then(|| {
+                (
+                    libp2p::StreamProtocol::new(crate::view_report::VIEW_REPORT_PROTOCOL),
+                    libp2p::request_response::ProtocolSupport::Full,
+                )
+            }),
+            libp2p::request_response::Config::default()
+                .with_request_timeout(crate::view_report::VIEW_REPORT_REPLY_TIMEOUT),
+        );
+
         let gov5_hotstuff_direct = libp2p::request_response::Behaviour::new(
             [(
                 libp2p::StreamProtocol::new(GOV5_HOTSTUFF_DIRECT_PROTOCOL),
@@ -791,6 +809,7 @@ fn build_swarm_with_transports(
             gov5_bodies_by_range_v2,
             gov5_commit_qc,
             gov5_status,
+            view_report,
             gov5_hotstuff_direct,
             tx_forward,
             mdns,

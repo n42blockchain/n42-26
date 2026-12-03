@@ -447,6 +447,12 @@ pub struct ConsensusEngine {
     pub(super) round1_vote_justify_views: BoundedFifoMap<ViewNumber, (B256, ViewNumber)>,
     /// AM43 interim: when the abstain line was last logged.
     pub(super) last_abstain_log: Option<std::time::Instant>,
+    /// V14-1: the highest-view TC this engine formed or verified, served in
+    /// view reports next to the lock and the CommitQC.
+    pub(super) highest_verified_tc: Option<n42_primitives::consensus::TimeoutCertificate>,
+    /// v1.4 entry record: the certificate this node entered its view by and
+    /// what the entry journal holds (`protocol::view_entry`).
+    pub(super) view_entry: super::view_entry::ViewEntryState,
 }
 
 impl ConsensusEngine {
@@ -543,6 +549,8 @@ impl ConsensusEngine {
             proposal_floor: 0,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
+            highest_verified_tc: None,
+            view_entry: Default::default(),
         };
         engine.sync_backoff_group();
         engine
@@ -669,6 +677,8 @@ impl ConsensusEngine {
             proposal_floor: 0,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
+            highest_verified_tc: None,
+            view_entry: Default::default(),
         };
         engine.sync_backoff_group();
         engine
@@ -1248,6 +1258,9 @@ impl ConsensusEngine {
         role: &'static str,
     ) -> ConsensusResult<Option<B256>> {
         let started = Instant::now();
+        // v1.4 entry record: durable before the lock, the R2 watermark and
+        // the CommitVote signature.
+        self.ensure_view_entry_durable(view)?;
         let lock = self.round_state.locked_qc().clone();
         let mut targets = vec![block_hash];
         if lock.block_hash != block_hash && lock.view > 0 {
@@ -1661,6 +1674,17 @@ impl ConsensusEngine {
             return Ok(false);
         }
         self.note_verified_qc(qc);
+        self.jump_to_verified_qc(qc, msg_view)
+    }
+
+    /// The QC jump for a `qc` already verified and noted: lock on it and
+    /// move to `qc.view + 1` when that is ahead of the current view.
+    pub(super) fn jump_to_verified_qc(
+        &mut self,
+        qc: &QuorumCertificate,
+        msg_view: ViewNumber,
+    ) -> ConsensusResult<bool> {
+        let current_view = self.round_state.current_view();
 
         // A QC proves that a quorum reached qc.view, so its successor is the highest
         // view justified by this message. The outer msg_view may have only one signer;
@@ -8726,6 +8750,114 @@ mod tests {
         engine.set_vote_floor(15);
         engine.set_vote_floor(4);
         assert_eq!(engine.vote_floor(), 15);
+    }
+
+    /// V14-1: an abstaining engine takes the view-report floor once. It is
+    /// journalled before anything else, the abstention ends, the node votes
+    /// only above it, and no later floor changes it.
+    #[test]
+    fn v14_1_view_report_floor_is_journalled_once_and_ends_abstention() {
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        let log = Arc::new(RecordingVoteLog::default());
+        engine.set_vote_log(log.clone());
+        engine.abstain_without_vote_floor();
+        // Genesis-only W0: floor 2.
+        assert_eq!(engine.adopt_view_report_floor(2).unwrap(), Some(2));
+        assert!(!engine.is_abstaining());
+        assert_eq!(engine.vote_floor(), 2);
+        assert_eq!(*log.0.lock().unwrap(), vec!["floor:2".to_string()]);
+        // Final: neither raised nor lowered, nothing journalled.
+        assert_eq!(engine.adopt_view_report_floor(50).unwrap(), None);
+        assert_eq!(engine.adopt_view_report_floor(0).unwrap(), None);
+        assert_eq!(engine.vote_floor(), 2);
+        assert_eq!(log.0.lock().unwrap().len(), 1);
+        // No vote at the floor (view 1 <= 2).
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                e7a_native_proposal(1, B256::repeat_byte(0x49), 1, &sks),
+            )))
+            .unwrap();
+        assert!(e7a_votes(&drain(&mut rx)).is_empty(), "no vote at the floor");
+
+        // A floor already held is not lowered by the report's.
+        let (mut engine, _, _, _rx) = make_engine(4, 0);
+        engine.set_vote_floor(9);
+        engine.abstain_without_vote_floor();
+        assert_eq!(engine.adopt_view_report_floor(4).unwrap(), Some(9));
+        assert_eq!(engine.vote_floor(), 9);
+    }
+
+    /// V14-1 deviation 5 / AM38 item 1: a verified QC from a view report
+    /// that is above the current view is not dropped: it goes through the
+    /// QC jump, which locks on it and moves to `qc.view + 1`. One at or
+    /// below the lock changes nothing, and one that does not verify is
+    /// ignored.
+    #[test]
+    fn v14_1_view_report_qc_above_the_view_jumps_and_locks() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        engine.abstain_without_vote_floor();
+        assert_eq!(engine.current_view(), 1);
+        let far = build_test_prepare_qc(40, B256::repeat_byte(0x40), &sks, &vs, &[0, 1, 2]);
+        engine.adopt_view_report_qc(&far).unwrap();
+        assert_eq!(engine.locked_qc().view, 40, "locked on the report's QC");
+        assert_eq!(engine.current_view(), 41, "jumped to qc.view + 1");
+        assert!(engine.is_abstaining(), "a jump does not end the abstention");
+        let outputs = drain(&mut rx);
+        assert!(
+            outputs.iter().any(|o| matches!(
+                o,
+                EngineOutput::SyncRequired { local_view: 1, target_view: 41 }
+            )),
+            "{outputs:?}"
+        );
+
+        // At or below the lock: nothing.
+        let lower = build_test_prepare_qc(30, B256::repeat_byte(0x30), &sks, &vs, &[0, 1, 2]);
+        engine.adopt_view_report_qc(&lower).unwrap();
+        assert_eq!(engine.locked_qc().view, 40);
+        assert_eq!(engine.current_view(), 41);
+
+        // A later report with a lower QC never lowers the lock.
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let far = build_test_prepare_qc(20, B256::repeat_byte(0x20), &sks, &vs, &[0, 1, 2]);
+        engine.adopt_view_report_qc(&far).unwrap();
+        let mid = build_test_prepare_qc(15, B256::repeat_byte(0x15), &sks, &vs, &[0, 1, 2]);
+        engine.adopt_view_report_qc(&mid).unwrap();
+        assert_eq!(engine.locked_qc().view, 20);
+        drain(&mut rx);
+
+        // A forged QC above the view: ignored.
+        let (mut engine, sks, vs, _rx) = make_engine(4, 0);
+        let mut forged = build_test_prepare_qc(60, B256::repeat_byte(0x60), &sks, &vs, &[0, 1, 2]);
+        forged.block_hash = B256::repeat_byte(0x61);
+        engine.adopt_view_report_qc(&forged).unwrap();
+        assert_eq!(engine.locked_qc().view, 0);
+        assert_eq!(engine.current_view(), 1);
+    }
+
+    /// V14-1: the report signature is H2-v4 only, over phase 7.
+    #[test]
+    fn v14_1_view_report_signature() {
+        let (mut engine, sks, _, _rx) = make_engine(4, 2);
+        let nonce = B256::repeat_byte(0x51);
+        let digest = B256::repeat_byte(0x52);
+        assert!(engine.sign_view_report(41, nonce, digest).is_none(), "native profile");
+        let identity = H2V4ChainIdentity {
+            chain_id: 1143,
+            genesis_hash: B256::repeat_byte(0x53),
+        };
+        engine.enable_h2_v4_signing(identity);
+        let signature = engine.sign_view_report(41, nonce, digest).unwrap();
+        let message = n42_primitives::consensus::h2_v4_view_report_signing_message(
+            identity, 41, nonce, digest,
+        );
+        assert_eq!(&message[..8], b"N42H2V4\x07");
+        let key = sks[2].public_key();
+        assert!(key.verify_h2_v4_prevalidated(&message, &signature).is_ok());
+        let other = n42_primitives::consensus::h2_v4_view_report_signing_message(
+            identity, 42, nonce, digest,
+        );
+        assert!(key.verify_h2_v4_prevalidated(&other, &signature).is_err());
     }
 
     // ── AM33(b): f+1 Timeouts for the current view make a member time it out ──

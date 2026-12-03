@@ -410,6 +410,39 @@ mod tests {
         }
     }
 
+    /// v1.4 (JC amendment, tenure ruling): the floor proof needs, for
+    /// t >= 1, `view_after_tc(t) >= t + 1` and `view_after_tc` non-decreasing.
+    /// The spec's sweep: T in {1, 2, 3, 8, 16} x E in {0, 1, 7, 200, 256},
+    /// 1 <= t <= 20,000 and the last 20,000 views below 2^64-1.
+    #[test]
+    fn view_after_tc_is_above_t_and_non_decreasing_for_t_from_1() {
+        const SPAN: u64 = 20_000;
+        for tenure in [1, 2, 3, 8, 16] {
+            for epoch_length in [0, 1, 7, 200, 256] {
+                for range in [1..=SPAN, u64::MAX - SPAN..=u64::MAX - 1] {
+                    let mut previous = 0;
+                    for t in range {
+                        let next = view_after_tc(t, tenure, epoch_length, true);
+                        assert!(
+                            next > t,
+                            "T={tenure} E={epoch_length}: VAT({t}) = {next} is not above t"
+                        );
+                        assert!(
+                            next >= previous,
+                            "T={tenure} E={epoch_length}: VAT({t}) = {next} < VAT({}) = {previous}",
+                            t - 1
+                        );
+                        previous = next;
+                    }
+                }
+            }
+        }
+        // At t = 0 it is not monotone with a small epoch (the clamp needs
+        // t >= 1); no caller evaluates it there.
+        assert_eq!(view_after_tc(0, 8, 1, true), 8);
+        assert_eq!(view_after_tc(1, 8, 1, true), 2);
+    }
+
     /// AM34 item 3: `view_after_tc` is undefined at 2^64-1; it must never
     /// move a caller back to view 0 (gov5 wrapped before its 9ef2b803, and so
     /// did this function). It saturates; every certificate for that view is

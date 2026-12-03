@@ -765,9 +765,15 @@ pub fn higher_lock(
 }
 
 /// Persistent file-backed vote log. Always 32 bytes; fields are overwritten in place.
+/// It also writes the v1.4 entry record (`view_entry.bin`, see
+/// [`crate::view_entry`]) through the same I/O seam.
 pub struct FileVoteLog {
     path: PathBuf,
     file: Mutex<File>,
+    /// The write and sync calls of the vote log and the entry record.
+    io: std::sync::Arc<dyn crate::view_entry::JournalIo>,
+    /// v1.4: the entry record beside the vote log.
+    view_entry: Mutex<crate::view_entry::ViewEntryWriter>,
     /// AM35: the block journal an R2 vote's block is made durable in before
     /// the lock is written. `None` only where AM35 is explicitly off (never
     /// on Profile 1) and in tests.
@@ -789,6 +795,15 @@ impl FileVoteLog {
     /// timeout (E7a) and floor (AM43) fields. Performs one fsync so
     /// initialization/migration is durable before consensus starts.
     pub fn open(path: PathBuf) -> io::Result<Self> {
+        Self::open_with_io(path, std::sync::Arc::new(crate::view_entry::OsJournalIo))
+    }
+
+    /// [`Self::open`] with the watermark and entry-record writes going
+    /// through `io` (tests record the syscall order and inject crashes).
+    pub fn open_with_io(
+        path: PathBuf,
+        io: std::sync::Arc<dyn crate::view_entry::JournalIo>,
+    ) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -832,9 +847,12 @@ impl FileVoteLog {
         // The vote watermark is only crash-safe if a newly created file's
         // directory entry is durable before consensus emits its first vote.
         n42_jmt::snapshot::sync_parent_directory(&path)?;
+        let view_entry = Mutex::new(crate::view_entry::ViewEntryWriter::new(&path));
         Ok(Self {
             path,
             file: Mutex::new(file),
+            io,
+            view_entry,
             block_journal: None,
         })
     }
@@ -854,9 +872,18 @@ impl FileVoteLog {
             .file
             .lock()
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
-        guard.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
-        guard.write_all(&view.to_le_bytes()).map_err(map_io_err)?;
-        guard.sync_data().map_err(map_io_err)?;
+        use crate::view_entry::JournalFile;
+        self.io
+            .write_at(
+                JournalFile::VoteLog,
+                &mut guard,
+                offset,
+                &view.to_le_bytes(),
+            )
+            .map_err(map_io_err)?;
+        self.io
+            .sync_data(JournalFile::VoteLog, &guard)
+            .map_err(map_io_err)?;
         crate::qualification_abort_at(abort_point);
         Ok(())
     }
@@ -915,6 +942,27 @@ impl VoteLogWriter for FileVoteLog {
 
     fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {
         self.record_at(VOTE_LOG_FLOOR_OFFSET, view, "vote_floor_persisted")
+    }
+
+    fn record_view_entry(&self, cert: &n42_consensus::EntryCertificate) -> ConsensusResult<()> {
+        let mut writer = self
+            .view_entry
+            .lock()
+            .map_err(|e| ConsensusError::VoteLogFsync(format!("view entry mutex poisoned: {e}")))?;
+        let started = std::time::Instant::now();
+        writer.write(self.io.as_ref(), cert).map_err(map_io_err)?;
+        // The write and fdatasync sit on the path of the view's first
+        // signature: measured per view.
+        let elapsed = started.elapsed();
+        metrics::histogram!("n42_view_entry_write_seconds").record(elapsed.as_secs_f64());
+        tracing::debug!(
+            target: "n42::cl::view_entry",
+            kind = cert.kind(),
+            write_us = elapsed.as_micros() as u64,
+            "view entry record durable"
+        );
+        crate::qualification_abort_at("view_entry_persisted");
+        Ok(())
     }
 
     fn record_lock(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {

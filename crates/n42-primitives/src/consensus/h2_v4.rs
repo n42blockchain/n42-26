@@ -18,6 +18,8 @@ enum Phase {
     Commit = 3,
     Timeout = 4,
     NewView = 5,
+    /// V14-1: a signed view report. Phase 6 is V14-2's ProposalV2.
+    ViewReport = 7,
 }
 
 fn base(identity: H2V4ChainIdentity, phase: Phase, view: u64) -> [u8; 56] {
@@ -69,4 +71,24 @@ pub fn timeout_signing_message(identity: H2V4ChainIdentity, view: u64) -> [u8; 5
 
 pub fn new_view_signing_message(identity: H2V4ChainIdentity, view: u64) -> [u8; 56] {
     base(identity, Phase::NewView, view)
+}
+
+/// The tag after `base(7, v_m)` in a view report preimage (V14-1).
+pub const VIEW_REPORT_TAG: &[u8; 10] = b"N42VIEWRPT";
+
+/// V14-1: the 130-byte preimage a member signs in a view report:
+/// `base(7, v_m) || "N42VIEWRPT" || nonce || cert_digest`, where
+/// `cert_digest = keccak256(cert_kind || changes_hash || cert)`.
+pub fn view_report_signing_message(
+    identity: H2V4ChainIdentity,
+    v_m: u64,
+    nonce: B256,
+    cert_digest: B256,
+) -> [u8; 130] {
+    let mut out = [0u8; 130];
+    out[..56].copy_from_slice(&base(identity, Phase::ViewReport, v_m));
+    out[56..66].copy_from_slice(VIEW_REPORT_TAG);
+    out[66..98].copy_from_slice(nonce.as_slice());
+    out[98..].copy_from_slice(cert_digest.as_slice());
+    out
 }

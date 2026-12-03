@@ -426,6 +426,38 @@ impl TimeoutCollector {
         self.timeouts.len() >= quorum_size
     }
 
+    /// v1.4 entry record: the join certificate of the f+1 join, from the
+    /// `entries` lowest-indexed Timeouts whose signatures were verified on
+    /// arrival. Every entry is for this collector's view, so the JC enters
+    /// that view. Fails when fewer than `entries` verified Timeouts are held.
+    pub fn build_join_certificate(
+        &self,
+        entries: usize,
+    ) -> ConsensusResult<super::view_entry::JoinCertificate> {
+        let mut signers: Vec<u32> = self.verified.iter().copied().collect();
+        signers.sort_unstable();
+        signers.truncate(entries);
+        if entries == 0 || signers.len() < entries {
+            return Err(ConsensusError::InsufficientVotes {
+                view: self.view,
+                have: signers.len(),
+                need: entries,
+            });
+        }
+        let signatures: Vec<&BlsSignature> = signers
+            .iter()
+            .filter_map(|signer| self.timeouts.get(signer).map(|(sig, _)| sig))
+            .collect();
+        let aggregate_signature = AggregateSignature::aggregate(&signatures)?;
+        Ok(super::view_entry::JoinCertificate {
+            entries: signers
+                .into_iter()
+                .map(|signer| (signer, self.view))
+                .collect(),
+            aggregate_signature,
+        })
+    }
+
     /// Builds a TimeoutCertificate from collected timeout signatures.
     ///
     /// Timeout messages with invalid signatures are skipped (defense-in-depth).
@@ -717,6 +749,42 @@ pub fn verify_commit_qc_with_profile(
             view: qc.view,
             reason: "commit QC aggregated signature verification failed".to_string(),
         })
+}
+
+/// V14-1: verifies a Commit-domain QC under H2-v4 with the `changes_hash`
+/// it is carried with. [`ConsensusSigningProfile::commit_message`] pins the
+/// H2-v4 hash to zero (no reconfiguration on a v4 chain); a view report
+/// carries the hash explicitly, so it is checked as signed. Zero gives the
+/// same bytes as [`verify_commit_qc_with_profile`]. Behind V14-3's cache.
+pub fn verify_h2_v4_commit_qc_with_changes(
+    qc: &QuorumCertificate,
+    validator_set: &ValidatorSet,
+    identity: H2V4ChainIdentity,
+    changes_hash: &B256,
+) -> ConsensusResult<()> {
+    let quorum_size = validator_set.quorum_size();
+    let signer_pks = collect_signer_keys(
+        &qc.signers,
+        validator_set,
+        quorum_size,
+        qc.view,
+        CertKind::QC,
+    )?;
+    let message = h2_v4_commit_signing_message(identity, qc.view, qc.block_hash, *changes_hash);
+    verify_aggregate_cached(
+        ConsensusSigningProfile::H2V4(identity),
+        validator_set,
+        &qc.signers,
+        qc.view,
+        &message,
+        &qc.aggregate_signature,
+        &signer_pks,
+    )
+    .then_some(())
+    .ok_or_else(|| ConsensusError::InvalidQC {
+        view: qc.view,
+        reason: "commit QC aggregated signature verification failed".to_string(),
+    })
 }
 
 /// Verifies a QC that may be either a PrepareQC (Round 1) or CommitQC (Round 2).

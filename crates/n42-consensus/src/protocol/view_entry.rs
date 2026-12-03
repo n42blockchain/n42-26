@@ -1,0 +1,489 @@
+//! v1.4 entry record (devlog-223 section 10, accepted by n42-90).
+//!
+//! A node journals the certificate it entered its view by (QC, TC or JC)
+//! before it signs anything in that view. The record lives in its own file
+//! (`view_entry.bin`, written by the node's [`crate::VoteLogWriter`]), so the
+//! pin's journals keep their formats and a rollback needs no action.
+//!
+//! - **Write order.** For a view `w`, the record whose `enter >= w` is
+//!   durable strictly before the vote-log watermark for `w` and before the
+//!   first signature in `w` (proposal, vote, CommitVote, Timeout(w) or
+//!   NewView(w)). [`ConsensusEngine::ensure_view_entry_durable`] is called
+//!   on each of those paths before the watermark is written.
+//! - **Start.** `E` is the largest `enter()` over the certificates the node
+//!   holds (the snapshot's QCs, the durable lock and the record); `S` is the
+//!   highest view the vote log says was signed. `E >= S` is consistent;
+//!   `E < S` with a vote log is *unbacked*: the node signs by its vote log
+//!   as the pin does but withholds V14-1 view reports until a durable entry
+//!   with `enter >= S` backs them again.
+
+use n42_primitives::BlsSignature;
+use n42_primitives::consensus::{QuorumCertificate, TimeoutCertificate, ViewNumber};
+
+use super::state_machine::ConsensusEngine;
+use crate::error::{ConsensusError, ConsensusResult};
+
+/// `cert_kind` of a QC in `view_entry.bin`. The engine keeps no domain tag
+/// on its QCs, so a Vote- and a Commit-domain QC share this kind.
+pub const ENTRY_KIND_QC: u8 = 1;
+/// `cert_kind` of a TC.
+pub const ENTRY_KIND_TC: u8 = 3;
+/// `cert_kind` of a JC (the f+1 join).
+pub const ENTRY_KIND_JC: u8 = 4;
+
+/// A join certificate: f+1 verified `(signer, view)` Timeout entries and one
+/// aggregate over their Timeout messages. `JC.view = min(view_i) - 1`, and
+/// it enters `min(view_i)`.
+#[derive(Clone, Debug)]
+pub struct JoinCertificate {
+    /// `(signer, view)`, ascending by view, then signer.
+    pub entries: Vec<(u32, ViewNumber)>,
+    pub aggregate_signature: BlsSignature,
+}
+
+impl JoinCertificate {
+    /// `min(view_i)`: the view the JC enters (0 for an empty JC, which is
+    /// never built).
+    pub fn enter(&self) -> ViewNumber {
+        self.entries
+            .iter()
+            .map(|(_, view)| *view)
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+/// The certificate a view was entered by.
+#[derive(Clone, Debug)]
+pub enum EntryCertificate {
+    Qc(QuorumCertificate),
+    Tc(Box<TimeoutCertificate>),
+    Jc(JoinCertificate),
+}
+
+impl EntryCertificate {
+    /// The `cert_kind` byte of the record.
+    pub fn kind(&self) -> u8 {
+        match self {
+            Self::Qc(_) => ENTRY_KIND_QC,
+            Self::Tc(_) => ENTRY_KIND_TC,
+            Self::Jc(_) => ENTRY_KIND_JC,
+        }
+    }
+}
+
+/// How a start reads its journals (devlog-223 section 10, with the
+/// "E < S" correction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewEntryStart {
+    /// No vote log and no entry record.
+    Fresh,
+    /// `enter >= signed`: the journals back a view report.
+    Consistent {
+        enter: ViewNumber,
+        signed: ViewNumber,
+    },
+    /// `enter < signed` with a vote log (also a missing or damaged record):
+    /// the first-upgrade state. The node signs by its vote log and withholds
+    /// view reports until an entry with `enter >= signed` is durable.
+    Unbacked {
+        enter: ViewNumber,
+        signed: ViewNumber,
+    },
+}
+
+/// The engine's view-entry bookkeeping.
+#[derive(Debug, Default)]
+pub(crate) struct ViewEntryState {
+    /// The held certificate with the largest `enter()`, and that value.
+    best: Option<(ViewNumber, EntryCertificate)>,
+    /// `enter()` of the record durable in the entry journal (0: none).
+    durable_enter: ViewNumber,
+    /// `enter()` of the best certificate durable at start (the snapshot's
+    /// QCs, the durable lock and the record).
+    start_enter: ViewNumber,
+    /// The last view a signature was made in without a durable entry
+    /// (logged once per view).
+    unbacked_view: ViewNumber,
+}
+
+impl ConsensusEngine {
+    /// `enter(cert)`: a QC enters `view + 1`, a TC the view after it under
+    /// this chain's leader schedule, a JC `min(view_i)`.
+    pub fn entry_enter(&self, cert: &EntryCertificate) -> ViewNumber {
+        match cert {
+            EntryCertificate::Qc(qc) => qc.view.saturating_add(1),
+            EntryCertificate::Tc(tc) => self.view_after_tc(tc.view),
+            EntryCertificate::Jc(jc) => jc.enter(),
+        }
+    }
+
+    /// The highest view this node's journal says it signed in: the R1 vote,
+    /// CommitVote and Timeout watermarks.
+    pub fn signed_watermark(&self) -> ViewNumber {
+        self.round_state
+            .last_voted_view()
+            .max(self.round_state.last_commit_voted_view())
+            .max(self.round_state.last_timeout_view())
+    }
+
+    /// `enter()` of the record durable in the entry journal (0: none).
+    pub fn durable_entry_enter(&self) -> ViewNumber {
+        self.view_entry.durable_enter
+    }
+
+    /// V14-1: whether this node's journals back a view report: a durable
+    /// certificate enters at or above every view it signed in.
+    pub fn view_reports_backed(&self) -> bool {
+        self.view_entry
+            .durable_enter
+            .max(self.view_entry.start_enter)
+            >= self.signed_watermark()
+    }
+
+    /// Start: classifies the journals and seeds the entry bookkeeping. Call
+    /// once the engine holds its recovered lock, committed QC and vote
+    /// watermarks (including the E7a timeout floor). `record` is the entry
+    /// record read from disk (`None` when absent or damaged), and
+    /// `vote_log_present` whether the vote log records anything.
+    pub fn restore_view_entry(
+        &mut self,
+        record: Option<EntryCertificate>,
+        vote_log_present: bool,
+    ) -> ViewEntryStart {
+        let fresh = !vote_log_present && record.is_none();
+        if let Some(cert) = record {
+            let enter = self.entry_enter(&cert);
+            self.view_entry.durable_enter = enter;
+            self.offer_entry_certificate(cert);
+        }
+        self.offer_held_certificates();
+        let enter = self.view_entry.best.as_ref().map_or(0, |(e, _)| *e);
+        self.view_entry.start_enter = enter;
+        let signed = self.signed_watermark();
+        if fresh {
+            ViewEntryStart::Fresh
+        } else if enter >= signed {
+            ViewEntryStart::Consistent { enter, signed }
+        } else {
+            ViewEntryStart::Unbacked { enter, signed }
+        }
+    }
+
+    /// Records `cert` as held when it enters further than the best one.
+    pub(super) fn offer_entry_certificate(&mut self, cert: EntryCertificate) {
+        let enter = self.entry_enter(&cert);
+        if self
+            .view_entry
+            .best
+            .as_ref()
+            .is_none_or(|(best, _)| enter > *best)
+        {
+            self.view_entry.best = Some((enter, cert));
+        }
+    }
+
+    /// The certificates the engine holds anyway: its lock, its durable lock,
+    /// its last CommitQC and its highest verified TC.
+    fn offer_held_certificates(&mut self) {
+        let qcs = [
+            self.round_state.locked_qc().clone(),
+            self.durable_locked_qc.clone(),
+            self.round_state.last_committed_qc().clone(),
+        ];
+        for qc in qcs {
+            self.offer_entry_certificate(EntryCertificate::Qc(qc));
+        }
+        if let Some(tc) = self.highest_verified_tc.clone() {
+            self.offer_entry_certificate(EntryCertificate::Tc(Box::new(tc)));
+        }
+    }
+
+    /// Write order: before the first signature in `view` and before its
+    /// vote-log watermark, makes the best held entry certificate durable
+    /// when the journal does not yet back `view`. A failed write is an
+    /// error: the caller does not sign. Without any certificate that enters
+    /// `view` (a start in a view past every held certificate) the node still
+    /// signs by its vote log, but its view reports are withheld until a
+    /// later entry backs them.
+    pub(super) fn ensure_view_entry_durable(&mut self, view: ViewNumber) -> ConsensusResult<()> {
+        if self.view_entry.durable_enter >= view {
+            return Ok(());
+        }
+        self.offer_held_certificates();
+        if let Some((enter, cert)) = self.view_entry.best.as_ref()
+            && *enter > self.view_entry.durable_enter
+        {
+            let enter = *enter;
+            self.vote_log.record_view_entry(cert).map_err(|e| {
+                ConsensusError::VoteLogFsync(format!("view entry for view {view}: {e}"))
+            })?;
+            self.view_entry.durable_enter = enter;
+        }
+        if self
+            .view_entry
+            .durable_enter
+            .max(self.view_entry.start_enter)
+            < view
+            && self.view_entry.unbacked_view < view
+        {
+            self.view_entry.unbacked_view = view;
+            tracing::warn!(
+                target: "n42::cl::engine",
+                view,
+                entry_enter = self.view_entry.durable_enter,
+                "signing without a durable entry certificate for this view; V14-1 view reports are withheld until one backs them"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::quorum::TimeoutCollector;
+    use crate::{EngineOutput, EpochManager, ValidatorSet, VoteLogWriter};
+    use alloy_primitives::Address;
+    use n42_chainspec::ValidatorInfo;
+    use n42_primitives::BlsSecretKey;
+    use n42_primitives::bls::AggregateSignature;
+    use n42_primitives::consensus::ConsensusMessage;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    fn key(i: u8) -> BlsSecretKey {
+        BlsSecretKey::key_gen(&[i + 1; 32]).unwrap()
+    }
+
+    fn set() -> ValidatorSet {
+        let infos: Vec<_> = (0..4)
+            .map(|i| ValidatorInfo {
+                address: Address::with_last_byte(i),
+                bls_public_key: key(i).public_key(),
+                p2p_peer_id: None,
+            })
+            .collect();
+        ValidatorSet::new(&infos, 1)
+    }
+
+    /// Records the journal calls in order; `fail_entry` refuses entries.
+    #[derive(Debug, Default)]
+    struct Journal {
+        calls: Mutex<Vec<String>>,
+        fail_entry: bool,
+    }
+
+    impl VoteLogWriter for Journal {
+        fn record_vote(&self, view: u64) -> ConsensusResult<()> {
+            self.calls.lock().unwrap().push(format!("vote:{view}"));
+            Ok(())
+        }
+        fn record_commit_vote(&self, view: u64) -> ConsensusResult<()> {
+            self.calls.lock().unwrap().push(format!("commit:{view}"));
+            Ok(())
+        }
+        fn record_timeout(&self, view: u64) -> ConsensusResult<()> {
+            self.calls.lock().unwrap().push(format!("timeout:{view}"));
+            Ok(())
+        }
+        fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {
+            self.calls.lock().unwrap().push(format!("floor:{view}"));
+            Ok(())
+        }
+        fn record_view_entry(&self, cert: &EntryCertificate) -> ConsensusResult<()> {
+            if self.fail_entry {
+                return Err(ConsensusError::VoteLogFsync("disk full".into()));
+            }
+            let view = match cert {
+                EntryCertificate::Qc(qc) => qc.view,
+                EntryCertificate::Tc(tc) => tc.view,
+                EntryCertificate::Jc(jc) => jc.enter(),
+            };
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("entry:{}:{view}", cert.kind()));
+            Ok(())
+        }
+    }
+
+    fn engine(journal: Arc<Journal>) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+        let (tx, rx) = mpsc::channel(64);
+        let engine = ConsensusEngine::with_epoch_manager_and_vote_log(
+            0,
+            key(0),
+            EpochManager::new(set()),
+            60_000,
+            120_000,
+            tx,
+            journal,
+        );
+        (engine, rx)
+    }
+
+    #[test]
+    fn the_entry_is_journalled_once_per_view_before_its_first_watermark() {
+        let journal = Arc::new(Journal::default());
+        let (mut engine, _rx) = engine(journal.clone());
+        engine.on_timeout().unwrap();
+        engine.on_timeout().unwrap();
+        assert_eq!(
+            *journal.calls.lock().unwrap(),
+            ["entry:1:0", "timeout:1", "timeout:1"],
+            "the genesis QC enters view 1; written once"
+        );
+        assert!(engine.view_reports_backed());
+        assert_eq!(engine.durable_entry_enter(), 1);
+    }
+
+    /// A CommitVote in a view without a Round-1 vote there (the proposal
+    /// was missed) still writes the entry before the lock and its watermark.
+    #[test]
+    fn a_commit_vote_without_a_round1_vote_journals_the_entry_first() {
+        let journal = Arc::new(Journal::default());
+        let (mut engine, mut rx) = engine(journal.clone());
+        let block_hash = alloy_primitives::B256::repeat_byte(0xB1);
+        let message = crate::protocol::quorum::signing_message(1, &block_hash);
+        let signatures: Vec<_> = (1..4u8).map(|i| key(i).sign(&message)).collect();
+        let refs: Vec<_> = signatures.iter().collect();
+        let qc = QuorumCertificate {
+            view: 1,
+            block_hash,
+            aggregate_signature: AggregateSignature::aggregate(&refs).unwrap(),
+            signers: (0..4).map(|i| i > 0).collect(),
+        };
+        engine
+            .process_event(crate::ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                n42_primitives::consensus::PrepareQC {
+                    view: 1,
+                    block_hash,
+                    qc,
+                },
+            )))
+            .unwrap();
+        let sent = std::iter::from_fn(|| rx.try_recv().ok()).any(|output| {
+            matches!(
+                output,
+                EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(_))
+            )
+        });
+        assert!(sent, "the CommitVote leaves");
+        // The best held certificate is written: the PrepareQC itself, now
+        // the lock (it enters 2 >= 1).
+        assert_eq!(*journal.calls.lock().unwrap(), ["entry:1:1", "commit:1"]);
+    }
+
+    #[test]
+    fn a_failed_entry_write_aborts_the_signature() {
+        let journal = Arc::new(Journal {
+            fail_entry: true,
+            ..Journal::default()
+        });
+        let (mut engine, mut rx) = engine(journal.clone());
+        assert!(engine.on_timeout().is_err());
+        assert!(journal.calls.lock().unwrap().is_empty(), "no watermark");
+        while let Ok(output) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    output,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(_))
+                ),
+                "no Timeout leaves the node"
+            );
+        }
+    }
+
+    fn recovered(lock_view: u64, signed: u64) -> ConsensusEngine {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut lock = QuorumCertificate::genesis();
+        lock.view = lock_view;
+        ConsensusEngine::with_recovered_state(
+            0,
+            key(0),
+            EpochManager::new(set()),
+            60_000,
+            120_000,
+            tx,
+            signed,
+            lock,
+            QuorumCertificate::genesis(),
+            0,
+            signed,
+        )
+    }
+
+    fn qc(view: u64) -> EntryCertificate {
+        let mut qc = QuorumCertificate::genesis();
+        qc.view = view;
+        EntryCertificate::Qc(qc)
+    }
+
+    #[test]
+    fn restore_takes_the_largest_enter_over_held_certificates() {
+        // The snapshot lock QC(7) enters 8, below S = 9; a record QC(8)
+        // entering 9 backs it.
+        let mut engine = recovered(7, 9);
+        assert_eq!(
+            engine.restore_view_entry(Some(qc(8)), true),
+            ViewEntryStart::Consistent {
+                enter: 9,
+                signed: 9
+            }
+        );
+        assert!(engine.view_reports_backed());
+        // An older record loses to the lock, which still leaves S unbacked.
+        let mut engine = recovered(7, 9);
+        assert_eq!(
+            engine.restore_view_entry(Some(qc(3)), true),
+            ViewEntryStart::Unbacked {
+                enter: 8,
+                signed: 9
+            }
+        );
+        assert!(!engine.view_reports_backed());
+        // A lock that enters S backs it without a record.
+        let mut engine = recovered(8, 9);
+        assert_eq!(
+            engine.restore_view_entry(None, true),
+            ViewEntryStart::Consistent {
+                enter: 9,
+                signed: 9
+            }
+        );
+        // No vote log and no record: fresh.
+        let mut engine = recovered(0, 0);
+        assert_eq!(
+            engine.restore_view_entry(None, false),
+            ViewEntryStart::Fresh
+        );
+    }
+
+    #[test]
+    fn the_join_certificate_takes_the_lowest_f_plus_1_verified_timeouts() {
+        let view = 12;
+        let message = crate::protocol::quorum::timeout_signing_message(view);
+        let mut collector = TimeoutCollector::new(view, 4);
+        for i in [3u8, 1, 2] {
+            collector
+                .add_verified_timeout(
+                    u32::from(i),
+                    key(i).sign(&message),
+                    QuorumCertificate::genesis(),
+                )
+                .unwrap();
+        }
+        // Unverified timeouts never count.
+        collector
+            .add_timeout(0, key(0).sign(&message), QuorumCertificate::genesis())
+            .unwrap();
+        let jc = collector.build_join_certificate(2).unwrap();
+        assert_eq!(jc.entries, [(1, view), (2, view)]);
+        assert_eq!(jc.enter(), view);
+        let pks = [key(1).public_key(), key(2).public_key()];
+        let refs: Vec<_> = pks.iter().collect();
+        AggregateSignature::verify_aggregate(&message, &jc.aggregate_signature, &refs).unwrap();
+        assert!(collector.build_join_certificate(4).is_err());
+        assert!(collector.build_join_certificate(0).is_err());
+    }
+}
