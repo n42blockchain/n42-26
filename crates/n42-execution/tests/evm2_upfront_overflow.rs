@@ -8,8 +8,8 @@
 //! import executor), with the transfer fast path on and off: every
 //! transaction type with an overflowing cost makes the block invalid; a cost
 //! of exactly `2^256 - 1` still executes. Nothing here depends on n42-26's
-//! registry guard (`n42_execution::upfront_cost`, PR #102): this exercises
-//! evm2 itself.
+//! registry guard (`n42_execution::upfront_cost`, PR #102): the factory is
+//! built without it, so this exercises evm2 itself.
 
 use alloy_consensus::{
     BlockBody, EMPTY_ROOT_HASH, Header, Transaction as _, TxEip1559, TxEip2930, TxEip4844,
@@ -189,7 +189,10 @@ fn execute(
         },
         senders,
     );
-    let config = N42EvmConfig::with_evm_factory(spec, N42EvmFactory::with_fast_transfers(fast));
+    // Without #102's registry guard, which would refuse first: this file
+    // exercises evm2's own repair.
+    let factory = N42EvmFactory::with_fast_transfers(fast).without_upfront_cost_guard();
+    let config = N42EvmConfig::with_evm_factory(spec, factory);
     BasicBlockExecutor::new(config, db).execute(&block)
 }
 

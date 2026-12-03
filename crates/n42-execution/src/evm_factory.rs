@@ -47,6 +47,9 @@ fn n42_precompiles(spec: SpecId) -> &'static PrecompileMap {
 pub struct N42EvmFactory {
     inner: RethEvmFactory,
     fast_transfers: bool,
+    /// Test only: leave the registry unguarded so evm2's own refusal can be
+    /// exercised (see [`Self::without_upfront_cost_guard`]).
+    no_upfront_guard: bool,
 }
 
 impl N42EvmFactory {
@@ -61,7 +64,16 @@ impl N42EvmFactory {
         Self {
             inner: RethEvmFactory::default(),
             fast_transfers: enabled,
+            no_upfront_guard: false,
         }
+    }
+
+    /// Test only: the same factory without n42-26's up-front cost guard, so a
+    /// test can reach evm2's own overflow refusal. Never used by a node.
+    #[doc(hidden)]
+    pub fn without_upfront_cost_guard(mut self) -> Self {
+        self.no_upfront_guard = true;
+        self
     }
 
     /// Whether the transfer fast path was asked for.
@@ -84,6 +96,9 @@ impl N42EvmFactory {
         } else {
             base
         };
+        if self.no_upfront_guard {
+            return base;
+        }
         crate::upfront_cost::guard_registry(base)
     }
 }

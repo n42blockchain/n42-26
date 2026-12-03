@@ -67,3 +67,9 @@ Mutation: `eip1559.rs` reverted to `saturating_add` → `every_type_…` (Eip155
 - If evm2 is re-vendored or bumped, carry the repair again or confirm that upstream checks the sum.
 - `DEVLOG.md` here sits next to #102's devlog-230 line; whichever merges second resolves the
   one-line conflict.
+
+## Update 2026-12-03: after #102 merged
+
+After origin/main was merged in, #102's registry guard runs before evm2's handlers. It refused the overflowing transactions first, with its own lack-of-funds error. So `tests/evm2_upfront_overflow.rs` no longer reached the vendored repair (3 of 5 tests failed on the message).
+
+`N42EvmFactory::without_upfront_cost_guard()` is added for this. It is `#[doc(hidden)]`, test only, and never set by a node; it returns the registry without the guard. The test builds its factory with it, so it still exercises evm2's own `OverflowPaymentInTransaction`. The node keeps both layers.
