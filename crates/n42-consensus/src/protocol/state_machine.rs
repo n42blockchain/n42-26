@@ -1098,6 +1098,11 @@ impl ConsensusEngine {
         self.leader_index_for_view(self.round_state.current_view())
     }
 
+    /// The validator index of the leader of `view` (the leader schedule).
+    pub fn leader_index_of_view(&self, view: u64) -> u32 {
+        self.leader_index_for_view(view)
+    }
+
     /// Checks if this node is the leader for a specific view.
     pub fn is_leader_for_view(&self, view: u64) -> bool {
         self.local_validator_index_for_view(view)
