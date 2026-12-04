@@ -953,6 +953,142 @@ impl ServeLimiter {
     }
 }
 
+/// Why an inbound view report request was not queued (it gets no reply).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeRefusal {
+    /// The peer was already answered inside the serve interval.
+    RateLimited,
+    /// A stranger, and the stranger pending bound is full. The request was
+    /// not charged against the limiter.
+    StrangerQueueFull,
+}
+
+/// One request handed to the node layer and not yet answered.
+#[derive(Debug)]
+struct PendingServe<C> {
+    at: Instant,
+    member: bool,
+    channel: C,
+}
+
+/// The responder's queue of requests waiting for the node layer to sign a
+/// reply, with the [`ServeLimiter`] in front of it.
+///
+/// - The pending bound is a resource guard for **strangers only**: requests
+///   from known members never count against it and are never refused for
+///   room. Members are bounded by the validator set and the per-peer limit
+///   (one queued request per member and interval, each expiring after
+///   `pending_for`).
+/// - The limiter is charged only when a request is actually queued: a
+///   stranger refused because the stranger bound is full is not charged, so
+///   it may be answered as soon as room frees up.
+///
+/// `C` is the reply channel (a libp2p `ResponseChannel` in the service).
+#[derive(Debug)]
+pub struct ServeQueue<C> {
+    limiter: ServeLimiter,
+    max_stranger_pending: usize,
+    pending_for: Duration,
+    pending: HashMap<u64, PendingServe<C>>,
+    strangers_pending: usize,
+    next_id: u64,
+}
+
+impl<C> ServeQueue<C> {
+    /// Stranger requests waiting for the node layer at most.
+    pub const MAX_STRANGER_PENDING: usize = 1024;
+    /// A queued request expires after this (the requester waits 5 s).
+    pub const PENDING_FOR: Duration = Duration::from_secs(5);
+
+    pub fn new(limiter: ServeLimiter, max_stranger_pending: usize, pending_for: Duration) -> Self {
+        Self {
+            limiter,
+            max_stranger_pending,
+            pending_for,
+            pending: HashMap::new(),
+            strangers_pending: 0,
+            next_id: 0,
+        }
+    }
+
+    /// Queues a request from `peer`; returns its local id, or the refusal
+    /// together with the channel (dropping it closes the stream unanswered).
+    pub fn offer(
+        &mut self,
+        peer: PeerId,
+        known_member: bool,
+        channel: C,
+        now: Instant,
+    ) -> Result<u64, (ServeRefusal, C)> {
+        self.expire(now);
+        // The stranger bound is checked before the limiter is charged, and
+        // it never applies to a known member.
+        if !known_member && self.strangers_pending >= self.max_stranger_pending {
+            return Err((ServeRefusal::StrangerQueueFull, channel));
+        }
+        // Charges the limiter: from here on the request is queued.
+        if !self.limiter.admit(peer, known_member, now) {
+            return Err((ServeRefusal::RateLimited, channel));
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if !known_member {
+            self.strangers_pending += 1;
+        }
+        self.pending.insert(
+            id,
+            PendingServe {
+                at: now,
+                member: known_member,
+                channel,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Removes the request `id` (to answer it, or to drop it unanswered).
+    pub fn take(&mut self, id: u64) -> Option<C> {
+        let entry = self.pending.remove(&id)?;
+        if !entry.member {
+            self.strangers_pending -= 1;
+        }
+        Some(entry.channel)
+    }
+
+    /// Requests queued (members and strangers).
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Stranger requests queued (the ones the bound counts).
+    pub fn strangers_pending(&self) -> usize {
+        self.strangers_pending
+    }
+
+    fn expire(&mut self, now: Instant) {
+        let pending_for = self.pending_for;
+        let mut expired_strangers = 0;
+        self.pending.retain(|_, entry| {
+            let keep = now.saturating_duration_since(entry.at) < pending_for;
+            if !keep && !entry.member {
+                expired_strangers += 1;
+            }
+            keep
+        });
+        self.strangers_pending -= expired_strangers;
+    }
+}
+
+impl<C> Default for ServeQueue<C> {
+    fn default() -> Self {
+        Self::new(
+            ServeLimiter::default(),
+            Self::MAX_STRANGER_PENDING,
+            Self::PENDING_FOR,
+        )
+    }
+}
+
 // ---------------------------------------------------------------- requester
 
 /// The outcome of a completed round.
@@ -1768,6 +1904,86 @@ mod tests {
         // Long after, every entry is stale: one new stranger leaves one entry.
         assert!(limiter.admit(s[4], false, at(5_000)));
         assert_eq!(limiter.strangers_tracked(), 1);
+    }
+
+    fn serve_queue(max_stranger_pending: usize) -> ServeQueue<u32> {
+        ServeQueue::new(
+            ServeLimiter::default(),
+            max_stranger_pending,
+            ServeQueue::<u32>::PENDING_FOR,
+        )
+    }
+
+    #[test]
+    fn serve_queue_members_are_queued_when_the_stranger_bound_is_full() {
+        let mut queue = serve_queue(4);
+        let t0 = Instant::now();
+        for (i, s) in peers(4).into_iter().enumerate() {
+            assert!(queue.offer(s, false, i as u32, t0).is_ok());
+        }
+        assert_eq!(queue.strangers_pending(), 4);
+        // The stranger bound is full: one more stranger is refused.
+        let extra = PeerId::random();
+        assert_eq!(
+            queue.offer(extra, false, 99, t0).unwrap_err(),
+            (ServeRefusal::StrangerQueueFull, 99)
+        );
+        // Members are queued regardless, and do not count against it.
+        let members = peers(32);
+        for (i, m) in members.iter().enumerate() {
+            assert!(queue.offer(*m, true, 100 + i as u32, t0).is_ok());
+        }
+        assert_eq!(queue.strangers_pending(), 4);
+        assert_eq!(queue.pending(), 36);
+        // A member is still limited per peer, never refused for room.
+        assert_eq!(
+            queue.offer(members[0], true, 7, t0).unwrap_err(),
+            (ServeRefusal::RateLimited, 7)
+        );
+        // Answering members frees no stranger room; answering a stranger does.
+        let member_ids: Vec<u64> = (4..36).collect();
+        for id in member_ids {
+            assert!(queue.take(id).is_some());
+        }
+        assert_eq!(queue.strangers_pending(), 4);
+        assert_eq!(queue.take(0), Some(0));
+        assert_eq!(queue.strangers_pending(), 3);
+    }
+
+    #[test]
+    fn serve_queue_does_not_charge_a_dropped_stranger() {
+        let mut queue = serve_queue(1);
+        let t0 = Instant::now();
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let id_a = queue.offer(a, false, 1, t0).unwrap();
+        // b is dropped for room ...
+        assert_eq!(
+            queue.offer(b, false, 2, t0).unwrap_err(),
+            (ServeRefusal::StrangerQueueFull, 2)
+        );
+        // ... and was not charged: once room frees up inside the same
+        // interval, b is queued (a charged b would be rate limited).
+        assert_eq!(queue.take(id_a), Some(1));
+        let soon = t0 + Duration::from_millis(1);
+        let id_b = queue.offer(b, false, 3, soon).unwrap();
+        assert_eq!(queue.take(id_b), Some(3));
+        // a, by contrast, was charged when queued: it is rate limited.
+        assert_eq!(
+            queue.offer(a, false, 4, soon).unwrap_err(),
+            (ServeRefusal::RateLimited, 4)
+        );
+    }
+
+    #[test]
+    fn serve_queue_expired_strangers_free_the_bound() {
+        let mut queue = serve_queue(1);
+        let t0 = Instant::now();
+        assert!(queue.offer(PeerId::random(), false, 1, t0).is_ok());
+        assert!(queue.offer(PeerId::random(), false, 2, t0).is_err());
+        let later = t0 + ServeQueue::<u32>::PENDING_FOR;
+        assert!(queue.offer(PeerId::random(), false, 3, later).is_ok());
+        assert_eq!(queue.strangers_pending(), 1);
+        assert_eq!(queue.pending(), 1);
     }
 
     // ------------------------------------------------------------ checks

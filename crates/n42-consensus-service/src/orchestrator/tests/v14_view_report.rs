@@ -527,3 +527,70 @@ async fn v14_1_tenure8_reports_by_max_enter_and_the_floor_is_vat_of_n0() {
     assert_eq!(engine.vote_floor(), 64, "VAT(57) at tenure 8");
     assert_eq!(load_vote_log(&path).unwrap().vote_floor, 64);
 }
+
+/// A member backed only by a JC that has no wire form (a repeated
+/// `(signer, view)`): the remaining certificates (the genesis QC) enter
+/// below its signed watermark S, so it stays silent instead of reporting a
+/// view below S.
+#[tokio::test]
+async fn v14_1_member_stays_silent_when_its_backing_jc_cannot_be_sent() {
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let engine = ConsensusEngine::with_recovered_state(
+        2,
+        test_key(2),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        57,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        56,
+    );
+    let mut member = node(engine, output_rx);
+    let jc = join_cert(&[(3, 57), (3, 57), (1, 57)]);
+    assert!(n42_network::view_report::WireJoinCertificate::from_engine(&jc).is_none());
+    member
+        .orch
+        .engine
+        .restore_view_entry(Some(EntryCertificate::Jc(jc)), true);
+    assert_eq!(member.orch.engine.signed_watermark(), 56);
+    assert!(
+        member.orch.engine.view_reports_backed(),
+        "the JC backs S in the journal"
+    );
+    assert_eq!(
+        answer(&mut member, PeerId::random(), B256::repeat_byte(0x5a)).await,
+        None,
+        "no sendable certificate enters at or above S: silent"
+    );
+
+    // Control: with a sendable JC the same member answers with it.
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let engine = ConsensusEngine::with_recovered_state(
+        2,
+        test_key(2),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        57,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        56,
+    );
+    let mut member = node(engine, output_rx);
+    member.orch.engine.restore_view_entry(
+        Some(EntryCertificate::Jc(join_cert(&[(3, 57), (1, 57)]))),
+        true,
+    );
+    let body = answer(&mut member, PeerId::random(), B256::repeat_byte(0x5a))
+        .await
+        .expect("a sendable JC is reported");
+    assert_eq!(
+        ViewReport::decode(&body).unwrap().kind,
+        ReportCertKind::Jc as u8
+    );
+}

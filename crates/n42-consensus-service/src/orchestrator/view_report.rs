@@ -204,6 +204,20 @@ impl ConsensusService {
             }
         }
         let certificate = pick_report_certificate(candidates)?;
+        // The report must back every view this node signed in: when the
+        // certificate that backs it cannot be sent (e.g. its JC has no wire
+        // form), the best remaining one may enter below S. Stay silent then
+        // rather than report a lower view.
+        let signed = self.engine.signed_watermark();
+        if certificate.enter < signed {
+            debug!(
+                target: "n42::cl::rejoin",
+                enter = certificate.enter,
+                signed,
+                "V14-1: view report withheld, no sendable certificate enters at or above S"
+            );
+            return None;
+        }
         let engine = &self.engine;
         build_report(
             engine.my_index(),
