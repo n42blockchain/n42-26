@@ -53,3 +53,46 @@ P1_IMPORT_OUT=...`):
   (`refuse_balance_value_overflow`, fixed by `fix/upfront-cost-overflow`);
 - `_branch_with_costovf`: this branch with `fix/upfront-cost-overflow` 0950478 merged locally
   (not on this branch), 0 differ.
+
+## Round 4
+
+`p1_includability_vectors_r4.json` is a byte-exact copy of the same path at n42-rs main
+`eb88389d2`. Schema `n42-p1-includability-vectors-4`, 171 vectors: r3.1's 169 unchanged plus two
+open ones (vote: 36 accept, 133 refuse, 2 open; import: 47 accept, 122 refuse, 2 open). Each
+vector also carries `import.result`, the expected IMPORT outcome (no id), which binds beside the
+vote `expected`; an `open` vector binds nothing.
+
+```text
+sha256 e8f60b12b54a06c5e65dbfb99de5b2ec95b4d6a31a9948c48a9f6ed4c9e972fa  p1_includability_vectors_r4.json
+```
+
+The import harness compares each vector's import with its `import.result`. r3 and its result
+files are unchanged. Since round 5 the tests read r5 (below).
+
+`n42_26_import_results_r4_pin_2d323a1.json` (schema `n42-26-p1-includability-import-results-2`,
+adds `expectedImport` and, for the open vectors, the post-state balances and roots): import
+169 of 169 agree, 2 open. See `docs/devlog-235-p1-vectors-r4-20261203.md`.
+
+## Round 5
+
+`p1_includability_vectors_r5.json` is a byte-exact copy of the same path at n42-rs main
+`a2c18b286`. Schema `n42-p1-includability-vectors-5`, 171 vectors (vote: 38 accept, 133 refuse;
+import: 49 accept, 122 refuse). r4's two open vectors are now `accept_transfer_to_max_balance` and
+`accept_reward_to_max_balance` (accept / accept: a balance credit saturates at 2^256 - 1, draft
+section 2.2). Each carries `expectedPostStateRoot`, the QMDB root of the whole post-state as a
+fresh forest. The other 169 vectors are r4's, unchanged.
+
+```text
+sha256 1579105f5eb766b2b1b048e33cbddaeb7be6e25570d10b793df165824440fdcc  p1_includability_vectors_r5.json
+```
+
+The tests read r5:
+
+- `tests/p1_includability_vectors.rs` (`r5_*`);
+- `crates/n42-node/tests/profile1_includability_final.rs` (`r5_vectors_through_the_vote_path`);
+- `crates/n42-node/tests/profile1_import_vectors.rs`. Its default file is r5.
+  `saturation_vectors_post_state_root` asserts import, the saturated balance and
+  `expectedPostStateRoot`.
+
+`n42_26_import_results_r5_pin_2d323a1.json` (results schema 3, which adds `expectedPostStateRoot`
+and `postStateAgrees`): 171 of 171 agree. r4 and its result file are unchanged.
