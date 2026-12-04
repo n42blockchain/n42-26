@@ -21,6 +21,7 @@ pub mod native_pool;
 pub mod native_rpc;
 pub use n42_consensus_service::net_port;
 mod node;
+pub mod p1_network;
 pub mod packet_builder;
 mod parallel_payload;
 pub mod payload;

@@ -274,3 +274,134 @@ node.**
 - [x] Double seal/QC check measured: ~1.5 ms per block, no visible vote or
   commit latency cost; no skip-cache
 - [x] AM37 set: arm15 15/15, lag pass, F8 5/5
+
+## Review follow-up: epochs, devp2p, mobileRegistryRoot, the leader's own block (2026-12-03)
+
+The coordinator asked four questions before approving the PR. Each answer
+was checked against the code, and two gaps were fixed.
+
+### (a) Validator set across epoch boundaries
+
+- **Answer.** On Profile 1 the genesis set and the leader schedule are the
+  same in every epoch.
+  - The reth gate (`profile1_reth_gate.rs:52-56`) and the orchestrator
+    gate (`profile1_header.rs:825-829`) both build the genesis set.
+  - The leader is `(view / tenure) % n` (`profile1_header.rs:516`;
+    `leader_index`, `selection.rs:323`). It has no epoch term.
+  - `epochLength` (A18) only numbers view ranges. With rotation and a
+    tenure above 1, it also clamps the view after a TC (`selection.rs:248`).
+    That moves which view comes next, not who leads a view, and neither gate
+    checks views beyond "above the parent's".
+  - `committeePool` (A19) only feeds the `parentBeaconBlockRoot` evidence
+    check.
+  - The engine marks Profile-1 membership as fixed (`main.rs:1576`), and an
+    unstaged boundary keeps the set (`carry_epoch_forward`). RPC add/remove
+    is refused (`state_machine.rs:1080`).
+- **Gap found and fixed.**
+  - An `epoch_schedule.json` in the datadir staged a set straight into the
+    epoch manager, past that refusal (`consensus_loop.rs:379`,
+    `orchestrator/mod.rs:4807`).
+  - On Profile 1 this would only have made the node refuse its own chain,
+    since both gates use the genesis set.
+  - A Profile-1 node now refuses to start when that file exists
+    (`refuse_profile1_epoch_schedule`, `main.rs:2750`).
+- **Tests.**
+  - `profile1_reth_gate::tests::a_chain_across_epoch_boundaries_passes_both_gates`:
+    a genesis with `epochLength` 3 and the committee pool, chained through
+    epochs 0-4. View 8 times out on a boundary. Every block carries a
+    commit-domain QC and is sealed by its view's leader. The reth gate and
+    `Profile1ImportGate::admit` admit each block. For every view the fixed
+    epoch manager names the same set and the same leader.
+  - `profile1_epoch_schedule_tests::a_profile1_node_refuses_an_epoch_schedule`.
+
+### (b) Download and backfill
+
+- **Answer.** These paths cannot reach the gate on Profile 1:
+  `N42NetworkBuilder` (`crates/n42-node/src/p1_network.rs`) replaces
+  `EthereumNetworkBuilder`, and on a Profile-1 genesis it isolates reth's
+  devp2p network whatever the command line says. It overrides the network
+  config rather than refusing to start: the reth CLI defaults (discovery
+  on, peer slots) would otherwise need every launcher to pass flags.
+- **What the isolation turns off:**
+  - discovery (discv4, discv5, DNS) and NAT;
+  - boot nodes;
+  - inbound and outbound slots (set to 0);
+  - every peer outside the trusted set, which is empty (trusted-only mode).
+- **A hole the functional check found.**
+  - reth admits a trusted peer beyond the slot limits.
+    `admin_addTrustedPeer` on two isolated nodes still connected them:
+    `net_peerCount` 1 on both.
+  - The builder therefore also installs `RefuseEveryPeer` as the `eth`
+    handshake. It disconnects every peer (`UselessPeer`) before any `eth`
+    message, so no session starts.
+  - Rerun with the fix: still 0 peers 40 s after mutual
+    `admin_addTrustedPeer`, and no discovery socket.
+  - A warning is logged when the CLI asked for peers.
+  - Logs: `/data/n42-build/p1net-check-logs/`, on ports 44500-45140.
+- **When the engine is asked for a block it lacks.**
+  - FCU to an unknown head: reth answers SYNCING and requests a download of
+    that block (reth `tree/mod.rs:1419-1450`).
+  - newPayload whose parent is missing: the block is buffered as SYNCING.
+  - Backfill (the pipeline) starts only once a downloaded block, or a
+    target's block number, is known (`backfill_sync_target` call sites,
+    `tree/mod.rs:2163, 3042`).
+  - With no peer, nothing downloads. The request stays pending, nothing is
+    validated, and nothing is cached INVALID or penalised.
+- **The orchestrator's own FCUs.**
+  - Live finalize waits for `ExecutionReady`, i.e. the block imported
+    (`consensus_loop.rs:1117`).
+  - Range import and journal replay send FCUs after their sequential
+    newPayloads.
+- **Test.**
+  `p1_network::tests::a_profile1_network_has_no_discovery_and_no_peers`.
+
+### (c) mobileRegistryRoot
+
+- **Answer.** n42-26 always writes zero, but other clients may not.
+  - Our writers: the leader seals with `B256::ZERO`
+    (`execution_bridge.rs:2148`), and so does the genesis
+    (`profile1/mod.rs:546`).
+  - The standard does not pin it to zero. B11 makes element 24 always
+    present (`MIXED_PRODUCTION_STANDARD.md:239`). The item is OPEN: "the
+    root is the proposer's statement, covered by the seal and the QC, not
+    re-derived by followers" (:754). AM16 has gov5 followers carry the value
+    (:777). Another producer may write a non-zero root.
+- **How a non-zero root from another client is handled.**
+  - A received block's raw header is remembered before its newPayload
+    (`orchestrator/mod.rs:556`, `profile1_header.rs:907, 1015`), so the
+    engine binding (`engine_validator.rs:349-370`) and the gate read the
+    same root.
+  - A newPayload whose root is not remembered fails the binding as a
+    block-hash mismatch. reth returns INVALID through `on_new_payload_error`
+    (`tree/mod.rs:3422`), which does not insert into the invalid-header
+    cache, so a later retry with the header remembered succeeds.
+- **Residual risk, not changed (the coordinator asked for a report first).**
+  - The gate refuses a block as Layout only if the registry entry vanishes
+    between binding and the gate. The registry holds 8,192 entries plus the
+    durable store.
+  - That refusal would be cached.
+  - Proposed fix: have `N42Consensus::is_transient_error` mark the gate's
+    Layout refusal transient (`tree/mod.rs:3388-3398`).
+
+### (d) The leader's own block
+
+- **Answer.** The leader runs newPayload on its own sealed block before the
+  proposal is released (`execution_bridge.rs:2250`), and the gate admits it.
+  - The sealed 24-element header is remembered first
+    (`gov5_block.rs:784`), so the gate binds the hash.
+  - The seal is the view leader's key, and the QC is the one the leader
+    embedded.
+- **Evidence.**
+  - Perf branch run: every node gated every block, its own included:
+    343-344 `admitted=true` and 0 `admitted=false` per node over 343
+    commits.
+  - AM37: all cases passed.
+
+### Status (review follow-up)
+
+- [x] (a) Verified; P1 epoch schedule refused at startup; epoch-crossing
+  test on both gates
+- [x] (b) reth devp2p isolated on Profile 1 (config and refusing handshake);
+  test and functional check
+- [x] (c) Reported; transient-Layout proposal pending a decision
+- [x] (d) Verified

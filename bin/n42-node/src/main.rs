@@ -1534,6 +1534,25 @@ fn n42_listen_ip() -> eyre::Result<std::net::Ipv4Addr> {
         .map_err(|error| eyre::eyre!("invalid N42_LISTEN_IP: {error}"))
 }
 
+/// AM5: a Profile-1 chain runs its genesis validator set in every epoch, and
+/// both header gates check every block against that set. An
+/// `epoch_schedule.json` would stage another set at an epoch boundary
+/// directly in the epoch manager (past the engine's refusal of staged
+/// changes), and this node would then refuse its own chain's blocks; the
+/// node does not start with one.
+fn refuse_profile1_epoch_schedule(
+    profile1_node: bool,
+    epoch_schedule_path: &std::path::Path,
+) -> eyre::Result<()> {
+    if profile1_node && epoch_schedule_path.exists() {
+        return Err(eyre::eyre!(
+            "refusing to start: {} stages validator sets by epoch, and a Profile-1 chain runs its genesis set in every epoch (AM5); remove the file",
+            epoch_schedule_path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// [`build_epoch_manager_for`] with the membership of a Profile-1 chain
 /// declared fixed (AM5, AM40: every epoch's set is the genesis set).
 fn build_epoch_manager(
@@ -2728,6 +2747,7 @@ fn main() {
             );
         }
         let epoch_schedule_path = data_dir.join("epoch_schedule.json");
+        refuse_profile1_epoch_schedule(profile1_node, &epoch_schedule_path)?;
         let epoch_schedule = match EpochSchedule::load(&epoch_schedule_path) {
             Ok(Some(schedule)) => {
                 if !observer_mode && let Err(error) =
@@ -5205,6 +5225,24 @@ fn jemalloc_counters() -> Vec<(&'static str, u64)> {
     .into_iter()
     .filter_map(|(label, name)| unsafe { read(name) }.map(|bytes| (label, bytes)))
     .collect()
+}
+
+#[cfg(test)]
+mod profile1_epoch_schedule_tests {
+    use super::refuse_profile1_epoch_schedule;
+
+    /// An `epoch_schedule.json` stops a Profile-1 node; any other chain
+    /// still loads it, and its absence changes nothing.
+    #[test]
+    fn a_profile1_node_refuses_an_epoch_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epoch_schedule.json");
+        refuse_profile1_epoch_schedule(true, &path).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        let error = refuse_profile1_epoch_schedule(true, &path).unwrap_err();
+        assert!(error.to_string().contains("AM5"), "{error}");
+        refuse_profile1_epoch_schedule(false, &path).unwrap();
+    }
 }
 
 #[cfg(test)]

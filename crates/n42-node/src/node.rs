@@ -3,6 +3,7 @@ use crate::consensus_state::SharedConsensusState;
 use crate::engine_types::N42EngineTypes;
 use crate::engine_validator::N42EngineValidatorBuilder;
 use crate::native_rpc::N42EthApiBuilder;
+use crate::p1_network::N42NetworkBuilder;
 use crate::payload::N42PayloadBuilder;
 use crate::pool::N42PoolBuilder;
 use crate::qmdb_state_root::{Gov5QmdbStateRootStore, N42EngineTreeValidatorBuilder};
@@ -24,7 +25,6 @@ use reth_node_builder::{
         RpcAddOns, RpcHandle, RpcHooks,
     },
 };
-use reth_node_ethereum::node::EthereumNetworkBuilder;
 use reth_provider::EthStorage;
 use reth_rpc_eth_types::{EthApiError, error::FromEvmError};
 use std::sync::Arc;
@@ -238,7 +238,7 @@ where
         N,
         N42PoolBuilder,
         BasicPayloadServiceBuilder<N42PayloadBuilder>,
-        EthereumNetworkBuilder,
+        N42NetworkBuilder,
         N42ExecutorBuilder,
         N42ConsensusBuilder,
     >;
@@ -272,7 +272,8 @@ where
                     !std::env::var("N42_PAYLOAD_PRECACHE").is_ok_and(|v| v == "0"),
                 ),
             )
-            .network(EthereumNetworkBuilder::default())
+            // reth's Ethereum network; isolated on a Profile-1 chain.
+            .network(N42NetworkBuilder)
             .consensus({
                 let mut builder =
                     N42ConsensusBuilder::new(Some(self.consensus_state.validator_set.clone()));

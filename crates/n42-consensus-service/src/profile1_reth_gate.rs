@@ -331,6 +331,144 @@ mod tests {
         assert!(matches!(refused, Profile1Refusal::Layout(_)), "{refused:?}");
     }
 
+    /// A block on `parent` for `view`, built from block 2's fields by the
+    /// view's leader: carries a commit-domain QC for `qc` (view, block)
+    /// signed by validators 0-2, or none.
+    fn child(
+        f: &Fixture,
+        gate: &Profile1ConsensusGate,
+        parent: &Profile1Header,
+        view: u64,
+        qc: Option<(u64, B256)>,
+    ) -> Profile1Header {
+        use n42_primitives::bls::AggregateSignature;
+        let key = |index: usize| {
+            let bytes: [u8; 32] = hex::decode(
+                f.vector["validators"][index]["blsSecretKey"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("0x"),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+            n42_primitives::BlsSecretKey::from_bytes(&bytes).unwrap()
+        };
+        let qc_wire = qc.map_or_else(Vec::new, |(qc_view, block_hash)| {
+            let message = n42_network::h2_v4::commit_signing_message(
+                gate.identity,
+                qc_view,
+                block_hash,
+                B256::ZERO,
+            );
+            let signatures: Vec<_> = (0..3).map(|i| key(i).sign_h2_v4(&message)).collect();
+            let refs: Vec<_> = signatures.iter().collect();
+            let n = gate.validators.len() as usize;
+            let mut bitmap = (n as u16).to_le_bytes().to_vec();
+            bitmap.resize(2 + n.div_ceil(8), 0);
+            bitmap[2] |= 0b111;
+            n42_network::h2_wire::encode_h2_qc(&n42_network::h2_wire::H2QuorumCertificate {
+                view: qc_view,
+                block_hash,
+                aggregate_signature: AggregateSignature::aggregate(&refs)
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+                signers_bitmap: bitmap,
+            })
+            .unwrap()
+        });
+        let leader = n42_consensus::leader_index(
+            view,
+            u64::from(gate.validators.len()),
+            gate.schedule.tenure,
+        );
+        let mut header = f.block2.clone();
+        let h = &mut header.header;
+        h.parent_hash = parent.hash();
+        h.number = parent.header.number + 1;
+        h.slot_number = Some(h.number);
+        h.timestamp = parent.header.timestamp + 8;
+        h.base_fee_per_gas = Some(alloy_eips::eip1559::calc_next_block_base_fee(
+            parent.header.gas_used,
+            parent.header.gas_limit,
+            parent.header.base_fee_per_gas.unwrap(),
+            alloy_eips::eip1559::BaseFeeParams::ethereum(),
+        ));
+        h.beneficiary = *gate.validators.get_address(leader).unwrap();
+        h.extra_data = n42_chainspec::profile1::profile1_extra(view, &qc_wire);
+        header.seal(&key(leader as usize)).unwrap();
+        header
+    }
+
+    /// (a) The validator set and leader schedule do not change at an epoch
+    /// boundary on Profile 1 (AM5; `epochLength` only numbers view ranges):
+    /// on a genesis with `epochLength` 3, a chain through epochs 0-4 with a
+    /// skipped view on a boundary (a timeout) is admitted by the reth gate
+    /// and by the orchestrator's import gate, block for block, and the
+    /// engine's epoch manager (fixed membership) names the same set and the
+    /// same leader for every view.
+    #[test]
+    fn a_chain_across_epoch_boundaries_passes_both_gates() {
+        let f = fixture();
+        let mut genesis_json = testdata("genesis_8s.json");
+        genesis_json["config"]["hotstuff"]["epochLength"] = Value::from(3);
+        let (_, config, genesis) = profile1_chain_spec(&genesis_json).unwrap();
+        assert_eq!(config.epoch_length, 3);
+        assert!(
+            config.committee_pool.pool_size > 0,
+            "the genesis has a committee pool"
+        );
+        let gate = Profile1ConsensusGate::new(&config, &genesis).unwrap();
+        let mut import =
+            crate::profile1_header::Profile1ImportGate::new(&config, genesis.clone()).unwrap();
+        let mut epochs = n42_consensus::EpochManager::with_epoch_length(gate.validators.clone(), 3);
+        epochs.set_fixed_membership(true);
+
+        // Views 1-13; view 8 times out, so view 9 is the first block of
+        // epoch 2 after a skipped view and carries the QC of view 7.
+        let views = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13];
+        let mut parent = genesis.clone();
+        let mut parent_view = 0;
+        for view in views {
+            while epochs.epoch_for_view(view) > epochs.current_epoch() {
+                assert!(
+                    epochs.carry_epoch_forward(),
+                    "an unstaged boundary at view {view}"
+                );
+            }
+            let set = epochs.validator_set_for_view(view);
+            assert_eq!(set.len(), gate.validators.len(), "view {view}");
+            for index in 0..set.len() {
+                assert_eq!(
+                    set.get_address(index).unwrap(),
+                    gate.validators.get_address(index).unwrap(),
+                    "view {view}"
+                );
+            }
+            assert_eq!(
+                n42_consensus::LeaderSelector::leader_for_view_with_tenure(
+                    view,
+                    set,
+                    gate.schedule.tenure
+                ),
+                n42_consensus::leader_index(view, u64::from(set.len()), gate.schedule.tenure),
+                "view {view}"
+            );
+            let qc = (parent_view > 0).then(|| (parent_view, parent.hash()));
+            let block = child(&f, &gate, &parent, view, qc);
+            check(&gate, &block, &parent)
+                .unwrap_or_else(|refusal| panic!("reth gate, view {view}: {refusal}"));
+            import
+                .admit(block.clone())
+                .unwrap_or_else(|refusal| panic!("import gate, view {view}: {refusal}"));
+            parent = block;
+            parent_view = view;
+        }
+        assert_eq!(epochs.current_epoch(), 4);
+        assert_eq!(parent.header.number, views.len() as u64);
+    }
+
     /// Not a Profile-1 genesis: no gate.
     #[test]
     fn no_gate_for_other_chains() {

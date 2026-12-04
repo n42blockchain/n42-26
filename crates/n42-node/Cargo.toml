@@ -39,7 +39,10 @@ reth-payload-builder.workspace = true
 reth-transaction-pool.workspace = true
 reth-primitives-traits.workspace = true
 reth-provider.workspace = true
+reth-eth-wire.workspace = true
+reth-network.workspace = true
 reth-network-api.workspace = true
+reth-network-peers.workspace = true
 reth-tasks.workspace = true
 reth-tracing.workspace = true
 
