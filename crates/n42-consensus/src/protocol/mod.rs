@@ -5,6 +5,8 @@ mod late_evidence;
 mod pacemaker;
 mod proposal;
 mod qc_adopt;
+#[cfg(test)]
+mod qc_jump_epochs_tests;
 pub mod quorum;
 mod rejoin;
 mod round;

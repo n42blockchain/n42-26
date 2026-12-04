@@ -273,6 +273,10 @@ impl ConsensusService {
             }
             EngineOutput::ViewChanged { new_view } => {
                 self.handle_view_changed(new_view).await;
+                // The engine emits EpochTransition only when membership
+                // changes; a jump or a view advance across unchanged
+                // boundaries is picked up here, in O(1).
+                self.sync_epoch_side_effects();
             }
             EngineOutput::SyncRequired {
                 local_view,
@@ -404,6 +408,46 @@ impl ConsensusService {
                 self.refresh_epoch_status();
             }
         }
+    }
+
+    /// Epoch bookkeeping that follows the engine's epoch number rather than
+    /// an EpochTransition output. The engine advances straight to the
+    /// epoch of a new view and emits EpochTransition only when membership
+    /// changed, so after a view change or a catch-up epoch advance this
+    /// stages the scheduled set for the next epoch (when none is staged)
+    /// and refreshes the RPC epoch status. Constant work, whatever the
+    /// number of epochs crossed.
+    pub(super) fn sync_epoch_side_effects(&mut self) {
+        if let Some(schedule) = &self.epoch_schedule
+            && self.engine.epoch_manager().epochs_enabled()
+            && !self.engine.epoch_manager().has_staged_next()
+        {
+            let next_epoch = self.engine.epoch_manager().current_epoch() + 1;
+            if let Some((validators, threshold)) = schedule.get_for_epoch(next_epoch) {
+                match self
+                    .engine
+                    .epoch_manager_mut()
+                    .stage_next_epoch(validators, threshold)
+                {
+                    Ok(()) => info!(
+                        target: "n42::cl::consensus_loop",
+                        next_epoch,
+                        validator_count = validators.len(),
+                        fault_tolerance = threshold,
+                        "staged next epoch validator set from schedule"
+                    ),
+                    Err(error) => warn!(
+                        target: "n42::cl::consensus_loop",
+                        next_epoch,
+                        validator_count = validators.len(),
+                        fault_tolerance = threshold,
+                        error = %error,
+                        "failed to stage next epoch validator set from schedule"
+                    ),
+                }
+            }
+        }
+        self.refresh_epoch_status();
     }
 
     async fn handle_execute_block(&mut self, block_hash: B256) {

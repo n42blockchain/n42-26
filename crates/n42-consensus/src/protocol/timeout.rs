@@ -524,6 +524,9 @@ impl ConsensusEngine {
 
         // Verify TC's high_qc signature to prevent injection of forged QCs.
         self.verify_embedded_qc(&nv.timeout_cert.high_qc)?;
+        // Outputs first: a full output channel leaves lock, epoch and view
+        // as they were.
+        let advance = self.reserve_view_advance(nv.view, false)?;
         self.note_verified_qc(&nv.timeout_cert.high_qc);
         self.note_verified_tc(&nv.timeout_cert);
         self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
@@ -534,12 +537,10 @@ impl ConsensusEngine {
 
         tracing::info!(target: "n42::cl::timeout", old_view = view, new_view = nv.view, "received NewView, advancing");
 
-        self.advance_to_view(nv.view)?;
-        // Use actual view after advance: buffered-message replay may push view beyond nv.view.
-        let actual_view = self.round_state.current_view();
-        self.emit(EngineOutput::ViewChanged {
-            new_view: actual_view,
-        })
+        // Buffered-message replay may push the view beyond nv.view; the
+        // ViewChanged names the view reached.
+        self.finish_view_advance(nv.view, advance);
+        Ok(())
     }
 
     /// AM38 item 1: a NewView for a view this node already reached still
@@ -630,6 +631,16 @@ impl ConsensusEngine {
             "TC formed, advancing to view {}", next_view
         );
 
+        // Outputs first: a full output channel leaves lock, epoch and view
+        // as they were, and the next timeout retries.
+        let is_leader = self.is_leader_for_view(next_view);
+        let new_view_slot = if is_leader {
+            Some(self.reserve_output("BroadcastMessage")?)
+        } else {
+            None
+        };
+        let advance = self.reserve_view_advance(next_view, false)?;
+
         self.round_state.update_locked_qc(&tc.high_qc);
         self.note_verified_tc(&tc);
         // v1.4 entry record: this TC enters `next_view`.
@@ -639,7 +650,7 @@ impl ConsensusEngine {
 
         // A verified timeout quorum advances locally even if the next leader
         // is offline. Only that leader may sign and announce NewView.
-        if self.is_leader_for_view(next_view) {
+        if let Some(slot) = new_view_slot {
             // The entry record is durable before NewView(next_view) is signed.
             self.ensure_view_entry_durable(next_view)?;
             let nv_message = self.signing_profile.new_view_message(next_view);
@@ -658,17 +669,14 @@ impl ConsensusEngine {
                 signature: nv_sig,
             };
 
-            self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
+            slot.send(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
                 new_view,
-            )))?;
-
+            )));
         }
 
-        self.advance_to_view(next_view)?;
-        // Use actual view: advance_to_view may replay buffered messages pushing view further.
-        let actual_view = self.round_state.current_view();
-        self.emit(EngineOutput::ViewChanged {
-            new_view: actual_view,
-        })
+        // Buffered-message replay may push the view further; ViewChanged
+        // names the view reached.
+        self.finish_view_advance(next_view, advance);
+        Ok(())
     }
 }

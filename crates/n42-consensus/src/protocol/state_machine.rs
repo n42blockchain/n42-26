@@ -18,6 +18,16 @@ use crate::error::{ConsensusError, ConsensusResult};
 use crate::validator::{EpochManager, LeaderSelector, ValidatorSet};
 use crate::vote_log::{NoopVoteLog, VoteLogWriter};
 
+/// Bounded retries when the consensus output channel is full.
+const MAX_OUTPUT_SEND_RETRIES: u32 = 3;
+
+/// Output slots a view advance reserved before changing any state
+/// ([`ConsensusEngine::reserve_view_advance`]).
+pub(super) struct ViewAdvanceReservation {
+    epoch: Option<mpsc::OwnedPermit<EngineOutput>>,
+    view_changed: mpsc::OwnedPermit<EngineOutput>,
+}
+
 /// Per-view timing tracker for diagnosing consensus commit latency.
 #[derive(Debug, Clone)]
 pub struct ViewTiming {
@@ -1679,6 +1689,14 @@ impl ConsensusEngine {
 
     /// The QC jump for a `qc` already verified and noted: lock on it and
     /// move to `qc.view + 1` when that is ahead of the current view.
+    ///
+    /// The jump is all-or-nothing with respect to the output channel: every
+    /// output it emits (SyncRequired, at most one EpochTransition,
+    /// ViewChanged) is reserved before any state changes. A full or closed
+    /// channel returns an error with the engine untouched (view, lock,
+    /// epoch manager, timers), and a later message carrying the QC retries
+    /// the whole jump. The work does not depend on the jump distance: the
+    /// epoch manager moves to the target epoch arithmetically.
     pub(super) fn jump_to_verified_qc(
         &mut self,
         qc: &QuorumCertificate,
@@ -1695,6 +1713,9 @@ impl ConsensusEngine {
             return Ok(false);
         }
 
+        let sync_permit = self.reserve_output("SyncRequired")?;
+        let advance = self.reserve_view_advance(target_view, false)?;
+
         tracing::info!(target: "n42::cl::engine",
             current_view,
             target_view,
@@ -1706,25 +1727,19 @@ impl ConsensusEngine {
         self.round_state.update_locked_qc(qc);
         self.round_state.reset_consecutive_timeouts();
 
-        self.emit(EngineOutput::SyncRequired {
+        sync_permit.send(EngineOutput::SyncRequired {
             local_view: current_view,
             target_view,
-        })?;
-        self.advance_to_view(target_view)?;
-
-        // Use actual view after advance: buffered-message replay may push view beyond target_view.
-        let actual_view = self.round_state.current_view();
-        self.emit(EngineOutput::ViewChanged {
-            new_view: actual_view,
-        })?;
+        });
+        self.finish_view_advance(target_view, advance);
 
         Ok(true)
     }
 
     // ── Internal helpers ──
 
-    /// Advances the epoch manager through every boundary up to `view`'s epoch
-    /// without changing the current view.
+    /// Advances the epoch manager to `view`'s epoch without changing the
+    /// current view.
     ///
     /// Epochs follow fixed view ranges (A18), so a block committed at `view`
     /// proves its epoch has begun. Live consensus crosses boundaries in
@@ -1732,57 +1747,104 @@ impl ConsensusEngine {
     /// range catch-up calls this per imported block, or the first live QC
     /// after the catch-up names an epoch it cannot resolve and the node
     /// never votes again. A no-op when the epoch is already reached.
+    ///
+    /// Constant work and at most one log line and one output however many
+    /// boundaries lie between the current epoch and `view`'s. A full output
+    /// channel (only possible when a staged set activates) returns an error
+    /// with the epoch manager untouched.
     pub fn advance_epochs_for_committed_view(&mut self, view: ViewNumber) -> ConsensusResult<()> {
-        self.advance_epochs_through_view(view)
+        let permit = self.reserve_epoch_transition_output(view)?;
+        let transition = self.advance_epochs_through_view(view);
+        self.send_epoch_transition(transition, permit);
+        Ok(())
     }
 
-    fn advance_epochs_through_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {
-        // Epoch numbers follow fixed view ranges even when validator membership
-        // is unchanged. Advance every crossed boundary so live execution,
-        // snapshot recovery, and strict future-TC verification agree. A staged
-        // set is activated at the first boundary; otherwise the current set is
-        // carried forward. A QC/Decide jump can cross more than one boundary,
-        // hence the loop rather than a single `is_epoch_boundary(new_view)` test.
-        let target_epoch = self.epoch_manager.epoch_for_view(new_view);
-        while self.epoch_manager.epochs_enabled()
-            && self.epoch_manager.current_epoch() < target_epoch
+    /// Reserves the slot for the EpochTransition that advancing to `view`
+    /// would emit: one exactly when the advance activates a staged set.
+    fn reserve_epoch_transition_output(
+        &self,
+        view: ViewNumber,
+    ) -> ConsensusResult<Option<mpsc::OwnedPermit<EngineOutput>>> {
+        self.reserve_epoch_transition_output_if(view, false)
+    }
+
+    /// As [`Self::reserve_epoch_transition_output`], also reserving when
+    /// `may_stage` says the caller may stage a set before it advances (a
+    /// commit carrying validator changes).
+    fn reserve_epoch_transition_output_if(
+        &self,
+        view: ViewNumber,
+        may_stage: bool,
+    ) -> ConsensusResult<Option<mpsc::OwnedPermit<EngineOutput>>> {
+        let epochs = &self.epoch_manager;
+        if epochs.epochs_enabled()
+            && (epochs.has_staged_next() || may_stage)
+            && epochs.epoch_for_view(view) > epochs.current_epoch()
         {
-            let local_in_next = self
-                .epoch_manager
-                .peek_next_set()
-                .unwrap_or_else(|| self.epoch_manager.current_validator_set())
-                .index_of_public_key(&self.local_public_key);
-            let membership_changed = if self.epoch_manager.has_staged_next() {
-                let advanced = self.epoch_manager.advance_epoch();
-                debug_assert!(
-                    advanced,
-                    "advance_epoch must succeed when has_staged_next is true"
-                );
-                true
-            } else {
-                let advanced = self.epoch_manager.carry_epoch_forward();
-                debug_assert!(
-                    advanced,
-                    "carry_epoch_forward must succeed without a staged set"
-                );
-                false
-            };
+            self.reserve_output("EpochTransition").map(Some)
+        } else {
+            Ok(None)
+        }
+    }
 
-            let new_epoch = self.epoch_manager.current_epoch();
-            let validator_count = self.validator_set().len();
+    /// Sends the transition [`Self::advance_epochs_through_view`] returned
+    /// through the slot [`Self::reserve_epoch_transition_output`] reserved.
+    fn send_epoch_transition(
+        &self,
+        transition: Option<EngineOutput>,
+        permit: Option<mpsc::OwnedPermit<EngineOutput>>,
+    ) {
+        match (transition, permit) {
+            (Some(output), Some(permit)) => {
+                permit.send(output);
+            }
+            (Some(output), None) => {
+                // Unreachable: a transition is returned only when a staged
+                // set activates, and that is when the slot is reserved.
+                debug_assert!(false, "epoch transition without a reserved output slot");
+                let _ = self.emit(output);
+            }
+            (None, _) => {}
+        }
+    }
 
-            if let Some(new_index) = local_in_next {
-                if new_index != self.my_index {
-                    tracing::info!(
-                        target: "n42::cl::engine",
-                        old_index = self.my_index,
-                        new_index,
-                        new_epoch,
-                        "updated local validator index for new epoch"
-                    );
-                    self.my_index = new_index;
-                }
-            } else {
+    /// Moves the epoch manager to `new_view`'s epoch in one step and returns
+    /// the EpochTransition to emit, if any.
+    ///
+    /// Epoch numbers follow fixed view ranges even when validator membership
+    /// is unchanged, so every crossed boundary counts (live execution,
+    /// snapshot recovery and strict future-TC verification agree on the
+    /// number). A staged set activates at the first boundary; the rest carry
+    /// the current set forward. The target epoch is computed, not stepped
+    /// to: a QC jump across millions of views costs the same as one view.
+    ///
+    /// An EpochTransition is returned only when membership changed (a staged
+    /// set activated): an unchanged set gives the orchestrator nothing to
+    /// rebind, and it reads the epoch number from the engine on ViewChanged
+    /// and at every commit.
+    fn advance_epochs_through_view(&mut self, new_view: ViewNumber) -> Option<EngineOutput> {
+        let target_epoch = self.epoch_manager.epoch_for_view(new_view);
+        let advance = self.epoch_manager.advance_to_epoch(target_epoch)?;
+        let new_epoch = advance.to_epoch;
+        let validator_count = self.validator_set().len();
+
+        match self
+            .epoch_manager
+            .current_validator_set()
+            .index_of_public_key(&self.local_public_key)
+        {
+            Some(new_index) if new_index != self.my_index => {
+                tracing::info!(
+                    target: "n42::cl::engine",
+                    old_index = self.my_index,
+                    new_index,
+                    new_epoch,
+                    "updated local validator index for new epoch"
+                );
+                self.my_index = new_index;
+            }
+            Some(_) => {}
+            None if advance.membership_changed => {
                 tracing::error!(
                     target: "n42::cl::engine",
                     new_epoch,
@@ -1791,29 +1853,83 @@ impl ConsensusEngine {
                      consensus participation disabled; node continues syncing blocks"
                 );
             }
-
-            tracing::info!(
-                target: "n42::cl::engine",
-                new_epoch,
-                validator_count,
-                membership_changed,
-                view = new_view,
-                "epoch transition at view boundary"
-            );
-            self.emit(EngineOutput::EpochTransition {
-                new_epoch,
-                validator_count,
-            })?;
+            None => {}
         }
 
+        tracing::info!(
+            target: "n42::cl::engine",
+            from_epoch = advance.from_epoch,
+            new_epoch,
+            epochs_crossed = new_epoch - advance.from_epoch,
+            validator_count,
+            membership_changed = advance.membership_changed,
+            view = new_view,
+            "epoch transition at view boundary"
+        );
+
+        advance
+            .membership_changed
+            .then_some(EngineOutput::EpochTransition {
+                new_epoch,
+                validator_count,
+            })
+    }
+
+    /// Moves to `new_view`. All-or-nothing: the one output it may emit (an
+    /// EpochTransition when a staged set activates) is reserved before any
+    /// state changes, so a full output channel leaves the engine in the
+    /// view it was in.
+    pub(super) fn advance_to_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {
+        if new_view <= self.round_state.current_view() {
+            return Ok(());
+        }
+        let epoch_permit = self.reserve_epoch_transition_output(new_view)?;
+        self.advance_to_view_reserved(new_view, epoch_permit);
         Ok(())
     }
 
-    pub(super) fn advance_to_view(&mut self, new_view: ViewNumber) -> ConsensusResult<()> {
+    /// Reserves what a view advance that ends in `ViewChanged` sends: the
+    /// EpochTransition slot (see [`Self::reserve_epoch_transition_output_if`])
+    /// and the ViewChanged slot. Callers that raise the lock or commit
+    /// before advancing take this first, so a full output channel leaves
+    /// lock, commit, epoch and view all where they were.
+    pub(super) fn reserve_view_advance(
+        &self,
+        new_view: ViewNumber,
+        may_stage: bool,
+    ) -> ConsensusResult<ViewAdvanceReservation> {
+        Ok(ViewAdvanceReservation {
+            epoch: self.reserve_epoch_transition_output_if(new_view, may_stage)?,
+            view_changed: self.reserve_output("ViewChanged")?,
+        })
+    }
+
+    /// Advances to `new_view` and sends `ViewChanged` for the view reached
+    /// (buffered-message replay may push it further), through the slots
+    /// [`Self::reserve_view_advance`] reserved. Cannot fail.
+    pub(super) fn finish_view_advance(
+        &mut self,
+        new_view: ViewNumber,
+        reservation: ViewAdvanceReservation,
+    ) {
+        self.advance_to_view_reserved(new_view, reservation.epoch);
+        let actual_view = self.round_state.current_view();
+        reservation.view_changed.send(EngineOutput::ViewChanged {
+            new_view: actual_view,
+        });
+    }
+
+    /// [`Self::advance_to_view`] once its output slot is reserved; cannot
+    /// fail. Work is independent of `new_view - current_view`.
+    fn advance_to_view_reserved(
+        &mut self,
+        new_view: ViewNumber,
+        epoch_permit: Option<mpsc::OwnedPermit<EngineOutput>>,
+    ) {
         // Monotonicity guard: never regress the view. This can happen when buffered-message
         // replay triggers a nested advance_to_view (e.g., a replayed Decide).
         if new_view <= self.round_state.current_view() {
-            return Ok(());
+            return;
         }
         let closing_view = self.round_state.current_view();
 
@@ -1824,7 +1940,7 @@ impl ConsensusEngine {
         self.held_prepare_qc = None;
         self.held_self_commit_vote = None;
 
-        self.advance_epochs_through_view(new_view)?;
+        let epoch_transition = self.advance_epochs_through_view(new_view);
 
         self.round_state.advance_view(new_view);
         self.arm_view_timer(new_view);
@@ -1867,6 +1983,10 @@ impl ConsensusEngine {
         }
         self.view_timing = ViewTiming::new();
 
+        // The epoch transition goes out after the state change and before
+        // any output of the replayed messages.
+        self.send_epoch_transition(epoch_transition, epoch_permit);
+
         // Replay buffered messages for the new view; re-buffer those still in window.
         let drained: Vec<(ViewNumber, ConsensusMessage)> =
             self.future_msg_buffer.drain(..).collect();
@@ -1891,7 +2011,6 @@ impl ConsensusEngine {
         }
 
         tracing::debug!(target: "n42::cl::engine", view = new_view, "advanced to new view");
-        Ok(())
     }
 
     pub(super) fn validator_set(&self) -> &ValidatorSet {
@@ -2013,9 +2132,45 @@ impl ConsensusEngine {
         )
     }
 
-    pub(super) fn emit(&self, output: EngineOutput) -> ConsensusResult<()> {
-        const MAX_OUTPUT_SEND_RETRIES: u32 = 3;
+    /// Reserves one slot in the output channel, with the same bounded
+    /// retry as [`Self::emit`]. A caller that must not change state unless
+    /// its outputs go out reserves them first and sends through the permit,
+    /// which cannot fail. Dropping the permit releases the slot.
+    pub(super) fn reserve_output(
+        &self,
+        output_kind: &'static str,
+    ) -> ConsensusResult<mpsc::OwnedPermit<EngineOutput>> {
+        use tokio::sync::mpsc::error::TrySendError;
 
+        for attempt in 0..=MAX_OUTPUT_SEND_RETRIES {
+            if attempt > 0 {
+                // See `emit`: a short synchronous wait for the consumer.
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+            match self.output_tx.clone().try_reserve_owned() {
+                Ok(permit) => return Ok(permit),
+                Err(TrySendError::Closed(_)) => {
+                    tracing::error!(
+                        target: "n42::cl::engine",
+                        output = output_kind,
+                        attempt,
+                        "consensus output channel closed"
+                    );
+                    return Err(crate::error::ConsensusError::OutputChannelClosed);
+                }
+                Err(TrySendError::Full(_)) => {}
+            }
+        }
+        tracing::error!(
+            target: "n42::cl::engine",
+            output = output_kind,
+            retries = MAX_OUTPUT_SEND_RETRIES,
+            "consensus output channel remained full after retries; state unchanged"
+        );
+        Err(crate::error::ConsensusError::OutputChannelClosed)
+    }
+
+    pub(super) fn emit(&self, output: EngineOutput) -> ConsensusResult<()> {
         // Treat bounded-channel backpressure as recoverable. Only a closed channel
         // is immediately fatal to consensus.
         let is_block_committed = matches!(output, EngineOutput::BlockCommitted { .. });
@@ -2402,7 +2557,9 @@ mod tests {
         let transitions = std::iter::from_fn(|| output_rx.try_recv().ok())
             .filter(|output| matches!(output, EngineOutput::EpochTransition { .. }))
             .count();
-        assert_eq!(transitions, 2);
+        // Unchanged membership emits no EpochTransition: the epoch number
+        // advances in the engine and the orchestrator reads it from there.
+        assert_eq!(transitions, 0);
     }
 
     /// A node that imports committed blocks by range catch-up does not move
@@ -2442,7 +2599,7 @@ mod tests {
         let transitions = std::iter::from_fn(|| output_rx.try_recv().ok())
             .filter(|output| matches!(output, EngineOutput::EpochTransition { .. }))
             .count();
-        assert_eq!(transitions, 2);
+        assert_eq!(transitions, 0, "unchanged membership emits no transition");
     }
 
     #[test]

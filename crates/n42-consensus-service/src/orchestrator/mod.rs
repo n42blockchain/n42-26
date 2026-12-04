@@ -2618,6 +2618,7 @@ impl ConsensusService {
         if let Err(error) = self.engine.advance_epochs_for_committed_view(view) {
             error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not advance epochs for an imported catch-up block");
         }
+        self.sync_epoch_side_effects();
     }
 
     /// N1(b): whether a verified CommitQC known here names `hash`: the

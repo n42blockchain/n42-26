@@ -35,6 +35,17 @@ fn clamp_max_historical(value: usize) -> usize {
 /// Minimum number of validators required for BFT safety (f ≥ 1).
 pub const MIN_VALIDATOR_COUNT: usize = 4;
 
+/// What [`EpochManager::advance_to_epoch`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochAdvance {
+    /// The epoch before the advance.
+    pub from_epoch: u64,
+    /// The epoch after the advance.
+    pub to_epoch: u64,
+    /// True when a staged set was activated at the first boundary.
+    pub membership_changed: bool,
+}
+
 /// Manages validator set transitions across epochs.
 ///
 /// When `epoch_length = 0`, epochs are disabled and the manager acts as
@@ -410,6 +421,66 @@ impl EpochManager {
             "epoch advanced with unchanged validator set"
         );
         true
+    }
+
+    /// Advances straight to `target_epoch`, crossing every boundary in
+    /// between in work bounded by `max_historical_epochs`, not by the
+    /// number of epochs crossed.
+    ///
+    /// The result equals calling [`Self::advance_epoch`] at the first
+    /// boundary when a set is staged and [`Self::carry_epoch_forward`] at
+    /// every other one: the staged set (if any) becomes current, every
+    /// skipped epoch is recorded in history with the set it had, and the
+    /// history keeps the newest `max_historical_epochs` entries. Only the
+    /// entries that survive the trim are written, so a jump across millions
+    /// of epochs costs the same as one across a few hundred.
+    ///
+    /// Returns `None` (and changes nothing) when epochs are disabled or
+    /// `target_epoch` is not ahead of the current epoch. Logs nothing: the
+    /// caller logs one summary line.
+    pub fn advance_to_epoch(&mut self, target_epoch: u64) -> Option<EpochAdvance> {
+        if self.epoch_length == 0 || target_epoch <= self.current_epoch {
+            return None;
+        }
+        let from_epoch = self.current_epoch;
+        let keep = self.max_historical_epochs as u64;
+        // History entries below this epoch would be trimmed right away.
+        let first_kept = target_epoch.saturating_sub(keep);
+
+        let membership_changed = if let Some(next_set) = self.next_set.take() {
+            // The first boundary activates the staged set; the old set is
+            // the set of `from_epoch`.
+            self.staged_info = None;
+            let old_set = std::mem::replace(&mut self.current_set, next_set);
+            if from_epoch >= first_kept {
+                self.historical_sets.insert(from_epoch, old_set);
+            }
+            // Epochs from_epoch+1 .. target_epoch-1 carried the new set.
+            self.record_carried_epochs(from_epoch + 1, target_epoch, first_kept);
+            true
+        } else {
+            self.record_carried_epochs(from_epoch, target_epoch, first_kept);
+            false
+        };
+        self.current_epoch = target_epoch;
+        // At most `keep` entries were added, so the trim removes at most
+        // `keep` of the oldest: the same newest-`keep` history the
+        // per-boundary path leaves.
+        self.trim_historical();
+
+        Some(EpochAdvance {
+            from_epoch,
+            to_epoch: target_epoch,
+            membership_changed,
+        })
+    }
+
+    /// Records `current_set` for the epochs `start..end` that survive the
+    /// history trim (those at or above `first_kept`).
+    fn record_carried_epochs(&mut self, start: u64, end: u64, first_kept: u64) {
+        for epoch in start.max(first_kept)..end {
+            self.historical_sets.insert(epoch, self.current_set.clone());
+        }
     }
 
     /// Returns the number of historical epoch sets stored.
@@ -1623,5 +1694,96 @@ mod tests {
             matches!(err, ConsensusError::EpochsDisabled),
             "expected EpochsDisabled, got: {err}"
         );
+    }
+
+    /// The state an [`EpochManager`] reaches, by (epoch, set size) pairs.
+    fn epoch_state(em: &EpochManager) -> (u64, u32, bool, Vec<(u64, u32)>) {
+        (
+            em.current_epoch(),
+            em.current_validator_set().len(),
+            em.has_staged_next(),
+            em.historical_sets
+                .iter()
+                .map(|(epoch, set)| (*epoch, set.len()))
+                .collect(),
+        )
+    }
+
+    /// `advance_to_epoch` leaves exactly the state the per-boundary path
+    /// leaves (staged set first, then carried), with and without a staged
+    /// set, with a sparse pre-existing history, and across a gap larger
+    /// than the history.
+    #[test]
+    fn advance_to_epoch_matches_the_per_boundary_path() {
+        for history in [1usize, 3, 8] {
+            for staged in [false, true] {
+                for (start, target) in [(0u64, 1u64), (0, 2), (2, 5), (5, 40), (7, 8)] {
+                    let mut stepped = EpochManager::from_epoch_with_history(
+                        ValidatorSet::new(&make_validator_infos(4), 1),
+                        10,
+                        start,
+                        history,
+                    );
+                    // A sparse older entry the trim may or may not keep.
+                    if start > 0 {
+                        stepped
+                            .historical_sets
+                            .insert(0, ValidatorSet::new(&make_validator_infos(6), 1));
+                    }
+                    if staged {
+                        stepped
+                            .stage_next_epoch(&make_validator_infos(5), 1)
+                            .unwrap();
+                    }
+                    let mut bulk = stepped.clone();
+
+                    while stepped.current_epoch() < target {
+                        if stepped.has_staged_next() {
+                            assert!(stepped.advance_epoch());
+                        } else {
+                            assert!(stepped.carry_epoch_forward());
+                        }
+                    }
+                    let advance = bulk.advance_to_epoch(target).expect("target is ahead");
+                    assert_eq!(
+                        advance,
+                        EpochAdvance {
+                            from_epoch: start,
+                            to_epoch: target,
+                            membership_changed: staged,
+                        }
+                    );
+                    assert_eq!(
+                        epoch_state(&bulk),
+                        epoch_state(&stepped),
+                        "history {history}, staged {staged}, {start} -> {target}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ten million epochs in one call: bounded history, no-op when not
+    /// ahead, and nothing when epochs are disabled.
+    #[test]
+    fn advance_to_epoch_is_bounded_by_history_not_distance() {
+        let vs = ValidatorSet::new(&make_validator_infos(4), 1);
+        let mut em = EpochManager::with_epoch_length(vs.clone(), 200);
+        let started = std::time::Instant::now();
+        assert!(em.advance_to_epoch(10_000_000).is_some());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(em.current_epoch(), 10_000_000);
+        assert_eq!(em.historical_epoch_count(), DEFAULT_MAX_HISTORICAL_EPOCHS);
+        assert_eq!(
+            em.historical_sets.keys().next().copied(),
+            Some(10_000_000 - DEFAULT_MAX_HISTORICAL_EPOCHS as u64)
+        );
+        assert!(em.advance_to_epoch(10_000_000).is_none());
+        assert!(em.advance_to_epoch(5).is_none());
+        assert_eq!(em.current_epoch(), 10_000_000);
+
+        let mut disabled = EpochManager::new(vs);
+        assert!(disabled.advance_to_epoch(3).is_none());
+        assert_eq!(disabled.current_epoch(), 0);
     }
 }

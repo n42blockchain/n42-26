@@ -203,3 +203,125 @@ async fn a_higher_status_head_starts_range_catchup() {
         "observe mode: a Status hint alone starts nothing"
     );
 }
+
+/// The mxcp1s v3 numbers: a QC at 14,701,376 with epoch length 200 is
+/// 73,506 epoch boundaries above a node at the start of the chain.
+const FAR_QC_VIEW: u64 = 14_701_376;
+const FAR_EPOCH_LENGTH: u64 = 200;
+const FAR_EPOCH: u64 = FAR_QC_VIEW / FAR_EPOCH_LENGTH;
+
+/// A fresh fixed-membership (Profile 1 style) member with epoch length 200
+/// and an output channel of `capacity`; the returned sender fills it.
+fn far_member(capacity: usize) -> (ConsensusService, mpsc::Sender<EngineOutput>) {
+    let (output_tx, output_rx) = mpsc::channel(capacity);
+    let mut epochs = EpochManager::with_epoch_length(validator_set(), FAR_EPOCH_LENGTH);
+    epochs.set_fixed_membership(true);
+    let mut engine = ConsensusEngine::with_epoch_manager(
+        0,
+        test_key(0),
+        epochs,
+        60_000,
+        120_000,
+        output_tx.clone(),
+    );
+    engine.set_vote_floor(100);
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_tx, net_rx) = mpsc::channel(64);
+    let orch = ConsensusService::new(engine, Arc::new(network), net_rx, output_rx)
+        .with_h2_v4_participant(identity());
+    (orch, output_tx)
+}
+
+fn drain_outputs(orch: &mut ConsensusService) -> Vec<EngineOutput> {
+    std::iter::from_fn(|| orch.output_rx.try_recv().ok()).collect()
+}
+
+fn fill_outputs(tx: &mpsc::Sender<EngineOutput>) {
+    while tx
+        .try_send(EngineOutput::ViewChanged { new_view: 0 })
+        .is_ok()
+    {}
+}
+
+/// The CP1 anchor 73,506 epochs above the start seeds the view in one
+/// step with an output channel of 8: the right epoch, the lock, and no
+/// EpochTransition (membership is fixed).
+#[test]
+fn a_far_cp1_anchor_crosses_73k_epochs_in_one_step() {
+    let (orch, _tx) = far_member(8);
+    let mut orch = orch.with_cp1_anchor_qc(commit_qc(FAR_QC_VIEW));
+    orch.adopt_cp1_anchor_qc();
+    assert_eq!(orch.engine.current_view(), FAR_QC_VIEW + 1);
+    assert_eq!(orch.engine.epoch_manager().current_epoch(), FAR_EPOCH);
+    assert_eq!(orch.engine.locked_qc().view, FAR_QC_VIEW);
+    assert_eq!(orch.engine.vote_floor(), 100, "the floor stays");
+    let outputs = drain_outputs(&mut orch);
+    assert!(
+        !outputs
+            .iter()
+            .any(|output| matches!(output, EngineOutput::EpochTransition { .. })),
+        "{outputs:?}"
+    );
+    assert!(
+        outputs.len() <= 2,
+        "SyncRequired and ViewChanged: {outputs:?}"
+    );
+}
+
+/// A fetched `commit_qc/1` anchor as far above, with the output channel
+/// full: nothing changes (view, lock, epoch); once the channel drains the
+/// next anchor completes the jump.
+#[test]
+fn a_far_fetched_commit_qc_with_a_full_channel_is_retried_whole() {
+    let (mut orch, tx) = far_member(8);
+    let wire = n42_network::h2_bridge::quorum_certificate_to_h2(&commit_qc(FAR_QC_VIEW)).unwrap();
+
+    fill_outputs(&tx);
+    orch.adopt_fetched_commit_qc(&wire);
+    assert_eq!(orch.engine.current_view(), 1);
+    assert_eq!(orch.engine.locked_qc().view, 0);
+    assert_eq!(
+        orch.engine.epoch_manager().current_epoch(),
+        0,
+        "no partial epoch"
+    );
+
+    drain_outputs(&mut orch);
+    orch.adopt_fetched_commit_qc(&wire);
+    assert_eq!(orch.engine.current_view(), FAR_QC_VIEW + 1);
+    assert_eq!(orch.engine.locked_qc().view, FAR_QC_VIEW);
+    assert_eq!(orch.engine.epoch_manager().current_epoch(), FAR_EPOCH);
+}
+
+/// Without a per-boundary EpochTransition the orchestrator still stages
+/// the scheduled set for the epoch after the one a jump lands in: it
+/// reads the engine's epoch on ViewChanged.
+#[tokio::test]
+async fn a_far_jump_stages_the_scheduled_next_epoch_on_view_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let schedule_path = dir.path().join("epoch_schedule.json");
+    let json = serde_json::json!([{
+        "start_epoch": FAR_EPOCH + 1,
+        "validators": validator_set().validator_infos(),
+        "fault_tolerance": 1,
+    }]);
+    std::fs::write(&schedule_path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let schedule = crate::epoch_schedule::EpochSchedule::load(&schedule_path)
+        .unwrap()
+        .unwrap();
+
+    let (orch, _tx) = far_member(8);
+    let mut orch = orch.with_epoch_schedule(schedule);
+    assert!(!orch.engine.epoch_manager().has_staged_next());
+    orch.adopt_fetched_commit_qc(
+        &n42_network::h2_bridge::quorum_certificate_to_h2(&commit_qc(FAR_QC_VIEW)).unwrap(),
+    );
+    assert_eq!(orch.engine.epoch_manager().current_epoch(), FAR_EPOCH);
+    for output in drain_outputs(&mut orch) {
+        orch.handle_engine_output(output).await;
+    }
+    assert!(
+        orch.engine.epoch_manager().has_staged_next(),
+        "the schedule entry for the next epoch is staged"
+    );
+}

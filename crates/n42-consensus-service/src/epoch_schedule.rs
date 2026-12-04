@@ -21,7 +21,8 @@ struct EpochEntry {
 /// Epoch schedule loaded from `epoch_schedule.json`.
 ///
 /// Maps future epoch numbers to their planned validator configurations.
-/// The orchestrator consults this at each `EpochTransition` event to
+/// The orchestrator consults this whenever the epoch advances (on
+/// `EpochTransition`, `ViewChanged` and catch-up epoch advances) to
 /// pre-stage the next epoch's validator set via `EpochManager::stage_next_epoch()`,
 /// enabling seamless validator set rotation without manual intervention.
 ///
