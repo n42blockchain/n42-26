@@ -9,7 +9,8 @@
 //!   staged as before and becomes the client's link and loose anchor.
 //! - The client imports only `head + 1` whose parent is the head, on the
 //!   orchestrator task, and never at or above the lowest height staged by the
-//!   live path (`stop_at`). The staged suffix is released by the existing
+//!   live path (`stop_at`), except a staged direct successor of the head,
+//!   which bounds nothing (see `range_stop_at`). The staged suffix is released by the existing
 //!   `release_ready_h2_v4_catchup_blocks` once the head reaches it. Both
 //!   check the head before every import, and the task runs one at a time.
 //! - A block whose header view does not exceed the execution-validated view
@@ -233,10 +234,27 @@ impl ConsensusService {
 
     /// Highest height the range client may import: below the lowest block
     /// the live path has staged.
+    ///
+    /// A lowest staged block that is the direct successor of the execution
+    /// head (height `head + 1`, parent the head hash) does not count: it is
+    /// not above a gap, and with it as the limit the goal would be the head
+    /// itself, so every run stopped caught up at once and nothing imported
+    /// it (live: a cold start from a CP1 bundle whose first block arrived on
+    /// the gov5 path one millisecond after a Status-driven run started). The
+    /// client imports through it under its own anchors; reaching it prunes
+    /// the staged copy. Only the first entry is decoded, and only when its
+    /// height is `head + 1`.
     fn range_stop_at(&self) -> Option<u64> {
-        self.h2_v4_catchup_blocks
-            .first_key_value()
-            .map(|(height, _)| height.saturating_sub(1))
+        let mut staged = self.h2_v4_catchup_blocks.iter();
+        let (&lowest, (_, rlp, _)) = staged.next()?;
+        if lowest == self.head_block_number.saturating_add(1)
+            && self
+                .decode_wire_block(rlp)
+                .is_ok_and(|block| block.header.parent_hash == self.head_block_hash)
+        {
+            return staged.next().map(|(height, _)| height.saturating_sub(1));
+        }
+        Some(lowest.saturating_sub(1))
     }
 
     fn status_quorum(&self) -> usize {
@@ -262,11 +280,12 @@ impl ConsensusService {
         }
         // As the gossiped-block path: a follower lagging behind its own
         // background imports holds those blocks already. The reverse hash
-        // walk, when it holds staged blocks, owns its gap.
+        // walk, when it holds staged blocks, owns its gap (a staged direct
+        // successor of the head is not a gap).
         if self.bg_import_in_flight
             || !self.bg_import_queue.is_empty()
             || self.h2_v4_catchup_active
-            || !self.h2_v4_catchup_blocks.is_empty()
+            || self.range_stop_at().is_some()
         {
             return false;
         }
