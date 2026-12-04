@@ -4,6 +4,7 @@ pub mod failed_aggregate_cache;
 mod late_evidence;
 mod pacemaker;
 mod proposal;
+mod qc_adopt;
 pub mod quorum;
 mod rejoin;
 mod round;
@@ -14,6 +15,7 @@ mod vote_floor;
 mod voting;
 
 pub use pacemaker::Pacemaker;
+pub use qc_adopt::QcAdoption;
 pub use quorum::{TimeoutCollector, VoteCollector};
 pub use rejoin::RejoinEntry;
 pub use view_entry::{EntryCertificate, JoinCertificate, ViewEntryStart};

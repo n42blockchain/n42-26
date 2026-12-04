@@ -247,7 +247,45 @@ impl ConsensusService {
     pub(super) fn note_range_peer_status(&mut self, peer: PeerId, height: u64) {
         if self.h2_v4_identity.is_some() {
             self.range_catchup.note_peer_status(peer, height);
+            self.consider_status_catchup();
         }
+    }
+
+    /// A peer's Status height is above the head by a real gap: start the
+    /// range client without waiting for a gossiped block (a silent source,
+    /// a fleet that starts from the same CP1 bundle). The height is only a
+    /// hint (see [`crate::range_catchup::RangeCatchup::activate_from_status`]);
+    /// returns whether a run started here.
+    pub(super) fn consider_status_catchup(&mut self) -> bool {
+        if self.h2_v4_identity.is_none() || self.range_catchup.is_active() {
+            return false;
+        }
+        // As the gossiped-block path: a follower lagging behind its own
+        // background imports holds those blocks already.
+        if self.bg_import_in_flight || !self.bg_import_queue.is_empty() {
+            return false;
+        }
+        let quorum = self.status_quorum();
+        if !self.range_catchup.activate_from_status(
+            self.head_block_number,
+            quorum,
+            std::time::Instant::now(),
+        ) {
+            return false;
+        }
+        self.range_decoded.retire();
+        self.range_catchup
+            .note_strict_anchor(self.engine.last_committed_qc().block_hash);
+        counter!("n42_range_catchup_activations_total").increment(1);
+        counter!("n42_range_catchup_status_activations_total").increment(1);
+        info!(
+            target: "n42::interop::range",
+            mode = self.range_catchup.mode().as_str(),
+            head = self.head_block_number,
+            target = self.range_catchup.target(),
+            "range catch-up started from peer Status"
+        );
+        true
     }
 
     /// A network outcome. Blocks are decoded on the blocking pool (a reply
@@ -303,12 +341,23 @@ impl ConsensusService {
             Gov5CommitQcOutcome::Found(payload) => payload,
             Gov5CommitQcOutcome::Refused { code, message } => {
                 debug!(target: "n42::interop::range", %source, number = request.number, code, %message, "commit_qc refused");
+                self.range_catchup.note_commit_qc_failed(
+                    source,
+                    request.number,
+                    std::time::Instant::now(),
+                );
                 return;
             }
             Gov5CommitQcOutcome::Failed { error, unsupported } => {
                 debug!(target: "n42::interop::range", %source, number = request.number, %error, unsupported, "commit_qc failed");
                 if unsupported {
                     self.range_catchup.note_commit_qc_unsupported(source);
+                } else {
+                    self.range_catchup.note_commit_qc_failed(
+                        source,
+                        request.number,
+                        std::time::Instant::now(),
+                    );
                 }
                 return;
             }
@@ -333,13 +382,111 @@ impl ConsensusService {
                 if self.range_catchup.is_active() {
                     self.range_catchup.note_commit_qc_anchor(&anchor);
                 }
+                self.adopt_fetched_commit_qc(&anchor.qc);
             }
             Err(CommitQcRejection::Fault(reason)) => {
                 counter!("n42_commit_qc_faults_total", "reason" => reason).increment(1);
                 warn!(target: "n42::interop::range", %source, number = request.number, reason, "commit_qc reply failed verification");
+                self.range_catchup.note_commit_qc_failed(
+                    source,
+                    request.number,
+                    std::time::Instant::now(),
+                );
             }
             Err(CommitQcRejection::NotAnchor(check)) => {
                 debug!(target: "n42::interop::range", %source, number = request.number, ?check, "commit_qc reply is not an anchor here");
+            }
+        }
+    }
+
+    /// Cross-client rule at start: the CP1 anchor Commit QC (a start with
+    /// neither journal nor snapshot, see [`Self::with_cp1_anchor_qc`]) goes
+    /// through the engine's QC jump, so the node starts at `qc.view + 1`
+    /// with the lock on it instead of view 1 with the genesis lock. It is
+    /// verified again first, as the init did: H2-v4, Commit domain over the
+    /// zero changes hash, a quorum of the genesis set. Any failure logs a
+    /// line and the node starts exactly as before (view 1, genesis lock).
+    /// The last committed QC is untouched and nothing is sent to forkchoice.
+    pub(super) fn adopt_cp1_anchor_qc(&mut self) {
+        let Some(qc) = self.cp1_anchor_qc.take() else {
+            return;
+        };
+        // The genesis set: Profile 1's fixed set (AM5); the engine's set at
+        // start is the same one.
+        let profile = self.engine.signing_profile();
+        let genesis_set = self
+            .profile1
+            .as_ref()
+            .map(|gate| gate.validators().clone())
+            .unwrap_or_else(|| self.engine.epoch_manager().current_validator_set().clone());
+        let checked = match profile {
+            n42_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(_) => {
+                n42_consensus::verify_commit_qc_with_profile(
+                    &qc,
+                    &genesis_set,
+                    &B256::ZERO,
+                    profile,
+                )
+                .map_err(|error| error.to_string())
+            }
+            _ => Err("not an H2-v4 node".to_string()),
+        };
+        if let Err(error) = checked {
+            error!(target: "n42::cl::orchestrator", qc_view = qc.view, %error, "CP1 anchor QC is not a Commit(0) quorum of the genesis set; starting without it");
+            return;
+        }
+        let view = self.engine.current_view();
+        match self.engine.adopt_verified_qc(&qc) {
+            Ok(outcome @ n42_consensus::QcAdoption::Unverified) => {
+                error!(target: "n42::cl::orchestrator", qc_view = qc.view, ?outcome, "CP1 anchor QC does not verify against this node's validator set; starting without it");
+            }
+            Ok(outcome) => {
+                info!(
+                    target: "n42::cl::orchestrator",
+                    qc_view = qc.view,
+                    ?outcome,
+                    from_view = view,
+                    to_view = self.engine.current_view(),
+                    vote_floor = self.engine.vote_floor(),
+                    "CP1 anchor Commit QC adopted"
+                );
+            }
+            Err(e) => {
+                error!(target: "n42::cl::orchestrator", qc_view = qc.view, error = %e, "adopting the CP1 anchor QC failed");
+            }
+        }
+    }
+
+    /// Cross-client rule: a verified QC this node adopts moves the view. A
+    /// `commit_qc/1` anchor that verified strictly above is handed to the
+    /// engine, which verifies it again like a message-carried QC and, above
+    /// the current view, takes the QC jump (lock, `qc.view + 1`, journalled
+    /// as every jump). Range imports alone move neither the view nor the
+    /// lock, so without this a node that catches up by range waited for a
+    /// peer above it to send a consensus message.
+    pub(super) fn adopt_fetched_commit_qc(&mut self, qc: &H2QuorumCertificate) {
+        let native = match n42_network::quorum_certificate_from_h2(qc.clone()) {
+            Ok(native) => native,
+            Err(error) => {
+                debug!(target: "n42::interop::range", qc_view = qc.view, %error, "commit_qc anchor has no native form");
+                return;
+            }
+        };
+        let view = self.engine.current_view();
+        match self.engine.adopt_verified_qc(&native) {
+            Ok(n42_consensus::QcAdoption::Jumped) => {
+                counter!("n42_commit_qc_view_jumps_total").increment(1);
+                info!(
+                    target: "n42::interop::range",
+                    qc_view = native.view,
+                    from_view = view,
+                    to_view = self.engine.current_view(),
+                    "fetched commit QC advanced the view"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(target: "n42::interop::range", qc_view = native.view, %error, "adopting the fetched commit QC failed");
             }
         }
     }

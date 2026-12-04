@@ -10,7 +10,7 @@
 //! marks a complete init. The node reads it on a Profile-1 start to take its
 //! QMDB execution base from the pivot instead of from block zero.
 
-use alloy_primitives::B256;
+use alloy_primitives::{B256, Bytes};
 use n42_node::qmdb_state_root::{Gov5QmdbStateRootStore, QmdbBaseIdentity, base_file_path};
 use std::path::{Path, PathBuf};
 
@@ -49,6 +49,12 @@ pub struct Cp1Anchor {
     /// Absent in records written before CP1 section 7.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_block_hash: Option<B256>,
+    /// The anchor Commit QC (`commit-qc.bin`'s QC, SSZ-encoded), verified by
+    /// the init. A start without a consensus snapshot adopts it through the
+    /// engine's QC jump, so the node starts at `anchor_qc_view + 1` instead
+    /// of view 1. Absent in records written before the rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_qc: Option<Bytes>,
 }
 
 impl Cp1Anchor {
@@ -70,6 +76,32 @@ impl Cp1Anchor {
 }
 
 impl Cp1Anchor {
+    /// The anchor Commit QC in its native form, if the record carries one.
+    /// The caller hands it to the engine, which verifies it again before it
+    /// moves the view. (Used by the node, not by the init binary.)
+    #[allow(dead_code)]
+    pub fn anchor_quorum_certificate(
+        &self,
+    ) -> eyre::Result<Option<n42_primitives::consensus::QuorumCertificate>> {
+        let Some(bytes) = self.anchor_qc.as_ref() else {
+            return Ok(None);
+        };
+        let qc = n42_network::h2_wire::decode_h2_qc(bytes)
+            .map_err(|error| eyre::eyre!("{CP1_ANCHOR_FILE}: anchor_qc: {error}"))?;
+        if (qc.view, qc.block_hash) != (self.anchor_qc_view, self.anchor_block_hash) {
+            return Err(eyre::eyre!(
+                "{CP1_ANCHOR_FILE}: anchor_qc is view {} block {}, the record names view {} block {}",
+                qc.view,
+                qc.block_hash,
+                self.anchor_qc_view,
+                self.anchor_block_hash
+            ));
+        }
+        n42_network::quorum_certificate_from_h2(qc)
+            .map(Some)
+            .map_err(|error| eyre::eyre!("{CP1_ANCHOR_FILE}: anchor_qc: {error}"))
+    }
+
     /// The record's path in `data_dir`.
     pub fn path(data_dir: &Path) -> PathBuf {
         data_dir.join(CP1_ANCHOR_FILE)

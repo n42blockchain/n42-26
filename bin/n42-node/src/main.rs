@@ -4635,6 +4635,33 @@ fn main() {
                         info!(target: "n42::cli", ?state, "view entry journal");
                     }
                 }
+                // Cross-client rule: a CP1 start with neither a consensus
+                // journal nor a snapshot adopts the bundle's anchor Commit QC
+                // (stored and verified by the init) through the engine's QC
+                // jump: the orchestrator re-verifies it (commit domain, zero
+                // changes hash, genesis set) once the signing profile is set,
+                // locks on it and enters anchor_qc.view + 1, journalled as
+                // every jump. The vote floor set above stays: CP1 votes only
+                // from q + 2 up. Any journal wins: nothing is seeded. A bad
+                // or missing QC logs a line and the node starts as before.
+                let cp1_anchor_qc = if profile1_node
+                    && snapshot.is_none()
+                    && journal_state == persistence::JournalState::Missing
+                {
+                    match cp1_anchor::Cp1Anchor::read(&data_dir)
+                        .and_then(|anchor| match anchor {
+                            Some(anchor) => anchor.anchor_quorum_certificate(),
+                            None => Ok(None),
+                        }) {
+                        Ok(qc) => qc,
+                        Err(error) => {
+                            warn!(target: "n42::cli", %error, "CP1 anchor QC unreadable; starting without it");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 let tx_chan_size = if low_mem { 256 } else { 4096 };
                 let (tx_import_tx, tx_import_rx) =
@@ -4937,6 +4964,9 @@ fn main() {
                         genesis_hash: interop_genesis_hash,
                     };
                     orchestrator = orchestrator.with_h2_v4_participant(identity);
+                    if let Some(qc) = cp1_anchor_qc.clone() {
+                        orchestrator = orchestrator.with_cp1_anchor_qc(qc);
+                    }
                     // V14-1: a Profile-1 validator serves signed view
                     // reports, and an abstaining start (AM43 below) collects
                     // its vote floor VAT(N0) from them.

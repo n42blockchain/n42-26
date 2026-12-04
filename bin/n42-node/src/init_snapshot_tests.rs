@@ -65,6 +65,14 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         cp1_anchor::Cp1Anchor::read(&written.node_dir).unwrap(),
         Some(written.anchor.clone())
     );
+    // The anchor Commit QC is stored for the start (cross-client rule: a
+    // start without journal adopts it and enters its view + 1).
+    let anchor_qc = written.anchor.anchor_quorum_certificate().unwrap().unwrap();
+    assert_eq!(anchor_qc.view, written.anchor.anchor_qc_view);
+    assert_eq!(anchor_qc.block_hash, written.anchor.anchor_block_hash);
+    let mut mismatched = written.anchor.clone();
+    mismatched.anchor_qc_view += 1;
+    assert!(mismatched.anchor_quorum_certificate().is_err());
 
     // The node's QMDB store opens on the base at P.
     let store = cp1_anchor::open_cp1_qmdb_store(
