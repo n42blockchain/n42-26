@@ -44,7 +44,7 @@ use crate::sync_v11::{
     GOV5_BODIES_BY_RANGE_V2_PROTOCOL, RangeV2Request, RangeV2Response, RangeV2Verdict,
     check_range_v2_reply, range_v2_response, result_code,
 };
-use crate::view_report::{ServeLimiter, ViewReportRequest, ViewReportResponse};
+use crate::view_report::{ServeQueue, ViewReportRequest, ViewReportResponse};
 use crate::transport::{
     N42Behaviour, N42BehaviourEvent, deterministic_validator_peer_id, quic_udp_port,
     requested_quic_udp_socket_buffer_bytes, tune_quic_udp_socket_buffers,
@@ -1337,17 +1337,10 @@ pub struct NetworkService {
     /// V14-1: whether this node answers view reports (a Profile-1
     /// participant; the node layer signs each reply).
     view_report_serving: bool,
-    /// V14-1: one reply per peer and second.
-    view_report_limiter: ServeLimiter,
-    /// V14-1: inbound requests handed to the node layer, by local id.
-    pending_view_report_channels: HashMap<
-        u64,
-        (
-            Instant,
-            libp2p::request_response::ResponseChannel<ViewReportResponse>,
-        ),
-    >,
-    next_view_report_id: u64,
+    /// V14-1: inbound requests handed to the node layer, by local id,
+    /// behind the one-reply-per-peer-and-second limiter. Its pending bound
+    /// applies to strangers only.
+    view_report_queue: ServeQueue<libp2p::request_response::ResponseChannel<ViewReportResponse>>,
     /// V14-1: outbound requests and the nonce each carried.
     pending_view_report_requests:
         HashMap<libp2p::request_response::OutboundRequestId, (PeerId, B256)>,
@@ -1919,9 +1912,7 @@ impl NetworkService {
             pending_gov5_commit_qcs: HashMap::new(),
             pending_gov5_commit_qc_requests: HashMap::new(),
             view_report_serving: h2_v4_participant && profile1_max_block_bytes.is_some(),
-            view_report_limiter: ServeLimiter::default(),
-            pending_view_report_channels: HashMap::new(),
-            next_view_report_id: 0,
+            view_report_queue: ServeQueue::default(),
             pending_view_report_requests: HashMap::new(),
             view_report_penalties: HashMap::new(),
             block_announce_topic_hash,
@@ -5049,6 +5040,16 @@ impl NetworkService {
         }
     }
 
+    /// Whether `peer` is known to be a member: a configured validator
+    /// binding, or a peer authenticated as a validator.
+    fn is_known_validator_peer(&self, peer: &PeerId) -> bool {
+        self.authenticated_peer_validator_map.contains_key(peer)
+            || self
+                .expected_validator_peer_ids
+                .values()
+                .any(|expected| expected == peer)
+    }
+
     /// V14-1 `/rpc/view_report/1/ssz_snappy`: inbound requests go to the
     /// node layer (it signs), at most one per peer and second; replies go
     /// back with the nonce of the request they answer.
@@ -5057,10 +5058,6 @@ impl NetworkService {
         event: libp2p::request_response::Event<ViewReportRequest, ViewReportResponse>,
     ) {
         use libp2p::request_response::{Event, Message};
-        /// Requests waiting for the node layer at most (each is answered or
-        /// dropped well within the requester's 5 s).
-        const MAX_PENDING: usize = 1024;
-        const PENDING_FOR: Duration = Duration::from_secs(5);
         match event {
             Event::Message {
                 peer,
@@ -5069,22 +5066,31 @@ impl NetworkService {
                 },
                 ..
             } => {
-                let now = Instant::now();
-                if !self.view_report_serving || !self.view_report_limiter.admit(peer, now) {
+                if !self.view_report_serving {
                     // No reply: the channel drops and the stream closes.
                     metrics::counter!("n42_view_report_requests_dropped_total").increment(1);
                     return;
                 }
-                self.pending_view_report_channels
-                    .retain(|_, (at, _)| now.saturating_duration_since(*at) < PENDING_FOR);
-                if self.pending_view_report_channels.len() >= MAX_PENDING {
-                    metrics::counter!("n42_view_report_requests_dropped_total").increment(1);
-                    return;
-                }
-                let request_id = self.next_view_report_id;
-                self.next_view_report_id = self.next_view_report_id.wrapping_add(1);
-                self.pending_view_report_channels
-                    .insert(request_id, (now, channel));
+                // Any peer is answered (n42-90, 2026-12-03). Known members
+                // (configured bindings from `ValidatorInfo.p2p_peer_id`, or
+                // peers authenticated as a validator) never count against the
+                // stranger pending bound and are never dropped by it; the
+                // limiter is charged only when the request is queued.
+                let known_member = self.is_known_validator_peer(&peer);
+                let request_id = match self.view_report_queue.offer(
+                    peer,
+                    known_member,
+                    channel,
+                    Instant::now(),
+                ) {
+                    Ok(request_id) => request_id,
+                    Err((refusal, _channel)) => {
+                        // No reply: the channel drops and the stream closes.
+                        tracing::trace!(target: "n42::net", %peer, ?refusal, "view report request dropped");
+                        metrics::counter!("n42_view_report_requests_dropped_total").increment(1);
+                        return;
+                    }
+                };
                 self.emit_event(NetworkEvent::ViewReportRequest {
                     peer,
                     request_id,
@@ -5829,8 +5835,7 @@ impl NetworkService {
                     .insert(request_id, (peer, nonce));
             }
             NetworkCommand::RespondViewReport { request_id, body } => {
-                let Some((_, channel)) = self.pending_view_report_channels.remove(&request_id)
-                else {
+                let Some(channel) = self.view_report_queue.take(request_id) else {
                     return;
                 };
                 // No body: dropping the channel closes the stream unanswered.

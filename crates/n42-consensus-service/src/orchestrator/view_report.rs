@@ -2,24 +2,30 @@
 //! the wire, the checks and the round logic).
 //!
 //! Responder: a Profile-1 validator answers each (rate-limited) request with
-//! its highest verified certificate: the lock, the last CommitQC or the
-//! highest TC it formed or verified, the QC on a tie, signed over the
-//! requester's nonce with its consensus key. A node whose entry journal
-//! does not back its vote log (`view_entry.bin`, E < S) does not answer.
+//! the verified certificate it holds with the maximal `enter()`: the lock,
+//! the last CommitQC, the highest TC it formed or verified, or the best entry
+//! certificate (which may be the JC of an f+1 join, or the record read at
+//! start); on an `enter()` tie the higher view, then QC, TC, JC. It is signed
+//! over the requester's nonce with the consensus key, with
+//! `v_m = min(view, enter)`. A node whose entry journal does not back its
+//! vote log (`view_entry.bin`, E < S) does not answer until a journalled
+//! certificate with `enter >= S` backs it.
 //!
 //! Requester: a Profile-1 validator that starts abstaining (AM43: journal
 //! missing and no operator floor) asks every member in rounds. The first
-//! round with 2f+1 distinct other members counted gives the floor W0 + 2,
-//! which the engine journals over the "unknown floor" marker before it may
-//! vote; the floor is final from then on.
+//! round with 2f+1 distinct other members counted gives the floor `VAT(N0)`
+//! (`W0 + 2` at tenure 1), which the engine journals over the "unknown
+//! floor" marker before it may vote; the floor is final from then on.
 
 use super::ConsensusService;
 use alloy_primitives::B256;
+use n42_consensus::EntryCertificate;
 use n42_network::PeerId;
 use n42_network::h2_bridge::{quorum_certificate_to_h2, timeout_certificate_to_h2};
 use n42_network::view_report::{
-    RecordOutcome, ReportCandidate, ReportCertificate, ViewReportRounds, build_report,
-    check_report, floor_log_line, fresh_nonce, pick_report_certificate,
+    EnterRule, RecordOutcome, ReportCandidate, ReportCertificate, ViewReportRounds,
+    WireJoinCertificate, build_report, check_report, floor_log_line, fresh_nonce,
+    pick_report_certificate,
 };
 use n42_primitives::QuorumCertificate;
 use std::collections::HashSet;
@@ -53,6 +59,7 @@ impl ConsensusService {
     /// Starts the requester when the engine abstains (called once the
     /// engine's start-up floor is set). A node that votes never asks.
     pub(super) fn init_view_report_requester(&mut self) {
+        let rule = self.view_report_enter_rule();
         let Some(node) = self.view_report.as_mut() else {
             return;
         };
@@ -60,8 +67,12 @@ impl ConsensusService {
             return;
         }
         let set = self.engine.epoch_manager().current_validator_set();
-        let rounds =
-            ViewReportRounds::new(self.engine.my_index(), set.len(), set.fault_tolerance());
+        let rounds = ViewReportRounds::new(
+            self.engine.my_index(),
+            set.len(),
+            set.fault_tolerance(),
+            rule,
+        );
         info!(
             target: "n42::cl::rejoin",
             needed = rounds.needed(),
@@ -69,6 +80,15 @@ impl ConsensusService {
             "V14-1: journal missing, collecting the vote floor from signed view reports"
         );
         node.rounds = Some(rounds);
+    }
+
+    /// The chain's view-entry rule: the engine's leader schedule and epoch
+    /// length, so `enter()` and `VAT` are the engine's `view_after_tc`.
+    pub(super) fn view_report_enter_rule(&self) -> EnterRule {
+        EnterRule {
+            schedule: self.engine.leader_schedule(),
+            epoch_length: self.engine.epoch_manager().epoch_length(),
+        }
     }
 
     /// When the next requester round is due, if one is.
@@ -138,11 +158,30 @@ impl ConsensusService {
             );
             return None;
         }
-        let mut candidates = Vec::with_capacity(3);
-        let qcs = [
+        let rule = self.view_report_enter_rule();
+        let mut candidates = Vec::with_capacity(4);
+        let mut qcs = vec![
             self.engine.locked_qc().clone(),
             self.engine.last_committed_qc().clone(),
         ];
+        let mut tcs: Vec<n42_primitives::consensus::TimeoutCertificate> = self
+            .engine
+            .highest_verified_tc()
+            .cloned()
+            .into_iter()
+            .collect();
+        // The best entry certificate: the record read at start counts as
+        // held, and a JC of an f+1 join lives only here.
+        match self.engine.best_entry_certificate() {
+            Some(EntryCertificate::Qc(qc)) => qcs.push(qc.clone()),
+            Some(EntryCertificate::Tc(tc)) => tcs.push((**tc).clone()),
+            Some(EntryCertificate::Jc(jc)) => {
+                if let Some(wire) = WireJoinCertificate::from_engine(jc) {
+                    candidates.push(ReportCandidate::jc(&wire));
+                }
+            }
+            None => {}
+        }
         for qc in qcs {
             let Some(commit_domain) = self.qc_domain(&qc) else {
                 continue;
@@ -156,15 +195,29 @@ impl ConsensusService {
                 candidates.push(candidate);
             }
         }
-        if let Some(candidate) = self
-            .engine
-            .highest_verified_tc()
-            .and_then(|tc| timeout_certificate_to_h2(tc).ok())
-            .and_then(|wire| ReportCandidate::tc(&wire, B256::ZERO))
-        {
-            candidates.push(candidate);
+        for tc in tcs {
+            if let Some(candidate) = timeout_certificate_to_h2(&tc)
+                .ok()
+                .and_then(|wire| ReportCandidate::tc(&wire, B256::ZERO, rule))
+            {
+                candidates.push(candidate);
+            }
         }
         let certificate = pick_report_certificate(candidates)?;
+        // The report must back every view this node signed in: when the
+        // certificate that backs it cannot be sent (e.g. its JC has no wire
+        // form), the best remaining one may enter below S. Stay silent then
+        // rather than report a lower view.
+        let signed = self.engine.signed_watermark();
+        if certificate.enter < signed {
+            debug!(
+                target: "n42::cl::rejoin",
+                enter = certificate.enter,
+                signed,
+                "V14-1: view report withheld, no sendable certificate enters at or above S"
+            );
+            return None;
+        }
         let engine = &self.engine;
         build_report(
             engine.my_index(),
@@ -236,8 +289,9 @@ impl ConsensusService {
             }
         };
         let my_index = self.engine.my_index();
+        let rule = self.view_report_enter_rule();
         let set = self.engine.epoch_manager().current_validator_set();
-        let counted = match check_report(identity, set, Some(my_index), nonce, &body) {
+        let counted = match check_report(identity, set, Some(my_index), nonce, &body, rule) {
             Ok(counted) => counted,
             Err(refusal) => {
                 if refusal.penalized() {
@@ -253,6 +307,8 @@ impl ConsensusService {
         let adopted = match &counted.certificate {
             ReportCertificate::Qc { qc, .. } => self.engine.adopt_view_report_qc(qc),
             ReportCertificate::Tc(tc) => self.engine.adopt_view_report_qc(&tc.high_qc),
+            // A JC counts for W0 and N0 only: v1.4 enters no view on it.
+            ReportCertificate::Jc(_) => Ok(()),
         };
         if let Err(error) = adopted {
             warn!(target: "n42::cl::rejoin", %peer, %error, "V14-1: adopting the report's QC failed");
@@ -264,13 +320,14 @@ impl ConsensusService {
         else {
             return;
         };
-        match rounds.record(nonce, counted.member, counted.cert_view) {
+        match rounds.record(nonce, counted.member, counted.cert_view, counted.enter) {
             RecordOutcome::Completed(floor) => {
                 match self.engine.adopt_view_report_floor(floor.floor) {
                     Ok(Some(effective)) => {
                         info!(
                             target: "n42::cl::rejoin",
                             w0 = floor.w0,
+                            n0 = floor.n0,
                             members = floor.members,
                             vote_floor = effective,
                             "{}",
@@ -294,7 +351,7 @@ impl ConsensusService {
                 }
             }
             RecordOutcome::Counted { count } => {
-                debug!(target: "n42::cl::rejoin", %peer, member = counted.member, cert_view = counted.cert_view, count, "V14-1: view report counted");
+                debug!(target: "n42::cl::rejoin", %peer, member = counted.member, cert_view = counted.cert_view, enter = counted.enter, count, "V14-1: view report counted");
             }
             RecordOutcome::NotCounted => {
                 warn!(target: "n42::cl::rejoin", %peer, member = counted.member, "V14-1: report not countable");

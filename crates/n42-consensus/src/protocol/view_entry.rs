@@ -132,8 +132,21 @@ impl ConsensusEngine {
         self.view_entry.durable_enter
     }
 
+    /// The held certificate with the largest `enter()` (QC, TC or JC), as
+    /// last offered to the entry bookkeeping; it includes the record read
+    /// at start. The V14-1 responder considers it beside the lock, the last
+    /// CommitQC and the highest verified TC.
+    pub fn best_entry_certificate(&self) -> Option<&EntryCertificate> {
+        self.view_entry.best.as_ref().map(|(_, cert)| cert)
+    }
+
     /// V14-1: whether this node's journals back a view report: a durable
     /// certificate enters at or above every view it signed in.
+    ///
+    /// This is the stricter of the two forms the spec allows (n42-90,
+    /// 2026-12-03): an `E < S` node answers once a certificate with
+    /// `enter >= S` is *journalled* (the entry record, or the durable lock
+    /// and snapshot QCs read at start), not merely held in memory.
     pub fn view_reports_backed(&self) -> bool {
         self.view_entry
             .durable_enter

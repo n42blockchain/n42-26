@@ -9,7 +9,8 @@
 //! and no proposal is made at or below the floor.
 //!
 //! V14-1 (signed view report) ends the abstention: the orchestrator collects
-//! W0 from 2f+1 other members' nonce-signed reports and hands W0 + 2 to
+//! N0, the highest `enter(cert)`, from 2f+1 other members' nonce-signed
+//! reports and hands the floor `VAT(N0)` (`W0 + 2` at tenure 1) to
 //! [`ConsensusEngine::adopt_view_report_floor`], which journals it first.
 
 use alloy_primitives::B256;
@@ -51,7 +52,7 @@ impl ConsensusEngine {
         self.round_state.abstaining()
     }
 
-    /// V14-1: the floor `W0 + 2` from a completed view-report round. Only
+    /// V14-1: the floor `VAT(N0)` from a completed view-report round. Only
     /// an abstaining engine takes it, once: the floor (raised by any floor
     /// already held) is journalled over [`crate::VOTE_FLOOR_UNKNOWN`] before
     /// the engine may vote, and from then on it is final. Returns the floor

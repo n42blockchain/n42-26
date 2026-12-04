@@ -18,7 +18,9 @@ use n42_network::h2_wire::{
     H2Message, H2QuorumCertificate, H2TimeoutCertificate, decode_h2_qc, decode_h2_tc,
     decode_message, encode_h2_qc, encode_h2_tc, encode_message,
 };
-use n42_network::view_report::{self, REPORT_CAP, REPORT_FIXED, ReportRefusal, ViewReport};
+use n42_network::view_report::{
+    self, EnterRule, REPORT_CAP, REPORT_FIXED, REPORT_MAX_TC, ReportRefusal, ViewReport,
+};
 use n42_primitives::bls::AggregateSignature;
 use n42_primitives::consensus::{
     H2V4ChainIdentity, h2_v4_commit_signing_message, h2_v4_proposal_signing_message,
@@ -184,15 +186,25 @@ fn check_report(
     nonce: B256,
     body: &[u8],
 ) -> Result<u64, &'static str> {
-    view_report::check_report(id, &validator_set(keys), None, nonce, body)
-        .map(|counted| counted.cert_view)
-        .map_err(|refusal| match refusal {
-            // Schema 1 names one class for every aggregate failure.
-            ReportRefusal::QcAggregate | ReportRefusal::TcHighQc | ReportRefusal::TcAggregate => {
-                "certificate"
-            }
-            other => other.as_str(),
-        })
+    // Schema 1 predates the tenure amendment: every certificate enters
+    // view + 1.
+    view_report::check_report(
+        id,
+        &validator_set(keys),
+        None,
+        nonce,
+        body,
+        EnterRule::TENURE_1,
+    )
+    .map(|counted| counted.cert_view)
+    .map_err(|refusal| match refusal {
+        // Schema 1 names one class for every aggregate failure.
+        ReportRefusal::QcAggregate | ReportRefusal::TcHighQc | ReportRefusal::TcAggregate => {
+            "certificate"
+        }
+        ReportRefusal::Jc(_) => refusal.check_id(),
+        other => other.as_str(),
+    })
 }
 
 /// Maps the generator's refusal reason to the class `check_report` returns.
@@ -257,7 +269,10 @@ fn keys_set_id_and_caps() {
         (REPORT_FIXED + tc_len) as u64,
         number(&caps["response_body_cap"])
     );
-    assert_eq!(REPORT_CAP, REPORT_FIXED + tc_len);
+    // Schema 1's body cap was the TC's; the JC amendment (schema 3) raised
+    // the production cap to the JC's (`v14_jc_vectors::v14_jc_size_caps`).
+    assert_eq!(REPORT_MAX_TC, tc_len);
+    assert!(REPORT_CAP > REPORT_FIXED + tc_len);
     assert_eq!(number(&caps["request_body"]), 32);
 }
 
@@ -282,6 +297,23 @@ fn v14_1_every_view_report_entry() {
         let body = bytes(&entry["response_body"]);
         let round_nonce = entry.get("checked_against_nonce").map_or(nonce, hash);
         let got = check_report(id, &keys, round_nonce, &body);
+        // Superseded by the JC amendment (schema 3), and checked by
+        // `v14_jc_vectors` under the new rules: the 1,439-byte body is under
+        // the raised cap (it fails the layout instead), and kind 4 is the
+        // JC, so these bytes fail the JC decode.
+        match name.as_str() {
+            "refuse_over_cap" => {
+                assert_eq!(body.len(), 1_439);
+                assert!(got.is_err(), "{name}");
+                assert_ne!(got, Err("cap"), "{name}");
+                continue;
+            }
+            "refuse_unknown_kind" => {
+                assert_eq!(got, Err("jc_empty_group"), "{name}");
+                continue;
+            }
+            _ => {}
+        }
         if result["accept"].as_bool().unwrap() {
             assert_eq!(got, Ok(number(&result["cert_view"])), "{name}");
             // The body's fields and the preimage equal the entry's.
