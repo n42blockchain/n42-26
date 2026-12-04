@@ -582,6 +582,12 @@ pub(super) enum ReadyKind {
     /// Profile-1 header, whether the engine may still propose in the view
     /// and the view is reserved durably (seal permit).
     SealCheck,
+    /// Not a proposal release: the holder of the seal permit for the block
+    /// sealed its header; the view's seal mark is final.
+    SealConfirmed,
+    /// Not a proposal release: the holder of the seal permit for the block
+    /// ended without sealing; the view's seal mark is released.
+    SealAborted,
     /// Not a proposal release: the leader's own block is sealed and its
     /// output published, so a child can be built on that output
     /// (`N42_BUILD_ON_OUTPUT`).
@@ -661,7 +667,10 @@ pub(super) fn ahead_step(
         parent_hash: ready.block_hash,
     };
     match ready.kind {
-        ReadyKind::Payload | ReadyKind::SealCheck => AheadStep::Skip,
+        ReadyKind::Payload
+        | ReadyKind::SealCheck
+        | ReadyKind::SealConfirmed
+        | ReadyKind::SealAborted => AheadStep::Skip,
         ReadyKind::OwnBlockSealed if output_enabled && !child_covered => {
             AheadStep::BuildOnOutput(child)
         }
@@ -3380,8 +3389,27 @@ impl ConsensusService {
             warn!(target: "n42::cl::orchestrator", view, original_hash = %ready.block_hash,
                 %reason, "not sealing the built block");
         }
-        self.publish_gate.decide(ready.block_hash, refusal.is_none());
-        refusal.is_none()
+        let granted = refusal.is_none();
+        if !self.publish_gate.decide(ready.block_hash, granted) && granted {
+            // The task stopped waiting: nobody holds the permit.
+            self.engine.abort_seal(view, ready.block_hash);
+            return false;
+        }
+        granted
+    }
+
+    /// The seal permit holder's report: sealed (the view's mark is final)
+    /// or ended without a seal (the mark is released, so a retry in the view
+    /// once the parent is executed may seal). Only the holder sends it, once.
+    fn handle_seal_report(&mut self, ready: PayloadBuildReady) {
+        let view = ready.context.view;
+        if ready.kind == ReadyKind::SealConfirmed {
+            self.engine.confirm_seal(view, ready.block_hash);
+        } else if self.engine.abort_seal(view, ready.block_hash) {
+            counter!("n42_leader_seal_released_total").increment(1);
+            debug!(target: "n42::cl::orchestrator", view, original_hash = %ready.block_hash,
+                "seal permit released unused; the view may seal a retry");
+        }
     }
 
     /// [`Self::handle_payload_build_ready`] without the permit: `None` when
@@ -5304,6 +5332,11 @@ impl ConsensusService {
                             self.handle_payload_build_ready(ready);
                         } else if ready.kind == ReadyKind::SealCheck {
                             self.handle_seal_check(ready);
+                        } else if matches!(
+                            ready.kind,
+                            ReadyKind::SealConfirmed | ReadyKind::SealAborted
+                        ) {
+                            self.handle_seal_report(ready);
                         } else {
                             self.build_ahead_on(ready).await;
                         }

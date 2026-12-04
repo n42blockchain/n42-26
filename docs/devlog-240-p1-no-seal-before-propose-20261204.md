@@ -271,6 +271,58 @@ run1, h2_p1_failed_emit fail. Not covered by a mutation: the
 after the Proposal) and the refusal of dropped held payloads (build-ahead,
 non-P1).
 
+## Follow-up: the seal mark is released when nothing was sealed
+
+`grant_seal` recorded the view's seal mark when the seal permit was
+answered, before any header was sealed. If the emit then ended unsealed
+(the parent's execution result not filed yet, a seal error, any return
+before the seal), the view stayed marked, the pacemaker's retry once the
+parent was executed was refused as `AlreadySealed`, and the leader lost the
+view to a timeout.
+
+The mark now has two states (`sealed_block` + `seal_in_flight` in
+`state_machine.rs`):
+
+- **Held** (`grant_seal`, `propose_gate.rs`): exclusive. While a task holds
+  the permit no other request gets one, for the same block too
+  (`ProposeRefusal::SealInFlight`).
+- **Final** (`confirm_seal`): the header was sealed. Any other block in the
+  view is refused (`AlreadySealed`), as before; the same block may be asked
+  for again (identical content, same hash).
+- **Released** (`abort_seal`): only a held mark matching `(view, block)` is
+  cleared; a final mark, another block's or another view's is kept.
+
+The holder reports through a guard (`SealPermit`, `execution_bridge.rs`),
+created when the permit is granted. `seal_permit.sealed()` is called
+synchronously the moment `seal_built_payload_for_profile1` returns `Ok`, so
+the guard's drop sends `ReadyKind::SealConfirmed`; on every other end of the
+task the drop sends `ReadyKind::SealAborted`. Exactly one report per permit,
+from its holder only, on the same ordered channel as its other messages.
+The orchestrator applies it (`handle_seal_report`, `mod.rs`). A permit the
+loop grants after the task stopped waiting (`decide` finds no waiter) is
+released on the spot (`handle_seal_check`). A clear after a seal is
+impossible: the confirmation is the only report sent after `Ok`, and
+`abort_seal` never clears a confirmed mark.
+
+Tests: engine `a_seal_permit_released_without_a_seal_frees_the_view`, the
+updated `one_seal_per_view_within_the_process` (exclusive while held, final
+after the seal), orchestrator
+`h2_p1_a_late_parent_result_releases_the_seal_and_the_retry_seals_once` (the
+first emit ends unsealed, the retry after the parent is executed seals
+exactly one block, which is proposed and published; the mark is then final).
+`h2_p1_a_failed_emit_after_the_seal_never_seals_a_second_block_in_the_view`
+still passes.
+
+| Mutation | Change | Failing tests |
+|---|---|---|
+| M17 | `abort_seal` never clears the mark | engine released_frees_the_view; orchestrator late_parent_retry |
+| M18 | the permit guard drops without a release | orchestrator late_parent_retry |
+| M19 | a seal is reported as a release | orchestrator failed_emit_after_seal, late_parent_retry |
+
+Left for later: `on_block_ready` sets `last_proposal` before emitting the
+Proposal (`proposal.rs`), so a dropped Proposal could still let the body
+out.
+
 ## Status
 
 - [x] pure `may_propose` shared by the pre-build query and `BlockReady`
@@ -279,6 +331,7 @@ non-P1).
 - [x] publish permit before every body path and the eager import
 - [x] leader self-vote after the reservation, under the same floors
 - [x] one seal per key per view within the process
+- [x] seal mark released when the emit ends unsealed; final once sealed
 - [x] local import reports and build-ahead reports after the permit
 - [x] serving audit: no unpermitted sealed block is served; sealed headers
       withheld until the permit, forgotten otherwise

@@ -461,6 +461,9 @@ pub struct ConsensusEngine {
     /// `(view, built block)` the Profile-1 seal permit was granted for: one
     /// seal per key per view, within the process too.
     pub(super) sealed_block: Option<(ViewNumber, B256)>,
+    /// The seal permit for `sealed_block` is held by a build task that has
+    /// not sealed yet: the mark is exclusive and can still be released.
+    pub(super) seal_in_flight: bool,
     /// AM38 item 6: `view -> (block, justify view)` of each Round-1 vote this
     /// engine emitted from a pending proposal, so the outer node can check
     /// the header view against the proposal's justify before the vote leaves.
@@ -570,6 +573,7 @@ impl ConsensusEngine {
             proposal_reserved_view: 0,
             last_proposal: None,
             sealed_block: None,
+            seal_in_flight: false,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             highest_verified_tc: None,
@@ -701,6 +705,7 @@ impl ConsensusEngine {
             proposal_reserved_view: 0,
             last_proposal: None,
             sealed_block: None,
+            seal_in_flight: false,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             highest_verified_tc: None,

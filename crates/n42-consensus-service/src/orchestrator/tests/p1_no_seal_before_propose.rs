@@ -64,10 +64,20 @@ fn engine_at(
     last_voted: u64,
     vote_log: Arc<dyn VoteLogWriter>,
 ) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+    engine_on(PARENT, view, last_voted, vote_log)
+}
+
+/// [`engine_at`] locked on `parent`.
+fn engine_on(
+    parent: B256,
+    view: u64,
+    last_voted: u64,
+    vote_log: Arc<dyn VoteLogWriter>,
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
     let (output_tx, output_rx) = mpsc::channel(1024);
     let mut locked_qc = QuorumCertificate::genesis();
     locked_qc.view = 1;
-    locked_qc.block_hash = PARENT;
+    locked_qc.block_hash = parent;
     let engine = ConsensusEngine::with_recovered_state_and_vote_log(
         u32::from(ME),
         test_key(ME),
@@ -157,6 +167,9 @@ struct EmitRoute {
     profile1_h2: bool,
     /// Runs on the orchestrator right after the seal permit is answered.
     after_seal: Option<fn(&mut ConsensusService)>,
+    /// Profile 1: the payload's parent, whose execution result the test
+    /// files itself (late). `None`: [`PARENT`], filed before the emit.
+    late_parent: Option<B256>,
 }
 
 /// What the emit path did.
@@ -188,12 +201,12 @@ impl crate::exec_cache::ExecutionOutputCache for Profile1Cache {
 }
 
 /// A Cancun-shaped payload on [`PARENT`], as a Profile-1 builder returns it.
-fn profile1_payload(block: B256) -> ExecutionData {
+fn profile1_payload(parent: B256, block: B256) -> ExecutionData {
     use alloy_rpc_types_engine::{
         CancunPayloadFields, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV2,
         ExecutionPayloadV3,
     };
-    let ExecutionPayload::V1(mut v1) = test_execution_data(PARENT, block).payload else {
+    let ExecutionPayload::V1(mut v1) = test_execution_data(parent, block).payload else {
         unreachable!("the test payload is V1");
     };
     // Distinct builds seal to distinct headers (the header registry is
@@ -212,6 +225,21 @@ fn profile1_payload(block: B256) -> ExecutionData {
     )
 }
 
+/// Files `parent`'s execution result (A10/AM25) as its import would.
+fn file_parent_result(parent: B256) {
+    n42_consensus::remember_executed_fields(
+        parent,
+        n42_consensus::ExecutedFields {
+            state_root: B256::repeat_byte(0x31),
+            receipts_root: B256::repeat_byte(0x32),
+            logs_bloom: Default::default(),
+            gas_used: 0,
+            requests_hash: B256::repeat_byte(0x33),
+        },
+    )
+    .unwrap();
+}
+
 /// Runs the leader's emit path for `block` (built on [`PARENT`] for `view`)
 /// while the orchestrator answers its permit requests, as the main loop
 /// does.
@@ -224,18 +252,10 @@ async fn emit_with(
 ) -> Emitted {
     let execution_data = if route.profile1_h2 {
         // A10/AM25: the parent's execution result is filed before the seal.
-        n42_consensus::remember_executed_fields(
-            PARENT,
-            n42_consensus::ExecutedFields {
-                state_root: B256::repeat_byte(0x31),
-                receipts_root: B256::repeat_byte(0x32),
-                logs_bloom: Default::default(),
-                gas_used: 0,
-                requests_hash: B256::repeat_byte(0x33),
-            },
-        )
-        .unwrap();
-        profile1_payload(block)
+        if route.late_parent.is_none() {
+            file_parent_result(PARENT);
+        }
+        profile1_payload(route.late_parent.unwrap_or(PARENT), block)
     } else {
         test_execution_data(PARENT, block)
     };
@@ -266,7 +286,10 @@ async fn emit_with(
         None,
         orch.eager_import_block_guard.clone(),
         Instant::now(),
-        context(view),
+        PayloadBuildContext {
+            view,
+            parent_hash: route.late_parent.unwrap_or(PARENT),
+        },
         None,
         seal_key,
         None,
@@ -299,6 +322,14 @@ async fn emit_with(
                 );
                 orch.handle_payload_build_ready(ready);
             }
+            Ok(Some(ready))
+                if matches!(
+                    ready.kind,
+                    ReadyKind::SealConfirmed | ReadyKind::SealAborted
+                ) =>
+            {
+                orch.handle_seal_report(ready);
+            }
             Ok(Some(ready)) if ready.kind == ReadyKind::SealCheck => {
                 seals.push((ready.block_hash, orch.handle_seal_check(ready)));
                 if let Some(after_seal) = route.after_seal {
@@ -309,6 +340,15 @@ async fn emit_with(
         }
     }
     task.await.unwrap();
+    // The seal permit's report is sent as the task ends.
+    while let Ok(ready) = orch.block_ready_rx.try_recv() {
+        if matches!(
+            ready.kind,
+            ReadyKind::SealConfirmed | ReadyKind::SealAborted
+        ) {
+            orch.handle_seal_report(ready);
+        }
+    }
     // A delayed gossip fallback is spawned; give it its turn.
     tokio::time::sleep(Duration::from_millis(50)).await;
     Emitted {
@@ -601,6 +641,7 @@ fn h2_p1() -> EmitRoute {
     EmitRoute {
         profile1_h2: true,
         after_seal: None,
+        late_parent: None,
     }
 }
 
@@ -664,6 +705,7 @@ async fn h2_p1_a_refused_sealed_block_never_leaves_is_never_reported_or_served()
         after_seal: Some(|orch| {
             orch.engine.on_timeout().unwrap();
         }),
+        late_parent: None,
     };
     let emitted = emit_with(&mut orch, &network, 2, B256::repeat_byte(0xE2), route).await;
     assert_eq!(emitted.seals, vec![(B256::repeat_byte(0xE2), true)]);
@@ -769,6 +811,7 @@ async fn refused_view_the_sealed_hash_is_not_obtainable_by_any_interface() {
         after_seal: Some(|orch| {
             orch.engine.on_timeout().unwrap();
         }),
+        late_parent: None,
     };
     let emitted = emit_with(&mut orch, &network, 2, B256::repeat_byte(0xE3), route).await;
     let sealed = emitted.hash.expect("sealed");
@@ -793,4 +836,72 @@ async fn refused_view_the_sealed_hash_is_not_obtainable_by_any_interface() {
     );
     assert!(!orch.pending_block_data.contains_key(&sealed));
     assert!(proposals(&mut orch).is_empty());
+}
+
+/// The seal permit of an emit that ends before the seal (the parent's
+/// execution result is not filed yet) is released: the retry in the same view
+/// once the parent is executed seals exactly one block, which is proposed and
+/// published.
+#[tokio::test]
+async fn h2_p1_a_late_parent_result_releases_the_seal_and_the_retry_seals_once() {
+    // Locked on a parent of its own: executed-field filings are
+    // process-wide and other tests file PARENT's.
+    let late_parent = B256::repeat_byte(0xC4);
+    let el = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
+    let journal = Arc::new(SharedJournal {
+        calls: el.calls.clone(),
+    });
+    let (engine, output_rx) = engine_on(late_parent, 2, 1, journal);
+    let Leader {
+        mut orch, network, ..
+    } = leader(engine, output_rx);
+    orch.el = Some(el.clone());
+    orch.head_block_hash = late_parent;
+    let route = || EmitRoute {
+        profile1_h2: true,
+        after_seal: None,
+        late_parent: Some(late_parent),
+    };
+    orch.do_trigger_payload_build(None).await;
+    let first = B256::repeat_byte(0xC1);
+    let emitted = emit_with(&mut orch, &network, 2, first, route()).await;
+    assert_eq!(emitted.seals, vec![(first, true)], "the permit was granted");
+    assert_eq!(
+        emitted.hash, None,
+        "nothing sealed without the parent result"
+    );
+    assert!(emitted.published.is_empty());
+    assert_eq!(
+        orch.engine.sealed_in(2),
+        None,
+        "the unused permit is released"
+    );
+
+    // The parent is executed; the pacemaker's retry in view 2.
+    file_parent_result(late_parent);
+    orch.building_on_parent = None;
+    orch.next_build_at = None;
+    let builds = el.build_parents().len();
+    orch.do_trigger_payload_build(None).await;
+    assert_eq!(el.build_parents().len(), builds + 1, "the retry builds");
+    let second = B256::repeat_byte(0xC2);
+    let emitted = emit_with(&mut orch, &network, 2, second, route()).await;
+    assert_eq!(emitted.seals, vec![(second, true)]);
+    let sealed = emitted.hash.expect("the retry is sealed and proposed");
+    assert_eq!(orch.engine.proposed_block(2), Some(sealed));
+    assert!(
+        emitted.published.contains(&"block_direct") || emitted.published.contains(&"block_data"),
+        "{:?}",
+        emitted.published
+    );
+    let proposed = proposals(&mut orch);
+    assert_eq!(proposed.len(), 1, "exactly one proposal in view 2");
+    // The view's mark is final: it is never released, so no third block is
+    // sealed in view 2.
+    assert!(!orch.engine.abort_seal(2, second));
+    assert_eq!(orch.engine.sealed_in(2), Some(second));
+    assert!(orch.engine.grant_seal(2, B256::repeat_byte(0xC3)).is_err());
 }

@@ -51,6 +51,9 @@ pub enum ProposeRefusal {
     /// Seal permit: another block was already sealed in the view by this
     /// process (one seal per key per view).
     AlreadySealed { block: B256 },
+    /// Seal permit: a build task holds the view's seal permit for `block`
+    /// and has not sealed or released it yet (the permit is exclusive).
+    SealInFlight { block: B256 },
 }
 
 impl ProposeRefusal {
@@ -69,6 +72,7 @@ impl ProposeRefusal {
             Self::NotWaitingForProposal { .. } => "not_waiting_for_proposal",
             Self::NotReserved => "not_reserved",
             Self::AlreadySealed { .. } => "already_sealed",
+            Self::SealInFlight { .. } => "seal_in_flight",
         }
     }
 }
@@ -98,6 +102,9 @@ impl std::fmt::Display for ProposeRefusal {
             Self::NotReserved => write!(f, "the view is not reserved durably"),
             Self::AlreadySealed { block } => {
                 write!(f, "block {block} was already sealed in this view")
+            }
+            Self::SealInFlight { block } => {
+                write!(f, "the seal permit is held for block {block} in this view")
             }
         }
     }
@@ -185,10 +192,16 @@ impl ConsensusEngine {
 
     /// Seal permit for the built block `block` in `view`: the engine may
     /// propose there, the view is reserved durably, and no other block was
-    /// sealed in it by this process. Records `block`; asking again for the
-    /// same block is allowed, any other block in the view is refused, so a
-    /// rebuild in the view (after the first sealed block's emit failed) is
-    /// never sealed.
+    /// sealed in it by this process.
+    ///
+    /// The grant marks `(view, block)` as held (in flight): exclusive, so no
+    /// other request gets a permit while it is held. The holder then either
+    /// reports the header sealed ([`Self::confirm_seal`]: the mark is final
+    /// for the view, any other block in it is refused, so a rebuild after
+    /// the sealed block's emit failed is never sealed) or reports that it
+    /// ended without sealing ([`Self::abort_seal`]: the mark is released and
+    /// a later build in the view may be sealed). Asking again for a block
+    /// already sealed is allowed (identical content seals to the same hash).
     pub fn grant_seal(&mut self, view: ViewNumber, block: B256) -> Result<(), ProposeRefusal> {
         self.may_propose(view)?;
         if self.proposal_reserved_view != view {
@@ -196,12 +209,41 @@ impl ConsensusEngine {
         }
         if let Some(sealed) = self.sealed_in(view) {
             if sealed != block {
-                return Err(ProposeRefusal::AlreadySealed { block: sealed });
+                return Err(if self.seal_in_flight {
+                    ProposeRefusal::SealInFlight { block: sealed }
+                } else {
+                    ProposeRefusal::AlreadySealed { block: sealed }
+                });
+            }
+            if self.seal_in_flight {
+                return Err(ProposeRefusal::SealInFlight { block: sealed });
             }
             return Ok(());
         }
         self.sealed_block = Some((view, block));
+        self.seal_in_flight = true;
         Ok(())
+    }
+
+    /// The holder of the seal permit for `(view, block)` sealed the header:
+    /// the mark is final for the view and can no longer be released.
+    pub fn confirm_seal(&mut self, view: ViewNumber, block: B256) {
+        if self.sealed_block == Some((view, block)) {
+            self.seal_in_flight = false;
+        }
+    }
+
+    /// The holder of the seal permit for `(view, block)` ended without
+    /// sealing: the mark is released. A mark for another block or view, or
+    /// one already confirmed sealed, is kept. Returns whether it was
+    /// released.
+    pub fn abort_seal(&mut self, view: ViewNumber, block: B256) -> bool {
+        if self.seal_in_flight && self.sealed_block == Some((view, block)) {
+            self.sealed_block = None;
+            self.seal_in_flight = false;
+            return true;
+        }
+        false
     }
 
     /// The built block the seal permit was granted for in `view`, if any.
@@ -260,7 +302,9 @@ impl ConsensusEngine {
                 tracing::warn!(target: "n42::cl::proposal", view, last_voted, %block_hash, kind,
                     "not proposing: the journal records a vote or proposal reservation in this view");
             }
-            ProposeRefusal::NotReserved | ProposeRefusal::AlreadySealed { .. } => {
+            ProposeRefusal::NotReserved
+            | ProposeRefusal::AlreadySealed { .. }
+            | ProposeRefusal::SealInFlight { .. } => {
                 tracing::warn!(target: "n42::cl::proposal", view, %block_hash, kind, %refusal,
                     "not proposing: seal permit refused");
             }
@@ -538,13 +582,45 @@ mod tests {
         );
         assert_eq!(engine.reserve_proposal(5).unwrap(), Ok(()));
         assert_eq!(engine.grant_seal(5, first), Ok(()));
+        // Held: exclusive, for the same block too.
+        assert_eq!(
+            engine.grant_seal(5, first),
+            Err(ProposeRefusal::SealInFlight { block: first })
+        );
+        assert_eq!(
+            engine.grant_seal(5, B256::repeat_byte(0x52)),
+            Err(ProposeRefusal::SealInFlight { block: first })
+        );
+        engine.confirm_seal(5, first);
         assert_eq!(engine.grant_seal(5, first), Ok(()), "the same block again");
         assert_eq!(
             engine.grant_seal(5, B256::repeat_byte(0x52)),
             Err(ProposeRefusal::AlreadySealed { block: first })
         );
+        assert!(!engine.abort_seal(5, first), "a sealed mark is final");
         assert_eq!(engine.sealed_in(5), Some(first));
         assert_eq!(engine.sealed_in(6), None);
+    }
+
+    #[test]
+    fn a_seal_permit_released_without_a_seal_frees_the_view() {
+        let (mut engine, _rx, _) = leader();
+        let first = B256::repeat_byte(0x61);
+        let second = B256::repeat_byte(0x62);
+        assert_eq!(engine.reserve_proposal(5).unwrap(), Ok(()));
+        assert_eq!(engine.grant_seal(5, first), Ok(()));
+        assert!(!engine.abort_seal(5, second), "only the holder releases");
+        assert!(!engine.abort_seal(6, first), "only in its view");
+        assert!(engine.abort_seal(5, first));
+        assert_eq!(engine.sealed_in(5), None);
+        assert!(!engine.abort_seal(5, first), "released once");
+        assert_eq!(engine.grant_seal(5, second), Ok(()), "the retry may seal");
+        engine.confirm_seal(5, second);
+        assert!(!engine.abort_seal(5, second));
+        assert_eq!(
+            engine.grant_seal(5, first),
+            Err(ProposeRefusal::AlreadySealed { block: second })
+        );
     }
 
     #[test]

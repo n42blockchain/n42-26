@@ -2124,6 +2124,41 @@ async fn profile1_parent_result(parent: B256) -> Option<n42_consensus::ExecutedF
     }
 }
 
+/// The view's seal permit held by this build task. [`Self::sealed`] reports
+/// the header sealed (the view's mark becomes final); dropped before that,
+/// the permit is released, so a retry in the view may be sealed. Only this
+/// task reports, once, for its own `(view, block)`.
+struct SealPermit {
+    block_ready_tx: mpsc::Sender<super::PayloadBuildReady>,
+    ready: super::PayloadBuildReady,
+}
+
+impl SealPermit {
+    /// The header is sealed: the report on drop is the confirmation.
+    fn sealed(mut self) {
+        self.ready.kind = super::ReadyKind::SealConfirmed;
+    }
+}
+
+impl Drop for SealPermit {
+    fn drop(&mut self) {
+        let mut ready = self.ready;
+        if ready.kind != super::ReadyKind::SealConfirmed {
+            ready.kind = super::ReadyKind::SealAborted;
+        }
+        report_seal(&self.block_ready_tx, ready);
+    }
+}
+
+fn report_seal(tx: &mpsc::Sender<super::PayloadBuildReady>, ready: super::PayloadBuildReady) {
+    if let Err(mpsc::error::TrySendError::Full(ready)) = tx.try_send(ready) {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(ready).await;
+        });
+    }
+}
+
 /// A header this leader sealed and has not been permitted to publish. It is
 /// withheld from every serving interface; dropped unreleased (the emit
 /// ended without the permit), it is forgotten.
@@ -2259,6 +2294,12 @@ pub(super) async fn handle_built_payload(
                 }
                 return;
             }
+            // This task holds the view's seal permit until it seals (the
+            // mark becomes final) or ends without sealing (released).
+            let seal_permit = SealPermit {
+                block_ready_tx: block_ready_tx.clone(),
+                ready: seal_check,
+            };
             let parent = execution_data.parent_hash();
             let Some(carried) = profile1_parent_result(parent).await else {
                 // Never guess or zero-fill: the build is dropped and the
@@ -2280,7 +2321,10 @@ pub(super) async fn handle_built_payload(
                 B256::ZERO,
                 &seal_key,
             ) {
-                Ok(sealed) => sealed,
+                Ok(sealed) => {
+                    seal_permit.sealed();
+                    sealed
+                }
                 Err(error) => {
                     error!(target: "n42::profile1", %original_hash, %error, "refusing to propose a payload that cannot be sealed as a Profile-1 block");
                     return;
