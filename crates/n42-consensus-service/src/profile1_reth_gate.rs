@@ -23,7 +23,7 @@
 use alloy_consensus::Header;
 use alloy_primitives::B256;
 use n42_chainspec::profile1::{Profile1Config, Profile1Header};
-use n42_consensus::{LeaderSchedule, Profile1HeaderCheck, ValidatorSet};
+use n42_consensus::{LeaderSchedule, Profile1GateRefusal, Profile1HeaderCheck, ValidatorSet};
 use n42_network::h2_v4::H2V4ChainIdentity;
 
 use crate::profile1_header::{
@@ -164,6 +164,18 @@ impl Profile1ConsensusGate {
     }
 }
 
+/// The hook's form of a [`Profile1ConsensusGate::check`] refusal. `check`
+/// refuses with `Layout` only where reth's header, completed with the
+/// remembered (or zero) `mobileRegistryRoot`, does not hash to the hash reth
+/// holds it under: that block is unbound, not judged, and retryable once its
+/// header is remembered. Every other refusal is a rule's and permanent.
+fn gate_refusal(refusal: &Profile1Refusal) -> Profile1GateRefusal {
+    match refusal {
+        Profile1Refusal::Layout(_) => Profile1GateRefusal::Unbound(refusal.to_string()),
+        _ => Profile1GateRefusal::Invalid(refusal.to_string()),
+    }
+}
+
 impl Profile1HeaderCheck for Profile1ConsensusGate {
     fn check_header_against_parent(
         &self,
@@ -171,7 +183,7 @@ impl Profile1HeaderCheck for Profile1ConsensusGate {
         hash: B256,
         parent: &Header,
         parent_hash: B256,
-    ) -> Result<(), String> {
+    ) -> Result<(), Profile1GateRefusal> {
         let started = std::time::Instant::now();
         let verdict = self.check(header, hash, parent, parent_hash);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -186,7 +198,7 @@ impl Profile1HeaderCheck for Profile1ConsensusGate {
         );
         verdict.map_err(|refusal| {
             log_profile1_refusal(hash, PATH, &refusal);
-            refusal.to_string()
+            gate_refusal(&refusal)
         })
     }
 }
@@ -467,6 +479,76 @@ mod tests {
         }
         assert_eq!(epochs.current_epoch(), 4);
         assert_eq!(parent.header.number, views.len() as u64);
+    }
+
+    /// The hook's verdicts: a header reth holds under a hash it does not
+    /// bind to (here its Ethereum hash; equally a non-zero
+    /// `mobileRegistryRoot` not remembered yet) is `Unbound`, retryable; a
+    /// rule refusal (a forged seal, a QC that is not a quorum) is `Invalid`.
+    #[test]
+    fn only_an_unbound_header_is_a_retryable_refusal() {
+        let f = fixture();
+        let hook = |header: &Profile1Header, hash: B256| {
+            f.gate.check_header_against_parent(
+                &header.header,
+                hash,
+                &f.block1.header,
+                f.block1.hash(),
+            )
+        };
+        let ethereum = alloy_primitives::keccak256(alloy_rlp::encode(&f.block2.header));
+        assert!(matches!(
+            hook(&f.block2, ethereum),
+            Err(Profile1GateRefusal::Unbound(_))
+        ));
+        assert_eq!(hook(&f.block2, f.block2.hash()), Ok(()));
+
+        // A seal by another validator (B2).
+        let other = (f.vector["headers"][1]["signerIndex"].as_u64().unwrap() as usize + 1) % 4;
+        let key: [u8; 32] = hex::decode(
+            f.vector["validators"][other]["blsSecretKey"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let mut forged = f.block2.clone();
+        forged
+            .seal(&n42_primitives::BlsSecretKey::from_bytes(&key).unwrap())
+            .unwrap();
+        match hook(&forged, forged.hash()) {
+            Err(Profile1GateRefusal::Invalid(reason)) => assert!(reason.contains("B2"), "{reason}"),
+            other => panic!("forged seal: {other:?}"),
+        }
+
+        // A QC signed by one validator only (B1): built by the chain helper
+        // on a gate whose leader signs, then with the QC's signers cut.
+        let qc_view = 1;
+        let mut short_qc = child(&f, &f.gate, &f.block1, 2, Some((qc_view, f.block1.hash())));
+        let extra = short_qc.extra().unwrap();
+        let mut qc = n42_network::h2_wire::decode_h2_qc(extra.qc).unwrap();
+        qc.signers_bitmap[2] = 0b1;
+        let wire = n42_network::h2_wire::encode_h2_qc(&qc).unwrap();
+        short_qc.header.extra_data = n42_chainspec::profile1::profile1_extra(2, &wire);
+        let leader = n42_consensus::leader_index(2, 4, f.gate.schedule.tenure) as usize;
+        let key: [u8; 32] = hex::decode(
+            f.vector["validators"][leader]["blsSecretKey"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        short_qc
+            .seal(&n42_primitives::BlsSecretKey::from_bytes(&key).unwrap())
+            .unwrap();
+        match hook(&short_qc, short_qc.hash()) {
+            Err(Profile1GateRefusal::Invalid(reason)) => assert!(reason.contains("QC"), "{reason}"),
+            other => panic!("short QC: {other:?}"),
+        }
     }
 
     /// Not a Profile-1 genesis: no gate.

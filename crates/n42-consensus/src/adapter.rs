@@ -198,14 +198,48 @@ pub type ValidatorSetResolver = Arc<dyn Fn(u64) -> Option<Arc<ValidatorSet>> + S
 /// one check there covers every reth intake path.
 pub trait Profile1HeaderCheck: Send + Sync + Debug {
     /// Checks `header`, sealed by reth under `hash`, against its parent
-    /// `parent`, sealed under `parent_hash`. The error is the refusal text.
+    /// `parent`, sealed under `parent_hash`.
     fn check_header_against_parent(
         &self,
         header: &Header,
         hash: B256,
         parent: &Header,
         parent_hash: B256,
-    ) -> Result<(), String>;
+    ) -> Result<(), Profile1GateRefusal>;
+}
+
+/// A refusal of the Profile-1 header gate ([`Profile1HeaderCheck`]).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Profile1GateRefusal {
+    /// reth's header, completed with the remembered `mobileRegistryRoot`
+    /// (zero when none is remembered), does not hash to the hash reth holds
+    /// the block under. The block is not judged: its root may simply not be
+    /// remembered yet (B11 leaves the root to the proposer, so it need not
+    /// be zero) and the block can bind once its header is remembered.
+    /// Retryable: [`N42Consensus::is_transient_error`] keeps it out of
+    /// reth's invalid-block cache.
+    #[error("{0}")]
+    Unbound(String),
+    /// The header breaks a Profile-1 rule: permanent.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// The consensus error a Profile-1 header gate refusal becomes; its
+/// [`Profile1GateRefusal`] decides whether reth caches the block as invalid.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("profile 1 header gate: block {number} {hash}: {refusal}")]
+pub struct Profile1HeaderGateError {
+    pub number: u64,
+    pub hash: B256,
+    pub refusal: Profile1GateRefusal,
+}
+
+impl Profile1HeaderGateError {
+    /// Whether the refusal may resolve on its own (an unbound header).
+    pub const fn is_transient(&self) -> bool {
+        matches!(self.refusal, Profile1GateRefusal::Unbound(_))
+    }
 }
 
 /// N42 consensus adapter that integrates with the reth node builder.
@@ -321,15 +355,17 @@ where
                     parent.hash(),
                 )
                 .err(),
-            None => Some("no Profile-1 header gate is installed".to_owned()),
+            None => Some(Profile1GateRefusal::Invalid(
+                "no Profile-1 header gate is installed".to_owned(),
+            )),
         };
         match refusal {
             None => Ok(()),
-            Some(reason) => Err(ConsensusError::other(std::io::Error::other(format!(
-                "profile 1 header gate: block {} {}: {reason}",
-                header.number,
-                header.hash()
-            )))),
+            Some(refusal) => Err(ConsensusError::other(Profile1HeaderGateError {
+                number: header.number,
+                hash: header.hash(),
+                refusal,
+            })),
         }
     }
 
@@ -599,6 +635,16 @@ where
             body,
             header,
         )
+    }
+
+    /// Profile 1: an unbound header (see [`Profile1GateRefusal::Unbound`])
+    /// is retryable, so reth does not cache the block as invalid. Every
+    /// other refusal stays permanent.
+    fn is_transient_error(&self, error: &ConsensusError) -> bool {
+        error
+            .as_other()
+            .and_then(|other| other.downcast_ref::<Profile1HeaderGateError>())
+            .is_some_and(Profile1HeaderGateError::is_transient)
     }
 
     fn validate_block_pre_execution(
@@ -1575,8 +1621,48 @@ mod tests {
             _: B256,
             _: &Header,
             _: B256,
-        ) -> Result<(), String> {
-            Err("refused by the test gate".to_owned())
+        ) -> Result<(), Profile1GateRefusal> {
+            Err(Profile1GateRefusal::Invalid("refused by the test gate".to_owned()))
+        }
+    }
+
+    /// Only an unbound header (the gate's `Unbound`) is a transient error:
+    /// every rule refusal, a missing gate and any other error stay permanent
+    /// so reth caches the block as invalid.
+    #[test]
+    fn only_an_unbound_profile1_header_is_transient() {
+        let consensus = N42Consensus::new(n42_chainspec::n42_dev_chainspec());
+        let gate_error = |refusal| {
+            ConsensusError::other(Profile1HeaderGateError {
+                number: 1,
+                hash: B256::repeat_byte(1),
+                refusal,
+            })
+        };
+        let transient = |error: &ConsensusError| {
+            <N42Consensus<_> as Consensus<N42Block>>::is_transient_error(&consensus, error)
+        };
+        assert!(transient(&gate_error(Profile1GateRefusal::Unbound(
+            "profile 1 (B12): header layout: block is not held under its Profile-1 header hash"
+                .to_owned()
+        ))));
+        for permanent in [
+            gate_error(Profile1GateRefusal::Invalid(
+                "profile 1 (B2): seal does not verify".to_owned(),
+            )),
+            gate_error(Profile1GateRefusal::Invalid(
+                "no Profile-1 header gate is installed".to_owned(),
+            )),
+            // The same words outside the typed error are not a marker.
+            ConsensusError::other(std::io::Error::other(
+                "not held under its Profile-1 header hash",
+            )),
+            ConsensusError::TimestampIsInFuture {
+                timestamp: 2,
+                present_timestamp: 1,
+            },
+        ] {
+            assert!(!transient(&permanent), "{permanent}");
         }
     }
 

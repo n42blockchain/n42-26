@@ -739,7 +739,7 @@ async fn profile1_block_import_refuses_withdrawals_that_are_not_the_rewards() ->
 /// hash) is no Profile-1 block and is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile1_header_gate_runs_on_every_reth_intake_path() -> eyre::Result<()> {
-    use reth_consensus::HeaderValidator;
+    use reth_consensus::{Consensus, HeaderValidator};
 
     let (spec, config, genesis_header) =
         n42_chainspec::profile1::profile1_chain_spec(&genesis()).expect("Profile-1 genesis");
@@ -821,7 +821,11 @@ async fn profile1_header_gate_runs_on_every_reth_intake_path() -> eyre::Result<(
         };
         let mut failures = Vec::new();
         let gate_refusal = |verdict: String, path: &str, rule: &str, failures: &mut Vec<String>| {
-            if !(verdict.contains("profile 1 header gate") && verdict.contains(rule)) {
+            // The gate's error, by its message or (in a Debug of the
+            // engine's error) by its type.
+            let gate = verdict.contains("profile 1 header gate")
+                || verdict.contains("Profile1HeaderGateError");
+            if !(gate && verdict.contains(rule)) {
                 failures.push(format!(
                     "{path}: not refused by the gate ({rule}): {verdict}"
                 ));
@@ -877,6 +881,44 @@ async fn profile1_header_gate_runs_on_every_reth_intake_path() -> eyre::Result<(
             "not held under its Profile-1 header hash",
             &mut failures,
         );
+
+        // A rule refusal (B2) is permanent: reth caches the block as invalid.
+        let refused = consensus
+            .validate_header_against_parent(&bad_sealed, &genesis_sealed)
+            .expect_err("B2");
+        assert!(
+            !<_ as Consensus<n42_tx_types::Block>>::is_transient_error(&*consensus, &refused),
+            "a seal refusal is permanent: {refused}"
+        );
+        // An unbound header is retryable: a block whose mobileRegistryRoot
+        // (B11: the proposer's statement, not necessarily zero) is not
+        // remembered yet is refused without being cached as invalid, and is
+        // admitted once its header is remembered.
+        let mut rooted = good.header.clone();
+        rooted.mobile_registry_root = B256::repeat_byte(0x42);
+        let view = rooted.extra().expect("extra").view;
+        let leader = n42_consensus::leader_index(view, keys.len() as u64, config.leader_tenure);
+        rooted.seal(&keys[leader as usize]).expect("seal");
+        assert!(n42_consensus::remembered_profile1_header(&rooted.hash()).is_none());
+        let rooted_sealed = SealedHeader::new(rooted.header.clone(), rooted.hash());
+        let unbound = consensus
+            .validate_header_against_parent(&rooted_sealed, &genesis_sealed)
+            .expect_err("the root is not remembered");
+        assert!(
+            unbound.to_string().contains("not held under its Profile-1 header hash"),
+            "{unbound}"
+        );
+        assert!(
+            <_ as Consensus<n42_tx_types::Block>>::is_transient_error(&*consensus, &unbound),
+            "an unbound header is retryable: {unbound}"
+        );
+        n42_consensus::remember_gov5_native_header(&rooted.encode());
+        if let Err(error) = consensus.validate_header_against_parent(&rooted_sealed, &genesis_sealed)
+        {
+            failures.push(format!(
+                "validate_header_against_parent: remembered non-zero root refused: {error}"
+            ));
+        }
 
         // A block the engine downloads (forkchoice update to an unknown head).
         let verdict = engine.validate_block_with_state::<N42EngineTypes>(

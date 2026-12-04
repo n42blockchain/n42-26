@@ -405,3 +405,42 @@ was checked against the code, and two gaps were fixed.
   test and functional check
 - [x] (c) Reported; transient-Layout proposal pending a decision
 - [x] (d) Verified
+
+## Unbound headers are retryable, not INVALID (2026-12-03)
+
+**Decision.** The coordinator ruled that a block whose `mobileRegistryRoot`
+is not yet remembered should be retried, not cached INVALID. The standard
+leaves B11 open, so Profile 1 does not pin the root to zero.
+
+**Typed refusal.** The gate hook (`Profile1HeaderCheck`) now returns a typed
+refusal instead of a string. Narrowness comes from the type: a message that
+merely contains the same words is not treated as transient.
+- `Profile1GateRefusal` (`adapter.rs:213`) has two variants:
+  - `Unbound`: reth's header, completed with the remembered (or zero) root,
+    does not hash to the hash reth holds it under. The block is not judged.
+  - `Invalid`: a rule refusal, or no gate installed. This stays permanent.
+- The hook wraps the refusal in `Profile1HeaderGateError` (`adapter.rs:232`,
+  built at :364). It keeps the previous message text.
+- `N42Consensus::is_transient_error` (`adapter.rs:643`) is true only for a
+  downcast `Profile1HeaderGateError` holding `Unbound`. reth then skips the
+  invalid-header cache (reth `tree/mod.rs:3388-3398`).
+- The reth gate maps only its binding refusal (`Profile1Refusal::Layout`,
+  raised solely where the 24-element hash does not match) to `Unbound`, and
+  every other refusal to `Invalid` (`gate_refusal`,
+  `profile1_reth_gate.rs:172`).
+
+**Tests.**
+- `adapter::tests::only_an_unbound_profile1_header_is_transient`: `Unbound`
+  is transient. These are not: `Invalid`, "no gate", the same words in an
+  untyped error, and an unrelated consensus error.
+- `profile1_reth_gate::tests::only_an_unbound_header_is_a_retryable_refusal`:
+  - a header under its Ethereum hash is `Unbound`;
+  - a seal by another validator (B2) is `Invalid`;
+  - a QC cut to one signer is `Invalid`.
+- Flow, in `profile1_import.rs`
+  `profile1_header_gate_runs_on_every_reth_intake_path`:
+  - B2 through `N42Consensus` is not transient.
+  - A valid block resealed with a non-zero `mobileRegistryRoot` that is not
+    remembered is refused as "not held under its Profile-1 header hash".
+    That refusal is transient, and the same header is admitted once
+    `remember_gov5_native_header` has its encoding.

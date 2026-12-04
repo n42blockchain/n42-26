@@ -246,12 +246,12 @@ impl n42_consensus::Profile1HeaderCheck for UnsealedGate {
         hash: B256,
         parent: &Header,
         parent_hash: B256,
-    ) -> Result<(), String> {
+    ) -> Result<(), n42_consensus::Profile1GateRefusal> {
         match self
             .0
             .check_header_against_parent(header, hash, parent, parent_hash)
         {
-            Err(refusal) if refusal.contains("(B2)") => Ok(()),
+            Err(refusal) if refusal.to_string().contains("(B2)") => Ok(()),
             verdict => verdict,
         }
     }
