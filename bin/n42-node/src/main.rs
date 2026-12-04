@@ -4642,20 +4642,25 @@ fn main() {
                 // changes hash, genesis set) once the signing profile is set,
                 // locks on it and enters anchor_qc.view + 1, journalled as
                 // every jump. The vote floor set above stays: CP1 votes only
-                // from q + 2 up. Any journal wins: nothing is seeded. A bad
-                // or missing QC logs a line and the node starts as before.
+                // from q + 2 up. Any journal wins: nothing is seeded. The QC
+                // is taken only when it binds to the snapshot this node holds
+                // (chain, genesis, QMDB base, canonical pivot, anchor block
+                // linked to the head); a bounded read, and any failure logs a
+                // line and the node starts as before (never refuses).
                 let cp1_anchor_qc = if profile1_node
                     && snapshot.is_none()
                     && journal_state == persistence::JournalState::Missing
                 {
-                    match cp1_anchor::Cp1Anchor::read(&data_dir)
-                        .and_then(|anchor| match anchor {
-                            Some(anchor) => anchor.anchor_quorum_certificate(),
-                            None => Ok(None),
-                        }) {
+                    match cp1_anchor::Cp1Anchor::read_bound_anchor_qc(
+                        &data_dir,
+                        full_node.provider.chain_spec().chain().id(),
+                        genesis_hash,
+                        qmdb_execution_base,
+                        |number| full_node.provider.block_hash(number).ok().flatten(),
+                    ) {
                         Ok(qc) => qc,
                         Err(error) => {
-                            warn!(target: "n42::cli", %error, "CP1 anchor QC unreadable; starting without it");
+                            warn!(target: "n42::cli", %error, "CP1 anchor QC not adopted; starting without it");
                             None
                         }
                     }

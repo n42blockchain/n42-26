@@ -263,3 +263,192 @@ fn a_profile1_chain_has_no_gov5_init() {
     assert!(message.contains("only from a CP1 bundle"), "{message}");
     assert!(!fixture_run.datadir().exists());
 }
+
+/// The start's seeding read of `written`'s record for a node that runs
+/// `chain_id` from the QMDB base at P and holds `canonical` (number, hash).
+fn seed_anchor_qc(
+    written: &Cp1Written,
+    chain_id: u64,
+    genesis_hash: B256,
+    canonical: &[(u64, B256)],
+) -> Result<Option<n42_primitives::consensus::QuorumCertificate>, String> {
+    let base = (
+        written.anchor.pivot_number,
+        written.anchor.pivot_hash,
+        written.anchor.post_state_root,
+    );
+    cp1_anchor::Cp1Anchor::read_bound_anchor_qc(
+        &written.node_dir,
+        chain_id,
+        genesis_hash,
+        Some(base),
+        |number| {
+            canonical
+                .iter()
+                .find(|(held, _)| *held == number)
+                .map(|(_, hash)| *hash)
+        },
+    )
+}
+
+fn held(fixture: &Fixture, up_to: u64) -> Vec<(u64, B256)> {
+    (0..=up_to)
+        .map(|number| (number, fixture.headers[number as usize].hash()))
+        .collect()
+}
+
+#[test]
+fn the_cp1_anchor_qc_seeds_only_when_bound_to_the_node_snapshot() {
+    let run = Run::new(3, 1);
+    let fixture = &run.fixture;
+    let written = run.init(&[], &["PATH", "HOME"]).unwrap();
+    let genesis_hash = fixture.chain.genesis_hash;
+
+    // At P, and past P with the anchor block P+1 in the canonical chain.
+    for up_to in [3, 4] {
+        let qc = seed_anchor_qc(&written, 1144, genesis_hash, &held(fixture, up_to))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (qc.view, qc.block_hash),
+            (
+                written.anchor.anchor_qc_view,
+                written.anchor.anchor_block_hash
+            )
+        );
+    }
+
+    // Another chain or genesis.
+    let error = seed_anchor_qc(&written, 1145, genesis_hash, &held(fixture, 3)).unwrap_err();
+    assert!(error.contains("this node runs chain 1145"), "{error}");
+    let error =
+        seed_anchor_qc(&written, 1144, B256::repeat_byte(7), &held(fixture, 3)).unwrap_err();
+    assert!(error.contains("this node runs chain 1144"), "{error}");
+
+    // Another QMDB base than the record's pivot.
+    let error = cp1_anchor::Cp1Anchor::read_bound_anchor_qc(
+        &written.node_dir,
+        1144,
+        genesis_hash,
+        Some((3, written.anchor.pivot_hash, B256::repeat_byte(1))),
+        |number| Some(fixture.headers[number as usize].hash()),
+    )
+    .unwrap_err();
+    assert!(error.contains("QMDB execution base"), "{error}");
+
+    // The node's canonical P is another block.
+    let mut other_pivot = held(fixture, 2);
+    other_pivot.push((3, B256::repeat_byte(3)));
+    let error = seed_anchor_qc(&written, 1144, genesis_hash, &other_pivot).unwrap_err();
+    assert!(
+        error.contains("the node's canonical block there"),
+        "{error}"
+    );
+
+    // Past P on another branch: its block P+1 is not the anchor block.
+    let mut other_branch = held(fixture, 3);
+    other_branch.push((4, B256::repeat_byte(4)));
+    let error = seed_anchor_qc(&written, 1144, genesis_hash, &other_branch).unwrap_err();
+    assert!(
+        error.contains("the node's canonical block there"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_validly_signed_anchor_qc_on_an_unlinked_block_is_not_adopted() {
+    // A bundle with the same pivot whose anchor QC names block P+2: validly
+    // signed by the genesis set, but a node at P (or P+1) does not hold the
+    // block, so the QC does not bind to its head.
+    let run = Run::new(3, 2);
+    let fixture = &run.fixture;
+    let written = run.init(&[], &["PATH", "HOME"]).unwrap();
+    let genesis_hash = fixture.chain.genesis_hash;
+    assert_eq!(written.anchor.anchor_block_number, 5);
+    assert!(
+        written
+            .anchor
+            .anchor_quorum_certificate()
+            .unwrap()
+            .is_some()
+    );
+    for up_to in [3, 4] {
+        let error =
+            seed_anchor_qc(&written, 1144, genesis_hash, &held(fixture, up_to)).unwrap_err();
+        assert!(
+            error.contains("not in the node's canonical chain"),
+            "{error}"
+        );
+    }
+    // Once the node holds the anchor block, the QC binds.
+    assert!(
+        seed_anchor_qc(&written, 1144, genesis_hash, &held(fixture, 5))
+            .unwrap()
+            .is_some()
+    );
+
+    // Another bundle's record (validly signed QC, another pivot and anchor
+    // block) in this node's data directory: refused against the node.
+    let other = Run::new(5, 1);
+    let other_written = other.init(&[], &["PATH", "HOME"]).unwrap();
+    std::fs::copy(
+        cp1_anchor::Cp1Anchor::path(&other_written.node_dir),
+        cp1_anchor::Cp1Anchor::path(&written.node_dir),
+    )
+    .unwrap();
+    let error = seed_anchor_qc(&written, 1144, genesis_hash, &held(fixture, 3)).unwrap_err();
+    assert!(error.contains("names pivot 5"), "{error}");
+}
+
+#[test]
+fn an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding() {
+    let run = Run::new(3, 1);
+    let fixture = &run.fixture;
+    let written = run.init(&[], &["PATH", "HOME"]).unwrap();
+    let genesis_hash = fixture.chain.genesis_hash;
+    let path = cp1_anchor::Cp1Anchor::path(&written.node_dir);
+    let canonical = held(fixture, 3);
+    let write_with = |anchor_qc: Option<serde_json::Value>| {
+        let mut record = written.anchor.clone();
+        record.anchor_qc = anchor_qc;
+        record.write(&written.node_dir).unwrap();
+    };
+
+    // A corrupt anchor_qc field leaves the record readable (the start's
+    // other CP1 checks are unchanged) and only skips the seeding.
+    for (value, reason) in [
+        (serde_json::json!("0xzz"), "anchor_qc"),
+        (serde_json::json!(5), "not a hex string"),
+        (serde_json::json!("0x0102"), "anchor_qc"),
+    ] {
+        write_with(Some(value));
+        assert!(cp1_anchor::Cp1Anchor::read(&written.node_dir).is_ok());
+        let error = seed_anchor_qc(&written, 1144, genesis_hash, &canonical).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+
+    // A record without the QC (written before the rule) seeds nothing.
+    write_with(None);
+    assert!(matches!(
+        seed_anchor_qc(&written, 1144, genesis_hash, &canonical),
+        Ok(None)
+    ));
+
+    // An oversized record is refused before it is read.
+    let mut text = serde_json::to_vec_pretty(&written.anchor).unwrap();
+    text.resize(cp1_anchor::CP1_ANCHOR_SEED_MAX_BYTES as usize + 1, b' ');
+    std::fs::write(&path, &text).unwrap();
+    let error = seed_anchor_qc(&written, 1144, genesis_hash, &canonical).unwrap_err();
+    assert!(error.contains("-byte bound"), "{error}");
+
+    // A record that does not parse.
+    std::fs::write(&path, b"{not json").unwrap();
+    assert!(seed_anchor_qc(&written, 1144, genesis_hash, &canonical).is_err());
+
+    // No record.
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        seed_anchor_qc(&written, 1144, genesis_hash, &canonical),
+        Ok(None)
+    ));
+}

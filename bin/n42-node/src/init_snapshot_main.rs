@@ -401,11 +401,12 @@ fn cp1_init(
         anchor_qc_view: anchor.qc_view,
         q: anchor.q,
         next_block_hash: Some(anchor.next.hash),
-        anchor_qc: Some(
-            n42_network::h2_wire::encode_h2_qc(&anchor.qc)
-                .map_err(|error| eyre::eyre!("encoding the anchor QC: {error}"))?
-                .into(),
-        ),
+        anchor_qc: Some(serde_json::Value::String(
+            alloy_primitives::hex::encode_prefixed(
+                n42_network::h2_wire::encode_h2_qc(&anchor.qc)
+                    .map_err(|error| eyre::eyre!("encoding the anchor QC: {error}"))?,
+            ),
+        )),
     };
     let path = record.write(&node_dir)?;
     if cp1_anchor::Cp1Anchor::read(&node_dir)?.as_ref() != Some(&record) {

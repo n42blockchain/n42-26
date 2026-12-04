@@ -156,9 +156,55 @@ No safety finding. Liveness findings fixed:
   (the (f+1)-th height is not a gap); with fewer peers a false claim costs at most one run
   (bounded by the stall timeout) per 30 s.
 
-## 6. Status and follow-ups
+## 6. Review round: binding the CP1 anchor QC to the node's snapshot
 
-- Done: engine entry, (a) and (b), Status-triggered catch-up, tests, devlog.
+Coordinator review of the (a) path: a verified Commit QC of the genesis set proves that the
+chain committed *some* block, not that this node holds the chain below it. The start now seeds
+only from a QC bound to the snapshot this node holds.
+
+Design:
+- `Cp1Anchor::read_bound_anchor_qc` (`bin/n42-node/src/cp1_anchor.rs`) replaces the plain read
+  in `main.rs`. It returns `Ok(Some(qc))` only when all of these hold: the record is at most
+  `CP1_ANCHOR_SEED_MAX_BYTES` (256 KiB; checked by `metadata` before reading, and the read is
+  `take`-bounded against growth), parses with the expected format; its chain id and genesis are
+  the node's (as `open_cp1_qmdb_store` checks); its (P, hash(P), post-state root) equals the
+  node's QMDB execution base (`qmdb_execution_base`, which `open_cp1_qmdb_store` already matched
+  against the base file header); hash(P) is the node's canonical block P (reth `block_hash`);
+  the anchor block links to that head; the QC decodes and names the recorded block and view.
+- Linkage: if the node's canonical chain holds the anchor block's number, the block there must
+  be the anchor block. Otherwise the anchor block must be P+1 and equal `next_block_hash`, the
+  child of P the init verified (`next.parent_hash == hash(P)`) against the canonical P checked
+  above. The node does not keep the bundle's headers between P+1 and a later anchor block, so
+  an anchor block beyond P+1 that the node does not hold yet is not bound and not adopted.
+- `Ok(None)`: no record (not found) or a record without the QC. `Err(reason)`: the start logs
+  `CP1 anchor QC not adopted; starting without it` and starts as before. The seeding never
+  refuses a start.
+- `anchor_qc` is now kept as raw JSON (`Option<serde_json::Value>`, a `0x` hex string when
+  well formed). A malformed value no longer fails `Cp1Anchor::read`, so it cannot turn into a
+  refused start through the QMDB-base or JSON-RPC-bounds reads. Those reads and their refusals
+  (mismatched chain, genesis, QMDB base) are unchanged.
+- The engine still re-verifies the QC (Commit domain, zero changes hash, genesis set) in the
+  orchestrator before it jumps.
+
+Tests (`bin/n42-node/src/init_snapshot_tests.rs`, `n42-init-snapshot` tests 30/30):
+- `the_cp1_anchor_qc_seeds_only_when_bound_to_the_node_snapshot`: adopted at P and past P with
+  the anchor block canonical; refused for another chain id, another genesis, another QMDB base,
+  another canonical P, and another block at P+1.
+- `a_validly_signed_anchor_qc_on_an_unlinked_block_is_not_adopted`: a bundle whose validly
+  signed QC names P+2 is not adopted by a node at P or P+1, and is once the node holds P+2;
+  another bundle's record (pivot 5) copied into the data directory is refused.
+- `an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding`: bad hex, a non-string value
+  and a truncated QC leave `Cp1Anchor::read` working and only skip the seeding; a record without
+  the QC seeds nothing; a record above the bound and unparsable JSON are skipped; no record is
+  `Ok(None)`.
+- Orchestrator side unchanged: a skipped seed is `with_cp1_anchor_qc` not called, the start of
+  `a_bad_cp1_anchor_qc_starts_as_today`.
+
+## 7. Status and follow-ups
+
+- Done: engine entry, (a) and (b), Status-triggered catch-up, anchor binding, tests, devlog.
+- Not done: binding an anchor block beyond P+1 at P (would need the bundle's headers P+1..anchor
+  kept in the data directory).
 - Not done: a periodic Status re-probe (Status is exchanged on connect only; a node that falls
   behind a silent peer while connected learns of it at the next connect or a gossiped block).
 - Not done: adopting the highest verified header QC of a range import as a jump (the rule names

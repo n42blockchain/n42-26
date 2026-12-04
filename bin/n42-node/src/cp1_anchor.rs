@@ -10,7 +10,7 @@
 //! marks a complete init. The node reads it on a Profile-1 start to take its
 //! QMDB execution base from the pivot instead of from block zero.
 
-use alloy_primitives::{B256, Bytes};
+use alloy_primitives::B256;
 use n42_node::qmdb_state_root::{Gov5QmdbStateRootStore, QmdbBaseIdentity, base_file_path};
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,10 @@ pub const CP1_ANCHOR_FILE: &str = "cp1-anchor.json";
 
 /// The record's format tag.
 pub const CP1_ANCHOR_FORMAT: &str = "n42-cp1-anchor/1";
+
+/// The largest record the start reads to seed the anchor QC: well above an
+/// SSZ Commit QC of the genesis set (hex in JSON) and the other fields.
+pub const CP1_ANCHOR_SEED_MAX_BYTES: u64 = 256 * 1024;
 
 /// What a CP1 init verified and wrote.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -52,9 +56,11 @@ pub struct Cp1Anchor {
     /// The anchor Commit QC (`commit-qc.bin`'s QC, SSZ-encoded), verified by
     /// the init. A start without a consensus snapshot adopts it through the
     /// engine's QC jump, so the node starts at `anchor_qc_view + 1` instead
-    /// of view 1. Absent in records written before the rule.
+    /// of view 1. Absent in records written before the rule. Kept as raw
+    /// JSON (a `0x` hex string when well formed) so that a malformed value
+    /// never fails the record itself: the start then only skips the seeding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anchor_qc: Option<Bytes>,
+    pub anchor_qc: Option<serde_json::Value>,
 }
 
 impl Cp1Anchor {
@@ -83,10 +89,17 @@ impl Cp1Anchor {
     pub fn anchor_quorum_certificate(
         &self,
     ) -> eyre::Result<Option<n42_primitives::consensus::QuorumCertificate>> {
-        let Some(bytes) = self.anchor_qc.as_ref() else {
+        let Some(value) = self.anchor_qc.as_ref() else {
             return Ok(None);
         };
-        let qc = n42_network::h2_wire::decode_h2_qc(bytes)
+        let bytes = value
+            .as_str()
+            .ok_or_else(|| eyre::eyre!("{CP1_ANCHOR_FILE}: anchor_qc is not a hex string"))
+            .and_then(|text| {
+                alloy_primitives::hex::decode(text)
+                    .map_err(|error| eyre::eyre!("{CP1_ANCHOR_FILE}: anchor_qc: {error}"))
+            })?;
+        let qc = n42_network::h2_wire::decode_h2_qc(&bytes)
             .map_err(|error| eyre::eyre!("{CP1_ANCHOR_FILE}: anchor_qc: {error}"))?;
         if (qc.view, qc.block_hash) != (self.anchor_qc_view, self.anchor_block_hash) {
             return Err(eyre::eyre!(
@@ -115,7 +128,11 @@ impl Cp1Anchor {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(eyre::eyre!("{}: {error}", path.display())),
         };
-        let anchor: Self = serde_json::from_slice(&bytes)
+        Self::parse(&path, &bytes).map(Some)
+    }
+
+    fn parse(path: &Path, bytes: &[u8]) -> eyre::Result<Self> {
+        let anchor: Self = serde_json::from_slice(bytes)
             .map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
         if anchor.format != CP1_ANCHOR_FORMAT {
             return Err(eyre::eyre!(
@@ -124,7 +141,118 @@ impl Cp1Anchor {
                 anchor.format
             ));
         }
-        Ok(Some(anchor))
+        Ok(anchor)
+    }
+
+    /// The anchor Commit QC to seed a start with, read only when it binds to
+    /// the snapshot this node holds; `Ok(None)` when there is no record or it
+    /// carries no QC. `Err` gives the reason the start skips the seeding (the
+    /// caller warns and starts as without the rule; it never refuses).
+    ///
+    /// The QC binds when all of these hold:
+    /// - the record is at most [`CP1_ANCHOR_SEED_MAX_BYTES`] (checked before
+    ///   it is read) and parses;
+    /// - its chain id and genesis are this node's;
+    /// - its pivot P, hash(P) and the state root after P are the node's QMDB
+    ///   execution base (`qmdb_base`), and hash(P) is the node's canonical
+    ///   block P;
+    /// - the anchor block links to that head: when the node holds the anchor
+    ///   block's number, its canonical block there is the anchor block;
+    ///   otherwise the anchor block is P+1, and it is the block the init
+    ///   verified as P's child (`next_block_hash`);
+    /// - the QC decodes and names the recorded anchor block and view.
+    ///
+    /// The engine verifies the QC's signatures again before it moves the view.
+    /// (Used by the node, not by the init binary.)
+    #[allow(dead_code)]
+    pub fn read_bound_anchor_qc(
+        data_dir: &Path,
+        chain_id: u64,
+        genesis_hash: B256,
+        qmdb_base: Option<(u64, B256, B256)>,
+        canonical_hash: impl Fn(u64) -> Option<B256>,
+    ) -> Result<Option<n42_primitives::consensus::QuorumCertificate>, String> {
+        use std::io::Read as _;
+        let path = Self::path(data_dir);
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let too_large = |size: u64| {
+            format!(
+                "{}: {size} bytes, above the {CP1_ANCHOR_SEED_MAX_BYTES}-byte bound",
+                path.display()
+            )
+        };
+        let size = file
+            .metadata()
+            .map_err(|error| format!("{}: {error}", path.display()))?
+            .len();
+        if size > CP1_ANCHOR_SEED_MAX_BYTES {
+            return Err(too_large(size));
+        }
+        // The bound holds even if the file grows after the size check.
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(CP1_ANCHOR_SEED_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if bytes.len() as u64 > CP1_ANCHOR_SEED_MAX_BYTES {
+            return Err(too_large(bytes.len() as u64));
+        }
+        let anchor = Self::parse(&path, &bytes).map_err(|error| error.to_string())?;
+        if anchor.anchor_qc.is_none() {
+            return Ok(None);
+        }
+        if (anchor.chain_id, anchor.genesis_hash) != (chain_id, genesis_hash) {
+            return Err(format!(
+                "{CP1_ANCHOR_FILE} is for chain {} genesis {}, this node runs chain {chain_id} genesis {genesis_hash}",
+                anchor.chain_id, anchor.genesis_hash
+            ));
+        }
+        let base = (
+            anchor.pivot_number,
+            anchor.pivot_hash,
+            anchor.post_state_root,
+        );
+        if qmdb_base != Some(base) {
+            return Err(format!(
+                "{CP1_ANCHOR_FILE} names pivot {} {} root {}, the node's QMDB execution base is {qmdb_base:?}",
+                base.0, base.1, base.2
+            ));
+        }
+        let held_pivot = canonical_hash(anchor.pivot_number);
+        if held_pivot != Some(anchor.pivot_hash) {
+            return Err(format!(
+                "{CP1_ANCHOR_FILE} names pivot {} {}, the node's canonical block there is {held_pivot:?}",
+                anchor.pivot_number, anchor.pivot_hash
+            ));
+        }
+        match canonical_hash(anchor.anchor_block_number) {
+            Some(held) if held == anchor.anchor_block_hash => {}
+            Some(held) => {
+                return Err(format!(
+                    "the anchor QC names block {} {}, the node's canonical block there is {held}",
+                    anchor.anchor_block_number, anchor.anchor_block_hash
+                ));
+            }
+            None => {
+                if anchor.anchor_block_number != anchor.pivot_number + 1
+                    || anchor.next_block_hash != Some(anchor.anchor_block_hash)
+                {
+                    return Err(format!(
+                        "the anchor QC names block {} {}, which is not P+1 = {} (child {:?}) and not in the node's canonical chain",
+                        anchor.anchor_block_number,
+                        anchor.anchor_block_hash,
+                        anchor.pivot_number + 1,
+                        anchor.next_block_hash
+                    ));
+                }
+            }
+        }
+        anchor
+            .anchor_quorum_certificate()
+            .map_err(|error| error.to_string())
     }
 
     /// Writes the record into `data_dir` (temporary file, fsync, rename).
