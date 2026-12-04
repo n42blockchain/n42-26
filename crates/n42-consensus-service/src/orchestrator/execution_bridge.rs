@@ -355,6 +355,13 @@ impl ConsensusService {
         // AM38 item 9 / E15: nothing is built in a view whose view change
         // was not persisted. The persist is retried with the build retry.
         let target_view = ahead.map_or_else(|| self.engine.current_view(), |context| context.view);
+        // Nothing is built where the engine may not propose: the same rules
+        // as at BlockReady (vote floors, E7a, AM38, AM43, leader, catch-up,
+        // journalled vote). A Profile-1 block is sealed with the leader's
+        // key, so on Profile 1 nothing is built ahead of its view either.
+        if self.refuse_leader_build(target_view, ahead.is_some()) {
+            return;
+        }
         if self.refuse_unpersisted_production(target_view) {
             if ahead.is_none() {
                 self.schedule_build_retry();
@@ -521,6 +528,11 @@ impl ConsensusService {
                 return;
             }
         };
+        // The view is reserved durably (fsync) before the build: a restart
+        // never builds, seals or proposes in it again.
+        if !is_ahead && !self.reserve_leader_view(view) {
+            return;
+        }
         if is_ahead {
             self.ahead.start_building(build_context);
         } else {
@@ -660,7 +672,10 @@ impl ConsensusService {
     /// parent is an own block that is sealed, which the engine may not have
     /// yet (`N42_BUILD_ON_OUTPUT`).
     pub(super) async fn build_on_output(&mut self, context: super::PayloadBuildContext) {
-        if self.leader_disabled || self.refuse_unpersisted_production(context.view) {
+        if self.leader_disabled
+            || self.refuse_leader_build(context.view, true)
+            || self.refuse_unpersisted_production(context.view)
+        {
             return;
         }
         let Some(el) = self.el.clone() else {
@@ -728,6 +743,66 @@ impl ConsensusService {
                 status = ?updated.payload_status.status, "own block announced as head"),
             Err(error) => warn!(target: "n42::cl::exec_bridge", %head, %error,
                 "own block could not be announced as head"),
+        }
+    }
+
+    /// Whether the leader build for `view` is refused before it starts. A
+    /// build for the current view needs [`ConsensusEngine::may_propose`]; a
+    /// build ahead of its view is refused on Profile 1, where the block is
+    /// sealed with the leader's key before its view could be checked.
+    ///
+    /// [`ConsensusEngine::may_propose`]: n42_consensus::ConsensusEngine::may_propose
+    pub(super) fn refuse_leader_build(&mut self, view: u64, ahead: bool) -> bool {
+        if ahead {
+            if self.profile1.is_none() {
+                return false;
+            }
+            metrics::counter!("n42_leader_build_refused_total", "reason" => "profile1_ahead")
+                .increment(1);
+            warn!(target: "n42::cl::exec_bridge", view,
+                "not building ahead of the view on Profile 1: the block would be sealed before its view");
+            return true;
+        }
+        let refusal = match self.engine.may_propose(view) {
+            Ok(()) => match self.engine.sealed_in(view) {
+                // One seal per view: a block was sealed here already and
+                // its emit ended; a rebuild could only be sealed as a
+                // second block.
+                Some(block) => n42_consensus::ProposeRefusal::AlreadySealed { block },
+                None => return false,
+            },
+            Err(refusal) => refusal,
+        };
+        metrics::counter!("n42_leader_build_refused_total", "reason" => refusal.kind()).increment(1);
+        warn!(target: "n42::cl::exec_bridge", view, %refusal, kind = refusal.kind(),
+            "not building: the engine may not propose in this view");
+        self.next_build_at = None;
+        self.next_slot_timestamp = None;
+        self.clear_leader_build_wait();
+        true
+    }
+
+    /// Reserves `view` for this leader's proposal durably before its build
+    /// starts ([`n42_consensus::ConsensusEngine::reserve_proposal`]).
+    /// Returns whether the build may start.
+    pub(super) fn reserve_leader_view(&mut self, view: u64) -> bool {
+        match self.engine.reserve_proposal(view) {
+            Ok(Ok(())) => true,
+            Ok(Err(refusal)) => {
+                metrics::counter!("n42_leader_build_refused_total", "reason" => refusal.kind())
+                    .increment(1);
+                warn!(target: "n42::cl::exec_bridge", view, %refusal,
+                    "not building: the view cannot be reserved for a proposal");
+                self.next_build_at = None;
+                self.next_slot_timestamp = None;
+                false
+            }
+            Err(error) => {
+                error!(target: "n42::cl::exec_bridge", view, %error,
+                    "not building: the proposal reservation is not durable");
+                self.schedule_build_retry();
+                false
+            }
         }
     }
 
@@ -824,6 +899,7 @@ impl ConsensusService {
         let profile1_seal_key = self.profile1.as_ref().and_then(|gate| gate.seal_key());
         let profile1 = self.profile1.is_some();
         let block_journal = self.block_journal.clone();
+        let publish_gate = self.publish_gate.clone();
 
         let handle = tokio::spawn(async move {
             let build_el = el.clone();
@@ -876,6 +952,7 @@ impl ConsensusService {
                         header_qc,
                         profile1.then_some(profile1_seal_key),
                         block_journal,
+                        publish_gate,
                     )
                     .await;
                 }
@@ -2047,13 +2124,78 @@ async fn profile1_parent_result(parent: B256) -> Option<n42_consensus::ExecutedF
     }
 }
 
-/// Leader pipelined import: broadcast block data, trigger consensus, then import eagerly.
+/// The view's seal permit held by this build task. [`Self::sealed`] reports
+/// the header sealed (the view's mark becomes final); dropped before that,
+/// the permit is released, so a retry in the view may be sealed. Only this
+/// task reports, once, for its own `(view, block)`.
+struct SealPermit {
+    block_ready_tx: mpsc::Sender<super::PayloadBuildReady>,
+    ready: super::PayloadBuildReady,
+}
+
+impl SealPermit {
+    /// The header is sealed: the report on drop is the confirmation.
+    fn sealed(mut self) {
+        self.ready.kind = super::ReadyKind::SealConfirmed;
+    }
+}
+
+impl Drop for SealPermit {
+    fn drop(&mut self) {
+        let mut ready = self.ready;
+        if ready.kind != super::ReadyKind::SealConfirmed {
+            ready.kind = super::ReadyKind::SealAborted;
+        }
+        report_seal(&self.block_ready_tx, ready);
+    }
+}
+
+fn report_seal(tx: &mpsc::Sender<super::PayloadBuildReady>, ready: super::PayloadBuildReady) {
+    if let Err(mpsc::error::TrySendError::Full(ready)) = tx.try_send(ready) {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(ready).await;
+        });
+    }
+}
+
+/// A header this leader sealed and has not been permitted to publish. It is
+/// withheld from every serving interface; dropped unreleased (the emit
+/// ended without the permit), it is forgotten.
+struct WithheldSeal(B256);
+
+impl WithheldSeal {
+    fn release(self) {
+        n42_consensus::release_gov5_native_header(&self.0);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for WithheldSeal {
+    fn drop(&mut self) {
+        n42_consensus::forget_withheld_gov5_native_header(&self.0);
+    }
+}
+
+/// The leader block's Gov5 copy, sent only after the publish permit.
+enum Gov5Copy {
+    None,
+    Encoded(Vec<u8>),
+    Late(tokio::task::JoinHandle<(Result<Vec<u8>, n42_network::Gov5BlockError>, u64)>),
+}
+
+/// Leader pipelined import: seal, ask consensus to propose, publish, then import eagerly.
 ///
 /// The leader already executed all transactions during payload building.  Instead of calling
 /// `new_payload` synchronously (which would double EVM time on the critical path), we:
-///   1. Broadcast block data + blob sidecars to followers
-///   2. Send BlockReady to trigger consensus voting immediately
-///   3. Call `new_payload` + `fcu` eagerly while consensus is running in parallel
+///   0. On Profile 1, ask for the seal permit before the header is signed
+///   1. Send BlockReady and wait for the publish permit: the engine signed
+///      the Proposal for exactly this block (nothing leaves the node, and
+///      nothing reports the block imported, before; on H2 the block was
+///      validated into the local tree first, which is not canonical)
+///   2. Broadcast block data + blob sidecars (+ the Gov5 copy) to followers
+///   3. Call `new_payload` eagerly while consensus is running in parallel
+///      (off H2; on H2 report the earlier validation instead)
 ///
 /// If the eager import completes before `finalize_committed_block()` runs, that function
 /// will find the block already in reth (Case A) and trigger the next build immediately —
@@ -2066,7 +2208,7 @@ async fn profile1_parent_result(parent: B256) -> Option<n42_consensus::ExecutedF
     skip_all,
     fields(view = current_view, hash = tracing::field::Empty, block_number = tracing::field::Empty)
 )]
-async fn handle_built_payload(
+pub(super) async fn handle_built_payload(
     built: BuiltBlock,
     el: Arc<dyn ExecutionLayer>,
     network: Arc<dyn ConsensusNetwork>,
@@ -2086,6 +2228,7 @@ async fn handle_built_payload(
     // `Some` on a Profile-1 chain: the key the block is sealed with (B2).
     profile1_seal: Option<Option<Arc<n42_primitives::BlsSecretKey>>>,
     block_journal: Option<Arc<crate::block_journal::BlockJournal>>,
+    publish_gate: Arc<super::publish_gate::PublishGate>,
 ) {
     let BuiltBlock {
         mut hash,
@@ -2097,6 +2240,7 @@ async fn handle_built_payload(
     } = built;
     let original_hash = hash;
     let emit_started = Instant::now();
+    let mut withheld_seal: Option<WithheldSeal> = None;
     if h2_v4_participant {
         let (gov5_state_root, gov5_receipts_root) = match exec_output_cache
             .as_ref()
@@ -2127,6 +2271,35 @@ async fn handle_built_payload(
                 error!(target: "n42::profile1", %original_hash, "refusing to propose: this node holds no sealing key");
                 return;
             };
+            // Seal permit: re-checked after the build, before the header is
+            // signed. The engine must still be able to propose in the view,
+            // and the view must be reserved durably.
+            let seal_check = super::PayloadBuildReady {
+                context: build_context,
+                block_hash: original_hash,
+                kind: super::ReadyKind::SealCheck,
+            };
+            if !super::publish_gate::ask(
+                &publish_gate,
+                &block_ready_tx,
+                seal_check,
+                super::publish_gate::PERMIT_WAIT,
+            )
+            .await
+            {
+                warn!(target: "n42::profile1", %original_hash, view = current_view,
+                    "not sealing: the engine may no longer propose in this view");
+                if let Some(ref cache) = exec_output_cache {
+                    cache.evict(original_hash);
+                }
+                return;
+            }
+            // This task holds the view's seal permit until it seals (the
+            // mark becomes final) or ends without sealing (released).
+            let seal_permit = SealPermit {
+                block_ready_tx: block_ready_tx.clone(),
+                ready: seal_check,
+            };
             let parent = execution_data.parent_hash();
             let Some(carried) = profile1_parent_result(parent).await else {
                 // Never guess or zero-fill: the build is dropped and the
@@ -2148,7 +2321,10 @@ async fn handle_built_payload(
                 B256::ZERO,
                 &seal_key,
             ) {
-                Ok(sealed) => sealed,
+                Ok(sealed) => {
+                    seal_permit.sealed();
+                    sealed
+                }
                 Err(error) => {
                     error!(target: "n42::profile1", %original_hash, %error, "refusing to propose a payload that cannot be sealed as a Profile-1 block");
                     return;
@@ -2159,6 +2335,9 @@ async fn handle_built_payload(
                 &sealed.payload,
             );
             hash = sealed.payload.block_hash();
+            // The sealed header is withheld from every serving interface
+            // until the publish permit; on any other exit it is dropped.
+            withheld_seal = Some(WithheldSeal(hash));
             if let Err(error) = n42_consensus::remember_executed_fields(hash, own) {
                 error!(target: "n42::profile1", %hash, %error, "refusing to propose: the block's own execution result cannot be filed");
                 return;
@@ -2232,11 +2411,11 @@ async fn handle_built_payload(
     if bad_blocks.should_skip(hash, "leader_built_payload") {
         return;
     }
-    // H2 participants release the proposal only after new_payload(Valid) of
-    // the normalized block. Start that validation now and let it run while
-    // the payload is serialized and sent: followers validate independently
-    // before voting, so sending first does not let an invalid block gather
-    // votes, and it overlaps ~0.5 s of leader validation with the transfer.
+    // H2 participants ask for the proposal only after new_payload(Valid) of
+    // the normalized block. Start that local validation now and let it run
+    // while the payload is serialized and the Gov5 copy encoded. The insert
+    // into the local tree is not canonical (no forkchoice update), and
+    // nothing about the block is reported or sent before the publish permit.
     let leader_validation = h2_v4_participant.then(|| {
         let el = el.clone();
         let copy_started = Instant::now();
@@ -2244,26 +2423,9 @@ async fn handle_built_payload(
         metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "validation_copy")
             .record(copy_started.elapsed().as_secs_f64() * 1000.0);
         let import_start = std::time::Instant::now();
-        let validated_tx = build_on_seal_enabled().then(|| block_ready_tx.clone());
         let task = tokio::spawn(async move {
-            let outcome = el
-                .new_payload_for(ExecutionPath::LIVE_SEQUENTIAL, data)
-                .await;
-            // The block is in the local tree now: a child can be built on it
-            // while the Gov5 copy is still being encoded and sent.
-            if let Some(validated_tx) = validated_tx
-                && let Ok(status) = &outcome
-                && payload_was_fully_validated(&status.status)
-            {
-                let _ = validated_tx
-                    .send(super::PayloadBuildReady {
-                        context: build_context,
-                        block_hash: hash,
-                        kind: super::ReadyKind::OwnBlockValidated,
-                    })
-                    .await;
-            }
-            outcome
+            el.new_payload_for(ExecutionPath::LIVE_SEQUENTIAL, data)
+                .await
         });
         (import_start, task)
     });
@@ -2271,22 +2433,8 @@ async fn handle_built_payload(
         metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "to_validation_spawn")
             .record(emit_started.elapsed().as_secs_f64() * 1000.0);
     }
-    // The block's insert publishes its output for a child built on it now.
-    if leader_validation.is_some()
-        && build_on_output_enabled()
-        && block_ready_tx
-            .send(super::PayloadBuildReady {
-                context: build_context,
-                block_hash: hash,
-                kind: super::ReadyKind::OwnBlockSealed,
-            })
-            .await
-            .is_err()
-    {
-        debug!(target: "n42::cl::exec_bridge", %hash, "block_ready receiver dropped");
-    }
-    // The Gov5 copy is encoded beside serialization and the native send; it
-    // is still pushed, and the proposal still released, only after both.
+    // The Gov5 copy is encoded beside serialization and validation; it is
+    // pushed only after the publish permit, like every other copy.
     let gov5_encode = h2_v4_participant.then(|| {
         let data = copy_payload(&mut execution_data);
         tokio::task::spawn_blocking(move || {
@@ -2428,86 +2576,36 @@ async fn handle_built_payload(
     if let Some(journal) = block_journal.as_ref() {
         journal.note_lineage(hash, execution_data.parent_hash(), block_number);
     }
-    // 1. Broadcast block data + blob sidecars to followers. Native peers start
-    //    validating now; the Gov5 copy below costs ~130 ms per full block and
-    //    used to run first.
-    broadcast_block_data(
-        network.clone(),
-        &leader_payload_tx,
-        hash,
-        current_view,
-        &payload_wire,
-        block_timestamp,
-        execution_output_bytes,
-        leader_ready_unix_ms,
-        native_header_rlp,
-        build_start,
-        // Only where a full copy of the block also travels (the Gov5 body):
-        // a follower missing a frame falls back to it.
-        h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled(),
-    )
-    .await;
-    broadcast_blob_sidecars(
-        network.as_ref(),
-        blob_tx_hashes,
-        hash,
-        current_view,
-        blob_store,
-    );
-    // The proposal is still released only after the Gov5 copy is out, unless
-    // N42_GOV5_COPY_LATE=1 (measurement route, default off): then the copy is
-    // pushed behind the proposal, and a failure to encode or push it is
-    // logged instead of withholding the proposal. Gov5 members receive the
-    // body after the proposal that names it.
-    let gov5_encode = if gov5_copy_late() {
-        if let Some(gov5_encode) = gov5_encode {
-            let network = network.clone();
-            tokio::spawn(async move {
-                match gov5_encode.await {
-                    Ok((Ok(gov5_rlp), gov5_encode_ms)) => {
-                        metrics::histogram!("n42_gov5_block_encode_ms")
-                            .record(gov5_encode_ms as f64);
-                        info!(target: "n42::cl::exec_bridge", %hash, tx_count, gov5_encode_ms,
-                            gov5_bytes = gov5_rlp.len(), late = true,
-                            "N42_LEADER_GOV5_ENCODE: native block encoded");
-                        if let Err(error) = network.broadcast_gov5_block_reliable(gov5_rlp).await {
-                            error!(target: "n42::interop::h2v4", %hash, %error, "late gov5 block broadcast failed");
-                        }
-                    }
-                    Ok((Err(error), _)) => {
-                        error!(target: "n42::interop::h2v4", %hash, %error, "late gov5 block encoding failed");
-                    }
-                    Err(join_error) => {
-                        error!(target: "n42::interop::h2v4", %hash, %join_error, "late Gov5 block encoding task failed");
-                    }
+    // The Gov5 copy is encoded before the proposal is asked for: a block
+    // that cannot be encoded for Gov5 peers is not proposed. Off the default
+    // route (N42_GOV5_COPY_LATE=1) it is encoded and pushed behind the
+    // proposal instead.
+    let copy_late = gov5_copy_late();
+    let gov5_copy = match gov5_encode {
+        Some(gov5_encode) if !copy_late => {
+            let (gov5_rlp, gov5_encode_ms) = match gov5_encode.await {
+                Ok((Ok(encoded), encode_ms)) => (encoded, encode_ms),
+                Ok((Err(error), _)) => {
+                    error!(target: "n42::interop::h2v4", %hash, %error, "refusing to propose a payload that cannot be encoded for gov5 peers");
+                    return;
                 }
-            });
+                Err(join_error) => {
+                    error!(target: "n42::interop::h2v4", %hash, %join_error, "Gov5 block encoding task failed");
+                    return;
+                }
+            };
+            metrics::histogram!("n42_gov5_block_encode_ms").record(gov5_encode_ms as f64);
+            info!(target: "n42::cl::exec_bridge", %hash, tx_count, gov5_encode_ms,
+                gov5_bytes = gov5_rlp.len(), "N42_LEADER_GOV5_ENCODE: native block encoded");
+            Gov5Copy::Encoded(gov5_rlp)
         }
-        None
-    } else {
-        gov5_encode
+        Some(gov5_encode) => Gov5Copy::Late(gov5_encode),
+        None => Gov5Copy::None,
     };
-    if let Some(gov5_encode) = gov5_encode {
-        let (gov5_rlp, gov5_encode_ms) = match gov5_encode.await {
-            Ok((Ok(encoded), encode_ms)) => (encoded, encode_ms),
-            Ok((Err(error), _)) => {
-                error!(target: "n42::interop::h2v4", %hash, %error, "refusing to propose a payload that cannot be encoded for gov5 peers");
-                return;
-            }
-            Err(join_error) => {
-                error!(target: "n42::interop::h2v4", %hash, %join_error, "Gov5 block encoding task failed");
-                return;
-            }
-        };
-        metrics::histogram!("n42_gov5_block_encode_ms").record(gov5_encode_ms as f64);
-        info!(target: "n42::cl::exec_bridge", %hash, tx_count, gov5_encode_ms,
-            gov5_bytes = gov5_rlp.len(), "N42_LEADER_GOV5_ENCODE: native block encoded");
-        if let Err(error) = network.broadcast_gov5_block_reliable(gov5_rlp).await {
-            error!(target: "n42::interop::h2v4", %hash, %error, "refusing to propose after gov5 block broadcast failed");
-            return;
-        }
-    }
 
+    // H2 participants ask for the proposal only after new_payload(Valid)
+    // of the normalized block. The insert does not make it canonical.
+    let mut h2_validated = false;
     if let Some((import_start, task)) = leader_validation {
         let outcome = match task.await {
             Ok(outcome) => outcome,
@@ -2518,7 +2616,6 @@ async fn handle_built_payload(
         };
         match outcome {
             Ok(status) if payload_was_fully_validated(&status.status) => {
-                block_guard.mark_valid(hash);
                 info!(
                     target: "n42::interop::h2v4",
                     %hash,
@@ -2526,22 +2623,7 @@ async fn handle_built_payload(
                     elapsed_ms = import_start.elapsed().as_millis() as u64,
                     "validated normalized Gov5 leader payload before proposal release"
                 );
-                if eager_import_done_tx
-                    // The staking scan of the serialized payload is not
-                    // wired here; stay conservative and force the scan.
-                    .send((
-                        hash,
-                        block_timestamp,
-                        actual_parent,
-                        block_number,
-                        true,
-                        None,
-                    ))
-                    .await
-                    .is_err()
-                {
-                    debug!(target: "n42::cl::exec_bridge", %hash, "leader eager import completion receiver dropped");
-                }
+                h2_validated = true;
             }
             Ok(status) => {
                 if let Some(ref cache) = exec_output_cache {
@@ -2573,17 +2655,129 @@ async fn handle_built_payload(
         }
     }
 
-    // 2. Trigger consensus voting immediately (non-blocking channel send)
-    if block_ready_tx
-        .send(super::PayloadBuildReady {
-            context: build_context,
-            block_hash: hash,
-            kind: super::ReadyKind::Payload,
-        })
-        .await
-        .is_err()
-    {
-        debug!(target: "n42::cl::exec_bridge", %hash, "block_ready receiver dropped");
+    // 1. Publish permit: the engine signs the Proposal for exactly this
+    //    block first (its view reserved durably before the build). If it
+    //    refuses, no copy of the sealed block leaves the node and nothing
+    //    reports it imported (on H2 it sits in the local tree, never made
+    //    canonical): a sealed block never travels without the proposal, so
+    //    this leader never publishes two blocks for one view.
+    let proposal_ready = super::PayloadBuildReady {
+        context: build_context,
+        block_hash: hash,
+        kind: super::ReadyKind::Payload,
+    };
+    let permit_started = Instant::now();
+    let permitted = super::publish_gate::ask(
+        &publish_gate,
+        &block_ready_tx,
+        proposal_ready,
+        super::publish_gate::PERMIT_WAIT,
+    )
+    .await;
+    metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "publish_permit")
+        .record(permit_started.elapsed().as_secs_f64() * 1000.0);
+    metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "to_publish")
+        .record(emit_started.elapsed().as_secs_f64() * 1000.0);
+    if !permitted {
+        warn!(target: "n42::cl::exec_bridge", %hash, view = current_view,
+            "not publishing the sealed block: the engine did not sign its proposal");
+        if let Some(ref cache) = exec_output_cache {
+            cache.evict(hash);
+        }
+        return;
+    }
+    if let Some(seal) = withheld_seal.take() {
+        seal.release();
+    }
+    // The leader's own records of the block follow the permit too: the
+    // local insert is reported (eager import completion, which files the
+    // block's number and timestamp and tells the engine it is imported),
+    // and a child may be built on it.
+    if h2_validated {
+        block_guard.mark_valid(hash);
+        if eager_import_done_tx
+            // The staking scan of the serialized payload is not
+            // wired here; stay conservative and force the scan.
+            .send((hash, block_timestamp, actual_parent, block_number, true, None))
+            .await
+            .is_err()
+        {
+            debug!(target: "n42::cl::exec_bridge", %hash, "leader eager import completion receiver dropped");
+        }
+        for (enabled, kind) in [
+            (build_on_output_enabled(), super::ReadyKind::OwnBlockSealed),
+            (build_on_seal_enabled(), super::ReadyKind::OwnBlockValidated),
+        ] {
+            if enabled
+                && block_ready_tx
+                    .send(super::PayloadBuildReady {
+                        context: build_context,
+                        block_hash: hash,
+                        kind,
+                    })
+                    .await
+                    .is_err()
+            {
+                debug!(target: "n42::cl::exec_bridge", %hash, "block_ready receiver dropped");
+            }
+        }
+    }
+
+    // 2. Broadcast block data + blob sidecars to followers.
+    broadcast_block_data(
+        network.clone(),
+        &leader_payload_tx,
+        hash,
+        current_view,
+        &payload_wire,
+        block_timestamp,
+        execution_output_bytes,
+        leader_ready_unix_ms,
+        native_header_rlp,
+        build_start,
+        // Only where a full copy of the block also travels (the Gov5 body):
+        // a follower missing a frame falls back to it.
+        h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled(),
+    )
+    .await;
+    broadcast_blob_sidecars(
+        network.as_ref(),
+        blob_tx_hashes,
+        hash,
+        current_view,
+        blob_store,
+    );
+    match gov5_copy {
+        Gov5Copy::Encoded(gov5_rlp) => {
+            if let Err(error) = network.broadcast_gov5_block_reliable(gov5_rlp).await {
+                error!(target: "n42::interop::h2v4", %hash, %error, "gov5 block broadcast failed");
+                return;
+            }
+        }
+        Gov5Copy::Late(gov5_encode) => {
+            let network = network.clone();
+            tokio::spawn(async move {
+                match gov5_encode.await {
+                    Ok((Ok(gov5_rlp), gov5_encode_ms)) => {
+                        metrics::histogram!("n42_gov5_block_encode_ms")
+                            .record(gov5_encode_ms as f64);
+                        info!(target: "n42::cl::exec_bridge", %hash, tx_count, gov5_encode_ms,
+                            gov5_bytes = gov5_rlp.len(), late = true,
+                            "N42_LEADER_GOV5_ENCODE: native block encoded");
+                        if let Err(error) = network.broadcast_gov5_block_reliable(gov5_rlp).await {
+                            error!(target: "n42::interop::h2v4", %hash, %error, "late gov5 block broadcast failed");
+                        }
+                    }
+                    Ok((Err(error), _)) => {
+                        error!(target: "n42::interop::h2v4", %hash, %error, "late gov5 block encoding failed");
+                    }
+                    Err(join_error) => {
+                        error!(target: "n42::interop::h2v4", %hash, %join_error, "late Gov5 block encoding task failed");
+                    }
+                }
+            });
+        }
+        Gov5Copy::None => {}
     }
 
     // 3. Eager import: run new_payload + fcu while consensus votes in parallel.

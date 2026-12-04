@@ -3,6 +3,7 @@ pub(crate) mod bad_block_cache;
 mod consensus_loop;
 mod execution_bridge;
 mod journal_replay;
+mod publish_gate;
 pub mod frame_ref;
 pub use execution_bridge::{compact_block_enabled, shared_execution_enabled};
 mod range_import;
@@ -574,8 +575,19 @@ pub(super) struct PayloadBuildReady {
 /// What a [`PayloadBuildReady`] reports about its block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadyKind {
-    /// The block may be proposed.
+    /// The block may be proposed. Its build task waits for the publish
+    /// permit: the engine signed the Proposal for exactly this block.
     Payload,
+    /// Not a proposal release: the build task asks, before it seals the
+    /// Profile-1 header, whether the engine may still propose in the view
+    /// and the view is reserved durably (seal permit).
+    SealCheck,
+    /// Not a proposal release: the holder of the seal permit for the block
+    /// sealed its header; the view's seal mark is final.
+    SealConfirmed,
+    /// Not a proposal release: the holder of the seal permit for the block
+    /// ended without sealing; the view's seal mark is released.
+    SealAborted,
     /// Not a proposal release: the leader's own block is sealed and its
     /// output published, so a child can be built on that output
     /// (`N42_BUILD_ON_OUTPUT`).
@@ -655,7 +667,10 @@ pub(super) fn ahead_step(
         parent_hash: ready.block_hash,
     };
     match ready.kind {
-        ReadyKind::Payload => AheadStep::Skip,
+        ReadyKind::Payload
+        | ReadyKind::SealCheck
+        | ReadyKind::SealConfirmed
+        | ReadyKind::SealAborted => AheadStep::Skip,
         ReadyKind::OwnBlockSealed if output_enabled && !child_covered => {
             AheadStep::BuildOnOutput(child)
         }
@@ -1421,6 +1436,9 @@ pub struct ConsensusService {
     prev_randao_cache: B256,
     block_ready_tx: mpsc::Sender<PayloadBuildReady>,
     block_ready_rx: mpsc::Receiver<PayloadBuildReady>,
+    /// Seal and publish permits of the leader's build tasks: a sealed block
+    /// leaves the node only after the engine signed its Proposal.
+    publish_gate: Arc<publish_gate::PublishGate>,
     fee_recipient: Address,
     slot_time: Duration,
     next_build_at: Option<Instant>,
@@ -3331,7 +3349,72 @@ impl ConsensusService {
     /// Accepts a resolved payload only under the LockedQC parent/view captured
     /// when its build began. A view change must never wrap an old child of B in
     /// a new Proposal justified by LockedQC(A).
+    ///
+    /// Returns whether the engine signed the Proposal for this block; the
+    /// build task's publish permit carries the same answer. A payload held
+    /// for a later view gets its answer when the view starts.
     fn handle_payload_build_ready(&mut self, ready: PayloadBuildReady) -> bool {
+        let Some(accepted) = self.propose_built_payload(ready) else {
+            return false;
+        };
+        self.publish_gate.decide(ready.block_hash, accepted);
+        if !accepted {
+            counter!("n42_leader_block_publish_refused_total").increment(1);
+            warn!(target: "n42::cl::orchestrator", hash = %ready.block_hash,
+                view = ready.context.view,
+                "the engine did not sign a Proposal for this block; it is not published");
+        }
+        accepted
+    }
+
+    /// Seal permit: the build task of `ready` may seal its Profile-1 header
+    /// only while it is the current view's build on the LockedQC parent, the
+    /// view change is persisted, and the engine grants the seal: it may
+    /// still propose in the view (the `BlockReady` rules), the view is
+    /// reserved durably, and no other block was sealed in the view by this
+    /// process ([`ConsensusEngine::grant_seal`]).
+    fn handle_seal_check(&mut self, ready: PayloadBuildReady) -> bool {
+        let view = ready.context.view;
+        let refusal = if self.required_payload_build_context() != Some(ready.context) {
+            Some("not the current view's build on the LockedQC parent".to_string())
+        } else if self.refuse_unpersisted_production(view) {
+            Some("the view change is not persisted (AM38/E15)".to_string())
+        } else if let Err(refusal) = self.engine.grant_seal(view, ready.block_hash) {
+            Some(refusal.to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = refusal.as_ref() {
+            counter!("n42_leader_seal_refused_total").increment(1);
+            warn!(target: "n42::cl::orchestrator", view, original_hash = %ready.block_hash,
+                %reason, "not sealing the built block");
+        }
+        let granted = refusal.is_none();
+        if !self.publish_gate.decide(ready.block_hash, granted) && granted {
+            // The task stopped waiting: nobody holds the permit.
+            self.engine.abort_seal(view, ready.block_hash);
+            return false;
+        }
+        granted
+    }
+
+    /// The seal permit holder's report: sealed (the view's mark is final)
+    /// or ended without a seal (the mark is released, so a retry in the view
+    /// once the parent is executed may seal). Only the holder sends it, once.
+    fn handle_seal_report(&mut self, ready: PayloadBuildReady) {
+        let view = ready.context.view;
+        if ready.kind == ReadyKind::SealConfirmed {
+            self.engine.confirm_seal(view, ready.block_hash);
+        } else if self.engine.abort_seal(view, ready.block_hash) {
+            counter!("n42_leader_seal_released_total").increment(1);
+            debug!(target: "n42::cl::orchestrator", view, original_hash = %ready.block_hash,
+                "seal permit released unused; the view may seal a retry");
+        }
+    }
+
+    /// [`Self::handle_payload_build_ready`] without the permit: `None` when
+    /// the payload is held for a later view, else whether it was proposed.
+    fn propose_built_payload(&mut self, ready: PayloadBuildReady) -> Option<bool> {
         if let Some(build) = self.ahead.output_build_mut(ready.context) {
             build.produced = true;
         }
@@ -3353,8 +3436,18 @@ impl ConsensusService {
         {
             debug!(target: "n42::cl::orchestrator", built_view = ready.context.view,
                 block_hash = %ready.block_hash, "holding a payload built ahead of its view");
+            let replaced: Vec<B256> = self
+                .ahead
+                .ready
+                .iter()
+                .filter(|held| {
+                    held.context.view == ready.context.view && held.block_hash != ready.block_hash
+                })
+                .map(|held| held.block_hash)
+                .collect();
+            self.refuse_held_payloads(replaced);
             self.ahead.hold_payload(ready);
-            return false;
+            return None;
         }
 
         if current_context != Some(ready.context) {
@@ -3379,7 +3472,7 @@ impl ConsensusService {
             if self.building_on_parent.is_none() {
                 self.schedule_build_retry();
             }
-            return false;
+            return Some(false);
         }
 
         // AM38 item 9 / E15: the last gate before sealing the payload into a
@@ -3389,7 +3482,7 @@ impl ConsensusService {
             if owns_guard {
                 self.build_triggered_at = None;
             }
-            return false;
+            return Some(false);
         }
 
         let now = Instant::now();
@@ -3412,10 +3505,20 @@ impl ConsensusService {
                 None,
             ))
         {
+            // A Proposal may have been signed and emitted before the error
+            // (e.g. in the prepare-QC step): the permit follows what the
+            // engine signed, so that proposal does not go out bodiless.
             error!(target: "n42::cl::orchestrator", %error, "error processing BlockReady event");
-            return false;
         }
-        true
+        Some(self.engine.proposed_block(ready.context.view) == Some(ready.block_hash))
+    }
+
+    /// Refuses the publish permit of held payloads that will not be
+    /// proposed, so their build tasks stop waiting at once.
+    pub(super) fn refuse_held_payloads(&self, blocks: impl IntoIterator<Item = B256>) {
+        for block in blocks {
+            self.publish_gate.decide(block, false);
+        }
     }
 
     /// Starts the build of the next view's block on an own block the
@@ -3514,7 +3617,13 @@ impl ConsensusService {
     /// Forgets an own block that will not be proposed and every block
     /// built ahead on it.
     fn drop_ahead_block(&mut self, block: B256) {
+        let held_before: Vec<B256> = self.ahead.ready.iter().map(|held| held.block_hash).collect();
         let dropped = self.ahead.drop_block(block);
+        let gone: Vec<B256> = held_before
+            .into_iter()
+            .filter(|hash| !self.ahead.ready.iter().any(|held| held.block_hash == *hash))
+            .collect();
+        self.refuse_held_payloads(gone);
         if dropped > 0 {
             counter!("n42_build_ahead_discarded_total").increment(dropped as u64);
             debug!(target: "n42::cl::orchestrator", %block, dropped,
@@ -3532,6 +3641,8 @@ impl ConsensusService {
             .ahead
             .take_release(new_view, self.required_payload_build_context());
         for ready in release.discarded {
+            // Its build task waits for a publish permit: none comes.
+            self.publish_gate.decide(ready.block_hash, false);
             counter!("n42_build_ahead_discarded_total").increment(1);
             debug!(target: "n42::cl::orchestrator", new_view, built_view = ready.context.view,
                 block_hash = %ready.block_hash, "payload built ahead no longer fits the view");
@@ -3917,6 +4028,7 @@ impl ConsensusService {
             prev_randao_cache: B256::ZERO,
             block_ready_tx,
             block_ready_rx,
+            publish_gate: Arc::default(),
             fee_recipient: Address::ZERO,
             slot_time: Duration::ZERO,
             next_build_at: None,
@@ -4217,6 +4329,7 @@ impl ConsensusService {
             prev_randao_cache: B256::ZERO,
             block_ready_tx,
             block_ready_rx,
+            publish_gate: Arc::default(),
             fee_recipient,
             slot_time,
             next_build_at: None,
@@ -5217,6 +5330,13 @@ impl ConsensusService {
                     if let Some(ready) = payload_ready {
                         if ready.kind == ReadyKind::Payload {
                             self.handle_payload_build_ready(ready);
+                        } else if ready.kind == ReadyKind::SealCheck {
+                            self.handle_seal_check(ready);
+                        } else if matches!(
+                            ready.kind,
+                            ReadyKind::SealConfirmed | ReadyKind::SealAborted
+                        ) {
+                            self.handle_seal_report(ready);
                         } else {
                             self.build_ahead_on(ready).await;
                         }
@@ -6321,6 +6441,8 @@ mod tests {
         range_requests: Arc<Mutex<Vec<(n42_network::PeerId, u64, u64)>>>,
         forwarded_tx_batches: Arc<Mutex<Vec<MockTxForward>>>,
         gov5_tx_publishes: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
+        /// Every copy of a block body that left the node, by path.
+        block_publishes: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl MockConsensusNetwork {
@@ -6937,6 +7059,7 @@ mod tests {
         }
 
         fn broadcast_blob_sidecar(&self, _data: Vec<u8>) -> Result<(), n42_network::NetworkError> {
+            self.block_publishes.lock().expect("mock publishes lock").push("blob_sidecar");
             Ok(())
         }
 
@@ -6944,6 +7067,7 @@ mod tests {
             &self,
             _data: Vec<u8>,
         ) -> Result<(), n42_network::NetworkError> {
+            self.block_publishes.lock().expect("mock publishes lock").push("block_data");
             Ok(())
         }
 
@@ -6951,6 +7075,7 @@ mod tests {
             &self,
             _rlp: Vec<u8>,
         ) -> Result<(), n42_network::NetworkError> {
+            self.block_publishes.lock().expect("mock publishes lock").push("gov5_block");
             Ok(())
         }
 
@@ -6959,6 +7084,7 @@ mod tests {
             _peer: n42_network::PeerId,
             _data: Arc<Vec<u8>>,
         ) -> Result<(), n42_network::NetworkError> {
+            self.block_publishes.lock().expect("mock publishes lock").push("block_direct");
             Ok(())
         }
 
@@ -13819,4 +13945,8 @@ mod tests {
     /// Adopting a verified QC advances the view (CP1 anchor at start, a
     /// fetched commit QC); a peer's Status head starts range catch-up.
     mod qc_adopt;
+
+    /// No build, seal or publication where the engine may not propose; the
+    /// view is reserved durably before the build.
+    mod p1_no_seal_before_propose;
 }

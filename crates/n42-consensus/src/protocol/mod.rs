@@ -4,6 +4,7 @@ pub mod failed_aggregate_cache;
 mod late_evidence;
 mod pacemaker;
 mod proposal;
+mod propose_gate;
 mod qc_adopt;
 #[cfg(test)]
 mod qc_jump_epochs_tests;
@@ -17,6 +18,7 @@ mod vote_floor;
 mod voting;
 
 pub use pacemaker::Pacemaker;
+pub use propose_gate::ProposeRefusal;
 pub use qc_adopt::QcAdoption;
 pub use quorum::{TimeoutCollector, VoteCollector};
 pub use rejoin::RejoinEntry;

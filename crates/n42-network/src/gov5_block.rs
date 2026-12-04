@@ -781,7 +781,9 @@ pub fn seal_built_payload_for_profile1(
     sealed
         .seal(key)
         .map_err(|error| invalid(error.to_string()))?;
-    let hash = remember_gov5_native_header(&sealed.encode());
+    // Withheld until the engine signs the proposal: the seal does not make
+    // the header servable.
+    let hash = n42_consensus::remember_withheld_gov5_native_header(&sealed.encode());
     // The payload carries no ommers hash, difficulty, withdrawals root,
     // slot or registry root; what changed in it is the carried fields, the
     // extra data and the hash.
