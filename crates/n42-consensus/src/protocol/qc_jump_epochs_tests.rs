@@ -426,3 +426,151 @@ fn a_far_decide_with_a_full_channel_moves_nothing_and_the_retry_commits() {
         }
     )));
 }
+
+/// Records the journal calls in order (view entry and vote-log watermarks).
+#[derive(Debug, Default)]
+struct Journal(std::sync::Mutex<Vec<String>>);
+
+impl Journal {
+    fn calls(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl crate::VoteLogWriter for Journal {
+    fn record_vote(&self, view: u64) -> crate::error::ConsensusResult<()> {
+        self.0.lock().unwrap().push(format!("vote:{view}"));
+        Ok(())
+    }
+    fn record_commit_vote(&self, view: u64) -> crate::error::ConsensusResult<()> {
+        self.0.lock().unwrap().push(format!("commit:{view}"));
+        Ok(())
+    }
+    fn record_timeout(&self, view: u64) -> crate::error::ConsensusResult<()> {
+        self.0.lock().unwrap().push(format!("timeout:{view}"));
+        Ok(())
+    }
+    fn record_vote_floor(&self, view: u64) -> crate::error::ConsensusResult<()> {
+        self.0.lock().unwrap().push(format!("floor:{view}"));
+        Ok(())
+    }
+    fn record_view_entry(
+        &self,
+        cert: &super::view_entry::EntryCertificate,
+    ) -> crate::error::ConsensusResult<()> {
+        use super::view_entry::EntryCertificate;
+        let entry = match cert {
+            EntryCertificate::Qc(qc) => format!("entry:qc:{}", qc.view),
+            EntryCertificate::Tc(tc) => format!("entry:tc:{}", tc.view),
+            EntryCertificate::Jc(_) => "entry:jc".to_string(),
+        };
+        self.0.lock().unwrap().push(entry);
+        Ok(())
+    }
+}
+
+fn journalled(engine: &mut ConsensusEngine) -> std::sync::Arc<Journal> {
+    let journal = std::sync::Arc::new(Journal::default());
+    engine.set_vote_log(journal.clone());
+    journal
+}
+
+/// Write order on the message QC jump: the jump itself signs and writes
+/// nothing; the first signature in the new view (the vote on the leader's
+/// proposal) is preceded by the durable view entry the jump earned (the
+/// QC at 14,701,376, which enters 14,701,377).
+#[test]
+fn the_message_qc_jump_journals_its_entry_before_the_first_vote() {
+    let leader = engine_at_view_8(0, CHANNEL)
+        .0
+        .leader_index_of_view(TARGET_VIEW);
+    let (mut engine, sks, vs, _rx) = engine_at_view_8((leader + 1) % 4, CHANNEL);
+    let journal = journalled(&mut engine);
+    let proposal = far_proposal(&engine, &sks, &vs);
+    deliver(&mut engine, &proposal).unwrap();
+    assert_eq!(
+        journal.calls(),
+        [format!("entry:qc:{QC_VIEW}"), format!("vote:{TARGET_VIEW}")]
+    );
+}
+
+/// Write order on the adoption path (`adopt_verified_qc`: range catch-up's
+/// fetched QC and the CP1 anchor seeding): nothing at the jump, the entry
+/// before the first Timeout in the new view.
+#[test]
+fn an_adopted_far_qc_journals_its_entry_before_the_first_timeout() {
+    let (mut engine, sks, vs, _rx) = engine_at_view_8(1, CHANNEL);
+    let journal = journalled(&mut engine);
+    let qc = commit_qc(QC_VIEW, B256::repeat_byte(0x7A), &sks, &vs);
+    assert_eq!(engine.adopt_verified_qc(&qc).unwrap(), QcAdoption::Jumped);
+    assert!(journal.calls().is_empty(), "the jump signs nothing");
+    engine.on_timeout().unwrap();
+    assert_eq!(
+        journal.calls(),
+        [
+            format!("entry:qc:{QC_VIEW}"),
+            format!("timeout:{TARGET_VIEW}")
+        ]
+    );
+}
+
+/// Write order on the TC advance: a TC for view 8 enters view 9; the TC is
+/// durable before NewView(9) (when this node leads 9) and before the
+/// first Timeout in 9.
+#[test]
+fn a_tc_advance_journals_the_tc_before_any_signature_in_the_new_view() {
+    for index in 0..4u32 {
+        let (mut engine, sks, _vs, mut rx) = engine_at_view_8(index, CHANNEL);
+        let journal = journalled(&mut engine);
+        for sender in (0..4u32).filter(|sender| *sender != index) {
+            let message = engine.signing_profile.timeout_message(START_VIEW);
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(
+                    n42_primitives::consensus::TimeoutMessage {
+                        view: START_VIEW,
+                        high_qc: QuorumCertificate::genesis(),
+                        sender,
+                        signature: engine.signing_profile.sign(&sks[sender as usize], &message),
+                    },
+                )))
+                .unwrap();
+        }
+        assert_eq!(engine.current_view(), START_VIEW + 1, "validator {index}");
+        let new_view_sent = drain(&mut rx).iter().any(|output| {
+            matches!(
+                output,
+                EngineOutput::BroadcastMessage(ConsensusMessage::NewView(_))
+            )
+        });
+        // The f+1 join may have signed Timeout(8) on the way (AM33(b));
+        // what follows it belongs to view 9.
+        let in_view_9 = || {
+            let calls = journal.calls();
+            let start = calls
+                .iter()
+                .rposition(|call| *call == format!("timeout:{START_VIEW}"))
+                .map_or(0, |i| i + 1);
+            calls[start..].to_vec()
+        };
+        let entry = format!("entry:tc:{START_VIEW}");
+        if new_view_sent {
+            assert_eq!(
+                in_view_9(),
+                std::slice::from_ref(&entry),
+                "validator {index}"
+            );
+        } else {
+            assert!(
+                in_view_9().is_empty(),
+                "validator {index}: {:?}",
+                in_view_9()
+            );
+        }
+        engine.on_timeout().unwrap();
+        assert_eq!(
+            in_view_9(),
+            [entry, format!("timeout:{}", START_VIEW + 1)],
+            "validator {index}"
+        );
+    }
+}
