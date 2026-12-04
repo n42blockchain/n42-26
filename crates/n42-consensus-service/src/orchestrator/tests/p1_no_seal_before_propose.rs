@@ -905,3 +905,74 @@ async fn h2_p1_a_late_parent_result_releases_the_seal_and_the_retry_seals_once()
     assert_eq!(orch.engine.sealed_in(2), Some(second));
     assert!(orch.engine.grant_seal(2, B256::repeat_byte(0xC3)).is_err());
 }
+
+/// The seal mark is confirmed the moment a header signature exists, before
+/// the sealed header is remembered anywhere: a signing call that fails
+/// right after the signature leaves no header behind it could not confirm.
+#[test]
+fn the_signature_is_reported_before_the_header_is_remembered() {
+    file_parent_result(PARENT);
+    let carried = n42_consensus::executed_fields(&PARENT).unwrap();
+    let execution = profile1_payload(PARENT, B256::repeat_byte(0xD1));
+    let key = test_key(ME);
+    let seal = |on_signed: &mut dyn FnMut()| {
+        n42_network::seal_built_payload_for_profile1_signed(
+            &execution,
+            2,
+            None,
+            &carried,
+            B256::ZERO,
+            &key,
+            on_signed,
+        )
+    };
+    let mut signed = 0;
+    let built = seal(&mut || signed += 1).expect("sealed");
+    assert_eq!(signed, 1, "reported once");
+    // The BLS seal is deterministic: the same inputs sign the same header.
+    let hash = built.header.hash();
+    n42_consensus::forget_withheld_gov5_native_header(&hash);
+    assert!(n42_consensus::gov5_native_header_rlp(&hash).is_none());
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        seal(&mut || panic!("fails right after the signature"))
+    }));
+    assert!(failed.is_err());
+    assert!(
+        n42_consensus::gov5_native_header_rlp(&hash).is_none(),
+        "the header was remembered before the signature was reported"
+    );
+}
+
+/// After a confirmed seal no permit is granted in the view again, for the
+/// same built block too: its retry would sign a header with the QC current
+/// then, a second header in the view.
+#[tokio::test]
+async fn h2_p1_a_confirmed_seal_is_never_granted_again_for_the_same_built_block() {
+    let el = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Invalid {
+            validation_error: "test".to_string(),
+        },
+        PayloadStatusEnum::Valid,
+    ));
+    let journal = Arc::new(SharedJournal {
+        calls: el.calls.clone(),
+    });
+    let (engine, output_rx) = engine_at(2, 1, journal);
+    let Leader {
+        mut orch, network, ..
+    } = leader(engine, output_rx);
+    orch.el = Some(el.clone());
+    orch.do_trigger_payload_build(None).await;
+    let block = B256::repeat_byte(0xD2);
+    let emitted = emit_with(&mut orch, &network, 2, block, h2_p1()).await;
+    assert_eq!(emitted.seals, vec![(block, true)], "sealed once");
+    assert_eq!(emitted.hash, None, "its emit ended before the proposal");
+    assert_eq!(orch.engine.sealed_in(2), Some(block));
+
+    // The same built block again (the same payload, a retry of its emit).
+    let emitted = emit_with(&mut orch, &network, 2, block, h2_p1()).await;
+    assert_eq!(emitted.seals, vec![(block, false)], "no second seal");
+    assert_eq!(emitted.hash, None);
+    assert!(emitted.published.is_empty());
+    assert!(proposals(&mut orch).is_empty());
+}

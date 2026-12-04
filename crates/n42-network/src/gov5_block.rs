@@ -727,6 +727,30 @@ pub fn seal_built_payload_for_profile1(
     mobile_registry_root: B256,
     key: &n42_primitives::BlsSecretKey,
 ) -> Result<Profile1BuiltBlock, Gov5BlockError> {
+    seal_built_payload_for_profile1_signed(
+        execution,
+        view,
+        header_qc,
+        carried,
+        mobile_registry_root,
+        key,
+        || {},
+    )
+}
+
+/// [`seal_built_payload_for_profile1`] that calls `on_signed` the moment the
+/// header's signature exists, before anything else (a panic, the header
+/// registry) can intervene: the leader's seal mark for the view becomes
+/// final there, not when this function returns.
+pub fn seal_built_payload_for_profile1_signed(
+    execution: &ExecutionData,
+    view: u64,
+    header_qc: Option<&Gov5HeaderQc>,
+    carried: &n42_consensus::ExecutedFields,
+    mobile_registry_root: B256,
+    key: &n42_primitives::BlsSecretKey,
+    on_signed: impl FnOnce(),
+) -> Result<Profile1BuiltBlock, Gov5BlockError> {
     let invalid = |reason: String| Gov5BlockError::HeaderProfile(format!("profile 1: {reason}"));
     let cancun = execution
         .sidecar
@@ -781,6 +805,7 @@ pub fn seal_built_payload_for_profile1(
     sealed
         .seal(key)
         .map_err(|error| invalid(error.to_string()))?;
+    on_signed();
     // Withheld until the engine signs the proposal: the seal does not make
     // the header servable.
     let hash = n42_consensus::remember_withheld_gov5_native_header(&sealed.encode());
