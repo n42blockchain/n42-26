@@ -1322,6 +1322,10 @@ pub struct ConsensusService {
     /// Range replies decoded off the loop (`spawn_blocking`), back in order
     /// of completion. Polled only while the client is active.
     range_decoded: range_sync::RangeDecodeLane,
+    /// The CP1 anchor Commit QC of a start without a consensus snapshot,
+    /// adopted through the engine's QC jump when the loop starts (after the
+    /// signing profile is configured).
+    cp1_anchor_qc: Option<QuorumCertificate>,
     /// Stage timings of the current range catch-up run (devlog-195).
     catchup_timings: range_import::CatchupTimings,
     /// Payloads prepared ahead of the engine in range catch-up; 0 imports
@@ -3881,6 +3885,7 @@ impl ConsensusService {
                 range_sync::range_anchor_mode(),
             ),
             range_decoded: range_sync::RangeDecodeLane::new(),
+            cp1_anchor_qc: None,
             catchup_timings: Default::default(),
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
@@ -4180,6 +4185,7 @@ impl ConsensusService {
                 range_sync::range_anchor_mode(),
             ),
             range_decoded: range_sync::RangeDecodeLane::new(),
+            cp1_anchor_qc: None,
             catchup_timings: Default::default(),
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
@@ -4318,6 +4324,14 @@ impl ConsensusService {
             DEFAULT_H2_V4_CATCHUP_BUFFER_BLOCKS,
             MAX_H2_V4_CATCHUP_BUFFER_BLOCKS,
         );
+        self
+    }
+
+    /// Cross-client rule: the CP1 anchor Commit QC of a start without a
+    /// consensus snapshot. [`Self::run`] hands it to the engine, which
+    /// verifies it and jumps to `qc.view + 1` before anything else runs.
+    pub fn with_cp1_anchor_qc(mut self, qc: QuorumCertificate) -> Self {
+        self.cp1_anchor_qc = Some(qc);
         self
     }
 
@@ -4903,6 +4917,7 @@ impl ConsensusService {
 
     /// Runs the orchestrator event loop. Never returns under normal operation.
     pub async fn run(mut self) {
+        self.adopt_cp1_anchor_qc();
         info!(
             target: "n42::cl::orchestrator",
             version = env!("CARGO_PKG_VERSION"),
@@ -13799,4 +13814,8 @@ mod tests {
 
     /// V14-1: the vote floor from signed view reports.
     mod v14_view_report;
+
+    /// Adopting a verified QC advances the view (CP1 anchor at start, a
+    /// fetched commit QC); a peer's Status head starts range catch-up.
+    mod qc_adopt;
 }

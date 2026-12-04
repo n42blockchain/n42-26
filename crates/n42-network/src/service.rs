@@ -5180,7 +5180,7 @@ impl NetworkService {
                         height: response.current_height,
                     });
                     metrics::counter!("n42_gov5_status_succeeded_total").increment(1);
-                    tracing::debug!(%peer, height = response.current_height, "validated gov5 status response");
+                    tracing::info!(%peer, height = response.current_height, "validated gov5 status response");
                 } else {
                     self.gov5_chain_authenticated_peers.remove(&peer);
                     metrics::counter!("n42_gov5_status_failed_total").increment(1);

@@ -293,6 +293,8 @@ pub struct VerifiedAnchor {
     pub ancestors: Vec<RawHeader>,
     /// The anchor QC's view.
     pub qc_view: u64,
+    /// The anchor Commit QC itself (verified above).
+    pub qc: H2QuorumCertificate,
     /// The block the anchor QC names, P+1 or later.
     pub qc_block: (u64, B256),
     /// The lowest header carried.
@@ -493,6 +495,7 @@ pub fn check_anchor(
         next,
         ancestors: headers,
         qc_view: qc.view,
+        qc,
         qc_block,
         lowest,
         q,
