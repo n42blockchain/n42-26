@@ -21,6 +21,7 @@ pub mod native_pool;
 pub mod native_rpc;
 pub use n42_consensus_service::net_port;
 mod node;
+pub mod p1_network;
 pub mod packet_builder;
 mod parallel_payload;
 pub mod payload;
@@ -48,7 +49,7 @@ pub use n42_consensus_service::validator_peers::{
 };
 pub use n42_consensus_service::{ConsensusService, epoch_schedule, orchestrator, persistence};
 
-pub use components::{N42ConsensusBuilder, N42ExecutorBuilder};
+pub use components::{N42ConsensusBuilder, N42ExecutorBuilder, profile1_header_gate};
 /// Backwards-compatible alias retained one release while the Caplin EL-seam
 /// refactor renames `ConsensusOrchestrator` → [`ConsensusService`] (stage 5).
 pub use n42_consensus_service::ConsensusService as ConsensusOrchestrator;

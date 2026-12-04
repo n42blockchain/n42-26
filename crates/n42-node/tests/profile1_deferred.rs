@@ -244,6 +244,11 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             Arc::new(
                 n42_consensus::N42Consensus::new(spec.clone())
                     .with_header_profile(N42HeaderProfile::Gov5H2)
+                    .with_profile1_header_gate(
+                        n42_node::profile1_header_gate(&spec.genesis)
+                            .expect("gate")
+                            .expect("a Profile-1 genesis"),
+                    )
                     .with_committee_pool(pool.clone()),
             ),
             evm.clone(),
@@ -641,6 +646,11 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             Arc::new(
                 n42_consensus::N42Consensus::new(spec.clone())
                     .with_header_profile(N42HeaderProfile::Gov5H2)
+                    .with_profile1_header_gate(
+                        n42_node::profile1_header_gate(&spec.genesis)
+                            .expect("gate")
+                            .expect("a Profile-1 genesis"),
+                    )
                     .with_committee_pool(pool.clone()),
             ),
             evm.clone(),

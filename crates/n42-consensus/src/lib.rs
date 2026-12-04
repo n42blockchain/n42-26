@@ -26,8 +26,8 @@ pub mod vote_rules;
 
 pub use adapter::{
     GOV5_HEADER_EXTRA_MAGIC, MAX_GOV5_HEADER_EXTRA_BYTES, MIN_GOV5_HEADER_EXTRA_BYTES,
-    N42Consensus, N42HeaderProfile, N42HeaderProfileError, ValidatorSetResolver,
-    validate_gov5_h2_header, validate_gov5_header_extra, validate_gov5_interop_header,
+    N42Consensus, N42HeaderProfile, N42HeaderProfileError, Profile1GateRefusal, Profile1HeaderCheck,
+    Profile1HeaderGateError, ValidatorSetResolver, validate_gov5_h2_header, validate_gov5_header_extra, validate_gov5_interop_header,
     validate_gov5_replay_v2_header,
 };
 pub use committee_pool::{
