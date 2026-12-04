@@ -196,36 +196,33 @@ impl ConsensusEngine {
     ///
     /// The grant marks `(view, block)` as held (in flight): exclusive, so no
     /// other request gets a permit while it is held. The holder then either
-    /// reports the header sealed ([`Self::confirm_seal`]: the mark is final
-    /// for the view, any other block in it is refused, so a rebuild after
-    /// the sealed block's emit failed is never sealed) or reports that it
-    /// ended without sealing ([`Self::abort_seal`]: the mark is released and
-    /// a later build in the view may be sealed). Asking again for a block
-    /// already sealed is allowed (identical content seals to the same hash).
+    /// reports the header signed ([`Self::confirm_seal`]: the mark is final
+    /// for the view and no permit is granted in it again, for the same built
+    /// block too, so a rebuild or retry after the sealed block's emit failed
+    /// is never sealed) or reports that it ended without signing
+    /// ([`Self::abort_seal`]: the mark is released and a later build in the
+    /// view may be sealed). The same built block is not re-granted after a
+    /// seal because its sealed header is not a function of the payload alone:
+    /// the extra data carries the header QC, so a retry could sign a second,
+    /// different header in the view.
     pub fn grant_seal(&mut self, view: ViewNumber, block: B256) -> Result<(), ProposeRefusal> {
         self.may_propose(view)?;
         if self.proposal_reserved_view != view {
             return Err(ProposeRefusal::NotReserved);
         }
         if let Some(sealed) = self.sealed_in(view) {
-            if sealed != block {
-                return Err(if self.seal_in_flight {
-                    ProposeRefusal::SealInFlight { block: sealed }
-                } else {
-                    ProposeRefusal::AlreadySealed { block: sealed }
-                });
-            }
-            if self.seal_in_flight {
-                return Err(ProposeRefusal::SealInFlight { block: sealed });
-            }
-            return Ok(());
+            return Err(if self.seal_in_flight {
+                ProposeRefusal::SealInFlight { block: sealed }
+            } else {
+                ProposeRefusal::AlreadySealed { block: sealed }
+            });
         }
         self.sealed_block = Some((view, block));
         self.seal_in_flight = true;
         Ok(())
     }
 
-    /// The holder of the seal permit for `(view, block)` sealed the header:
+    /// The holder of the seal permit for `(view, block)` signed a header:
     /// the mark is final for the view and can no longer be released.
     pub fn confirm_seal(&mut self, view: ViewNumber, block: B256) {
         if self.sealed_block == Some((view, block)) {
@@ -592,7 +589,12 @@ mod tests {
             Err(ProposeRefusal::SealInFlight { block: first })
         );
         engine.confirm_seal(5, first);
-        assert_eq!(engine.grant_seal(5, first), Ok(()), "the same block again");
+        // Final: not even the same built block is granted again (its header
+        // would carry the QC current at the retry).
+        assert_eq!(
+            engine.grant_seal(5, first),
+            Err(ProposeRefusal::AlreadySealed { block: first })
+        );
         assert_eq!(
             engine.grant_seal(5, B256::repeat_byte(0x52)),
             Err(ProposeRefusal::AlreadySealed { block: first })

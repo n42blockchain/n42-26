@@ -346,3 +346,70 @@ out.
   acceptance.
 - Build-ahead routes (non-P1 only) now hold the body of an ahead block until
   its view's Proposal; the ahead child build itself is unchanged.
+
+## Follow-up 2: a confirmed seal is final, confirmed at the signature
+
+Review findings after #115 (branch `fix/p1-seal-once-confirmed`).
+
+### Same built block re-granted after a confirmed seal
+
+`grant_seal` returned `Ok` again for the same built (pre-seal) hash once
+the seal was confirmed, on the reasoning that identical content seals to
+the same hash. That reasoning was wrong: the sealed header's extra data
+carries the header QC, which the retry reads afresh, so a retry with the
+same payload could sign a second, different header in the view. Now a view
+with a confirmed (or held) mark refuses every further permit
+(`propose_gate.rs` `grant_seal`): a retry does nothing. Reusing the already
+sealed header was the alternative; it would need the sealed block kept
+after a failed emit, and the view's proposal cannot be made after such a
+failure anyway in the common case (the emit failed on validation).
+
+### The mark is confirmed when the signature exists
+
+The seal mark used to be confirmed when `seal_built_payload_for_profile1`
+returned `Ok`. A panic inside it after the signature (for example after
+`remember_withheld_gov5_native_header`) dropped the `SealPermit` unmarked,
+which released the view while a signed header existed. Now
+`seal_built_payload_for_profile1_signed` (`n42-network/src/gov5_block.rs`)
+calls `on_signed` right after `Profile1Header::seal` and before the header
+is remembered anywhere; the leader passes `|| seal_permit.mark_signed()`
+(`execution_bridge.rs`), so the permit's drop, normal or by unwinding,
+reports `SealConfirmed` from that point on. The old entry point stays as a
+wrapper with a no-op callback (tests, tools).
+
+### Restart
+
+The marks are memory-only, and none is needed after a restart. Any held or
+confirmed mark implies `reserve_proposal(view)` succeeded first
+(`grant_seal` requires `proposal_reserved_view == view`), and that wrote
+and fsynced the vote-log R1 watermark `view` before setting it
+(`propose_gate.rs` `reserve_proposal`). A restart restores
+`last_voted_view = max(snapshot, vote log)` (`bin/n42-node/src/main.rs`),
+or refuses to start fresh with a non-empty vote log, and `may_propose`
+refuses `view <= last_voted_view` (`AlreadyVoted`). So the view can never
+be granted a seal again (`a_restart_after_a_reservation_never_proposes_in_that_view`).
+
+### Deferred
+
+- A task cancelled between `decide(true)` and the creation of its
+  `SealPermit` guard leaves the view's mark held; the view then ends by
+  timeout. No await separates the answer from the guard, so it takes an
+  abort of the task while it waits, or the grant racing the 60 s permit
+  timeout (the answer sent just before the waiting future is dropped).
+- No test covers a full report channel (the report is retried by a spawned
+  send).
+
+### Tests and mutations
+
+New: `the_signature_is_reported_before_the_header_is_remembered` (a signing
+call that panics right after the signature leaves no remembered header),
+`h2_p1_a_confirmed_seal_is_never_granted_again_for_the_same_built_block`,
+`seal_permit_tests::a_panic_after_the_signature_confirms_the_seal`; updated
+`one_seal_per_view_within_the_process`.
+
+| Mutation | Change | Failing tests |
+|---|---|---|
+| M20 | same built block re-granted after a confirmed seal | engine one_seal_per_view; orchestrator confirmed_seal_never_granted_again |
+| M21 | `on_signed` after the header is remembered | orchestrator signature_reported_before_remembered |
+| M22 | `mark_signed` does nothing | seal_permit panic test, failed_emit_after_seal, confirmed_seal_never_granted_again, late_parent_retry |
+| M23 | the leader passes a no-op `on_signed` | failed_emit_after_seal, confirmed_seal_never_granted_again, late_parent_retry |

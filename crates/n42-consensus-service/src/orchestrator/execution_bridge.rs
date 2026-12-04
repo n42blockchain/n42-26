@@ -2124,18 +2124,20 @@ async fn profile1_parent_result(parent: B256) -> Option<n42_consensus::ExecutedF
     }
 }
 
-/// The view's seal permit held by this build task. [`Self::sealed`] reports
-/// the header sealed (the view's mark becomes final); dropped before that,
-/// the permit is released, so a retry in the view may be sealed. Only this
-/// task reports, once, for its own `(view, block)`.
+/// The view's seal permit held by this build task. [`Self::mark_signed`],
+/// called the moment a header signature exists, makes the report on drop
+/// the confirmation (the view's mark becomes final), also when the task
+/// then fails or panics; dropped unmarked, the permit is released, so a
+/// retry in the view may be sealed. Only this task reports, once, for its
+/// own `(view, block)`.
 struct SealPermit {
     block_ready_tx: mpsc::Sender<super::PayloadBuildReady>,
     ready: super::PayloadBuildReady,
 }
 
 impl SealPermit {
-    /// The header is sealed: the report on drop is the confirmation.
-    fn sealed(mut self) {
+    /// A header is signed: the report on drop is the confirmation.
+    fn mark_signed(&mut self) {
         self.ready.kind = super::ReadyKind::SealConfirmed;
     }
 }
@@ -2296,7 +2298,7 @@ pub(super) async fn handle_built_payload(
             }
             // This task holds the view's seal permit until it seals (the
             // mark becomes final) or ends without sealing (released).
-            let seal_permit = SealPermit {
+            let mut seal_permit = SealPermit {
                 block_ready_tx: block_ready_tx.clone(),
                 ready: seal_check,
             };
@@ -2313,16 +2315,18 @@ pub(super) async fn handle_built_payload(
                 gov5_state_root,
                 gov5_receipts_root,
             );
-            let sealed = match n42_network::seal_built_payload_for_profile1(
+            let sealed = match n42_network::seal_built_payload_for_profile1_signed(
                 &execution_data,
                 current_view,
                 header_qc.as_ref(),
                 &carried,
                 B256::ZERO,
                 &seal_key,
+                || seal_permit.mark_signed(),
             ) {
                 Ok(sealed) => {
-                    seal_permit.sealed();
+                    // Confirmed now, not at the end of the emit.
+                    drop(seal_permit);
                     sealed
                 }
                 Err(error) => {
@@ -3696,5 +3700,49 @@ mod eager_import_guard_tests {
                 payload: payload_hash,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod seal_permit_tests {
+    use super::SealPermit;
+    use crate::orchestrator::{PayloadBuildContext, PayloadBuildReady, ReadyKind};
+    use alloy_primitives::B256;
+    use tokio::sync::mpsc;
+
+    fn permit(tx: &mpsc::Sender<PayloadBuildReady>) -> SealPermit {
+        SealPermit {
+            block_ready_tx: tx.clone(),
+            ready: PayloadBuildReady {
+                context: PayloadBuildContext {
+                    view: 7,
+                    parent_hash: B256::repeat_byte(0x70),
+                },
+                block_hash: B256::repeat_byte(0x71),
+                kind: ReadyKind::SealCheck,
+            },
+        }
+    }
+
+    /// A task that panics after a header was signed confirms the view's
+    /// seal; one that panics before releases it.
+    #[tokio::test]
+    async fn a_panic_after_the_signature_confirms_the_seal() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let signed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut permit = permit(&tx);
+            permit.mark_signed();
+            panic!("after the signature");
+        }));
+        assert!(signed.is_err());
+        assert_eq!(rx.try_recv().unwrap().kind, ReadyKind::SealConfirmed);
+
+        let unsigned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _permit = permit(&tx);
+            panic!("before the signature");
+        }));
+        assert!(unsigned.is_err());
+        assert_eq!(rx.try_recv().unwrap().kind, ReadyKind::SealAborted);
+        assert!(rx.try_recv().is_err(), "one report per permit");
     }
 }
