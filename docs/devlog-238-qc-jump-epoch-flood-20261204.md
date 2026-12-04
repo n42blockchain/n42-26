@@ -63,11 +63,19 @@ Consequences while the epoch was ahead of the view:
   so `known_validator_set_for_view(8)` returns `None` (no strict TC for view
   8) and `validator_set_for_view(8)` falls back to the current set with a
   warning.
-- Commits while at view 8: Decides for 14,701,392 and 14,701,408 were
-  committed (slot notifier reported `epoch=13405` and `epoch=27741`, the
-  partial epoch), and `NewView` advances to 14,701,392/14,701,408 failed the
-  same way.
-- Snapshot: never recorded the partial epoch. `persist_view_change` runs
+- Commits while at view 8 (the Decide path also moved the lock): Decides
+  for 14,701,392 ... 14,701,456 went through `process_decide`, which
+  verifies the CommitQC, emits `SyncRequired` ("large view gap detected"),
+  then `update_locked_qc`, `round_state.commit`,
+  `advance_durable_lock_on_commit`, emits `BlockCommitted`, and only then
+  calls `advance_to_view(decide.view + 1)`. That advance hit the same
+  per-boundary epoch loop and failed on the full channel, so each Decide
+  left lock, durable lock and last committed QC at its view (and the epoch
+  partly advanced) with the view still 8. The slot notifier reported
+  `epoch=13405`, `epoch=27741`: the partial epoch. `NewView` (`received
+  NewView, advancing old_view=8 new_view=14701392`) did the same: lock
+  raised from the TC's high QC, then the failing advance.
+- Snapshot: never recorded the partial epoch or the raised lock. `persist_view_change` runs
   only on `ViewChanged` (never emitted), and the 21 commit-time
   `save_consensus_state` calls were refused with `refusing to persist
   invalid snapshot: locked_qc.view (14701392) > current_view (8)` (the
@@ -113,6 +121,16 @@ crates/n42-consensus/src/protocol/state_machine.rs:
   transition is sent after the state change and before buffered-message
   replay outputs. Every caller (Decide, NewView, TC, QC jump) gets the same
   atomicity.
+- `reserve_view_advance` / `finish_view_advance` reserve the
+  EpochTransition and ViewChanged slots and then advance and send
+  ViewChanged without failing. The QC jump, `process_decide`,
+  `process_new_view` and the leader's `try_form_commit_qc` reserve all
+  their outputs (SyncRequired, BlockCommitted, the Decide broadcast,
+  EpochTransition, ViewChanged) after verification and before the first
+  state change. A full channel therefore leaves lock, commit, epoch and
+  view all where they were; the next Decide, NewView or QC retries. A
+  commit carrying validator changes reserves the EpochTransition slot
+  conservatively, because it may stage a set before it advances.
 - `advance_epochs_for_committed_view` (range catch-up) uses the same path:
   O(1), one log line, at most one output, nothing changed on a full channel.
 
@@ -167,7 +185,14 @@ view 8, QC 14,701,376, epoch length 200, output channel 8):
   full channel refuses `advance_to_view` and the catch-up advance with the
   staged set still staged.
 
-All six fail on origin/main and pass with the fix.
+- `a_far_decide_with_a_full_channel_moves_nothing_and_the_retry_commits`:
+  the Decide path refused whole (no lock, no commit, no epoch), then the
+  retry commits once, lands at 14,701,377, epoch 73,506, no
+  EpochTransition. (On main this full-channel case already failed before
+  the lock, at the gap SyncRequired; the live case needed room for the
+  first outputs and not for the epoch flood, which no longer exists.)
+
+The first six fail on origin/main and pass with the fix.
 
 crates/n42-consensus/src/validator/epoch.rs:
 `advance_to_epoch_matches_the_per_boundary_path`,
@@ -185,6 +210,12 @@ warnings` is clean.
 
 ## Follow-ups
 
+- `commit_pending_changes` can still fail after the lock and commit are
+  recorded in `process_decide` / `try_form_commit_qc` (an invalid local
+  transition); that ordering predates this change and is left as is.
+- The TC paths (`process_timeout` f+1 join, TC formation) emit their
+  NewView broadcast before advancing; their `advance_to_view` is atomic
+  now, but the broadcast is not reserved together with it.
 - The adopt path for a CP1 anchor consumes the anchor even when the jump is
   refused; at start the channel is empty, so this does not happen in
   practice, and a later message carries the QC anyway.

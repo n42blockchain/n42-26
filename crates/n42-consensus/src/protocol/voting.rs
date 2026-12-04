@@ -390,8 +390,19 @@ impl ConsensusEngine {
         let commit_qc =
             collector.build_qc_with_profile_message(view_set, &commit_msg, self.signing_profile)?;
 
+        let commit_vote_count = collector.vote_count() as u32;
+
+        // Reserve every output of the commit before any state changes, so
+        // a full output channel leaves commit, lock, epoch and view as they
+        // were; the next commit vote retries the whole commit.
+        let decide_slot = self.reserve_output("BroadcastMessage")?;
+        let committed_slot = self.reserve_output("BlockCommitted")?;
+        let next_view = view.saturating_add(1);
+        let advance =
+            self.reserve_view_advance(next_view, changes_hash != alloy_primitives::B256::ZERO)?;
+
         self.view_timing.commit_qc_formed = Some(std::time::Instant::now());
-        self.view_timing.commit_vote_count = collector.vote_count() as u32;
+        self.view_timing.commit_vote_count = commit_vote_count;
 
         tracing::info!(target: "n42::cl::voting", view, %block_hash,
             consensus_timing = %self.view_timing.summary(),
@@ -424,27 +435,22 @@ impl ConsensusEngine {
             commit_qc: commit_qc.clone(),
             validator_changes_hash: changes_hash,
         };
-        self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Decide(
+        decide_slot.send(EngineOutput::BroadcastMessage(ConsensusMessage::Decide(
             decide,
-        )))?;
+        )));
         // Clean up pending tx_root_hash for the committed block.
         self.pending_tx_roots.remove(&block_hash);
 
-        self.emit(EngineOutput::BlockCommitted {
+        committed_slot.send(EngineOutput::BlockCommitted {
             view,
             block_hash,
             commit_qc,
             validator_changes: committed_changes,
-        })?;
+        });
 
-        let next_view = view.saturating_add(1);
-        self.advance_to_view(next_view)?;
-
-        // Notify the orchestrator that the view has advanced so the next leader
-        // can start building immediately instead of waiting for a pacemaker timeout.
-        let actual_view = self.round_state.current_view();
-        self.emit(EngineOutput::ViewChanged {
-            new_view: actual_view,
-        })
+        // Advance and notify the orchestrator so the next leader can start
+        // building immediately instead of waiting for a pacemaker timeout.
+        self.finish_view_advance(next_view, advance);
+        Ok(())
     }
 }

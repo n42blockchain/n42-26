@@ -115,18 +115,39 @@ impl ConsensusEngine {
         self.pending_changes_hashes
             .insert(decide.block_hash, decide.validator_changes_hash);
 
+        // Reserve every output of the commit before any state changes: a
+        // full output channel then leaves lock, commit, epoch and view as
+        // they were (mxcp1s v3 committed and locked at 14,701,392 while its
+        // view advance failed and the view stayed at 8).
         const SYNC_GAP_THRESHOLD: u64 = 3;
-        if decide.view > current_view + SYNC_GAP_THRESHOLD {
+        let has_changes = decide.validator_changes_hash != alloy_primitives::B256::ZERO;
+        let missed_changes = has_changes
+            && self.epoch_manager.pending_changes_hash() != decide.validator_changes_hash;
+        let next_view = decide.view.saturating_add(1);
+        let gap_sync = if decide.view > current_view + SYNC_GAP_THRESHOLD {
+            Some(self.reserve_output("SyncRequired")?)
+        } else {
+            None
+        };
+        let missed_sync = if missed_changes {
+            Some(self.reserve_output("SyncRequired")?)
+        } else {
+            None
+        };
+        let committed = self.reserve_output("BlockCommitted")?;
+        let advance = self.reserve_view_advance(next_view, has_changes)?;
+
+        if let Some(permit) = gap_sync {
             tracing::warn!(target: "n42::cl::decision",
                 current_view,
                 decide_view = decide.view,
                 gap = decide.view - current_view,
                 "large view gap detected, requesting state sync"
             );
-            self.emit(EngineOutput::SyncRequired {
+            permit.send(EngineOutput::SyncRequired {
                 local_view: current_view,
                 target_view: decide.view,
-            })?;
+            });
         }
 
         tracing::info!(target: "n42::cl::decision", view = decide.view, %decide.block_hash, "received Decide, committing block");
@@ -147,11 +168,11 @@ impl ConsensusEngine {
         // from prematurely staging when *another* leader commits a block with no
         // changes — which would cause epoch divergence with nodes that never had
         // those pending_adds.
-        let committed_changes = if decide.validator_changes_hash != alloy_primitives::B256::ZERO {
+        let committed_changes = if has_changes {
             // Stage only what the CommitQC signed. Pending changes with another
             // hash come from a timed-out or equivocating proposal; staging them
             // would diverge this node's validator set at the next boundary.
-            if self.epoch_manager.pending_changes_hash() == decide.validator_changes_hash {
+            if !missed_changes {
                 // Capture changes before commit clears them.
                 let changes = self.epoch_manager.pending_changes_for_proposal();
                 self.epoch_manager.commit_pending_changes()?;
@@ -171,10 +192,12 @@ impl ConsensusEngine {
                 // Sync API requests the inclusive range (local_view + 1)..=target_view.
                 // We need to re-fetch the committed block at `decide.view`, so report
                 // the local committed view as the block immediately before it.
-                self.emit(EngineOutput::SyncRequired {
-                    local_view: decide.view.saturating_sub(1),
-                    target_view: decide.view,
-                })?;
+                if let Some(permit) = missed_sync {
+                    permit.send(EngineOutput::SyncRequired {
+                        local_view: decide.view.saturating_sub(1),
+                        target_view: decide.view,
+                    });
+                }
                 None
             }
         } else {
@@ -187,21 +210,16 @@ impl ConsensusEngine {
         // Clean up pending tx_root_hash for the committed block.
         self.pending_tx_roots.remove(&decide.block_hash);
 
-        self.emit(EngineOutput::BlockCommitted {
+        committed.send(EngineOutput::BlockCommitted {
             view: decide.view,
             block_hash: decide.block_hash,
             commit_qc: decide.commit_qc,
             validator_changes: committed_changes,
-        })?;
+        });
 
-        let next_view = decide.view.saturating_add(1);
-        self.advance_to_view(next_view)?;
-
-        // Notify the orchestrator that the view has advanced so the next leader
-        // can start building immediately instead of waiting for a pacemaker timeout.
-        let actual_view = self.round_state.current_view();
-        self.emit(EngineOutput::ViewChanged {
-            new_view: actual_view,
-        })
+        // Advance and notify the orchestrator so the next leader can start
+        // building immediately instead of waiting for a pacemaker timeout.
+        self.finish_view_advance(next_view, advance);
+        Ok(())
     }
 }

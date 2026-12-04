@@ -21,6 +21,13 @@ use crate::vote_log::{NoopVoteLog, VoteLogWriter};
 /// Bounded retries when the consensus output channel is full.
 const MAX_OUTPUT_SEND_RETRIES: u32 = 3;
 
+/// Output slots a view advance reserved before changing any state
+/// ([`ConsensusEngine::reserve_view_advance`]).
+pub(super) struct ViewAdvanceReservation {
+    epoch: Option<mpsc::OwnedPermit<EngineOutput>>,
+    view_changed: mpsc::OwnedPermit<EngineOutput>,
+}
+
 /// Per-view timing tracker for diagnosing consensus commit latency.
 #[derive(Debug, Clone)]
 pub struct ViewTiming {
@@ -1707,8 +1714,7 @@ impl ConsensusEngine {
         }
 
         let sync_permit = self.reserve_output("SyncRequired")?;
-        let epoch_permit = self.reserve_epoch_transition_output(target_view)?;
-        let view_permit = self.reserve_output("ViewChanged")?;
+        let advance = self.reserve_view_advance(target_view, false)?;
 
         tracing::info!(target: "n42::cl::engine",
             current_view,
@@ -1725,13 +1731,7 @@ impl ConsensusEngine {
             local_view: current_view,
             target_view,
         });
-        self.advance_to_view_reserved(target_view, epoch_permit);
-
-        // Use actual view after advance: buffered-message replay may push view beyond target_view.
-        let actual_view = self.round_state.current_view();
-        view_permit.send(EngineOutput::ViewChanged {
-            new_view: actual_view,
-        });
+        self.finish_view_advance(target_view, advance);
 
         Ok(true)
     }
@@ -1765,9 +1765,20 @@ impl ConsensusEngine {
         &self,
         view: ViewNumber,
     ) -> ConsensusResult<Option<mpsc::OwnedPermit<EngineOutput>>> {
+        self.reserve_epoch_transition_output_if(view, false)
+    }
+
+    /// As [`Self::reserve_epoch_transition_output`], also reserving when
+    /// `may_stage` says the caller may stage a set before it advances (a
+    /// commit carrying validator changes).
+    fn reserve_epoch_transition_output_if(
+        &self,
+        view: ViewNumber,
+        may_stage: bool,
+    ) -> ConsensusResult<Option<mpsc::OwnedPermit<EngineOutput>>> {
         let epochs = &self.epoch_manager;
         if epochs.epochs_enabled()
-            && epochs.has_staged_next()
+            && (epochs.has_staged_next() || may_stage)
             && epochs.epoch_for_view(view) > epochs.current_epoch()
         {
             self.reserve_output("EpochTransition").map(Some)
@@ -1875,6 +1886,37 @@ impl ConsensusEngine {
         let epoch_permit = self.reserve_epoch_transition_output(new_view)?;
         self.advance_to_view_reserved(new_view, epoch_permit);
         Ok(())
+    }
+
+    /// Reserves what a view advance that ends in `ViewChanged` sends: the
+    /// EpochTransition slot (see [`Self::reserve_epoch_transition_output_if`])
+    /// and the ViewChanged slot. Callers that raise the lock or commit
+    /// before advancing take this first, so a full output channel leaves
+    /// lock, commit, epoch and view all where they were.
+    pub(super) fn reserve_view_advance(
+        &self,
+        new_view: ViewNumber,
+        may_stage: bool,
+    ) -> ConsensusResult<ViewAdvanceReservation> {
+        Ok(ViewAdvanceReservation {
+            epoch: self.reserve_epoch_transition_output_if(new_view, may_stage)?,
+            view_changed: self.reserve_output("ViewChanged")?,
+        })
+    }
+
+    /// Advances to `new_view` and sends `ViewChanged` for the view reached
+    /// (buffered-message replay may push it further), through the slots
+    /// [`Self::reserve_view_advance`] reserved. Cannot fail.
+    pub(super) fn finish_view_advance(
+        &mut self,
+        new_view: ViewNumber,
+        reservation: ViewAdvanceReservation,
+    ) {
+        self.advance_to_view_reserved(new_view, reservation.epoch);
+        let actual_view = self.round_state.current_view();
+        reservation.view_changed.send(EngineOutput::ViewChanged {
+            new_view: actual_view,
+        });
     }
 
     /// [`Self::advance_to_view`] once its output slot is reserved; cannot

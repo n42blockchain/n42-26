@@ -524,6 +524,9 @@ impl ConsensusEngine {
 
         // Verify TC's high_qc signature to prevent injection of forged QCs.
         self.verify_embedded_qc(&nv.timeout_cert.high_qc)?;
+        // Outputs first: a full output channel leaves lock, epoch and view
+        // as they were.
+        let advance = self.reserve_view_advance(nv.view, false)?;
         self.note_verified_qc(&nv.timeout_cert.high_qc);
         self.note_verified_tc(&nv.timeout_cert);
         self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
@@ -534,12 +537,10 @@ impl ConsensusEngine {
 
         tracing::info!(target: "n42::cl::timeout", old_view = view, new_view = nv.view, "received NewView, advancing");
 
-        self.advance_to_view(nv.view)?;
-        // Use actual view after advance: buffered-message replay may push view beyond nv.view.
-        let actual_view = self.round_state.current_view();
-        self.emit(EngineOutput::ViewChanged {
-            new_view: actual_view,
-        })
+        // Buffered-message replay may push the view beyond nv.view; the
+        // ViewChanged names the view reached.
+        self.finish_view_advance(nv.view, advance);
+        Ok(())
     }
 
     /// AM38 item 1: a NewView for a view this node already reached still

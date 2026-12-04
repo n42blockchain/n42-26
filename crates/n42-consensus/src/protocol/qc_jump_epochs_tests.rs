@@ -16,7 +16,7 @@
 use alloy_primitives::{Address, B256};
 use n42_chainspec::ValidatorInfo;
 use n42_primitives::BlsSecretKey;
-use n42_primitives::consensus::{ConsensusMessage, Proposal, QuorumCertificate};
+use n42_primitives::consensus::{ConsensusMessage, Decide, Proposal, QuorumCertificate};
 use tokio::sync::mpsc;
 
 use super::qc_adopt::QcAdoption;
@@ -157,6 +157,7 @@ fn fill(engine: &ConsensusEngine) -> mpsc::Sender<EngineOutput> {
 fn assert_untouched(engine: &ConsensusEngine) {
     assert_eq!(engine.current_view(), START_VIEW);
     assert_eq!(engine.locked_qc().view, 0, "the lock is not raised");
+    assert_eq!(engine.last_committed_qc().view, 0, "nothing is committed");
     assert_eq!(engine.epoch_manager().current_epoch(), 0, "no epoch moved");
     assert_eq!(engine.epoch_manager().historical_epoch_count(), 0);
 }
@@ -374,4 +375,54 @@ fn a_membership_change_across_many_epochs_emits_one_transition() {
     assert_eq!(engine.epoch_manager().current_epoch(), TARGET_EPOCH);
     assert_eq!(engine.my_index(), 2);
     assert_eq!(epoch_transitions(&drain(&mut rx)), 1);
+}
+
+/// The Decide path the live node took alongside the jump: a Decide far
+/// above the view used to raise the lock, record the commit and send
+/// BlockCommitted, then fail in the view advance with the view still at 8
+/// (snapshot refused: `locked_qc.view (14701392) > current_view (8)`).
+/// With a full channel nothing moves now; the retry commits and advances.
+#[test]
+fn a_far_decide_with_a_full_channel_moves_nothing_and_the_retry_commits() {
+    let (mut engine, sks, vs, mut rx) = engine_at_view_8(1, CHANNEL);
+    let block_hash = B256::repeat_byte(0x79);
+    let decide = Decide {
+        view: QC_VIEW,
+        block_hash,
+        commit_qc: commit_qc(QC_VIEW, block_hash, &sks, &vs),
+        validator_changes_hash: B256::ZERO,
+    };
+    let send = |engine: &mut ConsensusEngine| {
+        engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
+            decide.clone(),
+        )))
+    };
+
+    let filler = fill(&engine);
+    assert!(send(&mut engine).is_err());
+    assert_untouched(&engine);
+    drain(&mut rx);
+    drop(filler);
+
+    send(&mut engine).expect("the retried Decide commits");
+    assert_eq!(engine.current_view(), TARGET_VIEW);
+    assert_eq!(engine.epoch_manager().current_epoch(), TARGET_EPOCH);
+    assert_eq!(engine.locked_qc().view, QC_VIEW);
+    assert_eq!(engine.last_committed_qc().view, QC_VIEW);
+    let outputs = drain(&mut rx);
+    assert_eq!(epoch_transitions(&outputs), 0);
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|output| matches!(output, EngineOutput::BlockCommitted { .. }))
+            .count(),
+        1,
+        "{outputs:?}"
+    );
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        EngineOutput::ViewChanged {
+            new_view: TARGET_VIEW
+        }
+    )));
 }
