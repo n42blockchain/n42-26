@@ -13949,4 +13949,7 @@ mod tests {
     /// No build, seal or publication where the engine may not propose; the
     /// view is reserved durably before the build.
     mod p1_no_seal_before_propose;
+
+    /// A staged direct successor of the head does not bound range catch-up.
+    mod range_staged_head_successor;
 }
