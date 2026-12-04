@@ -479,7 +479,8 @@ impl N42RpcServer {
 #[async_trait::async_trait]
 impl N42ApiServer for N42RpcServer {
     async fn native_header(&self, block_hash: B256) -> RpcResult<Option<String>> {
-        let Some(raw) = n42_consensus::gov5_native_header_rlp(&block_hash) else {
+        // A header this node sealed but did not propose is never served.
+        let Some(raw) = n42_consensus::servable_gov5_native_header_rlp(&block_hash) else {
             return Ok(None);
         };
         let decoded = n42_consensus::Gov5NativeHeader::decode(&raw).map_err(|error| {
@@ -1308,6 +1309,26 @@ mod tests {
         );
         let malformed = n42_consensus::remember_gov5_native_header(&[0xc0]);
         assert!(rpc.native_header(malformed).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn native_header_rpc_never_serves_a_withheld_sealed_header() {
+        let rpc = make_rpc();
+        let native = n42_consensus::Gov5NativeHeader {
+            header: alloy_consensus::Header {
+                number: 876_544,
+                extra_data: vec![0x56].into(),
+                ..Default::default()
+            },
+            mobile_registry_root: Some(B256::repeat_byte(0x76)),
+        };
+        let raw = native.encode();
+        // Sealed, no publish permit yet: not served.
+        let hash = n42_consensus::remember_withheld_gov5_native_header(&raw);
+        assert!(rpc.native_header(hash).await.unwrap().is_none());
+        // Released after the proposal: served.
+        n42_consensus::release_gov5_native_header(&hash);
+        assert!(rpc.native_header(hash).await.unwrap().is_some());
     }
 
     fn make_qc(view: u64, block_hash: B256) -> QuorumCertificate {

@@ -458,6 +458,9 @@ pub struct ConsensusEngine {
     pub(super) proposal_reserved_view: ViewNumber,
     /// `(view, block)` of the last Proposal this engine signed.
     pub(super) last_proposal: Option<(ViewNumber, B256)>,
+    /// `(view, built block)` the Profile-1 seal permit was granted for: one
+    /// seal per key per view, within the process too.
+    pub(super) sealed_block: Option<(ViewNumber, B256)>,
     /// AM38 item 6: `view -> (block, justify view)` of each Round-1 vote this
     /// engine emitted from a pending proposal, so the outer node can check
     /// the header view against the proposal's justify before the vote leaves.
@@ -566,6 +569,7 @@ impl ConsensusEngine {
             proposal_floor: 0,
             proposal_reserved_view: 0,
             last_proposal: None,
+            sealed_block: None,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             highest_verified_tc: None,
@@ -696,6 +700,7 @@ impl ConsensusEngine {
             proposal_floor: 0,
             proposal_reserved_view: 0,
             last_proposal: None,
+            sealed_block: None,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             highest_verified_tc: None,

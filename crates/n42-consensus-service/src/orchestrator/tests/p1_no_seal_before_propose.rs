@@ -150,17 +150,95 @@ fn proposals(orch: &mut ConsensusService) -> Vec<(u64, B256)> {
         .collect()
 }
 
+/// How the emit path runs: the default is the plain path (no H2, no seal).
+#[derive(Default)]
+struct EmitRoute {
+    /// H2 participant with a Profile-1 seal key.
+    profile1_h2: bool,
+    /// Runs on the orchestrator right after the seal permit is answered.
+    after_seal: Option<fn(&mut ConsensusService)>,
+}
+
+/// What the emit path did.
+struct Emitted {
+    /// Every body copy that left the node.
+    published: Vec<&'static str>,
+    /// The leader's own copy was fed back to the orchestrator.
+    fed_back: bool,
+    /// Seal permits asked: (built hash, granted).
+    seals: Vec<(B256, bool)>,
+    /// The hash the block was published (or refused) under.
+    hash: Option<B256>,
+}
+
+/// The QMDB normalization of a Profile-1 build, as reth's cache keeps it.
+struct Profile1Cache;
+
+impl crate::exec_cache::ExecutionOutputCache for Profile1Cache {
+    fn take_serialized(&self, _hash: B256) -> Option<Vec<u8>> {
+        None
+    }
+    fn take_gov5_normalization(&self, _execution: &ExecutionData) -> Option<(B256, B256)> {
+        Some((B256::repeat_byte(0x5A), B256::repeat_byte(0x5B)))
+    }
+    fn inject(&self, _hash: B256, _compressed: &[u8], _source: &'static str) -> bool {
+        false
+    }
+    fn evict(&self, _hash: B256) {}
+}
+
+/// A Cancun-shaped payload on [`PARENT`], as a Profile-1 builder returns it.
+fn profile1_payload(block: B256) -> ExecutionData {
+    use alloy_rpc_types_engine::{
+        CancunPayloadFields, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV2,
+        ExecutionPayloadV3,
+    };
+    let ExecutionPayload::V1(mut v1) = test_execution_data(PARENT, block).payload else {
+        unreachable!("the test payload is V1");
+    };
+    // Distinct builds seal to distinct headers (the header registry is
+    // process-wide and tests run in parallel).
+    v1.gas_limit += u64::from(block[0]);
+    ExecutionData::new(
+        ExecutionPayload::V3(ExecutionPayloadV3 {
+            payload_inner: ExecutionPayloadV2 {
+                payload_inner: v1,
+                withdrawals: Vec::new(),
+            },
+            blob_gas_used: 0,
+            excess_blob_gas: 0,
+        }),
+        ExecutionPayloadSidecar::v3(CancunPayloadFields::new(B256::ZERO, Vec::new())),
+    )
+}
+
 /// Runs the leader's emit path for `block` (built on [`PARENT`] for `view`)
 /// while the orchestrator answers its permit requests, as the main loop
-/// does. Returns what left the node: the network's body publications and
-/// whether the leader's own copy was fed back.
-async fn emit(
+/// does.
+async fn emit_with(
     orch: &mut ConsensusService,
     network: &Arc<MockConsensusNetwork>,
     view: u64,
     block: B256,
-) -> (Vec<&'static str>, bool) {
-    let execution_data = test_execution_data(PARENT, block);
+    route: EmitRoute,
+) -> Emitted {
+    let execution_data = if route.profile1_h2 {
+        // A10/AM25: the parent's execution result is filed before the seal.
+        n42_consensus::remember_executed_fields(
+            PARENT,
+            n42_consensus::ExecutedFields {
+                state_root: B256::repeat_byte(0x31),
+                receipts_root: B256::repeat_byte(0x32),
+                logs_bloom: Default::default(),
+                gas_used: 0,
+                requests_hash: B256::repeat_byte(0x33),
+            },
+        )
+        .unwrap();
+        profile1_payload(block)
+    } else {
+        test_execution_data(PARENT, block)
+    };
     let built = crate::el::BuiltBlock {
         hash: block,
         number: 1,
@@ -169,6 +247,9 @@ async fn emit(
         execution_data,
         blob_tx_hashes: Vec::new(),
     };
+    let cache: Option<Arc<dyn crate::exec_cache::ExecutionOutputCache>> =
+        route.profile1_h2.then(|| Arc::new(Profile1Cache) as _);
+    let seal_key = route.profile1_h2.then(|| Some(Arc::new(test_key(ME))));
     let (leader_payload_tx, mut leader_payload_rx) = mpsc::channel(8);
     let task = tokio::spawn(execution_bridge::handle_built_payload(
         built,
@@ -177,9 +258,9 @@ async fn emit(
         orch.block_ready_tx.clone(),
         leader_payload_tx,
         view,
-        false,
+        route.profile1_h2,
         None,
-        None,
+        cache,
         orch.bad_blocks.clone(),
         orch.eager_import_done_tx.clone(),
         None,
@@ -187,18 +268,42 @@ async fn emit(
         Instant::now(),
         context(view),
         None,
-        None,
+        seal_key,
         None,
         orch.publish_gate.clone(),
     ));
+    let mut seals = Vec::new();
+    let mut hash = None;
     // Answer permit requests until the task ends.
     while !task.is_finished() {
         match tokio::time::timeout(Duration::from_millis(20), orch.block_ready_rx.recv()).await {
             Ok(Some(ready)) if ready.kind == ReadyKind::Payload => {
+                hash = Some(ready.block_hash);
+                if route.profile1_h2 {
+                    // Sealed, not yet proposed: the node reads its own
+                    // header, no serving interface does.
+                    assert!(n42_consensus::gov5_native_header_rlp(&ready.block_hash).is_some());
+                    assert!(
+                        n42_consensus::servable_gov5_native_header_rlp(&ready.block_hash).is_none(),
+                        "a sealed header is served before the publish permit"
+                    );
+                }
+                // Nothing is reported imported before the publish permit.
+                assert!(
+                    orch.eager_import_done_rx.try_recv().is_err(),
+                    "an import completion was reported before the publish permit"
+                );
+                assert!(
+                    network.block_publishes.lock().unwrap().is_empty(),
+                    "a copy left before the publish permit"
+                );
                 orch.handle_payload_build_ready(ready);
             }
             Ok(Some(ready)) if ready.kind == ReadyKind::SealCheck => {
-                orch.handle_seal_check(ready);
+                seals.push((ready.block_hash, orch.handle_seal_check(ready)));
+                if let Some(after_seal) = route.after_seal {
+                    after_seal(orch);
+                }
             }
             _ => {}
         }
@@ -206,8 +311,23 @@ async fn emit(
     task.await.unwrap();
     // A delayed gossip fallback is spawned; give it its turn.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let published = network.block_publishes.lock().unwrap().clone();
-    (published, leader_payload_rx.try_recv().is_ok())
+    Emitted {
+        published: network.block_publishes.lock().unwrap().clone(),
+        fed_back: leader_payload_rx.try_recv().is_ok(),
+        seals,
+        hash,
+    }
+}
+
+/// [`emit_with`] on the plain route: `(published, fed_back)`.
+async fn emit(
+    orch: &mut ConsensusService,
+    network: &Arc<MockConsensusNetwork>,
+    view: u64,
+    block: B256,
+) -> (Vec<&'static str>, bool) {
+    let emitted = emit_with(orch, network, view, block, EmitRoute::default()).await;
+    (emitted.published, emitted.fed_back)
 }
 
 // ── run 1: a Timeout already sent in the view ──────────────────────────────
@@ -261,7 +381,7 @@ async fn run1_a_timeout_in_the_view_means_no_build_no_seal_no_publication() {
     assert!(proposals(&mut orch).is_empty());
     assert!(
         !el.new_payload_hashes().contains(&B256::repeat_byte(0x8E)),
-        "the refused block is not imported"
+        "the refused block is not imported (plain route: no local validation)"
     );
 }
 
@@ -355,7 +475,10 @@ async fn the_engine_refusing_after_the_build_publishes_nothing() {
     assert!(published.is_empty(), "nothing broadcast: {published:?}");
     assert!(!fed_back);
     assert!(proposals(&mut orch).is_empty());
-    assert!(!el.new_payload_hashes().contains(&block), "not imported");
+    assert!(
+        !el.new_payload_hashes().contains(&block),
+        "not imported (plain route: no local validation)"
+    );
     assert_eq!(orch.publish_gate.pending(), 0);
 }
 
@@ -470,4 +593,204 @@ async fn the_self_vote_obeys_the_floor_and_follows_the_reservation() {
         reserved,
         "no second vote write after the reservation"
     );
+}
+
+// ── H2 + Profile 1: the sealed path ───────────────────────────────────────
+
+fn h2_p1() -> EmitRoute {
+    EmitRoute {
+        profile1_h2: true,
+        after_seal: None,
+    }
+}
+
+/// Control: the sealed block is validated locally, proposed, then
+/// published (Gov5 copy included) and reported imported.
+#[tokio::test]
+async fn h2_p1_a_sealed_block_is_published_and_reported_only_after_the_proposal() {
+    let Leader {
+        mut orch,
+        el,
+        network,
+    } = journal_leader(2, 1);
+    orch.do_trigger_payload_build(None).await;
+    let emitted = emit_with(&mut orch, &network, 2, B256::repeat_byte(0xE1), h2_p1()).await;
+    assert_eq!(emitted.seals, vec![(B256::repeat_byte(0xE1), true)]);
+    let sealed = emitted
+        .hash
+        .expect("the sealed block asked for its proposal");
+    assert_ne!(sealed, B256::repeat_byte(0xE1), "the header was sealed");
+    assert_eq!(proposals(&mut orch), vec![(2, sealed)]);
+    assert!(
+        emitted.published.contains(&"block_data"),
+        "{:?}",
+        emitted.published
+    );
+    assert!(
+        emitted.published.contains(&"gov5_block"),
+        "{:?}",
+        emitted.published
+    );
+    assert!(
+        el.new_payload_hashes().contains(&sealed),
+        "validated locally"
+    );
+    let reported = orch
+        .eager_import_done_rx
+        .try_recv()
+        .expect("reported after the permit");
+    assert_eq!(reported.0, sealed);
+    assert!(
+        n42_consensus::servable_gov5_native_header_rlp(&sealed).is_some(),
+        "served once proposed"
+    );
+}
+
+/// The Timeout fires between the seal and the proposal: the sealed block
+/// sits only in the local tree. Nothing leaves (no block data, no Gov5
+/// copy, so it never enters the by-hash serving cache), nothing reports it
+/// imported, and it is never made canonical (no forkchoice names it), so the
+/// canonical-only by-hash and range readers cannot serve it either.
+#[tokio::test]
+async fn h2_p1_a_refused_sealed_block_never_leaves_is_never_reported_or_served() {
+    let Leader {
+        mut orch,
+        el,
+        network,
+    } = journal_leader(2, 1);
+    orch.do_trigger_payload_build(None).await;
+    let route = EmitRoute {
+        profile1_h2: true,
+        after_seal: Some(|orch| {
+            orch.engine.on_timeout().unwrap();
+        }),
+    };
+    let emitted = emit_with(&mut orch, &network, 2, B256::repeat_byte(0xE2), route).await;
+    assert_eq!(emitted.seals, vec![(B256::repeat_byte(0xE2), true)]);
+    let sealed = emitted
+        .hash
+        .expect("the sealed block asked for its proposal");
+    assert!(
+        el.new_payload_hashes().contains(&sealed),
+        "validated locally"
+    );
+    assert!(
+        emitted.published.is_empty(),
+        "nothing left: {:?}",
+        emitted.published
+    );
+    assert!(!emitted.fed_back);
+    assert!(proposals(&mut orch).is_empty());
+    assert!(
+        orch.eager_import_done_rx.try_recv().is_err(),
+        "the refused block is not reported imported"
+    );
+    assert!(!el.fcu_heads().contains(&sealed), "never canonical");
+    assert!(
+        !el.build_forkchoices()
+            .iter()
+            .any(|(head, _, _)| *head == sealed),
+        "never a build head"
+    );
+}
+
+/// One seal per key per view, within the process too: the first sealed
+/// block's emit fails after the seal (its local validation is not Valid),
+/// and a rebuild in the same view is neither started nor sealed.
+#[tokio::test]
+async fn h2_p1_a_failed_emit_after_the_seal_never_seals_a_second_block_in_the_view() {
+    let el = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Invalid {
+            validation_error: "test".to_string(),
+        },
+        PayloadStatusEnum::Valid,
+    ));
+    let journal = Arc::new(SharedJournal {
+        calls: el.calls.clone(),
+    });
+    let (engine, output_rx) = engine_at(2, 1, journal);
+    let Leader {
+        mut orch, network, ..
+    } = leader(engine, output_rx);
+    orch.el = Some(el.clone());
+    orch.do_trigger_payload_build(None).await;
+    let first = B256::repeat_byte(0xB1);
+    let emitted = emit_with(&mut orch, &network, 2, first, h2_p1()).await;
+    assert_eq!(emitted.seals, vec![(first, true)], "B1 was sealed");
+    assert_eq!(emitted.hash, None, "B1's emit ended before its proposal");
+    assert!(emitted.published.is_empty());
+    assert_eq!(orch.engine.sealed_in(2), Some(first));
+
+    // The same-view rebuild (build-timer retry, deferred-finalization
+    // trigger) does not start ...
+    orch.building_on_parent = None;
+    orch.next_build_at = None;
+    let builds = el.build_parents().len();
+    orch.do_trigger_payload_build(None).await;
+    assert_eq!(
+        el.build_parents().len(),
+        builds,
+        "no rebuild in a sealed view"
+    );
+    // ... and a second built block is not sealed.
+    let second = B256::repeat_byte(0xB2);
+    let emitted = emit_with(&mut orch, &network, 2, second, h2_p1()).await;
+    assert_eq!(
+        emitted.seals,
+        vec![(second, false)],
+        "no second seal in view 2"
+    );
+    assert_eq!(emitted.hash, None);
+    assert!(emitted.published.is_empty());
+    assert!(proposals(&mut orch).is_empty());
+}
+
+/// Refused view: the sealed hash is not obtainable from this node by any
+/// interface the harness reaches.
+/// - network: no block data (direct or gossip), no blob sidecar, no Gov5
+///   copy, which is the only way this node's own block enters the
+///   `block_by_hash/1` serving cache;
+/// - canonical readers (`block_by_hash/1` fallback, `bodies_by_range/2`,
+///   `commit_qc/1`, eth_getBlockByHash/Number, debug_*): the block is never a
+///   forkchoice head, and they serve canonical blocks only;
+/// - `n42_nativeHeader` and every other lookup of the header: forgotten;
+/// - state sync (committed blocks), the block journal (fed only by the
+///   leader's own copy), the received-block-data cache: absent.
+#[tokio::test]
+async fn refused_view_the_sealed_hash_is_not_obtainable_by_any_interface() {
+    let Leader {
+        mut orch,
+        el,
+        network,
+    } = journal_leader(2, 1);
+    orch.do_trigger_payload_build(None).await;
+    let route = EmitRoute {
+        profile1_h2: true,
+        after_seal: Some(|orch| {
+            orch.engine.on_timeout().unwrap();
+        }),
+    };
+    let emitted = emit_with(&mut orch, &network, 2, B256::repeat_byte(0xE3), route).await;
+    let sealed = emitted.hash.expect("sealed");
+    assert!(emitted.published.is_empty(), "{:?}", emitted.published);
+    assert!(!emitted.fed_back, "the block journal never received it");
+    assert!(!el.fcu_heads().contains(&sealed));
+    assert!(
+        !el.build_forkchoices()
+            .iter()
+            .any(|(head, _, _)| *head == sealed)
+    );
+    assert!(n42_consensus::servable_gov5_native_header_rlp(&sealed).is_none());
+    assert!(
+        n42_consensus::gov5_native_header_rlp(&sealed).is_none(),
+        "the sealed header is forgotten"
+    );
+    assert!(
+        !orch
+            .committed_blocks
+            .iter()
+            .any(|block| block.block_hash == sealed)
+    );
+    assert!(!orch.pending_block_data.contains_key(&sealed));
+    assert!(proposals(&mut orch).is_empty());
 }

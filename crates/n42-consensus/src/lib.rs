@@ -45,7 +45,9 @@ pub use executed_fields::{
 };
 pub use gov5_native_header::{
     Gov5NativeHeader, Gov5NativeHeaderError, NativeHeaderBackend, cached_gov5_native_header_rlp,
-    gov5_native_header_rlp, install_native_header_backend, remember_gov5_native_header,
+    forget_withheld_gov5_native_header, gov5_native_header_rlp, gov5_native_header_withheld,
+    install_native_header_backend, release_gov5_native_header, remember_gov5_native_header,
+    remember_withheld_gov5_native_header, servable_gov5_native_header_rlp,
     remembered_gov5_native_header, remembered_profile1_header,
 };
 pub use gov5_rewards::{

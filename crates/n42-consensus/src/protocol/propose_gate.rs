@@ -46,6 +46,11 @@ pub enum ProposeRefusal {
     AlreadyVoted { last_voted: ViewNumber },
     /// The view's proposal was made already, or the view was left.
     NotWaitingForProposal { phase: Phase },
+    /// Seal permit: the view is not reserved durably for this proposal.
+    NotReserved,
+    /// Seal permit: another block was already sealed in the view by this
+    /// process (one seal per key per view).
+    AlreadySealed { block: B256 },
 }
 
 impl ProposeRefusal {
@@ -62,6 +67,8 @@ impl ProposeRefusal {
             Self::CatchingUp => "catching_up_am42",
             Self::AlreadyVoted { .. } => "already_voted",
             Self::NotWaitingForProposal { .. } => "not_waiting_for_proposal",
+            Self::NotReserved => "not_reserved",
+            Self::AlreadySealed { .. } => "already_sealed",
         }
     }
 }
@@ -88,6 +95,10 @@ impl std::fmt::Display for ProposeRefusal {
                 )
             }
             Self::NotWaitingForProposal { phase } => write!(f, "not in proposal phase ({phase:?})"),
+            Self::NotReserved => write!(f, "the view is not reserved durably"),
+            Self::AlreadySealed { block } => {
+                write!(f, "block {block} was already sealed in this view")
+            }
         }
     }
 }
@@ -172,6 +183,34 @@ impl ConsensusEngine {
         Ok(Ok(()))
     }
 
+    /// Seal permit for the built block `block` in `view`: the engine may
+    /// propose there, the view is reserved durably, and no other block was
+    /// sealed in it by this process. Records `block`; asking again for the
+    /// same block is allowed, any other block in the view is refused, so a
+    /// rebuild in the view (after the first sealed block's emit failed) is
+    /// never sealed.
+    pub fn grant_seal(&mut self, view: ViewNumber, block: B256) -> Result<(), ProposeRefusal> {
+        self.may_propose(view)?;
+        if self.proposal_reserved_view != view {
+            return Err(ProposeRefusal::NotReserved);
+        }
+        if let Some(sealed) = self.sealed_in(view) {
+            if sealed != block {
+                return Err(ProposeRefusal::AlreadySealed { block: sealed });
+            }
+            return Ok(());
+        }
+        self.sealed_block = Some((view, block));
+        Ok(())
+    }
+
+    /// The built block the seal permit was granted for in `view`, if any.
+    pub fn sealed_in(&self, view: ViewNumber) -> Option<B256> {
+        self.sealed_block
+            .filter(|(sealed_view, _)| *sealed_view == view)
+            .map(|(_, block)| block)
+    }
+
     /// The view reserved for this leader's proposal in this process (0: none).
     pub fn proposal_reserved_view(&self) -> ViewNumber {
         self.proposal_reserved_view
@@ -220,6 +259,10 @@ impl ConsensusEngine {
             ProposeRefusal::AlreadyVoted { last_voted } => {
                 tracing::warn!(target: "n42::cl::proposal", view, last_voted, %block_hash, kind,
                     "not proposing: the journal records a vote or proposal reservation in this view");
+            }
+            ProposeRefusal::NotReserved | ProposeRefusal::AlreadySealed { .. } => {
+                tracing::warn!(target: "n42::cl::proposal", view, %block_hash, kind, %refusal,
+                    "not proposing: seal permit refused");
             }
             ProposeRefusal::NotWaitingForProposal { phase } => {
                 tracing::debug!(target: "n42::cl::proposal", view, ?phase, kind, "not in proposal phase");
@@ -483,6 +526,25 @@ mod tests {
             .unwrap();
         assert!(proposals(&mut rx).is_empty());
         assert!(journal.writes().is_empty(), "nothing new is journalled");
+    }
+
+    #[test]
+    fn one_seal_per_view_within_the_process() {
+        let (mut engine, _rx, _) = leader();
+        let first = B256::repeat_byte(0x51);
+        assert_eq!(
+            engine.grant_seal(5, first),
+            Err(ProposeRefusal::NotReserved)
+        );
+        assert_eq!(engine.reserve_proposal(5).unwrap(), Ok(()));
+        assert_eq!(engine.grant_seal(5, first), Ok(()));
+        assert_eq!(engine.grant_seal(5, first), Ok(()), "the same block again");
+        assert_eq!(
+            engine.grant_seal(5, B256::repeat_byte(0x52)),
+            Err(ProposeRefusal::AlreadySealed { block: first })
+        );
+        assert_eq!(engine.sealed_in(5), Some(first));
+        assert_eq!(engine.sealed_in(6), None);
     }
 
     #[test]

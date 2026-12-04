@@ -3360,18 +3360,18 @@ impl ConsensusService {
 
     /// Seal permit: the build task of `ready` may seal its Profile-1 header
     /// only while it is the current view's build on the LockedQC parent, the
-    /// engine may still propose in the view, and the view is reserved
-    /// durably. The same rules hold at `BlockReady`.
+    /// view change is persisted, and the engine grants the seal: it may
+    /// still propose in the view (the `BlockReady` rules), the view is
+    /// reserved durably, and no other block was sealed in the view by this
+    /// process ([`ConsensusEngine::grant_seal`]).
     fn handle_seal_check(&mut self, ready: PayloadBuildReady) -> bool {
         let view = ready.context.view;
         let refusal = if self.required_payload_build_context() != Some(ready.context) {
             Some("not the current view's build on the LockedQC parent".to_string())
-        } else if let Err(refusal) = self.engine.may_propose(view) {
-            Some(refusal.to_string())
-        } else if self.engine.proposal_reserved_view() != view {
-            Some("the view is not reserved durably".to_string())
         } else if self.refuse_unpersisted_production(view) {
             Some("the view change is not persisted (AM38/E15)".to_string())
+        } else if let Err(refusal) = self.engine.grant_seal(view, ready.block_hash) {
+            Some(refusal.to_string())
         } else {
             None
         };
@@ -3408,6 +3408,16 @@ impl ConsensusService {
         {
             debug!(target: "n42::cl::orchestrator", built_view = ready.context.view,
                 block_hash = %ready.block_hash, "holding a payload built ahead of its view");
+            let replaced: Vec<B256> = self
+                .ahead
+                .ready
+                .iter()
+                .filter(|held| {
+                    held.context.view == ready.context.view && held.block_hash != ready.block_hash
+                })
+                .map(|held| held.block_hash)
+                .collect();
+            self.refuse_held_payloads(replaced);
             self.ahead.hold_payload(ready);
             return None;
         }
@@ -3467,10 +3477,20 @@ impl ConsensusService {
                 None,
             ))
         {
+            // A Proposal may have been signed and emitted before the error
+            // (e.g. in the prepare-QC step): the permit follows what the
+            // engine signed, so that proposal does not go out bodiless.
             error!(target: "n42::cl::orchestrator", %error, "error processing BlockReady event");
-            return Some(false);
         }
         Some(self.engine.proposed_block(ready.context.view) == Some(ready.block_hash))
+    }
+
+    /// Refuses the publish permit of held payloads that will not be
+    /// proposed, so their build tasks stop waiting at once.
+    pub(super) fn refuse_held_payloads(&self, blocks: impl IntoIterator<Item = B256>) {
+        for block in blocks {
+            self.publish_gate.decide(block, false);
+        }
     }
 
     /// Starts the build of the next view's block on an own block the
@@ -3569,7 +3589,13 @@ impl ConsensusService {
     /// Forgets an own block that will not be proposed and every block
     /// built ahead on it.
     fn drop_ahead_block(&mut self, block: B256) {
+        let held_before: Vec<B256> = self.ahead.ready.iter().map(|held| held.block_hash).collect();
         let dropped = self.ahead.drop_block(block);
+        let gone: Vec<B256> = held_before
+            .into_iter()
+            .filter(|hash| !self.ahead.ready.iter().any(|held| held.block_hash == *hash))
+            .collect();
+        self.refuse_held_payloads(gone);
         if dropped > 0 {
             counter!("n42_build_ahead_discarded_total").increment(dropped as u64);
             debug!(target: "n42::cl::orchestrator", %block, dropped,

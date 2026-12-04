@@ -340,6 +340,9 @@ const NATIVE_HEADER_REGISTRY_CAPACITY: usize = 8192;
 struct NativeHeaderRegistry {
     by_hash: HashMap<B256, Arc<[u8]>>,
     order: VecDeque<B256>,
+    /// Headers this node sealed that have no publish permit yet: kept for
+    /// the node's own use (validation, encoding), never served.
+    withheld: std::collections::HashSet<B256>,
 }
 
 fn registry() -> &'static Mutex<NativeHeaderRegistry> {
@@ -348,6 +351,7 @@ fn registry() -> &'static Mutex<NativeHeaderRegistry> {
         Mutex::new(NativeHeaderRegistry {
             by_hash: HashMap::new(),
             order: VecDeque::new(),
+            withheld: std::collections::HashSet::new(),
         })
     })
 }
@@ -365,11 +369,75 @@ pub fn remember_gov5_native_header(raw: &[u8]) -> B256 {
     while registry.order.len() >= NATIVE_HEADER_REGISTRY_CAPACITY {
         if let Some(evicted) = registry.order.pop_front() {
             registry.by_hash.remove(&evicted);
+            registry.withheld.remove(&evicted);
         }
     }
     registry.by_hash.insert(hash, Arc::from(raw));
     registry.order.push_back(hash);
     hash
+}
+
+/// [`remember_gov5_native_header`] for a header this node has just sealed:
+/// remembered and marked withheld in one step, so no serving lookup
+/// ([`servable_gov5_native_header_rlp`]) ever sees it before the engine has
+/// signed its proposal and [`release_gov5_native_header`] is called.
+pub fn remember_withheld_gov5_native_header(raw: &[u8]) -> B256 {
+    let hash = keccak256(raw);
+    let mut registry = registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.withheld.insert(hash);
+    if registry.by_hash.contains_key(&hash) {
+        return hash;
+    }
+    while registry.order.len() >= NATIVE_HEADER_REGISTRY_CAPACITY {
+        if let Some(evicted) = registry.order.pop_front() {
+            registry.by_hash.remove(&evicted);
+            registry.withheld.remove(&evicted);
+        }
+    }
+    registry.by_hash.insert(hash, Arc::from(raw));
+    registry.order.push_back(hash);
+    hash
+}
+
+/// The sealed header `hash` may be served: its proposal was signed.
+pub fn release_gov5_native_header(hash: &B256) {
+    registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .withheld
+        .remove(hash);
+}
+
+/// Drops a sealed header that was never released (its block will not be
+/// proposed). A released or never-withheld header is kept.
+pub fn forget_withheld_gov5_native_header(hash: &B256) {
+    let mut registry = registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry.withheld.remove(hash) {
+        registry.by_hash.remove(hash);
+        registry.order.retain(|kept| kept != hash);
+    }
+}
+
+/// Whether `hash` is a sealed header held back from serving.
+pub fn gov5_native_header_withheld(hash: &B256) -> bool {
+    registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .withheld
+        .contains(hash)
+}
+
+/// [`gov5_native_header_rlp`] for serving interfaces (RPC): `None` for a
+/// header this node sealed and has not released.
+pub fn servable_gov5_native_header_rlp(hash: &B256) -> Option<Arc<[u8]>> {
+    if gov5_native_header_withheld(hash) {
+        return None;
+    }
+    gov5_native_header_rlp(hash)
 }
 
 /// Durable backing store consulted when the in-memory registry misses.
@@ -443,6 +511,23 @@ pub fn remembered_profile1_header(
 mod tests {
     use super::*;
     use alloy_primitives::hex;
+
+    #[test]
+    fn a_withheld_sealed_header_is_never_served_and_forgotten_unless_released() {
+        let raw = [0xC7u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        let hash = remember_withheld_gov5_native_header(&raw);
+        assert!(gov5_native_header_rlp(&hash).is_some(), "the node itself reads it");
+        assert!(servable_gov5_native_header_rlp(&hash).is_none(), "never served");
+        forget_withheld_gov5_native_header(&hash);
+        assert!(gov5_native_header_rlp(&hash).is_none(), "dropped");
+
+        let raw = [0xC7u8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17];
+        let hash = remember_withheld_gov5_native_header(&raw);
+        release_gov5_native_header(&hash);
+        assert!(servable_gov5_native_header_rlp(&hash).is_some(), "served once released");
+        forget_withheld_gov5_native_header(&hash);
+        assert!(gov5_native_header_rlp(&hash).is_some(), "a released header is kept");
+    }
 
     /// Chain 94 block 13,560,375 (`0x0e37dae9…`), read from a gov5 datadir:
     /// withdrawals root, `0x80` blob placeholders, parent beacon root, `0x80`

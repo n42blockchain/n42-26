@@ -1829,6 +1829,8 @@ impl ConsensusService {
         self.consecutive_empty_skips = max_consecutive_empty_skips();
 
         if !self.engine.is_current_leader() {
+            let held: Vec<B256> = self.ahead.ready.iter().map(|held| held.block_hash).collect();
+            self.refuse_held_payloads(held);
             self.ahead.clear();
         } else if self.take_ahead_build(new_view).await {
             debug!(target: "n42::cl::consensus_loop", new_view, "proposing the payload built ahead for this view");
