@@ -338,3 +338,101 @@ pub fn open_cp1_qmdb_store(
         block_number: anchor.pivot_number,
     }))
 }
+
+/// Installs the executed-fields log of a node started by CP1, with the pivot
+/// P pinned besides genesis, and makes sure it holds P's executed fields.
+///
+/// P is the QMDB execution base: no block this node executes re-derives its
+/// result. Header P+1 carries it, so the import (or build) of P+1 and the
+/// restart check of a head at P read it from the log; the init filed it as
+/// the log's first record. Pinned, it is never evicted from memory (the log
+/// keeps only the newest [`n42_consensus::executed_fields::KEEP`] blocks
+/// there) and every compaction rewrites it, so a restart finds it however
+/// many blocks followed P.
+///
+/// A log that lost it anyway (compacted by a node before the pin) is repaired
+/// from the source the init took it from: header P+1, whose hash the record
+/// names (`next_block_hash`) and which the node's native header store keeps
+/// with every canonical header. The header must hash to that name, be block
+/// P+1 with parent hash(P) and carry the recorded state root after P. Its
+/// fields are then filed (durably, pinned) as P's. Without that header the
+/// start is refused. Returns the number of records loaded.
+#[allow(dead_code)]
+pub fn install_cp1_executed_fields(
+    anchor: &Cp1Anchor,
+    genesis_hash: B256,
+    genesis_header: &alloy_consensus::Header,
+    executed_fields_log: &Path,
+    native_header_store: &Path,
+) -> eyre::Result<usize> {
+    let loaded = n42_consensus::install_executed_fields_log_pinned(
+        executed_fields_log,
+        genesis_hash,
+        genesis_header,
+        &[anchor.pivot_hash],
+    )
+    .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    if n42_consensus::executed_fields(&anchor.pivot_hash).is_some() {
+        return Ok(loaded);
+    }
+    let fields = pivot_fields_from_native_headers(anchor, native_header_store).map_err(|reason| {
+        eyre::eyre!(
+            "refusing to start: the CP1 pivot {} {} has no executed fields in {} and they cannot be recovered: {reason}",
+            anchor.pivot_number,
+            anchor.pivot_hash,
+            executed_fields_log.display()
+        )
+    })?;
+    n42_consensus::remember_executed_fields(anchor.pivot_hash, fields)
+        .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    tracing::warn!(
+        target: "n42::profile1",
+        pivot = anchor.pivot_number,
+        pivot_hash = %anchor.pivot_hash,
+        log = %executed_fields_log.display(),
+        "the CP1 pivot's executed fields were missing from the log; refiled from header P+1 in the native header store"
+    );
+    Ok(loaded)
+}
+
+/// P's executed fields as header P+1 in the native header store at `path`
+/// carries them, checked against the record; `Err` gives why there are none.
+#[allow(dead_code)]
+fn pivot_fields_from_native_headers(
+    anchor: &Cp1Anchor,
+    path: &Path,
+) -> Result<n42_consensus::ExecutedFields, String> {
+    let next_number = anchor.pivot_number + 1;
+    let next_hash = anchor
+        .next_block_hash
+        .or((anchor.anchor_block_number == next_number).then_some(anchor.anchor_block_hash))
+        .ok_or_else(|| format!("{CP1_ANCHOR_FILE} does not name block P+1"))?;
+    if !path.is_file() {
+        return Err(format!("no native header store at {}", path.display()));
+    }
+    let (store, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(path)
+        .map_err(|error| format!("native header store {}: {error}", path.display()))?;
+    // `get` re-checks that the stored encoding hashes to `next_hash`.
+    let raw = store
+        .get(&next_hash)
+        .ok_or_else(|| format!("the native header store does not hold block P+1 {next_hash}"))?;
+    let next = n42_chainspec::profile1::Profile1Header::decode(&raw)
+        .map_err(|error| format!("block P+1 {next_hash}: {error}"))?;
+    if next.hash() != next_hash
+        || next.header.number != next_number
+        || next.header.parent_hash != anchor.pivot_hash
+    {
+        return Err(format!(
+            "the stored header {next_hash} is block {} with parent {}, not P+1 = {next_number} on {}",
+            next.header.number, next.header.parent_hash, anchor.pivot_hash
+        ));
+    }
+    let fields = n42_consensus::ExecutedFields::carried_by(&next.header);
+    if fields.state_root != anchor.post_state_root {
+        return Err(format!(
+            "block P+1 {next_hash} carries state root {}, {CP1_ANCHOR_FILE} records {}",
+            fields.state_root, anchor.post_state_root
+        ));
+    }
+    Ok(fields)
+}
