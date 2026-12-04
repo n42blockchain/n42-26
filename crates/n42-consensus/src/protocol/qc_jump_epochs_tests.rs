@@ -1,0 +1,377 @@
+//! A QC jump across tens of thousands of epoch boundaries (mxcp1s v3).
+//!
+//! A node at view 8 of a chain with `epochLength` 200 received a message
+//! carrying a verified QC at view 14,701,376. The jump crossed 73,506 epoch
+//! boundaries one by one and emitted an EpochTransition for each into the
+//! bounded output channel; the channel filled, the jump failed half-applied
+//! (lock raised, epoch manager partly advanced, view still 8), and the node
+//! stayed at view 8 for over two minutes while every later message moved the
+//! epoch manager another channel's worth forward.
+//!
+//! These tests pin the fix: the jump lands at `qc.view + 1` in the right
+//! epoch in one step, emits no EpochTransition when membership is
+//! unchanged (at most one when it changes), and is all-or-nothing when the
+//! output channel is full or closed.
+
+use alloy_primitives::{Address, B256};
+use n42_chainspec::ValidatorInfo;
+use n42_primitives::BlsSecretKey;
+use n42_primitives::consensus::{ConsensusMessage, Proposal, QuorumCertificate};
+use tokio::sync::mpsc;
+
+use super::qc_adopt::QcAdoption;
+use super::quorum::{VoteCollector, commit_signing_message, proposal_signing_message};
+use super::state_machine::{ConsensusEngine, ConsensusEvent, EngineOutput};
+use crate::validator::{DEFAULT_MAX_HISTORICAL_EPOCHS, EpochManager, ValidatorSet};
+
+/// The live numbers: a node at view 8, a QC at 14,701,376, epoch length 200.
+const START_VIEW: u64 = 8;
+const QC_VIEW: u64 = 14_701_376;
+const TARGET_VIEW: u64 = QC_VIEW + 1;
+const EPOCH_LENGTH: u64 = 200;
+/// `(TARGET_VIEW - 1) / EPOCH_LENGTH`: 73,506 boundaries from epoch 0.
+const TARGET_EPOCH: u64 = 73_506;
+/// Small enough that one output per boundary would overflow it at once.
+const CHANNEL: usize = 8;
+
+fn keys() -> Vec<BlsSecretKey> {
+    (0..4u8)
+        .map(|i| BlsSecretKey::key_gen(&[0x70 + i; 32]).unwrap())
+        .collect()
+}
+
+fn infos(sks: &[BlsSecretKey]) -> Vec<ValidatorInfo> {
+    sks.iter()
+        .enumerate()
+        .map(|(i, sk)| ValidatorInfo {
+            address: Address::with_last_byte(i as u8),
+            bls_public_key: sk.public_key(),
+            p2p_peer_id: None,
+        })
+        .collect()
+}
+
+/// Validator `index` of a fixed-membership (Profile 1 style) committee at
+/// view 8 with an output channel of `capacity`.
+fn engine_at_view_8(
+    index: u32,
+    capacity: usize,
+) -> (
+    ConsensusEngine,
+    Vec<BlsSecretKey>,
+    ValidatorSet,
+    mpsc::Receiver<EngineOutput>,
+) {
+    let sks = keys();
+    let vs = ValidatorSet::new(&infos(&sks), 1);
+    let mut epochs = EpochManager::with_epoch_length(vs.clone(), EPOCH_LENGTH);
+    epochs.set_fixed_membership(true);
+    let (tx, mut rx) = mpsc::channel(capacity);
+    let mut engine = ConsensusEngine::with_epoch_manager(
+        index,
+        sks[index as usize].clone(),
+        epochs,
+        60_000,
+        120_000,
+        tx,
+    );
+    engine.advance_to_view(START_VIEW).unwrap();
+    while rx.try_recv().is_ok() {}
+    assert_eq!(engine.current_view(), START_VIEW);
+    assert_eq!(engine.epoch_manager().current_epoch(), 0);
+    (engine, sks, vs, rx)
+}
+
+fn prepare_qc(view: u64, hash: B256, sks: &[BlsSecretKey], vs: &ValidatorSet) -> QuorumCertificate {
+    let mut collector = VoteCollector::new(view, hash, vs.len());
+    for i in 0..3u32 {
+        collector
+            .add_vote(
+                i,
+                sks[i as usize].sign(&super::quorum::signing_message(view, &hash)),
+            )
+            .unwrap();
+    }
+    collector.build_qc(vs).unwrap()
+}
+
+fn commit_qc(view: u64, hash: B256, sks: &[BlsSecretKey], vs: &ValidatorSet) -> QuorumCertificate {
+    let message = commit_signing_message(view, &hash, &B256::ZERO);
+    let mut collector = VoteCollector::new(view, hash, vs.len());
+    for i in 0..3u32 {
+        collector
+            .add_vote(i, sks[i as usize].sign(&message))
+            .unwrap();
+    }
+    collector.build_qc_with_message(vs, &message).unwrap()
+}
+
+/// The leader's proposal for `TARGET_VIEW`, justified by the QC at
+/// `QC_VIEW`: a message far beyond the buffering window whose QC drives
+/// the jump.
+fn far_proposal(engine: &ConsensusEngine, sks: &[BlsSecretKey], vs: &ValidatorSet) -> Proposal {
+    let justify_qc = prepare_qc(QC_VIEW, B256::repeat_byte(0x76), sks, vs);
+    let block_hash = B256::repeat_byte(0x77);
+    let proposer = engine.leader_index_of_view(TARGET_VIEW);
+    let message = proposal_signing_message(TARGET_VIEW, &block_hash, &None);
+    Proposal {
+        view: TARGET_VIEW,
+        block_hash,
+        justify_qc,
+        proposer,
+        signature: sks[proposer as usize].sign(&message),
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    }
+}
+
+fn drain(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<EngineOutput> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn epoch_transitions(outputs: &[EngineOutput]) -> usize {
+    outputs
+        .iter()
+        .filter(|output| matches!(output, EngineOutput::EpochTransition { .. }))
+        .count()
+}
+
+fn deliver(engine: &mut ConsensusEngine, proposal: &Proposal) -> crate::error::ConsensusResult<()> {
+    engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+        proposal.clone(),
+    )))
+}
+
+/// Fills the output channel to capacity so the next reservation fails.
+fn fill(engine: &ConsensusEngine) -> mpsc::Sender<EngineOutput> {
+    let tx = engine.output_tx.clone();
+    while tx
+        .try_send(EngineOutput::ViewChanged { new_view: 0 })
+        .is_ok()
+    {}
+    tx
+}
+
+/// The engine is exactly where it was before a refused jump.
+fn assert_untouched(engine: &ConsensusEngine) {
+    assert_eq!(engine.current_view(), START_VIEW);
+    assert_eq!(engine.locked_qc().view, 0, "the lock is not raised");
+    assert_eq!(engine.epoch_manager().current_epoch(), 0, "no epoch moved");
+    assert_eq!(engine.epoch_manager().historical_epoch_count(), 0);
+}
+
+/// The live case: view 8 → 14,701,377 across 73,506 boundaries with an
+/// output channel of 8. One step, the right epoch, no EpochTransition
+/// (membership is fixed), and the node then votes on the leader's block.
+#[test]
+fn a_qc_jump_across_73k_epochs_lands_in_one_step_and_votes() {
+    // The test node is a follower of the target view; the proposal comes
+    // from its leader.
+    let leader = engine_at_view_8(0, CHANNEL)
+        .0
+        .leader_index_of_view(TARGET_VIEW);
+    let follower = (leader + 1) % 4;
+    let (mut engine, sks, vs, mut rx) = engine_at_view_8(follower, CHANNEL);
+    let proposal = far_proposal(&engine, &sks, &vs);
+    assert_eq!(proposal.proposer, leader);
+
+    let started = std::time::Instant::now();
+    deliver(&mut engine, &proposal).expect("the jump succeeds with a small channel");
+    let elapsed = started.elapsed();
+
+    assert_eq!(engine.current_view(), TARGET_VIEW);
+    assert_eq!(engine.epoch_manager().current_epoch(), TARGET_EPOCH);
+    assert_eq!(
+        engine.epoch_manager().epoch_for_view(TARGET_VIEW),
+        TARGET_EPOCH
+    );
+    assert_eq!(engine.locked_qc().view, QC_VIEW);
+    assert!(
+        engine.epoch_manager().historical_epoch_count() <= DEFAULT_MAX_HISTORICAL_EPOCHS,
+        "history is bounded, not one entry per crossed epoch"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "bounded work: {elapsed:?}"
+    );
+
+    let outputs = drain(&mut rx);
+    assert_eq!(epoch_transitions(&outputs), 0, "{outputs:?}");
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        EngineOutput::SyncRequired {
+            local_view: START_VIEW,
+            target_view: TARGET_VIEW
+        }
+    )));
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        EngineOutput::ViewChanged {
+            new_view: TARGET_VIEW
+        }
+    )));
+    // The node proceeds normally in the new view: it accepts the leader's
+    // proposal and votes for it.
+    assert!(
+        outputs.iter().any(|output| matches!(
+            output,
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(vote))
+                | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(vote))
+                if vote.view == TARGET_VIEW && vote.block_hash == proposal.block_hash
+        )),
+        "{outputs:?}"
+    );
+}
+
+/// A full output channel refuses the jump without changing anything; a
+/// later message carrying the QC completes it.
+#[test]
+fn a_full_output_channel_leaves_the_jump_unapplied_and_a_later_message_completes_it() {
+    let (mut engine, sks, vs, mut rx) = engine_at_view_8(1, CHANNEL);
+    let proposal = far_proposal(&engine, &sks, &vs);
+
+    let filler = fill(&engine);
+    assert!(deliver(&mut engine, &proposal).is_err());
+    assert_untouched(&engine);
+    let held = drain(&mut rx);
+    assert_eq!(held.len(), CHANNEL, "only the filler outputs");
+    assert!(
+        held.iter()
+            .all(|output| matches!(output, EngineOutput::ViewChanged { new_view: 0 }))
+    );
+    drop(filler);
+
+    deliver(&mut engine, &proposal).expect("the retried jump succeeds");
+    assert_eq!(engine.current_view(), TARGET_VIEW);
+    assert_eq!(engine.epoch_manager().current_epoch(), TARGET_EPOCH);
+    assert_eq!(engine.locked_qc().view, QC_VIEW);
+    assert_eq!(epoch_transitions(&drain(&mut rx)), 0);
+}
+
+/// A closed output channel also refuses the jump with the engine intact.
+#[test]
+fn a_closed_output_channel_leaves_the_jump_unapplied() {
+    let (mut engine, sks, vs, rx) = engine_at_view_8(1, CHANNEL);
+    let proposal = far_proposal(&engine, &sks, &vs);
+    drop(rx);
+    assert!(deliver(&mut engine, &proposal).is_err());
+    assert_untouched(&engine);
+}
+
+/// PR #112's path: `adopt_verified_qc` with the same far QC jumps in one
+/// step; with a full channel it changes nothing and a retry completes it.
+#[test]
+fn adopt_verified_qc_jumps_across_73k_epochs_atomically() {
+    let (mut engine, sks, vs, mut rx) = engine_at_view_8(1, CHANNEL);
+    let qc = commit_qc(QC_VIEW, B256::repeat_byte(0x78), &sks, &vs);
+
+    let filler = fill(&engine);
+    assert!(engine.adopt_verified_qc(&qc).is_err());
+    assert_untouched(&engine);
+    drain(&mut rx);
+    drop(filler);
+
+    assert_eq!(engine.adopt_verified_qc(&qc).unwrap(), QcAdoption::Jumped);
+    assert_eq!(engine.current_view(), TARGET_VIEW);
+    assert_eq!(engine.epoch_manager().current_epoch(), TARGET_EPOCH);
+    assert_eq!(engine.locked_qc().view, QC_VIEW);
+    let outputs = drain(&mut rx);
+    assert_eq!(epoch_transitions(&outputs), 0);
+    assert!(
+        outputs.len() <= 2,
+        "SyncRequired and ViewChanged: {outputs:?}"
+    );
+}
+
+/// Range catch-up's epoch advance: one call across 73,506 boundaries is
+/// one step with no output and no view change, and needs no channel slot
+/// when membership is unchanged.
+#[test]
+fn a_catch_up_epoch_advance_across_73k_epochs_is_one_step() {
+    let (mut engine, _sks, _vs, mut rx) = engine_at_view_8(1, 1);
+    let _filler = fill(&engine);
+    engine.advance_epochs_for_committed_view(QC_VIEW).unwrap();
+    assert_eq!(engine.current_view(), START_VIEW);
+    assert_eq!(
+        engine.epoch_manager().current_epoch(),
+        (QC_VIEW - 1) / EPOCH_LENGTH
+    );
+    assert!(engine.epoch_manager().historical_epoch_count() <= DEFAULT_MAX_HISTORICAL_EPOCHS);
+    assert_eq!(epoch_transitions(&drain(&mut rx)), 0);
+
+    // Idempotent and never backwards.
+    engine.advance_epochs_for_committed_view(QC_VIEW).unwrap();
+    engine.advance_epochs_for_committed_view(9).unwrap();
+    assert_eq!(
+        engine.epoch_manager().current_epoch(),
+        (QC_VIEW - 1) / EPOCH_LENGTH
+    );
+}
+
+/// A staged set activated by a jump across many boundaries: exactly one
+/// EpochTransition, for the final epoch, and the local index follows the
+/// new set. With a full channel the advance is refused untouched, for the
+/// view advance and the catch-up advance alike.
+#[test]
+fn a_membership_change_across_many_epochs_emits_one_transition() {
+    let sks = keys();
+    let old = infos(&sks);
+    // Same keys, new order: validator 0 becomes index 2.
+    let new = vec![
+        old[1].clone(),
+        old[3].clone(),
+        old[0].clone(),
+        old[2].clone(),
+    ];
+    let make = || {
+        let mut epochs = EpochManager::with_epoch_length(ValidatorSet::new(&old, 1), EPOCH_LENGTH);
+        epochs.stage_next_epoch(&new, 1).unwrap();
+        let (tx, rx) = mpsc::channel(CHANNEL);
+        let engine =
+            ConsensusEngine::with_epoch_manager(0, sks[0].clone(), epochs, 60_000, 120_000, tx);
+        (engine, rx)
+    };
+
+    // Live view advance.
+    let (mut engine, mut rx) = make();
+    let filler = fill(&engine);
+    assert!(engine.advance_to_view(TARGET_VIEW).is_err());
+    assert_eq!(engine.current_view(), 1);
+    assert_eq!(engine.epoch_manager().current_epoch(), 0);
+    assert!(engine.epoch_manager().has_staged_next(), "still staged");
+    assert_eq!(engine.my_index(), 0);
+    drain(&mut rx);
+    drop(filler);
+
+    engine.advance_to_view(TARGET_VIEW).unwrap();
+    assert_eq!(engine.current_view(), TARGET_VIEW);
+    assert_eq!(engine.epoch_manager().current_epoch(), TARGET_EPOCH);
+    assert!(!engine.epoch_manager().has_staged_next());
+    assert_eq!(engine.my_index(), 2);
+    let transitions: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter(|output| matches!(output, EngineOutput::EpochTransition { .. }))
+        .collect();
+    assert_eq!(transitions.len(), 1, "{transitions:?}");
+    assert!(matches!(
+        transitions[0],
+        EngineOutput::EpochTransition {
+            new_epoch: TARGET_EPOCH,
+            validator_count: 4
+        }
+    ));
+
+    // Catch-up advance.
+    let (mut engine, mut rx) = make();
+    let filler = fill(&engine);
+    assert!(engine.advance_epochs_for_committed_view(QC_VIEW).is_err());
+    assert_eq!(engine.epoch_manager().current_epoch(), 0);
+    assert!(engine.epoch_manager().has_staged_next());
+    drain(&mut rx);
+    drop(filler);
+    engine.advance_epochs_for_committed_view(QC_VIEW).unwrap();
+    assert_eq!(engine.epoch_manager().current_epoch(), TARGET_EPOCH);
+    assert_eq!(engine.my_index(), 2);
+    assert_eq!(epoch_transitions(&drain(&mut rx)), 1);
+}
