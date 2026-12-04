@@ -261,8 +261,13 @@ impl ConsensusService {
             return false;
         }
         // As the gossiped-block path: a follower lagging behind its own
-        // background imports holds those blocks already.
-        if self.bg_import_in_flight || !self.bg_import_queue.is_empty() {
+        // background imports holds those blocks already. The reverse hash
+        // walk, when it holds staged blocks, owns its gap.
+        if self.bg_import_in_flight
+            || !self.bg_import_queue.is_empty()
+            || self.h2_v4_catchup_active
+            || !self.h2_v4_catchup_blocks.is_empty()
+        {
             return false;
         }
         let quorum = self.status_quorum();
@@ -395,6 +400,14 @@ impl ConsensusService {
             }
             Err(CommitQcRejection::NotAnchor(check)) => {
                 debug!(target: "n42::interop::range", %source, number = request.number, ?check, "commit_qc reply is not an anchor here");
+                // No fault, but no anchor either: a status-driven run counts
+                // it like a refusal, so a peer cannot keep its hint alive
+                // with prepare-domain or unknown-epoch answers.
+                self.range_catchup.note_commit_qc_failed(
+                    source,
+                    request.number,
+                    std::time::Instant::now(),
+                );
             }
         }
     }

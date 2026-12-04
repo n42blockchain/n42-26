@@ -82,10 +82,13 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Spacing of `commit_qc/1` requests for an unanchored tail.
 const TAIL_ANCHOR_INTERVAL: Duration = Duration::from_secs(5);
 /// Soft failures (refusals, transport failures, timeouts) since the last
-/// useful range reply, or unanswered `commit_qc/1` requests since the last
-/// Status, after which a peer's Status height no longer sizes a
-/// status-driven run.
+/// useful range reply, or unanswered `commit_qc/1` requests in the run,
+/// after which a peer's Status height no longer sizes a status-driven run.
 const STATUS_HINT_ATTEMPTS: u32 = 3;
+/// After a status-driven run ends, Status hints start no new run for this
+/// long: a peer that reconnects to renew a false claim gets a run (and its
+/// fresh attempts) at most this often. A gossiped block still starts one.
+const STATUS_RUN_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// `N42_SYNC_ANCHOR`: off | observe | enforce.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -299,9 +302,10 @@ struct PeerState {
     /// EWMA (alpha 0.3) of delivered bytes per second.
     throughput: f64,
     /// `commit_qc/1` requests this peer refused, failed or answered with a
-    /// reply that does not verify, since its last Status. Unlike
-    /// `failures`, a range reply does not reset it: a peer that serves
-    /// bodies it cannot certify keeps losing its Status hint.
+    /// reply that is no anchor, in the current status-driven run (cleared
+    /// when a run ends; a new Status does not clear it). Unlike `failures`,
+    /// a range reply does not reset it: a peer that serves bodies it cannot
+    /// certify keeps losing its Status hint.
     commit_qc_failures: u32,
 }
 
@@ -463,6 +467,8 @@ pub struct RangeCatchup {
     /// with nothing staged it fetches up to [`Self::status_height`] instead
     /// of stopping at the head.
     status_driven: bool,
+    /// [`STATUS_RUN_COOLDOWN`] after the last status-driven run.
+    status_cooldown_until: Option<Instant>,
     stats: RangeCatchupStats,
 }
 
@@ -515,6 +521,7 @@ impl RangeCatchup {
             last_tail_anchor_request: None,
             no_commit_qc: HashSet::new(),
             status_driven: false,
+            status_cooldown_until: None,
             stats: RangeCatchupStats::default(),
         }
     }
@@ -561,25 +568,31 @@ impl RangeCatchup {
         let state = self.peers.entry(peer).or_default();
         state.height = height;
         state.connected = true;
-        state.commit_qc_failures = 0;
     }
 
     /// How far a status-driven run fetches, from the Status heights of the
     /// peers whose hint still counts (connected, not excluded, fewer than
     /// [`STATUS_HINT_ATTEMPTS`] soft failures since their last useful reply
-    /// and fewer than that many unanswered `commit_qc/1` requests since
-    /// their Status): the `k`-th highest (k = f+1) when at least `k` such peers
+    /// and fewer than that many unanswered `commit_qc/1` requests in the
+    /// run): the `k`-th highest (k = f+1) when at least `k` such peers
     /// reported, else the highest. One peer's claim therefore sizes a run
     /// only when it is the only source. A hint only says how far to fetch;
     /// nothing fetched is executed without a strict anchor.
     pub fn status_height(&self, k: usize, now: Instant) -> Option<u64> {
+        self.status_height_counting(k, now, true)
+    }
+
+    /// [`Self::status_height`]; `count_failures` false ignores the soft
+    /// failures (a new run starts every hint afresh, see
+    /// [`Self::activate_from_status`]).
+    fn status_height_counting(&self, k: usize, now: Instant, count_failures: bool) -> Option<u64> {
         let mut heights: Vec<u64> = self
             .peers
             .values()
             .filter(|peer| {
                 peer.connected
                     && peer.excluded_until.is_none_or(|until| now >= until)
-                    && peer.failures < STATUS_HINT_ATTEMPTS
+                    && (!count_failures || peer.failures < STATUS_HINT_ATTEMPTS)
                     && peer.commit_qc_failures < STATUS_HINT_ATTEMPTS
             })
             .map(|peer| peer.height)
@@ -594,20 +607,29 @@ impl RangeCatchup {
     /// Starts a run from peers' Status heights when the client is idle and
     /// the highest credible height is a real gap (as [`Self::activate`]).
     /// Only in `enforce` mode: such a run has no bound block, so every block
-    /// it executes must lie below a strict (commit-domain QC) anchor. Returns
-    /// whether the client is active afterwards.
+    /// it executes must lie below a strict (commit-domain QC) anchor. At most
+    /// one run per [`STATUS_RUN_COOLDOWN`]; each run starts every peer's
+    /// soft-failure count afresh (excluded peers stay excluded), so a peer
+    /// that failed transiently can size a later run, and a false claim costs
+    /// at most [`STATUS_HINT_ATTEMPTS`] attempts per run. Returns whether the
+    /// client is active afterwards.
     pub fn activate_from_status(&mut self, head_number: u64, k: usize, now: Instant) -> bool {
         if self.active {
             return true;
         }
-        if self.mode != AnchorMode::Enforce {
+        if self.mode != AnchorMode::Enforce
+            || self.status_cooldown_until.is_some_and(|until| now < until)
+        {
             return false;
         }
-        let Some(height) = self.status_height(k, now) else {
+        let Some(height) = self.status_height_counting(k, now, false) else {
             return false;
         };
         if !self.activate(head_number, height, now) {
             return false;
+        }
+        for state in self.peers.values_mut() {
+            state.failures = 0;
         }
         self.status_driven = true;
         true
@@ -770,8 +792,9 @@ impl RangeCatchup {
     }
 
     /// `peer` refused or failed a `commit_qc/1` request for `number`, or
-    /// answered with a reply that failed verification. In a status-driven
-    /// run (nothing anchors its top but `commit_qc/1`) it backs off, counts
+    /// answered with a reply that is no anchor here. In a status-driven run
+    /// with nothing staged (nothing anchors its top but `commit_qc/1`) it
+    /// backs off, counts
     /// one failure against its Status hint (after
     /// [`STATUS_HINT_ATTEMPTS`] it is neither asked for bodies nor for
     /// anchors in the run), and the unanchored bodies it served are dropped
@@ -780,7 +803,7 @@ impl RangeCatchup {
     /// on its tail. A run below a staged block is anchored from above and
     /// keeps asking (a trailing server certifies its tail later).
     pub fn note_commit_qc_failed(&mut self, peer: PeerId, number: u64, now: Instant) {
-        if !self.active || !self.status_driven {
+        if !self.active || !self.status_driven || self.stop_at.is_some() {
             return;
         }
         self.soft_fail(&peer, now, false);
@@ -1806,8 +1829,16 @@ impl RangeCatchup {
     }
 
     fn deactivate(&mut self) {
+        if self.status_driven {
+            self.status_cooldown_until = Some(Instant::now() + STATUS_RUN_COOLDOWN);
+        }
         self.active = false;
         self.status_driven = false;
+        // A peer's unanswered `commit_qc/1` requests count within one
+        // status-driven run only: a later run starts it afresh.
+        for state in self.peers.values_mut() {
+            state.commit_qc_failures = 0;
+        }
         self.reset_round();
         self.links.clear();
         self.link_order.clear();
@@ -3315,8 +3346,14 @@ mod tests {
         /// second, replies in request order (a silent peer's requests time
         /// out), the tail anchor requests answered by the honest peer with
         /// a verified commit QC and refused by the liar, every ready block
-        /// imported. Returns the head and whether the client stopped.
-        fn run(net: &mut Net, liar_height: u64, k: usize, seconds: u64) -> ((u64, B256), bool) {
+        /// imported. Returns the head and why the client stopped (`None`:
+        /// still active).
+        fn run(
+            net: &mut Net,
+            liar_height: u64,
+            k: usize,
+            seconds: u64,
+        ) -> ((u64, B256), Option<Deactivation>) {
             let honest_height = net.chain.len() as u64;
             let mut client = RangeCatchup::new(RangeCatchupConfig::default(), AnchorMode::Enforce);
             client.note_peer_status(net.honest, honest_height);
@@ -3332,9 +3369,9 @@ mod tests {
             let mut head = (0u64, ROOT);
             for tick in 0..seconds {
                 let at = start + Duration::from_secs(tick);
-                let (requests, _) = client.poll(at, head.0, k, None);
+                let (requests, stopped) = client.poll(at, head.0, k, None);
                 if !client.is_active() {
-                    return (head, true);
+                    return (head, stopped);
                 }
                 for request in requests {
                     if let Some(reply) = net.serve(request) {
@@ -3365,7 +3402,7 @@ mod tests {
                     client.imported(block.number, block.hash);
                 }
             }
-            (head, !client.is_active())
+            (head, client.take_stop())
         }
 
         /// An honest peer's Status head starts the run, which fetches,
@@ -3376,7 +3413,7 @@ mod tests {
             let mut net = Net::new(94, None);
             let (head, stopped) = run(&mut net, 0, K, 120);
             assert_eq!(head, (94, net.chain[93].hash), "the honest head, exactly");
-            assert!(stopped, "caught up: the client switches off");
+            assert_eq!(stopped, Some(Deactivation::CaughtUp));
         }
 
         /// A lying peer next to an honest one, asked first: whether it
@@ -3406,7 +3443,11 @@ mod tests {
                     Liar::ForgesWithBadQc => "forges with bad QCs",
                 };
                 assert_eq!(head, (94, net.chain[93].hash), "{what}: the honest head");
-                assert!(stopped, "{what}: the run ends");
+                assert_eq!(
+                    stopped,
+                    Some(Deactivation::CaughtUp),
+                    "{what}: the run ends caught up"
+                );
                 assert!(net.liar_requests >= 1, "{what}: the liar was asked");
                 assert!(
                     net.liar_requests <= 6,
@@ -3480,6 +3521,66 @@ mod tests {
             );
             enforce.note_peer_status(peer, 33);
             assert!(enforce.activate_from_status(0, K, now));
+        }
+
+        /// A peer's unanswered `commit_qc/1` requests count within one
+        /// status-driven run only, a renewed Status does not clear them in
+        /// the run, a run below a staged block counts none, and a run that
+        /// ends holds back the next Status-started one for
+        /// [`STATUS_RUN_COOLDOWN`] (a gossiped block still starts one).
+        #[test]
+        fn commit_qc_failures_are_per_status_run_and_runs_are_spaced() {
+            let now = Instant::now();
+            let peer = PeerId::random();
+            let mut client = RangeCatchup::new(RangeCatchupConfig::default(), AnchorMode::Enforce);
+            client.note_peer_status(peer, 500);
+            assert!(client.activate_from_status(0, K, now));
+            for _ in 0..STATUS_HINT_ATTEMPTS {
+                client.note_commit_qc_failed(peer, 1, now);
+            }
+            client.note_peer_status(peer, 500);
+            assert_eq!(
+                client.status_height(K, now),
+                None,
+                "a Status renews nothing"
+            );
+            // The hint is gone: the run settles at the head and ends.
+            let mut stopped = None;
+            for tick in 0..5 {
+                let (_, stop) = client.poll(now + Duration::from_secs(tick), 0, K, None);
+                if stop.is_some() {
+                    stopped = stop;
+                    break;
+                }
+            }
+            assert_eq!(stopped, Some(Deactivation::CaughtUp));
+            assert_eq!(
+                client.peers[&peer].commit_qc_failures, 0,
+                "cleared with the run"
+            );
+            let later = Instant::now();
+            assert!(!client.activate_from_status(0, K, later), "spaced");
+            assert!(
+                client.activate_from_status(0, K, later + STATUS_RUN_COOLDOWN),
+                "after the cooldown"
+            );
+
+            // A gossiped block is not held back by the Status cooldown, and a
+            // run below a staged block counts no commit_qc failure.
+            let mut client = RangeCatchup::new(RangeCatchupConfig::default(), AnchorMode::Enforce);
+            client.note_peer_status(peer, 500);
+            assert!(client.activate_from_status(0, K, now));
+            client.poll(now, 0, K, Some(400));
+            client.note_commit_qc_failed(peer, 1, now);
+            assert_eq!(
+                client.peers[&peer].commit_qc_failures, 0,
+                "anchored from above"
+            );
+            client.deactivate();
+            assert!(
+                client.activate(0, 100, now),
+                "a block-driven run starts at once"
+            );
         }
 
         /// The (f+1)-th highest credible height sizes the run; a peer that

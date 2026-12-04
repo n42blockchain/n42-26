@@ -10,12 +10,13 @@
 //!
 //! The rule: a QC this node adopts, pulled or fetched, is verified by the
 //! engine like a message-carried QC and then
-//! - above the current view: goes through the QC jump (lock on it, move to
+//! - at or above the current view (so `qc.view + 1` is ahead): goes through
+//!   the QC jump (lock on it, move to
 //!   `qc.view + 1`, ask for sync, emit `ViewChanged`), exactly as the QC of
 //!   a far-future message. The jump is journalled as the jump always is: the
 //!   lock is offered as the view entry before the first signature in the new
 //!   view, and the orchestrator snapshots on `ViewChanged`;
-//! - not above the view and above the lock: taken as the lock (AM38 item 1).
+//! - below the view and above the lock: taken as the lock (AM38 item 1).
 //!
 //! The vote floor (AM43) and every vote clock are untouched: the jump casts
 //! no vote, and the floor is never lowered. No client depends on a peer
@@ -29,12 +30,12 @@ use crate::error::ConsensusResult;
 /// What [`ConsensusEngine::adopt_verified_qc`] did with a QC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QcAdoption {
-    /// Above the view, verified: the engine jumped to `qc.view + 1`.
+    /// At or above the view, verified: the engine jumped to `qc.view + 1`.
     Jumped,
-    /// At or below the view: the lock is at least this QC now (or the QC
-    /// did not verify; the engine ignores it either way).
+    /// Below the view (or the genesis QC): no jump; the QC raised the lock
+    /// if it was above it and verified.
     NotAbove,
-    /// Above the view but it does not verify: ignored.
+    /// At or above the view but it does not verify: ignored.
     Unverified,
 }
 

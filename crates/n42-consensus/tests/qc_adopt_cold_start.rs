@@ -1,4 +1,5 @@
-//! Cold start: every member of a 4-validator set starts at view 1 with the
+//! Cold start (native signing domain; the H2-v4 Commit(0) check of the
+//! CP1 anchor is covered by the orchestrator tests): every member of a 4-validator set starts at view 1 with the
 //! genesis lock (a fleet started from one CP1 bundle: no consensus journal,
 //! no peer pre-positioned high). The chain they share has its highest QC at
 //! view `V`, and every member holds the vote floor `F > V`.
@@ -39,6 +40,8 @@ struct Fleet {
     outputs: Vec<mpsc::Receiver<EngineOutput>>,
     committed: Vec<(u64, B256)>,
     proposed: HashSet<(usize, u64)>,
+    /// Views of every Round-1 vote and CommitVote sent.
+    votes: Vec<u64>,
 }
 
 fn keys() -> Vec<BlsSecretKey> {
@@ -95,6 +98,7 @@ impl Fleet {
             outputs,
             committed: Vec::new(),
             proposed: HashSet::new(),
+            votes: Vec::new(),
         }
     }
 
@@ -112,6 +116,11 @@ impl Fleet {
                             }
                         }
                         EngineOutput::SendToValidator(to, message) => {
+                            match &message {
+                                ConsensusMessage::Vote(vote) => self.votes.push(vote.view),
+                                ConsensusMessage::CommitVote(vote) => self.votes.push(vote.view),
+                                _ => {}
+                            }
                             queue.push((to as usize, message));
                         }
                         EngineOutput::BlockCommitted {
@@ -213,6 +222,12 @@ fn cold_start_fleet_adopts_the_chain_qc_and_commits_above_the_floor() {
     assert!(
         round < 10,
         "reached the floor within {round} timeout rounds"
+    );
+    assert!(!fleet.votes.is_empty(), "the commit was voted for");
+    assert!(
+        fleet.votes.iter().all(|view| *view > F),
+        "no vote at or below the floor: {:?}",
+        fleet.votes
     );
     assert!(
         fleet.committed.iter().all(|(view, _)| *view > F),

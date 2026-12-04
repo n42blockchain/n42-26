@@ -88,8 +88,8 @@ vote at or below it, never lowered). No client depends on a peer advancing first
   in every enforce run; the header gate and execution still run on every import.
 - `status_height(k)`: the (f+1)-th highest height of the peers whose hint still counts
   (connected, not excluded, fewer than `STATUS_HINT_ATTEMPTS` = 3 soft failures since their last
-  useful reply, fewer than 3 unanswered `commit_qc/1` requests since their last Status); the
-  highest when fewer than f+1 such peers reported (one source).
+  useful reply, fewer than 3 unanswered `commit_qc/1` requests in the run); the highest when
+  fewer than f+1 such peers reported (one source).
 - With nothing staged, a status-driven poll's goal is that height (recomputed every poll), with
   no slack; a peer that keeps failing drops out and the run ends caught up instead of waiting.
 - A status-driven run fetches upward from the head (the top is a peer's claim, not an anchor):
@@ -101,6 +101,9 @@ vote at or below it, never lowered). No client depends on a peer advancing first
   trailing server certifies its tail later).
 - A status-driven stall sets no cooldown, so it never holds back a run a gossiped block would
   start.
+- At most one status-driven run per `STATUS_RUN_COOLDOWN` (30 s); each starts every peer's
+  soft-failure count afresh (excluded peers stay excluded), and its `commit_qc/1` failure counts
+  are cleared when it ends, so a later block-driven run never inherits them.
 - `n42-network`: the validated Status response is logged at info (it was debug, which is why
   the follower's log showed nothing after `queued gov5 Status handshake`).
 
@@ -128,13 +131,32 @@ vote at or below it, never lowered). No client depends on a peer advancing first
   k = 1; the head is always the honest head, at most 6 range and 3 `commit_qc/1` requests to
   the liar), `a_lone_lying_status_peer_moves_nothing_and_holds_nothing`,
   `status_hints_start_runs_only_in_enforce_and_on_a_real_gap`,
-  `status_height_ignores_one_peers_claim_and_failing_peers`.
+  `status_height_ignores_one_peers_claim_and_failing_peers`,
+  `commit_qc_failures_are_per_status_run_and_runs_are_spaced`.
 - `n42-init-snapshot` `cp1_init_writes_a_datadir_the_node_starts_from`: the record carries the
   anchor QC, it decodes to the recorded view and block, a mismatched record is refused.
 - `cargo clippy --all-targets -- -D warnings` clean; `cargo test -p n42-consensus
   -p n42-consensus-service -p n42-network` and the `n42-init-snapshot` tests pass.
 
-## 5. Status and follow-ups
+## 5. Review round (subagent review of 0509ef1)
+
+No safety finding. Liveness findings fixed:
+- `commit_qc_failures` outlived the run and could exclude honest peers from a later
+  block-driven run: cleared in `deactivate`; a new Status no longer resets it mid-run.
+- A liar could renew its attempts by reconnecting, and a `NotAnchor` answer cost it nothing:
+  the 30 s status-run cooldown, and `NotAnchor` now counts as an unanswered request.
+- `note_commit_qc_failed` acted after a block was staged: it now acts only with nothing staged.
+- `consider_status_catchup` now also defers to the reverse walk (`h2_v4_catchup_active`,
+  staged blocks).
+- Tests: the status-driven runs assert `Deactivation::CaughtUp`; the cold-start test asserts
+  no Round-1 or commit vote at or below the floor; a vacuous assertion was removed; new
+  `commit_qc_failures_are_per_status_run_and_runs_are_spaced`.
+- Known limit: a status-driven run puts the node in catch-up (votes suspended) while it runs. A
+  validator with at least f+1 credible peers in sync never starts one on a single false claim
+  (the (f+1)-th height is not a gap); with fewer peers a false claim costs at most one run
+  (bounded by the stall timeout) per 30 s.
+
+## 6. Status and follow-ups
 
 - Done: engine entry, (a) and (b), Status-triggered catch-up, tests, devlog.
 - Not done: a periodic Status re-probe (Status is exchanged on connect only; a node that falls

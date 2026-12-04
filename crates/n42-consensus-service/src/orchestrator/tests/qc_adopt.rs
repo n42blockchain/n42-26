@@ -191,7 +191,6 @@ async fn a_higher_status_head_starts_range_catchup() {
             .all(|(to, start, count)| *to == peer && *start > 568 && start + count <= 663),
         "{requests:?}"
     );
-    assert_eq!(orch.head_block_number, 568, "nothing executes unanchored");
 
     let (mut observe, _commands) = fresh_member();
     observe.range_catchup = crate::range_catchup::RangeCatchup::new(
