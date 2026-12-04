@@ -451,6 +451,13 @@ pub struct ConsensusEngine {
     /// start; set by the node from the snapshot through
     /// [`ConsensusEngine::set_proposal_floor`].
     pub(super) proposal_floor: ViewNumber,
+    /// The view this leader reserved for its proposal in this process: the
+    /// view's Round-1 watermark is durable in the vote log, so a restart
+    /// never proposes or seals in it again. Reserved before the build starts
+    /// ([`ConsensusEngine::reserve_proposal`]); 0 when none.
+    pub(super) proposal_reserved_view: ViewNumber,
+    /// `(view, block)` of the last Proposal this engine signed.
+    pub(super) last_proposal: Option<(ViewNumber, B256)>,
     /// AM38 item 6: `view -> (block, justify view)` of each Round-1 vote this
     /// engine emitted from a pending proposal, so the outer node can check
     /// the header view against the proposal's justify before the vote leaves.
@@ -557,6 +564,8 @@ impl ConsensusEngine {
             refused_blocks: BoundedFifoMap::new(64),
             round1_check_required: false,
             proposal_floor: 0,
+            proposal_reserved_view: 0,
+            last_proposal: None,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             highest_verified_tc: None,
@@ -685,6 +694,8 @@ impl ConsensusEngine {
             refused_blocks: BoundedFifoMap::new(64),
             round1_check_required: false,
             proposal_floor: 0,
+            proposal_reserved_view: 0,
+            last_proposal: None,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             highest_verified_tc: None,

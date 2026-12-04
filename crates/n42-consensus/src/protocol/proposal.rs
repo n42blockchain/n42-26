@@ -1,7 +1,6 @@
 use alloy_primitives::B256;
 use n42_primitives::consensus::{ConsensusMessage, PrepareQC, Proposal, ViewNumber};
 
-use super::round::Phase;
 use super::state_machine::{ConsensusEngine, EngineOutput, EquivocationKind, SignedMessage};
 use crate::error::{ConsensusError, ConsensusResult};
 
@@ -132,50 +131,19 @@ impl ConsensusEngine {
     ) -> ConsensusResult<()> {
         let view = self.round_state.current_view();
 
-        // AM34 item 3: no certificate can exist for the last view, so nothing
-        // is proposed in it.
-        if !crate::validator::certifiable_view(view) {
-            tracing::error!(target: "n42::cl::proposal", view, %block_hash, "view 2^64-1 reached, not proposing (AM34)");
+        // One rule set for the orchestrator's pre-build query and this final
+        // decision (AM34, leader, AM38 restart floor, AM43 abstain / vote
+        // floor, E7a, AM42 catch-up, journalled vote, phase): see
+        // `propose_gate.rs`.
+        if let Err(refusal) = self.may_propose(view) {
+            self.log_propose_refusal(view, block_hash, refusal);
             return Ok(());
         }
-
-        if !self.is_current_leader() {
-            tracing::debug!(target: "n42::cl::proposal", view, "not leader, ignoring block ready");
-            return Ok(());
-        }
-
-        // AM38 item 9: no proposal at or below the persisted current view this
-        // node restarted from. It may have proposed there before the crash;
-        // the view is left by timeout like any view whose leader is silent.
-        if view <= self.proposal_floor {
-            tracing::warn!(target: "n42::cl::proposal", view, floor = self.proposal_floor, %block_hash,
-                "not proposing at or below the persisted restart view (AM38)");
-            return Ok(());
-        }
-
-        // AM43: no proposal while abstaining (journal missing, no floor
-        // source), and none at or below the vote floor (the node could not
-        // self-vote there either).
-        if self.round_state.abstaining() || view <= self.round_state.vote_floor() {
-            self.log_abstaining();
-            tracing::debug!(target: "n42::cl::proposal", view, floor = self.round_state.vote_floor(),
-                abstaining = self.round_state.abstaining(), %block_hash,
-                "not proposing: abstaining or at or below the AM43 vote floor");
-            return Ok(());
-        }
-
-        // E7a: after its Timeout(view) the leader casts no vote in `view`, so
-        // it cannot self-vote on a proposal there. Do not sign one either
-        // (this also covers a restart whose journalled timeout view is above
-        // the snapshot's proposal floor).
-        if self.round_state.timed_out_in(view) {
-            tracing::warn!(target: "n42::cl::proposal", view, timeout_view = self.round_state.last_timeout_view(), %block_hash,
-                "not proposing in a view this node sent a Timeout in (E7a)");
-            return Ok(());
-        }
-
-        if self.round_state.phase() != Phase::WaitingForProposal {
-            tracing::debug!(target: "n42::cl::proposal", view, phase = ?self.round_state.phase(), "not in proposal phase");
+        // The view's durable reservation (Round-1 watermark, fsync) precedes
+        // the signature. The orchestrator reserved it before the build; a
+        // caller that did not is reserved here.
+        if let Err(refusal) = self.reserve_proposal(view)? {
+            self.log_propose_refusal(view, block_hash, refusal);
             return Ok(());
         }
 
@@ -273,11 +241,14 @@ impl ConsensusEngine {
             );
             return Ok(());
         }
-        self.ensure_view_entry_durable(view)?;
+        // The self-vote's durable record is the proposal reservation, written
+        // (fsync) before the build; the self-vote never comes before it.
+        if self.proposal_reserved_view != view {
+            return Err(ConsensusError::VoteLogFsync(format!(
+                "leader self-vote in view {view} without its durable reservation"
+            )));
+        }
         self.round_state.record_vote(view);
-        // Persist the leader self-vote with the same crash-safety contract as
-        // send_vote(); a fsync failure aborts the proposal.
-        self.vote_log.record_vote(view)?;
         // Reuse the vote_msg computed above (same view + block_hash).
         let leader_vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
         if let Some(ref mut collector) = self.vote_collector {
@@ -285,6 +256,7 @@ impl ConsensusEngine {
         }
 
         self.view_timing.proposal_sent = Some(std::time::Instant::now());
+        self.last_proposal = Some((view, block_hash));
         self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(
             proposal,
         )))?;

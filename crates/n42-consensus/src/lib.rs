@@ -59,7 +59,7 @@ pub use protocol::quorum::{
 pub use protocol::state_machine::{AuthenticatedConsensusMessage, FUTURE_VIEW_WINDOW};
 pub use protocol::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EquivocationKind, EquivocationProof,
-    EntryCertificate, JoinCertificate, QcAdoption, RejoinEntry, SignedMessage, ViewEntryStart,
+    EntryCertificate, JoinCertificate, ProposeRefusal, QcAdoption, RejoinEntry, SignedMessage, ViewEntryStart,
     ViewTiming,
 };
 pub use profile1_wire::{
