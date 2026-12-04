@@ -36,7 +36,7 @@ pub(crate) fn intrinsic_rules<C: EthChainSpec + EthereumHardforks + ?Sized>(
     }
 }
 
-/// The check's view of a transaction (authorities recovered).
+/// The check's view of a transaction (authorities recovered later, by stage 3).
 pub(crate) fn plan_tx(
     tx: &n42_tx_types::N42TxEnvelope,
     sender: Result<alloy_primitives::Address, String>,

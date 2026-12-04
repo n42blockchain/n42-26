@@ -949,6 +949,81 @@ async fn gap1_a_retried_check_runs_again_once_its_parent_imports() {
     assert_eq!(el.checked().len(), 2);
 }
 
+/// Every report until none arrives for half a second, each handled as the
+/// loop handles it; returns how many came.
+async fn drain_check_reports(orch: &mut ConsensusService) -> usize {
+    let mut reports = 0;
+    while let Ok(Some(done)) =
+        tokio::time::timeout(Duration::from_millis(500), orch.deferred_check_rx.recv()).await
+    {
+        reports += 1;
+        orch.handle_deferred_check_report(done);
+    }
+    reports
+}
+
+/// The re-run cap is per block, not per chain of reports. Two reports of
+/// the same block (a second first run after its block data came again, or
+/// a late report of an earlier run) used to start a re-run each: two
+/// concurrent re-runs, each counting its own 3 (6 in all). A kept Retry
+/// was replaced by the newer report and its count, which restarted the
+/// cap. A Retry that lands after the block's definite verdict (a stale
+/// run) used to be run again too.
+#[tokio::test]
+async fn gap1_the_rerun_cap_holds_per_block_across_concurrent_reports() {
+    use crate::deferred_check::DeferredCheck;
+    let (_, gate) = v1();
+    let (engine, output_rx) = make_test_engine();
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+    // An empty script: every run answers Retry.
+    let el = ScriptedCheck::new(Vec::new());
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+    orch.el = Some(el.clone());
+    let mut orch = orch.with_profile1_gate(gate);
+
+    // The parent imported; two first-run Retries of the block land, the
+    // second while the re-run started by the first is still running.
+    let (parent, block) = (B256::repeat_byte(0xc0), B256::repeat_byte(0xc1));
+    orch.rerun_deferred_checks_after(parent);
+    orch.handle_deferred_check_report(retry_report(parent, block, 0));
+    orch.handle_deferred_check_report(retry_report(parent, block, 0));
+    drain_check_reports(&mut orch).await;
+    assert_eq!(
+        el.checked().len(),
+        usize::from(MAX_DEFERRED_CHECK_RERUNS),
+        "at most {MAX_DEFERRED_CHECK_RERUNS} re-runs of one block"
+    );
+    // Out of re-runs: a further first-run Retry of the block does not
+    // start a new count.
+    orch.handle_deferred_check_report(retry_report(parent, block, 0));
+    assert_eq!(drain_check_reports(&mut orch).await, 0);
+
+    // A kept Retry is not reset by a later report with a lower count.
+    let (parent, block) = (B256::repeat_byte(0xd0), B256::repeat_byte(0xd1));
+    let before = el.checked().len();
+    orch.handle_deferred_check_report(retry_report(parent, block, MAX_DEFERRED_CHECK_RERUNS - 1));
+    orch.handle_deferred_check_report(retry_report(parent, block, 0));
+    assert_eq!(orch.deferred_check_retries.len(), 1);
+    orch.rerun_deferred_checks_after(parent);
+    drain_check_reports(&mut orch).await;
+    assert_eq!(el.checked().len() - before, 1, "one re-run left, not a fresh three");
+
+    // A Retry that lands after the block's definite verdict is stale: it
+    // is neither kept nor run again.
+    let (parent, block) = (B256::repeat_byte(0xe0), B256::repeat_byte(0xe1));
+    let before = el.checked().len();
+    orch.handle_deferred_check_report(DeferredCheckDone {
+        outcome: DeferredCheck::Checked,
+        ..retry_report(parent, block, 0)
+    });
+    orch.handle_deferred_check_report(retry_report(parent, block, 0));
+    assert!(orch.deferred_check_retries.is_empty());
+    orch.rerun_deferred_checks_after(parent);
+    assert_eq!(drain_check_reports(&mut orch).await, 0);
+    assert_eq!(el.checked().len(), before);
+}
+
 /// Unsupported keeps today's rule: an execution layer without the check
 /// leaves the engine releasing the vote on the import; one that runs it
 /// makes the engine wait for the verdict. Off Profile 1 no Retry is kept.

@@ -23,7 +23,12 @@
 //!
 //! [`deferred_tx_plan`] runs stages 0 to 3, [`check_sender_states`] stages
 //! 4 and 5, and [`IncludabilityFilter`] applies the same rule to the block a
-//! leader builds. The header/body binding ids (`tx_root`, `rewards_root`,
+//! leader builds. EIP-7702 authorities are recovered (one ecrecover each)
+//! only when stage 3 reads them ([`Authorities`]): every cheaper stateless
+//! stage runs first, so a block refused by stages 0 to 2 costs no authority
+//! recovery. Stage 3 is the only reader of the authorities and it follows
+//! stages 0 to 2 in the draft's order, so the deferral cannot change the
+//! reported id. The header/body binding ids (`tx_root`, `rewards_root`,
 //! `block_size`) are checked before these, by the caller that has the
 //! header (`n42-node` `el/deferred.rs`). Every sum is computed without wrapping.
 //!
@@ -434,7 +439,45 @@ pub struct PlanTx {
     pub authorizations: u64,
     /// The authorities that recover ([`recover_authority`]), in tuple order;
     /// a tuple that does not recover is left out.
-    pub authorities: Vec<Address>,
+    pub authorities: Authorities,
+}
+
+/// The EIP-7702 authorities of a [`PlanTx`]: already recovered, or the
+/// signed tuples, recovered only when stage 3 (or the builder's filter at
+/// the same point) reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Authorities {
+    /// Recovered authorities, in tuple order.
+    Recovered(Vec<Address>),
+    /// Signed tuples, recovered on read ([`Self::iter`]).
+    Signed(Vec<alloy_eips::eip7702::SignedAuthorization>),
+}
+
+impl Default for Authorities {
+    fn default() -> Self {
+        Self::Recovered(Vec::new())
+    }
+}
+
+impl From<Vec<Address>> for Authorities {
+    fn from(authorities: Vec<Address>) -> Self {
+        Self::Recovered(authorities)
+    }
+}
+
+impl Authorities {
+    /// The authorities that recover, in tuple order, recovered lazily: a
+    /// caller that stops early recovers no later tuple.
+    pub fn iter(&self) -> impl Iterator<Item = Address> + '_ {
+        let (recovered, signed): (&[Address], &[_]) = match self {
+            Self::Recovered(authorities) => (authorities, &[]),
+            Self::Signed(tuples) => (&[], tuples),
+        };
+        recovered
+            .iter()
+            .copied()
+            .chain(signed.iter().filter_map(recover_authority))
+    }
 }
 
 /// One transaction of a block: decoded, or why it does not decode.
@@ -450,6 +493,8 @@ const SECP256K1_N: U256 = alloy_primitives::uint!(
 /// and secp256k1 recovery succeeds. evm2's executor applies the same bounds
 /// (`ethereum/lazy_eip7702.rs` `recover_authority`).
 pub fn recover_authority(auth: &alloy_eips::eip7702::SignedAuthorization) -> Option<Address> {
+    #[cfg(test)]
+    tests::AUTHORITY_RECOVERIES.with(|count| count.set(count.get() + 1));
     let half = SECP256K1_N >> 1;
     let (r, s) = (auth.r(), auth.s());
     if auth.y_parity() > 1 || r.is_zero() || r >= SECP256K1_N || s.is_zero() || s > half {
@@ -462,7 +507,8 @@ pub fn recover_authority(auth: &alloy_eips::eip7702::SignedAuthorization) -> Opt
 }
 
 /// The check's view of a decoded transaction with its sender (stage 0 is
-/// left to [`deferred_tx_plan`]): authorities are recovered here.
+/// left to [`deferred_tx_plan`]). Authorities are not recovered here: stage
+/// 3 recovers them, after every cheaper stage passed ([`Authorities`]).
 pub fn plan_tx(tx: &n42_tx_types::N42TxEnvelope, sender: Result<Address, String>) -> PlanTx {
     use alloy_consensus::Transaction as _;
     use alloy_eips::Typed2718 as _;
@@ -486,7 +532,7 @@ pub fn plan_tx(tx: &n42_tx_types::N42TxEnvelope, sender: Result<Address, String>
         authorizations: tx.authorization_list().map_or(0, |list| list.len() as u64),
         authorities: tx
             .authorization_list()
-            .map(|list| list.iter().filter_map(recover_authority).collect())
+            .map(|list| Authorities::Signed(list.to_vec()))
             .unwrap_or_default(),
     }
 }
@@ -730,11 +776,16 @@ pub fn deferred_tx_plan(header: PlanHeader, txs: &[BlockTx]) -> Result<Plan, Ref
             format!("block {number}: gas limits sum to {block_gas}, above {}", header.gas_limit),
         ));
     }
-    // Stage 3: no recovered authority sends in the block.
+    // Stage 3: no recovered authority sends in the block. The authorities
+    // are recovered here, by transaction index and in tuple order, and the
+    // first hit ends the stage: the same index and authority as recovering
+    // them all first, with no ecrecover on a block stages 0 to 2 refused.
     let senders: std::collections::HashSet<Address> =
         decoded.iter().map(|(from, _)| *from).collect();
     for (index, (_, tx)) in decoded.iter().enumerate() {
-        if let Some(authority) = tx.authorities.iter().find(|authority| senders.contains(*authority)) {
+        if let Some(authority) =
+            tx.authorities.iter().find(|authority| senders.contains(authority))
+        {
             return Err(Refusal::new(
                 CheckId::AuthorityIsSender,
                 Some(index),
@@ -928,9 +979,10 @@ impl IncludabilityFilter {
         if u128::from(self.block_gas) + u128::from(tx.gas_limit) > u128::from(self.header.gas_limit) {
             return refuse(CheckId::BlockGas, format!("block {number}: the gas limits would exceed the block's"));
         }
+        // Recovered only now, after the cheaper checks above passed.
+        let authorities: Vec<Address> = tx.authorities.iter().collect();
         if self.authorities.contains(&from)
-            || tx
-                .authorities
+            || authorities
                 .iter()
                 .any(|authority| *authority == from || self.senders.contains_key(authority))
         {
@@ -973,7 +1025,7 @@ impl IncludabilityFilter {
             sender: from,
             gas_limit: tx.gas_limit,
             track,
-            authorities: tx.authorities.clone(),
+            authorities,
         })
     }
 
@@ -1017,6 +1069,13 @@ impl DeferredCheck {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// [`recover_authority`] calls on this thread (the check runs on the
+        /// caller's thread).
+        pub(super) static AUTHORITY_RECOVERIES: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(0) };
+    }
+
     const CHAIN: u64 = 1144;
 
     fn address(byte: u8) -> Address {
@@ -1038,7 +1097,7 @@ mod tests {
             input: Default::default(),
             access_list: None,
             authorizations: 0,
-            authorities: Vec::new(),
+            authorities: Authorities::default(),
         }
     }
 
@@ -1120,7 +1179,7 @@ mod tests {
         set_code.tx_type = 4;
         set_code.gas_limit = 100_000;
         set_code.authorizations = 1;
-        set_code.authorities = vec![a];
+        set_code.authorities = vec![a].into();
         let hdr = header(1_000_000, 1);
         // Either order, and self-sponsored.
         let both = ok(vec![set_code.clone(), transfer(a, 0, c, 1)]);
@@ -1128,7 +1187,7 @@ mod tests {
         let reverse = ok(vec![transfer(a, 0, c, 1), set_code.clone()]);
         assert_eq!(id(check_block(hdr, &reverse, rich)), (CheckId::AuthorityIsSender, Some(1)));
         let mut own = set_code.clone();
-        own.authorities = vec![b];
+        own.authorities = vec![b].into();
         assert_eq!(id(check_block(hdr, &ok(vec![own]), rich)), (CheckId::AuthorityIsSender, Some(0)));
         // A relayed authorization alone is fine.
         assert_eq!(check_block(hdr, &ok(vec![set_code]), rich), Ok(()));
@@ -1217,9 +1276,9 @@ mod tests {
         auth_of_a.tx_type = 4;
         auth_of_a.gas_limit = 100_000;
         auth_of_a.authorizations = 1;
-        auth_of_a.authorities = vec![a];
+        auth_of_a.authorities = vec![a].into();
         let mut auth_of_c = auth_of_a.clone();
-        auth_of_c.authorities = vec![c];
+        auth_of_c.authorities = vec![c].into();
         let candidates = [
             transfer(a, 0, b, 1),      // admitted
             transfer(a, 1, b, 1),      // a's worst case for two exceeds its balance
@@ -1294,5 +1353,131 @@ mod tests {
         assert_eq!(floor_gas(call(&[0, 7], false, false)), Some(15_000 + 128));
         assert_eq!(floor_gas(IntrinsicInput { access_list: Some((1, 1)), ..call(b"", true, false) }), Some(21_000 + 52 * 64));
         assert_eq!(floor_gas(create(&[1; 33])), Some(24_000 + 33 * 64));
+    }
+
+    /// An EIP-7702 tuple signed by the key `seed` repeated, and its
+    /// authority.
+    fn signed_tuple(seed: u8) -> (alloy_eips::eip7702::SignedAuthorization, Address) {
+        let auth = alloy_eips::eip7702::Authorization {
+            chain_id: U256::from(CHAIN),
+            address: address(0xde),
+            nonce: 0,
+        };
+        let key = secp256k1::SecretKey::from_secret_bytes([seed; 32]).expect("key");
+        let digest = secp256k1::Message::from_digest(auth.signature_hash().0);
+        let (id, compact) =
+            secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(digest, &key)
+                .serialize_compact();
+        let signature = alloy_primitives::Signature::new(
+            U256::from_be_slice(&compact[..32]),
+            U256::from_be_slice(&compact[32..]),
+            id == secp256k1::ecdsa::RecoveryId::One,
+        );
+        let signed = auth.into_signed(signature);
+        let authority = recover_authority(&signed).expect("the tuple recovers");
+        (signed, authority)
+    }
+
+    fn recoveries() -> u64 {
+        AUTHORITY_RECOVERIES.with(std::cell::Cell::get)
+    }
+
+    /// The plan with lazy authorities, the recoveries it made, and the
+    /// verdict of the same block with every authority recovered up front
+    /// (the order before the deferral): the two verdicts must be equal.
+    fn plan_lazily(hdr: PlanHeader, txs: &[PlanTx]) -> (Result<Plan, Refusal>, u64) {
+        let eager: Vec<BlockTx> = txs
+            .iter()
+            .map(|tx| {
+                let mut tx = tx.clone();
+                tx.authorities = Authorities::Recovered(tx.authorities.iter().collect());
+                Ok(tx)
+            })
+            .collect();
+        let eager = deferred_tx_plan(hdr, &eager);
+        let before = recoveries();
+        let lazy = deferred_tx_plan(hdr, &ok(txs.to_vec()));
+        let made = recoveries() - before;
+        assert_eq!(lazy, eager, "the deferral changes no verdict");
+        (lazy, made)
+    }
+
+    /// A block a cheap stateless stage (0 to 2) refuses recovers no
+    /// EIP-7702 authority; stage 3 recovers only up to its first hit; the
+    /// builder's filter recovers none for a candidate its cheaper checks
+    /// refuse. Each verdict equals the eager one, id, index and text.
+    #[test]
+    fn cheap_refusals_recover_no_authority() {
+        let (sponsor, sink) = (address(0xb2), address(0xc3));
+        let tuples: Vec<_> = (1..=3).map(signed_tuple).collect();
+        let mut set_code = transfer(sponsor, 0, sink, 0);
+        set_code.tx_type = 4;
+        set_code.gas_limit = 200_000;
+        set_code.authorizations = tuples.len() as u64;
+        set_code.authorities =
+            Authorities::Signed(tuples.iter().map(|(tuple, _)| tuple.clone()).collect());
+        let hdr = header(1_000_000, 1);
+        // `plan_tx`, the vote path's and the builder's view, recovers none.
+        let envelope = {
+            use alloy_consensus::SignableTransaction as _;
+            use alloy_eips::{Decodable2718 as _, Encodable2718 as _};
+            let tx = alloy_consensus::TxEip7702 {
+                chain_id: CHAIN,
+                gas_limit: 200_000,
+                max_fee_per_gas: 1_000_000_000,
+                max_priority_fee_per_gas: 1,
+                to: sink,
+                authorization_list: tuples.iter().map(|(tuple, _)| tuple.clone()).collect(),
+                ..Default::default()
+            };
+            let signature = signed_tuple(9).0.signature().expect("a signature");
+            let raw = alloy_consensus::TxEnvelope::from(tx.into_signed(signature)).encoded_2718();
+            n42_tx_types::N42TxEnvelope::decode_2718_exact(&raw).expect("decodes")
+        };
+        let before = recoveries();
+        let planned = plan_tx(&envelope, Ok(sponsor));
+        assert_eq!(recoveries() - before, 0);
+        assert_eq!(planned.authorities, set_code.authorities);
+        let refused = |result: (Result<Plan, Refusal>, u64)| match result {
+            (Err(refusal), made) => (refusal.id, refusal.index, made),
+            other => panic!("{other:?}"),
+        };
+
+        // Stage 1 at a later index (fee cap below the base fee).
+        let mut cheap = transfer(address(0xa5), 0, sink, 1);
+        cheap.max_fee_per_gas = 0;
+        cheap.max_priority_fee_per_gas = Some(0);
+        let txs = [set_code.clone(), cheap];
+        assert_eq!(refused(plan_lazily(hdr, &txs)), (CheckId::FeeCapBelowBaseFee, Some(1), 0));
+        // Stage 0 at a later index (the sender does not recover).
+        let mut unsigned = transfer(address(0xa5), 0, sink, 1);
+        unsigned.sender = Err("bad signature".into());
+        let txs = [set_code.clone(), unsigned];
+        assert_eq!(refused(plan_lazily(hdr, &txs)), (CheckId::Signature, Some(1), 0));
+        // Stage 2 (the sum of gas limits).
+        let txs = [set_code.clone(), transfer(address(0xa5), 0, sink, 1)];
+        assert_eq!(refused(plan_lazily(header(200_000, 1), &txs)), (CheckId::BlockGas, None, 0));
+
+        // Stage 3: the second authority sends in the block; the third tuple
+        // is never recovered.
+        let txs = [set_code.clone(), transfer(tuples[1].1, 0, sink, 1)];
+        assert_eq!(refused(plan_lazily(hdr, &txs)), (CheckId::AuthorityIsSender, Some(0), 2));
+        // A block that passes recovers every tuple once.
+        let passing = [set_code.clone(), transfer(address(0xa5), 0, sink, 1)];
+        let (plan, made) = plan_lazily(hdr, &passing);
+        assert!(plan.is_ok());
+        assert_eq!(made, 3);
+
+        // The builder's filter: a candidate refused by a cheaper check
+        // recovers nothing; an admitted one recovers its tuples once.
+        let filter = IncludabilityFilter::new(header(100_000, 1));
+        let before = recoveries();
+        let verdict = filter.admit(&set_code, rich).map(|_| ());
+        assert_eq!(verdict.map_err(|e| e.map_err(|r| r.id)), Err(Err(CheckId::BlockGas)));
+        assert_eq!(recoveries() - before, 0);
+        let filter = IncludabilityFilter::new(hdr);
+        let before = recoveries();
+        assert!(filter.admit(&set_code, rich).is_ok());
+        assert_eq!(recoveries() - before, 3);
     }
 }
