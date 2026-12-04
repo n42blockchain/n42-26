@@ -40,7 +40,7 @@ pub use deferred_mismatch::{
     deferred_mismatch_lines, log_deferred_mismatch, note_proposal_context, proposal_context,
 };
 pub use executed_fields::{
-    CarriedMismatch, ExecutedFields, ExecutedFieldsError, RestartError, carried_mismatch, executed_fields, record_carried_mismatch, require_head_result, install_executed_fields_log,
+    CarriedMismatch, ExecutedFields, ExecutedFieldsError, RestartError, carried_mismatch, executed_fields, record_carried_mismatch, require_head_result, install_executed_fields_log, install_executed_fields_log_pinned,
     remember_executed_fields, wait_for_executed_fields,
 };
 pub use gov5_native_header::{

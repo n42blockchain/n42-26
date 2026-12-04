@@ -18,6 +18,13 @@
 //! record (a crash mid-append) is cut off on open. The log is bound to the
 //! chain's genesis hash and compacted to its last [`KEEP_DURABLE`] records.
 //!
+//! Pinned blocks are exempt from both bounds: genesis, and the pivot of a
+//! CP1 checkpoint start (the node's QMDB execution base, whose result no
+//! later block re-derives). They are never evicted from memory, and a
+//! compaction rewrites them first. Pins are given when the log is opened,
+//! before any record is loaded, so a restart keeps them however many blocks
+//! followed.
+//!
 //! Semantics follow n42-rs `qmdb-reth/src/executed_fields.rs`; the
 //! persistence is new. Unlike n42-rs there are no partial entries (both
 //! halves are filed together by the state-root job) and no reading of fields
@@ -85,9 +92,10 @@ impl ExecutedFields {
 
 /// Blocks kept in memory: a validator needs the parent, a leader the
 /// parent, a restart the persisted head; a few views of forks besides.
+/// Pinned blocks come on top of these.
 pub const KEEP: usize = 256;
 
-/// Records the durable log is compacted to.
+/// Records the durable log is compacted to, pinned blocks besides.
 pub const KEEP_DURABLE: usize = 1024;
 
 /// The log is rewritten to [`KEEP_DURABLE`] records once it holds this many.
@@ -242,11 +250,16 @@ fn write_log(
 }
 
 /// The executed-fields registry: the last [`KEEP`] results in memory and,
-/// with a sidecar, every result durably.
+/// with a sidecar, every result durably. Pinned blocks are kept in both
+/// whatever their age.
 #[derive(Debug, Default)]
 pub struct ExecutedFieldsRegistry {
     by_hash: HashMap<B256, ExecutedFields>,
+    /// The unpinned blocks in memory, oldest first: the eviction order.
     order: VecDeque<B256>,
+    /// Blocks never evicted nor compacted away (genesis, a CP1 pivot): a
+    /// handful, so a vector.
+    pinned: Vec<B256>,
     sidecar: Option<Sidecar>,
 }
 
@@ -258,9 +271,25 @@ impl ExecutedFieldsRegistry {
 
     /// Opens (or creates) the durable log at `path` for the chain with
     /// `genesis_hash`, loading its records. A torn or corrupt tail is cut off
-    /// at the last whole record; a log of another chain is refused.
+    /// at the last whole record; a log of another chain is refused. Genesis
+    /// is pinned.
     pub fn open(path: &Path, genesis_hash: B256) -> Result<Self, ExecutedFieldsError> {
+        Self::open_pinned(path, genesis_hash, &[])
+    }
+
+    /// [`Self::open`], with `pinned` pinned besides genesis: their records
+    /// are loaded into memory whatever their position in the log and are
+    /// never evicted, and every compaction rewrites them.
+    pub fn open_pinned(
+        path: &Path,
+        genesis_hash: B256,
+        pinned: &[B256],
+    ) -> Result<Self, ExecutedFieldsError> {
         let mut registry = Self::new();
+        registry.pin(genesis_hash);
+        for hash in pinned {
+            registry.pin(*hash);
+        }
         if !path.exists() {
             registry.sidecar = Some(write_log(path, genesis_hash, &[])?);
             return Ok(registry);
@@ -317,8 +346,21 @@ impl ExecutedFieldsRegistry {
         Ok(registry)
     }
 
+    /// Exempts block `hash` from eviction and compaction.
+    fn pin(&mut self, hash: B256) {
+        if !self.pinned.contains(&hash) {
+            self.pinned.push(hash);
+            self.order.retain(|held| *held != hash);
+        }
+    }
+
+    /// Whether block `hash` is pinned.
+    pub fn is_pinned(&self, hash: &B256) -> bool {
+        self.pinned.contains(hash)
+    }
+
     fn insert_in_memory(&mut self, hash: B256, fields: ExecutedFields) {
-        if self.by_hash.insert(hash, fields).is_none() {
+        if self.by_hash.insert(hash, fields).is_none() && !self.pinned.contains(&hash) {
             self.order.push_back(hash);
         }
         while self.order.len() > KEEP {
@@ -361,12 +403,20 @@ impl ExecutedFieldsRegistry {
                 path: path.clone(),
                 source,
             })?;
-        let entries: Vec<_> = bytes[FILE_HEADER_LEN..]
+        let tail: Vec<_> = bytes[FILE_HEADER_LEN..]
             .chunks(RECORD_LEN)
             .filter_map(decode_record)
+            .filter(|(hash, _)| !self.pinned.contains(hash))
             .collect();
-        let keep = &entries[entries.len().saturating_sub(KEEP_DURABLE)..];
-        self.sidecar = Some(write_log(&path, genesis_hash, keep)?);
+        // The pinned blocks first, from memory (where they always are once
+        // filed), then the newest unpinned records.
+        let mut keep: Vec<_> = self
+            .pinned
+            .iter()
+            .filter_map(|hash| Some((*hash, self.by_hash.get(hash).copied()?)))
+            .collect();
+        keep.extend_from_slice(&tail[tail.len().saturating_sub(KEEP_DURABLE)..]);
+        self.sidecar = Some(write_log(&path, genesis_hash, &keep)?);
         Ok(())
     }
 
@@ -405,6 +455,14 @@ fn with_registry<T>(f: impl FnOnce(&mut ExecutedFieldsRegistry) -> T) -> T {
     f(guard.get_or_insert_with(ExecutedFieldsRegistry::new))
 }
 
+/// Drops the process registry, as a process exit does: for tests that play
+/// a node's restart in one process, where [`install_executed_fields_log`]
+/// would otherwise carry the earlier in-memory entries over.
+#[doc(hidden)]
+pub fn reset_executed_fields_registry_for_tests() {
+    *REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 /// Installs the process registry over the durable log at `path` and seeds
 /// genesis with its own fields (`genesis` is the genesis header, A6).
 /// Returns the number of records loaded. Done once at start-up, before any
@@ -414,12 +472,24 @@ pub fn install_executed_fields_log(
     genesis_hash: B256,
     genesis: &alloy_consensus::Header,
 ) -> Result<usize, ExecutedFieldsError> {
-    let opened = ExecutedFieldsRegistry::open(path, genesis_hash)?;
+    install_executed_fields_log_pinned(path, genesis_hash, genesis, &[])
+}
+
+/// [`install_executed_fields_log`] with `pinned` pinned besides genesis
+/// (see [`ExecutedFieldsRegistry::open_pinned`]): a CP1 node pins its pivot.
+pub fn install_executed_fields_log_pinned(
+    path: &Path,
+    genesis_hash: B256,
+    genesis: &alloy_consensus::Header,
+    pinned: &[B256],
+) -> Result<usize, ExecutedFieldsError> {
+    let opened = ExecutedFieldsRegistry::open_pinned(path, genesis_hash, pinned)?;
     let loaded = opened.durable_records().unwrap_or_default();
     with_registry(|registry| {
         let earlier: Vec<_> = registry
-            .order
+            .pinned
             .iter()
+            .chain(registry.order.iter())
             .filter_map(|hash| Some((*hash, registry.by_hash.get(hash).copied()?)))
             .collect();
         *registry = opened;
@@ -671,6 +741,113 @@ mod tests {
             ExecutedFieldsRegistry::open(&foreign, GENESIS),
             Err(ExecutedFieldsError::NotALog(_))
         ));
+    }
+
+    /// The CP1 incident (devlog-239): the pivot is the log's first record
+    /// and more than [`KEEP`] blocks follow it. Reopened with the pivot
+    /// pinned, it is still held in memory; genesis is pinned on any open.
+    #[test]
+    fn a_pinned_pivot_is_found_after_more_than_keep_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let pivot = hash(0xc0_0001);
+        {
+            let mut registry = ExecutedFieldsRegistry::open_pinned(&path, GENESIS, &[pivot]).unwrap();
+            registry.insert(pivot, fields(0xc1)).unwrap();
+            for n in 1..=(KEEP as u64 + 44) {
+                registry.insert(hash(n), fields(n as u8)).unwrap();
+            }
+            assert_eq!(registry.get(&pivot), Some(fields(0xc1)), "never evicted while running");
+            assert_eq!(registry.durable_records(), Some(KEEP + 45));
+        }
+        let registry = ExecutedFieldsRegistry::open_pinned(&path, GENESIS, &[pivot]).unwrap();
+        assert_eq!(registry.durable_records(), Some(KEEP + 45));
+        assert_eq!(registry.get(&pivot), Some(fields(0xc1)), "the pivot after a restart");
+        assert!(registry.is_pinned(&pivot) && registry.is_pinned(&GENESIS));
+        assert_eq!(registry.len(), KEEP + 1, "KEEP unpinned blocks plus the pivot");
+        assert!(!registry.contains(&hash(44)));
+        assert!(registry.contains(&hash(45)));
+        // Without the pin the pivot is evicted on open: the old behaviour.
+        let unpinned = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert_eq!(unpinned.get(&pivot), None);
+    }
+
+    /// More than [`COMPACT_AT`] records: the compaction rewrites the pinned
+    /// pivot and genesis first, so the file and the memory still hold them,
+    /// through a reopen and a second compaction.
+    #[test]
+    fn compaction_keeps_the_pinned_pivot_on_disk_and_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let pivot = hash(0xc0_0002);
+        let first_record_hash = |path: &Path| {
+            let bytes = std::fs::read(path).unwrap();
+            decode_record(&bytes[FILE_HEADER_LEN..FILE_HEADER_LEN + RECORD_LEN]).unwrap().0
+        };
+        let mut registry = ExecutedFieldsRegistry::open_pinned(&path, GENESIS, &[pivot]).unwrap();
+        registry.insert(GENESIS, fields(0x99)).unwrap();
+        registry.insert(pivot, fields(0xc2)).unwrap();
+        for n in 1..=(COMPACT_AT as u64 + 100) {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        // Compacted once: genesis, the pivot, then the newest records.
+        assert!(registry.durable_records().unwrap() < COMPACT_AT);
+        assert_eq!(registry.get(&pivot), Some(fields(0xc2)));
+        assert_eq!(registry.get(&GENESIS), Some(fields(0x99)));
+        assert_eq!(first_record_hash(&path), GENESIS);
+        drop(registry);
+        let mut registry = ExecutedFieldsRegistry::open_pinned(&path, GENESIS, &[pivot]).unwrap();
+        assert_eq!(registry.get(&pivot), Some(fields(0xc2)), "the pivot after compaction and a restart");
+        assert_eq!(registry.get(&GENESIS), Some(fields(0x99)));
+        // A second compaction keeps them again, once each.
+        for n in (COMPACT_AT as u64 + 101)..=(3 * COMPACT_AT as u64) {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        let records = registry.durable_records().unwrap();
+        assert!(records < COMPACT_AT);
+        drop(registry);
+        let bytes = std::fs::read(&path).unwrap();
+        let held: Vec<_> = bytes[FILE_HEADER_LEN..]
+            .chunks(RECORD_LEN)
+            .filter_map(decode_record)
+            .map(|(hash, _)| hash)
+            .collect();
+        assert_eq!(held.len(), records);
+        assert_eq!(held.iter().filter(|hash| **hash == pivot).count(), 1);
+        assert_eq!(held.iter().filter(|hash| **hash == GENESIS).count(), 1);
+        let registry = ExecutedFieldsRegistry::open_pinned(&path, GENESIS, &[pivot]).unwrap();
+        assert_eq!(registry.get(&pivot), Some(fields(0xc2)));
+        assert_eq!(registry.get(&hash(3 * COMPACT_AT as u64)), Some(fields((3 * COMPACT_AT) as u8)));
+    }
+
+    /// A genesis-started node: genesis is pinned, so the re-seeding at every
+    /// install finds it in memory and appends nothing however long the
+    /// chain is (before the pin, each restart after [`KEEP`] blocks appended
+    /// a duplicate genesis record).
+    #[test]
+    fn genesis_is_pinned_and_not_refiled_on_restart() {
+        let _global = GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let genesis = alloy_consensus::Header { number: 0, gas_limit: 0x2391, ..Default::default() };
+        let genesis_hash = genesis.hash_slow();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("executed_fields.log");
+        install_executed_fields_log(&log, genesis_hash, &genesis).unwrap();
+        for n in 1..=(KEEP as u64 + 10) {
+            remember_executed_fields(hash(0x2391_0000 + n), fields(n as u8)).unwrap();
+        }
+        // (Entries other tests left in the process registry are carried
+        // into the log by the first install; count what is on disk.)
+        let before = std::fs::metadata(&log).unwrap().len() as usize;
+        let records = (before - FILE_HEADER_LEN) / RECORD_LEN;
+        assert!(records > KEEP + 10);
+        let loaded = install_executed_fields_log(&log, genesis_hash, &genesis).unwrap();
+        assert_eq!(loaded, records);
+        assert_eq!(executed_fields(&genesis_hash), Some(ExecutedFields::carried_by(&genesis)));
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().len() as usize,
+            before,
+            "no duplicate genesis record"
+        );
     }
 
     #[test]

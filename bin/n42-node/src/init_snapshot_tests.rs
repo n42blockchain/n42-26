@@ -452,3 +452,146 @@ fn an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding() {
         Ok(None)
     ));
 }
+
+/// devlog-239: a node started from CP1 restarts after more than
+/// `KEEP` (256) blocks followed the pivot and after the log was compacted;
+/// a log that lost the pivot's fields (compacted before the pin) is repaired
+/// from header P+1 in the native header store, and refused without it.
+///
+/// Each start is the node's CP1 bootstrap
+/// (`cp1_anchor::install_cp1_executed_fields`) in a fresh process registry;
+/// the node's run files its blocks into the process registry as the
+/// state-root job does. The process registry is used only by this test in
+/// this test binary.
+#[test]
+fn a_cp1_restart_finds_the_pivot_fields_after_pruning() {
+    use n42_consensus::ExecutedFields;
+    use n42_consensus::executed_fields::{
+        ExecutedFieldsRegistry, KEEP, KEEP_DURABLE, reset_executed_fields_registry_for_tests,
+    };
+    use n42_consensus_service::native_header_store::{NATIVE_HEADER_STORE_FILE, NativeHeaderStore};
+
+    fn block(tag: u64, n: u64) -> (B256, ExecutedFields) {
+        let hash = keccak256([tag.to_be_bytes(), n.to_be_bytes()].concat());
+        let fields = ExecutedFields {
+            state_root: hash,
+            receipts_root: alloy_consensus::EMPTY_ROOT_HASH,
+            logs_bloom: Default::default(),
+            gas_used: n,
+            requests_hash: n42_chainspec::profile1::PROFILE1_REQUESTS_HASH,
+        };
+        (hash, fields)
+    }
+    // The node's run after P: `blocks` blocks executed and filed.
+    fn run_node(tag: u64, blocks: u64) {
+        for n in 1..=blocks {
+            let (hash, fields) = block(tag, n);
+            n42_consensus::remember_executed_fields(hash, fields).unwrap();
+        }
+    }
+    // A start in a new process.
+    let start = |written: &Cp1Written, fixture: &Fixture| {
+        reset_executed_fields_registry_for_tests();
+        cp1_anchor::install_cp1_executed_fields(
+            &written.anchor,
+            fixture.chain.genesis_hash,
+            &fixture.headers[0].header,
+            &written.node_dir.join("executed_fields.log"),
+            &written.node_dir.join(NATIVE_HEADER_STORE_FILE),
+        )
+    };
+    let pivot_fields = |fixture: &Fixture| {
+        ExecutedFields::carried_by(&fixture.headers[fixture.p as usize + 1].header)
+    };
+    let records = |log: &Path| {
+        (std::fs::metadata(log).unwrap().len() as usize - 40)
+            / n42_consensus::executed_fields::RECORD_LEN
+    };
+
+    // 300 blocks after P: the incident.
+    let run = Run::new(3, 1);
+    let written = run.init(&[], &["PATH", "HOME"]).unwrap();
+    let (fixture, p, log) = (
+        &run.fixture,
+        written.anchor.pivot_hash,
+        written.node_dir.join("executed_fields.log"),
+    );
+    start(&written, fixture).expect("the first start");
+    run_node(1, 300);
+    assert!(records(&log) > KEEP + 1);
+    start(&written, fixture).expect("a restart 300 blocks after P");
+    assert_eq!(
+        n42_consensus::executed_fields(&p),
+        Some(pivot_fields(fixture))
+    );
+
+    // More than 4096 records: the log is compacted, the pivot kept in
+    // memory and on disk.
+    let run = Run::new(4, 1);
+    let written = run.init(&[], &["PATH", "HOME"]).unwrap();
+    let (fixture, p, log) = (
+        &run.fixture,
+        written.anchor.pivot_hash,
+        written.node_dir.join("executed_fields.log"),
+    );
+    start(&written, fixture).expect("the first start");
+    run_node(2, 4 * KEEP_DURABLE as u64 + 100);
+    assert!(records(&log) < 4 * KEEP_DURABLE, "compacted");
+    assert_eq!(
+        n42_consensus::executed_fields(&p),
+        Some(pivot_fields(fixture)),
+        "in memory"
+    );
+    start(&written, fixture).expect("a restart after a compaction");
+    assert_eq!(
+        n42_consensus::executed_fields(&p),
+        Some(pivot_fields(fixture))
+    );
+
+    // A log a node before the pin compacted: P is gone from the file.
+    let run = Run::new(5, 1);
+    let written = run.init(&[], &["PATH", "HOME"]).unwrap();
+    let (fixture, p, log) = (
+        &run.fixture,
+        written.anchor.pivot_hash,
+        written.node_dir.join("executed_fields.log"),
+    );
+    {
+        let mut unpinned = ExecutedFieldsRegistry::open(&log, fixture.chain.genesis_hash).unwrap();
+        for n in 1..=(4 * KEEP_DURABLE as u64 + 100) {
+            let (hash, fields) = block(3, n);
+            unpinned.insert(hash, fields).unwrap();
+        }
+    }
+    assert_eq!(
+        ExecutedFieldsRegistry::open_pinned(&log, fixture.chain.genesis_hash, &[p])
+            .unwrap()
+            .get(&p),
+        None
+    );
+    // The init stored headers up to P only: no P+1, the start is refused.
+    let message = format!("{:#}", start(&written, fixture).unwrap_err());
+    assert!(
+        message.contains("cannot be recovered") && message.contains("does not hold block P+1"),
+        "{message}"
+    );
+    // Header P+1 as the running node stores it: P's fields are refiled
+    // from it, durably and pinned.
+    let next = &fixture.headers[fixture.p as usize + 1];
+    let (store, _) =
+        NativeHeaderStore::open(written.node_dir.join(NATIVE_HEADER_STORE_FILE)).unwrap();
+    assert!(store.append(next.header.number, &next.encode()).unwrap());
+    drop(store);
+    start(&written, fixture).expect("a restart repaired from header P+1");
+    assert_eq!(
+        n42_consensus::executed_fields(&p),
+        Some(pivot_fields(fixture))
+    );
+    assert_eq!(
+        ExecutedFieldsRegistry::open_pinned(&log, fixture.chain.genesis_hash, &[p])
+            .unwrap()
+            .get(&p),
+        Some(pivot_fields(fixture))
+    );
+    reset_executed_fields_registry_for_tests();
+}

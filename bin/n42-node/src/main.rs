@@ -847,8 +847,9 @@ fn load_profile1_execution_base(
 /// the QMDB execution base is the pivot P, whose tree `n42-init-snapshot`
 /// verified against header(P+1).stateRoot under a Commit QC of the genesis
 /// set and wrote as the base file. P's executed fields (carried by header
-/// P+1) were filed by the same init; without them the first import of P+1
-/// could not be checked, so their absence refuses the start.
+/// P+1) were filed by the same init and stay pinned in the log; without them
+/// the first import of P+1 could not be checked, so their absence refuses
+/// the start ([`cp1_anchor::install_cp1_executed_fields`]).
 fn load_profile1_cp1_base(
     genesis: &Genesis,
     chain_id: u64,
@@ -866,21 +867,18 @@ fn load_profile1_cp1_base(
         max_replay_depth,
     )
     .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
-    let executed_fields_log = branch_state_path.with_file_name("executed_fields.log");
-    let loaded = n42_consensus::install_executed_fields_log(
-        &executed_fields_log,
+    // P's fields are pinned in the log (never evicted nor compacted away);
+    // a log that lost them is repaired from header P+1, else the start is
+    // refused (devlog-239).
+    let loaded = cp1_anchor::install_cp1_executed_fields(
+        anchor,
         genesis_hash,
         &genesis_header,
-    )
-    .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
-    if n42_consensus::executed_fields(&anchor.pivot_hash).is_none() {
-        return Err(eyre::eyre!(
-            "refusing to start: the CP1 pivot {} {} has no executed fields in {}",
-            anchor.pivot_number,
-            anchor.pivot_hash,
-            executed_fields_log.display()
-        ));
-    }
+        &branch_state_path.with_file_name("executed_fields.log"),
+        &branch_state_path.with_file_name(
+            n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE,
+        ),
+    )?;
     let (live, next_slot, _) = store
         .tree_stats()
         .map_err(|error| eyre::eyre!("QMDB store: {error}"))?;
