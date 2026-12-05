@@ -46,6 +46,11 @@ use tracing::{debug, error, info, warn};
 /// Blocks imported per wake-up; the loop yields to consensus between batches.
 const RANGE_IMPORT_BATCH: usize = 32;
 
+/// Adoptions of the CP1 anchor QC tried before the node starts without it.
+/// The engine refuses one only for a full (or closed) output channel; the
+/// loop drains that channel between tries.
+pub(super) const CP1_ANCHOR_MAX_ATTEMPTS: u32 = 8;
+
 /// The anchor mode the client starts with: off when this key's execution
 /// layer is delegated to an owner node (it does not execute, so it has
 /// nothing to catch up), else `N42_SYNC_ANCHOR`.
@@ -484,7 +489,18 @@ impl ConsensusService {
                 );
             }
             Err(e) => {
-                error!(target: "n42::cl::orchestrator", qc_view = qc.view, error = %e, "adopting the CP1 anchor QC failed");
+                // The engine refuses a jump only when its output channel is
+                // full or closed, untouched: keep the anchor for a bounded
+                // retry from the loop instead of starting without it.
+                self.cp1_anchor_attempts = self.cp1_anchor_attempts.saturating_add(1);
+                if self.cp1_anchor_attempts < CP1_ANCHOR_MAX_ATTEMPTS {
+                    warn!(target: "n42::cl::orchestrator", qc_view = qc.view, error = %e,
+                        attempt = self.cp1_anchor_attempts, "adopting the CP1 anchor QC failed; retrying");
+                    self.cp1_anchor_qc = Some(qc);
+                } else {
+                    error!(target: "n42::cl::orchestrator", qc_view = qc.view, error = %e,
+                        attempts = self.cp1_anchor_attempts, "adopting the CP1 anchor QC failed; starting without it");
+                }
             }
         }
     }

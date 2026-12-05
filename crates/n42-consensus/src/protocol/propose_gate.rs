@@ -255,7 +255,8 @@ impl ConsensusEngine {
         self.proposal_reserved_view
     }
 
-    /// The block of the Proposal this engine signed in `view`, if any.
+    /// The block of the Proposal this engine signed in `view` and handed to
+    /// the output channel, if any.
     pub fn proposed_block(&self, view: ViewNumber) -> Option<B256> {
         self.last_proposal
             .filter(|(proposed_view, _)| *proposed_view == view)
@@ -377,6 +378,17 @@ mod tests {
         last_voted: u64,
     ) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>, Arc<Journal>) {
         let (tx, rx) = mpsc::channel(256);
+        engine_on(me, view, last_voted, tx, rx)
+    }
+
+    /// [`engine_at`] on a given output channel.
+    fn engine_on(
+        me: u32,
+        view: u64,
+        last_voted: u64,
+        tx: mpsc::Sender<EngineOutput>,
+        rx: mpsc::Receiver<EngineOutput>,
+    ) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>, Arc<Journal>) {
         let journal = Arc::new(Journal::default());
         let engine = ConsensusEngine::with_recovered_state_and_vote_log(
             me,
@@ -524,6 +536,46 @@ mod tests {
             .process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xB6), None))
             .unwrap();
         assert!(proposals(&mut rx).is_empty());
+        assert!(matches!(
+            engine.may_propose(5),
+            Err(ProposeRefusal::AlreadyVoted { .. })
+        ));
+    }
+
+    /// A Proposal the output channel does not take is not reported as
+    /// proposed: the orchestrator's publish permit follows
+    /// `proposed_block`, so the block of a Proposal that never left is
+    /// never published. The view stays closed to a second proposal.
+    #[test]
+    fn a_proposal_lost_to_a_full_output_channel_is_not_reported_proposed() {
+        let (tx, rx) = mpsc::channel(1);
+        let filler = tx.clone();
+        let (mut engine, mut rx, journal) = engine_on(1, 5, 4, tx, rx);
+        assert!(engine.is_current_leader());
+        assert_eq!(engine.reserve_proposal(5).unwrap(), Ok(()));
+        filler
+            .try_send(EngineOutput::ViewChanged { new_view: 0 })
+            .expect("fill the output channel");
+
+        let block = B256::repeat_byte(0xB9);
+        assert!(
+            engine
+                .process_event(ConsensusEvent::BlockReady(block, None))
+                .is_err(),
+            "the Proposal cannot be emitted"
+        );
+        // The engine reached the emit: the self-vote is recorded.
+        assert_eq!(engine.last_voted_view(), 5);
+        assert_eq!(journal.writes(), vec![("vote", 5)]);
+        assert_eq!(engine.proposed_block(5), None, "nothing was sent");
+        assert!(proposals(&mut rx).is_empty());
+
+        // No second proposal in the view.
+        engine
+            .process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0xBA), None))
+            .unwrap();
+        assert!(proposals(&mut rx).is_empty());
+        assert_eq!(engine.proposed_block(5), None);
         assert!(matches!(
             engine.may_propose(5),
             Err(ProposeRefusal::AlreadyVoted { .. })

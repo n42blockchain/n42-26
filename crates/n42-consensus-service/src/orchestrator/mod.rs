@@ -1341,6 +1341,10 @@ pub struct ConsensusService {
     /// adopted through the engine's QC jump when the loop starts (after the
     /// signing profile is configured).
     cp1_anchor_qc: Option<QuorumCertificate>,
+    /// Adoptions of the CP1 anchor QC the engine refused (its output
+    /// channel was full); retried from the loop up to
+    /// [`range_sync::CP1_ANCHOR_MAX_ATTEMPTS`].
+    cp1_anchor_attempts: u32,
     /// Stage timings of the current range catch-up run (devlog-195).
     catchup_timings: range_import::CatchupTimings,
     /// Payloads prepared ahead of the engine in range catch-up; 0 imports
@@ -4001,6 +4005,7 @@ impl ConsensusService {
             ),
             range_decoded: range_sync::RangeDecodeLane::new(),
             cp1_anchor_qc: None,
+            cp1_anchor_attempts: 0,
             catchup_timings: Default::default(),
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
@@ -4303,6 +4308,7 @@ impl ConsensusService {
             ),
             range_decoded: range_sync::RangeDecodeLane::new(),
             cp1_anchor_qc: None,
+            cp1_anchor_attempts: 0,
             catchup_timings: Default::default(),
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
@@ -5075,6 +5081,11 @@ impl ConsensusService {
             if self.halted() {
                 self.idle_halted().await;
                 break;
+            }
+            // An anchor adoption the engine refused for a full output channel
+            // is retried once the loop has drained it (bounded).
+            if self.cp1_anchor_qc.is_some() {
+                self.adopt_cp1_anchor_qc();
             }
             // AM42: catch-up suspends votes; leaving it (or starting with a
             // stored view) runs the item-1 entry.

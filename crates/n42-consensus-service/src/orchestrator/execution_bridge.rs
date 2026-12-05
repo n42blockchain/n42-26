@@ -2152,6 +2152,75 @@ impl Drop for SealPermit {
     }
 }
 
+/// A seal-permit request on its way: the answer's receiver is held from
+/// before the request is sent. Dropped before it is turned into a
+/// [`SealPermit`] (the task was cancelled, or the answer was a refusal), it
+/// closes the receiver and takes any grant that already arrived; such a
+/// grant, which no task will ever use, is released at once (`SealAborted`),
+/// so the view's mark is never left held without a holder.
+struct PendingSealPermit {
+    answer: Option<tokio::sync::oneshot::Receiver<bool>>,
+    block_ready_tx: mpsc::Sender<super::PayloadBuildReady>,
+    ready: super::PayloadBuildReady,
+}
+
+impl Drop for PendingSealPermit {
+    fn drop(&mut self) {
+        let Some(mut answer) = self.answer.take() else {
+            return;
+        };
+        // Closing first: a grant either arrived before (taken here) or the
+        // orchestrator's decide fails and it releases the mark itself.
+        answer.close();
+        if answer.try_recv() == Ok(true) {
+            let mut ready = self.ready;
+            ready.kind = super::ReadyKind::SealAborted;
+            report_seal(&self.block_ready_tx, ready);
+        }
+    }
+}
+
+/// Asks the orchestrator for the seal permit of `ready` and returns it once
+/// granted. Anything but an explicit grant is a refusal (`None`). The
+/// request is guarded from before the request leaves (see
+/// [`PendingSealPermit`]), so no cancellation point leaves a granted mark
+/// without a holder.
+async fn ask_seal_permit(
+    gate: &super::publish_gate::PublishGate,
+    block_ready_tx: &mpsc::Sender<super::PayloadBuildReady>,
+    ready: super::PayloadBuildReady,
+    wait: std::time::Duration,
+) -> Option<SealPermit> {
+    let mut pending = PendingSealPermit {
+        answer: Some(gate.register(ready.block_hash)),
+        block_ready_tx: block_ready_tx.clone(),
+        ready,
+    };
+    if block_ready_tx.send(ready).await.is_err() {
+        gate.forget(ready.block_hash);
+        return None;
+    }
+    let answer = pending.answer.as_mut().expect("held until resolved");
+    let granted = match tokio::time::timeout(wait, answer).await {
+        Ok(Ok(allowed)) => allowed,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            gate.forget(ready.block_hash);
+            false
+        }
+    };
+    if !granted {
+        return None;
+    }
+    // No await between the grant and the permit: the permit's drop reports
+    // from here on.
+    pending.answer = None;
+    Some(SealPermit {
+        block_ready_tx: block_ready_tx.clone(),
+        ready,
+    })
+}
+
 fn report_seal(tx: &mpsc::Sender<super::PayloadBuildReady>, ready: super::PayloadBuildReady) {
     if let Err(mpsc::error::TrySendError::Full(ready)) = tx.try_send(ready) {
         let tx = tx.clone();
@@ -2203,6 +2272,19 @@ enum Gov5Copy {
 /// will find the block already in reth (Case A) and trigger the next build immediately —
 /// eliminating the ~200ms pipeline stall from the background import path (Case B).
 /// If consensus is faster than import, Case B still works as a fallback.
+///
+/// A failure after the Profile-1 header is signed costs this leader the
+/// view; the signed block is not re-published by a retry. Before the
+/// publish permit every failure is either a check of the exact signed
+/// bytes (the block's own result filing, linkage, encoding, the local
+/// `new_payload(Valid)`), which a retry of the same block repeats, or the
+/// engine's refusal to propose it, after which the block must never leave
+/// the node. The view's seal mark is final, so no second header is signed
+/// in it (`h2_p1_a_failed_emit_after_the_seal_never_seals_a_second_block_in_the_view`)
+/// and the pacemaker leaves the view by timeout. After the permit, a
+/// transport failure is per copy: each path (direct, gossip, Gov5) logs and
+/// the others still go out; a follower that missed the body fetches it by
+/// hash like any other.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     target = "n42.cl.exec_bridge.leader_emit",
@@ -2281,26 +2363,23 @@ pub(super) async fn handle_built_payload(
                 block_hash: original_hash,
                 kind: super::ReadyKind::SealCheck,
             };
-            if !super::publish_gate::ask(
+            // This task holds the view's seal permit until it seals (the
+            // mark becomes final) or ends without sealing (released), also
+            // when it is cancelled while the grant is on its way.
+            let Some(mut seal_permit) = ask_seal_permit(
                 &publish_gate,
                 &block_ready_tx,
                 seal_check,
                 super::publish_gate::PERMIT_WAIT,
             )
             .await
-            {
+            else {
                 warn!(target: "n42::profile1", %original_hash, view = current_view,
                     "not sealing: the engine may no longer propose in this view");
                 if let Some(ref cache) = exec_output_cache {
                     cache.evict(original_hash);
                 }
                 return;
-            }
-            // This task holds the view's seal permit until it seals (the
-            // mark becomes final) or ends without sealing (released).
-            let mut seal_permit = SealPermit {
-                block_ready_tx: block_ready_tx.clone(),
-                ready: seal_check,
             };
             let parent = execution_data.parent_hash();
             let Some(carried) = profile1_parent_result(parent).await else {
@@ -3705,10 +3784,93 @@ mod eager_import_guard_tests {
 
 #[cfg(test)]
 mod seal_permit_tests {
-    use super::SealPermit;
+    use super::{SealPermit, ask_seal_permit};
+    use crate::orchestrator::publish_gate::PublishGate;
     use crate::orchestrator::{PayloadBuildContext, PayloadBuildReady, ReadyKind};
     use alloy_primitives::B256;
+    use std::time::Duration;
     use tokio::sync::mpsc;
+
+    fn seal_check() -> PayloadBuildReady {
+        PayloadBuildReady {
+            context: PayloadBuildContext {
+                view: 9,
+                parent_hash: B256::repeat_byte(0x90),
+            },
+            block_hash: B256::repeat_byte(0x91),
+            kind: ReadyKind::SealCheck,
+        }
+    }
+
+    /// Polls `future` once.
+    async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> bool {
+        tokio::select! {
+            biased;
+            _ = future => true,
+            _ = std::future::ready(()) => false,
+        }
+    }
+
+    /// A build task cancelled after the orchestrator granted its seal
+    /// permit, but before it saw the grant, releases the view's mark: the
+    /// grant is reported `SealAborted`, so the view is not left blocked.
+    #[tokio::test]
+    async fn a_seal_grant_that_reaches_a_cancelled_task_is_released() {
+        let gate = PublishGate::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let ready = seal_check();
+        let mut ask = Box::pin(ask_seal_permit(&gate, &tx, ready, Duration::from_secs(60)));
+        assert!(!poll_once(&mut ask).await, "waiting for the answer");
+        let request = rx.try_recv().expect("the seal check was sent");
+        assert_eq!(request.kind, ReadyKind::SealCheck);
+        assert!(gate.decide(ready.block_hash, true), "the grant reached the task");
+        drop(ask);
+        let report = rx.try_recv().expect("the unused grant is released");
+        assert_eq!(report.kind, ReadyKind::SealAborted);
+        assert_eq!(report.block_hash, ready.block_hash);
+        assert!(rx.try_recv().is_err(), "reported once");
+    }
+
+    /// Cancelled before any answer: nothing is reported by the task, and the
+    /// orchestrator's grant finds no waiter (it releases the mark itself).
+    /// A refusal is never reported back either.
+    #[tokio::test]
+    async fn a_seal_request_cancelled_unanswered_or_refused_reports_nothing() {
+        let gate = PublishGate::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let ready = seal_check();
+        let mut ask = Box::pin(ask_seal_permit(&gate, &tx, ready, Duration::from_secs(60)));
+        assert!(!poll_once(&mut ask).await);
+        rx.try_recv().expect("the seal check was sent");
+        drop(ask);
+        assert!(!gate.decide(ready.block_hash, true), "nobody waits for it");
+        assert!(rx.try_recv().is_err());
+
+        let mut ask = Box::pin(ask_seal_permit(&gate, &tx, ready, Duration::from_secs(60)));
+        assert!(!poll_once(&mut ask).await);
+        rx.try_recv().expect("the seal check was sent");
+        assert!(gate.decide(ready.block_hash, false));
+        assert!(ask.await.is_none(), "refused");
+        assert!(rx.try_recv().is_err(), "a refusal is not reported");
+    }
+
+    /// A granted request becomes the permit; its drop reports once.
+    #[tokio::test]
+    async fn a_granted_seal_request_becomes_the_permit() {
+        let gate = PublishGate::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let ready = seal_check();
+        let mut ask = Box::pin(ask_seal_permit(&gate, &tx, ready, Duration::from_secs(60)));
+        assert!(!poll_once(&mut ask).await);
+        rx.try_recv().expect("the seal check was sent");
+        assert!(gate.decide(ready.block_hash, true));
+        let mut permit = ask.await.expect("granted");
+        assert!(rx.try_recv().is_err(), "nothing reported while held");
+        permit.mark_signed();
+        drop(permit);
+        assert_eq!(rx.try_recv().unwrap().kind, ReadyKind::SealConfirmed);
+        assert!(rx.try_recv().is_err());
+    }
 
     fn permit(tx: &mpsc::Sender<PayloadBuildReady>) -> SealPermit {
         SealPermit {
