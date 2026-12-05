@@ -235,11 +235,18 @@ fn write_log(
         file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(io)?;
     }
     std::fs::rename(&temporary, path).map_err(io)?;
-    if let Some(dir) = path.parent()
-        && let Ok(dir) = File::open(dir)
-    {
-        let _ = dir.sync_all();
-    }
+    // The rename is durable only once its directory is: a failed directory
+    // fsync is an error like a failed file fsync.
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|source| ExecutedFieldsError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
     let file = OpenOptions::new().append(true).open(path).map_err(io)?;
     Ok(Sidecar {
         path: path.to_path_buf(),
@@ -483,6 +490,14 @@ pub fn install_executed_fields_log_pinned(
     genesis: &alloy_consensus::Header,
     pinned: &[B256],
 ) -> Result<usize, ExecutedFieldsError> {
+    // A long log takes a while to scan; say so before the start-up waits on it.
+    tracing::info!(
+        target: "n42::profile1",
+        path = %path.display(),
+        bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
+        pinned = pinned.len(),
+        "scanning the executed-fields log"
+    );
     let opened = ExecutedFieldsRegistry::open_pinned(path, genesis_hash, pinned)?;
     let loaded = opened.durable_records().unwrap_or_default();
     with_registry(|registry| {

@@ -170,6 +170,8 @@ struct EmitRoute {
     /// Profile 1: the payload's parent, whose execution result the test
     /// files itself (late). `None`: [`PARENT`], filed before the emit.
     late_parent: Option<B256>,
+    /// The QC the leader embeds in the sealed header.
+    header_qc: Option<n42_network::Gov5HeaderQc>,
 }
 
 /// What the emit path did.
@@ -290,7 +292,7 @@ async fn emit_with(
             view,
             parent_hash: route.late_parent.unwrap_or(PARENT),
         },
-        None,
+        route.header_qc.clone(),
         seal_key,
         None,
         orch.publish_gate.clone(),
@@ -642,6 +644,7 @@ fn h2_p1() -> EmitRoute {
         profile1_h2: true,
         after_seal: None,
         late_parent: None,
+        header_qc: None,
     }
 }
 
@@ -706,6 +709,7 @@ async fn h2_p1_a_refused_sealed_block_never_leaves_is_never_reported_or_served()
             orch.engine.on_timeout().unwrap();
         }),
         late_parent: None,
+        header_qc: None,
     };
     let emitted = emit_with(&mut orch, &network, 2, B256::repeat_byte(0xE2), route).await;
     assert_eq!(emitted.seals, vec![(B256::repeat_byte(0xE2), true)]);
@@ -812,6 +816,7 @@ async fn refused_view_the_sealed_hash_is_not_obtainable_by_any_interface() {
             orch.engine.on_timeout().unwrap();
         }),
         late_parent: None,
+        header_qc: None,
     };
     let emitted = emit_with(&mut orch, &network, 2, B256::repeat_byte(0xE3), route).await;
     let sealed = emitted.hash.expect("sealed");
@@ -864,6 +869,7 @@ async fn h2_p1_a_late_parent_result_releases_the_seal_and_the_retry_seals_once()
         profile1_h2: true,
         after_seal: None,
         late_parent: Some(late_parent),
+        header_qc: None,
     };
     orch.do_trigger_payload_build(None).await;
     let first = B256::repeat_byte(0xC1);
@@ -975,4 +981,85 @@ async fn h2_p1_a_confirmed_seal_is_never_granted_again_for_the_same_built_block(
     assert_eq!(emitted.hash, None);
     assert!(emitted.published.is_empty());
     assert!(proposals(&mut orch).is_empty());
+}
+
+/// A header QC on [`PARENT`] from view 1, its wire marked by `tag`.
+fn parent_qc(tag: u8) -> n42_network::Gov5HeaderQc {
+    n42_network::Gov5HeaderQc {
+        view: 1,
+        block_hash: PARENT,
+        wire: vec![tag; 48],
+    }
+}
+
+/// The leader retries its emit in a sealed view with a different header QC
+/// (a newer QC arrived after the first seal): the retry would sign a
+/// different header, so the confirmed mark refuses it, for the same built
+/// block and for a rebuilt one.
+#[tokio::test]
+async fn h2_p1_a_retry_with_a_different_qc_is_not_sealed_again() {
+    // The two QCs embed into two different headers for the same payload.
+    file_parent_result(PARENT);
+    let carried = n42_consensus::executed_fields(&PARENT).unwrap();
+    let execution = profile1_payload(PARENT, B256::repeat_byte(0xE0));
+    let key = test_key(ME);
+    let header = |qc: &n42_network::Gov5HeaderQc| {
+        let hash = n42_network::seal_built_payload_for_profile1_signed(
+            &execution,
+            2,
+            Some(qc),
+            &carried,
+            B256::ZERO,
+            &key,
+            || {},
+        )
+        .expect("sealed")
+        .header
+        .hash();
+        n42_consensus::forget_withheld_gov5_native_header(&hash);
+        hash
+    };
+    assert_ne!(header(&parent_qc(0xA1)), header(&parent_qc(0xA2)));
+
+    let el = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Invalid {
+            validation_error: "test".to_string(),
+        },
+        PayloadStatusEnum::Valid,
+    ));
+    let journal = Arc::new(SharedJournal {
+        calls: el.calls.clone(),
+    });
+    let (engine, output_rx) = engine_at(2, 1, journal);
+    let Leader {
+        mut orch, network, ..
+    } = leader(engine, output_rx);
+    orch.el = Some(el.clone());
+    orch.do_trigger_payload_build(None).await;
+    let route = |tag| EmitRoute {
+        header_qc: Some(parent_qc(tag)),
+        ..h2_p1()
+    };
+    let block = B256::repeat_byte(0xE1);
+    let emitted = emit_with(&mut orch, &network, 2, block, route(0xA1)).await;
+    assert_eq!(emitted.seals, vec![(block, true)], "sealed once");
+    assert_eq!(emitted.hash, None, "its emit ended before the proposal");
+    assert_eq!(orch.engine.sealed_in(2), Some(block));
+
+    // The same built block with a different QC.
+    let emitted = emit_with(&mut orch, &network, 2, block, route(0xA2)).await;
+    assert_eq!(emitted.seals, vec![(block, false)], "no second signature");
+    assert_eq!(emitted.hash, None);
+    // A rebuilt block with a different QC.
+    let rebuilt = B256::repeat_byte(0xE2);
+    let emitted = emit_with(&mut orch, &network, 2, rebuilt, route(0xA3)).await;
+    assert_eq!(emitted.seals, vec![(rebuilt, false)], "no second signature");
+    assert_eq!(emitted.hash, None);
+    assert!(emitted.published.is_empty());
+    assert!(proposals(&mut orch).is_empty());
+    assert_eq!(orch.engine.sealed_in(2), Some(block), "the first mark stays");
+    assert_eq!(
+        orch.engine.grant_seal(2, rebuilt),
+        Err(ProposeRefusal::AlreadySealed { block })
+    );
 }

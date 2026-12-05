@@ -407,6 +407,64 @@ mod tests {
         }
     }
 
+    /// The next leader forms TC(3) from three timeouts whose high QC is at
+    /// view 2: the entry record is written (fsync) before the in-memory lock
+    /// moves to that QC, as on the vote path.
+    fn form_tc_as_next_leader(engine: &mut ConsensusEngine) -> ConsensusResult<()> {
+        let view = 3;
+        let next_view = engine.view_after_tc(view);
+        assert!(engine.is_leader_for_view(next_view));
+        let message = crate::protocol::quorum::timeout_signing_message(view);
+        let mut high_qc = QuorumCertificate::genesis();
+        high_qc.view = 2;
+        high_qc.block_hash = alloy_primitives::B256::repeat_byte(0x22);
+        let mut collector = TimeoutCollector::new(view, 4);
+        for i in 1..4u8 {
+            collector
+                .add_verified_timeout(u32::from(i), key(i).sign(&message), high_qc.clone())
+                .unwrap();
+        }
+        engine.timeout_collector = Some(collector);
+        engine.try_form_tc_and_advance(view, next_view)
+    }
+
+    #[test]
+    fn a_failed_entry_write_on_the_tc_path_leaves_the_lock() {
+        let journal = Arc::new(Journal {
+            fail_entry: true,
+            ..Journal::default()
+        });
+        let (mut failing, mut rx) = engine(journal.clone());
+        assert!(form_tc_as_next_leader(&mut failing).is_err());
+        assert_eq!(
+            failing.round_state.locked_qc().view,
+            0,
+            "the lock moved before the entry record was durable"
+        );
+        assert_eq!(failing.round_state.current_view(), 1);
+        while let Ok(output) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    output,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::NewView(_))
+                ),
+                "no NewView leaves the node"
+            );
+        }
+
+        // Control: with a working journal the entry is written, then the
+        // lock moves and the view advances.
+        let journal = Arc::new(Journal::default());
+        let (mut control, _rx) = engine(journal.clone());
+        form_tc_as_next_leader(&mut control).unwrap();
+        assert_eq!(
+            *journal.calls.lock().unwrap(),
+            [format!("entry:{ENTRY_KIND_TC}:3")]
+        );
+        assert_eq!(control.round_state.locked_qc().view, 2);
+        assert_eq!(control.round_state.current_view(), 4);
+    }
+
     fn recovered(lock_view: u64, signed: u64) -> ConsensusEngine {
         let (tx, _rx) = mpsc::channel(8);
         let mut lock = QuorumCertificate::genesis();
