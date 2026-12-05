@@ -641,18 +641,23 @@ impl ConsensusEngine {
         };
         let advance = self.reserve_view_advance(next_view, false)?;
 
-        self.round_state.update_locked_qc(&tc.high_qc);
         self.note_verified_tc(&tc);
         // v1.4 entry record: this TC enters `next_view`.
         self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
             tc.clone(),
         )));
+        // Persist before acting, as on the vote path: the leader's entry
+        // record is durable (fsync) before the in-memory lock moves and
+        // before NewView(next_view) is signed. A failed write leaves the
+        // lock, the epoch and the view as they were.
+        if new_view_slot.is_some() {
+            self.ensure_view_entry_durable(next_view)?;
+        }
+        self.round_state.update_locked_qc(&tc.high_qc);
 
         // A verified timeout quorum advances locally even if the next leader
         // is offline. Only that leader may sign and announce NewView.
         if let Some(slot) = new_view_slot {
-            // The entry record is durable before NewView(next_view) is signed.
-            self.ensure_view_entry_durable(next_view)?;
             let nv_message = self.signing_profile.new_view_message(next_view);
             let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
 

@@ -1703,6 +1703,9 @@ pub struct ConsensusService {
     /// Per-peer rate limiter for messages that would otherwise force the engine
     /// into the BLS-heavy QC view-jump path. See `view_jump_throttle.rs`.
     view_jump_throttle: view_jump_throttle::ViewJumpThrottle,
+    /// The next epoch whose scheduled set last failed to stage with a warn:
+    /// the retry on every later `ViewChanged` logs at debug.
+    epoch_stage_failure_warned: Option<u64>,
 }
 
 impl ConsensusService {
@@ -4128,6 +4131,7 @@ impl ConsensusService {
             admin_rx: None,
             evidence_store: None,
             view_jump_throttle: view_jump_throttle::ViewJumpThrottle::default(),
+            epoch_stage_failure_warned: None,
         }
     }
 
@@ -4425,6 +4429,7 @@ impl ConsensusService {
             admin_rx: None,
             evidence_store: None,
             view_jump_throttle: view_jump_throttle::ViewJumpThrottle::default(),
+            epoch_stage_failure_warned: None,
         }
     }
 
@@ -7255,6 +7260,59 @@ mod tests {
         assert!(
             matches!(cmd, NetworkCommand::BroadcastConsensus(_)),
             "should be a BroadcastConsensus command"
+        );
+    }
+
+    /// The leader's Decide meets a full priority channel: it is not dropped
+    /// but sent once the channel has room.
+    #[tokio::test]
+    async fn a_decide_on_a_full_priority_channel_is_sent_once_there_is_room() {
+        let (engine, output_rx) = make_test_engine();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (ptx, mut prx) = mpsc::channel(2);
+        let network = NetworkHandle::new(cmd_tx, ptx.clone());
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        let filler = || {
+            NetworkCommand::BroadcastConsensus(ConsensusMessage::Vote(Vote {
+                view: 1,
+                block_hash: B256::repeat_byte(0xAA),
+                voter: 0,
+                signature: test_key(0x12).sign(b"test"),
+            }))
+        };
+        ptx.try_send(filler()).unwrap();
+        ptx.try_send(filler()).unwrap();
+
+        let block_hash = B256::repeat_byte(0xDE);
+        let decide = n42_primitives::consensus::Decide {
+            view: 1,
+            block_hash,
+            commit_qc: test_commit_qc(1, block_hash),
+            validator_changes_hash: B256::ZERO,
+        };
+        orch.handle_engine_output(EngineOutput::BroadcastMessage(ConsensusMessage::Decide(
+            decide,
+        )))
+        .await;
+
+        // Drain the fillers; the Decide follows.
+        for _ in 0..2 {
+            assert!(matches!(
+                prx.recv().await,
+                Some(NetworkCommand::BroadcastConsensus(ConsensusMessage::Vote(_)))
+            ));
+        }
+        let sent = tokio::time::timeout(Duration::from_secs(2), prx.recv())
+            .await
+            .expect("the Decide was dropped");
+        assert!(
+            matches!(
+                sent,
+                Some(NetworkCommand::BroadcastConsensus(ConsensusMessage::Decide(ref d)))
+                    if d.block_hash == block_hash
+            ),
+            "{sent:?}"
         );
     }
 

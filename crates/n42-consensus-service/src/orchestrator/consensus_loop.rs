@@ -149,6 +149,32 @@ impl ConsensusService {
         (slot_timestamp, Duration::from_millis(delay_ms))
     }
 
+    /// A Decide (the leader's commit) the priority channel had no room for:
+    /// it is sent from a task that waits for room (bounded by the network's
+    /// command timeout) instead of being dropped. The consensus loop does
+    /// not wait.
+    pub(super) fn broadcast_decide_reliably(&self, decide: ConsensusMessage) {
+        counter!("n42_decide_broadcast_backpressure_total").increment(1);
+        warn!(target: "n42::cl::consensus_loop", view = decide.view(), "priority channel full; sending the Decide with backpressure");
+        let network = self.network.clone();
+        let identity = self.h2_v4_identity;
+        tokio::spawn(async move {
+            let view = decide.view();
+            let result = match identity {
+                Some(identity) => match n42_network::consensus_to_h2_v4(identity, &decide) {
+                    Ok(envelope) => network.broadcast_h2_v4_reliable(envelope).await,
+                    Err(error) => Err(n42_network::NetworkError::Codec(format!(
+                        "H2-v4 consensus conversion failed: {error}"
+                    ))),
+                },
+                None => network.broadcast_consensus_reliable(decide).await,
+            };
+            if let Err(error) = result {
+                error!(target: "n42::cl::consensus_loop", view, %error, "Decide broadcast failed after the backpressure wait");
+            }
+        });
+    }
+
     pub(super) async fn handle_engine_output(&mut self, output: EngineOutput) {
         // AM6: a follower publishes no consensus message. Its engine holds a
         // key outside the genesis set and signs nothing; this drop is the
@@ -179,9 +205,17 @@ impl ConsensusService {
         }
         match output {
             EngineOutput::BroadcastMessage(msg) => {
+                // A Decide is the leader's commit: kept for the awaited
+                // fallback when the priority channel is full.
+                let decide = matches!(&msg, ConsensusMessage::Decide(_)).then(|| msg.clone());
                 if self.h2_v4_identity.is_some() {
                     if let Err(e) = self.broadcast_engine_consensus(msg) {
-                        error!(target: "n42::interop::h2v4", error = %e, "failed to broadcast H2-v4 consensus message");
+                        if let (Some(decide), n42_network::NetworkError::ChannelFull) = (decide, &e)
+                        {
+                            self.broadcast_decide_reliably(decide);
+                        } else {
+                            error!(target: "n42::interop::h2v4", error = %e, "failed to broadcast H2-v4 consensus message");
+                        }
                     }
                 } else if matches!(&msg, ConsensusMessage::Proposal(_))
                     && self.engine.is_current_leader()
@@ -219,7 +253,12 @@ impl ConsensusService {
                     // network I/O causes event starvation under 48K+ load, leading to
                     // delayed block imports and invalid-ancestor cascades.
                     if let Err(e) = self.network.broadcast_consensus(msg) {
-                        error!(target: "n42::cl::consensus_loop", error = %e, "failed to broadcast consensus message");
+                        if let (Some(decide), n42_network::NetworkError::ChannelFull) = (decide, &e)
+                        {
+                            self.broadcast_decide_reliably(decide);
+                        } else {
+                            error!(target: "n42::cl::consensus_loop", error = %e, "failed to broadcast consensus message");
+                        }
                     }
                 }
             }
@@ -313,7 +352,7 @@ impl ConsensusService {
                 validator_count,
             } => {
                 info!(target: "n42::cl::consensus_loop", new_epoch, validator_count, "epoch transition: validator set updated");
-                counter!("n42_epoch_transitions_total").increment(1);
+                counter!("n42_epoch_membership_changes_total").increment(1);
                 gauge!("n42_epoch_validator_count").set(validator_count as f64);
 
                 let updated_vs = self.engine.epoch_manager().current_validator_set().clone();
@@ -436,11 +475,21 @@ impl ConsensusService {
                         fault_tolerance = threshold,
                         "staged next epoch validator set from schedule"
                     ),
-                    Err(error) => warn!(
+                    // Retried on every ViewChanged: warn once per epoch.
+                    Err(error) if self.epoch_stage_failure_warned != Some(next_epoch) => {
+                        self.epoch_stage_failure_warned = Some(next_epoch);
+                        warn!(
+                            target: "n42::cl::consensus_loop",
+                            next_epoch,
+                            validator_count = validators.len(),
+                            fault_tolerance = threshold,
+                            error = %error,
+                            "failed to stage next epoch validator set from schedule; retried on each view change"
+                        );
+                    }
+                    Err(error) => debug!(
                         target: "n42::cl::consensus_loop",
                         next_epoch,
-                        validator_count = validators.len(),
-                        fault_tolerance = threshold,
                         error = %error,
                         "failed to stage next epoch validator set from schedule"
                     ),

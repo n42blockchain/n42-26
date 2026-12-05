@@ -21,6 +21,20 @@ pub trait ConsensusNetwork: Send + Sync {
     /// Broadcast a chain-bound gov5-compatible H2-v4 message.
     fn broadcast_h2_v4(&self, envelope: H2V4Envelope) -> Result<(), NetworkError>;
 
+    /// [`Self::broadcast_consensus`] with backpressure (awaited) instead of
+    /// failing on a full priority channel.
+    async fn broadcast_consensus_reliable(
+        &self,
+        msg: ConsensusMessage,
+    ) -> Result<(), NetworkError> {
+        self.broadcast_consensus(msg)
+    }
+
+    /// [`Self::broadcast_h2_v4`] with backpressure (awaited).
+    async fn broadcast_h2_v4_reliable(&self, envelope: H2V4Envelope) -> Result<(), NetworkError> {
+        self.broadcast_h2_v4(envelope)
+    }
+
     /// Resolve a validator index to its connected `PeerId`, if known.
     fn validator_peer(&self, index: u32) -> Option<PeerId>;
 
@@ -146,6 +160,17 @@ impl ConsensusNetwork for NetworkHandle {
 
     fn broadcast_h2_v4(&self, envelope: H2V4Envelope) -> Result<(), NetworkError> {
         NetworkHandle::broadcast_h2_v4(self, envelope)
+    }
+
+    async fn broadcast_consensus_reliable(
+        &self,
+        msg: ConsensusMessage,
+    ) -> Result<(), NetworkError> {
+        NetworkHandle::broadcast_consensus_reliable(self, msg).await
+    }
+
+    async fn broadcast_h2_v4_reliable(&self, envelope: H2V4Envelope) -> Result<(), NetworkError> {
+        NetworkHandle::broadcast_h2_v4_reliable(self, envelope).await
     }
 
     fn validator_peer(&self, index: u32) -> Option<PeerId> {

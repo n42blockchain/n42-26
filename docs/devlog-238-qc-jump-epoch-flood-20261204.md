@@ -150,7 +150,7 @@ catch-up epoch advance (orchestrator/mod.rs): it stages the scheduled set
 for `current_epoch + 1` when none is staged and refreshes the RPC epoch
 status. That replaces what the per-boundary `EpochTransition` did for
 unchanged membership. The `EpochTransition` handler is unchanged for real
-membership changes. `n42_epoch_transitions_total` now counts membership
+membership changes. `n42_epoch_transitions_total` (renamed `n42_epoch_membership_changes_total` in devlog-241) now counts membership
 changes only.
 
 ## Alternatives considered
