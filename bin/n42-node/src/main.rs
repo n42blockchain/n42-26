@@ -4576,8 +4576,9 @@ fn main() {
                 // Liveness: the back-off count journalled with the last timer
                 // Timeout wins over the snapshot's when newer (a stop after
                 // Timeout(v) and before a TC left the snapshot one lower).
+                // Without a snapshot a leftover record is ignored (c = 0).
                 consensus_engine.restore_timeout_count(
-                    snapshot.as_ref().map_or(0, |snap| snap.timeout_count_view),
+                    snapshot.as_ref().map(|snap| snap.timeout_count_view),
                     persistence::load_timeout_count(&vote_log_path),
                 );
                 // AM43: a start without its journal votes with the operator

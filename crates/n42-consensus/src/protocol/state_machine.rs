@@ -1354,10 +1354,12 @@ impl ConsensusEngine {
     }
 
     /// Restores the back-off count's provenance after a restart, before the
-    /// first event. `snapshot_count_view` is the snapshot's
+    /// first event. `snapshot_count_view` is the loaded snapshot's
     /// `timeout_count_view` (the last counted timer expiry its `c`
-    /// includes; 0 for older snapshots). `journal` is the timeout-count
-    /// journal's `(view, c)`, written before Timeout(view) was signed.
+    /// includes; 0 for older snapshots), `None` when no snapshot was loaded
+    /// (fresh start): then a leftover `journal` is ignored and `c` stays 0.
+    /// `journal` is the timeout-count journal's `(view, c)`, written before
+    /// Timeout(view) was signed.
     ///
     /// The journal wins only when it is newer than what the snapshot
     /// reflects (`view > snapshot_count_view`) and not older than the
@@ -1367,11 +1369,14 @@ impl ConsensusEngine {
     /// used. Liveness only: no vote, lock, floor or TC rule reads `c`.
     pub fn restore_timeout_count(
         &mut self,
-        snapshot_count_view: ViewNumber,
+        snapshot_count_view: Option<ViewNumber>,
         journal: Option<(ViewNumber, u32)>,
     ) -> bool {
         let current = self.round_state.current_view();
         let snapshot_count = self.round_state.consecutive_timeouts();
+        // No snapshot: no count record either.
+        let journal = snapshot_count_view.and(journal);
+        let snapshot_count_view = snapshot_count_view.unwrap_or(0);
         let (view, count, used) = match journal {
             Some((view, count)) if view > snapshot_count_view && view >= current => {
                 (view, count.min(MAX_RECOVERED_CONSECUTIVE_TIMEOUTS), true)
@@ -8735,7 +8740,7 @@ mod tests {
         // Timeout(5) journalled c = 3 after the snapshot entered view 5 with
         // c = 2 (its count reflects view 4's expiry).
         let (mut engine, _log) = timeout_count_recovered_engine();
-        assert!(engine.restore_timeout_count(4, Some((5, 3))));
+        assert!(engine.restore_timeout_count(Some(4), Some((5, 3))));
         assert_eq!(engine.consecutive_timeouts(), 3);
         assert_eq!(engine.counted_timeout_view(), 5);
         assert_eq!(
@@ -8746,24 +8751,24 @@ mod tests {
         // A snapshot written after the expiry (graceful stop, commit) already
         // reflects it: its count stays, even when a commit lowered it.
         let (mut engine, _log) = timeout_count_recovered_engine();
-        assert!(!engine.restore_timeout_count(5, Some((5, 3))));
+        assert!(!engine.restore_timeout_count(Some(5), Some((5, 3))));
         assert_eq!(engine.consecutive_timeouts(), 2);
         assert_eq!(engine.counted_timeout_view(), 5);
 
         // A record below the restored view is stale (an older-format
         // snapshot without the count view).
         let (mut engine, _log) = timeout_count_recovered_engine();
-        assert!(!engine.restore_timeout_count(0, Some((4, 9))));
+        assert!(!engine.restore_timeout_count(Some(0), Some((4, 9))));
         assert_eq!(engine.consecutive_timeouts(), 2);
 
         // No record: the snapshot's count.
         let (mut engine, _log) = timeout_count_recovered_engine();
-        assert!(!engine.restore_timeout_count(0, None));
+        assert!(!engine.restore_timeout_count(Some(0), None));
         assert_eq!(engine.consecutive_timeouts(), 2);
 
         // Capped like the snapshot's count.
         let (mut engine, _log) = timeout_count_recovered_engine();
-        assert!(engine.restore_timeout_count(0, Some((5, 1_000))));
+        assert!(engine.restore_timeout_count(Some(0), Some((5, 1_000))));
         assert_eq!(engine.consecutive_timeouts(), 128);
     }
 
@@ -8772,7 +8777,7 @@ mod tests {
     #[test]
     fn timeout_count_after_restore_journals_only_changed_counts() {
         let (mut engine, log) = timeout_count_recovered_engine();
-        assert!(engine.restore_timeout_count(4, Some((5, 3))));
+        assert!(engine.restore_timeout_count(Some(4), Some((5, 3))));
         // The restart's AM42 start entry announces Timeout(5): no count.
         engine.announce_timeout().unwrap();
         // The timer then fires: a repeat, no count.
@@ -8786,10 +8791,126 @@ mod tests {
         // Without the announce, the restarted view's first expiry counts
         // and its count (4) is journalled before the watermark.
         let (mut engine, log) = timeout_count_recovered_engine();
-        assert!(engine.restore_timeout_count(4, Some((5, 3))));
+        assert!(engine.restore_timeout_count(Some(4), Some((5, 3))));
         engine.on_timeout().unwrap();
         assert_eq!(engine.consecutive_timeouts(), 4);
         assert_eq!(log.events(), ["count:5:4", "timeout:5", "out:timeout:5"]);
+    }
+
+    /// A vote log whose back-off count write fails while `fail` is set.
+    #[derive(Debug, Default)]
+    struct FailingCountLog {
+        fail: std::sync::atomic::AtomicBool,
+        events: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl VoteLogWriter for FailingCountLog {
+        fn record_vote(&self, view: u64) -> ConsensusResult<()> {
+            self.events.lock().unwrap().push(format!("vote:{view}"));
+            Ok(())
+        }
+
+        fn record_commit_vote(&self, view: u64) -> ConsensusResult<()> {
+            self.events.lock().unwrap().push(format!("commit:{view}"));
+            Ok(())
+        }
+
+        fn record_timeout(&self, view: u64) -> ConsensusResult<()> {
+            self.events.lock().unwrap().push(format!("timeout:{view}"));
+            Ok(())
+        }
+
+        fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {
+            self.events.lock().unwrap().push(format!("floor:{view}"));
+            Ok(())
+        }
+
+        fn record_timeout_count(&self, view: u64, count: u32) -> ConsensusResult<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("count-failed:{view}:{count}"));
+                return Err(ConsensusError::VoteLogFsync("injected".into()));
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("count:{view}:{count}"));
+            Ok(())
+        }
+    }
+
+    /// A failed count write is logged and never blocks the Timeout: the
+    /// watermark is still written and the Timeout broadcast. The count stays
+    /// unmarked, so a repeat retries it; once it succeeds it is marked and
+    /// later repeats write nothing.
+    #[test]
+    fn timeout_count_write_failure_does_not_block_the_timeout() {
+        let (mut engine, _, _, mut rx) = make_engine(4, 0);
+        let log = Arc::new(FailingCountLog::default());
+        log.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        engine.set_vote_log(log.clone());
+        let broadcasts = |rx: &mut mpsc::Receiver<EngineOutput>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|o| {
+                    matches!(
+                        o,
+                        EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) if t.view == 1
+                    )
+                })
+                .count()
+        };
+
+        engine.on_timeout().unwrap();
+        assert_eq!(broadcasts(&mut rx), 1, "the Timeout left the node");
+        assert_eq!(engine.last_timeout_view(), 1);
+        assert_eq!(engine.consecutive_timeouts(), 1);
+        assert!(engine.round_state.count_needs_journal(1), "not marked");
+
+        // Repeat while still failing: retried, Timeout sent again.
+        engine.on_timeout().unwrap();
+        assert_eq!(broadcasts(&mut rx), 1);
+        assert!(engine.round_state.count_needs_journal(1));
+
+        // Repeat after the fault clears: written and marked.
+        log.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        engine.on_timeout().unwrap();
+        assert_eq!(broadcasts(&mut rx), 1);
+        assert!(!engine.round_state.count_needs_journal(1));
+
+        // A further repeat writes no count.
+        engine.on_timeout().unwrap();
+        assert_eq!(broadcasts(&mut rx), 1);
+        assert_eq!(engine.consecutive_timeouts(), 1, "repeats do not count");
+        assert_eq!(
+            *log.events.lock().unwrap(),
+            [
+                "count-failed:1:1",
+                "timeout:1",
+                "count-failed:1:1",
+                "timeout:1",
+                "count:1:1",
+                "timeout:1",
+                "timeout:1"
+            ]
+        );
+    }
+
+    /// A fresh start (no snapshot) ignores a leftover timeout-count record:
+    /// c stays 0 and the view is armed at the base timeout.
+    #[test]
+    fn timeout_count_without_a_snapshot_ignores_a_leftover_record() {
+        let (mut engine, _, _, _rx) = make_engine(4, 0);
+        let base = engine.pacemaker().timeout_duration(0);
+        assert!(!engine.restore_timeout_count(None, Some((1, 50))));
+        assert_eq!(engine.consecutive_timeouts(), 0);
+        assert_eq!(engine.counted_timeout_view(), 0);
+        assert_eq!(engine.pacemaker().armed_timeout(), base);
+        // The same record next to a snapshot at view 1 would be taken.
+        let (mut engine, _, _, _rx) = make_engine(4, 0);
+        assert!(engine.restore_timeout_count(Some(0), Some((1, 50))));
+        assert_eq!(engine.consecutive_timeouts(), 50);
     }
 
     /// E7a restart: an engine restored with the journalled timeout view

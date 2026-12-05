@@ -306,15 +306,25 @@ impl ConsensusEngine {
     /// before the watermark, once per counted value: a restart after
     /// Timeout(view) and before a TC moves the view restores that `c`, not
     /// the lower count the snapshot took on entering `view`. Repeats and the
-    /// AM42 announce (which does not count) write nothing.
+    /// AM42 announce (which does not count) write nothing. A failed count
+    /// write is logged and does not stop the Timeout.
     fn journal_timeout(&mut self, view: ViewNumber) -> ConsensusResult<()> {
         self.round_state.record_timeout(view);
         // v1.4 entry record: durable before the Timeout(view) watermark.
         self.ensure_view_entry_durable(view)?;
         if self.round_state.count_needs_journal(view) {
-            self.vote_log
-                .record_timeout_count(view, self.round_state.consecutive_timeouts())?;
-            self.round_state.mark_count_journalled(view);
+            let count = self.round_state.consecutive_timeouts();
+            match self.vote_log.record_timeout_count(view, count) {
+                Ok(()) => self.round_state.mark_count_journalled(view),
+                // Liveness only: a failed count write never blocks the
+                // Timeout. Left unmarked, a repeat retries it.
+                Err(error) => tracing::warn!(target: "n42::cl::timeout",
+                    view,
+                    consecutive_timeouts = count,
+                    %error,
+                    "failed to journal the back-off count; sending the Timeout anyway"
+                ),
+            }
         }
         self.vote_log.record_timeout(view)
     }

@@ -97,3 +97,16 @@ already been lost to a full timer, never on the commit path.
 - After a restart, the restored view's next timer expiry is a fresh expiry
   and counts once more unless the AM42 start entry already marked the view
   timed out (unchanged behaviour); its new count is journalled.
+
+## Review follow-up (coordinator)
+
+- A failed `record_timeout_count` no longer blocks the Timeout:
+  `journal_timeout` logs a warn (view, c, error), leaves the count unmarked
+  so a repeat retries it, and goes on to the watermark (still `?`) and the
+  signature. Test: `timeout_count_write_failure_does_not_block_the_timeout`.
+- A fresh start without a consensus snapshot ignores a leftover
+  `timeout_count.bin` (previously `view >= restored view` accepted it and the
+  first timer could back off up to 128): `restore_timeout_count` takes the
+  snapshot's count view as an `Option`, `None` means no count record, and
+  `bin/n42-node` passes `None` when no snapshot was loaded. Test:
+  `timeout_count_without_a_snapshot_ignores_a_leftover_record`.

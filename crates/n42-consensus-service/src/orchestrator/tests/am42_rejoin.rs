@@ -299,7 +299,7 @@ fn restart_from_disk(dir: &std::path::Path) -> ConsensusService {
     engine.set_proposal_floor(snapshot.current_view);
     engine.set_timeout_floor(record.last_timeout_view);
     engine.restore_timeout_count(
-        snapshot.timeout_count_view,
+        Some(snapshot.timeout_count_view),
         crate::persistence::load_timeout_count(&vote_log_path),
     );
     backoff_orchestrator(engine, output_rx)
