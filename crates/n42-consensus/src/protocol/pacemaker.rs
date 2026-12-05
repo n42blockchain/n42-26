@@ -24,6 +24,11 @@ use tokio::time::{Instant, Sleep};
 /// This prevents premature timeouts on high-latency global networks while keeping
 /// fast timeouts on local/regional deployments.
 ///
+/// Profile 1 pins the base ([`Self::set_base_pinned`]): its genesis config
+/// digest commits to `baseTimeoutMs`/`maxTimeoutMs`, so every member arms
+/// exactly the configured base (backed off per the rule above) and the
+/// observed latencies are ignored.
+///
 /// Ensures liveness: if the current leader is faulty or the network is slow,
 /// validators will eventually time out and trigger a view change.
 #[derive(Debug)]
@@ -42,6 +47,9 @@ pub struct Pacemaker {
     /// Validator-set size the AM33 backoff group is derived from; 0 = none
     /// (group 1, the pre-AM33 rule).
     committee_size: usize,
+    /// When set, the effective base is the configured base: observed commit
+    /// latencies do not adapt it (Profile 1).
+    base_pinned: bool,
 }
 
 impl Pacemaker {
@@ -61,6 +69,7 @@ impl Pacemaker {
             latency_cursor: 0,
             armed_timeout: base_timeout,
             committee_size: 0,
+            base_pinned: false,
         }
     }
 
@@ -99,6 +108,18 @@ impl Pacemaker {
         Self::backoff_group_size(self.committee_size)
     }
 
+    /// Pins the base timeout to the configured one (`true`, Profile 1) or
+    /// lets observed commit latencies adapt it (`false`, the other lines).
+    /// The engine sets it each time it starts a view timer.
+    pub fn set_base_pinned(&mut self, pinned: bool) {
+        self.base_pinned = pinned;
+    }
+
+    /// Whether the base timeout is pinned; see [`Self::set_base_pinned`].
+    pub const fn base_pinned(&self) -> bool {
+        self.base_pinned
+    }
+
     /// Records an observed commit latency (view start → BlockCommitted).
     ///
     /// After enough samples, the effective base timeout adapts:
@@ -117,7 +138,7 @@ impl Pacemaker {
 
     /// Returns the effective base timeout, considering adaptive measurements.
     fn effective_base_timeout(&self) -> Duration {
-        if self.recent_latencies.len() < 5 {
+        if self.base_pinned || self.recent_latencies.len() < 5 {
             return self.base_timeout;
         }
         // Compute p95 of recent latencies.
@@ -144,7 +165,7 @@ impl Pacemaker {
     /// `effective_base * 2^floor(consecutive_timeouts / g)`, capped at
     /// `max_timeout`; `g` is [`Self::backoff_group`] (1 without a committee
     /// size). The group divides only the exponent: the adaptive base applies
-    /// unchanged.
+    /// unchanged (the configured base when pinned).
     pub fn timeout_duration(&self, consecutive_timeouts: u32) -> Duration {
         let base = self.effective_base_timeout();
         let exp = (consecutive_timeouts / self.backoff_group()).min(Self::MAX_BACKOFF_EXPONENT);
@@ -376,5 +397,32 @@ mod tests {
             pm.observe_commit_latency(Duration::from_millis(3000));
         }
         assert_eq!(by_c(&pm, 5), [6000, 6000, 12_000, 12_000, 24_000, 24_000]);
+    }
+
+    #[test]
+    fn pinned_base_ignores_commit_latencies() {
+        // Profile 1: genesis base 12 s / max 60 s; an 8 s slot would make the
+        // adaptive base 2 * 8 s = 16 s, the pinned base stays 12 s.
+        let mut pm = Pacemaker::with_committee_size(12_000, 60_000, 4);
+        pm.set_base_pinned(true);
+        assert!(pm.base_pinned());
+        for _ in 0..20 {
+            pm.observe_commit_latency(Duration::from_millis(8000));
+        }
+        pm.reset_for_view(7, 0);
+        assert_eq!(pm.armed_timeout(), Duration::from_millis(12_000));
+        // Backoff per the AM33 rule (n = 4: g = 2), capped at max.
+        let expected = [
+            12_000, 12_000, 24_000, 24_000, 48_000, 48_000, 60_000, 60_000,
+        ];
+        assert_eq!(by_c(&pm, 7), expected);
+        for c in [1, 3, 5, 7] {
+            pm.reset_for_view(8, c);
+            assert_eq!(pm.armed_timeout().as_millis() as u64, expected[c as usize]);
+        }
+        // Unpinned, the same samples adapt the base to 2 * p95 = 16 s.
+        pm.set_base_pinned(false);
+        pm.reset_for_view(9, 0);
+        assert_eq!(pm.armed_timeout(), Duration::from_millis(16_000));
     }
 }

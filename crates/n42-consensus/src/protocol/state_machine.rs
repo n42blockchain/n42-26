@@ -2040,8 +2040,11 @@ impl ConsensusEngine {
 
     /// Gives the pacemaker the committee size its AM33 backoff group comes
     /// from: the validator set held now on Profile 1, none (group 1, the
-    /// pre-AM33 rule) on the other lines.
+    /// pre-AM33 rule) on the other lines. Profile 1 also pins the base
+    /// timeout to the genesis `baseTimeoutMs` (no adaptive base): its config
+    /// digest commits to the timeouts every member arms.
     pub(super) fn sync_backoff_group(&mut self) {
+        self.pacemaker.set_base_pinned(self.vote_rules.profile1);
         let committee_size = if self.vote_rules.profile1 {
             self.validator_set().len() as usize
         } else {
@@ -7520,6 +7523,33 @@ mod tests {
             am33_time_out_view(&mut engine, &sks, &mut rx);
             assert_eq!(engine.pacemaker().backoff_group(), 1);
             assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), expected);
+        }
+    }
+
+    /// Profile 1 arms the genesis `baseTimeoutMs` whatever the observed
+    /// commit latency (no adaptive base); the other lines keep adapting.
+    #[test]
+    fn profile1_pins_the_genesis_base_timeout() {
+        let (base, max) = (12_000, 60_000);
+        for profile1 in [true, false] {
+            let (mut engine, sks, _, mut rx) = am33_engine(4, 0, (base, max), 0, 1, profile1);
+            assert_eq!(engine.pacemaker().base_pinned(), profile1);
+            // Twenty commits at an 8 s slot: the adaptive base would be 16 s.
+            for _ in 0..20 {
+                engine
+                    .pacemaker_mut()
+                    .observe_commit_latency(std::time::Duration::from_millis(8000));
+            }
+            let first = if profile1 { base } else { 16_000 };
+            engine.arm_view_timer(engine.current_view());
+            assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), first);
+            // One local timeout: g = 2 on Profile 1 (n = 4), g = 1 elsewhere.
+            am33_time_out_view(&mut engine, &sks, &mut rx);
+            let backed_off = if profile1 { base } else { 2 * 16_000 };
+            assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), backed_off);
+            am33_time_out_view(&mut engine, &sks, &mut rx);
+            let backed_off = if profile1 { 2 * base } else { max };
+            assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), backed_off);
         }
     }
 
