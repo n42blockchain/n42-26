@@ -301,10 +301,21 @@ impl ConsensusEngine {
     /// still leaves the node refusing votes in `view`; the durable record is
     /// written before the caller signs and broadcasts the Timeout, the same
     /// order `send_vote` uses for R1 votes.
+    ///
+    /// The back-off count `c` a timer expiry in `view` raised is journalled
+    /// before the watermark, once per counted value: a restart after
+    /// Timeout(view) and before a TC moves the view restores that `c`, not
+    /// the lower count the snapshot took on entering `view`. Repeats and the
+    /// AM42 announce (which does not count) write nothing.
     fn journal_timeout(&mut self, view: ViewNumber) -> ConsensusResult<()> {
         self.round_state.record_timeout(view);
         // v1.4 entry record: durable before the Timeout(view) watermark.
         self.ensure_view_entry_durable(view)?;
+        if self.round_state.count_needs_journal(view) {
+            self.vote_log
+                .record_timeout_count(view, self.round_state.consecutive_timeouts())?;
+            self.round_state.mark_count_journalled(view);
+        }
         self.vote_log.record_timeout(view)
     }
 

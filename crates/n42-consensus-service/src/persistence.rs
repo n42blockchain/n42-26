@@ -150,6 +150,12 @@ pub struct ConsensusSnapshot {
     /// no safety rule reads it. A snapshot without the field reads as 0.
     #[serde(default)]
     pub consecutive_timeouts: u32,
+    /// The view of the last timer expiry `consecutive_timeouts` includes (0:
+    /// none known, and for snapshots written before the field). A
+    /// timeout-count journal record ([`load_timeout_count`]) for a higher
+    /// view is newer than this snapshot's count and wins at restart.
+    #[serde(default)]
+    pub timeout_count_view: u64,
     /// Staged epoch transition; persisted so a crash before `advance_epoch()` doesn't lose it.
     #[serde(default)]
     pub scheduled_epoch_transition: Option<(u64, Vec<ValidatorInfo>, u32)>,
@@ -768,6 +774,76 @@ pub fn higher_lock(
     }
 }
 
+// ── Timeout-count journal: the back-off count of the last Timeout ───────────
+//
+// `timeout_count.bin` beside the vote log: one 32-byte record, overwritten in
+// place and fdatasync'd before the Timeout watermark of a counted timer expiry
+// (so before the Timeout is signed):
+//
+//   magic "N42C" | version u8 | 3 zero bytes | view u64 LE | count u32 LE |
+//   blake3(first 20 bytes)[..12]
+//
+// Liveness only: it sizes the first view timer after a restart. A missing,
+// torn or damaged record reads as absent (the snapshot's count is used) and
+// never refuses the start. The vote log keeps its 8/16/24/32-byte formats.
+
+const TIMEOUT_COUNT_MAGIC: &[u8; 4] = b"N42C";
+const TIMEOUT_COUNT_VERSION: u8 = 1;
+const TIMEOUT_COUNT_BODY: usize = 20;
+const TIMEOUT_COUNT_BYTES: usize = 32;
+
+/// Path of the timeout-count journal beside the vote log.
+pub fn timeout_count_path(vote_log_path: &Path) -> PathBuf {
+    vote_log_path.with_file_name("timeout_count.bin")
+}
+
+fn encode_timeout_count(view: u64, count: u32) -> [u8; TIMEOUT_COUNT_BYTES] {
+    let mut record = [0u8; TIMEOUT_COUNT_BYTES];
+    record[..4].copy_from_slice(TIMEOUT_COUNT_MAGIC);
+    record[4] = TIMEOUT_COUNT_VERSION;
+    record[8..16].copy_from_slice(&view.to_le_bytes());
+    record[16..20].copy_from_slice(&count.to_le_bytes());
+    let checksum = blake3::hash(&record[..TIMEOUT_COUNT_BODY]);
+    record[TIMEOUT_COUNT_BODY..].copy_from_slice(&checksum.as_bytes()[..12]);
+    record
+}
+
+fn decode_timeout_count(bytes: &[u8]) -> Option<(u64, u32)> {
+    if bytes.len() != TIMEOUT_COUNT_BYTES
+        || &bytes[..4] != TIMEOUT_COUNT_MAGIC
+        || bytes[4] != TIMEOUT_COUNT_VERSION
+        || blake3::hash(&bytes[..TIMEOUT_COUNT_BODY]).as_bytes()[..12]
+            != bytes[TIMEOUT_COUNT_BODY..]
+    {
+        return None;
+    }
+    let view = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    Some((view, count))
+}
+
+/// Reads the timeout-count journal beside `vote_log_path`: the view of the
+/// last counted timer expiry whose Timeout was journalled, and the back-off
+/// count after it. `None` when absent, unreadable, torn or damaged (logged);
+/// the caller then keeps the snapshot's count.
+pub fn load_timeout_count(vote_log_path: &Path) -> Option<(u64, u32)> {
+    let path = timeout_count_path(vote_log_path);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let record = decode_timeout_count(&bytes);
+            if record.is_none() {
+                tracing::warn!(target: "n42::cl::sync", path = %path.display(), len = bytes.len(), "timeout-count journal damaged; using the snapshot's back-off count");
+            }
+            record
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(target: "n42::cl::sync", path = %path.display(), %error, "timeout-count journal unreadable; using the snapshot's back-off count");
+            None
+        }
+    }
+}
+
 /// Persistent file-backed vote log. Always 32 bytes; fields are overwritten in place.
 /// It also writes the v1.4 entry record (`view_entry.bin`, see
 /// [`crate::view_entry`]) through the same I/O seam.
@@ -782,6 +858,8 @@ pub struct FileVoteLog {
     /// the lock is written. `None` only where AM35 is explicitly off (never
     /// on Profile 1) and in tests.
     block_journal: Option<std::sync::Arc<crate::block_journal::BlockJournal>>,
+    /// The timeout-count journal, opened on its first write.
+    timeout_count: Mutex<Option<File>>,
 }
 
 impl std::fmt::Debug for FileVoteLog {
@@ -858,6 +936,7 @@ impl FileVoteLog {
             io,
             view_entry,
             block_journal: None,
+            timeout_count: Mutex::new(None),
         })
     }
 
@@ -946,6 +1025,45 @@ impl VoteLogWriter for FileVoteLog {
 
     fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {
         self.record_at(VOTE_LOG_FLOOR_OFFSET, view, "vote_floor_persisted")
+    }
+
+    fn record_timeout_count(&self, view: u64, count: u32) -> ConsensusResult<()> {
+        let mut guard = self.timeout_count.lock().map_err(|e| {
+            ConsensusError::VoteLogFsync(format!("timeout-count mutex poisoned: {e}"))
+        })?;
+        let path = timeout_count_path(&self.path);
+        let created = guard.is_none();
+        let file = match guard.as_mut() {
+            Some(file) => file,
+            None => guard.insert(
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(map_io_err)?,
+            ),
+        };
+        let record = encode_timeout_count(view, count);
+        let written = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&record))
+            .and_then(|_| file.set_len(TIMEOUT_COUNT_BYTES as u64))
+            .and_then(|_| file.sync_data());
+        if let Err(error) = written {
+            // Reopen on the next try.
+            *guard = None;
+            return Err(map_io_err(error));
+        }
+        if created {
+            // A newly created file's directory entry is durable too.
+            n42_jmt::snapshot::sync_parent_directory(&path).map_err(|error| {
+                *guard = None;
+                map_io_err(error)
+            })?;
+        }
+        crate::qualification_abort_at("timeout_count_persisted");
+        Ok(())
     }
 
     fn record_view_entry(&self, cert: &n42_consensus::EntryCertificate) -> ConsensusResult<()> {
@@ -1387,6 +1505,7 @@ mod tests {
             locked_qc: QuorumCertificate::genesis(),
             last_committed_qc: QuorumCertificate::genesis(),
             consecutive_timeouts: 0,
+            timeout_count_view: 0,
             scheduled_epoch_transition: None,
             authorized_verifiers: Vec::new(),
             committed_block_count: 0,
@@ -1443,6 +1562,95 @@ mod tests {
         let loaded = load_consensus_state(&path).unwrap().unwrap();
         assert_eq!(loaded.current_view, 42);
         assert_eq!(loaded.consecutive_timeouts, 0);
+    }
+
+    /// `timeout_count_view` round-trips; a snapshot written before the field
+    /// (keeping its count) loads with it as 0.
+    #[test]
+    fn snapshot_timeout_count_view_round_trips_and_defaults_to_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus_state.json");
+        let snapshot = ConsensusSnapshot {
+            consecutive_timeouts: 3,
+            timeout_count_view: 41,
+            ..genesis_snapshot(42)
+        };
+        save_consensus_state(&path, &snapshot).unwrap();
+        let loaded = load_consensus_state(&path).unwrap().unwrap();
+        assert_eq!(
+            (loaded.consecutive_timeouts, loaded.timeout_count_view),
+            (3, 41)
+        );
+
+        let mut json = serde_json::to_value(&snapshot).unwrap();
+        assert!(
+            json.as_object_mut()
+                .unwrap()
+                .remove("timeout_count_view")
+                .is_some()
+        );
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let loaded = load_consensus_state(&path).unwrap().unwrap();
+        assert_eq!(
+            (loaded.consecutive_timeouts, loaded.timeout_count_view),
+            (3, 0)
+        );
+    }
+
+    /// The timeout-count journal round-trips beside the vote log, is
+    /// overwritten in place, and leaves the vote log's 32-byte format alone.
+    #[test]
+    fn timeout_count_journal_round_trips_without_touching_the_vote_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let vote_log_path = dir.path().join("vote_log.bin");
+        assert_eq!(load_timeout_count(&vote_log_path), None, "absent");
+        let log = FileVoteLog::open(vote_log_path.clone()).unwrap();
+        log.record_timeout_count(7, 2).unwrap();
+        assert_eq!(load_timeout_count(&vote_log_path), Some((7, 2)));
+        log.record_timeout_count(9, 3).unwrap();
+        assert_eq!(load_timeout_count(&vote_log_path), Some((9, 3)));
+        assert_eq!(
+            std::fs::metadata(timeout_count_path(&vote_log_path))
+                .unwrap()
+                .len(),
+            TIMEOUT_COUNT_BYTES as u64
+        );
+        assert_eq!(
+            std::fs::metadata(&vote_log_path).unwrap().len(),
+            VOTE_LOG_BYTES
+        );
+        assert!(load_vote_log(&vote_log_path).unwrap().is_empty());
+        // A reopened log (restart) overwrites the same record.
+        drop(log);
+        let log = FileVoteLog::open(vote_log_path.clone()).unwrap();
+        log.record_timeout_count(10, 4).unwrap();
+        assert_eq!(load_timeout_count(&vote_log_path), Some((10, 4)));
+    }
+
+    /// A damaged, torn or foreign record reads as absent: the snapshot's
+    /// count is used, and the start is never refused.
+    #[test]
+    fn damaged_timeout_count_journal_reads_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let vote_log_path = dir.path().join("vote_log.bin");
+        let path = timeout_count_path(&vote_log_path);
+        let good = encode_timeout_count(5, 1);
+        assert_eq!(decode_timeout_count(&good), Some((5, 1)));
+
+        let mut flipped = good;
+        flipped[9] ^= 1;
+        let mut wrong_version = good;
+        wrong_version[4] = 2;
+        for bytes in [
+            &flipped[..],
+            &wrong_version[..],
+            &good[..20],
+            &[0u8; TIMEOUT_COUNT_BYTES][..],
+            &[][..],
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(load_timeout_count(&vote_log_path), None);
+        }
     }
 
     #[test]
@@ -1696,6 +1904,7 @@ mod tests {
 
         let snapshot = ConsensusSnapshot {
             consecutive_timeouts: 2,
+            timeout_count_view: 0,
             scheduled_epoch_transition: Some((3, validators.clone(), 1)),
             ..genesis_snapshot(100)
         };
