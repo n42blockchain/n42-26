@@ -711,7 +711,9 @@ impl ConsensusEngine {
             highest_verified_tc: None,
             view_entry: Default::default(),
         };
-        engine.sync_backoff_group();
+        // The restored view's first timer runs at timeout(c) with the
+        // recovered count, not at the base the pacemaker starts with.
+        engine.arm_view_timer(recovered_view);
         engine
     }
 
@@ -8736,6 +8738,44 @@ mod tests {
 
     fn drain(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<EngineOutput> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// A restored consecutive-timeout count is capped at 128, and the first
+    /// view timer (at construction and at the AM42 start entry) is armed with
+    /// the capped count; a return from catch-up still arms the base timeout.
+    #[test]
+    fn restored_consecutive_timeouts_are_capped_and_arm_the_first_timer() {
+        let (base, max) = (12_000, 60_000);
+        let (_fresh, sks, vs, _fresh_rx) = make_engine(4, 0);
+        let (output_tx, _rx) = mpsc::channel(64);
+        let mut engine = ConsensusEngine::with_recovered_state(
+            0,
+            sks[0].clone(),
+            EpochManager::new(vs),
+            base,
+            max,
+            output_tx,
+            5,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            1_000,
+            0,
+        );
+        assert_eq!(engine.consecutive_timeouts(), 128);
+        let capped = engine.pacemaker().timeout_duration(128);
+        assert_eq!(capped, std::time::Duration::from_millis(max));
+        assert_eq!(engine.pacemaker().armed_timeout(), capped);
+
+        engine.enter_live_at_start(false).unwrap();
+        assert_eq!(engine.consecutive_timeouts(), 128);
+        assert_eq!(engine.pacemaker().armed_timeout(), capped);
+
+        engine.enter_live(false).unwrap();
+        assert_eq!(
+            engine.pacemaker().armed_timeout(),
+            std::time::Duration::from_millis(base)
+        );
+        assert_eq!(engine.consecutive_timeouts(), 128, "c is kept");
     }
 
     /// AM42 item 1, order (a)-(c): the timer restarts at base, the standing

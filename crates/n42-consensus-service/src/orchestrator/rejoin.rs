@@ -59,8 +59,8 @@ impl ConsensusService {
         }
         if self.am42.start_entry_pending && self.has_quorum_peers() {
             self.am42.start_entry_pending = false;
-            info!(target: "n42::cl::rejoin", view = self.engine.current_view(), "AM42: started with a stored view");
-            self.run_am42_entry().await;
+            info!(target: "n42::cl::rejoin", view = self.engine.current_view(), consecutive_timeouts = self.engine.consecutive_timeouts(), "AM42: started with a stored view");
+            self.run_am42_entry(true).await;
         }
 
         let catching_up = self.in_catchup();
@@ -75,7 +75,7 @@ impl ConsensusService {
                     || self.engine.current_view() != view;
                 if returned {
                     info!(target: "n42::cl::rejoin", view = self.engine.current_view(), episode_ms = since.elapsed().as_millis() as u64, "AM42: left catch-up");
-                    self.run_am42_entry().await;
+                    self.run_am42_entry(false).await;
                 } else {
                     // Only re-drive the standing proposal; the node did not
                     // fall behind the fleet's view.
@@ -112,10 +112,17 @@ impl ConsensusService {
         }
     }
 
-    /// AM42 item 1 (a)-(c).
-    async fn run_am42_entry(&mut self) {
+    /// AM42 item 1 (a)-(c). A start entry (`at_start`) arms the view timer
+    /// with the restored back-off count; a return from catch-up arms the
+    /// base timeout.
+    async fn run_am42_entry(&mut self, at_start: bool) {
         let leader_builds = self.leader_will_build();
-        match self.engine.enter_live(leader_builds) {
+        let entry = if at_start {
+            self.engine.enter_live_at_start(leader_builds)
+        } else {
+            self.engine.enter_live(leader_builds)
+        };
+        match entry {
             Ok(RejoinEntry::LeaderBuilds) => {
                 if self.next_build_at.is_none()
                     && self.speculative_build_hash.is_none()

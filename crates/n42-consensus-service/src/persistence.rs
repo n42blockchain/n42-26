@@ -145,6 +145,10 @@ pub struct ConsensusSnapshot {
     pub current_view: u64,
     pub locked_qc: QuorumCertificate,
     pub last_committed_qc: QuorumCertificate,
+    /// Pacemaker back-off count `c` at the persisted view; restored (capped
+    /// at 128) to size the first view timer after a restart. Liveness only:
+    /// no safety rule reads it. A snapshot without the field reads as 0.
+    #[serde(default)]
     pub consecutive_timeouts: u32,
     /// Staged epoch transition; persisted so a crash before `advance_epoch()` doesn't lose it.
     #[serde(default)]
@@ -1415,6 +1419,30 @@ mod tests {
         assert_eq!(loaded.last_voted_view, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot written without `consecutive_timeouts` still loads, with
+    /// the back-off count read as 0.
+    #[test]
+    fn snapshot_without_consecutive_timeouts_reads_as_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus_state.json");
+        let snapshot = ConsensusSnapshot {
+            consecutive_timeouts: 5,
+            ..genesis_snapshot(42)
+        };
+        let mut json = serde_json::to_value(&snapshot).unwrap();
+        assert!(
+            json.as_object_mut()
+                .unwrap()
+                .remove("consecutive_timeouts")
+                .is_some()
+        );
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+        let loaded = load_consensus_state(&path).unwrap().unwrap();
+        assert_eq!(loaded.current_view, 42);
+        assert_eq!(loaded.consecutive_timeouts, 0);
     }
 
     #[test]
