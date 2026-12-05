@@ -855,6 +855,36 @@ fn event_uses_consensus_lane(event: &NetworkEvent, h2_v4_participant: bool) -> b
         )
 }
 
+/// Data-lane events kept in the bounded backlog when the event channel is
+/// full instead of being dropped. V14-1 view-report requests and replies are
+/// among them: a dropped reply delays the requester's vote floor by a round
+/// and a dropped request leaves a peer unanswered until its queue entry
+/// expires.
+fn event_uses_data_backlog(event: &NetworkEvent) -> bool {
+    matches!(
+        event,
+        NetworkEvent::Gov5H2Message { .. }
+            | NetworkEvent::Gov5Block { .. }
+            | NetworkEvent::Gov5BlockFetched { .. }
+            | NetworkEvent::Gov5BlockFetchFailed { .. }
+            | NetworkEvent::H2V4Message { .. }
+            | NetworkEvent::Gov5RangeResponse { .. }
+            | NetworkEvent::Gov5CommitQcResponse { .. }
+            | NetworkEvent::Gov5PeerStatus { .. }
+            | NetworkEvent::VerificationReceipt { .. }
+            | NetworkEvent::BlobSidecarReceived { .. }
+            | NetworkEvent::PeerConnected(_)
+            | NetworkEvent::PeerDisconnected(_)
+            | NetworkEvent::TxForwardReceived { .. }
+            | NetworkEvent::TxForwardCreditUpdate { .. }
+            | NetworkEvent::SyncRequest { .. }
+            | NetworkEvent::SyncResponse { .. }
+            | NetworkEvent::SyncRequestFailed { .. }
+            | NetworkEvent::ViewReportRequest { .. }
+            | NetworkEvent::ViewReportResponse { .. }
+    )
+}
+
 /// Handle for sending commands to the running `NetworkService`.
 ///
 /// Cheaply cloneable. The main interface for the node layer to interact with
@@ -5372,26 +5402,7 @@ impl NetworkService {
         // remains unable to execute any of their bodies. Preserve observer
         // isolation by promoting these events only in participant mode.
         let reliable_consensus = event_uses_consensus_lane(&event, self.h2_v4_participant);
-        let reliable_data = matches!(
-            &event,
-            NetworkEvent::Gov5H2Message { .. }
-                | NetworkEvent::Gov5Block { .. }
-                | NetworkEvent::Gov5BlockFetched { .. }
-                | NetworkEvent::Gov5BlockFetchFailed { .. }
-                | NetworkEvent::H2V4Message { .. }
-                | NetworkEvent::Gov5RangeResponse { .. }
-                | NetworkEvent::Gov5CommitQcResponse { .. }
-                | NetworkEvent::Gov5PeerStatus { .. }
-                | NetworkEvent::VerificationReceipt { .. }
-                | NetworkEvent::BlobSidecarReceived { .. }
-                | NetworkEvent::PeerConnected(_)
-                | NetworkEvent::PeerDisconnected(_)
-                | NetworkEvent::TxForwardReceived { .. }
-                | NetworkEvent::TxForwardCreditUpdate { .. }
-                | NetworkEvent::SyncRequest { .. }
-                | NetworkEvent::SyncResponse { .. }
-                | NetworkEvent::SyncRequestFailed { .. }
-        );
+        let reliable_data = event_uses_data_backlog(&event);
         let tx = if reliable_consensus {
             &self.consensus_event_tx
         } else {
@@ -7973,6 +7984,44 @@ mod view_report_tests {
         )
         .unwrap();
         (service, handle, data_rx, peer)
+    }
+
+    /// A full event channel keeps view-report requests and replies in the
+    /// bounded data backlog (delivered as the node drains the channel)
+    /// instead of dropping them.
+    #[tokio::test]
+    async fn view_report_events_wait_in_the_backlog_when_the_event_channel_is_full() {
+        // The receiver stays alive: the channel is full, not closed.
+        let (mut service, _handle, _data_rx, _peer) = participant(B256::repeat_byte(0x5A));
+        let filler = service.event_tx.clone();
+        let mut filled = 0usize;
+        while filler
+            .try_send(NetworkEvent::PeerConnected(PeerId::random()))
+            .is_ok()
+        {
+            filled += 1;
+        }
+        assert!(filled > 0);
+        let peer = PeerId::random();
+        service.emit_event(NetworkEvent::ViewReportResponse {
+            peer,
+            nonce: B256::repeat_byte(1),
+            outcome: Ok(vec![1]),
+        });
+        service.emit_event(NetworkEvent::ViewReportRequest {
+            peer,
+            request_id: 3,
+            nonce: B256::repeat_byte(2),
+        });
+        assert_eq!(service.pending_data_events.len(), 2, "kept, not dropped");
+        assert!(matches!(
+            service.pending_data_events.front(),
+            Some(NetworkEvent::ViewReportResponse { .. })
+        ));
+        assert!(matches!(
+            service.pending_data_events.back(),
+            Some(NetworkEvent::ViewReportRequest { request_id: 3, .. })
+        ));
     }
 
     #[tokio::test]

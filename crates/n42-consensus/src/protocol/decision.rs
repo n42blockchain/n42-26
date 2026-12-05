@@ -158,10 +158,11 @@ impl ConsensusEngine {
         // log to show stale data from this node's last leader view.
         self.view_timing.commit_qc_formed = Some(std::time::Instant::now());
 
-        self.round_state.update_locked_qc(&decide.commit_qc);
-        self.round_state.commit(decide.commit_qc.clone());
-        self.advance_durable_lock_on_commit(&decide.commit_qc);
-
+        // The staging of the committed validator changes is the only
+        // fallible step of the commit: it runs before the lock, the commit
+        // and the durable lock move, so a refused transition leaves the
+        // engine as it was instead of committed without BlockCommitted.
+        //
         // Commit-then-Activate: only commit/stage validator changes when the decided
         // block actually carried them (hash != ZERO).  Gating on the Decide hash
         // prevents a node that has locally-queued pending_adds (from an RPC call)
@@ -206,6 +207,10 @@ impl ConsensusEngine {
             // Proposal when this node becomes leader.
             None
         };
+
+        self.round_state.update_locked_qc(&decide.commit_qc);
+        self.round_state.commit(decide.commit_qc.clone());
+        self.advance_durable_lock_on_commit(&decide.commit_qc);
 
         // Clean up pending tx_root_hash for the committed block.
         self.pending_tx_roots.remove(&decide.block_hash);

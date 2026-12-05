@@ -408,9 +408,6 @@ impl ConsensusEngine {
             consensus_timing = %self.view_timing.summary(),
             "block committed!");
 
-        self.round_state.commit(commit_qc.clone());
-        self.advance_durable_lock_on_commit(&commit_qc);
-
         // The Decide must carry the hash the commit votes signed. Changes queued
         // after the proposal stay pending for a later block; staging them here
         // would commit a change no block carried and break every follower's
@@ -419,6 +416,9 @@ impl ConsensusEngine {
 
         // Capture changes BEFORE commit clears pending (needed for Decide + BlockCommitted).
         // Commit-then-Activate: if validator changes were proposed, stage them now.
+        // Staging is the only fallible step of the commit, so it runs before
+        // the commit and the durable lock move: a refused transition leaves
+        // the engine uncommitted rather than committed without a Decide.
         let committed_changes = if changes_hash != alloy_primitives::B256::ZERO
             && self.epoch_manager.pending_changes_hash() == changes_hash
         {
@@ -428,6 +428,9 @@ impl ConsensusEngine {
         } else {
             None
         };
+
+        self.round_state.commit(commit_qc.clone());
+        self.advance_durable_lock_on_commit(&commit_qc);
 
         let decide = n42_primitives::consensus::Decide {
             view,

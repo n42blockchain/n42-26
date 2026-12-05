@@ -5393,6 +5393,111 @@ mod tests {
         assert!(engine.epoch_manager.has_pending_changes());
     }
 
+    /// A Decide whose validator changes cannot be staged (here: they would
+    /// leave no quorum overlap) is refused as a whole: the lock, the commit,
+    /// the view and the outputs stay as they were, so the block is never
+    /// committed in memory without its BlockCommitted.
+    #[test]
+    fn test_decide_with_unstageable_changes_commits_nothing() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let block_hash = B256::repeat_byte(0xDB);
+        let view = 1u64;
+        let changes: Vec<_> = (0..2)
+            .map(|i| n42_primitives::consensus::ValidatorChange::Remove {
+                address: *vs.get_address(i).unwrap(),
+            })
+            .collect();
+        engine.epoch_manager.replace_pending_from_proposal(&changes);
+        let changes_hash = engine.epoch_manager.pending_changes_hash();
+        assert_ne!(changes_hash, B256::ZERO);
+        let commit_qc = build_test_commit_qc_with_changes(
+            view,
+            block_hash,
+            &sks,
+            &vs,
+            &[0, 1, 2],
+            &changes_hash,
+        );
+        let locked_before = engine.locked_qc().view;
+        let result =
+            engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(Decide {
+                view,
+                block_hash,
+                commit_qc,
+                validator_changes_hash: changes_hash,
+            })));
+        assert!(result.is_err(), "the transition is refused");
+        assert_eq!(engine.current_view(), 1);
+        assert_eq!(engine.last_committed_qc().view, 0, "nothing committed");
+        assert_eq!(engine.locked_qc().view, locked_before, "lock unchanged");
+        assert!(engine.epoch_manager.has_pending_changes());
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, EngineOutput::BlockCommitted { .. }))
+        );
+    }
+
+    /// The leader's side of [`test_decide_with_unstageable_changes_commits_nothing`]:
+    /// a CommitQC whose changes cannot be staged commits nothing, sends no
+    /// Decide and no BlockCommitted.
+    #[test]
+    fn test_commit_qc_with_unstageable_changes_commits_nothing() {
+        use crate::protocol::quorum::{commit_signing_message, signing_message};
+
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 1);
+        let block_hash = B256::repeat_byte(0xDC);
+        let view = 1u64;
+        let changes: Vec<_> = (0..2)
+            .map(|i| n42_primitives::consensus::ValidatorChange::Remove {
+                address: *vs.get_address(i).unwrap(),
+            })
+            .collect();
+        engine.epoch_manager.replace_pending_from_proposal(&changes);
+        let changes_hash = engine.epoch_manager.pending_changes_hash();
+        assert_ne!(changes_hash, B256::ZERO);
+
+        engine
+            .process_event(ConsensusEvent::BlockReady(block_hash, None))
+            .expect("block ready");
+        let msg = signing_message(view, &block_hash);
+        for voter in [0u32, 2] {
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Vote(Vote {
+                    view,
+                    block_hash,
+                    voter,
+                    signature: sks[voter as usize].sign(&msg),
+                })))
+                .expect("valid vote");
+        }
+        while rx.try_recv().is_ok() {}
+
+        let msg = commit_signing_message(view, &block_hash, &changes_hash);
+        let mut refused = false;
+        for voter in [0u32, 2] {
+            let cv = CommitVote {
+                view,
+                block_hash,
+                voter,
+                signature: sks[voter as usize].sign(&msg),
+            };
+            refused |= engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::CommitVote(cv)))
+                .is_err();
+        }
+        assert!(refused, "the transition is refused at the CommitQC");
+        assert_eq!(engine.current_view(), 1);
+        assert_eq!(engine.last_committed_qc().view, 0, "nothing committed");
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(!outputs.iter().any(|o| matches!(
+            o,
+            EngineOutput::BlockCommitted { .. }
+                | EngineOutput::BroadcastMessage(ConsensusMessage::Decide(_))
+        )));
+    }
+
     #[test]
     fn test_late_committed_proposal_recovers_validator_changes_before_boundary() {
         use crate::protocol::quorum::proposal_signing_message;
@@ -9242,6 +9347,31 @@ mod tests {
             am33b_deliver(&mut engine, am33b_timeout(3, sender, &sks));
         }
         am33b_assert_timed_out(&engine, &drain(&mut rx), 3, 1);
+    }
+
+    /// The weak-sync f+1 join stages its Timeout like every other: the E7a
+    /// record is durable before the Timeout for the joined view leaves.
+    #[test]
+    fn am33b_weak_sync_join_journals_before_the_broadcast() {
+        let (mut engine, sks, _, rx) = make_engine(AM33B_N, 0);
+        let log = Arc::new(OrderingVoteLog::new(rx, true));
+        engine.set_vote_log(log.clone());
+        for sender in [1, 2, 3] {
+            am33b_deliver(&mut engine, am33b_timeout(3, sender, &sks));
+        }
+        assert_eq!(engine.current_view(), 3);
+        assert!(engine.round_state.timed_out_in(3));
+        let events = log.events();
+        let journal = events
+            .iter()
+            .position(|e| e == "timeout:3")
+            .expect("journalled");
+        let sent = events
+            .iter()
+            .position(|e| e == "out:timeout:3")
+            .expect("broadcast");
+        assert!(journal < sent, "E7a: journalled before the broadcast");
+        assert_eq!(events.iter().filter(|e| *e == "out:timeout:3").count(), 1);
     }
 
     /// A node that already timed out the view does not time it out again on

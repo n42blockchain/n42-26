@@ -256,10 +256,15 @@ impl ConsensusEngine {
         }
 
         self.view_timing.proposal_sent = Some(std::time::Instant::now());
-        self.last_proposal = Some((view, block_hash));
         self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(
             proposal,
         )))?;
+        // Recorded only once the Proposal is handed to the output channel:
+        // the orchestrator grants the block's publish permit on it, so a
+        // Proposal lost to a full or closed channel never has its block
+        // published. The view stays closed to a second proposal either way
+        // (the self-vote above is recorded and the view reserved durably).
+        self.last_proposal = Some((view, block_hash));
 
         // Check if quorum already reached (single-validator scenario).
         self.try_form_prepare_qc()

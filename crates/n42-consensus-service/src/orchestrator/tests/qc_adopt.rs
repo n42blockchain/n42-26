@@ -105,6 +105,72 @@ fn cp1_anchor_qc_seeds_the_view_and_lock_at_start() {
     assert!(orch.cp1_anchor_qc.is_none(), "adopted once");
 }
 
+/// A fresh member whose engine output channel is full (two slots: a QC
+/// jump reserves its SyncRequired and its ViewChanged together).
+fn member_with_full_output() -> (ConsensusService, mpsc::Sender<EngineOutput>) {
+    let (output_tx, output_rx) = mpsc::channel(2);
+    let filler = output_tx.clone();
+    let mut engine = ConsensusEngine::with_epoch_manager(
+        0,
+        test_key(0),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+    );
+    engine.set_vote_floor(100);
+    let (cmd_tx, _commands) = mpsc::channel(256);
+    let (priority_tx, _priority_rx) = mpsc::channel(64);
+    let (_net_tx, net_rx) = mpsc::channel(64);
+    let orch = ConsensusService::new(
+        engine,
+        Arc::new(NetworkHandle::new(cmd_tx, priority_tx)),
+        net_rx,
+        output_rx,
+    )
+    .with_h2_v4_participant(identity());
+    for _ in 0..2 {
+        filler
+            .try_send(EngineOutput::ViewChanged { new_view: 0 })
+            .expect("fill the output channel");
+    }
+    (orch, filler)
+}
+
+/// (a) An adoption the engine refuses for a full output channel keeps the
+/// anchor: once the channel is drained the retry adopts it.
+#[test]
+fn a_cp1_anchor_refused_for_a_full_output_channel_is_retried() {
+    let (orch, _filler) = member_with_full_output();
+    let mut orch = orch.with_cp1_anchor_qc(commit_qc(40));
+    orch.adopt_cp1_anchor_qc();
+    assert_eq!(orch.engine.current_view(), 1, "the engine refused the jump");
+    assert!(orch.cp1_anchor_qc.is_some(), "kept for a retry");
+
+    while orch.output_rx.try_recv().is_ok() {}
+    orch.adopt_cp1_anchor_qc();
+    assert_eq!(orch.engine.current_view(), 41);
+    assert_eq!(orch.engine.locked_qc().view, 40);
+    assert!(orch.cp1_anchor_qc.is_none(), "adopted once");
+}
+
+/// (a) The retry is bounded: an output channel that stays full ends it and
+/// the node starts without the anchor, as before.
+#[test]
+fn a_cp1_anchor_retry_is_bounded() {
+    let (orch, _filler) = member_with_full_output();
+    let mut orch = orch.with_cp1_anchor_qc(commit_qc(40));
+    let mut attempts = 0;
+    while orch.cp1_anchor_qc.is_some() {
+        orch.adopt_cp1_anchor_qc();
+        attempts += 1;
+        assert!(attempts <= range_sync::CP1_ANCHOR_MAX_ATTEMPTS, "bounded");
+    }
+    assert_eq!(attempts, range_sync::CP1_ANCHOR_MAX_ATTEMPTS);
+    assert_eq!(orch.engine.current_view(), 1);
+    assert_eq!(orch.engine.locked_qc().view, 0);
+}
+
 /// (a) Fail closed: a Vote-domain QC, a forged one, or a node without the
 /// H2-v4 profile starts exactly as before (view 1, genesis lock).
 #[test]
