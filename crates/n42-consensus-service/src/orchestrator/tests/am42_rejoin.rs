@@ -107,3 +107,121 @@ async fn am42_leader_behind_in_catchup_times_out_at_once() {
     orch.track_am42().await;
     assert_eq!(timeouts(&mut orch), vec![1]);
 }
+
+/// A Profile-1 member 0 of a four-member set on H2-v4, built from `engine`.
+fn backoff_orchestrator(
+    engine: ConsensusEngine,
+    output_rx: mpsc::Receiver<EngineOutput>,
+) -> ConsensusService {
+    let network = MockConsensusNetwork::default();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(64);
+    ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+        .with_h2_v4_participant(test_h2_identity())
+}
+
+fn backoff_validator_set() -> ValidatorSet {
+    let validators: Vec<_> = (0..4u8)
+        .map(|i| ValidatorInfo {
+            address: Address::with_last_byte(i),
+            bls_public_key: test_key(i).public_key(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    ValidatorSet::new(&validators, 1)
+}
+
+/// The local timer fires in the current view, members 1 and 2 time out as
+/// well, the TC moves the view on, and the orchestrator persists the view
+/// change as it does on `ViewChanged`.
+async fn time_out_view(orch: &mut ConsensusService) {
+    let view = orch.engine.current_view();
+    orch.engine.on_timeout().unwrap();
+    let profile = orch.engine.signing_profile();
+    for sender in 1..=2u8 {
+        if orch.engine.current_view() != view {
+            break;
+        }
+        let message = profile.timeout_message(view);
+        orch.engine
+            .process_event(n42_consensus::ConsensusEvent::Message(
+                ConsensusMessage::Timeout(n42_primitives::consensus::TimeoutMessage {
+                    view,
+                    high_qc: QuorumCertificate::genesis(),
+                    sender: u32::from(sender),
+                    signature: profile.sign(&test_key(sender), &message),
+                }),
+            ))
+            .unwrap();
+    }
+    let new_view = orch.engine.current_view();
+    assert!(new_view > view, "a TC leaves view {view}");
+    while orch.output_rx.try_recv().is_ok() {}
+    orch.handle_engine_output(EngineOutput::ViewChanged { new_view })
+        .await;
+}
+
+/// A node killed in the middle of a back-off (no shutdown snapshot) and
+/// restarted from its persisted state arms its first view with the same
+/// consecutive-timeout count and the same timeout as before the crash,
+/// instead of the base timeout.
+#[tokio::test]
+async fn restart_mid_backoff_restores_consecutive_timeouts_and_armed_timeout() {
+    let (base, max) = (12_000, 60_000);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("consensus_state.json");
+
+    // ---- Live: three consecutive timeouts, each view change persisted ----
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let mut engine =
+        ConsensusEngine::new(0, test_key(0), backoff_validator_set(), base, max, output_tx);
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    let mut orch = backoff_orchestrator(engine, output_rx).with_state_persistence(path.clone());
+    for _ in 0..3 {
+        time_out_view(&mut orch).await;
+    }
+    let view = orch.engine.current_view();
+    let c = orch.engine.consecutive_timeouts();
+    let armed = orch.engine.pacemaker().armed_timeout();
+    assert_eq!(c, 3);
+    // Profile 1, n = 4: g = 2, so timeout(3) = base * 2^1.
+    assert_eq!(armed, Duration::from_millis(2 * base));
+    // Crash: no shutdown snapshot.
+    drop(orch);
+
+    // ---- Restart from the persisted snapshot ----
+    let snapshot = crate::persistence::load_consensus_state(&path)
+        .unwrap()
+        .expect("the view changes wrote a snapshot");
+    assert_eq!(snapshot.current_view, view);
+    assert_eq!(snapshot.consecutive_timeouts, c);
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let mut engine = ConsensusEngine::with_recovered_state(
+        0,
+        test_key(0),
+        EpochManager::new(backoff_validator_set()),
+        base,
+        max,
+        output_tx,
+        snapshot.current_view,
+        snapshot.locked_qc,
+        snapshot.last_committed_qc,
+        snapshot.consecutive_timeouts,
+        snapshot.last_voted_view,
+    );
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    engine.set_proposal_floor(snapshot.current_view);
+    let mut restarted = backoff_orchestrator(engine, output_rx);
+    assert_eq!(restarted.engine.consecutive_timeouts(), c);
+
+    // AM42 start entry once a quorum is connected: the view timer is armed
+    // with the restored `c`, not at the base timeout.
+    restarted.unbound_validator_peers = true;
+    for _ in 0..restarted.quorum_peers_needed() {
+        restarted.connected_peers.insert(PeerId::random());
+    }
+    restarted.track_am42().await;
+    assert_eq!(timeouts(&mut restarted), vec![view], "the start entry ran");
+    assert_eq!(restarted.engine.current_view(), view);
+    assert_eq!(restarted.engine.consecutive_timeouts(), c);
+    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+}

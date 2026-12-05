@@ -52,14 +52,36 @@ impl ConsensusEngine {
     /// self-vote); a leader that cannot build passes `false` and times out
     /// at once (item 4).
     pub fn enter_live(&mut self, leader_builds: bool) -> ConsensusResult<RejoinEntry> {
+        self.enter_live_with_timer(leader_builds, false)
+    }
+
+    /// AM42 item 1 for a start with a stored view: as [`Self::enter_live`],
+    /// but the view timer is armed with the restored consecutive-timeout
+    /// count `c` instead of the base timeout, so a restart in the middle of
+    /// a back-off keeps the timeout the view had before the restart (as the
+    /// other clients do). `c` only sizes the timer; no safety rule reads it.
+    pub fn enter_live_at_start(&mut self, leader_builds: bool) -> ConsensusResult<RejoinEntry> {
+        self.enter_live_with_timer(leader_builds, true)
+    }
+
+    fn enter_live_with_timer(
+        &mut self,
+        leader_builds: bool,
+        keep_backoff: bool,
+    ) -> ConsensusResult<RejoinEntry> {
         self.check_signing_profile()?;
         self.set_catching_up(false);
         let view = self.round_state.current_view();
 
-        // (a) The view timer restarts at the base timeout. `c` is kept: the
-        // back-off still governs the timers of later views.
-        self.sync_backoff_group();
-        self.pacemaker.reset_for_view(view, 0);
+        // (a) The view timer restarts at the base timeout, or at timeout(c)
+        // on a start entry. `c` is kept either way: the back-off still
+        // governs the timers of later views.
+        if keep_backoff {
+            self.arm_view_timer(view);
+        } else {
+            self.sync_backoff_group();
+            self.pacemaker.reset_for_view(view, 0);
+        }
 
         // (b) The pending or standing proposal, under the vote rules and E7a.
         let entry = self.try_vote_standing_proposal()?;
