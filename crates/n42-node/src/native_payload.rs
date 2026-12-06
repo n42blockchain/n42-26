@@ -46,6 +46,79 @@ pub type BestTransactionsIter<Pool> = Box<
     dyn BestTransactions<Item = Arc<ValidPoolTransaction<<Pool as TransactionPool>::Transaction>>>,
 >;
 
+/// Transactions a Profile-1 build left out for `authority_is_sender` only
+/// (the cross-transaction case: both transactions are admissible alone, the
+/// block cannot carry both). The next build tries them first, oldest first,
+/// so the one deferred is included in a following block however the other
+/// sender keeps sending (P1_INCLUDABILITY section 5.1 item 4).
+pub mod authority_deferrals {
+    use alloy_primitives::{Address, B256};
+    use reth_transaction_pool::{TransactionPool, ValidPoolTransaction};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    /// At most this many remembered deferrals; the oldest go first.
+    const CAPACITY: usize = 1_024;
+
+    static DEFERRED: Mutex<VecDeque<B256>> = Mutex::new(VecDeque::new());
+
+    fn deferred() -> std::sync::MutexGuard<'static, VecDeque<B256>> {
+        DEFERRED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Remembers a transaction left out for `authority_is_sender`.
+    pub fn note(hash: B256) {
+        let mut deferred = deferred();
+        if !deferred.contains(&hash) {
+            if deferred.len() == CAPACITY {
+                deferred.pop_front();
+            }
+            deferred.push_back(hash);
+        }
+    }
+
+    /// Whether `hash` is remembered.
+    pub fn contains(hash: &B256) -> bool {
+        deferred().contains(hash)
+    }
+
+    /// The remembered transactions still in `pool` whose nonce is their
+    /// sender's next (`state_nonce`, in the parent state), oldest first.
+    /// A transaction no longer in the pool is forgotten; one whose nonce is
+    /// not next yet stays remembered and waits.
+    pub fn take_ready<P, E>(
+        pool: &P,
+        mut state_nonce: impl FnMut(&Address) -> Result<u64, E>,
+    ) -> Result<VecDeque<Arc<ValidPoolTransaction<P::Transaction>>>, E>
+    where
+        P: TransactionPool,
+    {
+        let hashes: Vec<B256> = deferred().iter().copied().collect();
+        if hashes.is_empty() {
+            return Ok(VecDeque::new());
+        }
+        let mut ready = VecDeque::new();
+        let mut gone = Vec::new();
+        for hash in hashes {
+            let Some(tx) = pool.get(&hash) else {
+                gone.push(hash);
+                continue;
+            };
+            if tx.nonce() == state_nonce(&tx.sender())? {
+                ready.push_back(tx);
+            }
+        }
+        if !gone.is_empty() {
+            deferred().retain(|hash| !gone.contains(hash));
+        }
+        Ok(ready)
+    }
+}
+
 /// Constructs an Ethereum transaction payload using the best transactions from the pool.
 ///
 /// Given build arguments including an Ethereum client, transaction pool,
@@ -229,7 +302,27 @@ where
                 )
             });
 
-    while let Some(pool_tx) = best_txs.next() {
+    // Cross-transaction deferral (P1_INCLUDABILITY section 5.1 item 4): a
+    // transaction an earlier build left out because one of its authorities
+    // sends in the block (or its sender is an authority of the block) is
+    // tried first, before the pool's order, so the other sender cannot
+    // starve it by sending again at a higher tip.
+    let mut deferred_first = match includability.as_ref() {
+        Some(_) => authority_deferrals::take_ready(&pool, |sender| {
+            state_provider
+                .basic_account(sender)
+                .map(|account| account.map(|account| account.nonce).unwrap_or_default())
+        })?,
+        None => Default::default(),
+    };
+    let deferred_hashes: std::collections::HashSet<_> =
+        deferred_first.iter().map(|tx| *tx.hash()).collect();
+
+    while let Some(pool_tx) = deferred_first.pop_front().or_else(|| {
+        best_txs
+            .by_ref()
+            .find(|tx| !deferred_hashes.contains(tx.hash()))
+    }) {
         // check if the job was cancelled, if so we can exit early
         if cancel.is_cancelled() {
             return Ok(BuildOutcome::Cancelled);
@@ -248,6 +341,11 @@ where
                     Err(Ok(error)) => return Err(PayloadBuilderError::other(error)),
                     Err(Err(refusal)) => {
                         trace!(target: "payload_builder", tx = ?pool_tx.hash(), reason = %refusal, "not includable under deferred execution");
+                        if refusal.id
+                            == n42_consensus_service::deferred_check::CheckId::AuthorityIsSender
+                        {
+                            authority_deferrals::note(*pool_tx.hash());
+                        }
                         metrics::counter!("n42_builder_not_includable_total").increment(1);
                         best_txs.mark_invalid(
                             &pool_tx,
