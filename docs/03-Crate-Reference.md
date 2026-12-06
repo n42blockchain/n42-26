@@ -80,6 +80,15 @@
 | `AttestationStore` | mobile bridge | reward manager, later queries |
 | `VerificationTask` | committed-block notifier | RPC subscription, mobile bridge |
 
+## JSON-RPC block tags (Profile 1)
+
+- `latest` is the committed head N (`crates/n42-node/src/committed_rpc.rs`); before the startup decision, latest-class requests return -32002 (retryable).
+- `safe` and `finalized` are answered at most N−1, except at genesis and at a CP1 pivot P while N = P, where all three tags are P.
+- After a CP1 (bundle) start, blocks, receipts and logs at or below P return -32010 (`n42_lowestAvailableBlock`); headers and state at P are served.
+- Known limit: while N = P, `eth_feeHistory` and the gas price oracle read P's placeholder body (no transactions), so reward percentiles at P are zero.
+
+See [devlog-246](devlog-246-rpc-tags-cold-start-20261205.md) and [devlog-247](devlog-247-rpc-latest-committed-20261205.md).
+
 ## Recommended deep dives
 
 - [`Docs/modules/foundations.md`](Docs/modules/foundations.md)
