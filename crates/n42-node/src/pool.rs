@@ -148,9 +148,10 @@ where
         // has no `altSigTx`) the pool then admits exactly 0x00, 0x01, 0x02
         // and 0x04 (C1-C4); block import refuses the others as well
         // (`N42Consensus::validate_block_pre_execution`).
-        if n42_chainspec::profile1::genesis_declares_profile(
+        let profile1 = n42_chainspec::profile1::genesis_declares_profile(
             reth_chainspec::EthChainSpec::genesis(&*ctx.chain_spec()),
-        ) {
+        );
+        if profile1 {
             validator_builder = validator_builder.no_eip4844();
             info!(target: "n42::pool", "profile 1: blob transactions are not admitted (C2)");
         }
@@ -163,10 +164,18 @@ where
             .build::<N42PooledTransaction, _>(blob_store.clone());
         // A transaction whose up-front cost overflows 256 bits is invalid
         // (execution refuses it, `n42_execution::upfront_cost`); reth's pool
-        // saturates the cost, so it is refused here.
-        validator.set_additional_stateless_validation(|_origin, tx| {
-            crate::native_pool::check_upfront_cost(tx)
-        });
+        // saturates the cost, so it is refused here. On Profile 1 a
+        // self-sponsored EIP-7702 authorization is refused as well
+        // (`crate::p1_admission`, P1_INCLUDABILITY section 5.1): every path
+        // into the pool runs this check, the reload of the local
+        // transactions backup at start-up included.
+        crate::p1_admission::set_enforced(profile1);
+        validator.set_additional_stateless_validation(crate::p1_admission::stateless_validation(
+            profile1,
+        ));
+        if profile1 {
+            info!(target: "n42::pool", "profile 1: self-sponsored EIP-7702 authorizations are not admitted");
+        }
         let validator =
             TransactionValidationTaskExecutor::spawn(validator, pool_runtime, additional_tasks);
 

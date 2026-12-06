@@ -1,4 +1,5 @@
 use crate::native_pool::N42PooledTransaction;
+use crate::p1_admission::SelfSponsoredAuthorization;
 use alloy_consensus::transaction::TxHashRef as _;
 use alloy_primitives::B256;
 use n42_tx_types::N42TxEnvelope;
@@ -41,12 +42,21 @@ const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// Batched network transaction import payload sent from the orchestrator.
 pub type TxImportBatch = Vec<Vec<u8>>;
 
+/// The `reason` label of a network transaction refused because it carries a
+/// self-sponsored EIP-7702 authorization on Profile 1 (`crate::p1_admission`):
+/// dropped, never relayed (a refused transaction raises no pending event) and
+/// its peer not penalised.
+pub const SELF_SPONSORED_REASON: &str = "p1_self_sponsored_authorization";
+
 /// The `reason` label of `n42_tx_import_refused_total` for a pool refusal of
 /// a network transaction, or `None` when the pool already holds it (not a
 /// refusal).
 fn import_refusal_reason(error: &PoolError) -> Option<&'static str> {
     match &error.kind {
         PoolErrorKind::AlreadyImported => None,
+        PoolErrorKind::InvalidTransaction(e) if SelfSponsoredAuthorization::is(e) => {
+            Some(SELF_SPONSORED_REASON)
+        }
         PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip7702(e)) => {
             Some(match e {
                 Eip7702PoolTransactionError::InflightTxLimitReached => "eip7702_inflight_limit",
@@ -572,6 +582,20 @@ mod tests {
             import_refusal_reason(&PoolError::new(h, PoolErrorKind::ReplacementUnderpriced)),
             Some("other")
         );
+        let self_sponsored = PoolError::new(
+            h,
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Other(Box::new(
+                SelfSponsoredAuthorization,
+            ))),
+        );
+        assert_eq!(
+            import_refusal_reason(&self_sponsored),
+            Some("p1_self_sponsored_authorization")
+        );
+        assert!(
+            !self_sponsored.is_bad_transaction(),
+            "no peer penalty for a self-sponsored authorization"
+        );
     }
 
     mod bridge {
@@ -595,6 +619,8 @@ mod tests {
         struct StateValidator {
             delegated: bool,
             nonce: Arc<AtomicU64>,
+            /// Applies the Profile-1 admission rule (`crate::p1_admission`).
+            profile1: bool,
         }
 
         impl TransactionValidator for StateValidator {
@@ -606,6 +632,11 @@ mod tests {
                 origin: TransactionOrigin,
                 transaction: Self::Transaction,
             ) -> TransactionValidationOutcome<Self::Transaction> {
+                if let Err(error) =
+                    crate::p1_admission::check_self_sponsored(self.profile1, &transaction)
+                {
+                    return TransactionValidationOutcome::Invalid(transaction, error);
+                }
                 TransactionValidationOutcome::Valid {
                     balance: U256::MAX,
                     state_nonce: self.nonce.load(Ordering::SeqCst),
@@ -626,11 +657,16 @@ mod tests {
             Pool<StateValidator, CoinbaseTipOrdering<N42PooledTransaction>, InMemoryBlobStore>;
 
         fn pool(delegated: bool) -> (TestPool, Arc<AtomicU64>) {
+            pool_with(delegated, false)
+        }
+
+        fn pool_with(delegated: bool, profile1: bool) -> (TestPool, Arc<AtomicU64>) {
             let nonce = Arc::new(AtomicU64::new(0));
             let pool = Pool::new(
                 StateValidator {
                     delegated,
                     nonce: nonce.clone(),
+                    profile1,
                 },
                 CoinbaseTipOrdering::default(),
                 InMemoryBlobStore::default(),
@@ -835,6 +871,71 @@ mod tests {
             assert!(!pool.contains(second.tx_hash()));
             assert!(bridge.is_recently_imported(first.tx_hash()));
             assert!(!bridge.is_recently_imported(second.tx_hash()));
+        }
+
+        /// A type-4 transaction from `key_byte` whose only authorization is
+        /// signed by `authority_byte`.
+        fn type4(key_byte: u8, authority_byte: u8) -> N42TxEnvelope {
+            use alloy_eips::eip7702::Authorization;
+            let auth = Authorization {
+                chain_id: U256::from(1144),
+                address: Address::repeat_byte(0x42),
+                nonce: 1,
+            };
+            let signature = reth_primitives_traits::crypto::secp256k1::sign_message(
+                B256::repeat_byte(authority_byte),
+                auth.signature_hash(),
+            )
+            .unwrap();
+            let key = secp256k1::Keypair::from_secret_key(
+                &secp256k1::SecretKey::from_secret_bytes([key_byte; 32]).unwrap(),
+            );
+            let tx: TransactionSigned = reth_testing_utils::generators::sign_tx_with_key_pair(
+                key,
+                Transaction::Eip7702(alloy_consensus::TxEip7702 {
+                    chain_id: 1144,
+                    nonce: 0,
+                    gas_limit: 100_000,
+                    max_fee_per_gas: 2_000_000_000,
+                    max_priority_fee_per_gas: 1_000_000_000,
+                    to: Address::repeat_byte(0x99),
+                    authorization_list: vec![auth.into_signed(signature)],
+                    ..Default::default()
+                }),
+            );
+            tx.into()
+        }
+
+        /// P1_INCLUDABILITY section 5.1: a self-sponsored authorization
+        /// arriving from the network is refused, counted under its own
+        /// reason, unmarked and never relayed; a sponsored one is admitted.
+        #[tokio::test]
+        async fn a_self_sponsored_network_tx_is_dropped_and_counted() {
+            let recorder = DebuggingRecorder::new();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let (pool, _) = pool_with(false, true);
+            let (mut bridge, mut out) = bridge(&pool);
+            let mut listener = pool.pending_transactions_listener();
+
+            let own = type4(0x51, 0x51);
+            let sponsored = type4(0x52, 0x53);
+            bridge
+                .handle_network_transactions(vec![
+                    alloy_rlp::encode(&own),
+                    alloy_rlp::encode(&sponsored),
+                ])
+                .await;
+            assert!(!pool.contains(own.tx_hash()));
+            assert!(pool.contains(sponsored.tx_hash()));
+            assert!(!bridge.is_recently_imported(own.tx_hash()));
+            assert_eq!(refused_counter(&recorder, SELF_SPONSORED_REASON), 1);
+            assert_eq!(refused_counter(&recorder, "other"), 0);
+            assert_eq!(
+                deliver_pending(&mut bridge, &mut listener).await,
+                [*sponsored.tx_hash()],
+                "the refused transaction raises no pending event"
+            );
+            assert!(broadcast(&mut out).is_empty(), "nothing is relayed");
         }
     }
 }

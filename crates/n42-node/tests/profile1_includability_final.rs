@@ -1482,6 +1482,12 @@ fn binding_tx_root_and_rewards_root() {
 
 // ---------------------------------------------------------------- builder
 
+/// One builder test at a time: the builder's cross-transaction deferrals
+/// (`native_payload::authority_deferrals`) are process-wide, as the node has
+/// one pool, and a build over another test's pool forgets the hashes that
+/// pool does not hold.
+static BUILDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn pool() -> TestPool {
     let pool = Pool::new(
         MockTransactionValidator::<N42PooledTransaction>::default(),
@@ -1496,12 +1502,21 @@ fn pool() -> TestPool {
 }
 
 fn build(chain: &Chain, pool: &TestPool) -> SealedBlock<Block> {
-    let model = genesis_model(&chain.spec);
     let parent = SealedHeader::new(
         chain.spec.genesis_header().clone(),
         chain.spec.genesis_hash(),
     );
-    let provider = provider(chain, &model, &parent);
+    build_on(chain, pool, &genesis_model(&chain.spec), &parent)
+}
+
+/// The builder's block on `parent`, whose post-state is `model`.
+fn build_on(
+    chain: &Chain,
+    pool: &TestPool,
+    model: &Model,
+    parent: &SealedHeader<Header>,
+) -> SealedBlock<Block> {
+    let provider = provider(chain, model, parent);
     let evm_config = N42EvmConfig::with_evm_factory(
         chain.spec.clone(),
         N42EvmFactory::with_fast_transfers(false),
@@ -1545,6 +1560,7 @@ fn build(chain: &Chain, pool: &TestPool) -> SealedBlock<Block> {
 /// what the rule refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn builder_blocks_pass_the_check() {
+    let _builds = BUILDS.lock().await;
     let chain = chain();
     let s = &chain.spec;
     let value = U256::from(ETH);
@@ -1638,6 +1654,7 @@ async fn builder_blocks_pass_the_check() {
 /// and the builder leaves it out of the block it builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn altsig_0x50_is_tx_type_in_the_check_and_the_builder() {
+    let _builds = BUILDS.lock().await;
     let chain = chain();
     let s = &chain.spec;
     let model = genesis_model(s);
@@ -2063,4 +2080,280 @@ fn r5_vectors_through_the_vote_path() {
             "refuse_rewards_body_added",
         ]
     );
+}
+
+// ------------------------------------- cross-transaction deferral (5.1.4)
+
+/// An EIP-1559 transfer of `value` wei from `seed` to `RECIPIENT` at `tip`.
+fn send_at_tip(spec: &ChainSpec, seed: u8, nonce: u64, value: u64, tip: u128) -> N42TxEnvelope {
+    sign_tx_with_key_pair(
+        key(seed).0,
+        Transaction::Eip1559(TxEip1559 {
+            chain_id: spec.chain.id(),
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: FEE_CAP,
+            max_priority_fee_per_gas: tip,
+            to: TxKind::Call(RECIPIENT),
+            value: U256::from(value),
+            access_list: Default::default(),
+            input: Bytes::new(),
+        }),
+    )
+    .into()
+}
+
+/// A type-4 transaction from `seed` carrying `auths` at `tip`.
+fn type4_at_tip(
+    spec: &ChainSpec,
+    seed: u8,
+    nonce: u64,
+    tip: u128,
+    auths: Vec<SignedAuthorization>,
+) -> N42TxEnvelope {
+    sign_tx_with_key_pair(
+        key(seed).0,
+        Transaction::Eip7702(TxEip7702 {
+            chain_id: spec.chain.id(),
+            nonce,
+            gas_limit: 500_000,
+            max_fee_per_gas: FEE_CAP,
+            max_priority_fee_per_gas: tip,
+            to: RECIPIENT,
+            value: U256::ZERO,
+            access_list: Default::default(),
+            authorization_list: auths,
+            input: Bytes::new(),
+        }),
+    )
+    .into()
+}
+
+/// A chain of builder blocks over one pool: each block is checked against
+/// the rule (the builder's filter over the parent post-state), executed, and
+/// its post-state becomes the next parent's.
+struct Lane<'a> {
+    chain: &'a Chain,
+    pool: TestPool,
+    model: Model,
+    parent: SealedHeader<Header>,
+}
+
+impl<'a> Lane<'a> {
+    fn new(chain: &'a Chain) -> Self {
+        Self {
+            chain,
+            pool: pool(),
+            model: genesis_model(&chain.spec),
+            parent: SealedHeader::new(
+                chain.spec.genesis_header().clone(),
+                chain.spec.genesis_hash(),
+            ),
+        }
+    }
+
+    /// Pools `tx`, pending: the mock validator reports a state nonce of 0,
+    /// so the sender's state is set back to its parent post-state.
+    async fn submit(&self, tx: &N42TxEnvelope) {
+        let recovered = SignedTransaction::try_into_recovered(tx.clone()).expect("recover");
+        let sender = recovered.signer();
+        self.pool
+            .add_transaction(
+                TransactionOrigin::External,
+                N42PooledTransaction::try_from_consensus(recovered).expect("pooled"),
+            )
+            .await
+            .expect("pooled");
+        let account = self.model.get(&sender).cloned().unwrap_or_default();
+        self.pool
+            .update_accounts(vec![reth_execution_types::ChangedAccount {
+                address: sender,
+                nonce: account.nonce,
+                balance: account.balance,
+            }]);
+        assert!(
+            self.pool
+                .pending_transactions()
+                .iter()
+                .any(|pending| pending.hash() == tx.hash()),
+            "pending"
+        );
+    }
+
+    /// Builds, checks and executes the next block; returns its transactions.
+    fn next_block(&mut self, name: &str) -> Vec<B256> {
+        use n42_consensus_service::deferred_check::{IncludabilityFilter, PlanHeader, plan_tx};
+        let block = build_on(self.chain, &self.pool, &self.model, &self.parent);
+        let txs = block.body().transactions.clone();
+        // The rule over the parent post-state: every transaction admitted.
+        let mut filter = IncludabilityFilter::new(PlanHeader {
+            number: block.number,
+            gas_limit: block.gas_limit,
+            base_fee: block.base_fee_per_gas,
+            chain_id: self.chain.spec.chain.id(),
+        });
+        for tx in &txs {
+            let sender = tx.try_recover().expect("sender");
+            let admitted = filter
+                .admit(&plan_tx(tx, Ok(sender)), |who| {
+                    Ok::<_, ()>(self.model.get(who).map(|account| {
+                        n42_consensus_service::deferred_check::SenderState {
+                            nonce: account.nonce,
+                            balance: account.balance,
+                            code_hash: account.code.as_ref().map(keccak256),
+                        }
+                    }))
+                })
+                .unwrap_or_else(|error| {
+                    panic!("{name}: block {} refused: {error:?}", block.number)
+                });
+            filter.commit(admitted);
+        }
+        // Executed on the parent post-state.
+        let evm_config = N42EvmConfig::with_evm_factory(
+            self.chain.spec.clone(),
+            N42EvmFactory::with_fast_transfers(false),
+        );
+        let recovered = block.clone().try_recover().expect("senders");
+        let output = BasicBlockExecutor::new(evm_config, cache_db(&self.model))
+            .execute(&recovered)
+            .unwrap_or_else(|error| panic!("{name}: block {} executes: {error}", block.number));
+        let mut changed = Vec::new();
+        for (who, account) in &output.state.state {
+            match &account.info {
+                Some(info) => {
+                    let entry = self.model.entry(*who).or_default();
+                    entry.nonce = info.nonce;
+                    entry.balance = info.balance;
+                    entry.code = info
+                        .code
+                        .as_ref()
+                        .or_else(|| output.state.contracts.get(&info.code_hash))
+                        .map(|code| code.original_bytes())
+                        .filter(|code| !code.is_empty())
+                        .or_else(|| {
+                            entry
+                                .code
+                                .clone()
+                                .filter(|_| info.code_hash != alloy_primitives::KECCAK256_EMPTY)
+                        });
+                    for (slot, value) in &account.storage {
+                        entry.storage.insert(B256::from(*slot), value.present_value);
+                    }
+                    changed.push(reth_execution_types::ChangedAccount {
+                        address: *who,
+                        nonce: info.nonce,
+                        balance: info.balance,
+                    });
+                }
+                None => {
+                    self.model.remove(who);
+                }
+            }
+        }
+        let hashes: Vec<B256> = txs.iter().map(|tx| *tx.hash()).collect();
+        // The pool follows the chain: mined transactions leave it, senders
+        // move to their new nonces.
+        self.pool.remove_transactions(hashes.clone());
+        self.pool.update_accounts(changed);
+        let mut info = self.pool.block_info();
+        info.last_seen_block_hash = block.hash();
+        info.last_seen_block_number = block.number;
+        self.pool.set_block_info(info);
+        self.parent = block.sealed_header().clone();
+        println!("[{name}] block {}: {} txs", block.number, hashes.len());
+        hashes
+    }
+}
+
+/// P1_INCLUDABILITY section 5.1 item 4: an authority that is the sender of
+/// another transaction. Both are admitted by the pool; the builder includes
+/// one and defers the other, and the deferred one is included in a following
+/// block while the other sender keeps sending at a higher tip (no
+/// starvation). Two lanes, one per order:
+///
+/// - the authority's own transactions come first (higher tip); the type-4
+///   carrying its authorization is deferred, then included in the next
+///   block although the authority sent again;
+/// - the type-4 senders come first (higher tip, a new carrier of a stale
+///   authorization for the authority every block); the authority's own
+///   transaction is deferred, then included in the next block.
+///
+/// A block carrying both is refused by validation: vector
+/// `refuse_sender_then_authority` (and `refuse_authority_then_sender`) of
+/// `testdata/p1_includability/p1_includability_vectors.json`, through the
+/// node's check in `vectors_through_the_node_check`, and
+/// `gov5_shape4_authority_is_sender` here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builder_defers_the_cross_transaction_authority_without_starvation() {
+    let _builds = BUILDS.lock().await;
+    let chain = chain();
+    let s = &chain.spec;
+    // Above `TIP` and within `FEE_CAP`: a higher effective tip at any base
+    // fee up to `BASE_FEE`.
+    let high = TIP + TIP / 2;
+
+    // Lane 1: the authority keeps sending at a higher tip.
+    let mut lane = Lane::new(&chain);
+    let a0 = send_at_tip(s, AUTHORITY, 0, 1_001, high);
+    // Its authorization at nonce 1: valid once a0 is mined.
+    let carrier = type4_at_tip(
+        s,
+        SPONSOR,
+        0,
+        TIP,
+        vec![authorize(s, AUTHORITY, REVERTER, 1)],
+    );
+    lane.submit(&a0).await;
+    lane.submit(&carrier).await;
+    let block1 = lane.next_block("lane 1");
+    assert_eq!(block1, vec![*a0.hash()], "the higher tip goes first");
+    assert!(
+        n42_node::native_payload::authority_deferrals::contains(carrier.hash()),
+        "the carrier is remembered as deferred"
+    );
+    // The authority sends again, still at the higher tip.
+    let a1 = send_at_tip(s, AUTHORITY, 1, 1_001, high);
+    lane.submit(&a1).await;
+    let block2 = lane.next_block("lane 1");
+    assert!(
+        block2.contains(carrier.hash()),
+        "the deferred carrier is included in the following block: {block2:?}"
+    );
+    assert!(!block2.contains(a1.hash()), "never both in one block");
+    // The authorization applied: the authority is delegated (nonce 2), so
+    // its pooled a1 is stale and `sender_code` keeps it out from now on.
+    let authority = &lane.model[&addr(AUTHORITY)];
+    assert_eq!(authority.nonce, 2);
+    assert_eq!(authority.code, Some(delegation(REVERTER)));
+    assert!(lane.next_block("lane 1").is_empty());
+
+    // Lane 2: type-4 carriers of an authorization for the authority keep
+    // coming at a higher tip; the authority's own transaction is deferred.
+    let mut lane = Lane::new(&chain);
+    let own = send_at_tip(s, AUTHORITY, 0, 2_002, TIP);
+    // A tuple nonce the authority never reaches: recovered (so the rule
+    // applies) but skipped by execution, so the authority stays an EOA.
+    let stale = || vec![authorize(s, AUTHORITY, REVERTER, 1_000)];
+    let c0 = type4_at_tip(s, SPONSOR, 0, high, stale());
+    lane.submit(&own).await;
+    lane.submit(&c0).await;
+    let block1 = lane.next_block("lane 2");
+    assert_eq!(block1, vec![*c0.hash()], "the higher tip goes first");
+    assert!(n42_node::native_payload::authority_deferrals::contains(
+        own.hash()
+    ));
+    let c1 = type4_at_tip(s, SPONSOR, 1, high, stale());
+    lane.submit(&c1).await;
+    let block2 = lane.next_block("lane 2");
+    assert!(
+        block2.contains(own.hash()),
+        "the deferred transaction is included in the following block: {block2:?}"
+    );
+    assert!(!block2.contains(c1.hash()), "never both in one block");
+    // And the carrier deferred in turn follows.
+    let block3 = lane.next_block("lane 2");
+    assert_eq!(block3, vec![*c1.hash()]);
+    assert_eq!(lane.model[&addr(AUTHORITY)].nonce, 1);
+    assert_eq!(lane.model[&addr(AUTHORITY)].code, None);
 }
