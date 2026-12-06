@@ -2,7 +2,7 @@
 //! expected section 6 tags) and unit tests for each check.
 
 use super::*;
-use alloy_primitives::{hex, keccak256};
+use alloy_primitives::hex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -11,10 +11,6 @@ const PROOF_JSON: &str = include_str!("../../testdata/lc_proof_v1/light_client_p
 const PHONE_JSON: &str = include_str!("../../testdata/lc_proof_v1/light_client_phone_v1.json");
 const PROOF_SHA256: &str = "a63436195cc69dab03cb8efb0aa7ec7fa19b76f718695a9656bdc0f0a1865ae7";
 const PHONE_SHA256: &str = "fdf8ca69e8d3a5a186a5701617e7808528eb62d725c740ef3af1363a7fa22871";
-
-/// Phone cases that need plan step 3 (the section 5.2 transactions-root
-/// rule); not run until n42-mobile recomputes the root from the packet.
-const PENDING_STEP3_PHONE: [&str; 2] = ["accept_tx_root_match", "refuse_tx_root_mismatch"];
 
 fn unhex(v: &Value) -> Vec<u8> {
     hex::decode(v.as_str().expect("hex string")).expect("valid hex")
@@ -182,50 +178,62 @@ fn rs_proof_vectors_all_48_pass_byte_exact() {
     assert!(failures.is_empty(), "failing proof vectors: {failures:?}");
 }
 
-/// Section 5 glue over [`verify_lc_proof_v1`], for the vectors only: the
-/// phone rules themselves land in n42-mobile-ffi (plan steps 2 and 3).
-fn phone_decide(case: &Value, pins: &LcProofPins) -> Result<(), String> {
-    let header_h_rlp = unhex(&case["header_h_rlp"]);
-    // 5.1: section 4 first.
-    let verified = verify_lc_proof_v1(&unhex(&case["proof_hex"]), pins)
-        .map_err(|e| format!("section 4: {e}"))?;
-    let header_h = Profile1Header::decode(&header_h_rlp).map_err(|e| format!("header H: {e}"))?;
-    let hash_h = keccak256(&header_h_rlp);
-    if b256(&case["packet_block_hash"]) != hash_h {
-        return Err("packet block_hash is not keccak256(RLP(header H))".into());
+/// The vector's `record` as a [`SigningRecordView`] (its state after any
+/// reload or restore).
+struct VectorRecord {
+    floor: u64,
+    signed: BTreeMap<u64, B256>,
+}
+
+impl SigningRecordView for VectorRecord {
+    fn signing_floor(&self) -> SigningFloor {
+        SigningFloor::At(self.floor)
     }
-    let target = &verified.target().header.header;
-    let h = header_h.header.number;
-    if target.number != h + 1 {
-        return Err(format!(
-            "proof target is {}, not H+1 = {}",
-            target.number,
-            h + 1
-        ));
+
+    fn signed_hash_at(&self, height: u64) -> Option<B256> {
+        self.signed.get(&height).copied()
     }
-    if target.parent_hash != hash_h {
-        return Err("header(H+1).parentHash != hash(H)".into());
-    }
-    // 5.2: the computed receipts root against header(H+1).
-    if b256(&case["computed_receipts_root"]) != target.receipts_root {
-        return Err("computed receipts root != header(H+1).receiptsRoot".into());
-    }
-    // 5.3: the record as the vector gives it.
+}
+
+fn vector_record(case: &Value) -> VectorRecord {
     let record = &case["record"];
-    let floor = record["signed_floor"].as_u64().unwrap();
-    if h <= floor {
-        return Err(format!("H = {h} <= signed_floor {floor}"));
+    VectorRecord {
+        floor: record["signed_floor"].as_u64().unwrap(),
+        signed: record["signed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e[0].as_u64().unwrap(), b256(&e[1])))
+            .collect(),
     }
-    for entry in record["signed"].as_array().unwrap() {
-        if entry[0].as_u64() == Some(h) && b256(&entry[1]) != hash_h {
-            return Err(format!("another hash was signed at H = {h}"));
-        }
+}
+
+fn vector_packet(case: &Value) -> ReceiptPacket {
+    ReceiptPacket {
+        header_h_rlp: unhex(&case["header_h_rlp"]),
+        block_hash: b256(&case["packet_block_hash"]),
+        transactions: case["transactions"]
+            .as_array()
+            .map(|txs| txs.iter().map(unhex).collect())
+            .unwrap_or_default(),
     }
-    Ok(())
+}
+
+/// Section 5 through the library: Prepare, then Finish's receipts-root check
+/// with the vector's computed root (execution itself is the app's).
+fn phone_decide(case: &Value, pins: &LcProofPins) -> Result<ReceiptAuthorization, PrepareError> {
+    let record = vector_record(case);
+    let prepared = prepare_receipt(
+        &unhex(&case["proof_hex"]),
+        vector_packet(case),
+        Some(pins),
+        Some(&record),
+    )?;
+    prepared.check_receipts_root(b256(&case["computed_receipts_root"]))
 }
 
 #[test]
-fn rs_phone_vectors_pass_except_pending_step3() {
+fn rs_phone_vectors_all_10_pass_through_prepare_and_finish() {
     assert_eq!(
         hex::encode(Sha256::digest(PHONE_JSON.as_bytes())),
         PHONE_SHA256
@@ -239,36 +247,33 @@ fn rs_phone_vectors_pass_except_pending_step3() {
     );
     let cases = doc["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 10);
-    let (mut pass, mut pending, mut failures) = (0, 0, Vec::new());
+    let mut failures = Vec::new();
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let expect = case["expect"].as_str().unwrap();
-        if PENDING_STEP3_PHONE.contains(&name) {
-            println!("PENDING phone {name}: expect {expect}; pending step 3 (transactions root)");
-            pending += 1;
-            continue;
-        }
-        let got = match phone_decide(case, &pins) {
-            Ok(()) => "ok".to_string(),
-            Err(e) => format!("refuse ({e})"),
+        let (got, detail) = match phone_decide(case, &pins) {
+            Ok(auth) => {
+                assert_eq!(auth.block_hash(), b256(&case["packet_block_hash"]));
+                ("ok", String::new())
+            }
+            Err(e) => ("refuse", e.to_string()),
         };
-        let ok = got.split(' ').next() == Some(expect);
+        let ok = got == expect;
         println!(
-            "{} phone {name}: expect {expect}, got {got}",
-            if ok { "PASS" } else { "FAIL" }
+            "{} phone {name} ({}): expect {expect}, got {got} {detail}",
+            if ok { "PASS" } else { "FAIL" },
+            case["rule"].as_str().unwrap_or("")
         );
-        if ok {
-            pass += 1;
-        } else {
+        if !ok {
             failures.push(name);
         }
     }
     println!(
-        "light_client_phone_v1: {pass} pass, {pending} pending step 3, {} fail",
-        failures.len()
+        "light_client_phone_v1: {}/{} pass",
+        cases.len() - failures.len(),
+        cases.len()
     );
     assert!(failures.is_empty(), "failing phone vectors: {failures:?}");
-    assert_eq!((pass, pending), (8, 2));
 }
 
 /// `receipt_vectors[0]`: (a) the 72-byte message and (b) the POP-DST
@@ -735,5 +740,195 @@ fn tags_map_one_to_one() {
             "link",
             "state"
         ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Prepare / Finish (section 5 API shape).
+// ---------------------------------------------------------------------------
+
+fn phone_doc() -> (Value, LcProofPins) {
+    let doc: Value = serde_json::from_str(PHONE_JSON).unwrap();
+    let pins = pins_from(
+        doc["chain_id"].as_u64().unwrap(),
+        b256(&doc["genesis_hash"]),
+        &doc["validator_public_keys"],
+    );
+    (doc, pins)
+}
+
+fn phone_case<'a>(doc: &'a Value, name: &str) -> &'a Value {
+    case(doc, name)
+}
+
+struct Record(SigningFloor, Option<(u64, B256)>);
+
+impl SigningRecordView for Record {
+    fn signing_floor(&self) -> SigningFloor {
+        self.0
+    }
+
+    fn signed_hash_at(&self, height: u64) -> Option<B256> {
+        self.1.filter(|(h, _)| *h == height).map(|(_, hash)| hash)
+    }
+}
+
+#[test]
+fn prepare_refuses_missing_pins_or_record_without_panicking() {
+    let (doc, pins) = phone_doc();
+    let c = phone_case(&doc, "accept_tx_root_match");
+    let proof = unhex(&c["proof_hex"]);
+    let record = Record(SigningFloor::Unbounded, None);
+    assert_eq!(
+        prepare_receipt(&proof, vector_packet(c), None, Some(&record)).err(),
+        Some(PrepareError::NoPins)
+    );
+    assert_eq!(
+        prepare_receipt(&proof, vector_packet(c), Some(&pins), None).err(),
+        Some(PrepareError::NoRecord)
+    );
+    // Empty proof and empty packet: typed errors, no panic.
+    assert!(matches!(
+        prepare_receipt(&[], vector_packet(c), Some(&pins), Some(&record)),
+        Err(PrepareError::Proof(LcProofError::Format(_)))
+    ));
+    let empty = ReceiptPacket {
+        header_h_rlp: vec![],
+        block_hash: B256::ZERO,
+        transactions: vec![],
+    };
+    assert!(matches!(
+        prepare_receipt(&proof, empty, Some(&pins), Some(&record)),
+        Err(PrepareError::HeaderH(_))
+    ));
+}
+
+#[test]
+fn prepare_hands_out_only_the_root_checked_list() {
+    let (doc, pins) = phone_doc();
+    let c = phone_case(&doc, "accept_tx_root_match");
+    let packet = vector_packet(c);
+    let want = packet.transactions.clone();
+    let record = Record(SigningFloor::Unbounded, None);
+    let prepared =
+        prepare_receipt(&unhex(&c["proof_hex"]), packet, Some(&pins), Some(&record)).unwrap();
+    assert_eq!(prepared.transactions(), want.as_slice());
+    assert_eq!(prepared.block_hash(), b256(&c["packet_block_hash"]));
+    assert_eq!(prepared.number(), prepared.header().header.number);
+    // Finish: a wrong receipts root consumes the handle and authorizes nothing.
+    assert!(matches!(
+        prepared.check_receipts_root(B256::repeat_byte(1)),
+        Err(PrepareError::ReceiptsRoot { .. })
+    ));
+    let prepared = prepare_receipt(
+        &unhex(&c["proof_hex"]),
+        vector_packet(c),
+        Some(&pins),
+        Some(&record),
+    )
+    .unwrap();
+    let auth = prepared
+        .check_receipts_root(b256(&c["computed_receipts_root"]))
+        .unwrap();
+    assert_eq!(
+        auth.signing_message(),
+        crate::receipt::build_signing_message(
+            &auth.block_hash(),
+            auth.number(),
+            &auth.receipts_root()
+        )
+    );
+    assert_eq!(auth.signing_message().len(), 72);
+}
+
+#[test]
+fn prepare_record_checks_floor_pending_and_equivocation() {
+    let (doc, pins) = phone_doc();
+    let c = phone_case(&doc, "proof_for_h_plus_1");
+    let proof = unhex(&c["proof_hex"]);
+    let hash = b256(&c["packet_block_hash"]);
+    let number = Profile1Header::decode(&unhex(&c["header_h_rlp"]))
+        .unwrap()
+        .header
+        .number;
+    let run = |record: Record| {
+        prepare_receipt(&proof, vector_packet(c), Some(&pins), Some(&record)).map(|_| ())
+    };
+    assert_eq!(run(Record(SigningFloor::Unbounded, None)), Ok(()));
+    assert_eq!(run(Record(SigningFloor::At(number - 1), None)), Ok(()));
+    assert_eq!(
+        run(Record(SigningFloor::Pending, None)),
+        Err(PrepareError::FloorPending)
+    );
+    assert_eq!(
+        run(Record(SigningFloor::At(number), None)),
+        Err(PrepareError::BelowFloor {
+            height: number,
+            floor: number
+        })
+    );
+    assert_eq!(
+        run(Record(SigningFloor::Unbounded, Some((number, hash)))),
+        Ok(())
+    );
+    let other = B256::repeat_byte(7);
+    assert_eq!(
+        run(Record(SigningFloor::Unbounded, Some((number, other)))),
+        Err(PrepareError::Equivocation {
+            height: number,
+            signed: other
+        })
+    );
+}
+
+#[test]
+fn prepare_refuses_a_packet_hash_that_is_not_header_h() {
+    let (doc, pins) = phone_doc();
+    let c = phone_case(&doc, "proof_for_h_plus_1");
+    let mut packet = vector_packet(c);
+    packet.block_hash = B256::repeat_byte(3);
+    assert!(matches!(
+        prepare_receipt(
+            &unhex(&c["proof_hex"]),
+            packet,
+            Some(&pins),
+            Some(&Record(SigningFloor::Unbounded, None))
+        ),
+        Err(PrepareError::PacketHash { .. })
+    ));
+}
+
+/// 0- and 1-byte elements are refused before hashing. alloy's ordered trie
+/// (`calculate_transaction_root`'s) writes a leaf for an empty value, where a
+/// geth-style trie deletes it and gives the empty root: the two disagree, so
+/// such a list must never reach the hash.
+#[test]
+fn short_transaction_elements_are_refused_before_hashing() {
+    use alloy_consensus::EMPTY_ROOT_HASH;
+    use alloy_consensus::proofs::ordered_trie_root_with_encoder;
+
+    let alloy_empty_leaf =
+        ordered_trie_root_with_encoder(&[Vec::<u8>::new()], |tx, buf| buf.extend_from_slice(tx));
+    assert_ne!(
+        alloy_empty_leaf, EMPTY_ROOT_HASH,
+        "alloy keeps an empty-value leaf"
+    );
+
+    assert_eq!(transactions_root_2718(&[]), Ok(EMPTY_ROOT_HASH));
+    assert_eq!(
+        transactions_root_2718(&[vec![]]),
+        Err(PrepareError::ShortTransaction { index: 0, len: 0 })
+    );
+    assert_eq!(
+        transactions_root_2718(&[vec![0x02, 0xc0], vec![0x01]]),
+        Err(PrepareError::ShortTransaction { index: 1, len: 1 })
+    );
+    // The vector list hashes to header H's transactionsRoot.
+    let (doc, _) = phone_doc();
+    let c = phone_case(&doc, "accept_tx_root_match");
+    let header = Profile1Header::decode(&unhex(&c["header_h_rlp"])).unwrap();
+    assert_eq!(
+        transactions_root_2718(&vector_packet(c).transactions),
+        Ok(header.header.transactions_root)
     );
 }

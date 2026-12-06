@@ -17,10 +17,9 @@ Generator (n42-rs): `cargo run -p n42-h2-consensus --example light_client_vector
 
 - Proof vectors: **48/48** pass through `n42_mobile::verify_lc_proof_v1`, each with its expected section 6 tag; for the
   `ok` cases the final hashes, numbers and every proven state value are compared too.
-- Phone vectors: **8/10** pass through test glue built on `verify_lc_proof_v1` (section 5.1 H+1 target, 5.2
-  receipts root against header H+1, 5.3 record as the vector states it).
-  **Pending step 3**: `accept_tx_root_match` and `refuse_tx_root_mismatch` (the section 5.2 transactions-root rule:
-  n42-mobile does not yet recompute the root from the packet's EIP-2718 bytes). They are printed as `PENDING`, not run.
+- Phone vectors: **10/10** pass through the library's two phases, `prepare_receipt` (proof for H+1, parent link,
+  transactions root from the EIP-2718 bytes, early record check) and `PreparedReceipt::check_receipts_root`
+  (Finish's receipts-root check), with the vector's `record` as a `SigningRecordView`.
 - Receipt vector `receipt_v1_fixed`: the 72-byte message (`receipt::build_signing_message`) and the POP-DST signature
   (verify and re-sign through n42-primitives) pass. **Pending step 3**: n42-26's own `sign_receipt` still signs with
   the NUL DST; it moves to the POP DST in step 3.

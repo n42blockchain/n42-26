@@ -15,8 +15,9 @@ pub use attestation::{
 };
 pub use code_cache::{CacheSyncMessage, CodeCache, HotContractTracker};
 pub use lc_proof::{
-    FinalHeader, LcPinsError, LcProofError, LcProofPins, ProvenState, ProvenValue,
-    VerifiedLcProof, verify_lc_proof_v1,
+    FinalHeader, LcPinsError, LcProofError, LcProofPins, PrepareError, PreparedReceipt,
+    ProvenState, ProvenValue, ReceiptAuthorization, ReceiptPacket, SigningFloor,
+    SigningRecordView, VerifiedLcProof, prepare_receipt, verify_lc_proof_v1,
 };
 pub use packet::{PacketError, StreamPacket, VerificationPacket, WitnessAccount};
 pub use receipt::{ReceiptError, VerificationReceipt, sign_receipt};

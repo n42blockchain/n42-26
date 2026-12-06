@@ -16,12 +16,21 @@
 //! the app build, never from the node being queried. QMDB proves membership
 //! only: a missing proof is "unknown", never "zero" or "absent".
 //!
-//! Phone signing (section 5: the H+1 target, the receipts root against
-//! header H+1, the transactions root, the signed-height record) is built on
-//! this in n42-mobile-ffi (plan steps 2 and 3), not here.
+//! Phone signing (section 5) is two phases on top of this, in spec order
+//! (n42-b2 API ruling): [`prepare_receipt`] (the proof for H+1, the parent
+//! link, the transactions root, an early record check; returns the only
+//! transaction list the app may execute) and Finish
+//! ([`PreparedReceipt::check_receipts_root`], then the durable record write
+//! and the signature, which are n42-mobile-ffi's in plan step 3).
 
+mod prepare;
 mod signature;
 mod state;
+
+pub use prepare::{
+    PrepareError, PreparedReceipt, ReceiptAuthorization, ReceiptPacket, SigningFloor,
+    SigningRecordView, prepare_receipt, transactions_root_2718,
+};
 
 use alloy_primitives::{Address, B256, U256};
 use n42_chainspec::profile1::Profile1Header;

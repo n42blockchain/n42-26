@@ -62,6 +62,26 @@ gossip framing needs the network crate's snappy pool).
 9. Each state entry: anchor < header_count, `QmdbProof::decode`, active bit, `verify_for_key` under
    `headers[anchor].stateRoot`, then strict MarshalV2 or a 32-byte slot value (`state`).
 
+## Prepare / Finish seam (n42-b2 API ruling, 2026-12-06)
+
+Section 5 is two phases in spec order, and step 1 already fixes the types (`lc_proof/prepare.rs`):
+
+- `prepare_receipt(proof, ReceiptPacket { header_h_rlp, block_hash, transactions }, Option<&LcProofPins>,
+  Option<&dyn SigningRecordView>) -> Result<PreparedReceipt, PrepareError>`: `verify_lc_proof_v1` on the proof, the
+  target must be header H+1 (number from header H, checked `H+1`), `header(H+1).parentHash == keccak(header H) ==
+  packet.block_hash`, the transactions root recomputed from the EIP-2718 bytes equals `header(H).transactionsRoot`,
+  then an early record check (`SigningFloor::{Unbounded, Pending, At(f)}`, a different hash at H). It records nothing.
+- `PreparedReceipt` has private fields and is built only there; `transactions()` lends the root-checked list
+  read-only, the only list the app may execute. `check_receipts_root(self, computed)` (Finish, first part) consumes
+  it and returns a `ReceiptAuthorization` (private fields; `signing_message()` is the 72-byte message). Writing the
+  durable record and signing from that authorization are step 3 (n42-mobile-ffi). There is no one-shot API.
+- Missing pins or record, an empty proof or an empty header give typed `PrepareError`s, never a panic.
+- `transactions_root_2718` refuses 0- and 1-byte elements before hashing. No EIP-2718 transaction is that short, and
+  for an empty element alloy's ordered trie (the one behind `calculate_transaction_root`) writes a leaf with an empty
+  value, while a geth-style trie treats it as a deletion; a test pins alloy's behaviour.
+- With this, all 10 rs phone vectors pass through the library (the tx-root pair is no longer pending); only n42-26's
+  own POP-DST receipt signer remains for step 3.
+
 ## Signature-verification path (for the independent review)
 
 `crates/n42-mobile/src/lc_proof/signature.rs` (three functions) and what it calls:
@@ -76,8 +96,8 @@ signature anyway), only the tag a malformed signature gets.
 
 - `rs_proof_vectors_all_48_pass_byte_exact`: 48/48, each with its tag; `ok` cases compare final hashes, numbers and
   every state value.
-- `rs_phone_vectors_pass_except_pending_step3`: 8/10 pass through section 5 test glue; `accept_tx_root_match` and
-  `refuse_tx_root_mismatch` print `PENDING` (step 3 transactions root).
+- `rs_phone_vectors_all_10_pass_through_prepare_and_finish`: 10/10 through `prepare_receipt` and
+  `check_receipts_root`.
 - `rs_receipt_vector_message_and_pop_signature`: message and POP signature pass; n42-26's NUL-DST `sign_receipt`
   printed `PENDING` (step 3).
 - Unit tests for each check (pins, framing and pins, every truncation, Rule A first, bitmap shapes and empty bitmap,
@@ -90,6 +110,7 @@ signature anyway), only the tag a malformed signature gets.
 
 ## Status and next
 
-Step 1 done as a library. Step 3 (n42-mobile-ffi verify path) wires `verify_lc_proof_v1` into `n42_verify_and_send`,
-adds the H+1 target and receipts-root checks, the transactions-root recomputation (the two pending phone vectors) and
-the POP-DST receipt signer (the pending receipt part).
+Step 1 done as a library, including the Prepare half of section 5 and Finish's receipts-root check. Step 3
+(n42-mobile-ffi) wires `prepare_receipt` into `n42_verify_and_send`, executes only `PreparedReceipt::transactions()`,
+implements `SigningRecordView` on the step 2 record, and after `check_receipts_root` writes the record durably and
+signs with the POP DST (the pending receipt part).
