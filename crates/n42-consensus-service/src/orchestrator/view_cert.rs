@@ -259,10 +259,14 @@ impl ConsensusService {
         }
         let kind = cert.kind();
         let cert_view = cert.view();
-        // R4 on H2-v4: the Commit domain is signed over the zero
-        // changes_hash; a non-zero carried hash is a verification failure
-        // (the engine's commit message ignores the carried hash).
-        if let Err(refusal) = require_v4_zero_changes_hash(&cert) {
+        // R4 on H2-v4 (ruling A): a kind 2 or 3 carried with a non-zero
+        // changes_hash is refused before any pairing, by the rule every
+        // Commit-domain path applies. A TC's hash never reaches the engine,
+        // so it is checked here.
+        let Some(identity) = self.h2_v4_identity else {
+            return;
+        };
+        if let Err(refusal) = require_v4_zero_changes_hash(identity, &cert) {
             self.network.penalize_view_cert_peer(peer, refusal.as_str());
             debug!(target: "n42::cl::rejoin", %peer, ?kind, cert_view, %refusal, "view cert refused: non-zero changes_hash on H2-v4");
             return;

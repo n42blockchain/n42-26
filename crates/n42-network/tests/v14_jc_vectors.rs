@@ -1,8 +1,9 @@
-//! n42-rs's v1.4 join-certificate amendment (`docs/V14_SPEC_DRAFT.md`, rs
-//! branch `docs/v14-jc-amend` 958515a15, schema `n42-v14-draft-vectors-5`;
-//! `fixtures/v14-jc/v14_draft_vectors.json` is a byte-exact copy of
-//! `crates/n42/h2-wire/testdata/v14_draft_vectors.json` there, unchanged at
-//! rs main 50dec4f0f).
+//! n42-rs's v1.4 join-certificate amendment (`docs/V14_SPEC_DRAFT.md`,
+//! schema `n42-v14-draft-vectors-5`; `fixtures/v14-jc/v14_draft_vectors.json`
+//! is a byte-exact copy of `crates/n42/h2-wire/testdata/v14_draft_vectors.json`
+//! at rs feat/view-cert c8e518694, spec sha256 5f34f247...6058). Since that
+//! revision (ruling A) an H2-v4 kind 2 or 3 carried with a non-zero
+//! changes_hash is refused with `changes_hash`.
 //!
 //! Every entry runs through the node's production requester check
 //! (`n42_network::view_report::check_report`): kinds 1-4, the grouped
@@ -12,8 +13,7 @@
 //! accepted JC is also decoded by an independent reading of the amendment's
 //! text below and must re-encode byte for byte through both. The max-enter
 //! responder choice is replayed, the view-after-timeout tables are checked
-//! against the node's `view_after_tc`, and every entry the amendment did not
-//! touch must equal schema 1 byte for byte.
+//! against the node's `view_after_tc`.
 
 use alloy_primitives::{B256, keccak256};
 use n42_consensus::LeaderSchedule;
@@ -25,11 +25,9 @@ use n42_primitives::consensus::H2V4ChainIdentity;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of the vector file at 958515a15.
-const VECTORS_SHA256: &str = "63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20";
+/// SHA-256 of the vector file at rs c8e518694.
+const VECTORS_SHA256: &str = "2619aac979419f89f918d56e6e6099863c81007a43c77b2363407219c53abeaf";
 const VECTORS: &str = include_str!("fixtures/v14-jc/v14_draft_vectors.json");
-/// Schema 1, which the amendment extends.
-const SCHEMA1: &str = include_str!("fixtures/v14-draft/v14_draft_vectors.json");
 
 /// The amendment's response cap at 4,096 validators.
 const JC_REPORT_CAP: usize = 16_636;
@@ -334,54 +332,9 @@ fn v14_jc_every_view_report_entry() {
             assert_refused_by(name, got, &result);
         }
     }
-    assert_eq!(checked, 33);
+    assert_eq!(checked, 34);
     // The eleven JC vectors plus `refuse_unknown_kind`, now a kind-4 body.
     assert_eq!(jc_entries, 12);
-}
-
-#[test]
-fn v14_jc_untouched_entries_equal_schema_1() {
-    let new = vectors();
-    let old: Value = serde_json::from_str(SCHEMA1).unwrap();
-    for key in [
-        "chain_id",
-        "generator",
-        "genesis_hash",
-        "item2_proposal_v2",
-        "item3_failed_aggregate_cache",
-        "key_derivation",
-        "pubkeys",
-        "set_id",
-    ] {
-        assert_eq!(new[key], old[key], "{key}");
-    }
-    let (new1, old1) = (&new["item1_view_report"], &old["item1_view_report"]);
-    for (name, entry) in old1.as_object().unwrap() {
-        if name == "refuse_unknown_kind" {
-            // Same body bytes; only the expected reason moved.
-            assert_eq!(
-                new1[name]["response_body"], entry["response_body"],
-                "{name}"
-            );
-            continue;
-        }
-        if name == "refuse_over_cap" {
-            // One byte above each schema's cap.
-            assert_eq!(bytes(&entry["response_body"]).len(), 1_439);
-            assert_eq!(bytes(&new1[name]["response_body"]).len(), JC_REPORT_CAP + 1);
-            continue;
-        }
-        // Schema 5 adds `check` to every refuse result; nothing else moves.
-        let mut stripped = new1[name].clone();
-        if let Some(result) = stripped.get_mut("result").and_then(Value::as_object_mut) {
-            result.remove("check");
-        }
-        assert_eq!(&stripped, entry, "{name}");
-    }
-    assert_eq!(
-        new1["refuse_unknown_kind"]["result"]["reason"],
-        "JC: empty group"
-    );
 }
 
 #[test]

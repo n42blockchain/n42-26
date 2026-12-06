@@ -12,7 +12,7 @@ use n42_network::h2_wire::{encode_h2_qc, encode_h2_tc};
 use n42_network::view_cert::{ViewCertBody, ViewCertResponse};
 use n42_network::view_report::ReportCertKind;
 use n42_primitives::consensus::{
-    NewView, PrepareQC, TimeoutCertificate, h2_v4_commit_signing_message,
+    Decide, NewView, PrepareQC, TimeoutCertificate, h2_v4_commit_signing_message,
     h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
 };
 
@@ -455,6 +455,40 @@ async fn r4_low_replies_are_ignored_and_bad_certificates_penalized_once() {
     })
     .await;
     assert!(net.take_view_cert_penalties().is_empty());
+}
+
+/// Ruling A on the gossip path: a Decide whose CommitQC is carried with a
+/// non-zero changes_hash is refused on H2-v4, whether the QC was signed over
+/// that hash or over zero; the zero hash is accepted.
+#[tokio::test]
+async fn ruling_a_gossip_decide_with_a_non_zero_changes_hash_is_refused() {
+    let peer = PeerId::random();
+    let non_zero = B256::repeat_byte(0x57);
+    let decide = |qc: QuorumCertificate, carried: B256| {
+        Box::new(ConsensusMessage::Decide(Decide {
+            view: qc.view,
+            block_hash: qc.block_hash,
+            commit_qc: qc,
+            validator_changes_hash: carried,
+        }))
+    };
+    for signed_over in [non_zero, B256::ZERO] {
+        let (mut node, _) = member(0, 9, vote_qc(7), vec![]);
+        node.handle_network_event(NetworkEvent::ConsensusMessage {
+            source: peer,
+            message: decide(commit_qc(20, signed_over), non_zero),
+        })
+        .await;
+        assert_eq!(node.engine.current_view(), 9, "refused");
+        assert_eq!(node.engine.last_committed_qc().view, 0);
+    }
+    let (mut node, _) = member(0, 9, vote_qc(7), vec![]);
+    node.handle_network_event(NetworkEvent::ConsensusMessage {
+        source: peer,
+        message: decide(commit_qc(20, B256::ZERO), B256::ZERO),
+    })
+    .await;
+    assert_eq!(node.engine.current_view(), 21);
 }
 
 // ---------------------------------------------------------------- R3

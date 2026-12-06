@@ -26,8 +26,8 @@ use alloy_primitives::{B256, keccak256};
 use futures::prelude::*;
 use libp2p::{PeerId, StreamProtocol, request_response};
 use n42_consensus::protocol::quorum::{
-    ConsensusSigningProfile, verify_h2_v4_commit_qc_with_changes, verify_qc_with_profile,
-    verify_tc_with_profile,
+    ConsensusSigningProfile, commit_changes_hash_admissible, verify_commit_qc_with_profile,
+    verify_qc_with_profile, verify_tc_with_profile,
 };
 use n42_consensus::{JoinCertificate, LeaderSchedule, ValidatorSet};
 use n42_primitives::BlsSignature;
@@ -607,8 +607,9 @@ pub(crate) fn native_qc(qc: H2QuorumCertificate) -> Result<QuorumCertificate, Re
     quorum_certificate_from_h2(qc).map_err(|_| ReportRefusal::CertDecode)
 }
 
-/// A HighQC embedded in a TC: genesis, Vote (changes_hash zero) or Commit
-/// with the carried changes_hash. Returns the native QC and its domain.
+/// A HighQC embedded in a TC: genesis, Vote or Commit domain, through the
+/// gossip path's verifiers. The caller has already refused a non-zero
+/// changes_hash on H2-v4 (ruling A), so the Commit domain is over zero.
 fn admissible_high_qc(
     high: &H2QuorumCertificate,
     native: &QuorumCertificate,
@@ -622,10 +623,7 @@ fn admissible_high_qc(
     if changes == B256::ZERO && verify_qc_with_profile(native, set, profile).is_ok() {
         return true;
     }
-    let ConsensusSigningProfile::H2V4(identity) = profile else {
-        return false;
-    };
-    native.view > 0 && verify_h2_v4_commit_qc_with_changes(native, set, identity, &changes).is_ok()
+    native.view > 0 && verify_commit_qc_with_profile(native, set, &changes, profile).is_ok()
 }
 
 /// The requester's checks 1-5 of a reply to the round of `nonce`, in that
@@ -661,6 +659,14 @@ pub fn check_report(
     // Check 4: a known kind, the certificate canonical and verified.
     let kind = ReportCertKind::from_u8(report.kind).ok_or(ReportRefusal::Kind)?;
     let profile = ConsensusSigningProfile::H2V4(identity);
+    // Ruling A: on H2-v4 the Commit domain is signed over zero; kinds 2 and
+    // 3 carrying a non-zero changes_hash are refused before any decode or
+    // pairing (kinds 1 and 4 refuse it below, as before).
+    if matches!(kind, ReportCertKind::CommitQc | ReportCertKind::Tc)
+        && !commit_changes_hash_admissible(profile, &report.changes_hash)
+    {
+        return Err(ReportRefusal::Changes);
+    }
     let (cert_view, certificate) = match kind {
         ReportCertKind::VoteQc => {
             if report.changes_hash != B256::ZERO {
@@ -683,8 +689,7 @@ pub fn check_report(
         ReportCertKind::CommitQc => {
             let qc = native_qc(canonical_qc(&report.cert)?)?;
             if qc.view == 0
-                || verify_h2_v4_commit_qc_with_changes(&qc, set, identity, &report.changes_hash)
-                    .is_err()
+                || verify_commit_qc_with_profile(&qc, set, &report.changes_hash, profile).is_err()
             {
                 return Err(ReportRefusal::QcAggregate);
             }

@@ -28,8 +28,8 @@ use futures::prelude::*;
 use libp2p::{PeerId, StreamProtocol, request_response};
 use n42_consensus::ValidatorSet;
 use n42_consensus::protocol::quorum::{
-    ConsensusSigningProfile, verify_commit_qc_with_profile, verify_qc_with_profile,
-    verify_tc_with_profile,
+    ConsensusSigningProfile, commit_changes_hash_admissible, verify_commit_qc_with_profile,
+    verify_qc_with_profile, verify_tc_with_profile,
 };
 use n42_primitives::consensus::{H2V4ChainIdentity, QuorumCertificate, TimeoutCertificate};
 
@@ -97,7 +97,8 @@ pub enum ViewCertRefusal {
     Trailing,
     /// `cert_kind` other than 1-3.
     Kind,
-    /// Kind 1 with a non-zero changes_hash.
+    /// Kind 1 with a non-zero changes_hash, or (H2-v4, ruling A) kind 2
+    /// or 3 with one.
     Changes,
     /// The QC or TC does not decode canonically.
     CertDecode,
@@ -113,7 +114,7 @@ impl ViewCertRefusal {
             Self::Truncated => "truncated",
             Self::Trailing => "trailing bytes",
             Self::Kind => "unknown kind",
-            Self::Changes => "changes_hash on a Vote QC",
+            Self::Changes => "non-zero changes_hash",
             Self::CertDecode => "cert encoding",
             Self::Signature => "cert signature",
         }
@@ -272,22 +273,24 @@ pub fn decode_view_cert(body: &ViewCertBody) -> Result<ViewCert, ViewCertRefusal
     }
 }
 
-/// R4 on an H2-v4 chain: the Commit domain is signed over the ZERO
-/// changes_hash only (`ConsensusSigningProfile::commit_message`, the
-/// gossip path's message; gov5 and n42-rs do the same). A kind-2 QC or a
-/// kind-3 TC (whose changes_hash is its Commit HighQC's) carrying a
-/// non-zero changes_hash is refused as a verification failure
-/// (`cert_signature`), whatever the aggregate: a QC signed over zero but
-/// carried with another hash is refused too. Kind 1 with a non-zero hash
-/// is refused at decode (`changes_hash`).
-pub fn require_v4_zero_changes_hash(cert: &ViewCert) -> Result<(), ViewCertRefusal> {
+/// R4 on an H2-v4 chain (ruling A): the Commit domain is signed over the
+/// zero changes_hash only, so a kind-2 QC or a kind-3 TC carried with a
+/// non-zero changes_hash is refused (`changes_hash`) before any pairing,
+/// whatever the TC's HighQC domain and whatever the aggregate, through the
+/// one rule every Commit-domain path applies
+/// (`n42_consensus::protocol::quorum::commit_changes_hash_admissible`).
+/// Kind 1 with a non-zero hash is refused at decode.
+pub fn require_v4_zero_changes_hash(
+    identity: H2V4ChainIdentity,
+    cert: &ViewCert,
+) -> Result<(), ViewCertRefusal> {
     let carried = match cert {
         ViewCert::Qc { changes_hash, .. } | ViewCert::Tc { changes_hash, .. } => changes_hash,
     };
-    if *carried == B256::ZERO {
+    if commit_changes_hash_admissible(ConsensusSigningProfile::H2V4(identity), carried) {
         Ok(())
     } else {
-        Err(ViewCertRefusal::Signature)
+        Err(ViewCertRefusal::Changes)
     }
 }
 
@@ -306,7 +309,7 @@ pub fn verify_view_cert(
     set: &ValidatorSet,
     cert: &ViewCert,
 ) -> Result<(), ViewCertRefusal> {
-    require_v4_zero_changes_hash(cert)?;
+    require_v4_zero_changes_hash(identity, cert)?;
     let profile = ConsensusSigningProfile::H2V4(identity);
     let genesis = |qc: &QuorumCertificate| {
         qc.view == 0 && qc.block_hash == B256::ZERO && qc.signers.not_any()

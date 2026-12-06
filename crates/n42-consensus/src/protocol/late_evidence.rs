@@ -199,6 +199,11 @@ impl ConsensusEngine {
             return None;
         }
         let changes_hash = self.cached_changes_hash(&cv.block_hash);
+        // Ruling A: on H2-v4 a CommitVote is signed over the zero hash only;
+        // a non-zero one is never evidence (and costs no pairing).
+        if !super::quorum::commit_changes_hash_admissible(self.signing_profile, &changes_hash) {
+            return None;
+        }
         Some(LateCandidate {
             kind: EquivocationKind::CommitVote,
             view: cv.view,

@@ -1,7 +1,7 @@
 //! The shared `/rpc/view_cert/1/ssz_snappy` vectors (TC-gap rule draft 3),
 //! schema `n42-view-cert-vectors-1`. `fixtures/view-cert/view_cert_vectors.json`
 //! is a byte-exact copy of n42-rs's
-//! `crates/n42/h2-wire/testdata/view_cert_vectors.json` on rs feat/view-cert 02277bd42
+//! `crates/n42/h2-wire/testdata/view_cert_vectors.json` on rs feat/view-cert c8e518694
 //! (generator `cargo run -p n42-h2-wire --example view_cert_vectors`).
 //!
 //! Every case runs through the node's codec (`n42_network::view_cert`):
@@ -10,7 +10,8 @@
 //! case's fields), rs's response wire decoded by our reader to the same body
 //! (snappy output is not compared), the unavailable reply `0x03 0x00`, the
 //! caps, every refusal with its check id, the certificate verification
-//! (`cert_signature`), `enter()` under the vector rules, and R2's ranking.
+//! (`changes_hash` first on H2-v4, ruling A, then `cert_signature`),
+//! `enter()` under the vector rules, and R2's ranking.
 
 use alloy_primitives::B256;
 use futures::executor::block_on;
@@ -28,8 +29,8 @@ use n42_primitives::consensus::H2V4ChainIdentity;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of the vector file as published by rs (feat/view-cert 02277bd42).
-const VECTORS_SHA256: &str = "2a01403014be9d591fb9306c2b21e2fd0c457918f3c109090044d0a3ab2a8e10";
+/// SHA-256 of the vector file as published by rs (feat/view-cert c8e518694).
+const VECTORS_SHA256: &str = "b66f3ee95130f6770765b68a7117d1549b298a40970e43158dffd444fed8a24e";
 const VECTORS: &str = include_str!("fixtures/view-cert/view_cert_vectors.json");
 
 fn vectors() -> Value {
@@ -260,7 +261,13 @@ fn responses() {
                     "{name}: we refuse ({}), the file verifies",
                     refusal.check_id()
                 );
-                assert_eq!(refusal, ViewCertRefusal::Signature);
+                assert!(
+                    matches!(
+                        refusal,
+                        ViewCertRefusal::Signature | ViewCertRefusal::Changes
+                    ),
+                    "{name}: {refusal:?}"
+                );
                 assert_eq!(refusal.check_id(), result["check"], "{name}");
             }
         }
