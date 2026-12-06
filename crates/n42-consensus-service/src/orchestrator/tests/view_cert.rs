@@ -491,6 +491,79 @@ async fn ruling_a_gossip_decide_with_a_non_zero_changes_hash_is_refused() {
     assert_eq!(node.engine.current_view(), 21);
 }
 
+/// R4 (draft 4): a reply this node cannot verify yet (its epoch's set is
+/// unknown) is dropped, not buffered, and never a penalty; the scheduled
+/// asks stay armed and the next one is still sent.
+#[tokio::test]
+async fn r4_unknown_epoch_reply_is_dropped_without_penalty_and_asks_continue() {
+    let peers: Vec<PeerId> = (0..N).map(|_| PeerId::random()).collect();
+    let bindings: Vec<(u32, PeerId)> = (0..N).map(|i| (u32::from(i), peers[i as usize])).collect();
+    // Epochs of 20 views and no staged next set: views 20+ are unknown.
+    let (output_tx, output_rx) = mpsc::channel(256);
+    let mut engine = ConsensusEngine::with_recovered_state(
+        0,
+        test_key(0),
+        EpochManager::with_epoch_length(validator_set(), 20),
+        60_000,
+        120_000,
+        output_tx,
+        9,
+        vote_qc(7),
+        QuorumCertificate::genesis(),
+        0,
+        0,
+    );
+    engine.set_leader_schedule(tenure8());
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    assert!(
+        engine
+            .epoch_manager()
+            .known_validator_set_for_view(25)
+            .is_none()
+    );
+    let (mut node, net) = with_network(engine, output_rx, bindings);
+    for peer in &peers[1..] {
+        node.handle_network_event(NetworkEvent::PeerConnected(*peer))
+            .await;
+    }
+    // (b) armed by an own Timeout(9).
+    node.engine.on_timeout().unwrap();
+    while let Ok(output) = node.output_rx.try_recv() {
+        node.handle_engine_output(output).await;
+    }
+    let _ = outputs(&mut node);
+
+    // Kind 1 QC(25), kind 2 Commit QC(25), kind 3 TC(21) with HighQC(20):
+    // each in the unknown epoch 1, each signed by the genesis set.
+    for body in [
+        qc_body(&vote_qc(25), ReportCertKind::VoteQc, B256::ZERO),
+        qc_body(
+            &commit_qc(25, B256::ZERO),
+            ReportCertKind::CommitQc,
+            B256::ZERO,
+        ),
+        tc_body(&timeout_cert(21)),
+    ] {
+        reply(&mut node, peers[1], 9, body).await;
+        assert_eq!(node.engine.current_view(), 9, "not applied");
+        assert!(net.take_view_cert_penalties().is_empty(), "never a penalty");
+        assert!(outputs(&mut node).is_empty(), "nothing buffered or emitted");
+    }
+    assert!(node.view_cert_deadline().is_some(), "the asks stay armed");
+
+    // The next scheduled ask is still sent to every member.
+    let now = std::time::Instant::now();
+    if let Some(cert) = node.view_cert.as_mut() {
+        cert.asker.on_own_timeout(
+            9,
+            now - Duration::from_secs(1),
+            now + Duration::from_secs(60),
+        );
+    }
+    node.fire_view_cert_ask();
+    assert_eq!(requested(&net), sorted(peers[1..].to_vec()));
+}
+
 // ---------------------------------------------------------------- R3
 
 fn requested(net: &MockConsensusNetwork) -> Vec<PeerId> {

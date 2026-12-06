@@ -8,6 +8,11 @@ Branch `feat/view-cert`, two commits:
 2. `consensus, network: refuse a non-zero changes_hash on every H2-v4
    Commit-domain path`: cross-client ruling A, the regenerated V14-1 and
    view_cert vectors, and gov5's finality fixture now refused.
+3. `view_cert: space asks per member by 1.05 s and defer, never skip` and
+   `view_cert: drop a reply whose epoch set is unknown (rule draft 4)`:
+   the two draft-4 amendments. The rule text is now draft 4
+   (`tc-gap-rule-draft.md`, sha256
+   3faeff2b121f29a7679655d25ae6639d0e766dcd0bf6f4179dec497ebc8340b3).
 
 ## 1. The rule
 
@@ -238,3 +243,46 @@ set. Without fixed membership, a reply follows exactly the gossip path:
   misbehaviour (`is_certificate_fault`). That is a false penalty if the set
   is merely unknown. It is unreachable on Profile 1 and left unchanged
   pending rs's amendment.
+
+## 9. Rule draft 4: R4 drops a reply that cannot be verified yet
+
+Draft 4 (sha256
+3faeff2b121f29a7679655d25ae6639d0e766dcd0bf6f4179dec497ebc8340b3) makes
+two changes:
+
+- It confirms R3's 1.05 s per-member spacing (section 7).
+- It changes R4. A reply that cannot be verified yet, for example because
+  the set of its epoch is unknown, is dropped. It is not buffered, it is
+  never a penalty, and the next ask retries.
+
+`handle_view_cert_response` now checks, before handing the certificate to
+the engine, that the set is known
+(`EpochManager::known_validator_set_for_view`) for:
+
+- a QC's view;
+- a TC's view and its non-genesis HighQC's view.
+
+If any set is unknown, the reply is dropped with no penalty. The (b)
+schedule is untouched, so the next ask goes out.
+
+**What section 8 reported before this change.**
+
+- Kind 1 (PrepareQC) was neither buffered nor refused. The engine's QC
+  view jump verifies against `validator_set_for_view`, which falls back to
+  a known set. A QC signed by that set therefore jumped the view, without
+  the set of the QC's own epoch.
+- Kind 2 was refused as `InvalidQC` and wrongly penalized.
+- Kind 3 was verified against the fallback set, like kind 1.
+
+**Test.**
+`r4_unknown_epoch_reply_is_dropped_without_penalty_and_asks_continue`
+uses epochs of 20 views with no staged next set:
+
+- kinds 1, 2 and 3 for epoch 1 are each dropped, with no penalty and no
+  engine output;
+- the asks stay armed, and the next scheduled ask goes to every member.
+
+With the check disabled, the test fails: kind 1 jumps to view 26.
+
+On Profile 1, `set_fixed_membership(true)` resolves every epoch to the
+genesis set, so this path does not fire there.

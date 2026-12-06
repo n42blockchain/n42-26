@@ -18,7 +18,9 @@
 //! most one per member per second whatever the trigger.
 //!
 //! Receipt (R4): a reply entering at or below the current view is ignored
-//! without penalty. Otherwise its certificate goes through the gossip path:
+//! without penalty, and one whose epoch's validator set is not known yet is
+//! dropped without penalty (draft 4; the next ask retries). Otherwise its
+//! certificate goes through the gossip path:
 //! a QC as the unsigned PrepareQC (kind 1) or Decide (kind 2) gossip
 //! message carrying it, through [`ConsensusService::process_consensus_message`];
 //! a TC through the engine's NewView TC path
@@ -301,6 +303,21 @@ impl ConsensusService {
         if let Err(refusal) = require_v4_zero_changes_hash(identity, &cert) {
             self.network.penalize_view_cert_peer(peer, refusal.as_str());
             debug!(target: "n42::cl::rejoin", %peer, ?kind, cert_view, %refusal, "view cert refused: non-zero changes_hash on H2-v4");
+            return;
+        }
+        // R4 (draft 4): a certificate this node cannot verify yet (the set
+        // of its own epoch, or of its HighQC's, is unknown) is dropped, not
+        // buffered, and never a penalty; the next ask retries.
+        let views = match &cert {
+            ViewCert::Qc { qc, .. } => [qc.view, 0],
+            ViewCert::Tc { tc, .. } => [tc.view, tc.high_qc.view],
+        };
+        let epochs = self.engine.epoch_manager();
+        if let Some(unknown) = views
+            .into_iter()
+            .find(|view| *view > 0 && epochs.known_validator_set_for_view(*view).is_none())
+        {
+            debug!(target: "n42::cl::rejoin", %peer, ?kind, cert_view, unknown, "view cert dropped: validator set not known yet");
             return;
         }
         let result = match cert {
