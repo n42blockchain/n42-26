@@ -11,11 +11,12 @@
 //! genesis as a Profile-1 chain).
 //!
 //! The admission cases are a table of raw transactions with the expected
-//! JSON-RPC outcome (`Admission`), named after n42-rs's admission vectors
-//! (`p1_admission_vectors.json`, schema `n42-p1-admission-vectors-1`,
-//! `refuse_self_sponsored_authorization`, `accept_sponsored_authorization`):
-//! when that file lands, its vectors are added as rows of the same table
-//! (raw transaction, expected code and message) with their senders funded.
+//! JSON-RPC outcome (`Admission`). n42-rs's admission vectors
+//! (`testdata/p1_admission/p1_admission_vectors.json`, schema
+//! `n42-p1-admission-vectors-1`, chain 4350, copied from n42-rs
+//! `fix/p1-self-sponsored-7702` 6c6d9550f
+//! `crates/n42/engine-types/testdata/p1_admission_vectors.json`, sha256 in
+//! `SHA256SUMS`) run through the same paths in `rs_admission_vectors`.
 
 use alloy_consensus::{TxEip1559, TxEip7702};
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
@@ -78,13 +79,21 @@ fn addr(seed: u8) -> Address {
 /// gov5's standard genesis as a Profile-1 chain, `SPONSOR`, `AUTHORITY`
 /// and `PAYER` funded.
 fn spec() -> Arc<ChainSpec> {
+    spec_with(None, &[addr(SPONSOR), addr(AUTHORITY), addr(PAYER)])
+}
+
+/// gov5's standard genesis as a Profile-1 chain, with `chain_id` if given
+/// and `funded` holding 100 ETH each.
+fn spec_with(chain_id: Option<u64>, funded: &[Address]) -> Arc<ChainSpec> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/profile1/gov5/V10/standard_genesis.json");
     let mut genesis: Value =
         serde_json::from_slice(&std::fs::read(path).expect("genesis")).expect("json");
-    for seed in [SPONSOR, AUTHORITY, PAYER] {
-        genesis["alloc"][addr(seed).to_string()] =
-            serde_json::json!({ "balance": "0x56bc75e2d63100000" });
+    if let Some(chain_id) = chain_id {
+        genesis["config"]["chainId"] = chain_id.into();
+    }
+    for who in funded {
+        genesis["alloc"][who.to_string()] = serde_json::json!({ "balance": "0x56bc75e2d63100000" });
     }
     let (spec, _, _) = profile1_chain_spec(&genesis).expect("a valid Profile-1 genesis");
     assert!(n42_chainspec::profile1::genesis_declares_profile(
@@ -714,4 +723,102 @@ async fn static_refusals_pool_against_the_rule() {
         "the static refusals the pool still admits"
     );
     // The self-sponsored row (stage 3) is refused: `local_submission_by_the_table`.
+}
+
+/// The admission vector file, checked against `SHA256SUMS`.
+fn rs_vector_file() -> Value {
+    use sha2::Digest as _;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/p1_admission");
+    let raw = std::fs::read(dir.join("p1_admission_vectors.json")).expect("the vector file");
+    let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).expect("SHA256SUMS");
+    let expected = sums
+        .lines()
+        .find_map(|line| line.strip_suffix("  p1_admission_vectors.json"))
+        .expect("a SHA256SUMS line");
+    assert_eq!(
+        alloy_primitives::hex::encode(sha2::Sha256::digest(&raw)),
+        expected
+    );
+    assert_eq!(
+        expected,
+        "8d6a357bc23629f6f537269028c73e2a37b2f17b750ab85673c8c970d9187c89"
+    );
+    let file: Value = serde_json::from_slice(&raw).expect("json");
+    assert_eq!(file["schema"], "n42-p1-admission-vectors-1");
+    file
+}
+
+/// n42-rs's admission vectors (`refuse_self_sponsored_authorization`,
+/// `accept_sponsored_authorization`) on a chain-4350 Profile-1 pool with
+/// both senders funded: local submission (code and message byte-exact),
+/// the external paths (network, forward, re-injection), and a native pool
+/// (admits both).
+#[tokio::test]
+async fn rs_admission_vectors() {
+    let file = rs_vector_file();
+    let chain_id = file["chain_id"].as_u64().expect("chain id");
+    let cases = file["cases"].as_array().expect("cases");
+    let names: Vec<&str> = cases
+        .iter()
+        .map(|case| case["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "refuse_self_sponsored_authorization",
+            "accept_sponsored_authorization"
+        ]
+    );
+    let senders: Vec<Address> = cases
+        .iter()
+        .map(|case| case["sender"].as_str().unwrap().parse().expect("sender"))
+        .collect();
+    let spec = spec_with(Some(chain_id), &senders);
+    assert_eq!(spec.chain.id(), chain_id);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let raw = alloy_primitives::hex::decode(case["raw"].as_str().unwrap()).expect("hex");
+        let tx = N42TxEnvelope::decode_2718(&mut &raw[..]).expect("decodes");
+        assert_eq!(
+            tx.hash().to_string(),
+            case["hash"].as_str().unwrap().to_lowercase()
+        );
+        let sender = SignedTransaction::try_recover(&tx).expect("sender");
+        assert_eq!(
+            sender.to_string(),
+            case["sender"].as_str().unwrap(),
+            "{name}"
+        );
+        let expected = &case["expected"];
+        let want = if expected["admitted"].as_bool().expect("admitted") {
+            Admission::Admitted
+        } else {
+            Admission::Refused(
+                i32::try_from(expected["code"].as_i64().expect("code")).expect("i32"),
+                expected["message"].as_str().expect("message").to_string(),
+            )
+        };
+        assert_eq!(
+            submit_raw(&pool(&spec, true), &raw).await,
+            want,
+            "{name}: local"
+        );
+        let external = pool(&spec, true)
+            .add_external_transactions(vec![pooled(&tx)])
+            .await
+            .remove(0);
+        assert_eq!(
+            external.is_ok(),
+            want == Admission::Admitted,
+            "{name}: external {external:?}"
+        );
+        if let Err(error) = &external {
+            assert!(!error.is_bad_transaction(), "{name}: no peer penalty");
+        }
+        assert_eq!(
+            submit_raw(&pool(&spec, false), &raw).await,
+            Admission::Admitted,
+            "{name}: native"
+        );
+    }
 }
