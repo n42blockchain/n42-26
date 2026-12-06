@@ -308,7 +308,7 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
     let evm = N42EvmConfig::new(spec.clone());
     let genesis_sealed: SealedHeader<Header> = spec.sealed_genesis_header();
 
-    tokio::task::block_in_place(|| -> eyre::Result<()> {
+    let hashes = tokio::task::block_in_place(|| -> eyre::Result<Vec<B256>> {
         let runtime = reth_tasks::Runtime::test();
         let tree_config = TreeConfig::default();
         let mut state = EngineApiTreeState::new(
@@ -507,8 +507,169 @@ async fn a_profile1_chain_imports_through_reth_and_becomes_canonical() -> eyre::
                 Some(stored)
             );
         }
-        Ok(())
+
+        // Blocks 1 and 2 are served from the database, block 3 from the
+        // in-memory chain; safe is block 2 and finalized block 1.
+        let block = |number: usize| executed[number - 1].recovered_block();
+        canonical.remove_persisted_blocks(block(2).num_hash());
+        canonical.set_safe(block(2).clone_sealed_header());
+        canonical.set_finalized(block(1).clone_sealed_header());
+        assert!(canonical.state_by_number(2).is_none());
+        assert!(canonical.state_by_number(3).is_some());
+        Ok(std::iter::once(genesis_hash)
+            .chain(executed.iter().map(|block| block.recovered_block().hash()))
+            .collect())
     })?;
+
+    profile1_calls_agree_at_every_block_id(&spec, &provider, &hashes).await
+}
+
+/// `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `debug_traceCall`
+/// and `trace_call` over reth's JSON-RPC modules at a number, `earliest`,
+/// `latest`, `safe`, `finalized` and `{blockHash}` on a Profile-1 chain,
+/// whose block hashes are not keccak(rlp(stored header)). Every answer
+/// succeeds and equals the answer at the same block named by its hash.
+/// (`latest`, `safe` and `finalized` reach reth as numbers through the
+/// committed-head middleware; the number ids cover that path.) Logs from
+/// `eth_getLogs` carry the stored block hash.
+async fn profile1_calls_agree_at_every_block_id<P>(
+    spec: &Arc<ChainSpec>,
+    provider: &BlockchainProvider<P>,
+    hashes: &[B256],
+) -> eyre::Result<()>
+where
+    P: reth_provider::providers::ProviderNodeTypes<
+            ChainSpec = ChainSpec,
+            Primitives = n42_tx_types::N42Primitives,
+        >,
+{
+    use alloy_eips::BlockNumberOrTag;
+    use jsonrpsee::RpcModule;
+    use reth_rpc_api::{DebugApiServer, TraceApiServer};
+    use reth_rpc_eth_api::EthApiServer;
+    use reth_storage_api::BlockReaderIdExt;
+    use serde_json::json;
+
+    // The provider names every block by its stored hash, which is not the
+    // hash of its stored header.
+    for (number, hash) in hashes.iter().enumerate() {
+        let header = provider
+            .sealed_header_by_number_or_tag(BlockNumberOrTag::Number(number as u64))?
+            .expect("header by number");
+        assert_eq!(header.hash(), *hash, "block {number}");
+        assert_ne!(header.header().hash_slow(), *hash, "block {number}");
+    }
+    let earliest = provider
+        .sealed_header_by_number_or_tag(BlockNumberOrTag::Earliest)?
+        .expect("earliest header");
+    assert_eq!(earliest.hash(), hashes[0]);
+
+    let eth = reth_rpc::EthApiBuilder::new(
+        provider.clone(),
+        reth_transaction_pool::noop::NoopTransactionPool::<
+            n42_node::native_pool::N42PooledTransaction,
+        >::new(),
+        reth_network_api::noop::NoopNetwork::default(),
+        N42EvmConfig::new(spec.clone()),
+    )
+    .map_converter(|_| {
+        let converter: reth_rpc_convert::RpcConverter<
+            n42_node::native_rpc::N42RpcTypes,
+            N42EvmConfig,
+            n42_node::native_rpc::N42ReceiptConverter<ChainSpec>,
+        > = reth_rpc_convert::RpcConverter::new(n42_node::native_rpc::n42_receipt_converter(
+            spec.clone(),
+        ));
+        converter
+    })
+    .build();
+    let debug = reth_rpc::DebugApi::new(
+        eth.clone(),
+        reth_tasks::pool::BlockingTaskGuard::new(4),
+        &reth_tasks::Runtime::test(),
+        futures::stream::empty(),
+    );
+    let trace = reth_rpc::TraceApi::new(
+        eth.clone(),
+        reth_tasks::pool::BlockingTaskGuard::new(4),
+        Default::default(),
+    );
+    let filter = reth_rpc::EthFilter::new(
+        eth.clone(),
+        Default::default(),
+        reth_tasks::Runtime::test(),
+    );
+    let mut module = RpcModule::new(());
+    module.merge(EthApiServer::into_rpc(eth))?;
+    module.merge(reth_rpc_eth_api::EthFilterApiServer::into_rpc(filter))?;
+    module.merge(DebugApiServer::into_rpc(debug))?;
+    module.merge(TraceApiServer::into_rpc(trace))?;
+
+    let request = json!({ "to": "0x000000000000000000000000000000000000dEaD" });
+    let call = |method: &'static str, id: Value| {
+        let values = match method {
+            "trace_call" => vec![request.clone(), json!(["trace"]), id.clone()],
+            _ => vec![request.clone(), id.clone()],
+        };
+        let mut params = jsonrpsee::core::params::ArrayParams::new();
+        for value in values {
+            params.insert(value).expect("a JSON parameter");
+        }
+        let module = &module;
+        async move {
+            module
+                .call::<_, Value>(method, params)
+                .await
+                .unwrap_or_else(|e| panic!("{method} at {id}: {e}"))
+        }
+    };
+    let by_hash = |number: usize| json!({ "blockHash": hashes[number] });
+    let head = hashes.len() - 1;
+    for method in [
+        "eth_call",
+        "eth_estimateGas",
+        "eth_createAccessList",
+        "debug_traceCall",
+        "trace_call",
+    ] {
+        for number in 0..=head {
+            assert_eq!(
+                call(method, json!(format!("{number:#x}"))).await,
+                call(method, by_hash(number)).await,
+                "{method} at block {number}"
+            );
+        }
+        for (tag, number) in [("earliest", 0), ("latest", head), ("safe", 2), ("finalized", 1)] {
+            assert_eq!(
+                call(method, json!(tag)).await,
+                call(method, by_hash(number)).await,
+                "{method} at {tag}"
+            );
+        }
+    }
+
+    // `eth_getLogs` names a log's block by its stored hash, also for the
+    // last header of a range, whose hash reth reads rather than takes from
+    // the next header's parent hash (before the fix: "pruned history
+    // unavailable").
+    for (from, to) in [(0, head), (1, 2)] {
+        let logs: Value = module
+            .call(
+                "eth_getLogs",
+                [json!({ "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}") })],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("eth_getLogs {from}..={to}: {e}"));
+        let logs = logs.as_array().expect("logs");
+        assert!(!logs.is_empty(), "the chain has a log in block 1");
+        for log in logs {
+            let number = u64::from_str_radix(
+                log["blockNumber"].as_str().unwrap().trim_start_matches("0x"),
+                16,
+            )? as usize;
+            assert_eq!(log["blockHash"], json!(hashes[number]), "log of block {number}");
+        }
+    }
     Ok(())
 }
 
