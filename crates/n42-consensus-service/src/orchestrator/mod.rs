@@ -4468,6 +4468,14 @@ impl ConsensusService {
         self
     }
 
+    /// Sets the start view (the CP1 anchor's jump when there is one, else
+    /// the stored or genesis view) and arms the TC-gap R3(a) asks in it, on
+    /// every start path.
+    pub(super) fn enter_start_view(&mut self) {
+        self.adopt_cp1_anchor_qc();
+        self.view_cert_on_start_view();
+    }
+
     /// Cross-client rule: the CP1 anchor Commit QC of a start without a
     /// consensus snapshot. [`Self::run`] hands it to the engine, which
     /// verifies it and jumps to `qc.view + 1` before anything else runs.
@@ -5186,7 +5194,7 @@ impl ConsensusService {
 
     /// Runs the orchestrator event loop. Never returns under normal operation.
     pub async fn run(mut self) {
-        self.adopt_cp1_anchor_qc();
+        self.enter_start_view();
         info!(
             target: "n42::cl::orchestrator",
             version = env!("CARGO_PKG_VERSION"),

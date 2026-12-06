@@ -487,6 +487,9 @@ impl ConsensusService {
                     vote_floor = self.engine.vote_floor(),
                     "CP1 anchor Commit QC adopted"
                 );
+                // TC gap R3(a): the start view is set (also after a retry
+                // from the loop).
+                self.view_cert_on_start_view();
             }
             Err(e) => {
                 // The engine refuses a jump only when its output channel is

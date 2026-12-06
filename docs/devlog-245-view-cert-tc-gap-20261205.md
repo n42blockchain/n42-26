@@ -432,3 +432,61 @@ add1873). Draft 6 then changed only the global limit (see below).
     orchestrator test fails with `asked > 0`;
   - with the members-only gate restored, the libp2p test fails with "an
     unmapped connected peer is served".
+
+## 11. Fix: R3(a) on a cold start (mxv2)
+
+**What happened.** In mxv2, m3 was cold-started from a CP1 bundle: no
+journal, and a vote floor of 288 above its start view 281. It sent no
+view_cert asks; its log has no `view cert asks sent` line at all. On a
+journal restart (case B) the asks worked: `trigger=start asked=2`.
+
+**Which cause.** The log of node q5 settles the question.
+
+- The trigger did not fire too early. The network layer logged the peer
+  connections at 07:47:53.969Z. The orchestrator jumped to view 281
+  (`CP1 anchor Commit QC adopted ... to_view=281`) at 53.977012Z. It
+  handled the `PeerConnected` events only after that, at 53.977824Z and
+  later. So the "connection up" trigger ran in view 281.
+- The client was enabled. The node is a Profile-1 validator with the
+  H2-v4 identity, so `with_view_cert` ran and `view_cert_enabled` held. The
+  same node answered view_cert requests from 07:47:55 on.
+- (a) was never armed in view 281. Arming happened only in
+  `view_cert_on_start_timeout`, which runs when the AM42 start entry
+  returns `TimedOut`. On a start without a journal, the AM42 start entry
+  is not pending (`start_entry_pending` is `proposal_floor() > 0`), and
+  the log has no AM42 line. Below its vote floor the node would sign no
+  Timeout anyway, so R3(b) never armed either. The "connection up" trigger
+  found (a) unarmed and asked nobody.
+
+**Fix.** `ConsensusService::enter_start_view` replaces the bare
+`adopt_cp1_anchor_qc` call at the top of `run`. It sets the start view
+(the CP1 anchor's jump, else the stored or genesis view) and then calls
+`view_cert_on_start_view`. That function arms (a) in the start view and
+asks every peer connected at that moment. Later peers are asked as their
+connections come up, as before.
+
+- A CP1 adoption retried from the loop (output channel full) calls the
+  same function when it succeeds.
+- The AM42 start Timeout path is unchanged. Arming twice in one view asks
+  no peer twice, because (a) is once per peer per start view.
+- Unchanged: one request per peer, the 1.05 s spacing, at most n unmapped
+  peers under (a), and the cancel on any view change.
+
+**Note for the rule (rs).** R3(a) says that (a) applies once AM42 has
+announced its Timeout for `v`. A node starting below its vote floor
+announces none. This fix therefore arms (a) when the start view is set,
+on every start path. The asks carry no signature, so asking before the
+Timeout changes nothing for safety.
+
+**Test.** `cold_start_asks_the_peers_connected_before_the_start_view`:
+
+- Setup: no journal, so there is no AM42 start entry, and three peers
+  connect at view 1 before the start view is set. Nothing is asked at
+  that point.
+- Asks: `enter_start_view` adopts the CP1 anchor QC(40), moves to view 41,
+  and asks all three peers (asked > 0). A reconnection is not asked
+  again.
+- Reply: a peer's TC(41) moves the node to VAT(41) = 48 with no penalty,
+  and the asks are cancelled.
+- Without the fix: with `view_cert_on_start_view` made a no-op, the test
+  fails with `asked > 0`.
