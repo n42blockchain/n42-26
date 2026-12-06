@@ -442,6 +442,7 @@ where
             consensus_state: self.consensus_state,
             eof_guard: self.eof_guard,
             parallel_transfers: crate::parallel_payload::enabled(),
+            authority_deferrals: Default::default(),
         };
         // Only the parallel builder reads its parent's state through the
         // sealed-block overlay.
@@ -523,6 +524,9 @@ pub struct N42InnerPayloadBuilder<Pool, Client, Evm> {
     /// Skip EOF initcode transactions and refuse a built block that carries one.
     eof_guard: bool,
     parallel_transfers: bool,
+    /// This builder's Profile-1 cross-transaction deferrals, shared by its
+    /// clones (the payload jobs and the build-on-output path).
+    authority_deferrals: crate::native_payload::AuthorityDeferrals,
 }
 
 impl<Pool, Client> N42InnerPayloadBuilder<Pool, Client, n42_execution::N42EvmConfig> {
@@ -542,6 +546,7 @@ impl<Pool, Client> N42InnerPayloadBuilder<Pool, Client, n42_execution::N42EvmCon
             consensus_state,
             eof_guard: false,
             parallel_transfers: crate::parallel_payload::enabled(),
+            authority_deferrals: Default::default(),
         }
     }
 
@@ -738,6 +743,7 @@ where
                 }
             },
             self.parallel_transfers,
+            &self.authority_deferrals,
         );
         let result = match result {
             Ok(BuildOutcome::Better {
@@ -881,6 +887,7 @@ where
             self.base_config.clone(),
             args,
             |attributes| self.pool.best_transactions_with_attributes(attributes),
+            &self.authority_deferrals,
         )?
         .into_payload()
         .ok_or(PayloadBuilderError::MissingPayload)

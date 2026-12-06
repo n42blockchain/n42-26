@@ -136,6 +136,7 @@ fn warn_graft_stream() {
     });
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn build_with_parallel<Client, Pool, F>(
     evm_config: N42EvmConfig,
     client: Client,
@@ -144,6 +145,7 @@ pub(crate) fn build_with_parallel<Client, Pool, F>(
     args: BuildArguments<EthPayloadAttributes, N42BuiltPayload>,
     best_txs: F,
     parallel: bool,
+    deferrals: &crate::native_payload::AuthorityDeferrals,
 ) -> Result<BuildOutcome<N42BuiltPayload>, PayloadBuilderError>
 where
     Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks>,
@@ -155,7 +157,15 @@ where
     if !parallel
         || n42_chainspec::profile1::genesis_declares_profile(client.chain_spec().genesis())
     {
-        return default_n42_payload(evm_config, client, pool, builder_config, args, best_txs);
+        return default_n42_payload(
+            evm_config,
+            client,
+            pool,
+            builder_config,
+            args,
+            best_txs,
+            deferrals,
+        );
     }
     warn_graft_stream();
     let BuildArguments {
@@ -1344,6 +1354,7 @@ mod tests {
                     })
                 },
                 parallel,
+                &Default::default(),
             )
             .unwrap()
             .into_payload()
