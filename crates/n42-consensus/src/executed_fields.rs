@@ -928,6 +928,17 @@ mod tests {
         let _global = GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let genesis = alloy_consensus::Header::default();
         let genesis_hash = genesis.hash_slow();
+        // What an earlier test in this process may leave behind: a full
+        // in-memory window. The install below plays a fresh process, so the
+        // registry is dropped first; carried over, these entries would evict
+        // the head's record (the order-dependent failure this guards).
+        let earlier = tempfile::tempdir().unwrap();
+        let earlier_log = earlier.path().join("executed_fields.log");
+        install_executed_fields_log(&earlier_log, genesis_hash, &genesis).unwrap();
+        for n in 1..=(KEEP as u64 + 1) {
+            remember_executed_fields(hash(0x3800_0000 + n), fields(n as u8)).unwrap();
+        }
+        reset_executed_fields_registry_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("executed_fields.log");
         let (head, torn) = (hash(0x3801), hash(0x3802));
