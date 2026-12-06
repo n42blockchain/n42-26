@@ -43,7 +43,7 @@ use n42_consensus::ExecutedFields;
 use n42_consensus_service::deferred_check::{CheckId, DeferredCheck};
 use n42_execution::{N42EvmConfig, N42EvmFactory};
 use n42_node::el::DeferredChecker;
-use n42_node::native_payload::default_n42_payload;
+use n42_node::native_payload::{AuthorityDeferrals, authority_deferrals, default_n42_payload};
 use n42_node::native_pool::N42PooledTransaction;
 use n42_tx_types::{Block, N42Primitives, N42TxEnvelope, Receipt};
 use reth_basic_payload_builder::{BuildArguments, PayloadConfig};
@@ -67,7 +67,7 @@ use secp256k1::{Keypair, SecretKey};
 use serde_json::Value;
 use sha2::Digest as _;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -1482,12 +1482,6 @@ fn binding_tx_root_and_rewards_root() {
 
 // ---------------------------------------------------------------- builder
 
-/// One builder test at a time: the builder's cross-transaction deferrals
-/// (`native_payload::authority_deferrals`) are process-wide, as the node has
-/// one pool, and a build over another test's pool forgets the hashes that
-/// pool does not hold.
-static BUILDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn pool() -> TestPool {
     let pool = Pool::new(
         MockTransactionValidator::<N42PooledTransaction>::default(),
@@ -1506,15 +1500,23 @@ fn build(chain: &Chain, pool: &TestPool) -> SealedBlock<Block> {
         chain.spec.genesis_header().clone(),
         chain.spec.genesis_hash(),
     );
-    build_on(chain, pool, &genesis_model(&chain.spec), &parent)
+    build_on(
+        chain,
+        pool,
+        &genesis_model(&chain.spec),
+        &parent,
+        &AuthorityDeferrals::default(),
+    )
 }
 
-/// The builder's block on `parent`, whose post-state is `model`.
+/// The builder's block on `parent`, whose post-state is `model`, with the
+/// builder's cross-transaction deferrals `deferrals`.
 fn build_on(
     chain: &Chain,
     pool: &TestPool,
     model: &Model,
     parent: &SealedHeader<Header>,
+    deferrals: &AuthorityDeferrals,
 ) -> SealedBlock<Block> {
     let provider = provider(chain, model, parent);
     let evm_config = N42EvmConfig::with_evm_factory(
@@ -1546,6 +1548,7 @@ fn build_on(
             .with_skip_state_root(true),
         args,
         |attributes| Box::new(pool.best_transactions_with_attributes(attributes)),
+        deferrals,
     )
     .expect("the build")
     .into_payload()
@@ -1560,7 +1563,6 @@ fn build_on(
 /// what the rule refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn builder_blocks_pass_the_check() {
-    let _builds = BUILDS.lock().await;
     let chain = chain();
     let s = &chain.spec;
     let value = U256::from(ETH);
@@ -1654,7 +1656,6 @@ async fn builder_blocks_pass_the_check() {
 /// and the builder leaves it out of the block it builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn altsig_0x50_is_tx_type_in_the_check_and_the_builder() {
-    let _builds = BUILDS.lock().await;
     let chain = chain();
     let s = &chain.spec;
     let model = genesis_model(s);
@@ -2111,12 +2112,25 @@ fn type4_at_tip(
     tip: u128,
     auths: Vec<SignedAuthorization>,
 ) -> N42TxEnvelope {
+    type4_with_gas(spec, seed, nonce, tip, 500_000, auths)
+}
+
+/// A type-4 transaction from `seed` carrying `auths` at `tip`, declaring
+/// `gas_limit`.
+fn type4_with_gas(
+    spec: &ChainSpec,
+    seed: u8,
+    nonce: u64,
+    tip: u128,
+    gas_limit: u64,
+    auths: Vec<SignedAuthorization>,
+) -> N42TxEnvelope {
     sign_tx_with_key_pair(
         key(seed).0,
         Transaction::Eip7702(TxEip7702 {
             chain_id: spec.chain.id(),
             nonce,
-            gas_limit: 500_000,
+            gas_limit,
             max_fee_per_gas: FEE_CAP,
             max_priority_fee_per_gas: tip,
             to: RECIPIENT,
@@ -2137,6 +2151,8 @@ struct Lane<'a> {
     pool: TestPool,
     model: Model,
     parent: SealedHeader<Header>,
+    /// The builder's own deferrals (one builder per lane).
+    deferrals: AuthorityDeferrals,
 }
 
 impl<'a> Lane<'a> {
@@ -2149,7 +2165,13 @@ impl<'a> Lane<'a> {
                 chain.spec.genesis_header().clone(),
                 chain.spec.genesis_hash(),
             ),
+            deferrals: AuthorityDeferrals::default(),
         }
+    }
+
+    /// Funds `seed` in the parent post-state.
+    fn fund(&mut self, seed: u8) {
+        self.model.entry(addr(seed)).or_default().balance = U256::from(ETH) * U256::from(100);
     }
 
     /// Pools `tx`, pending: the mock validator reports a state nonce of 0,
@@ -2183,7 +2205,13 @@ impl<'a> Lane<'a> {
     /// Builds, checks and executes the next block; returns its transactions.
     fn next_block(&mut self, name: &str) -> Vec<B256> {
         use n42_consensus_service::deferred_check::{IncludabilityFilter, PlanHeader, plan_tx};
-        let block = build_on(self.chain, &self.pool, &self.model, &self.parent);
+        let block = build_on(
+            self.chain,
+            &self.pool,
+            &self.model,
+            &self.parent,
+            &self.deferrals,
+        );
         let txs = block.body().transactions.clone();
         // The rule over the parent post-state: every transaction admitted.
         let mut filter = IncludabilityFilter::new(PlanHeader {
@@ -2286,7 +2314,6 @@ impl<'a> Lane<'a> {
 /// `gov5_shape4_authority_is_sender` here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn builder_defers_the_cross_transaction_authority_without_starvation() {
-    let _builds = BUILDS.lock().await;
     let chain = chain();
     let s = &chain.spec;
     // Above `TIP` and within `FEE_CAP`: a higher effective tip at any base
@@ -2309,7 +2336,7 @@ async fn builder_defers_the_cross_transaction_authority_without_starvation() {
     let block1 = lane.next_block("lane 1");
     assert_eq!(block1, vec![*a0.hash()], "the higher tip goes first");
     assert!(
-        n42_node::native_payload::authority_deferrals::contains(carrier.hash()),
+        lane.deferrals.contains(carrier.hash()),
         "the carrier is remembered as deferred"
     );
     // The authority sends again, still at the higher tip.
@@ -2340,9 +2367,7 @@ async fn builder_defers_the_cross_transaction_authority_without_starvation() {
     lane.submit(&c0).await;
     let block1 = lane.next_block("lane 2");
     assert_eq!(block1, vec![*c0.hash()], "the higher tip goes first");
-    assert!(n42_node::native_payload::authority_deferrals::contains(
-        own.hash()
-    ));
+    assert!(lane.deferrals.contains(own.hash()));
     let c1 = type4_at_tip(s, SPONSOR, 1, high, stale());
     lane.submit(&c1).await;
     let block2 = lane.next_block("lane 2");
@@ -2356,4 +2381,256 @@ async fn builder_defers_the_cross_transaction_authority_without_starvation() {
     assert_eq!(block3, vec![*c1.hash()]);
     assert_eq!(lane.model[&addr(AUTHORITY)].nonce, 1);
     assert_eq!(lane.model[&addr(AUTHORITY)].code, None);
+}
+
+/// An attacker who controls many authorities floods the builder with
+/// `authority_is_sender` deferrals: each authority sends at a middle tip, and
+/// a carrier of a stale authorization for it is sent at a low tip, so every
+/// carrier is deferred. The next build tries at most
+/// `authority_deferrals::MAX_FIRST` of them first; the rest compete by fee,
+/// and higher-tip transactions come right after the capped prefix. Every
+/// carrier is still included within `ceil(FLOOD / MAX_FIRST)` blocks after
+/// its deferral while the authorities keep sending (no starvation while the
+/// queue is not flushed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builder_deferral_flood_is_capped_and_higher_tips_keep_their_place() {
+    const FLOOD: u8 = 40;
+    const AUTHORITIES: u8 = 100;
+    const CARRIERS: u8 = AUTHORITIES + FLOOD;
+    const HONEST: u8 = CARRIERS + FLOOD;
+    const HONEST_COUNT: u8 = 4;
+    let cap = authority_deferrals::MAX_FIRST;
+    assert!(usize::from(FLOOD) > 2 * cap);
+    let chain = chain();
+    let s = &chain.spec;
+    let high = TIP + TIP / 2;
+    let low = TIP / 2;
+
+    let mut lane = Lane::new(&chain);
+    for seed in AUTHORITIES..HONEST + HONEST_COUNT {
+        lane.fund(seed);
+    }
+    let mut sent = vec![0u64; usize::from(FLOOD)];
+    let mut carriers = HashSet::new();
+    for i in 0..FLOOD {
+        lane.submit(&send_at_tip(s, AUTHORITIES + i, 0, 1_000, TIP))
+            .await;
+        sent[usize::from(i)] = 1;
+        let carrier = type4_at_tip(
+            s,
+            CARRIERS + i,
+            0,
+            low,
+            vec![authorize(s, AUTHORITIES + i, REVERTER, 1_000)],
+        );
+        carriers.insert(*carrier.hash());
+        lane.submit(&carrier).await;
+    }
+    let block1 = lane.next_block("flood");
+    assert_eq!(block1.len(), usize::from(FLOOD), "the authorities' sends");
+    assert!(block1.iter().all(|hash| !carriers.contains(hash)));
+    assert_eq!(
+        lane.deferrals.len(),
+        usize::from(FLOOD),
+        "every carrier deferred"
+    );
+
+    // Higher-tip transactions from other senders arrive.
+    let mut honest = HashSet::new();
+    for j in 0..HONEST_COUNT {
+        let tx = send_at_tip(s, HONEST + j, 0, 1_000, high);
+        honest.insert(*tx.hash());
+        lane.submit(&tx).await;
+    }
+    let mut included = HashSet::new();
+    let mut per_block = Vec::new();
+    for round in 0..3 {
+        // The authorities keep sending: the next nonce once the last is mined.
+        for i in 0..FLOOD {
+            let next = sent[usize::from(i)];
+            if lane.model[&addr(AUTHORITIES + i)].nonce == next {
+                lane.submit(&send_at_tip(s, AUTHORITIES + i, next, 1_000, TIP))
+                    .await;
+                sent[usize::from(i)] += 1;
+            }
+        }
+        let block = lane.next_block("flood");
+        let in_block: Vec<_> = block
+            .iter()
+            .filter(|hash| carriers.contains(*hash))
+            .collect();
+        assert!(
+            in_block.len() <= cap,
+            "at most the cap goes first: {}",
+            in_block.len()
+        );
+        // Carriers only ever come in through the capped first lane: a
+        // carrier outside it loses to its authority's send in the fee order.
+        assert!(
+            block
+                .iter()
+                .take(in_block.len())
+                .all(|hash| carriers.contains(hash)),
+            "the carriers are the block's prefix"
+        );
+        if round == 0 {
+            assert_eq!(in_block.len(), cap, "the first lane is full");
+            let after: HashSet<_> = block[cap..cap + usize::from(HONEST_COUNT)]
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(after, honest, "the higher tips come right after the cap");
+        }
+        per_block.push(in_block.len());
+        included.extend(in_block.into_iter().copied());
+    }
+    assert_eq!(per_block, vec![cap, cap, usize::from(FLOOD) - 2 * cap]);
+    assert_eq!(included, carriers, "every deferred carrier is included");
+}
+
+/// The first lane also stops at `gas_limit / FIRST_GAS_DIVISOR` of declared
+/// gas (the oldest always goes): carriers declaring 12M gas each fit two to a
+/// 30M share of the 480M block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builder_deferral_first_lane_is_capped_by_gas_share() {
+    const AUTHORITIES: u8 = 200;
+    const CARRIERS: u8 = 204;
+    const GAS: u64 = 12_000_000;
+    let share = GAS_LIMIT / authority_deferrals::FIRST_GAS_DIVISOR;
+    let fit = usize::try_from(share / GAS).expect("small");
+    assert_eq!(fit, 2);
+    let chain = chain();
+    let s = &chain.spec;
+    let mut lane = Lane::new(&chain);
+    for seed in AUTHORITIES..CARRIERS + 4 {
+        lane.fund(seed);
+    }
+    let mut carriers = HashSet::new();
+    for i in 0..4 {
+        lane.submit(&send_at_tip(s, AUTHORITIES + i, 0, 1_000, TIP))
+            .await;
+        let carrier = type4_with_gas(
+            s,
+            CARRIERS + i,
+            0,
+            TIP / 2,
+            GAS,
+            vec![authorize(s, AUTHORITIES + i, REVERTER, 1_000)],
+        );
+        carriers.insert(*carrier.hash());
+        lane.submit(&carrier).await;
+    }
+    let block1 = lane.next_block("gas share");
+    assert_eq!(block1.len(), 4);
+    assert_eq!(lane.deferrals.len(), 4);
+    let mut included = HashSet::new();
+    for nonce in 1..3 {
+        for i in 0..4 {
+            if lane.model[&addr(AUTHORITIES + i)].nonce == nonce {
+                lane.submit(&send_at_tip(s, AUTHORITIES + i, nonce, 1_000, TIP))
+                    .await;
+            }
+        }
+        let block = lane.next_block("gas share");
+        let first: Vec<_> = block
+            .iter()
+            .take_while(|hash| carriers.contains(*hash))
+            .collect();
+        assert_eq!(first.len(), fit, "the gas share takes {fit}: {block:?}");
+        assert_eq!(
+            block.iter().filter(|hash| carriers.contains(*hash)).count(),
+            fit
+        );
+        included.extend(first.into_iter().copied());
+    }
+    assert_eq!(included, carriers);
+}
+
+/// The builder takes a deferred transaction first and then skips it in the
+/// pool's order with `find`, which drives the iterator's `next()`: reth
+/// unlocks the sender's next nonce when it yields a transaction
+/// (`BestTransactions::next_tx_and_priority`), and skipping does not mark
+/// the sender invalid. So the sender's nonce n+1 is included in the same
+/// block, after the deferred nonce n.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builder_deferral_taken_first_unlocks_the_senders_next_nonce() {
+    let chain = chain();
+    let s = &chain.spec;
+    let high = TIP + TIP / 2;
+    let stale = || vec![authorize(s, AUTHORITY, REVERTER, 1_000)];
+    let mut lane = Lane::new(&chain);
+    let own = send_at_tip(s, AUTHORITY, 0, 3_003, TIP);
+    let c0 = type4_at_tip(s, SPONSOR, 0, high, stale());
+    lane.submit(&own).await;
+    lane.submit(&c0).await;
+    let block1 = lane.next_block("unlock");
+    assert_eq!(block1, vec![*c0.hash()]);
+    assert!(lane.deferrals.contains(own.hash()));
+    let own_next = send_at_tip(s, AUTHORITY, 1, 3_004, TIP);
+    let c1 = type4_at_tip(s, SPONSOR, 1, high, stale());
+    lane.submit(&own_next).await;
+    lane.submit(&c1).await;
+    let block2 = lane.next_block("unlock");
+    assert_eq!(
+        block2,
+        vec![*own.hash(), *own_next.hash()],
+        "nonce n first through the deferral path (ahead of the higher-tip carrier), then nonce n+1"
+    );
+    assert_eq!(lane.model[&addr(AUTHORITY)].nonce, 2);
+}
+
+/// An entry that stays pooled but not ready (its nonce is not its sender's
+/// next in the parent state) is dropped after
+/// `authority_deferrals::MAX_NOT_READY_PARENTS` different parents; rebuilds
+/// on one parent count once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builder_deferral_not_ready_is_dropped_after_eight_parents() {
+    let chain = chain();
+    let s = &chain.spec;
+    let high = TIP + TIP / 2;
+    let mut lane = Lane::new(&chain);
+    let own = send_at_tip(s, AUTHORITY, 0, 1_001, high);
+    let carrier = type4_at_tip(
+        s,
+        SPONSOR,
+        0,
+        TIP,
+        vec![authorize(s, AUTHORITY, REVERTER, 1_000)],
+    );
+    lane.submit(&own).await;
+    lane.submit(&carrier).await;
+    assert_eq!(lane.next_block("not ready"), vec![*own.hash()]);
+    assert!(lane.deferrals.contains(carrier.hash()));
+    // The sponsor's nonce moves on outside the pool's view: the carrier
+    // stays pooled but is never ready again.
+    lane.model.get_mut(&addr(SPONSOR)).expect("funded").nonce = 5;
+    for _ in 0..10 {
+        build_on(
+            &chain,
+            &lane.pool,
+            &lane.model,
+            &lane.parent,
+            &lane.deferrals,
+        );
+    }
+    assert!(
+        lane.deferrals.contains(carrier.hash()),
+        "rebuilds on one parent count once"
+    );
+    let parents = authority_deferrals::MAX_NOT_READY_PARENTS;
+    assert_eq!(parents, 8);
+    // The parent above counted 1; the next block builds on it again.
+    for _ in 1..parents {
+        assert!(lane.next_block("not ready").is_empty());
+        assert!(lane.deferrals.contains(carrier.hash()));
+    }
+    assert!(lane.next_block("not ready").is_empty());
+    assert!(
+        !lane.deferrals.contains(carrier.hash()),
+        "dropped on the eighth parent"
+    );
+    assert!(
+        lane.pool.get(carrier.hash()).is_some(),
+        "still pooled: only its place is lost"
+    );
 }
