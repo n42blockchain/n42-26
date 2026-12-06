@@ -28,6 +28,7 @@ PATCH_NAMES = (
     "reth-sf-parallel-finalize",
     "reth-rocksdb-memtable-history",
     "reth-sealed-header-stored-hash",
+    "reth-p1-logs-bloom",
 )
 
 

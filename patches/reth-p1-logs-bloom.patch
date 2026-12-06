@@ -1,0 +1,519 @@
+diff --git a/crates/rpc/rpc-eth-api/src/helpers/subscriptions.rs b/crates/rpc/rpc-eth-api/src/helpers/subscriptions.rs
+index e65034954e..db9ede9ccc 100644
+--- a/crates/rpc/rpc-eth-api/src/helpers/subscriptions.rs
++++ b/crates/rpc/rpc-eth-api/src/helpers/subscriptions.rs
+@@ -22,6 +22,7 @@ pub trait EthSubscriptions:
+         filter: Filter,
+     ) -> impl futures::Stream<Item = RpcLog<Self::NetworkTypes>> + Send + Unpin {
+         let converter = self.converter();
++        let deferred_logs_bloom = self.eth_api_settings().deferred_logs_bloom;
+         self.provider().canonical_state_stream().flat_map(move |canon_state| {
+             let reverted_chains = canon_state.reverted();
+             let committed_chain = canon_state.committed();
+@@ -33,8 +34,19 @@ pub trait EthSubscriptions:
+                 .map(|(block, receipts)| (block, receipts, false));
+             let mut all_logs = Vec::new();
+ 
+-            for (block, receipts, removed) in reverted.chain(committed) {
+-                let result = logs_utils::matching_block_logs_with_tx_hashes(
++            let mut blocks = reverted.chain(committed).peekable();
++            while let Some((block, receipts, removed)) = blocks.next() {
++                // N42 Profile 1: block N's bloom is in header N+1; without its child in this
++                // update, N is read without a bloom gate.
++                let bloom = if deferred_logs_bloom {
++                    blocks
++                        .peek()
++                        .filter(|(next, _, _)| next.header().parent_hash() == block.hash())
++                        .map(|(next, _, _)| next.header().logs_bloom())
++                } else {
++                    Some(block.header().logs_bloom())
++                };
++                let result = logs_utils::matching_block_logs_with_tx_hashes_and_bloom(
+                     converter,
+                     &filter,
+                     block.sealed_header(),
+@@ -43,6 +55,7 @@ pub trait EthSubscriptions:
+                         .zip(receipts.iter())
+                         .map(|(tx, receipt)| (*tx.tx_hash(), receipt)),
+                     removed,
++                    bloom,
+                 );
+                 match result {
+                     Ok(logs) => all_logs.extend(logs),
+diff --git a/crates/rpc/rpc-eth-types/src/logs_utils.rs b/crates/rpc/rpc-eth-types/src/logs_utils.rs
+index 062c7a0db9..083680ff23 100644
+--- a/crates/rpc/rpc-eth-types/src/logs_utils.rs
++++ b/crates/rpc/rpc-eth-types/src/logs_utils.rs
+@@ -4,7 +4,7 @@
+ 
+ use crate::EthApiError;
+ use alloy_consensus::{transaction::TxHashRef, BlockHeader, TxReceipt};
+-use alloy_primitives::TxHash;
++use alloy_primitives::{Bloom, TxHash};
+ use alloy_rpc_types_eth::{Filter, Log};
+ use jsonrpsee_types::ErrorObject;
+ use reth_chainspec::ChainInfo;
+@@ -26,6 +26,31 @@ pub fn matching_block_logs_with_tx_hashes<'a, I, R, C>(
+     tx_hashes_and_receipts: I,
+     removed: bool,
+ ) -> Result<Vec<RpcLog<C::Network>>, C::Error>
++where
++    I: IntoIterator<Item = (TxHash, &'a R)>,
++    R: TxReceipt<Log = alloy_primitives::Log> + 'a,
++    C: RpcConvert<Primitives: NodePrimitives<Receipt = R>>,
++{
++    matching_block_logs_with_tx_hashes_and_bloom(
++        converter,
++        filter,
++        header,
++        tx_hashes_and_receipts,
++        removed,
++        Some(header.logs_bloom()),
++    )
++}
++
++/// Like [`matching_block_logs_with_tx_hashes`], gated by `bloom`, the block's logs bloom, which
++/// on N42 Profile 1 is the next header's. `None` reads the receipts without a bloom gate.
++pub fn matching_block_logs_with_tx_hashes_and_bloom<'a, I, R, C>(
++    converter: &C,
++    filter: &Filter,
++    header: &SealedHeaderFor<C::Primitives>,
++    tx_hashes_and_receipts: I,
++    removed: bool,
++    bloom: Option<Bloom>,
++) -> Result<Vec<RpcLog<C::Network>>, C::Error>
+ where
+     I: IntoIterator<Item = (TxHash, &'a R)>,
+     R: TxReceipt<Log = alloy_primitives::Log> + 'a,
+@@ -38,7 +63,7 @@ where
+ 
+     // An empty address/topic set matches any bloom, so this can only skip blocks that have no
+     // matching logs.
+-    if !filter.matches_bloom(header.logs_bloom()) {
++    if bloom.is_some_and(|bloom| !filter.matches_bloom(bloom)) {
+         return Ok(vec![])
+     }
+ 
+diff --git a/crates/rpc/rpc-eth-types/src/settings.rs b/crates/rpc/rpc-eth-types/src/settings.rs
+index 48cfc67408..15dba0b157 100644
+--- a/crates/rpc/rpc-eth-types/src/settings.rs
++++ b/crates/rpc/rpc-eth-types/src/settings.rs
+@@ -41,6 +41,11 @@ pub struct EthApiSettings {
+     pub evm_memory_limit: u64,
+     /// Whether to force upcasting EIP-4844 blob sidecars to EIP-7594 format when Osaka is active.
+     pub force_blob_sidecar_upcasting: bool,
++    /// Whether block N's logs bloom is the one in header N+1 (N42 Profile 1, whose header N
++    /// carries block N-1's execution result). When set, log filters gate block N by the bloom of
++    /// header N+1 if that header is the canonical child of N, and read N's receipts without a
++    /// bloom gate otherwise.
++    pub deferred_logs_bloom: bool,
+ }
+ 
+ impl Default for EthApiSettings {
+@@ -59,6 +64,7 @@ impl Default for EthApiSettings {
+             send_raw_transaction_sync_timeout: RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
+             evm_memory_limit: (1 << 32) - 1,
+             force_blob_sidecar_upcasting: false,
++            deferred_logs_bloom: false,
+         }
+     }
+ }
+diff --git a/crates/rpc/rpc/src/eth/builder.rs b/crates/rpc/rpc/src/eth/builder.rs
+index 17c7865727..7198ccdfbb 100644
+--- a/crates/rpc/rpc/src/eth/builder.rs
++++ b/crates/rpc/rpc/src/eth/builder.rs
+@@ -52,6 +52,7 @@ pub struct EthApiBuilder<N: RpcNodeCore, Rpc, NextEnv = ()> {
+     send_raw_transaction_sync_timeout: Duration,
+     evm_memory_limit: u64,
+     force_blob_sidecar_upcasting: bool,
++    deferred_logs_bloom: bool,
+ }
+ 
+ impl<Provider, Pool, Network, EvmConfig, ChainSpec>
+@@ -107,6 +108,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
+             send_raw_transaction_sync_timeout,
+             evm_memory_limit,
+             force_blob_sidecar_upcasting,
++            deferred_logs_bloom,
+         } = self;
+         EthApiBuilder {
+             components,
+@@ -132,6 +134,7 @@ impl<N: RpcNodeCore, Rpc, NextEnv> EthApiBuilder<N, Rpc, NextEnv> {
+             send_raw_transaction_sync_timeout,
+             evm_memory_limit,
+             force_blob_sidecar_upcasting,
++            deferred_logs_bloom,
+         }
+     }
+ }
+@@ -168,6 +171,7 @@ where
+             send_raw_transaction_sync_timeout: Duration::from_secs(30),
+             evm_memory_limit: (1 << 32) - 1,
+             force_blob_sidecar_upcasting: false,
++            deferred_logs_bloom: false,
+         }
+     }
+ }
+@@ -211,6 +215,7 @@ where
+             send_raw_transaction_sync_timeout,
+             evm_memory_limit,
+             force_blob_sidecar_upcasting,
++            deferred_logs_bloom,
+         } = self;
+         EthApiBuilder {
+             components,
+@@ -236,6 +241,7 @@ where
+             send_raw_transaction_sync_timeout,
+             evm_memory_limit,
+             force_blob_sidecar_upcasting,
++            deferred_logs_bloom,
+         }
+     }
+ 
+@@ -268,6 +274,7 @@ where
+             send_raw_transaction_sync_timeout,
+             evm_memory_limit,
+             force_blob_sidecar_upcasting,
++            deferred_logs_bloom,
+         } = self;
+         EthApiBuilder {
+             components,
+@@ -293,6 +300,7 @@ where
+             send_raw_transaction_sync_timeout,
+             evm_memory_limit,
+             force_blob_sidecar_upcasting,
++            deferred_logs_bloom,
+         }
+     }
+ 
+@@ -548,6 +556,7 @@ where
+             send_raw_transaction_sync_timeout,
+             evm_memory_limit,
+             force_blob_sidecar_upcasting,
++            deferred_logs_bloom,
+         } = self;
+ 
+         let provider = components.provider().clone();
+@@ -589,6 +598,7 @@ where
+             send_raw_transaction_sync_timeout,
+             evm_memory_limit,
+             force_blob_sidecar_upcasting,
++            deferred_logs_bloom,
+         };
+ 
+         EthApiInner::new(
+@@ -644,4 +654,11 @@ where
+         self.force_blob_sidecar_upcasting = force;
+         self
+     }
++
++    /// Sets whether block N's logs bloom is carried by header N+1 (see
++    /// [`EthApiSettings::deferred_logs_bloom`]).
++    pub const fn deferred_logs_bloom(mut self, deferred: bool) -> Self {
++        self.deferred_logs_bloom = deferred;
++        self
++    }
+ }
+diff --git a/crates/rpc/rpc/src/eth/core.rs b/crates/rpc/rpc/src/eth/core.rs
+index 2ae74440b9..b045adf6a6 100644
+--- a/crates/rpc/rpc/src/eth/core.rs
++++ b/crates/rpc/rpc/src/eth/core.rs
+@@ -775,6 +775,7 @@ mod tests {
+             );
+             assert_eq!(actual.evm_memory_limit, expected.evm_memory_limit);
+             assert_eq!(actual.force_blob_sidecar_upcasting, expected.force_blob_sidecar_upcasting);
++            assert_eq!(actual.deferred_logs_bloom, expected.deferred_logs_bloom);
+             assert_eq!(
+                 actual.sender_recovery_cache.is_some(),
+                 expected.sender_recovery_cache.is_some()
+@@ -798,6 +799,7 @@ mod tests {
+             send_raw_transaction_sync_timeout: Duration::from_secs(9),
+             evm_memory_limit: 1 << 20,
+             force_blob_sidecar_upcasting: true,
++            deferred_logs_bloom: true,
+         };
+         let api = EthApiBuilder::new(
+             MockEthProvider::default(),
+@@ -821,6 +823,7 @@ mod tests {
+         .send_raw_transaction_sync_timeout(expected.send_raw_transaction_sync_timeout)
+         .evm_memory_limit(expected.evm_memory_limit)
+         .force_blob_sidecar_upcasting(expected.force_blob_sidecar_upcasting)
++        .deferred_logs_bloom(expected.deferred_logs_bloom)
+         .build();
+ 
+         assert_settings(settings(&api), &expected);
+diff --git a/crates/rpc/rpc/src/eth/filter.rs b/crates/rpc/rpc/src/eth/filter.rs
+index 4f6d64f559..7a0a0ac870 100644
+--- a/crates/rpc/rpc/src/eth/filter.rs
++++ b/crates/rpc/rpc/src/eth/filter.rs
+@@ -527,7 +527,17 @@ where
+                     .into());
+                 }
+ 
+-                if !filter.matches_bloom(header.logs_bloom()) {
++                let bloom = if self.eth_api.eth_api_settings().deferred_logs_bloom {
++                    // N42 Profile 1: block N's bloom is in header N+1, if that is N's canonical
++                    // child; otherwise N is read without a bloom gate.
++                    self.provider()
++                        .header_by_number(header.number() + 1)?
++                        .filter(|next| next.parent_hash() == header.hash())
++                        .map(|next| next.logs_bloom())
++                } else {
++                    Some(header.logs_bloom())
++                };
++                if bloom.is_some_and(|bloom| !filter.matches_bloom(bloom)) {
+                     return Ok(Vec::new())
+                 }
+ 
+@@ -722,6 +732,8 @@ where
+ 
+         // get current chain tip to determine processing mode
+         let chain_tip = self.provider().best_block_number()?;
++        // N42 Profile 1: block N's bloom is in header N+1, so each window reads one header more.
++        let deferred_logs_bloom = self.eth_api.eth_api_settings().deferred_logs_bloom;
+ 
+         // Scan the range window by window so that receipts are fetched while headers are still
+         // being read: the log limit can end the query after the first window, memory is bounded by
+@@ -734,23 +746,38 @@ where
+ 
+             // collect the headers of this window that match the bloom filter
+             let mut matching_headers = Vec::new();
+-            let headers = self.provider().headers_range(from..=to)?;
++            let last = if deferred_logs_bloom { to.saturating_add(1) } else { to };
++            let headers = self.provider().headers_range(from..=last)?;
+ 
+             let mut headers_iter = headers.into_iter().peekable();
+ 
+             while let Some(header) = headers_iter.next() {
+-                if !filter.matches_bloom(header.logs_bloom()) {
++                let current_number = header.number();
++                if current_number > to {
++                    // the header read only for its bloom
++                    break
++                }
++                let next_header = headers_iter
++                    .peek()
++                    .filter(|next_header| next_header.number() == current_number + 1);
++
++                // Without the child header N+1 (the tip), Profile-1 block N has no bloom to
++                // gate it and its receipts are read.
++                let bloom = if deferred_logs_bloom {
++                    next_header.map(|next_header| next_header.logs_bloom())
++                } else {
++                    Some(header.logs_bloom())
++                };
++                if bloom.is_some_and(|bloom| !filter.matches_bloom(bloom)) {
+                     continue
+                 }
+ 
+-                let current_number = header.number();
+-
+-                let block_hash = match headers_iter.peek() {
+-                    Some(next_header) if next_header.number() == current_number + 1 => {
++                let block_hash = match next_header {
++                    Some(next_header) => {
+                         // Headers are consecutive, use the more efficient parent_hash
+                         next_header.parent_hash()
+                     }
+-                    _ => {
++                    None => {
+                         // Headers not consecutive or last header: read the stored hash. On N42
+                         // Profile 1 the canonical hash is not keccak(rlp(stored header)).
+                         match self.provider().block_hash(current_number)? {
+@@ -2308,4 +2335,196 @@ mod tests {
+             .unwrap();
+         assert!(logs.is_empty());
+     }
++
++    /// N42 Profile 1: header N carries block N-1's logs bloom. `logs` lists the emitters of each
++    /// block's single log (`None`: a block without logs); header N's bloom is block N-1's.
++    /// `link` decides each header's parent hash from the previous header's hash.
++    fn shifted_bloom_provider(
++        logs: &[Option<alloy_primitives::Address>],
++        link: impl Fn(u64, alloy_primitives::B256) -> alloy_primitives::B256,
++    ) -> (MockEthProvider, Vec<alloy_primitives::B256>) {
++        use reth_ethereum_primitives::TransactionSigned;
++        let provider = MockEthProvider::default();
++        let tx = TransactionSigned::new_unhashed(
++            TxLegacy {
++                chain_id: Some(1),
++                gas_limit: 21_000,
++                to: alloy_primitives::TxKind::Call(alloy_primitives::Address::ZERO),
++                ..Default::default()
++            }
++            .into(),
++            alloy_primitives::Signature::test_signature(),
++        );
++        let mut hashes = Vec::new();
++        let mut parent = alloy_primitives::B256::ZERO;
++        let mut carried = Bloom::ZERO;
++        for (number, emitter) in logs.iter().enumerate() {
++            let number = number as u64;
++            let log_list: Vec<_> = emitter
++                .iter()
++                .map(|address| alloy_primitives::Log {
++                    address: *address,
++                    data: alloy_primitives::LogData::new_unchecked(
++                        vec![alloy_primitives::B256::with_last_byte(number as u8)],
++                        alloy_primitives::Bytes::new(),
++                    ),
++                })
++                .collect();
++            let own = alloy_primitives::logs_bloom(log_list.iter());
++            let header = alloy_consensus::Header {
++                number,
++                parent_hash: link(number, parent),
++                logs_bloom: carried,
++                ..Default::default()
++            };
++            carried = own;
++            let hash = header.hash_slow();
++            parent = hash;
++            hashes.push(hash);
++            provider.add_block(
++                hash,
++                reth_ethereum_primitives::Block {
++                    header,
++                    body: reth_ethereum_primitives::BlockBody {
++                        transactions: vec![tx.clone()],
++                        ..Default::default()
++                    },
++                },
++            );
++            provider.add_receipts(
++                number,
++                vec![reth_ethereum_primitives::Receipt {
++                    tx_type: TxType::Legacy,
++                    cumulative_gas_used: 21_000,
++                    logs: log_list,
++                    success: true,
++                }],
++            );
++            provider.add_block_body_indices(
++                number,
++                StoredBlockBodyIndices { first_tx_num: number, tx_count: 1 },
++            );
++        }
++        (provider, hashes)
++    }
++
++    type TestEthFilter = EthFilter<
++        EthApi<
++            RpcNodeCoreAdapter<MockEthProvider, TestPool, NoopNetwork, EthEvmConfig>,
++            RpcConverter<Ethereum, EthEvmConfig, EthReceiptConverter<ChainSpec>>,
++        >,
++    >;
++
++    fn deferred_bloom_filter(provider: MockEthProvider, deferred: bool) -> TestEthFilter {
++        let eth_api = EthApiBuilder::new(
++            provider.clone(),
++            testing_pool(),
++            NoopNetwork::default(),
++            EthEvmConfig::new(provider.chain_spec()),
++        )
++        .deferred_logs_bloom(deferred)
++        .build();
++        EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test())
++    }
++
++    /// The (number, hash) of each log `query` returns.
++    async fn log_blocks(
++        filter: &TestEthFilter,
++        query: Filter,
++    ) -> Vec<(u64, alloy_primitives::B256)> {
++        filter
++            .inner
++            .clone()
++            .logs_for_filter(query, QueryLimits::default())
++            .await
++            .unwrap()
++            .into_iter()
++            .map(|log| (log.block_number.unwrap(), log.block_hash.unwrap()))
++            .collect()
++    }
++
++    #[tokio::test]
++    async fn deferred_logs_bloom_gates_block_n_by_header_n_plus_one() {
++        use alloy_primitives::Address;
++        let (a, b, c) =
++            (Address::repeat_byte(0xa), Address::repeat_byte(0xb), Address::repeat_byte(0xc));
++        // Blocks 0..=5; logs in 1 (a), 3 (c) and 5 (b, the head, which has no child).
++        let emitters = [None, Some(a), None, Some(c), None, Some(b)];
++        let (provider, hashes) = shifted_bloom_provider(&emitters, |_, parent| parent);
++        let deferred = deferred_bloom_filter(provider.clone(), true);
++        let native = deferred_bloom_filter(provider, false);
++
++        let count = log_blocks;
++        let range = |address: Address, from: u64, to: u64| {
++            Filter::new().address(address).from_block(from).to_block(to)
++        };
++
++        // Block 1's log: [1,1], [2,2], [0,2], the whole chain and its block hash.
++        assert_eq!(count(&deferred, range(a, 1, 1)).await, vec![(1, hashes[1])]);
++        assert!(count(&deferred, range(a, 2, 2)).await.is_empty());
++        assert_eq!(count(&deferred, range(a, 0, 2)).await, vec![(1, hashes[1])]);
++        assert_eq!(count(&deferred, range(a, 0, 5)).await, vec![(1, hashes[1])]);
++        assert_eq!(
++            count(&deferred, Filter::new().address(a).at_block_hash(hashes[1])).await,
++            vec![(1, hashes[1])]
++        );
++        // The head has no header N+1: its receipts are read without a gate.
++        assert_eq!(count(&deferred, range(b, 5, 5)).await, vec![(5, hashes[5])]);
++        assert_eq!(count(&deferred, range(b, 4, 5)).await, vec![(5, hashes[5])]);
++        assert_eq!(
++            count(&deferred, Filter::new().address(b).at_block_hash(hashes[5])).await,
++            vec![(5, hashes[5])]
++        );
++        // Header 4 carries block 3's bloom, but block 4 has no log of c.
++        assert!(count(&deferred, range(c, 4, 4)).await.is_empty());
++        assert_eq!(count(&deferred, range(c, 3, 4)).await, vec![(3, hashes[3])]);
++        // A topic filter, which only block 3's log has.
++        let topic = Filter::new().event_signature(alloy_primitives::B256::with_last_byte(3));
++        assert_eq!(
++            count(&deferred, topic.clone().from_block(0u64).to_block(5u64)).await,
++            vec![(3, hashes[3])]
++        );
++
++        // Without the setting a filter gates block N by header N (here N-1's bloom) and misses
++        // the logs: the native behaviour, which is unchanged.
++        assert!(count(&native, range(a, 1, 1)).await.is_empty());
++        assert!(count(&native, range(a, 0, 5)).await.is_empty());
++        assert!(count(&native, topic.from_block(0u64).to_block(5u64)).await.is_empty());
++        // An unfiltered query matches every bloom either way.
++        assert_eq!(
++            count(&deferred, Filter::new().from_block(0u64).to_block(5u64)).await,
++            count(&native, Filter::new().from_block(0u64).to_block(5u64)).await
++        );
++    }
++
++    #[tokio::test]
++    async fn deferred_logs_bloom_never_gates_by_a_header_that_is_not_the_child() {
++        use alloy_primitives::{Address, B256};
++        let a = Address::repeat_byte(0xa);
++        // Header 2 (bloom of block 1) does not name block 1 as its parent, as after a reorg of
++        // block 2 onto another block 1: block 1 by hash is read without a gate.
++        let (provider, hashes) =
++            shifted_bloom_provider(&[None, Some(a), None], |number, parent| {
++                if number == 2 {
++                    B256::repeat_byte(0x42)
++                } else {
++                    parent
++                }
++            });
++        let mut emptied = provider.headers.lock().get(&hashes[2]).cloned().unwrap();
++        emptied.logs_bloom = Bloom::ZERO;
++        provider.headers.lock().insert(hashes[2], emptied);
++        let filter = deferred_bloom_filter(provider, true);
++        let logs = filter
++            .inner
++            .clone()
++            .logs_for_filter(
++                Filter::new().address(a).at_block_hash(hashes[1]),
++                QueryLimits::default(),
++            )
++            .await
++            .unwrap();
++        assert_eq!(logs.len(), 1);
++        assert_eq!(logs[0].block_hash, Some(hashes[1]));
++    }
+ }
