@@ -15,8 +15,10 @@
 //!
 //! Client (R3): "ask" means every connected mapped member plus at most n
 //! connected peers not mapped to a member yet, rotating through them across
-//! steps. (a) In the AM42 start view after the AM42 Timeout, each such peer
-//! is asked once as soon as its connection is up. (b) After each own
+//! steps. (a) In the start view, each such peer is asked once: those
+//! connected when the start view is set (CP1 anchor, journal or genesis;
+//! mxv2) or when the AM42 start entry announces its Timeout, and each other
+//! one as soon as its connection is up. (b) After each own
 //! Timeout(v) (timer, AM33(b) join, AM42) an ask runs at 1, 3 and 7 s, then
 //! every 8 s, before the armed timeout of v. Any view change cancels every
 //! pending ask. One request per peer per ask, and consecutive requests to a
@@ -230,6 +232,26 @@ impl ConsensusService {
         if !self.view_cert_enabled() || self.engine.current_view() != view {
             return;
         }
+        self.view_cert_arm_start(view, "start");
+    }
+
+    /// R3(a) on every start path (mxv2): the start view is set, by the CP1
+    /// anchor, the journal or genesis. Arms (a) in it and asks every peer
+    /// connected now, then each one as its connection comes up. A cold start
+    /// below its vote floor signs no Timeout, so neither the AM42 trigger
+    /// above nor R3(b) would ever arm there; peers connected before the
+    /// start view was set would otherwise never be asked.
+    pub(super) fn view_cert_on_start_view(&mut self) {
+        if !self.view_cert_enabled() {
+            return;
+        }
+        let view = self.engine.current_view();
+        self.view_cert_arm_start(view, "start view");
+    }
+
+    /// Arms R3(a) in `view` and asks the connected peers not yet asked in
+    /// it: every mapped member, and unmapped peers up to n.
+    fn view_cert_arm_start(&mut self, view: u64, trigger: &'static str) {
         let n = self.view_cert_committee();
         let (members, unmapped) = self.view_cert_peer_classes();
         let Some(node) = self.view_cert.as_mut() else {
@@ -245,7 +267,7 @@ impl ConsensusService {
                 .into_iter()
                 .filter(|peer| node.asker.start_ask_unmapped(view, *peer, n)),
         );
-        self.send_view_cert_asks(due, "start");
+        self.send_view_cert_asks(due, trigger);
     }
 
     /// R3(a): a connection is up; if (a) is armed, ask that peer: a mapped

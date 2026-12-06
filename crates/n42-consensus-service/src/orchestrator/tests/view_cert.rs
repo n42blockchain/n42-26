@@ -708,6 +708,49 @@ async fn restart_with_an_empty_member_map_asks_the_silent_connected_peers() {
     assert_eq!(node.view_cert_deadline(), None, "asks cancelled");
 }
 
+/// mxv2: a cold start from a CP1 bundle (no journal, so no AM42 start
+/// entry, and a vote floor above the start view, so no Timeout and no
+/// R3(b)). The peers connected before the start view was set. Setting the
+/// start view asks them (asked > 0), and a TC reply advances the view.
+#[tokio::test]
+async fn cold_start_asks_the_peers_connected_before_the_start_view() {
+    let peers: Vec<PeerId> = (1..N).map(|_| PeerId::random()).collect();
+    let (node, net) = member(0, 1, QuorumCertificate::genesis(), vec![]);
+    let mut node = node.with_cp1_anchor_qc(commit_qc(40, B256::ZERO));
+    assert!(
+        !node.am42.start_entry_pending,
+        "journal-less: no AM42 start entry"
+    );
+    for peer in &peers {
+        node.handle_network_event(NetworkEvent::PeerConnected(*peer))
+            .await;
+    }
+    assert!(
+        requested(&net).is_empty(),
+        "nothing armed before the start view"
+    );
+
+    node.enter_start_view();
+    assert_eq!(node.engine.current_view(), 41, "the CP1 anchor's jump");
+    let asked = net.take_view_cert_requests();
+    assert!(!asked.is_empty(), "asked > 0");
+    assert!(asked.iter().all(|(_, view)| *view == 41));
+    assert_eq!(
+        sorted(asked.into_iter().map(|(p, _)| p).collect()),
+        sorted(peers.clone())
+    );
+    // Once per peer in the start view: a reconnection is not asked again.
+    node.handle_network_event(NetworkEvent::PeerConnected(peers[0]))
+        .await;
+    assert!(requested(&net).is_empty());
+
+    // A peer's TC(41) advances the view (VAT(41) = 48), with no penalty.
+    reply(&mut node, peers[0], 41, tc_body(&timeout_cert(41))).await;
+    assert_eq!(node.engine.current_view(), 48);
+    assert!(net.take_view_cert_penalties().is_empty());
+    assert_eq!(node.view_cert_deadline(), None, "asks cancelled");
+}
+
 /// R3 step bound (rule draft 5): every connected mapped member is asked in
 /// each step, plus at most n unmapped connected peers, rotating through
 /// them across steps; (a) asks at most n unmapped peers in the start view.
