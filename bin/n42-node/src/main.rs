@@ -7,6 +7,7 @@ mod p1_cli_intake;
 #[cfg(feature = "pprof")]
 mod pprof_capture;
 mod rpc_forwarder;
+mod rpc_pending_block;
 mod secret_file;
 
 // jemalloc is unix-only; tikv-jemallocator is a target.'cfg(unix)' dependency,
@@ -2148,7 +2149,10 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let cli = Cli::<chainspec_parser::N42ChainSpecParser>::parse_from(args);
+    // Profile 1: whether `--rpc.pending-block` was given, read before the
+    // parse consumes the arguments (an explicit `full` is refused below).
+    let pending_block_set_by_operator = rpc_pending_block::pending_block_set_by_operator(&args);
+    let mut cli = Cli::<chainspec_parser::N42ChainSpecParser>::parse_from(args);
     // AM39: a Profile-1 genesis with empty extraData parses (the pre-AM39
     // vectors replay) but initialises no datadir and starts no node. Checked
     // before the command runs, so before any datadir is opened. Every command
@@ -2182,6 +2186,19 @@ fn main() {
     // mx7702 (B1): reth's forwarder answers with the forwarder's hash
     // whatever the local pool decides; n42 propagates transactions itself.
     if let Err(error) = rpc_forwarder::refuse_rpc_forwarder(&cli.command) {
+        eprintln!("Error: {error:?}");
+        std::process::exit(1);
+    }
+    // Profile 1: the JSON-RPC `pending` block is empty (no pool
+    // transactions), so `pending` state reads answer the latest state; the
+    // pool-built block ignores the Profile-1 includability rules.
+    if let Some(genesis) = cli.command.chain_spec().map(|chain| chain.genesis.clone())
+        && let Err(error) = rpc_pending_block::profile1_pending_block(
+            &mut cli.command,
+            &genesis,
+            pending_block_set_by_operator,
+        )
+    {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
     }
