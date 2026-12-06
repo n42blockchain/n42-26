@@ -21,17 +21,31 @@ pub struct CommittedHead {
     pub view: u64,
 }
 
+/// What the orchestrator has said about the committed head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadState {
+    /// Start-up has not decided yet: JSON-RPC refuses `latest`, since the
+    /// execution layer's head may be a persisted block never committed.
+    #[default]
+    Undecided,
+    /// Start-up found no committed head to serve: requests pass through to
+    /// the execution layer until the first commit.
+    PassThrough,
+    /// The committed head.
+    Committed(CommittedHead),
+}
+
 /// A cloneable handle to the committed head: one writer (the orchestrator),
 /// any number of readers.
 #[derive(Clone, Debug)]
 pub struct CommittedHeadHandle {
-    sender: Arc<watch::Sender<Option<CommittedHead>>>,
+    sender: Arc<watch::Sender<HeadState>>,
 }
 
 impl Default for CommittedHeadHandle {
     fn default() -> Self {
         Self {
-            sender: Arc::new(watch::Sender::new(None)),
+            sender: Arc::new(watch::Sender::new(HeadState::Undecided)),
         }
     }
 }
@@ -40,21 +54,46 @@ impl CommittedHeadHandle {
     /// Publishes `head`; readers are woken only when it changes.
     pub fn publish(&self, head: CommittedHead) {
         self.sender.send_if_modified(|current| {
-            if *current == Some(head) {
+            if *current == HeadState::Committed(head) {
                 return false;
             }
-            *current = Some(head);
+            *current = HeadState::Committed(head);
             true
         });
     }
 
-    /// The committed head, once one was published.
-    pub fn current(&self) -> Option<CommittedHead> {
+    /// Start-up's explicit decision that there is no committed head to
+    /// serve yet. Ignored once a head was published.
+    pub fn pass_through(&self) {
+        self.sender.send_if_modified(|current| {
+            if *current != HeadState::Undecided {
+                return false;
+            }
+            *current = HeadState::PassThrough;
+            true
+        });
+    }
+
+    /// The current state.
+    pub fn state(&self) -> HeadState {
         *self.sender.borrow()
     }
 
+    /// Whether start-up has published a head or decided to pass through.
+    pub fn is_decided(&self) -> bool {
+        self.state() != HeadState::Undecided
+    }
+
+    /// The committed head, once one was published.
+    pub fn current(&self) -> Option<CommittedHead> {
+        match self.state() {
+            HeadState::Committed(head) => Some(head),
+            _ => None,
+        }
+    }
+
     /// A receiver woken on every change.
-    pub fn subscribe(&self) -> watch::Receiver<Option<CommittedHead>> {
+    pub fn subscribe(&self) -> watch::Receiver<HeadState> {
         self.sender.subscribe()
     }
 }
@@ -72,14 +111,37 @@ mod tests {
             hash: B256::repeat_byte(1),
             view: 3,
         };
+        assert!(!handle.is_decided());
         handle.publish(head);
         rx.changed().await.unwrap();
-        assert_eq!(*rx.borrow_and_update(), Some(head));
+        assert_eq!(*rx.borrow_and_update(), HeadState::Committed(head));
         handle.publish(head);
         assert!(
             !rx.has_changed().unwrap(),
             "republishing the same head wakes nobody"
         );
         assert_eq!(handle.current(), Some(head));
+        handle.pass_through();
+        assert_eq!(
+            handle.state(),
+            HeadState::Committed(head),
+            "a published head is never replaced by pass-through"
+        );
+    }
+
+    #[test]
+    fn pass_through_is_an_explicit_decision() {
+        let handle = CommittedHeadHandle::default();
+        assert_eq!(handle.state(), HeadState::Undecided);
+        handle.pass_through();
+        assert!(handle.is_decided());
+        assert_eq!(handle.state(), HeadState::PassThrough);
+        assert_eq!(handle.current(), None);
+        let head = CommittedHead {
+            hash: B256::repeat_byte(2),
+            view: 4,
+        };
+        handle.publish(head);
+        assert_eq!(handle.current(), Some(head), "the first commit ends pass-through");
     }
 }

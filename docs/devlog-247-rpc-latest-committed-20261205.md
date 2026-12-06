@@ -199,3 +199,62 @@ without applying safe/finalized and leaves B as the head.
   - `orchestrator::tests::rpc_latest_starts_at_the_commit_qc_block_below_a_persisted_uncommitted_head`
     (head B → N; head N → N; head below N → that head; head of unknown lineage → N);
   - `committed_rpc::tests::a_restart_on_a_persisted_uncommitted_head_answers_the_committed_block`.
+
+## Follow-up: the start-up window is closed (`fix/rpc-latest-startup-window`)
+
+This is a follow-up requested by n42-b2 and does not gate anything. Before this change,
+requests passed through from the moment the RPC server started until the orchestrator
+published its start-up head. In that window, a restart on a persisted, uncommitted B
+could answer `latest` = B.
+
+- **The decision is explicit and observable.** `CommittedHeadHandle` now holds a
+  `HeadState`:
+  - `Undecided` at creation;
+  - `PassThrough`, set by `pass_through()`;
+  - `Committed(head)`, set by `publish()`.
+
+  `is_decided()` and `state()` report it. A pass-through never replaces a published
+  head, and the first publish ends a pass-through.
+- **Start-up always decides.** `publish_startup_committed_head` publishes the start-up
+  head (the rule from the PR-A merge). When there is none, it calls `pass_through()`.
+  It runs after the journal replay and before the startup tags. It now runs on a
+  halted node too, from that node's start-up state.
+- **The resolver has three outcomes.** `CommittedTip::resolve_latest()` returns:
+  - `Number(N)`;
+  - `PassThrough`: no handle (observer), or the explicit decision;
+  - `Unknown`: undecided, or a published head that the provider cannot resolve yet
+    and no earlier head to fall back on.
+- **Refused while `Unknown`.** These requests are refused:
+  - every request the resolver would rewrite or answer. The check is
+    `resolve(method, params, u64::MAX) != Pass`. It covers `latest`, `null` and
+    omitted blocks that default to latest, EIP-1898 `latest`, `eth_blockNumber`, and
+    open log ranges;
+  - `eth_newFilter`, `eth_newBlockFilter`, `eth_getFilterChanges` and
+    `eth_getFilterLogs`;
+  - new `newHeads`/`logs` subscriptions.
+
+  Numbers, hashes, `pending`, `safe`, `finalized`, `earliest`, closed log ranges,
+  `eth_uninstallFilter` and other subscription kinds pass through as before. A batch is
+  pinned to one outcome.
+- **Error:** code -32002, message `resource unavailable: committed head not yet known,
+  retry`, data `{"retryable": true}`. The code is EIP-1474's "resource unavailable".
+  The repo has no gov5 or rs convention for this case (it uses -32001 for "not
+  enabled" and -32010 for CP1 below-snapshot), so this choice is documented here and
+  on `LATEST_UNAVAILABLE_CODE`.
+- **Observability:**
+  - counter `n42_rpc_latest_unavailable_total`;
+  - `n42::rpc` info "JSON-RPC latest starts at the committed head", or "... no
+    committed head at start; requests pass through until the first commit".
+- **Remaining gap:** a restart on a persisted B never answers B through `latest`. B is
+  still reachable by its number before the decision, because numbers pass through by
+  the ruling.
+- **Tests:**
+  - `n42-node` `committed_rpc::tests`:
+    - `before_the_startup_decision_latest_requests_are_refused_retryably`;
+    - `after_an_explicit_pass_through_decision_requests_pass_through`;
+    - `subscriptions_before_the_startup_decision_are_refused`;
+    - `a_restart_on_a_persisted_uncommitted_head_answers_the_committed_block`, now
+      refused before the publish.
+  - `n42-consensus-service`:
+    - `committed_head::tests::pass_through_is_an_explicit_decision`;
+    - `orchestrator::tests::rpc_startup_without_a_head_decides_to_pass_through`.

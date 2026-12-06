@@ -4555,6 +4555,7 @@ impl ConsensusService {
         };
         let Some(hash) = self.startup_committed_head() else {
             info!(target: "n42::rpc", "JSON-RPC latest: no committed head at start; requests pass through until the first commit");
+            handle.pass_through();
             return;
         };
         let committed_qc = self.engine.last_committed_qc();
@@ -5189,8 +5190,11 @@ impl ConsensusService {
             panic!("{failure}; restore the execution layer or the journal before restarting");
         }
 
+        // JSON-RPC refuses `latest` until this decision: a published
+        // committed head, or an explicit pass-through (a halted node, which
+        // replays no journal, decides on its start-up state too).
+        self.publish_startup_committed_head();
         if !self.halted() {
-            self.publish_startup_committed_head();
             self.announce_startup_forkchoice_tags().await;
             self.initialize_startup_schedule().await;
         }
@@ -8221,6 +8225,24 @@ mod tests {
         );
         // A head of unknown lineage is not trusted either.
         assert_eq!(start(B256::repeat_byte(0xEE)), Some(committed));
+    }
+
+    /// RPC `latest` start-up decision: JSON-RPC refuses `latest` until the
+    /// orchestrator decides; with no head at all it decides, explicitly, to
+    /// pass through.
+    #[test]
+    fn rpc_startup_without_a_head_decides_to_pass_through() {
+        use crate::committed_head::{CommittedHeadHandle, HeadState};
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let handle = CommittedHeadHandle::default();
+        let orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+            .with_committed_head(handle.clone());
+        assert_eq!(orch.head_block_hash, B256::ZERO);
+        assert_eq!(handle.state(), HeadState::Undecided);
+        orch.publish_startup_committed_head();
+        assert_eq!(handle.state(), HeadState::PassThrough);
     }
 
     #[test]

@@ -33,8 +33,13 @@
 //! including every block of a commit that advances several at once. Other
 //! subscription kinds are reth's.
 //!
-//! Without a published head (an observer, or before the orchestrator starts)
-//! everything passes through unchanged.
+//! Before the orchestrator's start-up has decided (published a head, or
+//! explicitly decided to pass through), every request of that `latest` class
+//! is refused with the retryable [`LATEST_UNAVAILABLE_CODE`]: reth's head may
+//! then be a persisted block that was never committed. Numbers, hashes and
+//! the other tags pass. A node without a committed head (an observer), or
+//! one whose start-up decided to pass through, serves reth's answers
+//! unchanged.
 
 use alloy_primitives::B256;
 use jsonrpsee::{
@@ -47,7 +52,7 @@ use jsonrpsee::{
     },
     types::{ErrorObject, ErrorObjectOwned, Id, Request, error::INVALID_PARAMS_CODE},
 };
-use n42_consensus_service::committed_head::{CommittedHead, CommittedHeadHandle};
+use n42_consensus_service::committed_head::{CommittedHeadHandle, HeadState};
 use serde_json::{Map, Value, json, value::RawValue};
 use std::{
     borrow::Cow,
@@ -92,6 +97,34 @@ where
     fn best_number(&self) -> Option<u64> {
         self.0.best_block_number().ok()
     }
+}
+
+/// What `latest` resolves to ([`CommittedTip::resolve_latest`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Latest {
+    /// The committed head's number.
+    Number(u64),
+    /// No committed head is served: reth answers as it would.
+    PassThrough,
+    /// Not known yet: `latest`-class requests are refused, retryably.
+    Unknown,
+}
+
+/// The error code of a `latest`-class request refused before the committed
+/// head is known: EIP-1474's -32002 "resource unavailable".
+pub const LATEST_UNAVAILABLE_CODE: i32 = -32002;
+/// Its message.
+pub const LATEST_UNAVAILABLE_MESSAGE: &str =
+    "resource unavailable: committed head not yet known, retry";
+
+/// The refusal of a `latest`-class request before the committed head is
+/// known. `data.retryable` is true.
+pub fn latest_unavailable() -> ErrorObjectOwned {
+    ErrorObject::owned(
+        LATEST_UNAVAILABLE_CODE,
+        LATEST_UNAVAILABLE_MESSAGE,
+        Some(json!({ "retryable": true })),
+    )
 }
 
 /// The resolver of `latest`: the committed head's number.
@@ -149,7 +182,7 @@ impl CommittedTip {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn subscribe(&self) -> Option<watch::Receiver<Option<CommittedHead>>> {
+    fn subscribe(&self) -> Option<watch::Receiver<HeadState>> {
         self.inner.head.as_ref().map(CommittedHeadHandle::subscribe)
     }
 
@@ -157,11 +190,30 @@ impl CommittedTip {
         self.inner.chain.get()?.hash_of(number)
     }
 
-    /// The number `latest` names: the committed head's. `None` while no head
-    /// is published or resolvable; the request then passes through.
+    /// The number `latest` names, once it is known.
     pub fn latest(&self) -> Option<u64> {
-        let head = self.inner.head.as_ref()?.current()?;
-        let chain = self.inner.chain.get()?;
+        match self.resolve_latest() {
+            Latest::Number(number) => Some(number),
+            Latest::PassThrough | Latest::Unknown => None,
+        }
+    }
+
+    /// What `latest` is: the committed head's number; reth's own head on a
+    /// node without a committed head or after start-up decided there is none
+    /// to serve; unknown before that decision, or while the published head
+    /// is not resolvable yet (then reth's head may be an uncommitted block).
+    pub fn resolve_latest(&self) -> Latest {
+        let Some(handle) = self.inner.head.as_ref() else {
+            return Latest::PassThrough;
+        };
+        let head = match handle.state() {
+            HeadState::Undecided => return Latest::Unknown,
+            HeadState::PassThrough => return Latest::PassThrough,
+            HeadState::Committed(head) => head,
+        };
+        let Some(chain) = self.inner.chain.get() else {
+            return Latest::Unknown;
+        };
         let number = {
             let mut resolved = self
                 .inner
@@ -189,13 +241,16 @@ impl CommittedTip {
                         metrics::counter!("n42_rpc_committed_head_unresolved_total").increment(1);
                         debug!(target: "n42::rpc", hash = %head.hash,
                             "committed head not found on the execution layer yet; latest stays");
-                        previous?.1
+                        match previous {
+                            Some((_, before)) => before,
+                            None => return Latest::Unknown,
+                        }
                     }
                 },
             }
         };
         self.note_execution_head(chain.as_ref(), number);
-        Some(number)
+        Latest::Number(number)
     }
 
     /// Records how far the execution head is ahead of `latest`.
@@ -522,7 +577,7 @@ fn clamp_range(filter: &mut Map<String, Value>, head: u64) -> Range {
 
 /// The `latest` a batch's calls share.
 #[derive(Clone, Copy, Debug)]
-struct PinnedLatest(Option<u64>);
+struct PinnedLatest(Latest);
 
 /// Reads `latest` once per batch, for every call in it.
 #[derive(Clone, Debug, Default)]
@@ -580,7 +635,7 @@ where
         mut batch: Batch<'a>,
     ) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
         if self.tip.is_attached() {
-            let pinned = PinnedLatest(self.tip.latest());
+            let pinned = PinnedLatest(self.tip.resolve_latest());
             for entry in batch.iter_mut().flatten() {
                 entry.extensions_mut().insert(pinned);
             }
@@ -741,8 +796,23 @@ pub struct CommittedLatest<S> {
     filters: Arc<Filters>,
 }
 
+/// Whether a request is refused while `latest` is unknown: every request
+/// the resolver would rewrite or answer (`latest`, `null`, omitted and
+/// EIP-1898 `latest` blocks, `eth_blockNumber`, open log ranges) and the
+/// filters it keeps. Numbers, hashes and the other tags pass.
+fn refused_while_unknown(method: &str, params: Option<&RawValue>) -> bool {
+    match filter_op(method, params) {
+        Some(Ok(FilterOp::Uninstall(_))) => false,
+        Some(_) => true,
+        // No number is above `u64::MAX`: only `latest` changes anything.
+        None => resolve(method, params, u64::MAX) != Resolution::Pass,
+    }
+}
+
 /// What [`CommittedLatest::call`] does with a request.
 enum Action {
+    /// Refused: the committed head is not known yet.
+    Unavailable,
     Forward(Option<Box<RawValue>>),
     Answer(Result<Value, ErrorObjectOwned>),
     Filter(FilterOp, u64),
@@ -761,15 +831,19 @@ impl<S> CommittedLatest<S> {
         if !reads_latest(&request.method) {
             return Action::Forward(None);
         }
-        let head = match request.extensions.get::<PinnedLatest>() {
+        let latest = match request.extensions.get::<PinnedLatest>() {
             Some(pinned) => pinned.0,
-            None if self.tip.is_attached() => self.tip.latest(),
-            None => None,
-        };
-        let Some(head) = head else {
-            return Action::Forward(None);
+            None => self.tip.resolve_latest(),
         };
         let params = request.params.as_deref();
+        let head = match latest {
+            Latest::Number(head) => head,
+            Latest::PassThrough => return Action::Forward(None),
+            Latest::Unknown if refused_while_unknown(&request.method, params) => {
+                return Action::Unavailable;
+            }
+            Latest::Unknown => return Action::Forward(None),
+        };
         if let Some(op) = filter_op(&request.method, params) {
             return match op {
                 Ok(op) => Action::Filter(op, head),
@@ -941,6 +1015,12 @@ where
                     response(request.id, answer)
                 }
                 Action::Filter(op, head) => service.filter(request, op, head).await,
+                Action::Unavailable => {
+                    metrics::counter!("n42_rpc_latest_unavailable_total").increment(1);
+                    debug!(target: "n42::rpc", method = %request.method,
+                        "latest-class request refused: the committed head is not known yet");
+                    response(request.id, Err(latest_unavailable()))
+                }
             }
         }
     }
@@ -1047,8 +1127,13 @@ impl CommittedTip {
                             },
                             _ => None,
                         };
-                        match feed {
-                            Some(feed) if tip.is_attached() => {
+                        match (feed, tip.resolve_latest()) {
+                            (Some(_), Latest::Unknown) => {
+                                metrics::counter!("n42_rpc_latest_unavailable_total").increment(1);
+                                pending.reject(latest_unavailable()).await;
+                                Ok(())
+                            }
+                            (Some(feed), Latest::Number(_)) => {
                                 subscribe_committed(tip, eth, feed, pending).await
                             }
                             _ => delegate(eth, params, pending).await,
@@ -1101,7 +1186,7 @@ async fn pipe_committed(
     eth: Methods,
     feed: Feed,
     sink: SubscriptionSink,
-    mut changes: watch::Receiver<Option<CommittedHead>>,
+    mut changes: watch::Receiver<HeadState>,
 ) {
     let mut emitted = tip.latest();
     loop {
