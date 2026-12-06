@@ -1,4 +1,4 @@
-# devlog-252: 22nd reth patch — Profile-1 log filters gate block N by header N+1's bloom (2026-12-06)
+# devlog-255: 22nd reth patch — Profile-1 log filters gate block N by header N+1's bloom (2026-12-06)
 
 Depends on PR #134 (21st patch, `reth-sealed-header-stored-hash`); this
 branch starts from its head `7f33eda1` and is rebased onto main once #134
