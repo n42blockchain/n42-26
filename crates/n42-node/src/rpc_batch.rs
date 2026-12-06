@@ -15,6 +15,9 @@
 //!
 //! Ported from n42-rs (`crates/n42/engine-types/src/rpc_batch.rs`).
 
+use crate::committed_rpc::{
+    CommittedLatest, CommittedLatestLayer, CommittedPin, CommittedPinLayer,
+};
 use crate::cp1_rpc::{Cp1SnapshotLayer, Cp1SnapshotService};
 use crate::rpc_compat::{Gov5RpcCompatLayer, Gov5RpcCompatService};
 use futures::{StreamExt, stream};
@@ -227,17 +230,26 @@ pub struct N42RpcMiddleware {
     pub compat: Gov5RpcCompatLayer,
     /// Batch scheduling.
     pub batches: ConcurrentBatchLayer,
+    /// Reads the committed head once for a whole batch.
+    pub committed_pin: CommittedPinLayer,
+    /// `latest` = the consensus-committed head; inside the batch scheduler,
+    /// so each call is resolved at its batch's pinned head.
+    pub committed: CommittedLatestLayer,
     /// CP1 section 7: no history below the snapshot. Innermost, so a
     /// concurrent batch reaches it call by call.
     pub cp1: Cp1SnapshotLayer,
 }
 
 impl<S> Layer<S> for N42RpcMiddleware {
-    type Service = Gov5RpcCompatService<ConcurrentBatch<Cp1SnapshotService<S>>>;
+    type Service = Gov5RpcCompatService<
+        CommittedPin<ConcurrentBatch<CommittedLatest<Cp1SnapshotService<S>>>>,
+    >;
 
     fn layer(&self, inner: S) -> Self::Service {
-        self.compat
-            .layer(self.batches.layer(self.cp1.layer(inner)))
+        self.compat.layer(self.committed_pin.layer(
+            self.batches
+                .layer(self.committed.layer(self.cp1.layer(inner))),
+        ))
     }
 }
 

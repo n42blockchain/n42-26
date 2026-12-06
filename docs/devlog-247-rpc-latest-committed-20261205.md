@@ -1,0 +1,201 @@
+# devlog-247: JSON-RPC `latest` = the consensus-committed head (PR-B, option 2)
+
+Date: 2026-12-05. Branch `fix/rpc-latest-committed`. Numbered 247 (= highest on
+main, 244, + 3) so it does not collide with the two branches in flight.
+
+## Problem
+
+Deviation D1: after a timeout, a leader whose LockedQC block B is certified but not
+committed builds on B. `do_trigger_payload_build_on` sends a forkchoice update with
+`head = B` and payload attributes, so B becomes reth's canonical head, and
+therefore eth `latest`, before any CommitQC. With `--engine.persistence-threshold 0`
+B is also written to disk. D2 follows from it: a later commit FCU that names an
+ancestor of B takes reth's "already canonical" branch. That branch answers VALID
+without applying safe/finalized and leaves B as the head.
+
+## Design decisions
+
+- **The first approach (PR-B as builder-direct, no FCU on an uncommitted parent) was
+  dropped.** The builder-direct path (`build_on_sealed`) only builds on this node's
+  own sealed blocks that are published in its output registry. It is behind
+  `N42_BUILD_ON_OUTPUT`, `N42_LEADER_INSERT_EXECUTED` and `N42_PARALLEL_BUILD`, and it
+  reads parent state through `state_by_block_hash`, which does not answer for a
+  non-canonical block. For B from another leader it would not build at all. The
+  coordinator ruled for option 2: an RPC-level rule, with no change to the EL build
+  or import.
+- **One resolver.** The orchestrator publishes `head_block_hash` at the only place it
+  is set, `advance_execution_validated_head`: the block whose commit was finalized on
+  the EL. It also publishes the start-up head. Publication goes to a
+  `CommittedHeadHandle` (a `tokio::sync::watch`) in
+  `n42-consensus-service::committed_head`. The RPC side's `CommittedTip::latest()`
+  resolves the hash to a number through the provider and caches it. The number never
+  moves back. Every RPC entry reads `latest` only through it.
+- **Rewrite, do not re-implement.** A JSON-RPC middleware (`CommittedLatestLayer`,
+  next to the CP1 layer) rewrites `latest`, `null` or an omitted block that defaults
+  to latest into the committed number N before reth sees the request, as `cp1_rpc`
+  does for `earliest`. Only `eth_blockNumber`, block numbers above N, and filters are
+  answered by the layer itself.
+- **Interpretation of (b)**, stated in the PR; the coordinator may correct it:
+  - `pending`, `safe`, `finalized` and `earliest` keep their meaning, and requests by
+    hash are unchanged.
+  - A number above N answers as reth does for a block it does not have:
+    - `null` for block/header/receipts/tx-by-block/uncle/`trace_block`/
+      `trace_replayBlockTransactions`;
+    - `[]` for `debug_getRawTransactions`;
+    - -32001 "block not found: 0x.." for state reads and raw header/block/receipts;
+    - -32000 "block 0x.. not found" for `debug_traceBlockByNumber` and
+      `debug_traceCall`;
+    - -32602 "request beyond head block" for `eth_feeHistory`.
+  - Ranges are clamped:
+    - `fromBlock`/`toBlock` given as `latest` or omitted become N;
+    - a `toBlock` above N becomes N;
+    - a `fromBlock` above N answers `[]`;
+    - a range starting at `pending` is left alone.
+- **Per-session consistency.** N is monotonic. A batch reads it once
+  (`CommittedPinLayer`, outside the concurrent batch scheduler; the value travels to
+  each call in the request extensions), so the calls of one batch never disagree.
+- **Filters** cannot be fixed by rewriting: reth's filter cursor advances to its own
+  head, B included. Log and block filters are therefore kept in the layer. Each poll
+  reads `[cursor, N]`; log polls go through reth's `eth_getLogs`, and block polls read
+  canonical hashes by number. Cursor semantics, the explicit-bound override and the
+  5-minute TTL follow reth. Pending-transaction filters and unknown ids go to reth.
+- **Subscriptions.** `eth_subscribe` is replaced (`replace_configured`) by a module
+  that feeds `newHeads` and `logs` from the committed-head watch. When N moves from a
+  to b, it emits each block a+1..=b once, in order, reading headers and logs through
+  reth's own `eth` methods. Other kinds (`newPendingTransactions`, `syncing`,
+  `transactionReceipts`) are subscribed on reth's module and piped through.
+- **No committed head** (an observer, or the window before the orchestrator is built):
+  everything passes through to reth.
+
+## Implementation
+
+- `crates/n42-consensus-service/src/committed_head.rs`: `CommittedHead {hash, view}`
+  and `CommittedHeadHandle` (`publish` / `current` / `subscribe`).
+- `orchestrator/mod.rs`: `ConsensusService::with_committed_head` and
+  `publish_committed_head`. `consensus_loop.rs::advance_execution_validated_head`
+  publishes right after `head_block_hash = hash`.
+- `crates/n42-node/src/committed_rpc.rs`: `ChainLookup`/`ProviderChain`,
+  `CommittedTip` (resolver, `install`, `pubsub_module`), `CommittedPinLayer`,
+  `CommittedLatestLayer`, the method table (`block_param`), `clamp_range` and the
+  filter table.
+- `rpc_batch.rs::N42RpcMiddleware`: order `compat( pin( batches( committed( cp1 )))) `.
+- `node.rs`: `N42Node::with_committed_tip`.
+- `bin/n42-node/src/main.rs` (three small additions):
+  - the handle, created unless observer mode;
+  - `with_committed_tip` and `orchestrator.with_committed_head`;
+  - `committed_tip.install(provider, reth eth methods, modules)` in
+    `extend_rpc_modules`.
+
+### Entries covered
+
+- `eth_blockNumber`.
+- Blocks and headers: `eth_getBlockByNumber`, `eth_getHeaderByNumber`,
+  `eth_getBlockReceipts`, `eth_getBlockTransactionCountByNumber`,
+  `eth_getUncleCountByBlockNumber`, `eth_getUncleByBlockNumberAndIndex`,
+  `eth_getTransactionByBlockNumberAndIndex`,
+  `eth_getRawTransactionByBlockNumberAndIndex`.
+- State reads: `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`,
+  `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`, `eth_createAccessList`,
+  `eth_getProof`, `eth_getAccount`, `eth_getAccountInfo` (block required),
+  `eth_simulateV1`, `eth_callMany` (state context), `eth_feeHistory` (newest block).
+- Logs and filters: `eth_getLogs`, `eth_newFilter`, `eth_newBlockFilter`,
+  `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`.
+- Subscriptions: `eth_subscribe` `newHeads` and `logs`.
+- Debug and trace: `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts`,
+  `debug_getRawTransactions`, `debug_traceBlockByNumber`, `debug_traceCall`,
+  `debug_traceCallMany` (state context), `trace_block`,
+  `trace_replayBlockTransactions`, `trace_call`, `trace_callMany`, `trace_filter`
+  (range clamped like logs).
+
+### Not covered, and why
+
+- No block parameter; reth computes these from its own head:
+  - `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`: fee oracle
+    estimates.
+  - `eth_syncing`: progress, not a block read.
+- `pending`-based reads are unchanged by the ruling. reth builds its pending block on
+  its own head, which may be B.
+- Lookups by transaction or block hash (`eth_getTransactionByHash`,
+  `eth_getTransactionReceipt`, `eth_getBlockByHash`, ...) are unchanged by the ruling.
+  A transaction of B is found by hash, with `blockNumber` N+1.
+- `n42_*` methods are not "latest" tag readers.
+- The Gov5 compat normalization does not apply to subscription notifications. This was
+  already true for reth's own `newHeads`.
+
+## Problems met
+
+- clippy `enum_variant_names` on `Beyond::BeyondHead`: renamed to `PastHead`.
+- `Methods::subscribe` needs `ToRpcParams`, which a `serde_json::Value` is not; the
+  tests pass a `Vec<Value>`.
+- The orchestrator test drives the commit through the background import
+  (`handle_commit_execution_timeout` → `import_done_rx` → `handle_import_done`). The
+  pending block data alone does not finalize.
+
+## Tests
+
+- `n42-node` `committed_rpc::tests` (mock reth with EL head B = N+1, committed N = 10):
+  - `latest_and_omitted_blocks_resolve_to_the_committed_head`;
+  - `other_tags_hashes_and_committed_numbers_pass`;
+  - `a_number_above_the_committed_head_answers_as_a_missing_block`;
+  - `log_ranges_end_at_the_committed_head`;
+  - `the_resolver_never_moves_back_and_passes_through_without_a_head`;
+  - `every_entry_answers_at_the_committed_head_until_the_next_commit` (HTTP, through
+    pin, the concurrent batch layer and the resolver; batch consistency; advance after
+    the commit);
+  - `without_a_committed_head_requests_pass_through`;
+  - `filters_poll_up_to_the_committed_head` (a commit jumping three blocks);
+  - `new_heads_follow_the_committed_head_only` (B never emitted; the same head
+    republished is not re-emitted; a jump of three emits 12, 13, 14 once, in order;
+    `logs` the same);
+  - `other_subscriptions_are_reths`.
+- `n42-consensus-service`:
+  - `committed_head::tests::readers_see_each_change_once`;
+  - `orchestrator::tests::rpc_committed_head_stays_below_an_uncommitted_locked_block`:
+    lock on B, `head_block_hash` N, build: the mock EL records the FCU `head = B` (D1),
+    and the published head stays N. After B's commit is finalized it names B.
+- Needs a live node: reth's real answers for every table entry (the error codes and
+  messages are taken from reth's `EthApiError`), real WebSocket subscriptions, and the
+  provider lookup of the committed hash.
+
+## Live smoke signals
+
+- `n42::rpc` info "RPC latest held at the committed head; the execution head is ahead
+  of it" (`latest`, `execution_head`, `held_back`), once per held-back EL head.
+- Gauges `n42_rpc_committed_head_number` and `n42_rpc_latest_held_back_blocks` (> 0
+  while B leads).
+- Counters `n42_rpc_latest_held_back_total`, `n42_rpc_latest_resolved_total`,
+  `n42_rpc_beyond_committed_total`, `n42_rpc_committed_head_unresolved_total` and
+  `n42_rpc_committed_subscription_errors_total`.
+- Start-up: `n42::rpc` info "JSON-RPC latest, logs ranges, filters and newHeads/logs
+  subscriptions follow the committed head".
+
+## Status and next steps
+
+- [x] Resolver, middleware, filters, subscriptions, wiring, tests.
+- [ ] Live mixed smoke: forced TC, then our member leads; sample `latest` densely.
+- Open, outside this PR:
+  - Cold start: closed after the merge with PR-A (see the last section), except the
+    window between the RPC server start and the orchestrator's start.
+  - D2's stalled safe/finalized tags on reth itself are unchanged.
+
+## Merge with main after PR-A (#124) and #123
+
+- Conflict: only in `DEVLOG.md` (both index lines kept: 246, then 247). `main.rs` and
+  `orchestrator/mod.rs` merged cleanly. PR-A's `announce_startup_forkchoice_tags`,
+  the fcu_tags high-water marks and their main.rs wiring are unchanged.
+- The start-up head is no longer published at construction. After the journal replay,
+  right before `announce_startup_forkchoice_tags`, `publish_startup_committed_head`
+  publishes `startup_committed_head()`:
+  - the execution head, when it is the last CommitQC's block, or the CommitQC's block
+    descends from it by the fcu_tags links (the same check PR-A's announce uses), or
+    no block is committed yet (genesis or CP1 start);
+  - otherwise the CommitQC's block. The RPC resolver serves it once the provider
+    resolves it and passes requests through until then;
+  - nothing when there is neither.
+  A restart whose reth head is a persisted, uncommitted B above N therefore answers
+  `latest` = N. The window between the RPC server start and the orchestrator's start
+  still passes through.
+- Tests:
+  - `orchestrator::tests::rpc_latest_starts_at_the_commit_qc_block_below_a_persisted_uncommitted_head`
+    (head B → N; head N → N; head below N → that head; head of unknown lineage → N);
+  - `committed_rpc::tests::a_restart_on_a_persisted_uncommitted_head_answers_the_committed_block`.

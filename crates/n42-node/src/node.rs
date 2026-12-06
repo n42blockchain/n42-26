@@ -7,6 +7,7 @@ use crate::p1_network::N42NetworkBuilder;
 use crate::payload::N42PayloadBuilder;
 use crate::pool::N42PoolBuilder;
 use crate::qmdb_state_root::{Gov5QmdbStateRootStore, N42EngineTreeValidatorBuilder};
+use crate::committed_rpc::{CommittedLatestLayer, CommittedPinLayer, CommittedTip};
 use crate::cp1_rpc::{Cp1SnapshotLayer, SnapshotBounds};
 use crate::rpc_batch::{ConcurrentBatchLayer, N42RpcMiddleware};
 use crate::rpc_compat::Gov5RpcCompatLayer;
@@ -47,6 +48,9 @@ pub struct N42Node {
     /// sets them ([`SnapshotBounds::genesis`] on a genesis-synced node);
     /// `None` (library tests) answers with a zero hash.
     pub cp1_snapshot: Option<SnapshotBounds>,
+    /// JSON-RPC `latest` = the consensus-committed head
+    /// ([`crate::committed_rpc`]); detached: reth's head.
+    pub committed_tip: CommittedTip,
 }
 
 impl std::fmt::Debug for N42Node {
@@ -64,6 +68,7 @@ impl std::fmt::Debug for N42Node {
             .field("trusted_state_root", &self.trusted_state_root)
             .field("rpc_batches", &self.rpc_batches)
             .field("cp1_snapshot", &self.cp1_snapshot)
+            .field("committed_tip", &self.committed_tip)
             .finish()
     }
 }
@@ -78,7 +83,14 @@ impl N42Node {
             trusted_state_root: false,
             rpc_batches: ConcurrentBatchLayer::default(),
             cp1_snapshot: None,
+            committed_tip: CommittedTip::default(),
         }
+    }
+
+    /// Resolve JSON-RPC `latest` to the committed head `tip` follows.
+    pub fn with_committed_tip(mut self, tip: CommittedTip) -> Self {
+        self.committed_tip = tip;
+        self
     }
 
     /// Gate JSON-RPC history below a CP1 snapshot (section 7).
@@ -289,6 +301,8 @@ where
         let rpc_middleware = N42RpcMiddleware {
             compat: Gov5RpcCompatLayer::new(self.header_profile == N42HeaderProfile::Gov5H2),
             batches: self.rpc_batches,
+            committed_pin: CommittedPinLayer::new(self.committed_tip.clone()),
+            committed: CommittedLatestLayer::new(self.committed_tip.clone()),
             cp1: Cp1SnapshotLayer::new(
                 self.cp1_snapshot
                     .unwrap_or(SnapshotBounds::genesis(alloy_primitives::B256::ZERO)),

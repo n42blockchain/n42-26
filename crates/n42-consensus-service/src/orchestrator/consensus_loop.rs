@@ -1998,6 +1998,8 @@ impl ConsensusService {
 
         self.head_block_hash = hash;
         self.execution_validated_head_view = view;
+        // JSON-RPC's `latest` follows this head and nothing else.
+        self.publish_committed_head();
         if let Some(block_number) = self.h2_v4_block_numbers.remove(&hash) {
             self.head_block_number = self.head_block_number.max(block_number);
             self.prune_executed_h2_v4_catchup_history();
