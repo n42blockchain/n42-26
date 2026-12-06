@@ -12,7 +12,92 @@ fn bounds() -> SnapshotBounds {
 
 fn decide(method: &str, params: Value) -> Gate {
     let raw = serde_json::value::to_raw_value(&params).unwrap();
-    gate(method, Some(&raw), &bounds())
+    gate(method, Some(&raw), &bounds(), &hashes())
+}
+
+/// The hash the init indexed for block `number` (745..=1000).
+fn hash(number: u64) -> B256 {
+    B256::left_padding_from(&number.to_be_bytes())
+}
+
+fn hashes() -> SnapshotHashes {
+    let hashes = SnapshotHashes::default();
+    assert!(hashes.fill((745..=1000).map(|number| (hash(number), number))));
+    hashes
+}
+
+#[test]
+fn hashes_below_the_first_body_are_gated_by_their_numbers() {
+    let who = "0x0000000000000000000000000000000000000001";
+    // H's body and the ancestors' are init placeholders: never a block.
+    for method in [
+        "eth_getBlockByHash",
+        "eth_getBlockTransactionCountByHash",
+        "eth_getUncleCountByBlockHash",
+        "eth_getUncleByBlockHashAndIndex",
+        "eth_getTransactionByBlockHashAndIndex",
+        "eth_getRawTransactionByBlockHashAndIndex",
+        "debug_traceBlockByHash",
+        "eth_getBlockReceipts",
+        "debug_getRawBlock",
+    ] {
+        assert_eq!(
+            decide(method, json!([hash(1000), "0x0"])),
+            Gate::Refuse(1000),
+            "{method}"
+        );
+        assert_eq!(
+            decide(method, json!([hash(800), "0x0"])),
+            Gate::Refuse(800),
+            "{method}"
+        );
+    }
+    assert_eq!(
+        decide("eth_getBlockReceipts", json!([{"blockHash": hash(1000)}])),
+        Gate::Refuse(1000)
+    );
+    assert_eq!(
+        decide("eth_getLogs", json!([{"blockHash": hash(1000)}])),
+        Gate::Refuse(1000)
+    );
+    // Headers are real; state is real from H.
+    assert_eq!(
+        decide("eth_getHeaderByHash", json!([hash(745)])),
+        Gate::Pass
+    );
+    assert_eq!(
+        decide("eth_getBalance", json!([who, {"blockHash": hash(1000)}])),
+        Gate::Pass
+    );
+    assert_eq!(
+        decide("eth_getBalance", json!([who, {"blockHash": hash(999)}])),
+        Gate::Refuse(999)
+    );
+    assert_eq!(
+        decide("eth_call", json!([{"to": who}, hash(999)])),
+        Gate::Refuse(999)
+    );
+    // Hashes the init did not index (H+1 onward, or unknown) pass.
+    let other = B256::repeat_byte(0xab);
+    assert_eq!(
+        decide("eth_getBlockByHash", json!([other, false])),
+        Gate::Pass
+    );
+    assert_eq!(
+        decide("eth_getLogs", json!([{"blockHash": other}])),
+        Gate::Pass
+    );
+    // Unfilled (a genesis-synced node never fills it): nothing is known.
+    let raw = serde_json::value::to_raw_value(&json!([hash(1000), false])).unwrap();
+    assert_eq!(
+        gate(
+            "eth_getBlockByHash",
+            Some(&raw),
+            &bounds(),
+            &SnapshotHashes::default()
+        ),
+        Gate::Pass
+    );
 }
 
 #[test]
@@ -72,7 +157,7 @@ fn requests_below_their_kind_are_refused() {
         decide("eth_call", json!([{"to": who}, {"blockNumber": "0x10"}])),
         Gate::Refuse(16)
     );
-    // Tags, hashes and omitted blocks pass.
+    // Tags, hashes the init did not index, and omitted blocks pass.
     assert_eq!(decide("eth_getBalance", json!([who, "latest"])), Gate::Pass);
     assert_eq!(decide("eth_getBalance", json!([who])), Gate::Pass);
     assert_eq!(

@@ -856,3 +856,126 @@ async fn subscriptions_before_the_startup_decision_are_refused() {
     d1.commit(11);
     assert_eq!(next_item(&mut heads).await.unwrap()["hash"], json!(h(11)));
 }
+
+/// A CP1 bundle start at the pivot P = 10 (mxv1: P = 162): the datadir holds
+/// header P and the state after P, not P's body or receipts. Before the first
+/// block above P commits, `latest = P`: the block number, headers and state
+/// answer at P; a block, its receipts or its logs at P fail with `-32010`,
+/// by number and by hash, so no placeholder body is ever served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
+    use crate::cp1_rpc::{BELOW_SNAPSHOT_CODE, Cp1SnapshotLayer, SnapshotBounds, SnapshotHashes};
+    const P: u64 = 10;
+    let chain = Arc::new(MockChain::default());
+    chain.best.store(P, Ordering::SeqCst);
+    let head = CommittedHeadHandle::default();
+    let tip = CommittedTip::new(Some(head.clone()));
+    tip.set_chain(chain.clone());
+    let d1 = D1 { chain, head, tip };
+    d1.commit(P);
+    let bounds = SnapshotBounds::at(P, h(P + 1));
+    let hashes = SnapshotHashes::default();
+    assert!(hashes.fill((bounds.headers_from..=P).map(|number| (h(number), number))));
+    // The node's middleware order, CP1 innermost.
+    let server = Server::builder()
+        .set_rpc_middleware(
+            RpcServiceBuilder::new()
+                .layer(CommittedPinLayer::new(d1.tip.clone()))
+                .layer(ConcurrentBatchLayer::default())
+                .layer(CommittedLatestLayer::new(d1.tip.clone()))
+                .layer(Cp1SnapshotLayer::new(bounds).with_hashes(hashes)),
+        )
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let _server = server.start(mock_reth(d1.chain.clone()));
+
+    let who = "0x0000000000000000000000000000000000000001";
+    assert_eq!(
+        result(&url, "eth_blockNumber", json!([])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_getHeaderByNumber", json!(["latest"])).await["hash"],
+        json!(h(P))
+    );
+    assert_eq!(
+        result(&url, "eth_getBalance", json!([who, "latest"])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_getBalance", json!([who])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_getStorageAt", json!([who, "0x0", "latest"])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_call", json!([{"to": who}])).await,
+        json!("0xa")
+    );
+    result(&url, "eth_getBalance", json!([who, {"blockHash": h(P)}])).await;
+
+    let below = |answer: &Value, what: &str| {
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BELOW_SNAPSHOT_CODE),
+            "{what}: {answer}"
+        );
+        assert_eq!(answer["error"]["data"]["requested"], json!("0xa"), "{what}");
+        assert_eq!(
+            answer["error"]["data"]["lowestAvailableBlock"],
+            json!("0xb"),
+            "{what}"
+        );
+    };
+    for (what, method, params) in [
+        (
+            "block at latest",
+            "eth_getBlockByNumber",
+            json!(["latest", false]),
+        ),
+        ("block at P", "eth_getBlockByNumber", json!(["0xa", true])),
+        ("block P by hash", "eth_getBlockByHash", json!([h(P), true])),
+        ("logs at latest", "eth_getLogs", json!([{}])),
+        (
+            "logs of P by hash",
+            "eth_getLogs",
+            json!([{"blockHash": h(P)}]),
+        ),
+    ] {
+        below(&post(&url, call(1, method, params)).await, what);
+    }
+    let ancestor = post(
+        &url,
+        call(1, "eth_getBlockByHash", json!([h(P - 1), false])),
+    )
+    .await;
+    assert_eq!(
+        ancestor["error"]["code"],
+        json!(BELOW_SNAPSHOT_CODE),
+        "{ancestor}"
+    );
+
+    // P + 1 executes and commits: its block is real and served.
+    d1.el_head(P + 1);
+    d1.commit(P + 1);
+    assert_eq!(
+        result(&url, "eth_blockNumber", json!([])).await,
+        json!("0xb")
+    );
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["latest", false])).await["hash"],
+        json!(h(P + 1))
+    );
+    assert_eq!(
+        result(&url, "eth_getBlockByHash", json!([h(P + 1), false])).await["number"],
+        json!("0xb")
+    );
+    below(
+        &post(&url, call(1, "eth_getBlockByNumber", json!(["0xa", false]))).await,
+        "P stays below the first body",
+    );
+}

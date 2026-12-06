@@ -258,3 +258,63 @@ could answer `latest` = B.
   - `n42-consensus-service`:
     - `committed_head::tests::pass_through_is_an_explicit_decision`;
     - `orchestrator::tests::rpc_startup_without_a_head_decides_to_pass_through`.
+
+## Follow-up: `latest` at a CP1 pivot (`fix/rpc-latest-cp1-pivot`)
+
+- **Finding (mxv1):** after a CP1 bundle cold start at the pivot P = 162,
+  `eth_getBlockByNumber("latest")` answered -32010 "block below the snapshot" for about
+  33 s (lowestAvailableBlock 0xa3, stateFrom 0xa2, headersFrom 0x1). The cause:
+  - `latest` resolves to the committed head P (#125);
+  - the CP1 gate holds blocks, receipts and logs only from P+1.
+- **Ruling (n42-b2):** never serve a fabricated or empty body.
+  - Case 1: the datadir holds P's real block. Then serve it.
+  - Case 2: it does not. Then keep -32010 for full-block requests, answer headers and
+    state at P, and answer `eth_blockNumber` = P.
+- **Which case a datadir from our `n42-init-snapshot` is in: case 2.**
+  - The bundle format `n42-cp1-bundle/1` reads five data files (`cp1::DATA_FILES`).
+    `block.rlp` is not one of them. gov5's bundle lists it in the manifest, and its
+    sha256 is checked, but the init never decodes it.
+  - The init stores P with `Default::default()` as its body (`insert_block`), and zero
+    receipts. Each real header in `headersFrom..P` gets empty body indices so that
+    reth's header RPC can read it.
+  - These bodies are placeholders, not P's body. mxv1's `block.rlp` for P = 162 carries
+    no transactions but 2 reward entries, and header P has a non-empty
+    `withdrawalsRoot` (`ef2a81…`). The stored body has neither.
+  - So the gate's Block/Logs bound at P+1 is not just conservative: it reflects that P's
+    body is absent.
+- **Behaviour at `latest = P`:** `eth_blockNumber` answers P; headers and state at
+  `latest` answer at P; a block, its receipts or its logs at `latest` answer -32010.
+  This was already the behaviour, and it is now pinned by a test across the full layer
+  stack.
+- **Gap closed: blocks by hash.**
+  - The old gate let every request by hash pass, and assumed that nothing below P+1 was
+    indexed by hash. That was wrong: the init indexes hash(`headersFrom..=P`).
+  - So `eth_getBlockByHash(hash P)` and the other by-hash block reads (an ancestor's
+    included) served the placeholder body. The same held for EIP-1898
+    `{blockHash}` / hash-string block parameters, `eth_getLogs {blockHash}`, and state
+    at an ancestor's hash, which read the filled-empty changesets.
+  - New `cp1_rpc::SnapshotHashes`:
+    - It is filled once in `extend_rpc_modules` from the provider
+      (`canonical_hashes_range(headersFrom, P+1)`). It stays empty on a node synced
+      from genesis.
+    - The gate now resolves a known hash to its number and checks it like a request by
+      number.
+    - The by-hash block methods are gated as `Kind::Block`. `eth_getHeaderByHash` and
+      state at hash(P) still pass.
+- **Case 1, if wanted later:**
+  - The init would decode `block.rlp` with `decode_profile1_block_rlp`, check it against
+    hash(P), and store the real body.
+  - The gate would then move the Block bound to P only for the body.
+  - Receipts and logs at P would stay at P+1, because the bundle carries no receipts.
+    `eth_getBlockReceipts` would need its own kind.
+  - This changes the meaning of `n42_lowestAvailableBlock` (CP1 section 7), so it needs
+    a rs-side ruling. It is not done here.
+- **Not covered:** `eth_feeHistory`, and reth's gas price oracle, read P's placeholder
+  body when their range includes P, without a gate. A `rewardPercentiles` answer at P is
+  zeros. This is unchanged from before #125.
+- **Tests:**
+  - `committed_rpc::tests::a_cp1_start_answers_latest_at_the_pivot_without_its_body`
+    (full layer stack, P = 10);
+  - `cp1_rpc::tests::hashes_below_the_first_body_are_gated_by_their_numbers`;
+  - `init_snapshot` `cp1_init_writes_a_datadir_the_node_starts_from` now also fills
+    `SnapshotHashes` from the datadir it wrote.

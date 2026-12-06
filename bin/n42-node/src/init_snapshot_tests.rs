@@ -185,6 +185,19 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
             assert_eq!(block.header(), &fixture.headers[2].header);
             assert!(block.body().transactions.is_empty());
         }
+        // Those bodies are placeholders (the bundle carries no body): the
+        // JSON-RPC gate learns every indexed hash below the first body, P
+        // included, and refuses blocks by them (`n42_node::cp1_rpc`).
+        let bounds = n42_node::cp1_rpc::SnapshotBounds::at(3, fixture.headers[4].hash());
+        let hashes = n42_node::cp1_rpc::SnapshotHashes::default();
+        hashes.fill_from(&provider, &bounds).unwrap();
+        for number in 1..=3u64 {
+            assert_eq!(
+                hashes.number(&fixture.headers[number as usize].hash()),
+                Some(number)
+            );
+        }
+        assert_eq!(hashes.number(&fixture.headers[4].hash()), None);
         let contract = Address::repeat_byte(0xc1);
         let account = provider
             .tx_ref()
