@@ -9407,6 +9407,34 @@ mod tests {
         assert_eq!(engine.current_view(), view);
     }
 
+    /// The guard is Profile 1's: a native engine (no view-cert pull) below
+    /// its journalled Timeout still signs Timeout(V) when its timer expires,
+    /// so a whole-set restart below the journal can still form a TC.
+    #[test]
+    fn native_timer_below_a_journalled_timeout_still_signs() {
+        let (_, sks, vs, _rx0) = am33_engine(4, 0, (6000, 30_000), 0, 1, false);
+        let (output_tx, mut rx) = mpsc::channel(64);
+        let (view, signed) = (3, 5);
+        let mut engine = ConsensusEngine::with_recovered_state(
+            0,
+            sks[0].clone(),
+            EpochManager::new(vs),
+            6000,
+            30_000,
+            output_tx,
+            view,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            0,
+        );
+        engine.set_vote_rules(crate::VoteRules::TODAY);
+        engine.set_timeout_floor(signed);
+        engine.on_timeout().expect("timer expiry");
+        assert_eq!(am33_timeouts_sent(&mut rx, view), 1, "Timeout(V) signed");
+        assert_eq!(engine.consecutive_timeouts(), 1);
+    }
+
     /// AM42 item 1, order (a)-(c): the timer restarts at base, the standing
     /// proposal whose block finished importing during catch-up is voted, and
     /// no Timeout follows because a vote was cast.

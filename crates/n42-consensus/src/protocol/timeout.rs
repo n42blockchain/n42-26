@@ -196,11 +196,14 @@ impl ConsensusEngine {
             return Ok(());
         }
 
-        // Never a Timeout below one already signed (a restart from a stale
-        // snapshot below its journalled Timeout): the timer is re-armed, but
-        // nothing is signed and `c` stays. The phase marks the view as left
-        // (no proposal from it), and the log line is written once.
-        if self.round_state.last_timeout_view() > view {
+        // Profile 1: never a Timeout below one already signed (a restart
+        // from a stale snapshot below its journalled Timeout): the timer is
+        // re-armed, but nothing is signed and `c` stays. The phase marks the
+        // view as left (no proposal from it), and the log line is written
+        // once. The view-cert R3(a) pull moves the node on. Other lines have
+        // no such pull and keep re-signing, so a whole-set restart below the
+        // journal still forms a TC there.
+        if self.vote_rules.profile1 && self.round_state.last_timeout_view() > view {
             if self.round_state.phase() != Phase::TimedOut {
                 tracing::debug!(target: "n42::cl::timeout", view, timeout_view = self.round_state.last_timeout_view(), "view timed out below the journalled Timeout; nothing signed");
                 self.round_state.mark_timed_out();

@@ -331,3 +331,20 @@ Tests (each fails on the code before the change):
 Results: the four crates, 51 targets: 1659 passed, 0 failed, 30 ignored. Libs:
 chainspec 41, consensus 418, consensus-service 543 (7 ignored), node 369
 (12 ignored). clippy is clean.
+
+## 10. Re-review of 4a8a987b: the timer guard is Profile 1 only
+
+The `on_timeout` guard from section 9 applied on every chain. Native and gov5
+lines have no view-cert R3 pull. After a whole-set restart below the journal,
+nobody there would sign Timeout(V), no TC would form, and the chain would stall
+for good. The guard is now gated on `vote_rules.profile1`, the same condition
+as the AM42 and R3 paths. Native lines keep re-signing as before, and with the
+monotonic vote log (section 8) their watermark still does not drop.
+
+Test: `state_machine::tests::native_timer_below_a_journalled_timeout_still_signs`
+covers a native engine at view 3 with journal 5. Its timer expiry signs one
+Timeout(3) and counts c = 1. It fails without the gate.
+
+Results: n42-consensus and n42-consensus-service together, 17 targets: 1098
+passed, 0 failed. clippy is clean. The re-review nits N1 and N2 are left as
+follow-ups.
