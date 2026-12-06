@@ -8,9 +8,9 @@ unconditionally (CI included):
 |---|---|---|---|
 | `p256-length-v2/` | gov5 (`README.md` there gives the method) | `profile1_precompile_suites.rs` `profile1_p256_shared_length_vectors` | `p256_length_vectors.json` 4c45de7d6084ab029218cb77c381649222d8479e4e7e46c64ba39de26d0c3568 |
 | `p1-precompile-derived-v1/` | gov5 test/p1-precompile-vectors babac48f, verified on gov5 main 9608e6c1 (`README.md` there) | `profile1_precompile_suites.rs` `profile1_precompile_derived_vectors` | `derived_vectors.json` 300a3e0f68b63399bfe9f441f6631345a60021b7641b16cd86051e37272653da |
-| `p1-7702-oog-v1/` | n42-rs `crates/n42/engine-types/src/p1_shared_vectors.rs` (format `n42-p1-7702-oog/1`; description, keys and rules inside the file) | `profile1_7702_oog.rs` | `p1_7702_oog_vector.json` aa179221b8057dd0887ac09655accc1c8dd6ea37113a9d40c97aa3162596bc29 |
+| `p1-7702-oog-v2/` | n42-rs `crates/n42/engine-types/src/p1_shared_vectors.rs` (format `n42-p1-7702-oog/2`: the v1 fields unchanged, plus a per-case `block` object with `receiptsRoot` and header `gasUsed`; matched by n42-rs and gov5; description, keys and rules inside the file) | `profile1_7702_oog.rs` | `p1_7702_oog_vector.json` ddd46cf5fd546feb5ddc5afa2d9ce7911fa8daa82b61bb39aa224434174a0f3c |
 
-The coordinator received the files under `/data/n42-build/audit-notes/devnet/{p256-length-v2,p1-precompile-derived-v1,p1-7702-oog-v1}/`
+The coordinator received the files under `/data/n42-build/audit-notes/devnet/{p256-length-v2,p1-precompile-derived-v1,p1-7702-oog-v2}/`
 and verified the digests.
 
 ## Upstream precompile vectors (not committed)

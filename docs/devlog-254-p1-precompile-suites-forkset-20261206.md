@@ -27,7 +27,7 @@ Report: `/data/n42-build/audit-notes/devnet/precompile-suites-p1-n42-26.md`.
     (`N42_PRECOMPILE_VECTORS`, `N42_PRECOMPILE_VECTORS_EXTRA`). Each run directory has a MANIFEST.tsv with url + sha256,
     and the committed README lists every revision and digest.
   - The partner clients' shared vectors are committed under `crates/n42-node/testdata/profile1/shared-vectors` and run
-    in CI: gov5 P256 length v2, gov5 derived v1, and n42-rs p1-7702-oog-v1.
+    in CI: gov5 P256 length v2, gov5 derived v1, and n42-rs p1-7702-oog-v2.
 - **MODEXP gas oracle.** The test prices every MODEXP input itself (EIP-7883 with EIP-7823 bounds). The oracle must
   reproduce the Osaka gas of `modexp_eip7883.json` and EEST `eip7883/vectors.json` (91 values). `modexp.json`,
   `modexp_eip2565.json` and `eip7883/legacy.json` then take the oracle price.
@@ -69,7 +69,7 @@ Report: `/data/n42-build/audit-notes/devnet/precompile-suites-p1-n42-26.md`.
 
 - [x] Primary 60 files: 2843/2843 (on the mx7702 genesis, chain 4350).
 - [x] gov5 derived v1: 39/39. P256 length v2: 11/11. Edge cases: 34/34. Appendix: 1376/1376.
-- [x] p1-7702-oog-v1: all fields; the 22,815 block is refused by import.
+- [x] p1-7702-oog-v2: all fields (including the block receiptsRoot and gasUsed); the 22,815 block is refused by import.
 - [x] Hardfork set and refusal tests.
 - [x] clippy -D warnings on n42-chainspec and n42-node; per-target tests pass with the env vars unset.
 

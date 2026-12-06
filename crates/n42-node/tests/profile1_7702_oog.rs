@@ -1,6 +1,6 @@
-//! n42-rs's shared EIP-7702 runtime-out-of-gas vector (`p1-7702-oog-v1`,
-//! format `n42-p1-7702-oog/1`), committed under
-//! `testdata/profile1/shared-vectors/p1-7702-oog-v1` and checked against its
+//! n42-rs's shared EIP-7702 runtime-out-of-gas vector (`p1-7702-oog-v2`,
+//! format `n42-p1-7702-oog/2`), committed under
+//! `testdata/profile1/shared-vectors/p1-7702-oog-v2` and checked against its
 //! SHA-256.
 //!
 //! The vector's rules: Profile 1 on chain 94, every fork through Amsterdam
@@ -37,11 +37,11 @@ use serde_json::Value;
 use sha2::Digest;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-const SHA256: &str = "aa179221b8057dd0887ac09655accc1c8dd6ea37113a9d40c97aa3162596bc29";
+const SHA256: &str = "ddd46cf5fd546feb5ddc5afa2d9ce7911fa8daa82b61bb39aa224434174a0f3c";
 
 fn vector() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/profile1/shared-vectors/p1-7702-oog-v1/p1_7702_oog_vector.json");
+        .join("testdata/profile1/shared-vectors/p1-7702-oog-v2/p1_7702_oog_vector.json");
     let raw = std::fs::read(&path).expect("7702 OOG vector");
     assert_eq!(
         hex::encode(sha2::Sha256::digest(&raw)),
@@ -49,7 +49,7 @@ fn vector() -> Value {
         "vector changed"
     );
     let vector: Value = serde_json::from_slice(&raw).expect("json");
-    assert_eq!(vector["format"], "n42-p1-7702-oog/1");
+    assert_eq!(vector["format"], "n42-p1-7702-oog/2");
     vector
 }
 
@@ -203,6 +203,63 @@ fn run(
     ))
 }
 
+/// The block fields of `raw` as the only transaction of block `env`: the
+/// header gas used and the receipts root (Profile 1, B7: gov5's native
+/// receipts root), from the executor's `finish()`.
+fn block_fields(vector: &Value, spec: &Arc<ChainSpec>, raw: &Value) -> (u64, B256) {
+    let evm_config = N42EvmConfig::new(spec.clone());
+    let block = block(vector, decode(raw));
+    let env = evm_config.evm_env(block.header()).expect("env");
+    let evm = evm_config
+        .block_executor_factory()
+        .evm_with_database(pre_state(vector), env);
+    let ctx = evm_config
+        .context_for_block(block.sealed_block())
+        .expect("ctx");
+    let mut executor = evm_config
+        .block_executor_factory()
+        .create_executor(evm, ctx);
+    let tx = block
+        .transactions_recovered()
+        .next()
+        .expect("one transaction");
+    executor.execute_transaction(tx).expect("executes");
+    let output = executor.finish().expect("finish");
+    (
+        output.result.gas_used,
+        n42_consensus::gov5_native_receipts_root(&output.result.receipts),
+    )
+}
+
+/// The `block` object of a case: header gasUsed and receiptsRoot.
+fn compare_block(
+    label: &str,
+    vector: &Value,
+    spec: &Arc<ChainSpec>,
+    case: &Value,
+    lines: &mut Vec<String>,
+) {
+    let (gas_used, receipts_root) = block_fields(vector, spec, &case["raw"]);
+    let want = &case["block"];
+    for (name, want, got) in [
+        (
+            "block gasUsed",
+            want["gasUsed"].to_string(),
+            gas_used.to_string(),
+        ),
+        (
+            "block receiptsRoot",
+            want["receiptsRoot"].as_str().unwrap().to_owned(),
+            receipts_root.to_string(),
+        ),
+    ] {
+        let verdict = if want == got { "PASS" } else { "FAIL" };
+        lines.push(format!(
+            "{verdict} {label} {name}: expected {want}, got {got}"
+        ));
+    }
+}
+
 /// One line per field: PASS or FAIL.
 fn compare(
     label: &str,
@@ -265,6 +322,7 @@ fn profile1_7702_runtime_oog_vector() {
     );
     let got = run(&vector, &spec, &expected["raw"]).expect("the tx at intrinsic gas executes");
     compare("tx(22816)", expected, &got, &mut lines);
+    compare_block("tx(22816)", &vector, &spec, expected, &mut lines);
 
     // The contrast tx.
     let contrast = &vector["contrast"];
@@ -274,6 +332,7 @@ fn profile1_7702_runtime_oog_vector() {
     );
     let got = run(&vector, &spec, &contrast["raw"]).expect("the contrast tx executes");
     compare("contrast(500000)", contrast, &got, &mut lines);
+    compare_block("contrast(500000)", &vector, &spec, contrast, &mut lines);
 
     // One under the intrinsic gas: the executor refuses it ...
     let under = &vector["oneUnderIntrinsic"];
