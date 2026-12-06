@@ -3273,6 +3273,13 @@ fn main() {
                 }
                 ctx.modules.merge_configured(rpc_server.into_rpc())?;
                 info!(target: "n42::cli", "N42 RPC namespace registered");
+                // `eth_getTransactionCount(.., "pending")` from the latest
+                // state plus the sender's own pooled transactions, never the
+                // locally built pending block (which counts the nonce bumps
+                // of pooled authorizations); P1_INCLUDABILITY section 5.1.
+                ctx.modules.replace_configured(n42_node::p1_admission::pending_nonce_module(
+                    ctx.registry.eth_api().clone(),
+                ))?;
                 cp1_hashes.fill_from(ctx.provider(), &cp1_snapshot)?;
                 committed_tip.install(
                     ctx.provider().clone(),
