@@ -525,6 +525,11 @@ pub fn refusal(spec: SpecId, version: &Version) -> Option<&'static str> {
 /// precompile: every precompile of Prague and Osaka (0x01-0x11, P256VERIFY at
 /// 0x100) is in that range, the randomness precompile (0x0302) sits above it,
 /// and a transfer to any of them is left to evm2.
+///
+/// On a Profile-1 chain 0x0302 is an ordinary account (no randomness
+/// precompile, see `N42EvmFactory::without_randomness_precompile`); a
+/// transfer to it still falls back here, which changes nothing but speed:
+/// evm2 then executes it with the chain's own precompile set.
 fn in_precompile_range(address: &Address) -> bool {
     (address.0[..18].iter().all(|b| *b == 0) && address.0[18] <= 1)
         || *address == crate::evm_factory::RANDOMNESS_PRECOMPILE_ADDR
