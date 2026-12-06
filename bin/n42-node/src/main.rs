@@ -3069,6 +3069,18 @@ fn main() {
         let committed_head = (!observer_mode)
             .then(n42_consensus_service::committed_head::CommittedHeadHandle::default);
         let committed_tip = n42_node::committed_rpc::CommittedTip::new(committed_head.clone());
+        // reth starts its IPC server without the node's RPC middleware, so
+        // over IPC `latest`, `eth_getLogs` and filter polls would follow
+        // reth's head, which can be a certified but uncommitted block. A
+        // Profile-1 validator delivers logs of committed blocks only and
+        // serves JSON-RPC over HTTP and WebSocket only.
+        if committed_head.is_some() && profile1.is_some() && !builder.config().rpc.ipcdisable {
+            builder.config_mut().rpc.ipcdisable = true;
+            warn!(
+                target: "n42::cli",
+                "Profile 1: the IPC endpoint bypasses the committed-head RPC layer; IPC disabled"
+            );
+        }
         if let Some((pivot, _)) = cp1_start {
             committed_tip.set_snapshot_pivot(pivot);
         }

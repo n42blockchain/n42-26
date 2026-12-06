@@ -23,7 +23,7 @@ pub mod witness;
 
 pub use evm_config::{
     N42EvmConfig, PayloadSenderCounts, eip8282_builder_requests_active,
-    profile1_amsterdam_execution_at,
+    profile1_amsterdam_execution_at, randomness_precompile_active,
 };
 pub use evm_factory::N42EvmFactory;
 pub use sender_warmup::{SenderRecoveryCache, SenderWarmup, WarmStats};
