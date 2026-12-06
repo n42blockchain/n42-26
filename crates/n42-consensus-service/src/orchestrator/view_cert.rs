@@ -1,5 +1,5 @@
 //! TC gap, node side: `/rpc/view_cert/1/ssz_snappy` (cross-client rule,
-//! draft 5; `n42_network::view_cert` holds the wire, the server's choice,
+//! draft 6; `n42_network::view_cert` holds the wire, the server's choice,
 //! the client's schedule and limiters).
 //!
 //! Server (R2): a request for view `v` from any connected peer is answered
@@ -8,9 +8,10 @@
 //! entry certificate; never a JC), ranked by `enter(cert)` with the QC
 //! winning a tie, when it enters above `v`; RESOURCE_UNAVAILABLE otherwise.
 //! The body is unsigned, so the E < S silence of view reports does not
-//! apply. The network layer limits replies to one per peer and second and
-//! to `G = 2 * (n - 1) + 8` per second in total; this node keeps `n`, the
-//! validator count of its current view's set, up to date there.
+//! apply. The network layer limits replies to one per peer and second, and
+//! replies to peers not mapped to a member to `G = 2 * (n - 1) + 8` per
+//! second in total (draft 6: members are never held to G); this node keeps
+//! `n`, the validator count of its current view's set, up to date there.
 //!
 //! Client (R3): "ask" means every connected mapped member plus at most n
 //! connected peers not mapped to a member yet, rotating through them across

@@ -287,7 +287,7 @@ With the check disabled, the test fails: kind 1 jumps to view 26.
 On Profile 1, `set_fixed_membership(true)` resolves every epoch to the
 genesis set, so this path does not fire there.
 
-## 10. Fix: the member set after a restart (mxv1 case B), rule draft 5
+## 10. Fix: the member set after a restart (mxv1 case B), rule draft 6
 
 **What happened.** In the live mxv1 round, m3 restarted from its journal.
 Its view_cert asks went to nobody: `asked=0` at start and again at 1, 3, 7
@@ -319,21 +319,29 @@ before a consensus message:
 this PR (commit eecdbc0) asked and served the operator's static trusted
 peers (`N42_TRUSTED_PEERS` and the dialed validator addresses). rs's rule
 amendment, draft 5, replaced that with the rule below, so the trusted
-list, its handle method and its trait method were removed again.
+list, its handle method and its trait method were removed again (commit
+add1873). Draft 6 then changed only the global limit (see below).
 
-**The rule: draft 5 (rs).** File `tc-gap-rule-draft.md`, sha256
-`a3b2ead6f9a09df524360b78ae6b808293b5a55c70eaf4d16c5b3ccc94d443ca`.
+**The rule: draft 6 (rs).** File `tc-gap-rule-draft.md`, sha256
+`e6e5cf88f181652ca4c3691475954b9b5ba8e1ab0a7153c5747448894cde205a`
+(draft 5 was `a3b2ead6f9a09df524360b78ae6b808293b5a55c70eaf4d16c5b3ccc94d443ca`).
 
 - R2 (server):
   - It answers any connected peer. It never refuses one only because it
     has seen no consensus message from it, or cannot map it to a member.
   - Per-peer limit: one reply per second, keyed by the libp2p peer id.
-  - Global limit: G = 2 (n − 1) + 8 replies per second across all peers.
-    n is the validator count of the set of the server's current view, so
-    G is 14 at n = 4 and 20 at n = 7.
-  - The per-peer map is bounded with at least G entries. Entries older
-    than 1 s may be evicted, and a full map never refuses what the two
-    limits would admit.
+  - Global limit: G = 2 (n − 1) + 8 replies per second in total to peers
+    not mapped to a member. n is the validator count of the set of the
+    server's current view, so G is 14 at n = 4 and 20 at n = 7. Draft 6:
+    G counts and applies only to unmapped peers; a mapped member is held
+    to the per-peer limit alone. Under draft 5, G was shared, so about G
+    stranger peer ids asking once a second could use it up and starve the
+    members. Residual (in the rule): right after the server's own cold
+    start, before a member is mapped, that member competes for G until
+    its first signed message.
+  - The per-peer map is bounded with at least G + n entries (draft 6:
+    member replies are recorded too). Entries older than 1 s may be
+    evicted, and a full map never refuses what the two limits would admit.
   - Every refusal is logged at debug or above.
 - R3 (client): "ask" means every mapped connected member, plus at most n
   connected unmapped peers per ask step, rotating through them across
@@ -349,10 +357,20 @@ list, its handle method and its trait method were removed again.
 - `n42_network::view_cert::view_cert_global_limit(n)` is the one place
   that fixes G.
 - `ViewCertServeGate` replaces the members-only gate and the serve queue.
-  - It checks the global window (`GlobalReplyLimiter`, a 1 s deque) before
-    the per-peer limiter. Every peer takes the bounded stranger path of
+  - The service passes `mapped` = `is_known_validator_peer(peer)` at the
+    moment of the request (a configured binding or an authenticated
+    consensus message).
+  - An unmapped peer is checked against the global window
+    (`GlobalReplyLimiter`, a 1 s deque) before the per-peer limiter, and
+    charged to it when admitted. It takes the bounded stranger path of
     `ServeLimiter`: 4,096 entries, stale ones evicted first, and the
     oldest evicted rather than refusing.
+  - A mapped member skips the global check, is not charged to it, and
+    takes the member path of the per-peer limiter (at most one entry per
+    member).
+  - The map bound: a const assertion requires `ServeLimiter::MAX_STRANGERS`
+    (4,096) ≥ G + n at `VIEW_CERT_MAX_SIZED_COMMITTEE` = 1024 (3,078), and
+    a test checks it for every n from 1 to 1024.
   - A refused request is charged to neither limit.
   - Refusals are counted in `n42_view_cert_requests_dropped_total{reason}`,
     with reason `not_serving`, `global_limit`, `rate_limited` or
@@ -401,6 +419,12 @@ list, its handle method and its trait method were removed again.
   - the window moves on.
 - `r2_gate_map_bound_never_refuses_what_the_limits_admit`: 8,192 distinct
   peers under G are all admitted.
+- `r2_draft6_members_are_never_starved_by_the_global_limit`:
+  - 14 unmapped peers saturate G at n = 4 and the 15th is still refused;
+  - a mapped member is then served anyway;
+  - unmapped replies are charged to G and member replies are not;
+  - the member's per-peer limit still holds.
+- `r2_draft6_limiter_map_holds_g_plus_n`: the map bound for n up to 1024.
 - `r2_global_limit_is_2_n_minus_1_plus_8_per_second` and
   `r3a_unmapped_peers_are_asked_at_most_n_per_start_view` (unit).
 - With the fix removed, both reproduction tests fail:

@@ -1452,7 +1452,7 @@ pub struct NetworkService {
     /// TC gap: inbound view-cert requests handed to the node layer, by
     /// local id. Members only (strangers are never queued), behind the
     /// one-reply-per-member-and-second limiter.
-    /// TC gap R2: the per-peer and global reply limits (rule draft 5).
+    /// TC gap R2: the per-peer and global reply limits (rule draft 6).
     view_cert_gate: crate::view_cert::ViewCertServeGate<
         libp2p::request_response::ResponseChannel<ViewCertResponse>,
     >,
@@ -5301,11 +5301,12 @@ impl NetworkService {
                 ..
             } => {
                 // Served on the swarms that serve view reports (Profile-1
-                // participants) to ANY connected peer (rule draft 5): never
+                // participants) to ANY connected peer (rule draft 6): never
                 // refused only because the peer is not mapped to a member
                 // yet. Two limits: one reply per peer and second (bounded
-                // map, oldest evicted), and the global limit G across all
-                // peers. A refusal closes the stream without a reply.
+                // map, oldest evicted), and the global limit G, which counts
+                // and applies to unmapped peers only. A refusal closes the
+                // stream without a reply.
                 if !self.view_report_serving {
                     self.note_view_cert_refusal(peer, "not_serving");
                     return;
@@ -5313,17 +5314,22 @@ impl NetworkService {
                 let committee = self
                     .view_cert_committee
                     .load(std::sync::atomic::Ordering::Relaxed);
-                let request_id =
-                    match self
-                        .view_cert_gate
-                        .offer(peer, channel, Instant::now(), committee)
-                    {
-                        Ok(request_id) => request_id,
-                        Err((reason, _channel)) => {
-                            self.note_view_cert_refusal(peer, reason);
-                            return;
-                        }
-                    };
+                // Draft 6: a peer mapped to a member at this moment skips
+                // the global limit (the per-peer limit still applies).
+                let mapped = self.is_known_validator_peer(&peer);
+                let request_id = match self.view_cert_gate.offer(
+                    peer,
+                    mapped,
+                    channel,
+                    Instant::now(),
+                    committee,
+                ) {
+                    Ok(request_id) => request_id,
+                    Err((reason, _channel)) => {
+                        self.note_view_cert_refusal(peer, reason);
+                        return;
+                    }
+                };
                 self.emit_event(NetworkEvent::ViewCertRequest {
                     peer,
                     request_id,

@@ -63,11 +63,11 @@ pub const VIEW_CERT_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// R2: a server answers a member at most once per this long (the
 /// view_report limit).
 pub const VIEW_CERT_SERVE_INTERVAL: Duration = Duration::from_secs(1);
-/// R2 global limit (rule draft 5): `G = 2 * (n - 1) + 8` replies per second
-/// across all peers, where `n` is the validator count of the set of the
+/// R2 global limit (rule draft 6): `G = 2 * (n - 1) + 8` replies per second
+/// in total to peers not mapped to a member, where `n` is the validator count of the set of the
 /// server's current view (14 at n = 4, 20 at n = 7). The one place that
 /// fixes the numbers.
-pub fn view_cert_global_limit(n: usize) -> usize {
+pub const fn view_cert_global_limit(n: usize) -> usize {
     const PER_OTHER_MEMBER: usize = 2;
     const MARGIN: usize = 8;
     PER_OTHER_MEMBER * n.saturating_sub(1) + MARGIN
@@ -109,13 +109,29 @@ impl GlobalReplyLimiter {
     }
 }
 
-/// R2 server gate (rule draft 5): any connected peer is served, under two
-/// limits: one reply per transport peer and [`VIEW_CERT_SERVE_INTERVAL`]
-/// (a bounded map of [`crate::view_report::ServeLimiter::MAX_STRANGERS`]
-/// entries, at least G; entries older than the interval are evicted first,
-/// so a full map never refuses what the limits would admit), and
-/// [`view_cert_global_limit`] replies per interval across all peers. A
-/// refused request is charged to neither limit.
+/// R2 (draft 6): the largest committee the per-peer limiter map is sized
+/// for. The map must hold at least G + n entries (unmapped peers charged to
+/// G, plus the members, whose replies are recorded too); the const check
+/// below holds it for every n up to this bound (the deployment target is
+/// 100-500 validators).
+pub const VIEW_CERT_MAX_SIZED_COMMITTEE: usize = 1024;
+
+const _: () = assert!(
+    crate::view_report::ServeLimiter::MAX_STRANGERS
+        >= view_cert_global_limit(VIEW_CERT_MAX_SIZED_COMMITTEE) + VIEW_CERT_MAX_SIZED_COMMITTEE,
+    "view_cert limiter map smaller than G + n"
+);
+
+/// R2 server gate (rule draft 6): any connected peer is served, under two
+/// limits. Every peer gets one reply per transport peer and
+/// [`VIEW_CERT_SERVE_INTERVAL`] (unmapped peers in a bounded map of
+/// [`crate::view_report::ServeLimiter::MAX_STRANGERS`] entries, at least G;
+/// entries older than the interval are evicted first, so a full map never
+/// refuses what the limits would admit; mapped members are tracked
+/// besides it, so the whole map holds at least G + n). Only peers not mapped to a member
+/// are also held to [`view_cert_global_limit`] replies per interval, and
+/// only their replies count toward it: unmapped peers cannot starve
+/// members. A refused request is charged to neither limit.
 #[derive(Debug)]
 pub struct ViewCertServeGate<C> {
     queue: crate::view_report::ServeQueue<C>,
@@ -137,24 +153,28 @@ impl<C> Default for ViewCertServeGate<C> {
 
 impl<C> ViewCertServeGate<C> {
     /// Admits `peer`'s request at `now` when the validator count of the
-    /// current view's set is `committee`; the id hands it to the node
+    /// current view's set is `committee`; `mapped` says whether the peer is
+    /// mapped to a member at this moment. The id hands it to the node
     /// layer. Refused: the reason (for the log and the dropped counter) and
     /// the channel back, to be dropped without a reply.
     pub fn offer(
         &mut self,
         peer: PeerId,
+        mapped: bool,
         channel: C,
         now: Instant,
         committee: usize,
     ) -> Result<u64, (&'static str, C)> {
-        if !self.global.has_room(now, view_cert_global_limit(committee)) {
+        // Draft 6: the global limit applies to, and counts, unmapped peers
+        // only; a member is limited by the per-peer limit alone.
+        if !mapped && !self.global.has_room(now, view_cert_global_limit(committee)) {
             return Err(("global_limit", channel));
         }
-        // Every peer takes the bounded stranger path: whether it is mapped
-        // to a member makes no difference (draft 5).
-        match self.queue.offer(peer, false, channel, now) {
+        match self.queue.offer(peer, mapped, channel, now) {
             Ok(id) => {
-                self.global.record(now);
+                if !mapped {
+                    self.global.record(now);
+                }
                 Ok(id)
             }
             Err((ServeRefusal::RateLimited, channel)) => Err(("rate_limited", channel)),
@@ -170,6 +190,11 @@ impl<C> ViewCertServeGate<C> {
     /// Requests admitted and not yet answered.
     pub fn pending(&self) -> usize {
         self.queue.pending()
+    }
+
+    /// Unmapped replies charged to the global limit in the last interval.
+    pub fn global_in_window(&self) -> usize {
+        self.global.in_window()
     }
 }
 
@@ -1201,25 +1226,29 @@ mod tests {
         let peers: Vec<PeerId> = (0..16).map(|_| PeerId::random()).collect();
         for (i, peer) in peers.iter().take(14).enumerate() {
             assert!(
-                gate.offer(*peer, (), t0 + ms(i as u64), 4).is_ok(),
+                gate.offer(*peer, false, (), t0 + ms(i as u64), 4).is_ok(),
                 "peer {i}"
             );
         }
         assert_eq!(
-            gate.offer(peers[14], (), t0 + ms(100), 4).unwrap_err().0,
+            gate.offer(peers[14], false, (), t0 + ms(100), 4)
+                .unwrap_err()
+                .0,
             "global_limit"
         );
         // The per-peer limit is unchanged: an admitted peer waits 1 s.
         assert_eq!(
-            gate.offer(peers[0], (), t0 + ms(999), 7).unwrap_err().0,
+            gate.offer(peers[0], false, (), t0 + ms(999), 7)
+                .unwrap_err()
+                .0,
             "rate_limited"
         );
         // A larger set raises G (20 at n = 7): the refused peer now fits,
         // since a refusal charged nothing.
-        assert!(gate.offer(peers[14], (), t0 + ms(200), 7).is_ok());
+        assert!(gate.offer(peers[14], false, (), t0 + ms(200), 7).is_ok());
         // More than a second past the first fourteen, the window has moved.
-        assert!(gate.offer(peers[0], (), t0 + ms(1_300), 4).is_ok());
-        assert!(gate.offer(peers[15], (), t0 + ms(1_301), 4).is_ok());
+        assert!(gate.offer(peers[0], false, (), t0 + ms(1_300), 4).is_ok());
+        assert!(gate.offer(peers[15], false, (), t0 + ms(1_301), 4).is_ok());
     }
 
     #[test]
@@ -1234,10 +1263,69 @@ mod tests {
             if i % 10 == 0 {
                 now += ms(1_100);
             }
-            let id = gate.offer(PeerId::random(), i, now, 4).expect("admitted");
+            let id = gate
+                .offer(PeerId::random(), false, i, now, 4)
+                .expect("admitted");
             // Answered at once, as the node layer does.
             assert_eq!(gate.take(id), Some(i));
         }
         assert_eq!(gate.pending(), 0);
+    }
+
+    #[test]
+    fn r2_draft6_members_are_never_starved_by_the_global_limit() {
+        let t0 = Instant::now();
+        let mut gate = ViewCertServeGate::<()>::default();
+        // G = 14 unmapped peers saturate the global limit at n = 4.
+        for i in 0..14u64 {
+            assert!(
+                gate.offer(PeerId::random(), false, (), t0 + ms(i), 4)
+                    .is_ok()
+            );
+        }
+        assert_eq!(gate.global_in_window(), 14, "unmapped replies are charged");
+        // The fifteenth unmapped peer is still refused.
+        assert_eq!(
+            gate.offer(PeerId::random(), false, (), t0 + ms(20), 4)
+                .unwrap_err()
+                .0,
+            "global_limit"
+        );
+        // A mapped member is served anyway and not charged.
+        let member = PeerId::random();
+        assert!(gate.offer(member, true, (), t0 + ms(30), 4).is_ok());
+        assert_eq!(
+            gate.global_in_window(),
+            14,
+            "member replies are not charged"
+        );
+        // The per-peer limit still holds for the member.
+        assert_eq!(
+            gate.offer(member, true, (), t0 + ms(500), 4).unwrap_err().0,
+            "rate_limited"
+        );
+        assert!(gate.offer(member, true, (), t0 + ms(1_030), 4).is_ok());
+        // Members never consume room: with three more members served, an
+        // unmapped peer is admitted as soon as the first unmapped reply ages out.
+        for _ in 0..3 {
+            assert!(
+                gate.offer(PeerId::random(), true, (), t0 + ms(40), 4)
+                    .is_ok()
+            );
+        }
+        assert!(
+            gate.offer(PeerId::random(), false, (), t0 + ms(1_000), 4)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn r2_draft6_limiter_map_holds_g_plus_n() {
+        for n in 1..=VIEW_CERT_MAX_SIZED_COMMITTEE {
+            assert!(
+                crate::view_report::ServeLimiter::MAX_STRANGERS >= view_cert_global_limit(n) + n,
+                "n = {n}"
+            );
+        }
     }
 }
