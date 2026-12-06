@@ -117,9 +117,22 @@ where
 
     async fn build_eth_api(self, ctx: EthApiCtx<'_, N>) -> eyre::Result<Self::EthApi> {
         let chain_spec = ctx.components.provider().chain_spec();
+        let deferred = deferred_logs_bloom(chain_spec.genesis());
         Ok(ctx
             .eth_api_builder()
             .map_converter(|_| RpcConverter::new(n42_receipt_converter(chain_spec)))
+            .deferred_logs_bloom(deferred)
             .build())
     }
+}
+
+/// Whether the logs bloom of block N is the one in header N+1 on the chain of
+/// `genesis`: on a Profile-1 chain header N carries block N-1's execution
+/// result (A10/AM25), its `logsBloom` included. reth's log filters
+/// (`eth_getLogs`, filters, `logs` subscriptions) then gate block N by header
+/// N+1's bloom, and read N's receipts without a gate when N+1 is not N's
+/// canonical child (the tip). The stored header is unchanged. Other chains
+/// keep reth's own gate.
+pub fn deferred_logs_bloom(genesis: &alloy_genesis::Genesis) -> bool {
+    n42_chainspec::profile1::genesis_declares_profile(genesis)
 }
