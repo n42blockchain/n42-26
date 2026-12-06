@@ -139,8 +139,8 @@ child of N, including a reorged sibling, carries N's bloom.
     up to 40 blocks, a single block, the last 0-5 blocks up to the head, the
     whole chain [0,300], or a random `blockHash`. Every result equals a
     no-bloom scan of the receipts (`eth_getBlockReceipts`). Size: 301 blocks
-    (223 with logs, 463 logs), 6429 logs expected and found. The ungated
-    module gets 380 of the 800 queries wrong, which shows the check detects
+    (222 with logs, 461 logs), 6386 logs expected and found. The ungated
+    module gets 376 of the 800 queries wrong, which shows the check detects
     the bug.
   - The switch is on for the Profile-1 genesis and off for a plain genesis.
 - Native chains: the flag is off (`deferred_logs_bloom` false for a genesis
@@ -157,10 +157,92 @@ DEVLOG line of devlog-186 move to 22 patches. The series applied to a clean
 `b9abbcc` checkout gives the adapted tree (`3097ec27`), and
 `check-reth-source.sh` passes on both.
 
+## Committed-only log delivery (coordinator ruling, same PR)
+
+Ruling: on Profile 1, `eth_subscribe("logs")`, `eth_newFilter` +
+`eth_getFilterChanges` and `eth_getLogs` at `latest` deliver only committed
+blocks, ascending, exactly once, never `removed: true`. Background: n42-rs's
+execution head can run one certified-but-uncommitted block ahead.
+
+### Can reth's canonical head be uncommitted on n42-26? Yes.
+
+Forkchoice updates (n42-consensus-service):
+
+| Site | Head it sets | Committed? |
+|------|--------------|------------|
+| `orchestrator/execution_bridge.rs:548-600` (leader build, `fork_choice_updated_with_attrs`) | the LockedQC block it builds on (`head_block_hash: parent`, :555) | no: certified only |
+| `orchestrator/execution_bridge.rs:729-739` `announce_own_head` (from `mod.rs:3608`, build-ahead) | the leader's own sealed block | no |
+| `orchestrator/execution_bridge.rs:1777-1780` `handle_valid_import` (follower import via `import_and_notify`, the follower votes before import) | the imported proposal | no |
+| `orchestrator/execution_bridge.rs:1989-1992` (retry of a Syncing import) | the retried block | no |
+| `orchestrator/consensus_loop.rs:1258-1263` `finalize_committed_block` (sync or async finalize FCU) | `finalize_head_for(committed)` (`mod.rs:3686`, `ahead.rs:110`): the newest own tip descending from the committed block | head may be an uncommitted own tip; finalized = committed |
+| `orchestrator/range_import.rs:782-786` (catch-up) | the last head-advancing CommitQC-proven block | yes |
+| `orchestrator/journal_replay.rs:344-348` (AM35 replay) | the committed block only | yes |
+| `observer.rs:1076-1078`, `:1203-1205`, `:1335-1337` | authenticated catch-up, finalized live block, gossip block with a commit QC (`:1258`, `:1324`) | yes |
+
+So reth's canonical-state stream on a validator carries uncommitted blocks
+and, when one is abandoned (PrepareQC without commit, timeout, a TC with a
+lower highQC, a committed sibling), a reorg whose reverted logs reth's
+`log_stream` sends with `removed: true`.
+
+### What serves the three methods
+
+- `eth_subscribe` `logs` (and `newHeads`): `CommittedTip::install`
+  (`n42-node/src/committed_rpc.rs:364`) replaces `eth_subscribe` on every
+  configured transport (HTTP, WS, IPC) with `pubsub_module` (:1251). With a
+  committed head (`Latest::Number`, :1281) the feed is `pipe_committed`
+  (:1329): from the head at subscription (:1336), each committed number once,
+  ascending (:1367), read with `eth_getLogs [n,n]` (:1238), so never
+  `removed: true`. reth's stream is used only in `Latest::PassThrough`
+  (:1284, :241).
+- `eth_newFilter` / `eth_getFilterChanges` / `eth_getFilterLogs`: kept by
+  `CommittedLatestLayer` (:1080-1116), polled up to the committed head N,
+  `next` advancing to N+1 (:1084), read with `eth_getLogs`.
+- `eth_getLogs` at `latest`/omitted: clamped to N (`clamp_range`, :667).
+- N is resolved only once reth holds it as canonical (:255), and every
+  forkchoice head descends from it, so blocks `<= N` read by number are the
+  committed ones.
+- `PassThrough` (reth's own stream and filters): only an observer (no
+  committed head, `bin/n42-node/src/main.rs` `committed_head` is `None`, whose
+  forkchoice only ever moves to committed blocks, table above) or a validator
+  whose start-up has neither a head nor a CommitQC (`orchestrator/mod.rs:4545`;
+  `main.rs` always passes at least the genesis hash).
+
+### Gap found and fixed: IPC
+
+reth's IPC server is built without the node's RPC middleware
+(reth `rpc-builder/src/lib.rs:1431-1440`, metrics layer only). Over IPC,
+`eth_getLogs` at `latest`, `eth_newFilter` and `eth_getFilterChanges` were
+reth's own: `latest` was reth's head, so they could return a certified but
+uncommitted block's logs, including one later abandoned (reth's polls never
+send `removed: true`). IPC subscriptions were already committed-fed. Fix:
+on a Profile-1 validator (committed head attached), `main.rs` sets
+`rpc.ipcdisable` and warns; JSON-RPC is HTTP and WebSocket only. Wrapping
+reth's IPC server in the middleware would change reth's
+`RethRpcMiddleware` bounds for a transport no Profile-1 tooling uses. Native
+validators have the same IPC bypass of `latest` (devlog-247); left as is,
+since this PR keeps native chains unchanged. The authenticated Engine port
+also answers `eth_getLogs` through reth's filter (JWT only, not public).
+
+### Tests (in `profile1_logs_bloom.rs`)
+
+With the committed head at 219, block 220 (a log of `ABANDONED`) becomes
+reth's canonical head and is announced on the canonical-state channel:
+- reth's own `logs` stream delivers it (`removed: false`); the committed
+  subscription delivers nothing; over HTTP through `CommittedLatestLayer`,
+  `eth_getFilterChanges` is `[]`, `eth_blockNumber` is 219 and `eth_getLogs`
+  at latest is `[]`.
+- A sibling (a log of `COMMITTED_LATER`) replaces it by a reorg notification:
+  reth's stream sends `removed: true` for the abandoned log; the committed
+  subscription and the filter still deliver nothing.
+- The sibling commits: the subscription delivers its log once, not removed;
+  `eth_getFilterChanges` returns it once, then `[]`; `eth_getLogs` at latest
+  returns only it; the abandoned log is never found.
+
 ## Status and next steps
 
 - [x] reth patch 22, lock, applier, docs
 - [x] reth unit tests, n42-node Profile-1 filter test with the differential check
+- [x] committed-only log delivery: analysis, IPC disabled on Profile-1 validators, tests
 - [ ] Devnet: repeat the analysis table on chain 4350 after deployment
   (expected 1/0/1 for address [K,K]/[K+1,K+1]/[K-1,K+1] on n42-26)
 - [ ] gov5 and n42-rs need the same rule on their own non-indexed paths

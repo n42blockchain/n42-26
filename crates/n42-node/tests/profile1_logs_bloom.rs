@@ -82,7 +82,11 @@ const COMMITTED: Address = Address::with_last_byte(0xa8);
 const COMMITTED_TIP: Address = Address::with_last_byte(0xa9);
 /// The sibling of the reorged block emits from here instead.
 const SIBLING: Address = Address::with_last_byte(0xaa);
-const SPECIAL: [Address; 10] = [
+/// Logs in a block that is canonical but never committed (replaced by a
+/// sibling), and in the sibling that is committed instead.
+const ABANDONED: Address = Address::with_last_byte(0xab);
+const COMMITTED_LATER: Address = Address::with_last_byte(0xac);
+const SPECIAL: [Address; 12] = [
     SOLO,
     BEFORE_SOLO,
     AT_HEAD,
@@ -93,6 +97,8 @@ const SPECIAL: [Address; 10] = [
     COMMITTED,
     COMMITTED_TIP,
     SIBLING,
+    ABANDONED,
+    COMMITTED_LATER,
 ];
 /// EIP-7708: a value transfer logs from this address.
 const TRANSFER_LOGGER: Address = Address::new([
@@ -357,6 +363,25 @@ fn produce(
     Ok((built.header, built.payload))
 }
 
+/// The result of JSON-RPC `method` over HTTP at `addr`.
+async fn post(addr: std::net::SocketAddr, method: &str, params: Value) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    let mut answer: Value = serde_json::from_str(body).unwrap();
+    assert!(answer.get("error").is_none(), "{method} {params}: {answer}");
+    answer["result"].take()
+}
+
 fn quantity(number: u64) -> Value {
     json!(format!("{number:#x}"))
 }
@@ -465,6 +490,7 @@ const SUBSCRIBED_TIP_AT: u64 = 160;
 const COMMITTED_AT: u64 = 170;
 const COMMITTED_TIP_AT: u64 = 180;
 const REORGED_AT: u64 = 250;
+const ABANDONED_AT: u64 = 220;
 /// Blocks 1..=PERSISTED are written to the database; the rest stay in memory.
 const PERSISTED: u64 = 270;
 
@@ -483,6 +509,7 @@ fn special_traffic(number: u64) -> Option<Vec<Tx>> {
         COMMITTED_TIP_AT => vec![emit(COMMITTED_TIP)],
         POLLED_AT => vec![emit(POLLED)],
         REORGED_AT => vec![emit(REORGED)],
+        ABANDONED_AT => vec![emit(ABANDONED)],
         BLOCKS => vec![emit(AT_HEAD)],
         _ => return None,
     })
@@ -575,8 +602,19 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
         provider.clone(),
     )));
     let committed_module = tip.pubsub_module(module.clone().into());
+    // And the node's committed-head middleware over HTTP: `latest`,
+    // `eth_getLogs` and the log filters it keeps.
+    let server = jsonrpsee::server::Server::builder()
+        .set_rpc_middleware(jsonrpsee::core::middleware::RpcServiceBuilder::new().layer(
+            n42_node::committed_rpc::CommittedLatestLayer::new(tip.clone()),
+        ))
+        .build("127.0.0.1:0")
+        .await?;
+    let addr = server.local_addr()?;
+    let _server = server.start(module.clone());
 
     let runtime = tokio::runtime::Handle::current();
+    let http = |method: &'static str, params: Value| runtime.block_on(post(addr, method, params));
     let call = |module: &jsonrpsee::RpcModule<()>, method: &'static str, params: Value| -> Value {
         let mut array = jsonrpsee::core::params::ArrayParams::new();
         for param in params.as_array().expect("params").clone() {
@@ -672,6 +710,9 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
         let mut hashes = vec![genesis_hash];
         let mut polled_filter = None;
         let mut committed_subscription = None;
+        let mut committed_watch = None;
+        let mut raw_subscription: Option<jsonrpsee::core::server::Subscription> = None;
+        let mut abandoned_filter: Option<Value> = None;
 
         // Validates the block, makes it canonical and returns it.
         let mut import = |tree: &mut n42_twig_core::qmdb_compat::QmdbCompatTree,
@@ -717,6 +758,112 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
             let traffic = special_traffic(number).unwrap_or_else(|| random_traffic(&mut rng));
             let nonce_before = signer.nonce;
             let transactions = traffic.into_iter().map(|tx| signer.sign(tx)).collect();
+            if number == ABANDONED_AT {
+                // Block N (a log of ABANDONED) becomes reth's canonical head
+                // while the committed head is N-1, as a leader's build on a
+                // certified block or a follower's import does; then a
+                // sibling (a log of COMMITTED_LATER) replaces it and is the
+                // block that commits.
+                let mut sibling_tree = tree.clone();
+                let mut sibling_signer = Signer {
+                    key: signer.key,
+                    chain_id: signer.chain_id,
+                    nonce: nonce_before,
+                };
+                let sibling_tx =
+                    vec![sibling_signer.sign(Tx::Emit(COMMITTED_LATER, topic(7), topic(0x27)))];
+                let (_, abandoned) = import(&mut tree, &parent, number, transactions)?;
+                make_canonical(&abandoned);
+                canonical.notify_canon_state(
+                    NewCanonicalChain::Commit {
+                        new: vec![abandoned.clone()],
+                    }
+                    .to_chain_notification(),
+                );
+                // reth's own stream delivers the uncommitted block's log.
+                let raw = next_item(raw_subscription.as_mut().unwrap())
+                    .expect("reth streams the canonical block");
+                assert_eq!(
+                    (number_of(&raw), raw["removed"].clone()),
+                    (number, json!(false))
+                );
+                // The committed paths deliver nothing for it.
+                let watch = committed_watch.as_mut().unwrap();
+                assert_eq!(next_item(watch), None, "an uncommitted block's log");
+                let filter = abandoned_filter.clone().unwrap();
+                assert_eq!(
+                    http("eth_getFilterChanges", json!([filter.clone()])),
+                    json!([])
+                );
+                assert_eq!(http("eth_blockNumber", json!([])), quantity(number - 1));
+                assert_eq!(
+                    http(
+                        "eth_getLogs",
+                        json!([{ "address": [ABANDONED, COMMITTED_LATER] }])
+                    ),
+                    json!([])
+                );
+
+                let (sibling, replacement) =
+                    import(&mut sibling_tree, &parent, number, sibling_tx)?;
+                let reorg = || NewCanonicalChain::Reorg {
+                    new: vec![replacement.clone()],
+                    old: vec![abandoned.clone()],
+                };
+                canonical.update_chain(reorg());
+                canonical.set_canonical_head(replacement.recovered_block().clone_sealed_header());
+                canonical.notify_canon_state(reorg().to_chain_notification());
+                // reth's own stream: removed:true for the abandoned log,
+                // then the sibling's log.
+                let reverted =
+                    next_item(raw_subscription.as_mut().unwrap()).expect("the reverted log");
+                assert_eq!(reverted["removed"], json!(true));
+                assert_eq!(reverted["address"], json!(ABANDONED));
+                let replaced =
+                    next_item(raw_subscription.as_mut().unwrap()).expect("the sibling's log");
+                assert_eq!(replaced["address"], json!(COMMITTED_LATER));
+                // The committed paths: still nothing, and never removed:true.
+                let watch = committed_watch.as_mut().unwrap();
+                assert_eq!(next_item(watch), None, "a reorg of an uncommitted block");
+                assert_eq!(
+                    http("eth_getFilterChanges", json!([filter.clone()])),
+                    json!([])
+                );
+
+                // The sibling commits: its log, once, not removed.
+                head.publish(n42_consensus_service::committed_head::CommittedHead {
+                    hash: sibling.hash(),
+                    view: number,
+                });
+                let watch = committed_watch.as_mut().unwrap();
+                let item = next_item(watch).expect("the committed sibling's log");
+                assert_eq!(item["address"], json!(COMMITTED_LATER));
+                assert_eq!(item["blockHash"], json!(sibling.hash()));
+                assert_eq!(item["removed"], json!(false));
+                assert_eq!(next_item(watch), None, "each log once");
+                let changes = http("eth_getFilterChanges", json!([filter.clone()]));
+                assert_eq!(changes.as_array().unwrap().len(), 1);
+                assert_eq!(changes[0]["address"], json!(COMMITTED_LATER));
+                assert_eq!(changes[0]["removed"], json!(false));
+                assert_eq!(http("eth_getFilterChanges", json!([filter])), json!([]));
+                let latest = http(
+                    "eth_getLogs",
+                    json!([{ "address": [ABANDONED, COMMITTED_LATER] }]),
+                );
+                assert_eq!(latest.as_array().unwrap().len(), 1);
+                assert_eq!(latest[0]["address"], json!(COMMITTED_LATER));
+                assert_eq!(
+                    numbers(logs(&module, range(ABANDONED, 0, number))),
+                    Vec::<u64>::new()
+                );
+                checks += 14;
+                tree = sibling_tree;
+                signer.nonce = sibling_signer.nonce;
+                hashes.push(sibling.hash());
+                executed.push(replacement);
+                parent = sibling;
+                continue;
+            }
             if number == REORGED_AT + 1 {
                 // A sibling of block N+1 on block N, built from the same
                 // state with other transactions.
@@ -799,6 +946,25 @@ async fn profile1_log_filters_gate_block_n_by_header_n_plus_one() -> eyre::Resul
                             .is_empty()
                     );
                     polled_filter = Some(id);
+                }
+                n if n == ABANDONED_AT - 1 => {
+                    // The committed head is N-1 when block N arrives.
+                    head.publish(n42_consensus_service::committed_head::CommittedHead {
+                        hash: hashes[number as usize],
+                        view: number,
+                    });
+                    let addresses = json!({ "address": [ABANDONED, COMMITTED_LATER] });
+                    committed_watch =
+                        Some(runtime.block_on(committed_module.subscribe_unbounded(
+                            "eth_subscribe",
+                            vec![json!("logs"), addresses.clone()],
+                        ))?);
+                    raw_subscription = Some(runtime.block_on(module.subscribe_unbounded(
+                        "eth_subscribe",
+                        vec![json!("logs"), addresses.clone()],
+                    ))?);
+                    abandoned_filter = Some(http("eth_newFilter", json!([addresses])));
+                    assert_eq!(http("eth_blockNumber", json!([])), quantity(number));
                 }
                 n if n == COMMITTED_AT - 1 => {
                     // The committed-head subscription starts here.
