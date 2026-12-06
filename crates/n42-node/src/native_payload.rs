@@ -48,76 +48,203 @@ pub type BestTransactionsIter<Pool> = Box<
 
 /// Transactions a Profile-1 build left out for `authority_is_sender` only
 /// (the cross-transaction case: both transactions are admissible alone, the
-/// block cannot carry both). The next build tries them first, oldest first,
-/// so the one deferred is included in a following block however the other
-/// sender keeps sending (P1_INCLUDABILITY section 5.1 item 4).
+/// block cannot carry both). The next build tries a few of them first, oldest
+/// first, so the one deferred is included in a following block however the
+/// other sender keeps sending (P1_INCLUDABILITY section 5.1 item 4).
+///
+/// The memory belongs to one builder ([`AuthorityDeferrals`], shared by the
+/// clones of that builder), not to the process.
+///
+/// Bounds:
+///
+/// - Per build at most [`authority_deferrals::MAX_FIRST`] deferred
+///   transactions go first, and only while their gas limits stay within
+///   1/[`authority_deferrals::FIRST_GAS_DIVISOR`] of the block gas limit (the
+///   oldest one always goes). The rest stay remembered and compete by fee in
+///   the pool's order like any other transaction. Whoever controls
+///   authorities can make deferrals at will (send from the authority, let
+///   carriers of its authorization be refused), so without the cap they
+///   could push any number of low-tip transactions ahead of higher-paying
+///   ones, up to the block gas limit.
+/// - No starvation unless the queue is flooded: a remembered transaction at
+///   position `p` of the FIFO goes first within `p / MAX_FIRST + 1` blocks,
+///   whoever keeps sending. But the FIFO holds at most
+///   [`authority_deferrals::CAPACITY`] hashes and drops the oldest when full,
+///   so more than that many refusals before its turn flush it; it then stays
+///   in the pool, competes by fee, and is remembered again if it is refused
+///   again for `authority_is_sender`.
+/// - An entry still pooled but not ready (its nonce is not its sender's next
+///   in the parent state) for builds on
+///   [`authority_deferrals::MAX_NOT_READY_PARENTS`] different parents is
+///   dropped.
 pub mod authority_deferrals {
     use alloy_primitives::{Address, B256};
     use reth_transaction_pool::{TransactionPool, ValidPoolTransaction};
     use std::{
-        collections::VecDeque,
-        sync::{Arc, Mutex},
+        collections::{HashSet, VecDeque},
+        sync::{Arc, Mutex, MutexGuard},
     };
 
-    /// At most this many remembered deferrals; the oldest go first.
-    const CAPACITY: usize = 1_024;
+    /// At most this many remembered deferrals; the oldest go when it is full.
+    pub const CAPACITY: usize = 1_024;
 
-    static DEFERRED: Mutex<VecDeque<B256>> = Mutex::new(VecDeque::new());
+    /// At most this many deferred transactions are tried first in one build.
+    ///
+    /// An honest cross-transaction deferral needs one slot (one authority,
+    /// one pair), and pairs are rare: an authority must send in the same
+    /// block that carries its authorization. 16 leaves room for many
+    /// independent pairs a block while bounding what an attacker gains: at
+    /// most 16 transactions a block ahead of the fee order. With
+    /// `MAX_FIRST` slots a flooded FIFO of 1,024 drains in 64 blocks.
+    pub const MAX_FIRST: usize = 16;
 
-    fn deferred() -> std::sync::MutexGuard<'static, VecDeque<B256>> {
-        DEFERRED
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// The deferred transactions tried first share at most
+    /// `gas_limit / FIRST_GAS_DIVISOR` of declared gas (the oldest one goes
+    /// whatever its gas limit). 16 transactions at the EIP-7825 cap (2^24)
+    /// would declare 268M gas, over half of Profile 1's 480M block; 1/16 caps
+    /// the jump at 30M there (6.25%), while a deferred transfer (21k) or
+    /// type-4 (a few 100k) never comes near it.
+    pub const FIRST_GAS_DIVISOR: u64 = 16;
+
+    /// An entry pooled but not ready on this many different parents is
+    /// dropped.
+    ///
+    /// A transaction is deferred at its sender's next nonce in the block
+    /// being built (it came out of the pool's order, behind any earlier
+    /// transaction of its sender that the block includes), so it is ready
+    /// on that block's child. It is not ready only while that block has not
+    /// been committed: the proposal failed and a view or two pass (HotStuff-2
+    /// recovers within three rounds), or the predecessor was replaced or
+    /// dropped. Eight parents cover a few consecutive failed views twice
+    /// over. Rebuilds on the same parent (one payload job) do not count.
+    /// A dropped entry only loses its place: it stays in the pool and is
+    /// remembered again if refused again for `authority_is_sender`.
+    pub const MAX_NOT_READY_PARENTS: u8 = 8;
+
+    #[derive(Debug)]
+    struct Entry {
+        hash: B256,
+        /// Parents this entry was pooled but not ready on.
+        not_ready: u8,
     }
 
-    /// Remembers a transaction left out for `authority_is_sender`.
-    pub fn note(hash: B256) {
-        let mut deferred = deferred();
-        if !deferred.contains(&hash) {
-            if deferred.len() == CAPACITY {
-                deferred.pop_front();
+    #[derive(Debug, Default)]
+    struct State {
+        entries: VecDeque<Entry>,
+        /// The parent of the last build, so rebuilds on it count once.
+        last_parent: Option<B256>,
+    }
+
+    /// One builder's memory of its `authority_is_sender` deferrals. Clones
+    /// share it.
+    #[derive(Clone, Debug, Default)]
+    pub struct AuthorityDeferrals {
+        state: Arc<Mutex<State>>,
+    }
+
+    impl AuthorityDeferrals {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        /// Remembers a transaction left out for `authority_is_sender`.
+        pub fn note(&self, hash: B256) {
+            let mut state = self.state();
+            if !state.entries.iter().any(|entry| entry.hash == hash) {
+                if state.entries.len() == CAPACITY {
+                    state.entries.pop_front();
+                }
+                state.entries.push_back(Entry { hash, not_ready: 0 });
             }
-            deferred.push_back(hash);
         }
-    }
 
-    /// Whether `hash` is remembered.
-    pub fn contains(hash: &B256) -> bool {
-        deferred().contains(hash)
-    }
-
-    /// The remembered transactions still in `pool` whose nonce is their
-    /// sender's next (`state_nonce`, in the parent state), oldest first.
-    /// A transaction no longer in the pool is forgotten; one whose nonce is
-    /// not next yet stays remembered and waits.
-    pub fn take_ready<P, E>(
-        pool: &P,
-        mut state_nonce: impl FnMut(&Address) -> Result<u64, E>,
-    ) -> Result<VecDeque<Arc<ValidPoolTransaction<P::Transaction>>>, E>
-    where
-        P: TransactionPool,
-    {
-        let hashes: Vec<B256> = deferred().iter().copied().collect();
-        if hashes.is_empty() {
-            return Ok(VecDeque::new());
+        /// Whether `hash` is remembered.
+        pub fn contains(&self, hash: &B256) -> bool {
+            self.state().entries.iter().any(|entry| entry.hash == *hash)
         }
-        let mut ready = VecDeque::new();
-        let mut gone = Vec::new();
-        for hash in hashes {
-            let Some(tx) = pool.get(&hash) else {
-                gone.push(hash);
-                continue;
-            };
-            if tx.nonce() == state_nonce(&tx.sender())? {
+
+        /// How many hashes are remembered.
+        pub fn len(&self) -> usize {
+            self.state().entries.len()
+        }
+
+        /// Whether nothing is remembered.
+        pub fn is_empty(&self) -> bool {
+            self.state().entries.is_empty()
+        }
+
+        /// The remembered transactions to try first in a build on `parent`,
+        /// oldest first: those still in `pool` whose nonce is their sender's
+        /// next (`state_nonce`, in the parent state), at most [`MAX_FIRST`]
+        /// and within `gas_limit / FIRST_GAS_DIVISOR` of declared gas (the
+        /// first one always). A ready transaction past the cap stays
+        /// remembered and is not taken: it competes by fee.
+        ///
+        /// A transaction no longer in the pool is forgotten; one whose nonce
+        /// is not next waits, and is forgotten once it has waited on
+        /// [`MAX_NOT_READY_PARENTS`] parents.
+        pub fn take_ready<P, E>(
+            &self,
+            pool: &P,
+            parent: B256,
+            gas_limit: u64,
+            mut state_nonce: impl FnMut(&Address) -> Result<u64, E>,
+        ) -> Result<VecDeque<Arc<ValidPoolTransaction<P::Transaction>>>, E>
+        where
+            P: TransactionPool,
+        {
+            let mut state = self.state();
+            if state.entries.is_empty() {
+                state.last_parent = Some(parent);
+                return Ok(VecDeque::new());
+            }
+            let new_parent = state.last_parent != Some(parent);
+            let gas_budget = gas_limit / FIRST_GAS_DIVISOR;
+            let mut ready = VecDeque::new();
+            let mut first_gas = 0u64;
+            let mut full = false;
+            let mut gone = HashSet::new();
+            for entry in state.entries.iter_mut() {
+                let Some(tx) = pool.get(&entry.hash) else {
+                    gone.insert(entry.hash);
+                    continue;
+                };
+                if tx.nonce() != state_nonce(&tx.sender())? {
+                    if new_parent {
+                        entry.not_ready = entry.not_ready.saturating_add(1);
+                        if entry.not_ready >= MAX_NOT_READY_PARENTS {
+                            gone.insert(entry.hash);
+                        }
+                    }
+                    continue;
+                }
+                if full {
+                    continue;
+                }
+                let gas = tx.gas_limit();
+                if !ready.is_empty()
+                    && (ready.len() == MAX_FIRST || first_gas.saturating_add(gas) > gas_budget)
+                {
+                    // Strictly oldest first: what does not fit waits for the
+                    // next build, and competes by fee in this one.
+                    full = true;
+                    continue;
+                }
+                first_gas = first_gas.saturating_add(gas);
                 ready.push_back(tx);
             }
+            if !gone.is_empty() {
+                state.entries.retain(|entry| !gone.contains(&entry.hash));
+            }
+            state.last_parent = Some(parent);
+            Ok(ready)
         }
-        if !gone.is_empty() {
-            deferred().retain(|hash| !gone.contains(hash));
-        }
-        Ok(ready)
     }
 }
+
+pub use authority_deferrals::AuthorityDeferrals;
 
 /// Constructs an Ethereum transaction payload using the best transactions from the pool.
 ///
@@ -132,6 +259,7 @@ pub fn default_n42_payload<EvmConfig, Client, Pool, F>(
     builder_config: EthereumBuilderConfig,
     args: BuildArguments<EthPayloadAttributes, N42BuiltPayload>,
     best_txs: F,
+    deferrals: &AuthorityDeferrals,
 ) -> Result<BuildOutcome<N42BuiltPayload>, PayloadBuilderError>
 where
     EvmConfig: ConfigureEvm<Primitives = N42Primitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
@@ -306,9 +434,11 @@ where
     // transaction an earlier build left out because one of its authorities
     // sends in the block (or its sender is an authority of the block) is
     // tried first, before the pool's order, so the other sender cannot
-    // starve it by sending again at a higher tip.
+    // starve it by sending again at a higher tip. At most a few go first
+    // (`authority_deferrals::MAX_FIRST`, and a gas share); the rest compete
+    // by fee.
     let mut deferred_first = match includability.as_ref() {
-        Some(_) => authority_deferrals::take_ready(&pool, |sender| {
+        Some(_) => deferrals.take_ready(&pool, parent_header.hash(), gas_limit, |sender| {
             state_provider
                 .basic_account(sender)
                 .map(|account| account.map(|account| account.nonce).unwrap_or_default())
@@ -318,6 +448,10 @@ where
     let deferred_hashes: std::collections::HashSet<_> =
         deferred_first.iter().map(|tx| *tx.hash()).collect();
 
+    // `find` drives the pool iterator's `next()`, so skipping a transaction
+    // already taken first still unlocks its sender's next nonce (reth
+    // `BestTransactions::next_tx_and_priority`), and does not mark the
+    // sender invalid.
     while let Some(pool_tx) = deferred_first.pop_front().or_else(|| {
         best_txs
             .by_ref()
@@ -344,7 +478,7 @@ where
                         if refusal.id
                             == n42_consensus_service::deferred_check::CheckId::AuthorityIsSender
                         {
-                            authority_deferrals::note(*pool_tx.hash());
+                            deferrals.note(*pool_tx.hash());
                         }
                         metrics::counter!("n42_builder_not_includable_total").increment(1);
                         best_txs.mark_invalid(

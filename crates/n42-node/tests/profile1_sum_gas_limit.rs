@@ -256,6 +256,7 @@ fn build(
             EthereumBuilderConfig::new().with_gas_limit(GAS_LIMIT).with_skip_state_root(true),
             args,
             |attributes| Box::new(pool.best_transactions_with_attributes(attributes)),
+            &Default::default(),
         )
         .expect("the build")
         .into_payload()
