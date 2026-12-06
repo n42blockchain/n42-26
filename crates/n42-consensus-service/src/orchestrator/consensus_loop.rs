@@ -1252,6 +1252,7 @@ impl ConsensusService {
         };
 
         let fcu_state = self.fcu_state(self.finalize_head_for(block_hash), block_hash);
+        self.publish_ahead_of_forkchoice(block_hash, view);
 
         if self.async_finalize_fcu {
             let done_tx = self.finalize_done_tx.clone();
@@ -1378,6 +1379,7 @@ impl ConsensusService {
                 info!(target: "n42::cl::consensus_loop", view, %block_hash, "eager import completed during FCU, retrying");
                 counter!("n42_eager_import_rescued_total").increment(1);
                 let retry_fcu = self.fcu_state(block_hash, block_hash);
+                self.publish_ahead_of_forkchoice(block_hash, view);
                 let retry_start = std::time::Instant::now();
                 match engine_handle
                     .fork_choice_updated_for(ExecutionPath::LIVE_SEQUENTIAL, retry_fcu)
@@ -1582,6 +1584,10 @@ impl ConsensusService {
         let bad_blocks = self.bad_blocks.clone();
         let finalized_mark = self.finalized_view_mark.clone();
         let fcu_tags = self.fcu_tags.clone();
+        let committed_head = self
+            .committed_head
+            .clone()
+            .map(|handle| (handle, self.execution_validated_head_view));
         info!(target: "n42::cl::consensus_loop", view, %block_hash, "spawning background import");
         tokio::spawn(async move {
             let (outcome, block_ts) = Self::background_import(
@@ -1592,6 +1598,7 @@ impl ConsensusService {
                 block_hash,
                 Some((view, finalized_mark)),
                 fcu_tags,
+                committed_head,
             )
             .await;
             if done_tx
@@ -1606,6 +1613,7 @@ impl ConsensusService {
 
     /// Runs `new_payload` + `fork_choice_updated` in a background task.
     /// Returns (execution outcome, block_timestamp).
+    #[allow(clippy::too_many_arguments)]
     async fn background_import(
         engine_handle: Arc<dyn ExecutionLayer>,
         exec_cache: Option<Arc<dyn ExecutionOutputCache>>,
@@ -1614,6 +1622,7 @@ impl ConsensusService {
         block_hash: B256,
         finalized: Option<(u64, Arc<std::sync::atomic::AtomicU64>)>,
         fcu_tags: Option<crate::fcu_tags::ForkchoiceTags>,
+        committed_head: Option<(crate::committed_head::CommittedHeadHandle, u64)>,
     ) -> (ImportOutcome, u64) {
         if bad_blocks.should_skip(block_hash, "committed_import") {
             return (ImportOutcome::Invalid, 0);
@@ -1693,6 +1702,16 @@ impl ConsensusService {
                     block_hash,
                     block_hash,
                 );
+                if let (Some((handle, validated_view)), Some((view, _))) =
+                    (committed_head.as_ref(), finalized.as_ref())
+                {
+                    super::publish_ahead_of_forkchoice(
+                        Some(handle),
+                        block_hash,
+                        *view,
+                        *validated_view,
+                    );
+                }
                 match engine_handle
                     .fork_choice_updated_for(ExecutionPath::LIVE_SEQUENTIAL, fcu)
                     .await

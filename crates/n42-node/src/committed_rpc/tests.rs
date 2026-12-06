@@ -20,6 +20,8 @@ fn h(number: u64) -> B256 {
 #[derive(Debug, Default)]
 struct MockChain {
     best: AtomicU64,
+    /// reth's `(safe, finalized)`, once a forkchoice update set them.
+    tags: std::sync::Mutex<Option<(u64, u64)>>,
 }
 
 impl MockChain {
@@ -48,6 +50,14 @@ impl ChainLookup for MockChain {
 
     fn best_number(&self) -> Option<u64> {
         Some(self.best())
+    }
+
+    fn safe_number(&self) -> Option<u64> {
+        self.tags.lock().unwrap().map(|(safe, _)| safe)
+    }
+
+    fn finalized_number(&self) -> Option<u64> {
+        self.tags.lock().unwrap().map(|(_, finalized)| finalized)
     }
 }
 
@@ -855,4 +865,285 @@ async fn subscriptions_before_the_startup_decision_are_refused() {
     assert_eq!(next_item(&mut heads).await, None, "B is not emitted");
     d1.commit(11);
     assert_eq!(next_item(&mut heads).await.unwrap()["hash"], json!(h(11)));
+}
+
+/// A CP1 bundle start at the pivot P = 10 (mxv1: P = 162): the datadir holds
+/// header P and the state after P, not P's body or receipts. Before the first
+/// block above P commits, `latest = P`: the block number, headers and state
+/// answer at P; a block, its receipts or its logs at P fail with `-32010`,
+/// by number and by hash, so no placeholder body is ever served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
+    use crate::cp1_rpc::{BELOW_SNAPSHOT_CODE, Cp1SnapshotLayer, SnapshotBounds, SnapshotHashes};
+    const P: u64 = 10;
+    let chain = Arc::new(MockChain::default());
+    chain.best.store(P, Ordering::SeqCst);
+    let head = CommittedHeadHandle::default();
+    let tip = CommittedTip::new(Some(head.clone()));
+    tip.set_chain(chain.clone());
+    // The init stores safe = finalized = P (PR-A).
+    *chain.tags.lock().unwrap() = Some((P, P));
+    tip.set_snapshot_pivot(P);
+    let d1 = D1 { chain, head, tip };
+    d1.commit(P);
+    let bounds = SnapshotBounds::at(P, h(P + 1));
+    let hashes = SnapshotHashes::default();
+    assert!(hashes.fill((bounds.headers_from..=P).map(|number| (h(number), number))));
+    // The node's middleware order, CP1 innermost.
+    let server = Server::builder()
+        .set_rpc_middleware(
+            RpcServiceBuilder::new()
+                .layer(CommittedPinLayer::new(d1.tip.clone()))
+                .layer(ConcurrentBatchLayer::default())
+                .layer(CommittedLatestLayer::new(d1.tip.clone()))
+                .layer(Cp1SnapshotLayer::new(bounds).with_hashes(hashes)),
+        )
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let _server = server.start(mock_reth(d1.chain.clone()));
+
+    let who = "0x0000000000000000000000000000000000000001";
+    assert_eq!(
+        result(&url, "eth_blockNumber", json!([])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_getHeaderByNumber", json!(["latest"])).await["hash"],
+        json!(h(P))
+    );
+    assert_eq!(
+        result(&url, "eth_getBalance", json!([who, "latest"])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_getBalance", json!([who])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_getStorageAt", json!([who, "0x0", "latest"])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_call", json!([{"to": who}])).await,
+        json!("0xa")
+    );
+    result(&url, "eth_getBalance", json!([who, {"blockHash": h(P)}])).await;
+    // At N = P the tags name P, as at genesis: P - 1 has no state.
+    for tag in ["safe", "finalized"] {
+        assert_eq!(
+            result(&url, "eth_getHeaderByNumber", json!([tag])).await["number"],
+            json!("0xa"),
+            "{tag} at N = P"
+        );
+        assert_eq!(
+            result(&url, "eth_getBalance", json!([who, tag])).await,
+            json!("0xa"),
+            "{tag} state at N = P"
+        );
+    }
+
+    let below = |answer: &Value, what: &str| {
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BELOW_SNAPSHOT_CODE),
+            "{what}: {answer}"
+        );
+        assert_eq!(answer["error"]["data"]["requested"], json!("0xa"), "{what}");
+        assert_eq!(
+            answer["error"]["data"]["lowestAvailableBlock"],
+            json!("0xb"),
+            "{what}"
+        );
+    };
+    for (what, method, params) in [
+        (
+            "block at latest",
+            "eth_getBlockByNumber",
+            json!(["latest", false]),
+        ),
+        ("block at P", "eth_getBlockByNumber", json!(["0xa", true])),
+        ("block P by hash", "eth_getBlockByHash", json!([h(P), true])),
+        ("logs at latest", "eth_getLogs", json!([{}])),
+        (
+            "logs of P by hash",
+            "eth_getLogs",
+            json!([{"blockHash": h(P)}]),
+        ),
+    ] {
+        below(&post(&url, call(1, method, params)).await, what);
+    }
+    let ancestor = post(
+        &url,
+        call(1, "eth_getBlockByHash", json!([h(P - 1), false])),
+    )
+    .await;
+    assert_eq!(
+        ancestor["error"]["code"],
+        json!(BELOW_SNAPSHOT_CODE),
+        "{ancestor}"
+    );
+
+    // P + 1 executes and commits: its block is real and served. reth's
+    // forkchoice may already have moved the tags to P + 1 (out of order);
+    // safe and finalized answer P = N - 1.
+    d1.el_head(P + 1);
+    *d1.chain.tags.lock().unwrap() = Some((P + 1, P + 1));
+    d1.commit(P + 1);
+    for tag in ["safe", "finalized"] {
+        assert_eq!(
+            result(&url, "eth_getHeaderByNumber", json!([tag])).await["number"],
+            json!("0xa"),
+            "{tag} at N = P + 1"
+        );
+        assert_eq!(
+            result(&url, "eth_getBalance", json!([who, tag])).await,
+            json!("0xa"),
+            "{tag} state at N = P + 1"
+        );
+    }
+    assert_eq!(
+        result(&url, "eth_blockNumber", json!([])).await,
+        json!("0xb")
+    );
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["latest", false])).await["hash"],
+        json!(h(P + 1))
+    );
+    assert_eq!(
+        result(&url, "eth_getBlockByHash", json!([h(P + 1), false])).await["number"],
+        json!("0xb")
+    );
+    below(
+        &post(&url, call(1, "eth_getBlockByNumber", json!(["0xa", false]))).await,
+        "P stays below the first body",
+    );
+}
+
+#[test]
+fn safe_and_finalized_are_answered_at_most_one_below_latest() {
+    let tags = Tags {
+        latest: 10,
+        safe: Some(9),
+        finalized: Some(9),
+    };
+    let at = |method: &str, params: Value| {
+        let raw = serde_json::value::to_raw_value(&params).unwrap();
+        resolve_at(method, Some(&raw), &tags)
+    };
+    assert_eq!(
+        at("eth_getBlockByNumber", json!(["safe", false])),
+        Resolution::Rewrite(json!(["0x9", false]))
+    );
+    let who = "0x0000000000000000000000000000000000000001";
+    assert_eq!(
+        at("eth_getBalance", json!([who, {"blockNumber": "finalized"}])),
+        Resolution::Rewrite(json!([who, {"blockNumber": "0x9"}]))
+    );
+    assert_eq!(
+        at("eth_callMany", json!([[], {"blockNumber": "safe"}])),
+        Resolution::Rewrite(json!([[], {"blockNumber": "0x9"}]))
+    );
+    assert_eq!(
+        at("eth_getLogs", json!([{"fromBlock": "finalized", "toBlock": "safe"}])),
+        Resolution::Rewrite(json!([{"fromBlock": "0x9", "toBlock": "0x9"}]))
+    );
+    // `pending` and an unknown tag stay reth's.
+    assert_eq!(at("eth_getBlockByNumber", json!(["pending", false])), Resolution::Pass);
+    let unknown = Tags::at(10);
+    let raw = serde_json::value::to_raw_value(&json!(["safe", false])).unwrap();
+    assert_eq!(
+        resolve_at("eth_getBlockByNumber", Some(&raw), &unknown),
+        Resolution::Pass
+    );
+}
+
+/// The clamp on its own: reth applies the forkchoice update that makes
+/// N + 1 its head and moves safe and finalized to N before the committed
+/// head N + 1 reaches the resolver (mxv1 m3, 05:47:01.038Z: 44/44/44).
+/// `safe` and `finalized` still answer N - 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_out_of_order_forkchoice_never_lifts_safe_to_latest() {
+    let d1 = D1::new();
+    *d1.chain.tags.lock().unwrap() = Some((10, 10));
+    let (url, _server) = d1.server().await;
+    let number = |block: Value| block["number"].clone();
+    assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xa"));
+    assert_eq!(
+        number(result(&url, "eth_getBlockByNumber", json!(["safe", false])).await),
+        json!("0x9")
+    );
+    assert_eq!(
+        number(result(&url, "eth_getHeaderByNumber", json!(["finalized"])).await),
+        json!("0x9")
+    );
+    let who = "0x0000000000000000000000000000000000000001";
+    assert_eq!(
+        result(&url, "eth_getBalance", json!([who, "safe"])).await,
+        json!("0x9")
+    );
+    // A batch reads one latest and tags below it.
+    let batch = post(
+        &url,
+        json!([
+            call(1, "eth_getBlockByNumber", json!(["latest", false])),
+            call(2, "eth_getBlockByNumber", json!(["safe", false])),
+            call(3, "eth_getBlockByNumber", json!(["finalized", false])),
+        ]),
+    )
+    .await;
+    let mut numbers: Vec<(u64, Value)> = batch
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|answer| (answer["id"].as_u64().unwrap(), answer["result"]["number"].clone()))
+        .collect();
+    numbers.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        numbers,
+        vec![(1, json!("0xa")), (2, json!("0x9")), (3, json!("0x9"))]
+    );
+
+    // N + 1 reaches the resolver: reth's tags (N) are below it and pass.
+    d1.commit(11);
+    assert_eq!(
+        number(result(&url, "eth_getBlockByNumber", json!(["safe", false])).await),
+        json!("0xa")
+    );
+}
+
+/// At genesis latest, safe and finalized are all block 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_genesis_every_tag_is_block_zero() {
+    let chain = Arc::new(MockChain::default());
+    *chain.tags.lock().unwrap() = Some((0, 0));
+    let head = CommittedHeadHandle::default();
+    let tip = CommittedTip::new(Some(head.clone()));
+    tip.set_chain(chain.clone());
+    let d1 = D1 { chain, head, tip };
+    d1.commit(0);
+    let (url, _server) = d1.server().await;
+    for tag in ["latest", "safe", "finalized"] {
+        assert_eq!(
+            result(&url, "eth_getBlockByNumber", json!([tag, false])).await["number"],
+            json!("0x0"),
+            "{tag}"
+        );
+    }
+}
+
+/// The resolver moves `latest` to a published head only once reth holds it
+/// as canonical: the head is published ahead of its forkchoice update.
+#[test]
+fn a_head_published_ahead_of_its_forkchoice_waits_for_reth() {
+    let d1 = D1::new();
+    d1.el_head(10);
+    d1.commit(10);
+    assert_eq!(d1.tip.latest(), Some(10));
+    // Published, not yet canonical on reth.
+    d1.commit(11);
+    assert_eq!(d1.tip.latest(), Some(10));
+    d1.el_head(11);
+    assert_eq!(d1.tip.latest(), Some(11));
 }

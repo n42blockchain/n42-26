@@ -19,8 +19,18 @@
 //! - still serves block 0 (genesis is stored for real) for header and block
 //!   requests.
 //!
-//! Requests by hash are not gated: below H+1 no block is indexed by hash, so
-//! they answer as for an unknown block.
+//! The init indexes the real headers `headersFrom..=H` by hash, and reth
+//! reads each as a block with an empty body (H included: the bundle carries
+//! header H, not its body). Those bodies are placeholders, never served: a
+//! request naming one of these hashes ([`SnapshotHashes`]) is gated by the
+//! block number the hash stands for, like a request by number. Other hashes
+//! pass; below `headersFrom` no block is indexed by hash.
+//!
+//! With JSON-RPC `latest` at the committed head
+//! ([`crate::committed_rpc`]), a node just started from the snapshot has
+//! `latest = H` until the first block above H commits: `eth_blockNumber`,
+//! headers and state at `latest` answer, while a block, its receipts or its
+//! logs at `latest` fail with `-32010` (H's body is not held).
 
 use alloy_primitives::B256;
 use futures::{StreamExt, stream};
@@ -33,7 +43,12 @@ use jsonrpsee::{
     types::{ErrorObject, Request},
 };
 use serde_json::{Value, json, value::RawValue};
-use std::{borrow::Cow, future::Future, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, OnceLock},
+};
 use tower::Layer;
 
 /// The method this layer answers itself.
@@ -115,6 +130,48 @@ impl SnapshotBounds {
     }
 }
 
+/// The hashes a CP1 init indexed below the first block with a body:
+/// `headersFrom..=H`, each with its number. Filled once, from the provider,
+/// before the server starts; empty on a node synced from genesis.
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotHashes(Arc<OnceLock<HashMap<B256, u64>>>);
+
+impl SnapshotHashes {
+    /// Records `hashes`; `false` if already filled.
+    pub fn fill(&self, hashes: impl IntoIterator<Item = (B256, u64)>) -> bool {
+        self.0.set(hashes.into_iter().collect()).is_ok()
+    }
+
+    /// Reads hash(`headersFrom..=H`) from `provider`. Nothing on a node
+    /// synced from genesis.
+    pub fn fill_from<P>(
+        &self,
+        provider: &P,
+        bounds: &SnapshotBounds,
+    ) -> reth_storage_api::errors::ProviderResult<()>
+    where
+        P: reth_storage_api::BlockHashReader,
+    {
+        if !bounds.is_snapshot() {
+            return Ok(());
+        }
+        let hashes = provider.canonical_hashes_range(bounds.headers_from, bounds.number)?;
+        let numbers = bounds.headers_from..bounds.number;
+        if hashes.len() as u64 != numbers.end - numbers.start {
+            return Err(reth_storage_api::errors::ProviderError::HeaderNotFound(
+                numbers.end.saturating_sub(1).into(),
+            ));
+        }
+        self.fill(hashes.into_iter().zip(numbers));
+        Ok(())
+    }
+
+    /// The number `hash` stands for, if the init indexed it.
+    pub fn number(&self, hash: &B256) -> Option<u64> {
+        self.0.get()?.get(hash).copied()
+    }
+}
+
 /// What a request reads at its block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -129,6 +186,13 @@ fn gated(method: &str) -> Option<(Kind, usize)> {
     Some(match method {
         "eth_getHeaderByNumber" | "debug_getRawHeader" => (Kind::Header, 0),
         "eth_getBlockByNumber"
+        | "eth_getBlockByHash"
+        | "eth_getBlockTransactionCountByHash"
+        | "eth_getUncleCountByBlockHash"
+        | "eth_getUncleByBlockHashAndIndex"
+        | "eth_getTransactionByBlockHashAndIndex"
+        | "eth_getRawTransactionByBlockHashAndIndex"
+        | "debug_traceBlockByHash"
         | "eth_getBlockReceipts"
         | "eth_getBlockTransactionCountByNumber"
         | "eth_getUncleCountByBlockNumber"
@@ -167,24 +231,31 @@ enum Gate {
     Refuse(u64),
 }
 
-/// A block parameter: a quantity, a tag, or an EIP-1898 object.
+/// A block parameter: a quantity, a tag, a hash, or an EIP-1898 object.
 enum BlockRef {
     Number(u64),
     Earliest,
+    Hash(B256),
     Other,
 }
 
 fn block_ref(value: &Value) -> BlockRef {
     let text = match value {
         Value::String(text) => text.as_str(),
-        Value::Object(object) => match object.get("blockNumber") {
-            Some(Value::String(text)) => text.as_str(),
+        Value::Object(object) => match (object.get("blockNumber"), object.get("blockHash")) {
+            (Some(Value::String(text)), _) => text.as_str(),
+            (None, Some(Value::String(hash))) => {
+                return hash.parse().map_or(BlockRef::Other, BlockRef::Hash);
+            }
             _ => return BlockRef::Other,
         },
         _ => return BlockRef::Other,
     };
     if text == "earliest" {
         return BlockRef::Earliest;
+    }
+    if text.len() == 66 {
+        return text.parse().map_or(BlockRef::Other, BlockRef::Hash);
     }
     text.strip_prefix("0x")
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
@@ -207,6 +278,7 @@ fn check_ref(
     slot: &mut Value,
     kind: Kind,
     bounds: &SnapshotBounds,
+    hashes: &SnapshotHashes,
     rewritten: &mut bool,
 ) -> Result<(), u64> {
     let lowest = bounds.lowest(kind);
@@ -214,6 +286,10 @@ fn check_ref(
         // Genesis is stored for real; its header and block are served.
         BlockRef::Number(0) if matches!(kind, Kind::Header | Kind::Block) => Ok(()),
         BlockRef::Number(n) if n < lowest => Err(n),
+        BlockRef::Hash(hash) => match hashes.number(&hash) {
+            Some(n) if n < lowest => Err(n),
+            _ => Ok(()),
+        },
         BlockRef::Earliest => {
             set_block(slot, lowest);
             *rewritten = true;
@@ -223,7 +299,12 @@ fn check_ref(
     }
 }
 
-fn gate(method: &str, params: Option<&RawValue>, bounds: &SnapshotBounds) -> Gate {
+fn gate(
+    method: &str,
+    params: Option<&RawValue>,
+    bounds: &SnapshotBounds,
+    hashes: &SnapshotHashes,
+) -> Gate {
     let Some((kind, index)) = gated(method) else {
         return Gate::Pass;
     };
@@ -237,11 +318,11 @@ fn gate(method: &str, params: Option<&RawValue>, bounds: &SnapshotBounds) -> Gat
     let mut rewritten = false;
     let result = match (&mut value, kind) {
         (Value::Array(items), Kind::Logs) => match items.get_mut(index) {
-            Some(Value::Object(filter)) if !filter.contains_key("blockHash") => {
+            Some(Value::Object(filter)) => {
                 let mut result = Ok(());
-                for field in ["fromBlock", "toBlock"] {
+                for field in ["fromBlock", "toBlock", "blockHash"] {
                     if let Some(slot) = filter.get_mut(field) {
-                        result = result.and(check_ref(slot, kind, bounds, &mut rewritten));
+                        result = result.and(check_ref(slot, kind, bounds, hashes, &mut rewritten));
                     }
                 }
                 result
@@ -249,7 +330,7 @@ fn gate(method: &str, params: Option<&RawValue>, bounds: &SnapshotBounds) -> Gat
             _ => Ok(()),
         },
         (Value::Array(items), _) => match items.get_mut(index) {
-            Some(slot) => check_ref(slot, kind, bounds, &mut rewritten),
+            Some(slot) => check_ref(slot, kind, bounds, hashes, &mut rewritten),
             // An omitted block defaults to `latest`.
             None => Ok(()),
         },
@@ -267,13 +348,21 @@ fn gate(method: &str, params: Option<&RawValue>, bounds: &SnapshotBounds) -> Gat
 #[derive(Clone, Debug)]
 pub struct Cp1SnapshotLayer {
     bounds: Arc<SnapshotBounds>,
+    hashes: SnapshotHashes,
 }
 
 impl Cp1SnapshotLayer {
     pub fn new(bounds: SnapshotBounds) -> Self {
         Self {
             bounds: Arc::new(bounds),
+            hashes: SnapshotHashes::default(),
         }
+    }
+
+    /// Gates requests naming these hashes by their numbers.
+    pub fn with_hashes(mut self, hashes: SnapshotHashes) -> Self {
+        self.hashes = hashes;
+        self
     }
 }
 
@@ -284,6 +373,7 @@ impl<S> Layer<S> for Cp1SnapshotLayer {
         Cp1SnapshotService {
             inner,
             bounds: self.bounds.clone(),
+            hashes: self.hashes.clone(),
         }
     }
 }
@@ -292,6 +382,7 @@ impl<S> Layer<S> for Cp1SnapshotLayer {
 pub struct Cp1SnapshotService<S> {
     inner: S,
     bounds: Arc<SnapshotBounds>,
+    hashes: SnapshotHashes,
 }
 
 /// What [`Cp1SnapshotService::call`] does with a request.
@@ -314,7 +405,12 @@ impl<S> Cp1SnapshotService<S> {
         if !bounds.is_snapshot() {
             return Action::Forward(None);
         }
-        match gate(&request.method, request.params.as_deref(), bounds) {
+        match gate(
+            &request.method,
+            request.params.as_deref(),
+            bounds,
+            &self.hashes,
+        ) {
             Gate::Pass => Action::Forward(None),
             Gate::Rewrite(params) => match serde_json::value::to_raw_value(&params) {
                 Ok(raw) => Action::Forward(Some(raw)),

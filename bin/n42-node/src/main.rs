@@ -2670,6 +2670,7 @@ fn main() {
             .unwrap_or_else(|| {
                 n42_node::cp1_rpc::SnapshotBounds::genesis(builder.config().chain.genesis_hash())
             });
+        let cp1_hashes = n42_node::cp1_rpc::SnapshotHashes::default();
         if let Some(bounds) = cp1_record.as_ref().map(|_| &cp1_snapshot) {
             info!(target: "n42::cli", number = bounds.number, state_from = bounds.state_from, headers_from = bounds.headers_from, "CP1: JSON-RPC history starts at the snapshot (n42_lowestAvailableBlock)");
         }
@@ -3042,11 +3043,15 @@ fn main() {
         let committed_head = (!observer_mode)
             .then(n42_consensus_service::committed_head::CommittedHeadHandle::default);
         let committed_tip = n42_node::committed_rpc::CommittedTip::new(committed_head.clone());
+        if let Some((pivot, _)) = cp1_start {
+            committed_tip.set_snapshot_pivot(pivot);
+        }
         let mut n42_node = N42Node::new(consensus_state.clone())
             .with_validator_set_resolver(validator_set_resolver)
             .with_header_profile(header_profile)
             .with_rpc_batches(rpc_batches)
             .with_cp1_snapshot(cp1_snapshot)
+            .with_cp1_hashes(cp1_hashes.clone())
             .with_committed_tip(committed_tip.clone());
         if let Some(bootstrap) = &qmdb_execution {
             n42_node::payload::set_builder_qmdb_store(bootstrap.store.clone());
@@ -3268,6 +3273,7 @@ fn main() {
                 }
                 ctx.modules.merge_configured(rpc_server.into_rpc())?;
                 info!(target: "n42::cli", "N42 RPC namespace registered");
+                cp1_hashes.fill_from(ctx.provider(), &cp1_snapshot)?;
                 committed_tip.install(
                     ctx.provider().clone(),
                     ctx.registry

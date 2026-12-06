@@ -8,7 +8,7 @@ use crate::payload::N42PayloadBuilder;
 use crate::pool::N42PoolBuilder;
 use crate::qmdb_state_root::{Gov5QmdbStateRootStore, N42EngineTreeValidatorBuilder};
 use crate::committed_rpc::{CommittedLatestLayer, CommittedPinLayer, CommittedTip};
-use crate::cp1_rpc::{Cp1SnapshotLayer, SnapshotBounds};
+use crate::cp1_rpc::{Cp1SnapshotLayer, SnapshotBounds, SnapshotHashes};
 use crate::rpc_batch::{ConcurrentBatchLayer, N42RpcMiddleware};
 use crate::rpc_compat::Gov5RpcCompatLayer;
 use n42_consensus::{N42HeaderProfile, ValidatorSetResolver};
@@ -48,6 +48,8 @@ pub struct N42Node {
     /// sets them ([`SnapshotBounds::genesis`] on a genesis-synced node);
     /// `None` (library tests) answers with a zero hash.
     pub cp1_snapshot: Option<SnapshotBounds>,
+    /// CP1 section 7: the hashes below the first body, gated by number.
+    pub cp1_hashes: SnapshotHashes,
     /// JSON-RPC `latest` = the consensus-committed head
     /// ([`crate::committed_rpc`]); detached: reth's head.
     pub committed_tip: CommittedTip,
@@ -83,6 +85,7 @@ impl N42Node {
             trusted_state_root: false,
             rpc_batches: ConcurrentBatchLayer::default(),
             cp1_snapshot: None,
+            cp1_hashes: SnapshotHashes::default(),
             committed_tip: CommittedTip::default(),
         }
     }
@@ -96,6 +99,13 @@ impl N42Node {
     /// Gate JSON-RPC history below a CP1 snapshot (section 7).
     pub const fn with_cp1_snapshot(mut self, bounds: SnapshotBounds) -> Self {
         self.cp1_snapshot = Some(bounds);
+        self
+    }
+
+    /// Gate JSON-RPC requests naming a hash below a CP1 snapshot's first
+    /// body; the node fills `hashes` from its provider before serving.
+    pub fn with_cp1_hashes(mut self, hashes: SnapshotHashes) -> Self {
+        self.cp1_hashes = hashes;
         self
     }
 
@@ -306,7 +316,8 @@ where
             cp1: Cp1SnapshotLayer::new(
                 self.cp1_snapshot
                     .unwrap_or(SnapshotBounds::genesis(alloy_primitives::B256::ZERO)),
-            ),
+            )
+            .with_hashes(self.cp1_hashes.clone()),
         };
         N42AddOns::new(RpcAddOns::new(
             N42EthApiBuilder,
