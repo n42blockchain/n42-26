@@ -934,6 +934,10 @@ pub struct NetworkHandle {
     /// and successful consensus-message authentication can later overwrite it with
     /// a stronger binding for the same validator index.
     validator_peer_map: Arc<RwLock<HashMap<u32, PeerId>>>,
+    /// The operator's static trusted peers (`N42_TRUSTED_PEERS` and the
+    /// configured validator addresses, registered through
+    /// [`Self::register_peer`] with `trusted`), never this node itself.
+    static_trusted_peers: Arc<RwLock<HashSet<PeerId>>>,
 }
 
 impl NetworkHandle {
@@ -945,6 +949,17 @@ impl NetworkHandle {
             command_tx,
             priority_tx,
             validator_peer_map: Arc::new(RwLock::new(HashMap::new())),
+            static_trusted_peers: Arc::new(RwLock::new(HashSet::new())),
+        }
+    }
+
+    /// The operator's static trusted peers registered so far (see the
+    /// field): the declared addresses of members, known before any of them
+    /// has authenticated.
+    pub fn static_trusted_peers(&self) -> Vec<PeerId> {
+        match self.static_trusted_peers.read() {
+            Ok(set) => set.iter().copied().collect(),
+            Err(_) => Vec::new(),
         }
     }
 
@@ -1511,6 +1526,8 @@ pub struct NetworkService {
     expected_validator_peer_ids: HashMap<u32, PeerId>,
     /// Best-known validator index → PeerId mapping used for outbound routing.
     validator_peer_map: Arc<RwLock<HashMap<u32, PeerId>>>,
+    /// The operator's static trusted peers, shared with the handle.
+    static_trusted_peers: Arc<RwLock<HashSet<PeerId>>>,
     /// Reverse map for best-known validator routing information.
     peer_validator_map: HashMap<PeerId, u32>,
     /// Cryptographically authenticated validator index → PeerId mapping.
@@ -1969,10 +1986,12 @@ impl NetworkService {
         let h2_v4_topic_hash = h2_v4_observer_topic.map(|topic| topic.hash());
 
         let validator_peer_map = Arc::new(RwLock::new(HashMap::new()));
+        let static_trusted_peers = Arc::new(RwLock::new(HashSet::new()));
         let handle = NetworkHandle {
             command_tx,
             priority_tx,
             validator_peer_map: validator_peer_map.clone(),
+            static_trusted_peers: static_trusted_peers.clone(),
         };
 
         let service = Self {
@@ -2045,6 +2064,7 @@ impl NetworkService {
             next_sync_id: 0,
             expected_validator_peer_ids,
             validator_peer_map,
+            static_trusted_peers,
             peer_validator_map: HashMap::new(),
             authenticated_validator_peer_map: HashMap::new(),
             authenticated_peer_validator_map: HashMap::new(),
@@ -5151,6 +5171,20 @@ impl NetworkService {
 
     /// Whether `peer` is known to be a member: a configured validator
     /// binding, or a peer authenticated as a validator.
+    /// A view_cert requester the server answers: a known member, or a peer
+    /// on the operator's static trusted list (the operator's declaration
+    /// of a member's address, valid before the member authenticates, e.g.
+    /// right after a restart).
+    /// A trusted-list peer is served only while it is connected.
+    fn is_view_cert_member_peer(&self, peer: &PeerId) -> bool {
+        self.is_known_validator_peer(peer)
+            || (self.swarm.is_connected(peer)
+                && self
+                    .static_trusted_peers
+                    .read()
+                    .is_ok_and(|set| set.contains(peer)))
+    }
+
     fn is_known_validator_peer(&self, peer: &PeerId) -> bool {
         self.authenticated_peer_validator_map.contains_key(peer)
             || self
@@ -5265,7 +5299,7 @@ impl NetworkService {
             } => {
                 // Served on the swarms that serve view reports (Profile-1
                 // participants); members only.
-                if !self.view_report_serving || !self.is_known_validator_peer(&peer) {
+                if !self.view_report_serving || !self.is_view_cert_member_peer(&peer) {
                     // No reply: the channel drops and the stream closes.
                     metrics::counter!("n42_view_cert_requests_dropped_total", "reason" => "not_member")
                         .increment(1);
@@ -6221,6 +6255,12 @@ impl NetworkService {
                     for addr in &addrs {
                         self.swarm.add_peer_address(peer_id, addr.clone());
                     }
+                }
+                if trusted && peer_id != *self.swarm.local_peer_id() {
+                    self.static_trusted_peers
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(peer_id);
                 }
                 self.reconnection.register_peer(peer_id, addrs, trusted);
             }
@@ -8220,6 +8260,123 @@ mod view_report_tests {
             service.pending_data_events.back(),
             Some(NetworkEvent::ViewReportRequest { request_id: 3, .. })
         ));
+    }
+
+    /// TC gap R2 after a restart (mxv1 case B): no member has authenticated
+    /// and there are no configured bindings, but a requester on the
+    /// operator's static trusted list is answered while connected; a peer
+    /// that is neither trusted nor a member is not. This node itself is
+    /// never on its own trusted list.
+    #[tokio::test]
+    async fn view_cert_serves_a_static_trusted_peer_before_it_authenticates() {
+        use crate::view_cert::{ViewCertBody, ViewCertResponse};
+        let genesis = B256::repeat_byte(0x44);
+        let build = |key: libp2p::identity::Keypair| {
+            let mut config = crate::transport::TransportConfig::for_network_size(4);
+            config.profile1_max_block_bytes = Some(64 << 20);
+            let swarm =
+                crate::transport::build_interop_participant_swarm(key, config, 0, genesis).unwrap();
+            let peer = *swarm.local_peer_id();
+            let (service, handle, _consensus_rx, data_rx) =
+                NetworkService::new_profile1_participant(
+                    swarm,
+                    HashMap::new(),
+                    false,
+                    1143,
+                    genesis,
+                    64 << 20,
+                )
+                .unwrap();
+            (service, handle, data_rx, peer)
+        };
+        let (mut server, server_handle, mut server_rx, server_peer) =
+            build(libp2p::identity::Keypair::generate_ed25519());
+        let (trusted, trusted_handle, mut trusted_rx, trusted_peer) =
+            build(libp2p::identity::Keypair::generate_ed25519());
+        let (stranger, stranger_handle, mut stranger_rx, _) =
+            build(libp2p::identity::Keypair::generate_ed25519());
+        server_handle
+            .register_peer(trusted_peer, Vec::new(), true)
+            .unwrap();
+        server_handle
+            .register_peer(server_peer, Vec::new(), true)
+            .unwrap();
+        server
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    server.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        let tasks = [
+            tokio::spawn(server.run()),
+            tokio::spawn(trusted.run()),
+            tokio::spawn(stranger.run()),
+        ];
+        trusted_handle.dial(addr.clone()).unwrap();
+        stranger_handle.dial(addr).unwrap();
+
+        let body = ViewCertBody {
+            kind: 3,
+            changes_hash: B256::ZERO,
+            cert: vec![0x5A; 300],
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut tick = tokio::time::interval(Duration::from_millis(1100));
+        let mut stranger_outcome = None;
+        let mut trusted_reply = None;
+        while trusted_reply.is_none() || stranger_outcome.is_none() {
+            tokio::select! {
+                _ = tick.tick() => {
+                    assert!(tokio::time::Instant::now() < deadline, "no view cert exchange");
+                    if trusted_reply.is_none() {
+                        trusted_handle.request_view_cert(server_peer, 16).unwrap();
+                    }
+                    if stranger_outcome.is_none() {
+                        stranger_handle.request_view_cert(server_peer, 17).unwrap();
+                    }
+                }
+                Some(event) = server_rx.recv() => {
+                    if let NetworkEvent::ViewCertRequest { request_id, view, peer } = event {
+                        assert_eq!((peer, view), (trusted_peer, 16), "only the trusted peer is handed up");
+                        server_handle
+                            .respond_view_cert(request_id, ViewCertResponse::Cert(body.clone()))
+                            .unwrap();
+                    }
+                }
+                Some(event) = trusted_rx.recv() => {
+                    if let NetworkEvent::ViewCertResponse { view: 16, outcome: Ok(reply), .. } = event {
+                        trusted_reply = Some(reply);
+                    }
+                }
+                Some(event) = stranger_rx.recv() => {
+                    // A refused stream closes: an error, never a reply. The
+                    // first ones may fail before the connection is up.
+                    if let NetworkEvent::ViewCertResponse { view: 17, outcome, .. } = event {
+                        assert!(outcome.is_err(), "a stranger is never answered");
+                        if trusted_reply.is_some() {
+                            stranger_outcome = Some(outcome);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(trusted_reply, Some(ViewCertResponse::Cert(body)));
+        assert_eq!(
+            server_handle.static_trusted_peers(),
+            vec![trusted_peer],
+            "never itself"
+        );
+        for task in tasks {
+            task.abort();
+        }
     }
 
     /// TC gap R2 over a real libp2p connection: a member is answered at

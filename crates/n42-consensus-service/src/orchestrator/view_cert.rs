@@ -99,27 +99,37 @@ impl ConsensusService {
 
     // ------------------------------------------------------------ client
 
-    /// The other members' peers that are connected now, one per peer.
+    /// The peers to ask: the other known members' peers and the operator's
+    /// static trusted peers (declared member addresses: right after a
+    /// restart no member has authenticated yet), connected now, one per
+    /// peer, never this node.
     fn view_cert_connected_members(&self) -> Vec<PeerId> {
-        let my_index = self.engine.my_index();
         let mut peers: Vec<PeerId> = self
-            .network
-            .all_validator_peers()
+            .view_cert_target_peers()
             .into_iter()
-            .filter(|(index, peer)| *index != my_index && self.connected_peers.contains(peer))
-            .map(|(_, peer)| peer)
+            .filter(|peer| self.connected_peers.contains(peer))
             .collect();
         peers.sort_unstable();
         peers.dedup();
         peers
     }
 
-    fn is_other_member_peer(&self, peer: &PeerId) -> bool {
+    fn view_cert_target_peers(&self) -> Vec<PeerId> {
         let my_index = self.engine.my_index();
-        self.network
+        let mut peers: Vec<PeerId> = self
+            .network
             .all_validator_peers()
             .into_iter()
-            .any(|(index, known)| index != my_index && known == *peer)
+            .filter(|(index, _)| *index != my_index)
+            .map(|(_, peer)| peer)
+            .collect();
+        // The handle never lists this node itself as trusted.
+        peers.extend(self.network.static_trusted_peers());
+        peers
+    }
+
+    fn is_other_member_peer(&self, peer: &PeerId) -> bool {
+        self.view_cert_target_peers().contains(peer)
     }
 
     /// One request for the current view to each of `peers`, through the

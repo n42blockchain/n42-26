@@ -286,3 +286,77 @@ With the check disabled, the test fails: kind 1 jumps to view 26.
 
 On Profile 1, `set_fixed_membership(true)` resolves every epoch to the
 genesis set, so this path does not fire there.
+
+## 10. Fix: the member set after a restart (mxv1 case B)
+
+**What happened.** In the live mxv1 round, m3 restarted from its journal.
+Its view_cert asks went to nobody: `asked=0` at start and again at 1, 3, 7
+and 15 s.
+
+**Why.** The client's target set was `NetworkHandle::all_validator_peers`.
+`validator_peer_map` is filled only in two ways:
+
+- from a configured PeerId binding (`route_expected_validator_peer`);
+  mxv1's genesis has none;
+- after a verified single-validator consensus message from that peer
+  (`authenticate_validator_peer`).
+
+After a restart the other members had moved on and sent nothing, so the
+map stayed empty. The server's members-only gate (`is_known_validator_peer`)
+had the same gap: it refused a freshly restarted requester as
+`not_member`.
+
+**Approach chosen: the operator's static trusted list.** n42-b2 preferred
+binding peers to a validator index at connect time, if that is cheap. It
+is not:
+
+- Noise authenticates only the libp2p key.
+- identify carries a *claimed* index. The service maps it only when it
+  equals a configured `expected_validator_peer_ids` binding, which mxv1
+  does not have.
+- No H2 status exchange is signed with the validator's BLS key.
+
+The only proof of an index today is a BLS-signed consensus message, and
+silent peers send none. Binding early would need a new signed handshake,
+which is a protocol change.
+
+The static trusted list is already the operator's declaration of the
+members' addresses: `N42_TRUSTED_PEERS`, and the auto-dialed deterministic
+validator addresses, both registered through `NetworkHandle::register_peer`
+with `trusted`.
+
+**Implementation.**
+
+- The service records those registrations in `static_trusted_peers`. Only
+  the operator's `RegisterPeer` command adds to it, never the service's
+  own reconnection upgrades, and this node's own PeerId is never added.
+  The set is shared with the handle (`NetworkHandle::static_trusted_peers`)
+  and exposed through `ConsensusNetwork::static_trusted_peers`.
+- **Client.** The ask targets are the connected peers that are known
+  members or on the trusted list, minus this node. The 1.05 s spacing, the
+  schedule and the cancel rules are unchanged.
+- **Server.** `is_view_cert_member_peer` serves a known member, or a
+  trusted-list peer only while it is connected. The 1/s per-peer limit and
+  the size caps are unchanged. This reads R2's "members only" with a
+  trusted static peer standing for the operator's declaration of a
+  member's address.
+- **Replies.** A reply from a trusted peer that is not a member (for
+  example a keyless follower) is verified exactly as any other reply.
+  There is no trust in its content and no change to penalties.
+
+**Tests.**
+
+- `restart_with_an_empty_member_map_asks_the_trusted_peers` (orchestrator):
+  - the node is the leader of the tenure that TC(10) leads to;
+  - the validator peer map is empty, the trusted peers and one stranger
+    are connected;
+  - R3(a) at the AM42 start asks the trusted peers (asked > 0) and not the
+    stranger, and R3(b) asks them again;
+  - a trusted peer's TC(10) moves the node to view 16, the first view of
+    its own tenure, with no penalty, and the asks are cancelled.
+- `view_cert_serves_a_static_trusted_peer_before_it_authenticates`
+  (libp2p): with no bindings and no authentication, a trusted requester
+  is answered and a stranger is not. The node's own PeerId is never in its
+  trusted set.
+- Both tests fail when the fix is removed: the first with `asked = 0`, the
+  second with no exchange.

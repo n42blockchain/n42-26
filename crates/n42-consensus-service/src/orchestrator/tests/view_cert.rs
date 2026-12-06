@@ -642,6 +642,81 @@ async fn r3a_start_view_asks_each_member_as_its_connection_comes_up() {
     assert!(requested(&net).is_empty());
 }
 
+/// mxv1 case B: a member restarts into its start view while the others,
+/// having moved on, are silent. No member has authenticated, so the
+/// validator peer map is empty; the operator's static trusted peers are the
+/// declared member addresses. R3(a) and R3(b) ask the connected trusted
+/// peers (never a connected stranger), the TC arrives, and the node enters
+/// its own tenure in time.
+#[tokio::test]
+async fn restart_with_an_empty_member_map_asks_the_trusted_peers() {
+    let peers: Vec<PeerId> = (0..N).map(|_| PeerId::random()).collect();
+    let stranger = PeerId::random();
+    // The member leading the tenure that TC(10) leads to (VAT(10) = 16).
+    let probe = member(0, 10, vote_qc(7), vec![]).0;
+    let me = probe.engine.leader_index_of_view(16) as u8;
+    let (mut node, net) = member(me, 10, vote_qc(7), vec![]);
+    assert!(net.all_validator_peers().is_empty(), "nobody authenticated");
+    let trusted: Vec<PeerId> = (0..N)
+        .filter(|i| *i != me)
+        .map(|i| peers[i as usize])
+        .collect();
+    net.set_static_trusted(trusted.clone());
+    // Profile 1 without PeerId bindings (mxv1): connected peers count
+    // toward AM42's quorum-of-peers gate.
+    node.unbound_validator_peers = true;
+    node.engine.set_proposal_floor(1);
+    node.am42.start_entry_pending = true;
+    for peer in trusted.iter().chain([&stranger]) {
+        node.handle_network_event(NetworkEvent::PeerConnected(*peer))
+            .await;
+    }
+
+    // R3(a): the AM42 start Timeout(10) asks every connected trusted peer.
+    node.track_am42().await;
+    assert_eq!(node.engine.current_view(), 10);
+    let asked = net.take_view_cert_requests();
+    assert!(!asked.is_empty(), "asked > 0");
+    assert!(asked.iter().all(|(_, view)| *view == 10));
+    assert_eq!(
+        sorted(asked.into_iter().map(|(p, _)| p).collect()),
+        sorted(trusted.clone()),
+        "the trusted peers, never the stranger"
+    );
+
+    // R3(b): the own Timeout arms the schedule; a due step asks them again
+    // (1.05 s after the (a) asks).
+    while let Ok(output) = node.output_rx.try_recv() {
+        node.handle_engine_output(output).await;
+    }
+    assert!(node.view_cert_deadline().is_some(), "(b) armed");
+    let now = std::time::Instant::now();
+    if let Some(cert) = node.view_cert.as_mut() {
+        cert.asker.on_own_timeout(
+            10,
+            now - Duration::from_secs(1),
+            now + Duration::from_secs(60),
+        );
+    }
+    node.fire_view_cert_ask();
+    let due = node.view_cert_deadline().expect("deferred (b) asks");
+    tokio::time::sleep_until(due).await;
+    node.fire_view_cert_ask();
+    assert_eq!(
+        requested(&net),
+        sorted(trusted.clone()),
+        "(b) asks them too"
+    );
+
+    // A trusted peer answers with TC(10): the node enters view 16, the
+    // first view of its own tenure, with no penalty.
+    reply(&mut node, trusted[0], 10, tc_body(&timeout_cert(10))).await;
+    assert_eq!(node.engine.current_view(), 16);
+    assert_eq!(node.engine.leader_index_of_view(16), u32::from(me));
+    assert!(net.take_view_cert_penalties().is_empty());
+    assert_eq!(node.view_cert_deadline(), None, "asks cancelled");
+}
+
 /// R3(b) and the limits: each scheduled ask sends one request to each
 /// connected member (never itself, never a stranger), and no member is
 /// asked twice within a second whatever the trigger.

@@ -6658,9 +6658,15 @@ mod tests {
             Arc<Mutex<Vec<(u64, n42_network::view_cert::ViewCertResponse)>>>,
         /// TC gap: each view-cert penalty.
         view_cert_penalties: Arc<Mutex<Vec<(n42_network::PeerId, &'static str)>>>,
+        /// The operator's static trusted peers.
+        static_trusted: Arc<RwLock<Vec<n42_network::PeerId>>>,
     }
 
     impl MockConsensusNetwork {
+        fn set_static_trusted(&self, peers: Vec<n42_network::PeerId>) {
+            *self.static_trusted.write().expect("mock trusted lock") = peers;
+        }
+
         fn with_peers(peers: Vec<(u32, n42_network::PeerId)>) -> Self {
             let peer_map = peers.into_iter().collect::<HashMap<_, _>>();
             Self {
@@ -7240,6 +7246,10 @@ mod tests {
                 .expect("mock direct messages lock")
                 .push((peer, msg));
             Ok(())
+        }
+
+        fn static_trusted_peers(&self) -> Vec<n42_network::PeerId> {
+            self.static_trusted.read().expect("mock trusted lock").clone()
         }
 
         fn all_validator_peers(&self) -> Vec<(u32, n42_network::PeerId)> {
