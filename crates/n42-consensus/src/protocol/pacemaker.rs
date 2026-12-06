@@ -43,7 +43,8 @@ pub struct Pacemaker {
     /// Cursor for circular buffer insertion.
     latency_cursor: usize,
     /// Duration the current deadline was armed with by the last
-    /// [`Self::reset_for_view`] (the base timeout before the first one).
+    /// [`Self::reset_for_view`] or [`Self::reset_for_timeout_repeat`] (the
+    /// base timeout before the first one).
     armed_timeout: Duration,
     /// Validator-set size the AM33 backoff group is derived from; 0 = none
     /// (group 1, the pre-AM33 rule).

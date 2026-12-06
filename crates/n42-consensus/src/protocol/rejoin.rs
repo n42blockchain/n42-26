@@ -5,8 +5,10 @@
 //! timeout, (b) evaluates the pending or standing proposal for its current
 //! view under the vote rules and E7a and votes if allowed, and (c) only if
 //! no vote was cast, broadcasts Timeout(v) at once. A leader that cannot
-//! build at its own view times out at once (item 4). The base-rate Timeout
-//! re-broadcast while backing off (item 2) is deferred to v1.4.
+//! build at its own view times out at once (item 4). While a view has no
+//! TC its Timeout is re-sent every base (`base_eff`) on Profile 1, whatever
+//! the back-off (`ConsensusEngine::arm_timeout_repeat_timer`). A start
+//! whose journal holds Timeout(v) for the restart view re-sends it at once.
 
 use super::round::Phase;
 use super::state_machine::ConsensusEngine;
@@ -83,16 +85,26 @@ impl ConsensusEngine {
             self.pacemaker.reset_for_view(view, 0);
         }
 
-        // Restart announce at once: this node signed Timeout(v) for the view
-        // it restarts into (the vote log's Timeout watermark), so it re-sends
-        // that Timeout now instead of waiting for the timer, even if it had
-        // voted in v before timing out. Same view, `c` unchanged (E7a: no
-        // vote and no build follow in v).
-        if keep_backoff && self.round_state.timed_out_in(view) {
-            tracing::info!(target: "n42::cl::rejoin", view, "AM42: restarted after Timeout(v), re-sending it at once");
-            let outcome = self.announce_timeout()?;
-            tracing::info!(target: "n42::cl::rejoin", view, ?outcome, "AM42: entered live operation");
-            return Ok(outcome);
+        // Restart announce at once: this node signed Timeout(v) for exactly
+        // the view it restarts into (the vote log's Timeout watermark), so it
+        // re-sends that Timeout now instead of waiting for the timer, even if
+        // it had voted in v before timing out. Same view, `c` unchanged (E7a:
+        // no vote and no build follow in v).
+        if keep_backoff {
+            let signed = self.round_state.last_timeout_view();
+            if signed == view {
+                tracing::info!(target: "n42::cl::rejoin", view, "AM42: restarted after Timeout(v), re-sending it at once");
+                let outcome = self.announce_timeout()?;
+                tracing::info!(target: "n42::cl::rejoin", view, ?outcome, "AM42: entered live operation");
+                return Ok(outcome);
+            }
+            // A Timeout above the restart view (a stale snapshot): this node
+            // already left the view; it signs nothing in it and waits for
+            // sync to bring it forward.
+            if signed > view {
+                tracing::warn!(target: "n42::cl::rejoin", view, timeout_view = signed, "AM42: restarted below its last Timeout; nothing signed in this view");
+                return Ok(RejoinEntry::Silent);
+            }
         }
 
         // (b) The pending or standing proposal, under the vote rules and E7a.
@@ -157,8 +169,11 @@ impl ConsensusEngine {
     pub fn announce_timeout(&mut self) -> ConsensusResult<RejoinEntry> {
         self.check_signing_profile()?;
         let view = self.round_state.current_view();
+        // Never a Timeout below one already signed (a restart from a stale
+        // snapshot): it would add nothing and the watermark must not drop.
         if !crate::validator::certifiable_view(view)
             || !self.is_local_validator_active_for_view(view)
+            || self.round_state.last_timeout_view() > view
         {
             return Ok(RejoinEntry::Silent);
         }

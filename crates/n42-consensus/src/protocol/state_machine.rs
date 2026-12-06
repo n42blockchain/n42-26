@@ -9349,6 +9349,53 @@ mod tests {
         }
     }
 
+    /// S1: a restart into view V below the journalled Timeout view S (a
+    /// stale snapshot) signs no Timeout(V), neither at the start entry nor
+    /// through the AM42 announce, and the watermark stays S.
+    #[test]
+    fn start_entry_below_a_journalled_timeout_signs_nothing() {
+        let (base, max) = chain94_effective_timers();
+        let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 1, true);
+        let (output_tx, mut rx) = mpsc::channel(64);
+        let (view, signed) = (3, 5);
+        let mut engine = ConsensusEngine::with_recovered_state(
+            0,
+            sks[0].clone(),
+            EpochManager::new(vs),
+            base,
+            max,
+            output_tx,
+            view,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            2,
+            0,
+        );
+        enable_test_h2(&mut engine);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        engine.set_timeout_floor(signed);
+        assert_eq!(
+            engine.enter_live_at_start(false).expect("start entry"),
+            crate::RejoinEntry::Silent
+        );
+        assert_eq!(
+            engine.announce_timeout().expect("announce"),
+            crate::RejoinEntry::Silent
+        );
+        let sent = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|output| {
+                matches!(
+                    output,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(_))
+                )
+            })
+            .count();
+        assert_eq!(sent, 0, "no Timeout signed below view {signed}");
+        assert_eq!(engine.round_state.last_timeout_view(), signed);
+        assert_eq!(engine.current_view(), view);
+        assert_eq!(engine.consecutive_timeouts(), 2);
+    }
+
     /// AM42 item 1, order (a)-(c): the timer restarts at base, the standing
     /// proposal whose block finished importing during catch-up is voted, and
     /// no Timeout follows because a vote was cast.

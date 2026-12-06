@@ -240,3 +240,57 @@ Test: `state_machine::tests::start_entry_resends_a_journalled_timeout_at_once`.
 Results: n42-consensus lib 417, n42-consensus-service lib 540 (7 ignored);
 n42-consensus + n42-consensus-service, 17 targets: 1093 passed, 0 failed; clippy
 clean.
+
+## 8. Review S1: monotonic vote-log watermarks; announce only at the exact view
+
+Finding (independent review of 3e34147d, treated as a pin blocker):
+- `rejoin.rs` tested `timed_out_in(view)`, i.e. `view <= last_timeout_view`.
+- The case: the snapshot write failed (`persist_view_change` only logs) and the
+  vote log holds Timeout(S) above the restart view V.
+- The start entry then signed a new Timeout(V). `FileVoteLog::record_timeout`
+  → `record_at` wrote the raw value, so the durable Timeout watermark dropped
+  from S to V.
+- After a second crash and a TC to V+1, the node could vote in V+1 although it
+  had already sent Timeout(V+1). That breaks E7a.
+
+Fix:
+1. `FileVoteLog::record_at` (`crates/n42-consensus-service/src/persistence.rs`)
+   is monotonic for all four u64 slots. Under the file lock it reads the stored
+   value and writes only when the new value is not lower. A lower value is not
+   written: the stored one stays and is synced again, with a warning.
+   - An equal value is rewritten on purpose: a repeat Timeout retries a record
+     whose earlier sync failed.
+   - The one intended lowering is explicit: the AM43 floor sentinel
+     `VOTE_FLOOR_UNKNOWN` (u64::MAX) is replaced by the floor a view report
+     sets (V14-1). After that the floor only rises.
+   - No other caller lowers a slot. The engine writes its in-memory watermarks,
+     which only rise; CP1 `init_snapshot` refuses a directory that already holds
+     `vote_log.bin`; no rollback tool writes the file.
+2. The restart announce (`crates/n42-consensus/src/protocol/rejoin.rs`) now
+   requires `last_timeout_view() == view`. With a journalled Timeout above the
+   restart view, the start entry returns `Silent` and signs nothing. A sync
+   brings the node forward. `announce_timeout` also refuses any view below the
+   last Timeout (`Silent`), which covers the AM42 leader-behind path.
+
+Tests (each fails on the code before the fix):
+- `persistence::tests::vote_log_watermarks_never_go_down`: after a fresh open,
+  lower writes to the vote, commit vote, timeout and floor slots leave 9/8/7/6.
+  An equal value is rewritten. The floor sentinel is replaced by 5, and a later
+  2 does not lower it.
+- `state_machine::tests::start_entry_below_a_journalled_timeout_signs_nothing`:
+  restart into view 3 with Timeout watermark 5. The start entry and the
+  announce both return `Silent`; no Timeout is sent; the watermark stays 5; c is
+  unchanged.
+- `orchestrator::tests::am42_rejoin::restart_below_the_journalled_timeout_signs_nothing_and_keeps_the_watermark`:
+  the same case through the orchestrator start entry with a real `FileVoteLog`.
+  No Timeout is sent, and `vote_log.bin` still holds 5.
+
+Nits: N1, the `rejoin.rs` module doc no longer says the base-rate repeat is
+deferred to v1.4; N2, the `pacemaker.rs` `armed_timeout` doc names
+`reset_for_timeout_repeat`. N3-N6 are left as they are, and so is the restart
+timer, per the ruling.
+
+Results: n42-chainspec lib 41, n42-consensus lib 418, n42-consensus-service lib
+542 (7 ignored), n42-node lib 369 (12 ignored); the four crates together, 51
+targets: 1658 passed, 0 failed, 30 ignored. clippy `-D warnings` is clean on
+n42-consensus, n42-consensus-service, n42-node and n42-node-bin.

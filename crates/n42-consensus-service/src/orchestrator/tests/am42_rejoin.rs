@@ -435,3 +435,46 @@ async fn crash_after_am42_announce_keeps_the_uncounted_count() {
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
     assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
 }
+
+/// S1: the snapshot is stale (its write failed after view 3), but the vote
+/// log holds Timeout(5). The restarted node at view 3 signs no Timeout(3) at
+/// its start entry, and the durable Timeout watermark stays 5.
+#[tokio::test]
+async fn restart_below_the_journalled_timeout_signs_nothing_and_keeps_the_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log_path = dir.path().join("vote_log.bin");
+    {
+        let log = crate::persistence::FileVoteLog::open(vote_log_path.clone()).unwrap();
+        use n42_consensus::VoteLogWriter;
+        log.record_timeout(5).unwrap();
+    }
+    let record = crate::persistence::load_vote_log(&vote_log_path).unwrap();
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        test_key(0),
+        EpochManager::new(backoff_validator_set()),
+        12_000,
+        60_000,
+        output_tx,
+        3,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        2,
+        record.last_voted_view,
+        record.last_commit_voted_view,
+        Arc::new(crate::persistence::FileVoteLog::open(vote_log_path.clone()).unwrap()),
+    );
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    engine.set_proposal_floor(3);
+    engine.set_timeout_floor(record.last_timeout_view);
+    let mut restarted = backoff_orchestrator(engine, output_rx);
+    assert!(run_start_entry(&mut restarted).await.is_empty());
+    assert_eq!(restarted.engine.current_view(), 3);
+    assert_eq!(
+        crate::persistence::load_vote_log(&vote_log_path)
+            .unwrap()
+            .last_timeout_view,
+        5
+    );
+}

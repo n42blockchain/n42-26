@@ -950,20 +950,42 @@ impl FileVoteLog {
         self
     }
 
-    fn record_at(&self, offset: u64, view: u64, abort_point: &str) -> ConsensusResult<()> {
+    /// Writes the watermark at `offset` and syncs it. Monotonic: under the
+    /// file lock the stored value is read first, and a lower `view` is not
+    /// written (the stored, higher watermark stays; it is synced again). An
+    /// equal value is rewritten, so a repeat retries a record whose earlier
+    /// sync failed. `replaceable` is a stored sentinel any value may replace
+    /// (the AM43 floor's [`n42_consensus::VOTE_FLOOR_UNKNOWN`]).
+    fn record_at(
+        &self,
+        offset: u64,
+        view: u64,
+        abort_point: &str,
+        replaceable: Option<u64>,
+    ) -> ConsensusResult<()> {
         let mut guard = self
             .file
             .lock()
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
         use crate::view_entry::JournalFile;
-        self.io
-            .write_at(
-                JournalFile::VoteLog,
-                &mut guard,
-                offset,
-                &view.to_le_bytes(),
-            )
+        let mut stored = [0u8; 8];
+        guard
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| guard.read_exact(&mut stored))
             .map_err(map_io_err)?;
+        let stored = u64::from_le_bytes(stored);
+        if view >= stored || replaceable == Some(stored) {
+            self.io
+                .write_at(
+                    JournalFile::VoteLog,
+                    &mut guard,
+                    offset,
+                    &view.to_le_bytes(),
+                )
+                .map_err(map_io_err)?;
+        } else {
+            tracing::warn!(target: "n42::cl::vote_log", offset, view, stored, "vote log watermark kept: never lowered");
+        }
         self.io
             .sync_data(JournalFile::VoteLog, &guard)
             .map_err(map_io_err)?;
@@ -974,7 +996,7 @@ impl FileVoteLog {
 
 impl VoteLogWriter for FileVoteLog {
     fn record_vote(&self, view: u64) -> ConsensusResult<()> {
-        self.record_at(0, view, "vote_persisted")
+        self.record_at(0, view, "vote_persisted", None)
     }
 
     fn ensure_block_durable(
@@ -1015,16 +1037,23 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_commit_vote(&self, view: u64) -> ConsensusResult<()> {
-        self.record_at(VOTE_LOG_FIELD_BYTES, view, "vote_persisted")
+        self.record_at(VOTE_LOG_FIELD_BYTES, view, "vote_persisted", None)
     }
 
     fn record_timeout(&self, view: u64) -> ConsensusResult<()> {
         // A separate abort point: the vote kill tools keep matching votes only.
-        self.record_at(VOTE_LOG_TIMEOUT_OFFSET, view, "timeout_persisted")
+        self.record_at(VOTE_LOG_TIMEOUT_OFFSET, view, "timeout_persisted", None)
     }
 
     fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {
-        self.record_at(VOTE_LOG_FLOOR_OFFSET, view, "vote_floor_persisted")
+        // The interim "no floor" sentinel is replaced by the floor a view
+        // report later sets (V14-1); otherwise the floor only rises.
+        self.record_at(
+            VOTE_LOG_FLOOR_OFFSET,
+            view,
+            "vote_floor_persisted",
+            Some(n42_consensus::VOTE_FLOOR_UNKNOWN),
+        )
     }
 
     fn record_timeout_count(&self, view: u64, count: u32) -> ConsensusResult<()> {
@@ -1268,6 +1297,51 @@ mod tests {
             load_last_vote_views(&path).unwrap(),
             (u64::MAX, u64::MAX - 1)
         );
+    }
+
+    /// S1: every watermark is monotonic on disk. A lower write (a restart
+    /// from a stale snapshot signing at a lower view) leaves the higher
+    /// value, read back through a fresh open; the AM43 floor sentinel is
+    /// still replaceable by a real floor, which then only rises.
+    #[test]
+    fn vote_log_watermarks_never_go_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        {
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            log.record_vote(9).unwrap();
+            log.record_commit_vote(8).unwrap();
+            log.record_timeout(7).unwrap();
+            log.record_vote_floor(6).unwrap();
+        }
+        {
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            log.record_timeout(3).unwrap();
+            log.record_vote(2).unwrap();
+            log.record_commit_vote(1).unwrap();
+            log.record_vote_floor(4).unwrap();
+            // Equal values are rewritten (a repeat retries the sync).
+            log.record_timeout(7).unwrap();
+        }
+        let _reopened = FileVoteLog::open(path.clone()).unwrap();
+        assert_eq!(
+            load_vote_log(&path).unwrap(),
+            VoteLogRecord {
+                last_voted_view: 9,
+                last_commit_voted_view: 8,
+                last_timeout_view: 7,
+                vote_floor: 6,
+            }
+        );
+
+        let floor_path = dir.path().join("floor_vote_log.bin");
+        let log = FileVoteLog::open(floor_path.clone()).unwrap();
+        log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+            .unwrap();
+        log.record_vote_floor(5).unwrap();
+        log.record_vote_floor(2).unwrap();
+        drop(log);
+        assert_eq!(load_vote_log(&floor_path).unwrap().vote_floor, 5);
     }
 
     #[test]
