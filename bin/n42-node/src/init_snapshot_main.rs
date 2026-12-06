@@ -58,7 +58,7 @@ use reth_provider::{
 };
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
-use reth_storage_api::StorageSettingsCache;
+use reth_storage_api::{ChainStateBlockWriter, StorageSettingsCache};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -329,6 +329,12 @@ fn cp1_init(
         for stage in StageId::ALL {
             provider_rw.save_stage_checkpoint(stage, StageCheckpoint::new(pivot.0))?;
         }
+        // P is committed (its Commit QC is the anchor) and its state is the
+        // bundle's: the node answers `safe` and `finalized` with P from its
+        // first boot, before any forkchoice update. Both keys are written:
+        // reth reads the finalized number as the first ChainState entry.
+        provider_rw.save_safe_block_number(pivot.0)?;
+        provider_rw.save_finalized_block_number(pivot.0)?;
         provider_factory.static_file_provider().commit()?;
         provider_rw.commit()?;
     }

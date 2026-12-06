@@ -759,6 +759,120 @@ async fn e14_commit_forkchoice_tags() {
     }
 }
 
+/// A Profile-1 orchestrator over a mock execution layer whose E14 tags read
+/// `links`, an empty persisted marker, the database tip `tip` and the stored
+/// tags `floor` (reth's safe/finalized at boot).
+fn tagged_orchestrator(
+    links: std::collections::HashMap<B256, (u64, B256)>,
+    tip: (u64, B256),
+    floor: (Option<u64>, Option<u64>),
+) -> (ConsensusService, Arc<MockExecutionLayer>, crate::fcu_tags::ForkchoiceTags) {
+    let (_, gate) = v1();
+    let (engine, output_rx) = make_test_engine();
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+    let tags = crate::fcu_tags::ForkchoiceTags::new(move |hash| links.get(hash).copied(), || None)
+        .with_database_tip(move || Some(tip))
+        .with_floor(floor.0, floor.1);
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+        .with_profile1_gate(gate)
+        .with_fcu_tags(tags.clone());
+    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    orch.el = Some(mock.clone());
+    orch.async_finalize_fcu = false;
+    (orch, mock, tags)
+}
+
+/// D3/D4 after a CP1 bundle start at P: reth already answers safe =
+/// finalized = P (stored by the init), the startup update asserts nothing
+/// below P, and the first commit's update carries safe and finalized at or
+/// above P (finalized from reth's database tip, its persisted marker still
+/// empty). No update ever names a tag below P.
+#[tokio::test]
+async fn e14_a_bundle_start_never_sends_tags_below_the_pivot() {
+    const P: u64 = 40;
+    let below = B256::repeat_byte(0x3f);
+    let pivot = B256::repeat_byte(0x40);
+    let next = remembered_header(P + 1, pivot, |header| header.header.gas_limit += 3).hash();
+    let links = std::collections::HashMap::from([
+        (next, (P + 1, pivot)),
+        (pivot, (P, below)),
+        (below, (P - 1, B256::repeat_byte(0x3e))),
+    ]);
+    let (mut orch, mock, tags) = tagged_orchestrator(links, (P, pivot), (Some(P), Some(P)));
+    orch.head_block_hash = pivot;
+    orch.head_block_number = P;
+
+    orch.announce_startup_forkchoice_tags().await;
+    assert!(mock.fcu_states().is_empty(), "E14 would name P-1: nothing is sent");
+    assert_eq!(tags.floor(), (P, P));
+
+    orch.pending_block_data
+        .insert(next, test_block_data(pivot, next, 10).into());
+    orch.handle_engine_output(EngineOutput::BlockCommitted {
+        view: 10,
+        block_hash: next,
+        commit_qc: QuorumCertificate::genesis(),
+        validator_changes: None,
+    })
+    .await;
+    orch.handle_commit_execution_timeout(10, next);
+    if let Ok(Some((hash, view, outcome, ts))) =
+        tokio::time::timeout(Duration::from_secs(2), orch.import_done_rx.recv()).await
+    {
+        orch.handle_import_done(hash, view, outcome, ts).await;
+    }
+    let states = mock.fcu_states();
+    assert_eq!(states.first(), Some(&(next, pivot, pivot)), "{states:?}");
+    for (_, safe, finalized) in &states {
+        assert!(*safe == B256::ZERO || *safe == pivot, "{states:?}");
+        assert!(*finalized == B256::ZERO || *finalized == pivot, "{states:?}");
+    }
+}
+
+/// D3c on a restart with nothing committed yet in this run: the startup
+/// update names the restored head with its E14 tags (finalized from the
+/// database tip), above the stored tags, so a node that never commits again
+/// answers both tags from this run.
+#[tokio::test]
+async fn e14_the_startup_forkchoice_names_the_restored_head() {
+    let p7 = B256::repeat_byte(0x57);
+    let p8 = B256::repeat_byte(0x58);
+    let p9 = B256::repeat_byte(0x59);
+    let links = std::collections::HashMap::from([
+        (p9, (9u64, p8)),
+        (p8, (8, p7)),
+        (p7, (7, B256::repeat_byte(0x56))),
+    ]);
+    let (mut orch, mock, tags) = tagged_orchestrator(links, (9, p9), (Some(7), Some(7)));
+    orch.head_block_hash = p9;
+    orch.announce_startup_forkchoice_tags().await;
+    assert_eq!(mock.fcu_states(), vec![(p9, p8, p8)]);
+    assert_eq!(tags.floor(), (8, 8));
+}
+
+/// D3c on a genesis start: genesis is head, safe and finalized. Off Profile
+/// 1 (no tags) no startup update is sent.
+#[tokio::test]
+async fn e14_the_startup_forkchoice_on_a_genesis_start() {
+    let genesis = B256::repeat_byte(0x60);
+    let links = std::collections::HashMap::from([(genesis, (0u64, B256::ZERO))]);
+    let (mut orch, mock, _tags) = tagged_orchestrator(links, (0, genesis), (None, None));
+    orch.head_block_hash = genesis;
+    orch.announce_startup_forkchoice_tags().await;
+    assert_eq!(mock.fcu_states(), vec![(genesis, genesis, genesis)]);
+
+    let (engine, output_rx) = make_test_engine();
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+    let mut plain = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    plain.el = Some(mock.clone());
+    plain.head_block_hash = genesis;
+    plain.announce_startup_forkchoice_tags().await;
+    assert!(mock.fcu_states().is_empty());
+}
+
 /// Phase B pitfall (design 3.6): with Round 1 cast on the check, a quorum
 /// can commit a block before this node's import of it completes. The commit
 /// is held, not re-imported beside the running import, and is finalised

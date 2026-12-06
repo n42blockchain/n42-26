@@ -4,6 +4,7 @@
 use super::*;
 use crate::cp1::fixture::{Fixture, genesis_text};
 use reth_provider::HeaderProvider;
+use reth_storage_api::ChainStateBlockReader;
 
 struct Run {
     fixture: Fixture,
@@ -200,6 +201,31 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    // P is reth's stored safe and finalized block, so the node answers both
+    // tags from its first boot: the provider the node builds loads them
+    // before any forkchoice update.
+    {
+        let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+        let Environment {
+            provider_factory, ..
+        } = run
+            .args(&[])
+            .env
+            .init::<N42Node>(AccessRights::RO, runner.runtime())
+            .unwrap();
+        {
+            let provider = provider_factory.database_provider_ro().unwrap();
+            assert_eq!(provider.last_safe_block_number().unwrap(), Some(3));
+            assert_eq!(provider.last_finalized_block_number().unwrap(), Some(3));
+        }
+        let blockchain =
+            reth_provider::providers::BlockchainProvider::new(provider_factory).unwrap();
+        let in_memory = blockchain.canonical_in_memory_state();
+        let pivot = alloy_eips::BlockNumHash::new(3, p);
+        assert_eq!(in_memory.get_safe_num_hash(), Some(pivot));
+        assert_eq!(in_memory.get_finalized_num_hash(), Some(pivot));
     }
 
     // A second init into the same directories is refused.

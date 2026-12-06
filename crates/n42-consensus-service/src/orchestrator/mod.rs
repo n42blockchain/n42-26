@@ -4811,6 +4811,47 @@ impl ConsensusService {
         crate::fcu_tags::forkchoice_state(self.fcu_tags.as_ref(), head, committed)
     }
 
+    /// E14 at startup (Profile 1): one forkchoice update naming the restored
+    /// committed head with its tags, so a node that never commits after the
+    /// start still answers `safe` and `finalized` from this run's knowledge.
+    ///
+    /// The head is the execution layer's own head at start (or the block the
+    /// journal replay just made canonical), so no block becomes canonical
+    /// here. It is used only when it is the committed block or an ancestor of
+    /// it by known links (or no block is committed yet: a genesis or CP1
+    /// bundle start); a head that may lie above the committed block is left
+    /// alone. Tags below the high-water marks are sent as zero, and an update
+    /// that would assert neither tag is not sent.
+    pub(super) async fn announce_startup_forkchoice_tags(&mut self) {
+        let (Some(el), Some(tags)) = (self.el.clone(), self.fcu_tags.as_ref()) else {
+            return;
+        };
+        let head = self.head_block_hash;
+        if head == B256::ZERO {
+            return;
+        }
+        let committed = self.engine.last_committed_qc().block_hash;
+        if committed != B256::ZERO && !tags.descends_from(committed, head) {
+            info!(target: "n42::profile1", %head, %committed, "startup forkchoice tags skipped: the head is not known to be committed");
+            return;
+        }
+        let state = self.fcu_state(head, head);
+        if state.safe_block_hash == B256::ZERO && state.finalized_block_hash == B256::ZERO {
+            debug!(target: "n42::profile1", %head, floor = ?tags.floor(), "startup forkchoice tags: nothing above the stored tags");
+            return;
+        }
+        match el
+            .fork_choice_updated_for(ExecutionPath::HISTORICAL_SEQUENTIAL, state)
+            .await
+        {
+            Ok(result) => info!(target: "n42::profile1", %head, safe = %state.safe_block_hash,
+                finalized = %state.finalized_block_hash, status = ?result.payload_status.status,
+                "startup forkchoice tags sent"),
+            Err(error) => warn!(target: "n42::profile1", %head, %error,
+                "startup forkchoice tags could not be sent"),
+        }
+    }
+
     /// Stamps gov5's committee-evidence root into every payload this node
     /// builds (`parentBeaconRoot = Blake3(parent evidence)`); the execution
     /// side verifies the same link on import.
@@ -5065,6 +5106,7 @@ impl ConsensusService {
         }
 
         if !self.halted() {
+            self.announce_startup_forkchoice_tags().await;
             self.initialize_startup_schedule().await;
         }
 
