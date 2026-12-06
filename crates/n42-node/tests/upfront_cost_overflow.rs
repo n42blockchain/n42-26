@@ -254,6 +254,7 @@ fn build(chain: &TestChain, pool: &TestPool) -> (Vec<B256>, u64) {
                 .with_skip_state_root(true),
             args,
             |attributes| Box::new(pool.best_transactions_with_attributes(attributes)),
+            &Default::default(),
         )
         .expect("the build")
         .into_payload()

@@ -1,9 +1,9 @@
-# devlog-250: phone step 2, durable signed-height record (n42-mobile-ffi)
+# devlog-257: phone step 2, durable signed-height record (n42-mobile-ffi)
 
 Date: 2026-12-06. Branch `feat/phone-signed-height-record`, base origin/main 35b99e77.
 Plan: `/data/n42-build/lc-phone/plan.md` step 2 (approved by n42-b2). Spec: n42-rs
 `docs/spec/LIGHT_CLIENT_PROOF_V1.md` §5 rule 3 (sha256 1807d176…cff7, the version with the tx-root rule).
-Numbered 250 because 249 is taken by a concurrent devlog (p1-7702-admission).
+Numbered 257: 249, 250 (rpc-sealed-header) and 251-256 were taken by concurrent devlogs.
 
 ## 1. Design decisions
 

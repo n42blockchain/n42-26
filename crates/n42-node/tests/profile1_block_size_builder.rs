@@ -190,6 +190,7 @@ async fn a_block_built_to_the_cap_passes_block_size_with_a_4096_byte_extra() {
             .with_skip_state_root(true),
         args,
         |attributes| Box::new(pool.best_transactions_with_attributes(attributes)),
+        &Default::default(),
     )
     .expect("the build")
     .into_payload()
