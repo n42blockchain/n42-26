@@ -2,6 +2,7 @@
 //! `B = N + 1`; consensus has committed `N`. Every entry must answer at `N`.
 
 use super::*;
+use n42_consensus_service::committed_head::CommittedHead;
 use crate::rpc_batch::ConcurrentBatchLayer;
 use alloy_primitives::U256;
 use jsonrpsee::{
@@ -696,7 +697,7 @@ async fn other_subscriptions_are_reths() {
 /// Cold start: reth restarts with the persisted, uncommitted B as its head
 /// and the orchestrator publishes the CommitQC's block N
 /// (`publish_startup_committed_head`): latest answers N, and B only once
-/// committed. Before anything is published, requests pass through.
+/// committed. Before anything is published, latest is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_on_a_persisted_uncommitted_head_answers_the_committed_block() {
     let chain = Arc::new(MockChain::default());
@@ -706,10 +707,11 @@ async fn a_restart_on_a_persisted_uncommitted_head_answers_the_committed_block()
     tip.set_chain(chain.clone());
     let d1 = D1 { chain, head, tip };
     let (url, _server) = d1.server().await;
+    let refused = post(&url, call(1, "eth_blockNumber", json!([]))).await;
     assert_eq!(
-        result(&url, "eth_blockNumber", json!([])).await,
-        json!("0xb"),
-        "nothing published yet: reth's head"
+        refused["error"]["code"],
+        json!(LATEST_UNAVAILABLE_CODE),
+        "before start-up decides, reth's head B is not served"
     );
     d1.commit(10);
     assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xa"));
@@ -720,4 +722,137 @@ async fn a_restart_on_a_persisted_uncommitted_head_answers_the_committed_block()
     assert_eq!(result(&url, "eth_getBlockByNumber", json!(["0xb", false])).await, Value::Null);
     d1.commit(11);
     assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xb"));
+}
+
+/// An attached tip whose start-up has not decided; reth's head is B = 11.
+fn undecided() -> D1 {
+    let chain = Arc::new(MockChain::default());
+    chain.best.store(11, Ordering::SeqCst);
+    let head = CommittedHeadHandle::default();
+    let tip = CommittedTip::new(Some(head.clone()));
+    tip.set_chain(chain.clone());
+    D1 { chain, head, tip }
+}
+
+fn assert_unavailable(answer: &Value, what: &str) {
+    assert_eq!(answer["error"]["code"], json!(LATEST_UNAVAILABLE_CODE), "{what}: {answer}");
+    assert_eq!(answer["error"]["message"], json!(LATEST_UNAVAILABLE_MESSAGE), "{what}");
+    assert_eq!(answer["error"]["data"], json!({"retryable": true}), "{what}");
+}
+
+/// Before start-up decides, every latest-class request gets the retryable
+/// error; numbers and hashes pass; after a publish latest is N.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn before_the_startup_decision_latest_requests_are_refused_retryably() {
+    let d1 = undecided();
+    assert_eq!(d1.tip.resolve_latest(), Latest::Unknown);
+    let (url, _server) = d1.server().await;
+    let account = "0x0000000000000000000000000000000000000001";
+    for (method, params) in [
+        ("eth_blockNumber", json!([])),
+        ("eth_getBlockByNumber", json!(["latest", false])),
+        ("eth_getHeaderByNumber", json!(["latest"])),
+        ("eth_getBalance", json!([account, null])),
+        ("eth_getBalance", json!([account])),
+        ("eth_call", json!([{}, {"blockNumber": "latest"}])),
+        ("eth_getStorageAt", json!([account, "0x0", "latest"])),
+        ("eth_getLogs", json!([{}])),
+        ("eth_getLogs", json!([{"fromBlock": "0x1"}])),
+        ("eth_newFilter", json!([{}])),
+        ("eth_newBlockFilter", json!([])),
+        ("eth_getFilterChanges", json!(["0x01"])),
+        ("eth_getFilterLogs", json!(["0x01"])),
+    ] {
+        let answer = post(&url, call(1, method, params.clone())).await;
+        assert_unavailable(&answer, &format!("{method} {params}"));
+    }
+    // Numbers and hashes pass through as before.
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["0xa", false])).await["hash"],
+        json!(h(10))
+    );
+    assert_eq!(result(&url, "eth_getBalance", json!([account, "0x9"])).await, json!("0x9"));
+    assert_eq!(
+        result(&url, "eth_getBlockByHash", json!([h(10), false])).await["number"],
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_getLogs", json!([{"fromBlock": "0x9", "toBlock": "0xa"}])).await
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(result(&url, "eth_uninstallFilter", json!(["0x01"])).await, json!(false));
+    // A batch is refused entry by entry.
+    let batch = post(
+        &url,
+        json!([call(1, "eth_blockNumber", json!([])), call(2, "eth_getBlockByNumber", json!(["0xa", false]))]),
+    )
+    .await;
+    let answers = batch.as_array().unwrap();
+    let by_id = |id: u64| answers.iter().find(|answer| answer["id"] == json!(id)).unwrap();
+    assert_unavailable(by_id(1), "batched eth_blockNumber");
+    assert_eq!(by_id(2)["result"]["number"], json!("0xa"));
+
+    // A published head reth does not know yet is still unknown.
+    d1.head.publish(CommittedHead {
+        hash: B256::repeat_byte(0xee),
+        view: 1,
+    });
+    assert_unavailable(&post(&url, call(1, "eth_blockNumber", json!([]))).await, "unresolved head");
+
+    d1.commit(10);
+    assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xa"));
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["latest", false])).await["hash"],
+        json!(h(10))
+    );
+}
+
+/// An explicit pass-through decision serves reth's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_an_explicit_pass_through_decision_requests_pass_through() {
+    let d1 = undecided();
+    d1.head.pass_through();
+    assert_eq!(d1.tip.resolve_latest(), Latest::PassThrough);
+    let (url, _server) = d1.server().await;
+    assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xb"));
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["latest", false])).await["number"],
+        json!("0xb")
+    );
+    // The first commit ends it.
+    d1.commit(10);
+    assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xa"));
+}
+
+/// newHeads and logs subscriptions before the decision get the retryable
+/// error; after a publish they follow the committed head; other kinds are
+/// reth's throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriptions_before_the_startup_decision_are_refused() {
+    let d1 = undecided();
+    let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
+    for params in [vec![json!("newHeads")], vec![json!("logs"), json!({})]] {
+        let refused = module.subscribe_unbounded("eth_subscribe", params).await;
+        match refused {
+            Err(jsonrpsee::core::server::MethodsError::JsonRpc(error)) => {
+                assert_eq!(error.code(), LATEST_UNAVAILABLE_CODE);
+                assert_eq!(error.message(), LATEST_UNAVAILABLE_MESSAGE);
+            }
+            other => panic!("expected the retryable error, got {:?}", other.map(|_| ())),
+        }
+    }
+    let mut pending = module
+        .subscribe_unbounded("eth_subscribe", ["newPendingTransactions"])
+        .await
+        .unwrap();
+    assert_eq!(next_item(&mut pending).await, Some(json!("0xabc")));
+
+    d1.commit(10);
+    let mut heads = module.subscribe_unbounded("eth_subscribe", ["newHeads"]).await.unwrap();
+    assert_eq!(next_item(&mut heads).await, None, "B is not emitted");
+    d1.commit(11);
+    assert_eq!(next_item(&mut heads).await.unwrap()["hash"], json!(h(11)));
 }
