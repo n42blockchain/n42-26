@@ -3,7 +3,7 @@
   "source": "https://github.com/paradigmxyz/reth",
   "upstream_tag": "v2.11.0",
   "upstream_commit": "b9abbcc1b982755baa9021e6874e2e58936ca65f",
-  "adapted_commit": "61b79664195f5ffe61870f612620085ac00358d8",
+  "adapted_commit": "ef6a5f481d08e31eb02756cfbda2c97c13d3df81",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",
@@ -84,6 +84,10 @@
     {
       "name": "reth-rocksdb-memtable-history",
       "commit": "61b79664195f5ffe61870f612620085ac00358d8"
+    },
+    {
+      "name": "reth-sealed-header-stored-hash",
+      "commit": "ef6a5f481d08e31eb02756cfbda2c97c13d3df81"
     }
   ],
   "workspace_dependency_versions": {
