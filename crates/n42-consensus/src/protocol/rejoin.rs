@@ -83,6 +83,18 @@ impl ConsensusEngine {
             self.pacemaker.reset_for_view(view, 0);
         }
 
+        // Restart announce at once: this node signed Timeout(v) for the view
+        // it restarts into (the vote log's Timeout watermark), so it re-sends
+        // that Timeout now instead of waiting for the timer, even if it had
+        // voted in v before timing out. Same view, `c` unchanged (E7a: no
+        // vote and no build follow in v).
+        if keep_backoff && self.round_state.timed_out_in(view) {
+            tracing::info!(target: "n42::cl::rejoin", view, "AM42: restarted after Timeout(v), re-sending it at once");
+            let outcome = self.announce_timeout()?;
+            tracing::info!(target: "n42::cl::rejoin", view, ?outcome, "AM42: entered live operation");
+            return Ok(outcome);
+        }
+
         // (b) The pending or standing proposal, under the vote rules and E7a.
         let entry = self.try_vote_standing_proposal()?;
         let outcome = match entry {

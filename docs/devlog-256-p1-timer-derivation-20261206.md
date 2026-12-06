@@ -201,3 +201,42 @@ Tests:
 
 Results after this change: n42-consensus lib 416, n42-consensus-service lib
 540 (7 ignored), the other targets as in section 4; clippy clean.
+
+## 7. Restart announce at once; restart timer kept (coordinator rulings)
+
+Ruling (a): the first timer after a restart stays `timeout(c)` with the
+recovered `c` (section 3's open point). n42-26 keeps this deliberately; n42-rs
+is reconciling the AM text (AM45 item 2 / AM33 (a) say `base_eff`). Ruling (b):
+Profile 1 only, native chains unchanged.
+
+Restart announce: if the vote log shows this member already signed Timeout(v)
+for the view it restarts into (`last_timeout_view == v`, restored through
+`set_timeout_floor`), it re-sends that Timeout at once on start.
+
+Before:
+- The AM42 start entry (`ConsensusService::track_am42` → `run_am42_entry(true)` →
+  `ConsensusEngine::enter_live_at_start`) already announced Timeout(v) at once
+  when no vote was cast in v. `try_vote_standing_proposal` found nothing votable
+  because the watermark blocks votes, so the entry went to `announce_timeout`.
+- If the member had voted in v before timing out, the entry returned `Voted` and
+  sent nothing. The Timeout went out only when the `timeout(c)` timer fired.
+- A standing proposal still executing (`AwaitingProposal`) or a leader that
+  builds (`LeaderBuilds`) also skipped it, though E7a allows neither a vote nor a
+  build in v.
+
+After (`crates/n42-consensus/src/protocol/rejoin.rs`, `enter_live_with_timer`):
+- On a start entry, a journalled Timeout(v) goes straight to `announce_timeout`.
+  It signs and sends Timeout(v) for the same view: there is no new signature at
+  a higher view, and the journal allows the same view again.
+- `c` and the `timeout(c)` timer do not change.
+- Returns from catch-up (`enter_live`) are unchanged.
+
+Test: `state_machine::tests::start_entry_resends_a_journalled_timeout_at_once`.
+- Restart into view 3 with c = 2, after voting in view 3.
+- With the watermark: `TimedOut`, one Timeout(3), c = 2, timer `timeout(2)`.
+- Without it: `Voted`, nothing sent.
+- Mutation check: without the change the journalled case returns `Voted`.
+
+Results: n42-consensus lib 417, n42-consensus-service lib 540 (7 ignored);
+n42-consensus + n42-consensus-service, 17 targets: 1093 passed, 0 failed; clippy
+clean.

@@ -9301,6 +9301,54 @@ mod tests {
         assert_eq!(engine.consecutive_timeouts(), 128, "c is kept");
     }
 
+    /// Restart announce at once: a node that signed Timeout(v) before a
+    /// restart into v (vote-log watermark = v) re-sends Timeout(v) at the
+    /// start entry, even when it had voted in v before timing out; the
+    /// count `c` and the timer (timeout(c)) are unchanged. Without the
+    /// watermark the vote stands and nothing is sent.
+    #[test]
+    fn start_entry_resends_a_journalled_timeout_at_once() {
+        let (base, max) = chain94_effective_timers();
+        for journalled in [true, false] {
+            let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 1, true);
+            let (output_tx, mut rx) = mpsc::channel(64);
+            let view = 3;
+            let mut engine = ConsensusEngine::with_recovered_state(
+                0,
+                sks[0].clone(),
+                EpochManager::new(vs),
+                base,
+                max,
+                output_tx,
+                view,
+                QuorumCertificate::genesis(),
+                QuorumCertificate::genesis(),
+                2,
+                view, // voted in v before the restart
+            );
+            enable_test_h2(&mut engine);
+            engine.set_vote_rules(crate::VoteRules::PROFILE1);
+            if journalled {
+                engine.set_timeout_floor(view);
+            }
+            let entry = engine.enter_live_at_start(false).expect("start entry");
+            let sent = am33_timeouts_sent(&mut rx, view);
+            if journalled {
+                assert_eq!(entry, crate::RejoinEntry::TimedOut);
+                assert_eq!(sent, 1, "Timeout(v) re-sent at once");
+            } else {
+                assert_eq!(entry, crate::RejoinEntry::Voted);
+                assert_eq!(sent, 0);
+            }
+            assert_eq!(engine.current_view(), view);
+            assert_eq!(engine.consecutive_timeouts(), 2, "c unchanged");
+            assert_eq!(
+                engine.pacemaker().armed_timeout(),
+                engine.pacemaker().timeout_duration(2)
+            );
+        }
+    }
+
     /// AM42 item 1, order (a)-(c): the timer restarts at base, the standing
     /// proposal whose block finished importing during catch-up is voted, and
     /// no Timeout follows because a vote was cast.
