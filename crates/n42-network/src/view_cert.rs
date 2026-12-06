@@ -63,10 +63,12 @@ pub const VIEW_CERT_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// R2: a server answers a member at most once per this long (the
 /// view_report limit).
 pub const VIEW_CERT_SERVE_INTERVAL: Duration = Duration::from_secs(1);
-/// R3 limits: the client asks one member at most once per this long, so
-/// two triggers that coincide ((a) on connection-up and a (b) step) never
-/// exceed the server's limit.
-pub const VIEW_CERT_CLIENT_INTERVAL: Duration = Duration::from_secs(1);
+/// R3 limits: the client never sends a member a request sooner than this
+/// after its previous request to that member, whatever the trigger ((a),
+/// (b)). It is above [`VIEW_CERT_SERVE_INTERVAL`] so that transport jitter
+/// does not bring two requests under the server's window; a request due
+/// sooner is delayed to the earliest allowed instant, never skipped.
+pub const VIEW_CERT_CLIENT_INTERVAL: Duration = Duration::from_millis(1050);
 /// R3(b): the first asks after the node's own Timeout(v), as offsets from
 /// that Timeout.
 pub const VIEW_CERT_ASK_OFFSETS: [Duration; 3] = [
@@ -375,13 +377,17 @@ pub fn answer_view_cert(view: u64, best: Option<ReportCandidate>) -> ViewCertRes
 
 // ---------------------------------------------------------------- client
 
-/// R3 limits on the client: one request per member per second at most,
-/// whatever the trigger. Entries older than the interval are pruned, so the
-/// map holds at most the members asked within the last interval.
+/// R3 limits on the client: per member, consecutive requests are at least
+/// [`VIEW_CERT_CLIENT_INTERVAL`] apart, whatever the trigger. A request due
+/// sooner is deferred to the earliest allowed instant (one pending request
+/// per member), not dropped; [`Self::cancel_deferred`] drops the deferred
+/// ones when the view changes. Entries older than the interval and not
+/// deferred are pruned, so the maps hold only recently asked members.
 #[derive(Debug)]
 pub struct AskLimiter {
     interval: Duration,
     last: HashMap<PeerId, Instant>,
+    deferred: std::collections::BTreeSet<PeerId>,
 }
 
 impl Default for AskLimiter {
@@ -395,24 +401,69 @@ impl AskLimiter {
         Self {
             interval,
             last: HashMap::new(),
+            deferred: std::collections::BTreeSet::new(),
         }
     }
 
-    /// Whether `peer` may be asked at `now`; records the request if so.
-    pub fn admit(&mut self, peer: PeerId, now: Instant) -> bool {
+    fn earliest(&self, peer: &PeerId) -> Option<Instant> {
+        self.last.get(peer).map(|at| *at + self.interval)
+    }
+
+    /// A request to `peer` is due at `now`. True: send it now (recorded).
+    /// False: it is deferred to [`Self::next_deferred`] (or already is).
+    pub fn request(&mut self, peer: PeerId, now: Instant) -> bool {
         let interval = self.interval;
-        self.last
-            .retain(|_, at| now.saturating_duration_since(*at) < interval);
-        if self.last.contains_key(&peer) {
+        let deferred = &self.deferred;
+        self.last.retain(|peer, at| {
+            deferred.contains(peer) || now.saturating_duration_since(*at) < interval
+        });
+        if self.deferred.contains(&peer) || self.earliest(&peer).is_some_and(|at| now < at) {
+            self.deferred.insert(peer);
             return false;
         }
         self.last.insert(peer, now);
         true
     }
 
-    /// Peers asked within the last interval.
+    /// When the earliest deferred request may be sent.
+    pub fn next_deferred(&self) -> Option<Instant> {
+        self.deferred
+            .iter()
+            .filter_map(|peer| self.earliest(peer))
+            .min()
+    }
+
+    /// The deferred requests that may be sent at `now`, recorded as sent.
+    pub fn take_deferred(&mut self, now: Instant) -> Vec<PeerId> {
+        let ready: Vec<PeerId> = self
+            .deferred
+            .iter()
+            .filter(|peer| self.earliest(peer).is_none_or(|at| at <= now))
+            .copied()
+            .collect();
+        for peer in &ready {
+            self.deferred.remove(peer);
+            self.last.insert(*peer, now);
+        }
+        ready
+    }
+
+    /// A view change: the deferred requests are cancelled (R3). The send
+    /// times stay, so the spacing holds across views.
+    pub fn cancel_deferred(&mut self) -> usize {
+        let cancelled = self.deferred.len();
+        self.deferred.clear();
+        cancelled
+    }
+
+    /// Members with a recent request or a deferred one.
     pub fn tracked(&self) -> usize {
         self.last.len()
+    }
+
+    /// Deferred requests.
+    pub fn deferred(&self) -> usize {
+        self.deferred.len()
     }
 }
 
@@ -537,6 +588,11 @@ impl ViewCertAsker {
         }
         self.asks_run += 1;
         true
+    }
+
+    /// The view the asker's state belongs to.
+    pub fn view(&self) -> Option<u64> {
+        self.view
     }
 
     /// Whether (a) or (b) is armed.
@@ -881,33 +937,92 @@ mod tests {
         assert!(asker.start_ask(10, b));
     }
 
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
     #[test]
-    fn client_limiter_allows_one_request_per_member_per_second() {
+    fn client_limiter_spaces_requests_per_member_and_defers_not_drops() {
         let t0 = Instant::now();
         let (a, b) = (PeerId::random(), PeerId::random());
         let mut limiter = AskLimiter::default();
-        assert!(limiter.admit(a, t0));
-        assert!(!limiter.admit(a, t0 + Duration::from_millis(999)));
-        assert!(limiter.admit(b, t0 + Duration::from_millis(10)));
-        assert!(limiter.admit(a, t0 + secs(1)));
+        assert!(limiter.request(a, t0));
+        // Too soon: deferred to t0 + 1.05 s, not dropped; a repeat is the
+        // same pending request.
+        assert!(!limiter.request(a, t0 + ms(999)));
+        assert!(!limiter.request(a, t0 + ms(1_000)));
+        assert_eq!(limiter.deferred(), 1);
+        assert!(limiter.request(b, t0 + ms(10)), "per member");
+        assert_eq!(limiter.next_deferred(), Some(t0 + ms(1_050)));
+        assert!(limiter.take_deferred(t0 + ms(1_049)).is_empty());
+        assert_eq!(limiter.take_deferred(t0 + ms(1_050)), vec![a]);
+        assert_eq!(limiter.deferred(), 0);
+        // The deferred send counts: the next one is 1.05 s after it.
+        assert!(!limiter.request(a, t0 + ms(2_000)));
+        assert!(limiter.cancel_deferred() == 1, "a view change cancels");
+        assert_eq!(limiter.next_deferred(), None);
+        assert!(limiter.request(a, t0 + ms(2_100)));
         // Old entries are pruned: the map stays bounded.
-        assert!(limiter.admit(b, t0 + secs(5)));
+        assert!(limiter.request(b, t0 + secs(5)));
         assert_eq!(limiter.tracked(), 1);
-        // Over a 60 s view, (a) plus (b) stay at most 10 requests a member.
+    }
+
+    /// rs review point 1: an (a) ask at t = 0 and a (b) ask due at t = 0.6
+    /// s: the (b) ask goes out at t >= 1.05 s, not dropped and not early.
+    #[test]
+    fn r3_a_ask_then_b_ask_due_at_0_6_s_is_delayed_to_1_05_s() {
+        let t0 = Instant::now();
+        let a = PeerId::random();
         let mut asker = ViewCertAsker::default();
         let mut limiter = AskLimiter::default();
         asker.arm_start(10);
-        let mut sent = 0;
-        if asker.start_ask(10, a) && limiter.admit(a, t0) {
-            sent += 1;
-        }
-        asker.on_own_timeout(10, t0, t0 + secs(60));
-        for ms in (0..=60_000).step_by(100) {
-            let now = t0 + Duration::from_millis(ms);
-            if asker.take_due(10, now) && limiter.admit(a, now) {
-                sent += 1;
+        assert!(asker.start_ask(10, a));
+        assert!(limiter.request(a, t0), "(a) at t = 0");
+        // The own Timeout was 0.4 s before: the first (b) step is at 0.6 s.
+        asker.on_own_timeout(10, t0 - ms(400), t0 + secs(60));
+        assert_eq!(asker.next_due(), Some(t0 + ms(600)));
+        let mut sent_at = Vec::new();
+        for step in (0..=2_000).step_by(10) {
+            let now = t0 + ms(step);
+            if asker.take_due(10, now) && limiter.request(a, now) {
+                sent_at.push(step);
+            }
+            if limiter.take_deferred(now).contains(&a) {
+                sent_at.push(step);
             }
         }
-        assert_eq!(sent, 10);
+        assert_eq!(sent_at, vec![1_050], "(b) delayed to 1.05 s, sent once");
+    }
+
+    #[test]
+    fn client_limiter_bounds_a_view_to_one_request_per_member_per_step() {
+        let t0 = Instant::now();
+        let a = PeerId::random();
+        // Over a 60 s view, (a) plus (b) give 10 requests a member: the (b)
+        // step at 1 s is delayed to 1.05 s, never dropped.
+        let mut asker = ViewCertAsker::default();
+        let mut limiter = AskLimiter::default();
+        asker.arm_start(10);
+        let mut sent = Vec::new();
+        if asker.start_ask(10, a) && limiter.request(a, t0) {
+            sent.push(0);
+        }
+        asker.on_own_timeout(10, t0, t0 + secs(60));
+        for step in (0..=60_000).step_by(10) {
+            let now = t0 + ms(step);
+            if asker.take_due(10, now) && limiter.request(a, now) {
+                sent.push(step);
+            }
+            if limiter.take_deferred(now).contains(&a) {
+                sent.push(step);
+            }
+        }
+        assert_eq!(
+            sent,
+            vec![
+                0, 1_050, 3_000, 7_000, 15_000, 23_000, 31_000, 39_000, 47_000, 55_000
+            ]
+        );
+        assert!(sent.windows(2).all(|w| w[1] - w[0] >= 1_050));
     }
 }

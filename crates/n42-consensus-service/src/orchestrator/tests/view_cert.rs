@@ -614,8 +614,37 @@ async fn r3b_scheduled_asks_one_request_per_member_and_the_client_limit() {
         );
     }
     node.fire_view_cert_ask();
-    assert!(
-        requested(&net).is_empty(),
-        "at most one request per member per second"
+    assert!(requested(&net).is_empty(), "no member twice within 1.05 s");
+    // Deferred, not dropped: the timer is due at the earliest allowed
+    // instant, 1.05 s after the first requests, and then sends each once.
+    let due = node
+        .view_cert_deadline()
+        .expect("deferred requests pending");
+    let earliest = tokio::time::Instant::from_std(now + Duration::from_millis(1_050));
+    assert!(due >= earliest, "never sooner than 1.05 s");
+    assert!(due <= earliest + Duration::from_millis(200));
+    tokio::time::sleep_until(due).await;
+    node.fire_view_cert_ask();
+    assert_eq!(
+        requested(&net),
+        sorted(peers[1..].to_vec()),
+        "sent once each"
     );
+    assert_eq!(node.view_cert_requests_sent(), 6);
+
+    // Deferred again, then a view change cancels them with every ask.
+    if let Some(cert) = node.view_cert.as_mut() {
+        let now = std::time::Instant::now();
+        cert.asker.on_own_timeout(
+            10,
+            now - Duration::from_secs(1),
+            now + Duration::from_secs(60),
+        );
+    }
+    node.fire_view_cert_ask();
+    assert!(requested(&net).is_empty());
+    assert!(node.view_cert_deadline().is_some());
+    reply(&mut node, peers[1], 10, tc_body(&timeout_cert(10))).await;
+    assert_eq!(node.engine.current_view(), 16);
+    assert_eq!(node.view_cert_deadline(), None, "deferred asks cancelled");
 }

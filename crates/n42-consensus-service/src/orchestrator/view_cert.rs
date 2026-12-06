@@ -120,36 +120,57 @@ impl ConsensusService {
             .any(|(index, known)| index != my_index && known == *peer)
     }
 
-    /// Sends one request for the current view to each of `peers`, each
-    /// through the client limiter (R3 limits).
+    /// One request for the current view to each of `peers`, through the
+    /// client limiter (R3 limits): a member asked less than 1.05 s ago is
+    /// deferred to the earliest allowed instant ([`Self::fire_view_cert_ask`]
+    /// sends it), never skipped.
     fn send_view_cert_asks(&mut self, peers: Vec<PeerId>, trigger: &'static str) {
-        let view = self.engine.current_view();
         let now = Instant::now();
+        let Some(node) = self.view_cert.as_mut() else {
+            return;
+        };
+        let (due, deferred): (Vec<PeerId>, Vec<PeerId>) = peers
+            .into_iter()
+            .partition(|peer| node.limiter.request(*peer, now));
+        self.send_view_cert_requests(due, deferred.len(), trigger);
+    }
+
+    /// Sends one request for the current view to each of `peers` (already
+    /// through the limiter).
+    fn send_view_cert_requests(
+        &mut self,
+        peers: Vec<PeerId>,
+        deferred: usize,
+        trigger: &'static str,
+    ) {
+        let view = self.engine.current_view();
         let mut asked = 0usize;
         for peer in peers {
-            let Some(node) = self.view_cert.as_mut() else {
-                return;
-            };
-            if !node.limiter.admit(peer, now) {
-                continue;
-            }
             if self.network.request_view_cert(peer, view).is_ok() {
                 asked += 1;
-                if let Some(node) = self.view_cert.as_mut() {
-                    node.requests_sent += 1;
-                }
             }
         }
-        debug!(target: "n42::cl::rejoin", view, trigger, asked, "view cert asks sent");
+        if let Some(node) = self.view_cert.as_mut() {
+            node.requests_sent += asked as u64;
+        }
+        debug!(target: "n42::cl::rejoin", view, trigger, asked, deferred, "view cert asks sent");
     }
 
     /// Any view change cancels every pending ask (R3).
     pub(super) fn view_cert_sync_view(&mut self) {
         let view = self.engine.current_view();
-        if let Some(node) = self.view_cert.as_mut()
-            && node.asker.sync_view(view)
-        {
-            debug!(target: "n42::cl::rejoin", view, "view cert asks cancelled by a view change");
+        if let Some(node) = self.view_cert.as_mut() {
+            let changed = node.asker.view() != Some(view);
+            let armed = node.asker.sync_view(view);
+            // Deferred requests are pending asks too.
+            let deferred = if changed {
+                node.limiter.cancel_deferred()
+            } else {
+                0
+            };
+            if armed || deferred > 0 {
+                debug!(target: "n42::cl::rejoin", view, deferred, "view cert asks cancelled by a view change");
+            }
         }
     }
 
@@ -199,23 +220,34 @@ impl ConsensusService {
         }
     }
 
-    /// When the next scheduled ask (b) is due.
+    /// When the next scheduled ask (b) or deferred request is due.
     pub(super) fn view_cert_deadline(&self) -> Option<tokio::time::Instant> {
         let node = self.view_cert.as_ref()?;
-        node.asker.next_due().map(tokio::time::Instant::from_std)
+        [node.asker.next_due(), node.limiter.next_deferred()]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(tokio::time::Instant::from_std)
     }
 
-    /// R3(b): a scheduled ask: every connected member, once.
+    /// The view-cert timer: the deferred requests now allowed, then R3(b)'s
+    /// scheduled ask if due (every connected member, once).
     pub(super) fn fire_view_cert_ask(&mut self) {
+        self.view_cert_sync_view();
         let view = self.engine.current_view();
+        let now = Instant::now();
         let Some(node) = self.view_cert.as_mut() else {
             return;
         };
-        if !node.asker.take_due(view, Instant::now()) {
-            return;
+        let ready = node.limiter.take_deferred(now);
+        let scheduled = node.asker.take_due(view, now);
+        if !ready.is_empty() {
+            self.send_view_cert_requests(ready, 0, "deferred");
         }
-        let members = self.view_cert_connected_members();
-        self.send_view_cert_asks(members, "after own timeout");
+        if scheduled {
+            let members = self.view_cert_connected_members();
+            self.send_view_cert_asks(members, "after own timeout");
+        }
     }
 
     // ------------------------------------------------------------ receipt

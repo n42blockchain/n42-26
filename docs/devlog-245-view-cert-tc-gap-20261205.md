@@ -176,3 +176,65 @@ deleted. The Native profile still signs and verifies over the carried hash.
 - Known edge case: a request sent exactly 1 s after the last one may reach
   the server less than 1 s later and get no reply. The next scheduled ask
   covers it.
+
+## 7. Follow-up: ask spacing per member (rs review point 1)
+
+**Problem.** The server answers a member at most once per second. Its
+`ServeLimiter` measures the window from the instant the swarm hands up the
+decoded request (receipt): a request is dropped when `now - last_answered
+< 1 s`, and a dropped request does not move the window.
+
+The client limiter used the same 1 s window and *skipped* a request that
+came too soon. Suppose an (a) ask (connection up) and a (b) step (1 s after
+the own Timeout) fall less than 1 s apart:
+
+- the client skipped the (b) ask;
+- at exactly 1 s, transport jitter could also bring it under the server's
+  window, so the server dropped it.
+
+Either way the member waited for the next step, at 3 s.
+
+**Fix.** `AskLimiter` now spaces consecutive requests to a member at least
+`VIEW_CERT_CLIENT_INTERVAL` = 1.05 s apart, across every trigger. A
+request due sooner is deferred to the earliest allowed instant:
+
+- `request` records the request, or marks it deferred (one pending request
+  per member);
+- `next_deferred` feeds the view-cert timer (`view_cert_deadline`);
+- `take_deferred` sends the requests whose time has come;
+- `cancel_deferred` runs on a view change, together with the asker's
+  cancellation, so a view advance still cancels everything.
+
+**Tests.**
+
+- `r3_a_ask_then_b_ask_due_at_0_6_s_is_delayed_to_1_05_s`: an (a) ask at
+  t = 0 and a (b) step due at 0.6 s; the (b) ask is sent once, at 1.05 s.
+- `client_limiter_bounds_a_view_to_one_request_per_member_per_step`: over
+  60 s the requests go out at 0, 1.05, 3, 7, 15, ..., 55 s, all at least
+  1.05 s apart.
+- The orchestrator test `r3b_...`: a deferred step fires at 1.05 s after
+  the first requests and sends each member once. A view change clears the
+  deferred requests.
+
+## 8. R4 and a certificate from an epoch with an unknown set (rs review point 2)
+
+No change, report only. view_cert runs only on H2-v4 (Profile 1). There
+`EpochManager::set_fixed_membership(true)` (`bin/n42-node/src/main.rs`)
+makes every epoch resolve to the genesis set, so no epoch has an unknown
+set. Without fixed membership, a reply follows exactly the gossip path:
+
+- **Kind 1** (PrepareQC) within `FUTURE_VIEW_WINDOW` (50 views):
+  `try_qc_view_jump` fails with no penalty while the set is unknown
+  (`state_machine.rs`, the `resolve_qc_validator_set(qc).is_ok()` guard),
+  and the message is buffered in `future_msg_buffer`. Beyond the window it
+  is dropped.
+- **Kind 2** (Decide) is exempt from buffering. `process_decide`
+  →`resolve_qc_validator_set` returns `InvalidQC("validator set
+  unavailable")`, so the certificate is dropped.
+- **Kind 3** (TC) is verified against `validator_set_for_view(tc.view)`,
+  which falls back to a known set. If that does not verify it, the TC is
+  dropped.
+- **Penalty.** For kinds 2 and 3, view_cert counts these errors as a
+  misbehaviour (`is_certificate_fault`). That is a false penalty if the set
+  is merely unknown. It is unreachable on Profile 1 and left unchanged
+  pending rs's amendment.
