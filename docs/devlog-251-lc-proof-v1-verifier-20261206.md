@@ -114,3 +114,19 @@ Step 1 done as a library, including the Prepare half of section 5 and Finish's r
 (n42-mobile-ffi) wires `prepare_receipt` into `n42_verify_and_send`, executes only `PreparedReceipt::transactions()`,
 implements `SigningRecordView` on the step 2 record, and after `check_receipts_root` writes the record durably and
 signs with the POP DST (the pending receipt part).
+
+## Review follow-up (independent review of #137 at fad4dfb3: no blockers, node behaviour unchanged)
+
+- `VerifiedLcProof` and `FinalHeader` now have private fields and read-only accessors (`qc_view()`, `headers()`,
+  `header_count()`, `target()`, `state()`; `hash()`, `header()`), so only `verify_lc_proof_v1` builds them. The
+  target is stored as its own field, so `target()` cannot panic; the constructor's empty case returns `format`
+  instead of a panic path. A compile_fail doctest checks the privacy.
+- `LcProofPins::new` refuses a repeated key (`LcPinsError::DuplicateKey`): it would count twice toward `q`.
+- After a Commit-domain failure, only the Vote domain is checked to name `prepare_domain`; the Commit check is no
+  longer repeated. A junk proof costs at most two aggregate verifications.
+- Docs: the POP trust assumption (pinned keys are not POP-checked; pin the genesis set from the app build); an
+  all-empty account leaf is returned as `Account { 0, 0, None }`, the value the node reads as absent (the API does
+  not tell empty from absent); Prepare's record check is early only, and in step 3 the durable record API (keyed by
+  device key, chain_id and G) must take the `ReceiptAuthorization` and run the floor and equivocation check
+  atomically with the fsync, before signing.
+- Vectors unchanged (SHA256SUMS verify). n42-mobile: lib 129, doc 3 (compile_fail), clippy clean.

@@ -74,7 +74,7 @@ fn compare_ok(case: &Value, v: &VerifiedLcProof) -> Result<(), String> {
         .iter()
         .map(b256)
         .collect();
-    let got_hashes: Vec<B256> = v.headers.iter().map(|h| h.hash).collect();
+    let got_hashes: Vec<B256> = v.headers().map(|h| h.hash()).collect();
     if want_hashes != got_hashes {
         return Err(format!("final_hashes differ: {got_hashes:?}"));
     }
@@ -84,19 +84,19 @@ fn compare_ok(case: &Value, v: &VerifiedLcProof) -> Result<(), String> {
         .iter()
         .map(|n| n.as_u64().unwrap())
         .collect();
-    let got_numbers: Vec<u64> = v.headers.iter().map(|h| h.header.header.number).collect();
+    let got_numbers: Vec<u64> = v.headers().map(|h| h.header().header.number).collect();
     if want_numbers != got_numbers {
         return Err(format!("final_numbers differ: {got_numbers:?}"));
     }
     let want_state = case["state"].as_array().unwrap();
-    if want_state.len() != v.state.len() {
+    if want_state.len() != v.state().len() {
         return Err(format!(
             "{} state values, want {}",
-            v.state.len(),
+            v.state().len(),
             want_state.len()
         ));
     }
-    for (i, (w, g)) in want_state.iter().zip(&v.state).enumerate() {
+    for (i, (w, g)) in want_state.iter().zip(v.state()).enumerate() {
         let differs = |what: &str| Err(format!("state {i}: {what} differs"));
         if w["anchor"].as_u64() != Some(u64::from(g.anchor)) {
             return differs("anchor");
@@ -424,6 +424,37 @@ fn pins_validate_keys_and_compute_quorum() {
 }
 
 #[test]
+fn pins_refuse_a_duplicate_key() {
+    let f = Fixture::new();
+    let mut keys = f.n4().validators().to_vec();
+    keys.push(keys[1].clone());
+    assert!(matches!(
+        LcProofPins::new(1, B256::ZERO, keys),
+        Err(LcPinsError::DuplicateKey { index: 4, first: 1 })
+    ));
+}
+
+#[test]
+fn verified_proof_accessors_agree_with_the_vectors() {
+    let f = Fixture::new();
+    for name in ["valid_direct", "valid_chain"] {
+        let c = case(&f.doc, name);
+        let v = verify_lc_proof_v1(&unhex(&c["proof_hex"]), f.n4()).unwrap();
+        let hashes: Vec<B256> = c["final_hashes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(b256)
+            .collect();
+        assert_eq!(v.header_count(), hashes.len());
+        assert_eq!(v.headers().count(), hashes.len());
+        assert_eq!(v.target().hash(), *hashes.last().unwrap());
+        assert_eq!(v.headers().next().unwrap().hash(), hashes[0]);
+        assert!(v.qc_view() > 0);
+    }
+}
+
+#[test]
 fn container_framing_and_pins_are_format() {
     let f = Fixture::new();
     let good = f.bytes("valid_state");
@@ -606,8 +637,13 @@ fn qc_sentinels_are_format_and_header_view_bound_is_link() {
     }
     // QC view one below header 0's view: the bound refuses it before any
     // pairing (the signature would not verify either).
-    let header0 = &verify_lc_proof_v1(&good, f.n4()).unwrap().headers[0];
-    let header_view = header0.header.extra().unwrap().view;
+    let header0 = verify_lc_proof_v1(&good, f.n4())
+        .unwrap()
+        .headers()
+        .next()
+        .unwrap()
+        .clone();
+    let header_view = header0.header().extra().unwrap().view;
     let mut bad = qc.clone();
     bad.view = header_view - 1;
     assert_eq!(
@@ -644,7 +680,7 @@ fn state_entry_checks() {
     let f = Fixture::new();
     let good = f.bytes("valid_state");
     let verified = verify_lc_proof_v1(&good, f.n4()).unwrap();
-    assert!(!verified.state.is_empty());
+    assert!(!verified.state().is_empty());
     let entry0 = layout(&good).headers_end + 2;
 
     // Anchor beyond the headers.
@@ -656,7 +692,7 @@ fn state_entry_checks() {
             entry: 0,
             error: StateError::AnchorOutOfRange {
                 anchor: u16::MAX,
-                headers: verified.headers.len()
+                headers: verified.header_count()
             }
         })
     );

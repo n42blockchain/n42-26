@@ -6,11 +6,16 @@
 //! - `n42_primitives::bls::BlsSignature::from_bytes_validated` (length 96,
 //!   canonical compressed G2, not the identity, in the subgroup);
 //! - `n42_primitives::consensus::h2_qc::{h2_signer_indices,
-//!   verify_h2_v4_commit_qc, h2_v4_sync_anchor_verdict}` (canonical bitmap
-//!   for exactly n keys, quorum, FastAggregateVerify);
+//!   h2_v4_quorum_signers, verify_h2_v4_commit_qc}` (canonical bitmap for
+//!   exactly n keys, quorum, FastAggregateVerify);
 //! - `n42_primitives::consensus` `h2_v4_commit_signing_message` (the 120-byte
-//!   Commit preimage) and `AggregateSignature::verify_h2_v4_aggregate` (POP
-//!   DST `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`).
+//!   Commit preimage), `h2_v4_vote_signing_message` (the 88-byte Vote
+//!   preimage, only to name a refusal) and
+//!   `AggregateSignature::verify_h2_v4_aggregate` (POP DST
+//!   `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`).
+//!
+//! A proof costs at most two aggregate verifications: the Commit domain,
+//! and on failure the Vote domain.
 //!
 //! The pinned keys were validated (subgroup, not the identity) once in
 //! [`LcProofPins::new`]; Rule A (zero `changes_hash`) is checked by the
@@ -19,10 +24,12 @@
 
 use alloy_primitives::B256;
 use n42_primitives::BlsSignature;
+use n42_primitives::bls::AggregateSignature;
 use n42_primitives::consensus::h2_qc::{
-    H2QuorumCertificate, H2V4AnchorVerdict, H2V4QcError, h2_signer_indices,
-    h2_v4_sync_anchor_verdict, verify_h2_v4_commit_qc,
+    H2QuorumCertificate, H2V4QcError, h2_signer_indices, h2_v4_quorum_signers,
+    verify_h2_v4_commit_qc,
 };
+use n42_primitives::consensus::h2_v4_vote_signing_message;
 
 use super::{FormatError, LcProofError, LcProofPins};
 
@@ -61,9 +68,11 @@ pub(super) fn decode_aggregate(qc: &H2QuorumCertificate) -> Result<BlsSignature,
 /// Vote-domain preimage is a PrepareQC: `prepare_domain`, never accepted.
 ///
 /// The caller has run [`decode_signers`] and [`decode_aggregate`] on the same
-/// QC, so a bitmap or encoding fault cannot reach here.
+/// QC (`aggregate` is the latter's result), so a bitmap or encoding fault
+/// cannot reach here.
 pub(super) fn verify_commit_signature(
     qc: &H2QuorumCertificate,
+    aggregate: &BlsSignature,
     pins: &LcProofPins,
 ) -> Result<(), LcProofError> {
     match verify_h2_v4_commit_qc(
@@ -79,14 +88,18 @@ pub(super) fn verify_commit_signature(
             Err(LcProofError::Quorum { actual, required })
         }
         Err(H2V4QcError::InvalidSignature) => {
-            // Not a Commit-domain quorum signature. Only to name the fault:
-            // a Vote-domain quorum is refused as prepare_domain, anything
-            // else as bad_signature. Neither is ever accepted.
-            match h2_v4_sync_anchor_verdict(qc, pins.identity(), &pins.validators, pins.quorum) {
-                H2V4AnchorVerdict::PrepareDomain => Err(LcProofError::PrepareDomain),
-                H2V4AnchorVerdict::Verified | H2V4AnchorVerdict::Invalid => {
-                    Err(LcProofError::BadSignature)
-                }
+            // Not a Commit-domain quorum signature. Only to name the fault,
+            // one more check: the same signers over the Vote preimage make a
+            // PrepareQC (prepare_domain); anything else is bad_signature.
+            // Neither is ever accepted.
+            let Ok(signers) = h2_v4_quorum_signers(qc, &pins.validators, pins.quorum) else {
+                return Err(LcProofError::BadSignature);
+            };
+            let vote = h2_v4_vote_signing_message(pins.identity(), qc.view, qc.block_hash);
+            if AggregateSignature::verify_h2_v4_aggregate(&vote, aggregate, &signers).is_ok() {
+                Err(LcProofError::PrepareDomain)
+            } else {
+                Err(LcProofError::BadSignature)
             }
         }
     }

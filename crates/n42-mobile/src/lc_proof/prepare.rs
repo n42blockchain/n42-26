@@ -230,11 +230,7 @@ pub fn prepare_receipt(
         });
     }
     let number = header_h.header.number;
-    let child = verified
-        .headers
-        .into_iter()
-        .next_back()
-        .expect("a verified proof has at least one header");
+    let child = verified.target;
     let expected = number.checked_add(1);
     if Some(child.header.header.number) != expected {
         return Err(PrepareError::TargetNotChild {
@@ -255,7 +251,10 @@ pub fn prepare_receipt(
         });
     }
 
-    // Rule 3, early: Finish checks again when it writes the record.
+    // Rule 3, early. This is not the authoritative check: in step 3 the
+    // durable record API (keyed by device key, chain_id and G) must take the
+    // ReceiptAuthorization and do the floor and equivocation check
+    // atomically with the fsync, before the signature is made.
     match record.signing_floor() {
         SigningFloor::Pending => return Err(PrepareError::FloorPending),
         SigningFloor::At(floor) if number <= floor => {

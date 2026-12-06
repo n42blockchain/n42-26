@@ -87,6 +87,9 @@ pub(super) fn verify_entry(
         None => {
             let account = decode_gov5_account_value(&proof.value)
                 .map_err(|_| fail(StateError::AccountLeaf))?;
+            // An all-empty leaf (`[0]`) is returned as Account { 0, 0,
+            // None }; the node reads the same leaf as absent (EIP-161). It is
+            // the same value: this API does not tell empty from absent.
             ProvenValue::Account {
                 nonce: account.nonce,
                 balance: U256::from_be_bytes(account.balance),

@@ -16,6 +16,12 @@
 //! the app build, never from the node being queried. QMDB proves membership
 //! only: a missing proof is "unknown", never "zero" or "absent".
 //!
+//! Trust assumption (section 1): the pinned keys are not checked for proof
+//! of possession, here or by consensus, and the H2-v4 aggregate is the POP
+//! ciphersuite's FastAggregateVerify. A rogue key in the pinned set could
+//! forge a QC alone. The app must pin exactly the keys of the chain's genesis
+//! validator set, from its build, never keys supplied at run time.
+//!
 //! Phone signing (section 5) is two phases on top of this, in spec order
 //! (n42-b2 API ruling): [`prepare_receipt`] (the proof for H+1, the parent
 //! link, the transactions root, an early record check; returns the only
@@ -72,6 +78,9 @@ pub enum LcPinsError {
     TooManyValidators(usize),
     #[error("pinned key {index} is not a valid BLS12-381 G1 key: {error}")]
     InvalidKey { index: usize, error: BlsError },
+    /// The same key twice would count twice toward the quorum.
+    #[error("pinned key {index} repeats key {first}")]
+    DuplicateKey { index: usize, first: usize },
 }
 
 impl LcProofPins {
@@ -89,9 +98,14 @@ impl LcProofPins {
         if validators.len() > H2_QC_MAX_VALIDATORS {
             return Err(LcPinsError::TooManyValidators(validators.len()));
         }
+        let mut seen = std::collections::HashMap::with_capacity(validators.len());
         for (index, key) in validators.iter().enumerate() {
             key.validate()
                 .map_err(|error| LcPinsError::InvalidKey { index, error })?;
+            if let Some(&first) = seen.get(&key.to_bytes()) {
+                return Err(LcPinsError::DuplicateKey { index, first });
+            }
+            seen.insert(key.to_bytes(), index);
         }
         let n = validators.len();
         let quorum = n - (n - 1) / 3;
@@ -145,12 +159,22 @@ impl LcProofPins {
     }
 }
 
-/// One header the proof shows final.
+/// One header the proof shows final. Built only by [`verify_lc_proof_v1`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalHeader {
+    hash: B256,
+    header: Profile1Header,
+}
+
+impl FinalHeader {
     /// keccak256 of the header's RLP as carried in the proof.
-    pub hash: B256,
-    pub header: Profile1Header,
+    pub const fn hash(&self) -> B256 {
+        self.hash
+    }
+
+    pub const fn header(&self) -> &Profile1Header {
+        &self.header
+    }
 }
 
 /// A value the proof shows is in `headers[anchor].stateRoot`.
@@ -169,6 +193,9 @@ pub struct ProvenState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProvenValue {
+    /// An all-empty leaf decodes to `{ nonce: 0, balance: 0, code_hash:
+    /// None }`, the value the node reads as an absent account (EIP-161): the
+    /// API does not tell empty from absent.
     Account {
         nonce: u64,
         balance: U256,
@@ -182,24 +209,50 @@ pub enum ProvenValue {
     },
 }
 
-/// A proof that passed section 4.
+/// A proof that passed section 4. Built only by [`verify_lc_proof_v1`]: the
+/// fields are private, so holding one means the proof verified.
+///
+/// ```compile_fail
+/// fn forge(p: &mut n42_mobile::VerifiedLcProof) {
+///     p.qc_view = 1;
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedLcProof {
-    /// The CommitQC's view.
-    pub qc_view: u64,
-    /// Every header the proof carries, all final: the QC's block first, each
-    /// later one the parent of the one before; the last is the target.
-    pub headers: Vec<FinalHeader>,
-    /// The state entries, in proof order.
-    pub state: Vec<ProvenState>,
+    qc_view: u64,
+    /// The headers above the target, the QC's block first (empty when the
+    /// QC names the target itself).
+    above: Vec<FinalHeader>,
+    /// The target T, the last header; a proof always has one.
+    target: FinalHeader,
+    state: Vec<ProvenState>,
 }
 
 impl VerifiedLcProof {
+    /// The CommitQC's view.
+    pub const fn qc_view(&self) -> u64 {
+        self.qc_view
+    }
+
+    /// Every header the proof carries, all final: the QC's block first, each
+    /// later one the parent of the one before; the last is [`Self::target`].
+    pub fn headers(&self) -> impl DoubleEndedIterator<Item = &FinalHeader> + '_ {
+        self.above.iter().chain(std::iter::once(&self.target))
+    }
+
+    /// The number of headers (at least 1).
+    pub fn header_count(&self) -> usize {
+        self.above.len() + 1
+    }
+
     /// The target T: the last (lowest) header.
-    pub fn target(&self) -> &FinalHeader {
-        self.headers
-            .last()
-            .expect("a verified proof has at least one header")
+    pub const fn target(&self) -> &FinalHeader {
+        &self.target
+    }
+
+    /// The proven state values, in proof order.
+    pub fn state(&self) -> &[ProvenState] {
+        &self.state
     }
 }
 
@@ -374,7 +427,7 @@ pub fn verify_lc_proof_v1(
         error => format(FormatError::Qc(error)),
     })?;
     signature::decode_signers(&qc, pins)?;
-    signature::decode_aggregate(&qc)?;
+    let aggregate = signature::decode_aggregate(&qc)?;
     let entries = state::decode_entries(&mut r)?;
     if !r.rest.is_empty() {
         return Err(format(FormatError::TrailingBytes(r.rest.len())));
@@ -390,10 +443,10 @@ pub fn verify_lc_proof_v1(
     })?;
 
     // Steps 5 to 7: quorum and the Commit-domain aggregate.
-    signature::verify_commit_signature(&qc, pins)?;
+    signature::verify_commit_signature(&qc, &aggregate, pins)?;
 
     // Step 8: every header is final. Step 9: the state entries.
-    let headers: Vec<FinalHeader> = chain
+    let mut headers: Vec<FinalHeader> = chain
         .into_iter()
         .map(|(hash, header)| FinalHeader { hash, header })
         .collect();
@@ -402,9 +455,15 @@ pub fn verify_lc_proof_v1(
         .enumerate()
         .map(|(index, entry)| state::verify_entry(index, entry, &headers))
         .collect::<Result<Vec<_>, _>>()?;
+    // The chain check refuses an empty list; this keeps the invariant
+    // without a panic path.
+    let Some(target) = headers.pop() else {
+        return Err(format(FormatError::Chain(Profile1ChainError::NoHeaders)));
+    };
     Ok(VerifiedLcProof {
         qc_view: qc.view,
-        headers,
+        above: headers,
+        target,
         state,
     })
 }
