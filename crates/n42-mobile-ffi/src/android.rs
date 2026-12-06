@@ -29,6 +29,126 @@ pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeInit<'caller>(
     ptr as jlong
 }
 
+/// `N42Verifier.nativeInitWithKey(chainId: Long, genesisHash: ByteArray, secretKey: ByteArray, recordDir: String): Long`
+///
+/// Persistent key plus durable signed-height record; see `n42_verifier_init_with_key`.
+/// Returns 0 on any invalid argument (genesisHash and secretKey must be 32 bytes).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeInitWithKey<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    chain_id: jlong,
+    genesis_hash: JByteArray<'caller>,
+    secret_key: JByteArray<'caller>,
+    record_dir: JString<'caller>,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jlong> {
+            let genesis = match env.convert_byte_array(&genesis_hash) {
+                Ok(b) if b.len() == 32 => b,
+                _ => {
+                    tracing::warn!(target: "n42::ffi::android", "genesisHash must be 32 bytes in nativeInitWithKey");
+                    return Ok(0);
+                }
+            };
+            let mut sk = match env.convert_byte_array(&secret_key) {
+                Ok(b) if b.len() == 32 => b,
+                _ => {
+                    tracing::warn!(target: "n42::ffi::android", "secretKey must be 32 bytes in nativeInitWithKey");
+                    return Ok(0);
+                }
+            };
+            let dir = match record_dir.try_to_string(env) {
+                Ok(s) => s,
+                Err(_) => {
+                    tracing::warn!(target: "n42::ffi::android", "recordDir conversion failed in nativeInitWithKey");
+                    sk.fill(0);
+                    return Ok(0);
+                }
+            };
+            let c_dir = match std::ffi::CString::new(dir) {
+                Ok(s) => s,
+                Err(_) => {
+                    sk.fill(0);
+                    return Ok(0);
+                }
+            };
+            let ptr = unsafe {
+                crate::n42_verifier_init_with_key(
+                    chain_id as u64,
+                    genesis.as_ptr(),
+                    sk.as_ptr(),
+                    c_dir.as_ptr(),
+                )
+            };
+            sk.fill(0);
+            Ok(ptr as jlong)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `N42Verifier.nativeGenerateSecretKey(): ByteArray?`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeGenerateSecretKey<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> jbyteArray {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jbyteArray> {
+            let mut buf = [0u8; 32];
+            if unsafe { crate::n42_generate_secret_key(buf.as_mut_ptr()) } != 0 {
+                return Ok(std::ptr::null_mut());
+            }
+            let out = match env.byte_array_from_slice(&buf) {
+                Ok(arr) => arr.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            };
+            buf.fill(0);
+            Ok(out)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `N42Verifier.nativeSetSignedFloor(ptr: Long, floor: Long): Int`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeSetSignedFloor<'caller>(
+    _env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    ptr: jlong,
+    floor: jlong,
+) -> jint {
+    unsafe { crate::n42_set_signed_floor(ptr as *mut VerifierContext, floor as u64) }
+}
+
+/// `N42Verifier.nativeSignedRecordInfo(ptr: Long): String?`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeSignedRecordInfo<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    ptr: jlong,
+) -> jstring {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jstring> {
+            let mut buf = vec![0u8; 2048];
+            let len = unsafe {
+                crate::n42_signed_record_info(
+                    ptr as *mut VerifierContext,
+                    buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    buf.len(),
+                )
+            };
+            if len <= 0 {
+                return Ok(std::ptr::null_mut());
+            }
+            let s = String::from_utf8_lossy(&buf[..len as usize]);
+            Ok(match env.new_string(&*s) {
+                Ok(js) => js.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            })
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// `N42Verifier.nativeConnect(ptr: Long, host: String, port: Int, certHash: ByteArray): Int`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeConnect<'caller>(

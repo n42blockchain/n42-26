@@ -1,5 +1,6 @@
 //! Verifier context and statistics types.
 
+use crate::signed_record::SignedHeightRecord;
 use n42_mobile::code_cache::CodeCache;
 use n42_primitives::BlsSecretKey;
 use reth_chainspec::ChainSpec;
@@ -69,6 +70,9 @@ pub(crate) struct QuicConnection {
 pub struct VerifierContext {
     #[allow(dead_code)]
     pub(crate) chain_id: u64,
+    /// Signed-height record of `(signing key, chain_id, genesis)`; consulted and
+    /// durably updated before any receipt signature is released.
+    pub(crate) record: Mutex<SignedHeightRecord>,
     pub(crate) chain_spec: Arc<ChainSpec>,
     pub(crate) signing_key: BlsSecretKey,
     pub(crate) pubkey_bytes: [u8; 48],

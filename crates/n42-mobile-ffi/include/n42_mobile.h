@@ -21,9 +21,15 @@ enum {
     N42_ERR_BUFFER_TOO_SMALL  = -3,  /* output buffer insufficient */
     N42_ERR_INVALID_CERT_HASH = -4,  /* cert_hash_len != 0 and != 32 */
     N42_ERR_CONNECT_FAILED    = -5,  /* QUIC connection establishment failed */
+    N42_ERR_RECORD_STATE      = -6,  /* signed_floor already set / not a restored key */
+    N42_ERR_RECORD_IO         = -7,  /* signed-height record could not be written */
     N42_VERIFY_DECODE_ERROR   =  1,  /* packet decode failed (verify_and_send) */
     N42_VERIFY_EXEC_ERROR     =  2,  /* block verification failed (verify_and_send) */
     N42_VERIFY_SEND_ERROR     =  3,  /* receipt serialization failed (verify_and_send) */
+    N42_VERIFY_RECORD_REFUSED =  4,  /* verified, but the signed-height record refuses
+                                        to sign this (height, hash); nothing signed */
+    N42_VERIFY_RECORD_IO      =  5,  /* verified, but the record write failed;
+                                        nothing signed */
 };
 
 /**
@@ -32,14 +38,92 @@ enum {
 typedef struct VerifierContext VerifierContext;
 
 /**
- * Initialize a new verifier context.
+ * Initialize a new verifier context with a fresh random key.
  *
- * Creates a BLS12-381 keypair, code cache, and async runtime.
+ * Creates a BLS12-381 keypair, code cache, and async runtime. The key lives
+ * only in this context, so its signed-height record is kept in memory and
+ * starts empty (the key has never signed before). Use
+ * n42_verifier_init_with_key for a key that survives restarts.
  *
  * @param chain_id  The chain ID (e.g., 4242 for N42 devnet).
  * @return  Pointer to the context, or NULL on failure.
  */
 VerifierContext* n42_verifier_init(uint64_t chain_id);
+
+/**
+ * Generate a random BLS12-381 secret key (32-byte big-endian scalar) for the
+ * app to keep in secure storage (Android Keystore-wrapped / iOS Keychain).
+ *
+ * @param out_buf  Buffer for 32 bytes.
+ * @return  N42_OK, or N42_ERR_INVALID_INPUT (-1).
+ */
+int n42_generate_secret_key(uint8_t* out_buf);
+
+/**
+ * Initialize a verifier context with a persistent key and a durable
+ * signed-height record (Light client proof v1, section 5 rule 3).
+ *
+ * Signing rule. Before any receipt signature is released, the record of
+ * (key, chain_id, genesis_hash) is consulted and, for a new height, written
+ * durably (temp file, fsync, rename, fsync of the directory). The phone
+ * signs block (height h, hash) only if
+ *   - h > signed_floor, and
+ *   - h is above every height it has signed, or h was signed before with the
+ *     same hash (an idempotent re-send).
+ * A different hash at a signed height, a height <= signed_floor, and an
+ * unsigned height below the last signed one are refused with
+ * N42_VERIFY_RECORD_REFUSED. The last 1024 heights are kept; older ones are
+ * pruned by raising signed_floor.
+ *
+ * Record file. `<record_dir>/signed-height-<hex(record_id)>.rec`, with
+ *   record_id = sha256("N42/phone-signed-height-record/v1" || pubkey(48)
+ *                      || chain_id (u64 big-endian) || genesis_hash(32)).
+ * A second key, chain or genesis has its own record: it cannot share or
+ * reset this one. Use an app-private directory that is excluded from
+ * backup/restore, and one context per key at a time (a second open of the
+ * same record in one process fails).
+ *
+ * Restored key. If the record is missing, unreadable or corrupt (a corrupt
+ * file is moved aside as *.corrupt-<unix_ms>) while the key is present, the
+ * key is treated as restored: the record never starts empty. Nothing is
+ * signed until signed_floor is set, once: by n42_set_signed_floor, or else
+ * to the height of the first verified block, which is refused. Only heights
+ * above the floor are signed afterwards.
+ *
+ * @param chain_id      The chain ID.
+ * @param genesis_hash  32-byte genesis block hash G.
+ * @param secret_key    32-byte BLS secret key (n42_generate_secret_key).
+ * @param record_dir    Null-terminated UTF-8 directory path (created if absent).
+ * @return  Pointer to the context, or NULL on an invalid argument or key, an
+ *          uncreatable directory, or a record already open in this process.
+ */
+VerifierContext* n42_verifier_init_with_key(uint64_t chain_id,
+                                            const uint8_t* genesis_hash,
+                                            const uint8_t* secret_key,
+                                            const char* record_dir);
+
+/**
+ * Set signed_floor of a restored key, once, durably. Pass the highest final
+ * height the app can establish at restore time; afterwards only heights
+ * above it are signed.
+ *
+ * @return  N42_OK, or N42_ERR_INVALID_INPUT (-1) if ctx is NULL,
+ *          N42_ERR_RECORD_STATE (-6) if the floor is already set (or the
+ *          context has an ephemeral key), N42_ERR_RECORD_IO (-7).
+ */
+int n42_set_signed_floor(VerifierContext* ctx, uint64_t floor);
+
+/**
+ * Get the signed-height record summary as a JSON string.
+ *
+ * JSON fields: record_id, persistent, load ("ephemeral" | "loaded" |
+ * "missing" | "unreadable" | "corrupt"), chain_id, genesis, signed_floor
+ * (null if none), floor_pending, last_signed_height (null if none), entries.
+ *
+ * @return  Bytes written (excluding null), or N42_ERR_INVALID_INPUT (-1),
+ *          N42_ERR_BUFFER_TOO_SMALL (-3).
+ */
+int n42_signed_record_info(VerifierContext* ctx, char* out_buf, size_t buf_len);
 
 /**
  * Connect to a StarHub QUIC server.
@@ -80,8 +164,10 @@ int n42_poll_packet(VerifierContext* ctx, uint8_t* out_buf, size_t buf_len);
  * 1. Decodes the verification packet
  * 2. Re-executes all transactions using the EVM
  * 3. Verifies the receipts root matches
- * 4. Signs the result with BLS12-381
- * 5. Sends the signed receipt back via QUIC
+ * 4. Consults the signed-height record and makes a new height durable
+ *    (see n42_verifier_init_with_key); refuses otherwise
+ * 5. Signs the result with BLS12-381
+ * 6. Sends the signed receipt back via QUIC
  *
  * @param ctx   Valid context.
  * @param data  Packet data from n42_poll_packet.
@@ -90,7 +176,10 @@ int n42_poll_packet(VerifierContext* ctx, uint8_t* out_buf, size_t buf_len);
  *          N42_ERR_INVALID_INPUT (-1) if ctx or data is NULL or len is 0,
  *          N42_VERIFY_DECODE_ERROR (1) if packet decode fails,
  *          N42_VERIFY_EXEC_ERROR (2) if block verification fails,
- *          N42_VERIFY_SEND_ERROR (3) if receipt serialization fails.
+ *          N42_VERIFY_SEND_ERROR (3) if receipt serialization fails,
+ *          N42_VERIFY_RECORD_REFUSED (4) if the signed-height record refuses,
+ *          N42_VERIFY_RECORD_IO (5) if the record write fails.
+ *          On 4 and 5 no signature was produced or sent.
  */
 int n42_verify_and_send(VerifierContext* ctx, const uint8_t* data, size_t len);
 
