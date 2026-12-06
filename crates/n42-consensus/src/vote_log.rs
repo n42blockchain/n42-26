@@ -48,6 +48,16 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// engine does not broadcast the Timeout.
     fn record_timeout(&self, view: u64) -> ConsensusResult<()>;
 
+    /// Liveness: durably record the pacemaker back-off count `count` as of
+    /// the timer expiry in `view`, before that view's Timeout watermark is
+    /// written ([`Self::record_timeout`]) and the Timeout is signed. Called
+    /// once per counted expiry (not on repeats, not on an AM42 announce,
+    /// which does not count). No safety rule reads it. MUST `fsync` before
+    /// returning; on `Err` the engine does not broadcast the Timeout.
+    fn record_timeout_count(&self, _view: u64, _count: u32) -> ConsensusResult<()> {
+        Ok(())
+    }
+
     /// AM43: record the vote floor of a node that started without its
     /// journal: the operator's floor, or [`VOTE_FLOOR_UNKNOWN`] when there is
     /// no floor source and the node abstains. MUST `fsync` before returning;

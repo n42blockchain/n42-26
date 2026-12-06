@@ -30,6 +30,14 @@ pub struct RoundState {
     locked_qc: QuorumCertificate,
     last_committed_qc: QuorumCertificate,
     consecutive_timeouts: u32,
+    /// The view of the last timer expiry counted into `consecutive_timeouts`
+    /// (0: none known). Persisted with the snapshot so restart can tell
+    /// whether the snapshot's count already includes the count journalled
+    /// with that view's Timeout.
+    counted_timeout_view: ViewNumber,
+    /// The `(counted_timeout_view, consecutive_timeouts)` pair last made
+    /// durable (timeout-count journal or the restored snapshot).
+    count_journalled: (ViewNumber, u32),
     /// The last view in which this node cast a Round-1 vote.
     ///
     /// Persisted to disk so that after a crash the node will not vote twice
@@ -64,6 +72,8 @@ impl RoundState {
             locked_qc: genesis_qc.clone(),
             last_committed_qc: genesis_qc,
             consecutive_timeouts: 0,
+            counted_timeout_view: 0,
+            count_journalled: (0, 0),
             last_voted_view: 0,
             last_commit_voted_view: 0,
             last_timeout_view: 0,
@@ -91,6 +101,8 @@ impl RoundState {
             locked_qc,
             last_committed_qc,
             consecutive_timeouts,
+            counted_timeout_view: 0,
+            count_journalled: (0, consecutive_timeouts),
             last_voted_view,
             last_commit_voted_view,
             last_timeout_view: 0,
@@ -118,6 +130,32 @@ impl RoundState {
 
     pub fn consecutive_timeouts(&self) -> u32 {
         self.consecutive_timeouts
+    }
+
+    /// The view of the last timer expiry counted into the back-off count.
+    pub fn counted_timeout_view(&self) -> ViewNumber {
+        self.counted_timeout_view
+    }
+
+    /// Whether the back-off count of the timer expiry counted in `view`
+    /// still has to be journalled: an expiry was counted in `view` and the
+    /// durable pair differs from the in-memory one.
+    pub fn count_needs_journal(&self, view: ViewNumber) -> bool {
+        self.counted_timeout_view == view
+            && self.count_journalled != (view, self.consecutive_timeouts)
+    }
+
+    /// The count of the expiry counted in `view` is durable.
+    pub fn mark_count_journalled(&mut self, view: ViewNumber) {
+        self.count_journalled = (view, self.consecutive_timeouts);
+    }
+
+    /// Restart: the back-off count `count` as of the timer expiry counted in
+    /// `view`, which is also durable. Called before the first event.
+    pub fn restore_timeout_count(&mut self, view: ViewNumber, count: u32) {
+        self.consecutive_timeouts = count;
+        self.counted_timeout_view = view;
+        self.count_journalled = (view, count);
     }
 
     pub fn last_voted_view(&self) -> ViewNumber {
@@ -262,6 +300,7 @@ impl RoundState {
     pub fn timeout(&mut self) {
         self.phase = Phase::TimedOut;
         self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        self.counted_timeout_view = self.current_view;
     }
 
     /// AM42: enters the timed-out phase without counting a timer expiry
@@ -417,6 +456,26 @@ mod tests {
         state.commit(make_qc(7));
         assert_eq!(state.locked_qc().view, 7);
         assert_eq!(state.last_committed_qc().view, 7);
+    }
+
+    #[test]
+    fn timeout_records_the_counted_view_and_its_journal_state() {
+        let mut state = RoundState::new();
+        state.advance_view(7);
+        assert!(!state.count_needs_journal(7));
+        state.timeout();
+        assert_eq!(state.counted_timeout_view(), 7);
+        assert!(state.count_needs_journal(7));
+        state.mark_count_journalled(7);
+        assert!(!state.count_needs_journal(7));
+        // The AM42 announce in the next view counts nothing.
+        state.advance_view(8);
+        state.mark_timed_out();
+        assert_eq!(state.counted_timeout_view(), 7);
+        assert!(!state.count_needs_journal(8));
+        // A reset keeps the counted view: a later snapshot still reflects it.
+        state.reset_consecutive_timeouts();
+        assert_eq!(state.counted_timeout_view(), 7);
     }
 
     #[test]

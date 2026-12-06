@@ -4573,6 +4573,14 @@ fn main() {
                 };
                 // E7a: the journalled timeout view holds on every start path.
                 consensus_engine.set_timeout_floor(last_timeout_view_from_disk);
+                // Liveness: the back-off count journalled with the last timer
+                // Timeout wins over the snapshot's when newer (a stop after
+                // Timeout(v) and before a TC left the snapshot one lower).
+                // Without a snapshot a leftover record is ignored (c = 0).
+                consensus_engine.restore_timeout_count(
+                    snapshot.as_ref().map(|snap| snap.timeout_count_view),
+                    persistence::load_timeout_count(&vote_log_path),
+                );
                 // AM43: a start without its journal votes with the operator
                 // floor N42_CONSENSUS_VOTE_FLOOR when given; without it the
                 // node abstains, journalled before any message it signs, and

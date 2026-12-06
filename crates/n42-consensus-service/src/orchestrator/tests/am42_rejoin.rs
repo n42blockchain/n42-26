@@ -225,3 +225,206 @@ async fn restart_mid_backoff_restores_consecutive_timeouts_and_armed_timeout() {
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
     assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
 }
+
+/// How the node stops after the live part of a timeout-count test.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Killed: no shutdown snapshot.
+    Crash,
+    /// Graceful stop: the shutdown snapshot is written.
+    Graceful,
+}
+
+/// Live part of a timeout-count test: two timer timeouts each closed by a
+/// TC (view 3, c = 2, each view change persisted), then `in_view_3` runs in
+/// view 3 without a TC, then the node stops. Returns the view, `c` and the
+/// armed timeout at the stop.
+async fn live_until_stop(
+    dir: &std::path::Path,
+    in_view_3: impl FnOnce(&mut ConsensusService),
+    stop: Stop,
+) -> (u64, u32, Duration) {
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let mut engine =
+        ConsensusEngine::new(0, test_key(0), backoff_validator_set(), 12_000, 60_000, output_tx);
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    engine.set_vote_log(Arc::new(
+        crate::persistence::FileVoteLog::open(dir.join("vote_log.bin")).unwrap(),
+    ));
+    let mut orch = backoff_orchestrator(engine, output_rx)
+        .with_state_persistence(dir.join("consensus_state.json"));
+    for _ in 0..2 {
+        time_out_view(&mut orch).await;
+    }
+    assert_eq!(orch.engine.current_view(), 3);
+    assert_eq!(orch.engine.consecutive_timeouts(), 2);
+    in_view_3(&mut orch);
+    assert_eq!(orch.engine.current_view(), 3, "no TC moved the view");
+    if stop == Stop::Graceful {
+        orch.save_shutdown_state();
+    }
+    (
+        orch.engine.current_view(),
+        orch.engine.consecutive_timeouts(),
+        orch.engine.pacemaker().armed_timeout(),
+    )
+}
+
+/// Restarts from the files in `dir` the way bin/n42-node does.
+fn restart_from_disk(dir: &std::path::Path) -> ConsensusService {
+    let vote_log_path = dir.join("vote_log.bin");
+    let snapshot = crate::persistence::load_consensus_state(&dir.join("consensus_state.json"))
+        .unwrap()
+        .expect("the view changes wrote a snapshot");
+    let record = crate::persistence::load_vote_log(&vote_log_path).unwrap();
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        test_key(0),
+        EpochManager::new(backoff_validator_set()),
+        12_000,
+        60_000,
+        output_tx,
+        snapshot.current_view,
+        snapshot.locked_qc,
+        snapshot.last_committed_qc,
+        snapshot.consecutive_timeouts,
+        snapshot.last_voted_view.max(record.last_voted_view),
+        snapshot
+            .last_commit_voted_view
+            .max(record.last_commit_voted_view),
+        Arc::new(crate::persistence::FileVoteLog::open(vote_log_path.clone()).unwrap()),
+    );
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    engine.set_proposal_floor(snapshot.current_view);
+    engine.set_timeout_floor(record.last_timeout_view);
+    engine.restore_timeout_count(
+        Some(snapshot.timeout_count_view),
+        crate::persistence::load_timeout_count(&vote_log_path),
+    );
+    backoff_orchestrator(engine, output_rx)
+}
+
+/// The restarted node's AM42 start entry (a quorum connected): announces
+/// Timeout(view) without counting it.
+async fn run_start_entry(restarted: &mut ConsensusService) -> Vec<u64> {
+    restarted.unbound_validator_peers = true;
+    for _ in 0..restarted.quorum_peers_needed() {
+        restarted.connected_peers.insert(PeerId::random());
+    }
+    restarted.track_am42().await;
+    timeouts(restarted)
+}
+
+/// A node killed after its timer Timeout(v) is durable but before a TC moves
+/// the view restarts with the `c` that Timeout belonged to (the snapshot,
+/// written on entering v, is one lower) and arms the same timeout. A repeat
+/// Timeout before the crash is not counted twice.
+#[tokio::test]
+async fn crash_after_timer_timeout_restores_the_count_it_raised() {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, c, armed) = live_until_stop(
+        dir.path(),
+        |orch| {
+            orch.engine.on_timeout().unwrap();
+            orch.engine.on_timeout().unwrap(); // repeat
+        },
+        Stop::Crash,
+    )
+    .await;
+    assert_eq!((view, c), (3, 3));
+
+    let snapshot =
+        crate::persistence::load_consensus_state(&dir.path().join("consensus_state.json"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (
+            snapshot.current_view,
+            snapshot.consecutive_timeouts,
+            snapshot.timeout_count_view
+        ),
+        (3, 2, 2),
+        "the snapshot was written on entering view 3"
+    );
+    assert_eq!(
+        crate::persistence::load_vote_log(&dir.path().join("vote_log.bin"))
+            .unwrap()
+            .last_timeout_view,
+        3
+    );
+    assert_eq!(
+        crate::persistence::load_timeout_count(&dir.path().join("vote_log.bin")),
+        Some((3, 3))
+    );
+
+    let mut restarted = restart_from_disk(dir.path());
+    assert_eq!(restarted.engine.consecutive_timeouts(), c);
+    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+    assert_eq!(run_start_entry(&mut restarted).await, vec![view]);
+    assert_eq!(restarted.engine.consecutive_timeouts(), c);
+    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+    assert_eq!(
+        crate::persistence::load_timeout_count(&dir.path().join("vote_log.bin")),
+        Some((3, 3)),
+        "the uncounted start entry journals no new count"
+    );
+}
+
+/// The graceful-stop snapshot (#121) taken after the timer Timeout already
+/// carries the raised `c`; the journal is not counted on top of it.
+#[tokio::test]
+async fn graceful_stop_after_timer_timeout_restores_the_same_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, c, armed) = live_until_stop(
+        dir.path(),
+        |orch| orch.engine.on_timeout().unwrap(),
+        Stop::Graceful,
+    )
+    .await;
+    assert_eq!((view, c), (3, 3));
+    let snapshot =
+        crate::persistence::load_consensus_state(&dir.path().join("consensus_state.json"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (snapshot.consecutive_timeouts, snapshot.timeout_count_view),
+        (3, 3)
+    );
+    let restarted = restart_from_disk(dir.path());
+    assert_eq!(restarted.engine.consecutive_timeouts(), c);
+    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+}
+
+/// An AM42 announce writes the same Timeout watermark but does not count:
+/// after a crash the count stays the snapshot's (a recovery that added one
+/// whenever the watermark equals the snapshot's view would be wrong here).
+#[tokio::test]
+async fn crash_after_am42_announce_keeps_the_uncounted_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, c, armed) = live_until_stop(
+        dir.path(),
+        |orch| {
+            orch.engine.announce_timeout().unwrap();
+            orch.engine.on_timeout().unwrap(); // the timer: a repeat
+        },
+        Stop::Crash,
+    )
+    .await;
+    assert_eq!((view, c), (3, 2));
+    assert_eq!(
+        crate::persistence::load_vote_log(&dir.path().join("vote_log.bin"))
+            .unwrap()
+            .last_timeout_view,
+        3,
+        "the announce wrote the Timeout(3) watermark"
+    );
+    assert_eq!(
+        crate::persistence::load_timeout_count(&dir.path().join("vote_log.bin")),
+        Some((2, 2)),
+        "no count journalled in view 3"
+    );
+    let restarted = restart_from_disk(dir.path());
+    assert_eq!(restarted.engine.consecutive_timeouts(), c);
+    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+}

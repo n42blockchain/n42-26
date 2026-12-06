@@ -161,6 +161,7 @@ impl ConsensusService {
             locked_qc: self.engine.durable_locked_qc().clone(),
             last_committed_qc: self.engine.last_committed_qc().clone(),
             consecutive_timeouts: self.engine.consecutive_timeouts(),
+            timeout_count_view: self.engine.counted_timeout_view(),
             scheduled_epoch_transition: self.collect_scheduled_epoch(),
             authorized_verifiers: Vec::new(),
             committed_block_count: self.committed_block_count,

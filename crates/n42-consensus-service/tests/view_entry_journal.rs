@@ -636,6 +636,7 @@ fn snapshot(current_view: u64, locked_qc: QuorumCertificate) -> ConsensusSnapsho
         locked_qc,
         last_committed_qc: QuorumCertificate::genesis(),
         consecutive_timeouts: 0,
+        timeout_count_view: 0,
         scheduled_epoch_transition: None,
         authorized_verifiers: Vec::new(),
         committed_block_count: 0,

@@ -159,6 +159,7 @@ fn snapshot_from_gov5_state(
         locked_qc,
         last_committed_qc: last_committed_qc.clone(),
         consecutive_timeouts,
+        timeout_count_view: 0,
         scheduled_epoch_transition: None,
         authorized_verifiers: Vec::new(),
         committed_block_count,

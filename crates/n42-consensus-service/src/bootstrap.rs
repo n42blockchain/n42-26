@@ -207,6 +207,7 @@ impl Gov5BootstrapBundle {
             locked_qc: payload.locked_qc.clone(),
             last_committed_qc: payload.commit_qc.clone(),
             consecutive_timeouts: 0,
+            timeout_count_view: 0,
             scheduled_epoch_transition: None,
             authorized_verifiers: Vec::new(),
             committed_block_count: payload.checkpoint_block,
