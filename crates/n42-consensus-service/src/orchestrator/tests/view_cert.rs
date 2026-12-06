@@ -890,3 +890,34 @@ async fn r3b_scheduled_asks_one_request_per_member_and_the_client_limit() {
     assert_eq!(node.engine.current_view(), 16);
     assert_eq!(node.view_cert_deadline(), None, "deferred asks cancelled");
 }
+
+/// SF1(b): a restart into view 10 below its journalled Timeout(12) (a stale
+/// snapshot) signs nothing at the start entry, but still arms R3(a): the
+/// connected members are asked for view 10.
+#[tokio::test]
+async fn r3a_restart_below_the_journalled_timeout_still_asks() {
+    let peers: Vec<PeerId> = (0..N).map(|_| PeerId::random()).collect();
+    let bindings: Vec<(u32, PeerId)> = (0..N).map(|i| (u32::from(i), peers[i as usize])).collect();
+    let (mut node, net) = member(1, 10, vote_qc(7), bindings);
+    node.engine.set_proposal_floor(1);
+    node.engine.set_timeout_floor(12);
+    node.am42.start_entry_pending = true;
+    for peer in [peers[0], peers[2], peers[3]] {
+        node.handle_network_event(NetworkEvent::PeerConnected(peer))
+            .await;
+    }
+    assert!(requested(&net).is_empty());
+    node.track_am42().await;
+    assert_eq!(node.engine.current_view(), 10);
+    let outputs = outputs(&mut node);
+    assert!(
+        !outputs.iter().any(|o| o.contains("Timeout")),
+        "nothing signed below the journal: {outputs:?}"
+    );
+    let asked = net.take_view_cert_requests();
+    assert!(asked.iter().all(|(_, view)| *view == 10));
+    assert_eq!(
+        sorted(asked.into_iter().map(|(p, _)| p).collect()),
+        sorted(vec![peers[0], peers[2], peers[3]])
+    );
+}

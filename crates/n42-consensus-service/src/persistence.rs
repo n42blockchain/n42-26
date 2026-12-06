@@ -955,7 +955,8 @@ impl FileVoteLog {
     /// written (the stored, higher watermark stays; it is synced again). An
     /// equal value is rewritten, so a repeat retries a record whose earlier
     /// sync failed. `replaceable` is a stored sentinel any value may replace
-    /// (the AM43 floor's [`n42_consensus::VOTE_FLOOR_UNKNOWN`]).
+    /// (the AM43 floor's [`n42_consensus::VOTE_FLOOR_UNKNOWN`]); the sentinel
+    /// itself is written only over 0 or the sentinel.
     fn record_at(
         &self,
         offset: u64,
@@ -974,7 +975,11 @@ impl FileVoteLog {
             .and_then(|_| guard.read_exact(&mut stored))
             .map_err(map_io_err)?;
         let stored = u64::from_le_bytes(stored);
-        if view >= stored || replaceable == Some(stored) {
+        // The sentinel itself replaces only "no floor" (0) or the sentinel:
+        // never a real floor.
+        let sentinel_over_value =
+            replaceable == Some(view) && stored != 0 && replaceable != Some(stored);
+        if !sentinel_over_value && (view >= stored || replaceable == Some(stored)) {
             self.io
                 .write_at(
                     JournalFile::VoteLog,
@@ -1340,6 +1345,9 @@ mod tests {
             .unwrap();
         log.record_vote_floor(5).unwrap();
         log.record_vote_floor(2).unwrap();
+        // The sentinel never goes over a real floor.
+        log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+            .unwrap();
         drop(log);
         assert_eq!(load_vote_log(&floor_path).unwrap().vote_floor, 5);
     }

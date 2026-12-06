@@ -294,3 +294,40 @@ Results: n42-chainspec lib 41, n42-consensus lib 418, n42-consensus-service lib
 542 (7 ignored), n42-node lib 369 (12 ignored); the four crates together, 51
 targets: 1658 passed, 0 failed, 30 ignored. clippy `-D warnings` is clean on
 n42-consensus, n42-consensus-service, n42-node and n42-node-bin.
+
+## 9. Re-review SF1 and N1: no Timeout below the journal on the timer path; R3(a) still pulls
+
+Re-review of b79a9957: no blocker; S1 confirmed fixed. Follow-ups:
+
+- **SF1(a)**: the timer path could still sign below the journal.
+  `ConsensusEngine::on_timeout` (`timeout.rs`), with `last_timeout_view > view`
+  (a restart below the journal), now re-arms the timer at the repeat interval
+  (base on P1) and returns. It signs and emits nothing, `c` stays, and it logs
+  once at debug. The phase is marked timed out, so the view is treated as left
+  and no proposal comes from it. This happens before the repeat branch and
+  `give_up_view`, so "never a Timeout below one already signed" now also holds
+  on the timer path.
+- **SF1(b)**: the start entry for that case now returns the new
+  `RejoinEntry::BelowJournalledTimeout` instead of `Silent`.
+  `run_am42_entry` (orchestrator `rejoin.rs`) treats it like `TimedOut` at
+  start and calls `view_cert_on_start_timeout`, so a stale-snapshot node still
+  asks its peers for certificates (R3(a)). `announce_timeout` keeps returning
+  `Silent` in that case.
+- **N1**: `record_at` writes the floor sentinel `VOTE_FLOOR_UNKNOWN` only over 0
+  or the sentinel, never over a real floor.
+
+Tests (each fails on the code before the change):
+- `state_machine::tests::start_entry_below_a_journalled_timeout_signs_nothing`,
+  extended:
+  - the entry returns `BelowJournalledTimeout`;
+  - three timer expiries send no Timeout, keep c = 2 and re-arm 12 s;
+  - the watermark stays 5.
+- `orchestrator::tests::view_cert::r3a_restart_below_the_journalled_timeout_still_asks`:
+  a restart into view 10 with Timeout watermark 12 signs nothing, and the
+  connected members 0, 2 and 3 are asked for view 10.
+- `persistence::tests::vote_log_watermarks_never_go_down`, extended:
+  `VOTE_FLOOR_UNKNOWN` written over the real floor 5 is refused.
+
+Results: the four crates, 51 targets: 1659 passed, 0 failed, 30 ignored. Libs:
+chainspec 41, consensus 418, consensus-service 543 (7 ignored), node 369
+(12 ignored). clippy is clean.

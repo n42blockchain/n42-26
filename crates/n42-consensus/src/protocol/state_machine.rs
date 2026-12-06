@@ -9376,7 +9376,7 @@ mod tests {
         engine.set_timeout_floor(signed);
         assert_eq!(
             engine.enter_live_at_start(false).expect("start entry"),
-            crate::RejoinEntry::Silent
+            crate::RejoinEntry::BelowJournalledTimeout
         );
         assert_eq!(
             engine.announce_timeout().expect("announce"),
@@ -9394,6 +9394,17 @@ mod tests {
         assert_eq!(engine.round_state.last_timeout_view(), signed);
         assert_eq!(engine.current_view(), view);
         assert_eq!(engine.consecutive_timeouts(), 2);
+
+        // SF1(a): timer expiries in the view sign nothing either, keep c and
+        // re-arm the timer (the repeat interval, base on Profile 1).
+        for _ in 0..3 {
+            engine.on_timeout().expect("timer expiry");
+            assert_eq!(am33_timeouts_sent(&mut rx, view), 0);
+            assert_eq!(engine.consecutive_timeouts(), 2, "c unchanged");
+            assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), base);
+        }
+        assert_eq!(engine.round_state.last_timeout_view(), signed);
+        assert_eq!(engine.current_view(), view);
     }
 
     /// AM42 item 1, order (a)-(c): the timer restarts at base, the standing

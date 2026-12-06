@@ -196,6 +196,19 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // Never a Timeout below one already signed (a restart from a stale
+        // snapshot below its journalled Timeout): the timer is re-armed, but
+        // nothing is signed and `c` stays. The phase marks the view as left
+        // (no proposal from it), and the log line is written once.
+        if self.round_state.last_timeout_view() > view {
+            if self.round_state.phase() != Phase::TimedOut {
+                tracing::debug!(target: "n42::cl::timeout", view, timeout_view = self.round_state.last_timeout_view(), "view timed out below the journalled Timeout; nothing signed");
+                self.round_state.mark_timed_out();
+            }
+            self.arm_timeout_repeat_timer(view);
+            return Ok(());
+        }
+
         // Observer guard: if our local key is not a validator for this view
         // (or my_index is stale and points at someone else's key), do not
         // broadcast a timeout. Sending one would carry our signature under

@@ -29,6 +29,10 @@ pub enum RejoinEntry {
     TimedOut,
     /// Nothing was sent: the node is not an active validator in the view.
     Silent,
+    /// Nothing was sent: a start into a view below this node's journalled
+    /// Timeout (a stale snapshot). The caller still pulls the certificates
+    /// that move it on (view-cert R3(a)).
+    BelowJournalledTimeout,
 }
 
 impl ConsensusEngine {
@@ -103,7 +107,7 @@ impl ConsensusEngine {
             // sync to bring it forward.
             if signed > view {
                 tracing::warn!(target: "n42::cl::rejoin", view, timeout_view = signed, "AM42: restarted below its last Timeout; nothing signed in this view");
-                return Ok(RejoinEntry::Silent);
+                return Ok(RejoinEntry::BelowJournalledTimeout);
             }
         }
 
