@@ -1287,6 +1287,8 @@ pub struct ConsensusService {
     /// safe = the committed head's parent, finalized = the highest persisted
     /// block at or below safe. `None`: every tag names the committed block.
     fcu_tags: Option<crate::fcu_tags::ForkchoiceTags>,
+    /// Where the committed head is published for JSON-RPC's `latest`.
+    committed_head: Option<crate::committed_head::CommittedHeadHandle>,
     /// E12 halt latch of a Profile-1 node; `None` on every other chain.
     halt: Option<Arc<crate::halt::Halt>>,
     /// Committed block per height (Profile 1), for conflicting commits.
@@ -3986,6 +3988,7 @@ impl ConsensusService {
             h2_v4_identity: None,
             profile1: None,
             fcu_tags: None,
+            committed_head: None,
             halt: None,
             committed_heights: Default::default(),
             h2_v4_block_views: BTreeMap::new(),
@@ -4289,6 +4292,7 @@ impl ConsensusService {
             h2_v4_identity: None,
             profile1: None,
             fcu_tags: None,
+            committed_head: None,
             halt: None,
             committed_heights: Default::default(),
             h2_v4_block_views: BTreeMap::new(),
@@ -4495,6 +4499,29 @@ impl ConsensusService {
     pub fn with_fcu_tags(mut self, tags: crate::fcu_tags::ForkchoiceTags) -> Self {
         self.fcu_tags = Some(tags);
         self
+    }
+
+    /// Publishes the committed head to `handle` (JSON-RPC's `latest`): the
+    /// start-up head now, then every head whose commit is finalized.
+    pub fn with_committed_head(
+        mut self,
+        handle: crate::committed_head::CommittedHeadHandle,
+    ) -> Self {
+        self.committed_head = Some(handle);
+        self.publish_committed_head();
+        self
+    }
+
+    /// Publishes `head_block_hash`, the head whose commit was finalized.
+    pub(super) fn publish_committed_head(&self) {
+        if let Some(handle) = &self.committed_head
+            && self.head_block_hash != B256::ZERO
+        {
+            handle.publish(crate::committed_head::CommittedHead {
+                hash: self.head_block_hash,
+                view: self.execution_validated_head_view,
+            });
+        }
     }
 
     /// E12: halts import, voting and producing on proof that the committed
@@ -7850,6 +7877,70 @@ mod tests {
             mock_el.build_forkchoices(),
             vec![(locked_parent, B256::ZERO, B256::ZERO)],
             "LockedQC must drive FCU head without claiming sibling B as its safe/finalized ancestor"
+        );
+    }
+
+    /// RPC `latest` (D1): while the leader builds on the uncommitted
+    /// LockedQC block B, the build's forkchoice update makes B the execution
+    /// head; the committed head published for JSON-RPC stays N until B's
+    /// commit is finalized, and then names B.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_committed_head_stays_below_an_uncommitted_locked_block() {
+        use crate::committed_head::{CommittedHead, CommittedHeadHandle};
+        let committed = B256::repeat_byte(0x70);
+        let locked = B256::repeat_byte(0xA1);
+        let (engine, output_rx) = make_test_engine_locked_on(locked);
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mock_el = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.el = Some(mock_el.clone());
+        orch.async_finalize_fcu = false;
+        orch.head_block_hash = committed;
+        let handle = CommittedHeadHandle::default();
+        let mut orch = orch.with_committed_head(handle.clone());
+        assert_eq!(handle.current().map(|head| head.hash), Some(committed));
+
+        orch.do_trigger_payload_build(None).await;
+        assert_eq!(
+            mock_el.build_forkchoices(),
+            vec![(locked, B256::ZERO, B256::ZERO)],
+            "D1: the build names the uncommitted B as the execution head"
+        );
+        assert_eq!(
+            handle.current().map(|head| head.hash),
+            Some(committed),
+            "JSON-RPC latest stays at the committed head"
+        );
+
+        orch.pending_block_data
+            .insert(locked, test_block_data(committed, locked, 1).into());
+        orch.handle_block_committed(1, locked, test_commit_qc(1, locked), None)
+            .await;
+        assert_eq!(
+            handle.current().map(|head| head.hash),
+            Some(committed),
+            "agreement alone does not move latest"
+        );
+        orch.handle_commit_execution_timeout(1, locked);
+        let (hash, view, outcome, block_ts) =
+            tokio::time::timeout(Duration::from_secs(2), orch.import_done_rx.recv())
+                .await
+                .expect("background import should finish")
+                .expect("background import channel should remain open");
+        orch.handle_import_done(hash, view, outcome, block_ts).await;
+        assert_eq!(mock_el.fcu_heads(), vec![locked]);
+        assert_eq!(orch.head_block_hash, locked);
+        assert_eq!(
+            handle.current(),
+            Some(CommittedHead {
+                hash: locked,
+                view: 1
+            }),
+            "B's finalized commit advances JSON-RPC latest"
         );
     }
 

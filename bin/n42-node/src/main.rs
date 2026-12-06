@@ -3017,11 +3017,17 @@ fn main() {
             max_response_bytes = rpc_batches.max_response_bytes,
             "JSON-RPC batch calls run concurrently (N42_RPC_BATCH_CONCURRENCY=1 restores sequential)"
         );
+        // JSON-RPC `latest` = the consensus-committed head; an observer
+        // publishes none and serves reth's head (n42_node::committed_rpc).
+        let committed_head = (!observer_mode)
+            .then(n42_consensus_service::committed_head::CommittedHeadHandle::default);
+        let committed_tip = n42_node::committed_rpc::CommittedTip::new(committed_head.clone());
         let mut n42_node = N42Node::new(consensus_state.clone())
             .with_validator_set_resolver(validator_set_resolver)
             .with_header_profile(header_profile)
             .with_rpc_batches(rpc_batches)
-            .with_cp1_snapshot(cp1_snapshot);
+            .with_cp1_snapshot(cp1_snapshot)
+            .with_committed_tip(committed_tip.clone());
         if let Some(bootstrap) = &qmdb_execution {
             n42_node::payload::set_builder_qmdb_store(bootstrap.store.clone());
             n42_node = n42_node.with_gov5_qmdb_state_root_store(bootstrap.store.clone());
@@ -3242,6 +3248,12 @@ fn main() {
                 }
                 ctx.modules.merge_configured(rpc_server.into_rpc())?;
                 info!(target: "n42::cli", "N42 RPC namespace registered");
+                committed_tip.install(
+                    ctx.provider().clone(),
+                    ctx.registry
+                        .reth_methods(std::iter::once(reth_rpc_server_types::RethRpcModule::Eth)),
+                    ctx.modules,
+                )?;
 
                 // An explorer traces every transaction of a block with
                 // `debug_traceTransaction`; reth replays the block's prefix for
@@ -4878,6 +4890,9 @@ fn main() {
                     },
                 ))
                 .with_committed_block_count(restored_block_count);
+                if let Some(handle) = committed_head.clone() {
+                    orchestrator = orchestrator.with_committed_head(handle);
+                }
 
                 if let Some(journal) = block_journal.as_ref() {
                     // reth's persisted head: blocks at or below it are durable

@@ -1,0 +1,689 @@
+//! D1: the execution layer's head is a certified but uncommitted block
+//! `B = N + 1`; consensus has committed `N`. Every entry must answer at `N`.
+
+use super::*;
+use crate::rpc_batch::ConcurrentBatchLayer;
+use alloy_primitives::U256;
+use jsonrpsee::{
+    core::middleware::RpcServiceBuilder,
+    server::{Server, ServerHandle},
+};
+use std::sync::atomic::AtomicU64;
+
+/// The hash of block `number` on the mock chain.
+fn h(number: u64) -> B256 {
+    B256::from(U256::from(number + 0x1000))
+}
+
+/// A canonical chain `0..=best`; `best` is the execution layer's head.
+#[derive(Debug, Default)]
+struct MockChain {
+    best: AtomicU64,
+}
+
+impl MockChain {
+    fn best(&self) -> u64 {
+        self.best.load(Ordering::SeqCst)
+    }
+
+    /// reth's reading of a block tag.
+    fn resolve(&self, tag: &Value) -> Option<u64> {
+        match block_ref(tag) {
+            BlockRef::Latest => Some(self.best()),
+            BlockRef::Number(number) => Some(number),
+            BlockRef::Other => None,
+        }
+    }
+}
+
+impl ChainLookup for MockChain {
+    fn number_of(&self, hash: B256) -> Option<u64> {
+        (0..=self.best()).find(|number| h(*number) == hash)
+    }
+
+    fn hash_of(&self, number: u64) -> Option<B256> {
+        (number <= self.best()).then(|| h(number))
+    }
+
+    fn best_number(&self) -> Option<u64> {
+        Some(self.best())
+    }
+}
+
+fn not_found(number: u64) -> ErrorObjectOwned {
+    reth_rpc_eth_types::EthApiError::HeaderNotFound(alloy_rpc_types_eth::BlockId::number(number))
+        .into()
+}
+
+/// reth, as far as these tests read it: blocks by number and hash, a state
+/// read that answers the block it read at, logs (one per block) and an
+/// `eth_subscribe` that sends one pending transaction hash.
+fn mock_reth(chain: Arc<MockChain>) -> RpcModule<Arc<MockChain>> {
+    let mut module = RpcModule::new(chain);
+    let block = |chain: &MockChain, number: u64| {
+        (number <= chain.best()).then(|| json!({"number": quantity(number), "hash": h(number)}))
+    };
+    for method in ["eth_getBlockByNumber", "eth_getHeaderByNumber"] {
+        module
+            .register_method(method, move |params, chain, _| {
+                let params: Vec<Value> = params.parse()?;
+                let number = chain.resolve(&params[0]).expect("a number or latest");
+                Ok::<_, ErrorObjectOwned>(block(chain, number).unwrap_or(Value::Null))
+            })
+            .unwrap();
+    }
+    module
+        .register_method("eth_getBlockByHash", move |params, chain, _| {
+            let params: Vec<Value> = params.parse()?;
+            let hash: B256 = serde_json::from_value(params[0].clone()).unwrap();
+            let number = chain.number_of(hash);
+            Ok::<_, ErrorObjectOwned>(
+                number
+                    .and_then(|number| block(chain, number))
+                    .unwrap_or(Value::Null),
+            )
+        })
+        .unwrap();
+    // State reads answer the block number they read at.
+    for (method, index) in [
+        ("eth_getBalance", 1),
+        ("eth_call", 1),
+        ("eth_getStorageAt", 2),
+    ] {
+        module
+            .register_method(method, move |params, chain, _| {
+                let params: Vec<Value> = params.parse()?;
+                let number = params
+                    .get(index)
+                    .map_or(Some(chain.best()), |tag| chain.resolve(tag));
+                match number {
+                    Some(number) if number <= chain.best() => Ok(quantity(number)),
+                    Some(number) => Err(not_found(number)),
+                    None => Ok(Value::Null),
+                }
+            })
+            .unwrap();
+    }
+    module
+        .register_method("eth_getLogs", |params, chain, _| {
+            let params: Vec<Value> = params.parse()?;
+            let filter = params[0].as_object().cloned().unwrap_or_default();
+            let bound = |field: &str| {
+                filter
+                    .get(field)
+                    .map_or(Some(chain.best()), |tag| chain.resolve(tag))
+            };
+            let (Some(from), Some(to)) = (bound("fromBlock"), bound("toBlock")) else {
+                return Ok(json!([]));
+            };
+            if to > chain.best() {
+                return Err(ErrorObject::owned(
+                    INVALID_PARAMS_CODE,
+                    "beyond head",
+                    None::<()>,
+                ));
+            }
+            Ok::<_, ErrorObjectOwned>(json!(
+                (from..=to)
+                    .map(|number| json!({"blockNumber": quantity(number), "blockHash": h(number)}))
+                    .collect::<Vec<_>>()
+            ))
+        })
+        .unwrap();
+    module
+        .register_method("eth_uninstallFilter", |_, _, _| {
+            Ok::<_, ErrorObjectOwned>(false)
+        })
+        .unwrap();
+    module
+        .register_subscription(
+            "eth_subscribe",
+            "eth_subscription",
+            "eth_unsubscribe",
+            |_, pending, _, _| async move {
+                let sink = pending.accept().await?;
+                let message =
+                    SubscriptionMessage::new(sink.method_name(), sink.subscription_id(), &"0xabc")
+                        .unwrap();
+                let _ = sink.send(message).await;
+                sink.closed().await;
+                Ok(())
+            },
+        )
+        .unwrap();
+    module
+}
+
+/// N = 10 committed, B = 11 the execution head.
+struct D1 {
+    chain: Arc<MockChain>,
+    head: CommittedHeadHandle,
+    tip: CommittedTip,
+}
+
+impl D1 {
+    fn new() -> Self {
+        let chain = Arc::new(MockChain::default());
+        chain.best.store(11, Ordering::SeqCst);
+        let head = CommittedHeadHandle::default();
+        let tip = CommittedTip::new(Some(head.clone()));
+        tip.set_chain(chain.clone());
+        let d1 = Self { chain, head, tip };
+        d1.commit(10);
+        d1
+    }
+
+    fn commit(&self, number: u64) {
+        self.head.publish(CommittedHead {
+            hash: h(number),
+            view: number,
+        });
+    }
+
+    fn el_head(&self, number: u64) {
+        self.chain.best.store(number, Ordering::SeqCst);
+    }
+
+    /// The node's middleware order: pin, batches, resolver.
+    async fn server(&self) -> (String, ServerHandle) {
+        let server = Server::builder()
+            .set_rpc_middleware(
+                RpcServiceBuilder::new()
+                    .layer(CommittedPinLayer::new(self.tip.clone()))
+                    .layer(ConcurrentBatchLayer::default())
+                    .layer(CommittedLatestLayer::new(self.tip.clone())),
+            )
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        (url, server.start(mock_reth(self.chain.clone())))
+    }
+}
+
+async fn post(url: &str, body: Value) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = body.to_string();
+    let addr = url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+fn call(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+async fn result(url: &str, method: &str, params: Value) -> Value {
+    let answer = post(url, call(1, method, params)).await;
+    assert!(answer.get("error").is_none(), "{method}: {answer}");
+    answer["result"].clone()
+}
+
+fn decide(method: &str, params: Value) -> Resolution {
+    let raw = serde_json::value::to_raw_value(&params).unwrap();
+    resolve(method, Some(&raw), 10)
+}
+
+#[test]
+fn latest_and_omitted_blocks_resolve_to_the_committed_head() {
+    assert_eq!(
+        decide("eth_blockNumber", json!([])),
+        Resolution::Answer(Ok(json!("0xa")))
+    );
+    assert_eq!(
+        decide("eth_getBlockByNumber", json!(["latest", false])),
+        Resolution::Rewrite(json!(["0xa", false]))
+    );
+    assert_eq!(
+        decide("eth_getBalance", json!(["0x01"])),
+        Resolution::Rewrite(json!(["0x01", "0xa"]))
+    );
+    assert_eq!(
+        decide("eth_getBalance", json!(["0x01", null])),
+        Resolution::Rewrite(json!(["0x01", "0xa"]))
+    );
+    assert_eq!(
+        decide("eth_call", json!([{}, {"blockNumber": "latest"}])),
+        Resolution::Rewrite(json!([{}, {"blockNumber": "0xa"}]))
+    );
+    assert_eq!(
+        decide("eth_getStorageAt", json!(["0x01", "0x0"])),
+        Resolution::Rewrite(json!(["0x01", "0x0", "0xa"]))
+    );
+    assert_eq!(
+        decide("eth_getProof", json!(["0x01", [], "latest"])),
+        Resolution::Rewrite(json!(["0x01", [], "0xa"]))
+    );
+    assert_eq!(
+        decide("eth_feeHistory", json!(["0x4", "latest", []])),
+        Resolution::Rewrite(json!(["0x4", "0xa", []]))
+    );
+    assert_eq!(
+        decide("eth_callMany", json!([[]])),
+        Resolution::Rewrite(json!([[], {"blockNumber": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "debug_traceCallMany",
+            json!([[], {"blockNumber": "latest", "transactionIndex": 1}])
+        ),
+        Resolution::Rewrite(json!([[], {"blockNumber": "0xa", "transactionIndex": 1}]))
+    );
+    assert_eq!(
+        decide("trace_call", json!([{}, ["trace"]])),
+        Resolution::Rewrite(json!([{}, ["trace"], "0xa"]))
+    );
+    // A required block is not invented.
+    assert_eq!(decide("eth_getBlockByNumber", json!([])), Resolution::Pass);
+    assert_eq!(decide("eth_getAccount", json!(["0x01"])), Resolution::Pass);
+}
+
+#[test]
+fn other_tags_hashes_and_committed_numbers_pass() {
+    for tag in ["pending", "safe", "finalized", "earliest", "0xa", "0x0"] {
+        assert_eq!(
+            decide("eth_getBlockByNumber", json!([tag, false])),
+            Resolution::Pass,
+            "{tag}"
+        );
+        assert_eq!(
+            decide("eth_getBalance", json!(["0x01", tag])),
+            Resolution::Pass,
+            "{tag}"
+        );
+    }
+    assert_eq!(
+        decide("eth_getBalance", json!(["0x01", {"blockHash": h(11)}])),
+        Resolution::Pass
+    );
+    assert_eq!(
+        decide("eth_getBlockByHash", json!([h(11), false])),
+        Resolution::Pass
+    );
+    assert_eq!(
+        decide("eth_getTransactionReceipt", json!([h(1)])),
+        Resolution::Pass
+    );
+    // Requests that read no block never touch the resolver.
+    for method in ["eth_sendRawTransaction", "eth_getTransactionReceipt", "eth_chainId"] {
+        assert!(!reads_latest(method), "{method}");
+    }
+    assert!(reads_latest("eth_getBalance") && reads_latest("eth_getFilterChanges"));
+}
+
+#[test]
+fn a_number_above_the_committed_head_answers_as_a_missing_block() {
+    let beyond = |method: &str, params: Value| match decide(method, params) {
+        Resolution::Answer(answer) => answer,
+        other => panic!("{method}: {other:?}"),
+    };
+    for method in [
+        "eth_getBlockByNumber",
+        "eth_getHeaderByNumber",
+        "eth_getBlockReceipts",
+        "eth_getBlockTransactionCountByNumber",
+        "eth_getUncleCountByBlockNumber",
+        "eth_getTransactionByBlockNumberAndIndex",
+        "trace_block",
+    ] {
+        assert_eq!(beyond(method, json!(["0xb"])), Ok(Value::Null), "{method}");
+    }
+    assert_eq!(
+        beyond("debug_getRawTransactions", json!(["0xb"])),
+        Ok(json!([]))
+    );
+    let error = beyond("eth_getBalance", json!(["0x01", "0xb"])).unwrap_err();
+    assert_eq!(
+        (error.code(), error.message()),
+        (-32001, "block not found: 0xb")
+    );
+    let error = beyond("eth_call", json!([{}, {"blockNumber": "0xb"}])).unwrap_err();
+    assert_eq!(error.code(), -32001);
+    let error = beyond("debug_traceBlockByNumber", json!(["0xb", {}])).unwrap_err();
+    assert_eq!(
+        (error.code(), error.message()),
+        (-32000, "block 0xb not found")
+    );
+    let error = beyond("eth_feeHistory", json!(["0x1", "0xb", []])).unwrap_err();
+    assert_eq!(error.code(), -32602);
+}
+
+#[test]
+fn log_ranges_end_at_the_committed_head() {
+    let filter = |value: Value| {
+        let mut filter = value.as_object().cloned().unwrap();
+        let range = clamp_range(&mut filter, 10);
+        (range, Value::Object(filter))
+    };
+    assert_eq!(
+        filter(json!({})),
+        (
+            Range::Clamped,
+            json!({"fromBlock": "0xa", "toBlock": "0xa"})
+        )
+    );
+    assert_eq!(
+        filter(json!({"fromBlock": "0x2", "toBlock": "latest"})),
+        (
+            Range::Clamped,
+            json!({"fromBlock": "0x2", "toBlock": "0xa"})
+        )
+    );
+    assert_eq!(
+        filter(json!({"fromBlock": "0x2", "toBlock": "0xb"})),
+        (
+            Range::Clamped,
+            json!({"fromBlock": "0x2", "toBlock": "0xa"})
+        )
+    );
+    assert_eq!(filter(json!({"fromBlock": "0xb"})).0, Range::Empty);
+    assert_eq!(
+        filter(json!({"fromBlock": "0x2", "toBlock": "0x5"})).0,
+        Range::Unchanged
+    );
+    assert_eq!(filter(json!({"blockHash": h(11)})).0, Range::Unchanged);
+    assert_eq!(filter(json!({"fromBlock": "pending"})).0, Range::Unchanged);
+    assert_eq!(
+        filter(json!({"fromBlock": "0x2", "toBlock": "safe"})),
+        (
+            Range::Unchanged,
+            json!({"fromBlock": "0x2", "toBlock": "safe"})
+        )
+    );
+}
+
+#[test]
+fn the_resolver_never_moves_back_and_passes_through_without_a_head() {
+    let d1 = D1::new();
+    assert_eq!(d1.tip.latest(), Some(10));
+    d1.commit(9);
+    assert_eq!(d1.tip.latest(), Some(10), "a lower head is not taken");
+    // A head the chain does not know yet keeps the last one.
+    d1.head.publish(CommittedHead {
+        hash: B256::repeat_byte(0xee),
+        view: 99,
+    });
+    assert_eq!(d1.tip.latest(), Some(10));
+
+    assert_eq!(CommittedTip::default().latest(), None, "detached");
+    let unpublished = CommittedTip::new(Some(CommittedHeadHandle::default()));
+    unpublished.set_chain(d1.chain.clone());
+    assert_eq!(unpublished.latest(), None, "nothing committed yet");
+}
+
+/// (c) every covered entry answers at N while the execution head is B; the
+/// next commit advances them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_entry_answers_at_the_committed_head_until_the_next_commit() {
+    let d1 = D1::new();
+    let (url, _server) = d1.server().await;
+    let account = "0x0000000000000000000000000000000000000001";
+
+    assert_eq!(
+        result(&url, "eth_blockNumber", json!([])).await,
+        json!("0xa")
+    );
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["latest", false])).await["hash"],
+        json!(h(10))
+    );
+    assert_eq!(
+        result(&url, "eth_getHeaderByNumber", json!(["latest"])).await["number"],
+        json!("0xa")
+    );
+    // B is not reachable by number, but by hash as before.
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["0xb", false])).await,
+        Value::Null
+    );
+    assert_eq!(
+        result(&url, "eth_getBlockByHash", json!([h(11), false])).await["number"],
+        json!("0xb")
+    );
+    for params in [
+        json!([account]),
+        json!([account, "latest"]),
+        json!([account, null]),
+    ] {
+        assert_eq!(result(&url, "eth_getBalance", params).await, json!("0xa"));
+    }
+    assert_eq!(result(&url, "eth_call", json!([{}])).await, json!("0xa"));
+    assert_eq!(
+        result(&url, "eth_getStorageAt", json!([account, "0x0"])).await,
+        json!("0xa")
+    );
+    let beyond = post(&url, call(1, "eth_getBalance", json!([account, "0xb"]))).await;
+    assert_eq!(beyond["error"]["code"], json!(-32001));
+    // Logs: by default and with a later bound, nothing above N.
+    let logs = result(&url, "eth_getLogs", json!([{}])).await;
+    assert_eq!(logs, json!([{"blockNumber": "0xa", "blockHash": h(10)}]));
+    let logs = result(
+        &url,
+        "eth_getLogs",
+        json!([{"fromBlock": "0x9", "toBlock": "0xb"}]),
+    )
+    .await;
+    assert_eq!(logs.as_array().unwrap().len(), 2);
+    assert_eq!(logs[1]["blockNumber"], json!("0xa"));
+    assert_eq!(
+        result(&url, "eth_getLogs", json!([{"fromBlock": "0xb"}])).await,
+        json!([])
+    );
+
+    // One batch, one latest.
+    let batch = post(
+        &url,
+        json!([
+            call(1, "eth_blockNumber", json!([])),
+            call(2, "eth_getBlockByNumber", json!(["latest", false])),
+            call(3, "eth_getBalance", json!([account])),
+        ]),
+    )
+    .await;
+    let by_id = |id: u64| {
+        batch
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|answer| answer["id"] == json!(id))
+            .unwrap()["result"]
+            .clone()
+    };
+    assert_eq!(by_id(1), json!("0xa"));
+    assert_eq!(by_id(2)["number"], json!("0xa"));
+    assert_eq!(by_id(3), json!("0xa"));
+
+    // B commits; its child B' becomes the execution head.
+    d1.el_head(12);
+    d1.commit(11);
+    assert_eq!(
+        result(&url, "eth_blockNumber", json!([])).await,
+        json!("0xb")
+    );
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["latest", false])).await["hash"],
+        json!(h(11))
+    );
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["0xc", false])).await,
+        Value::Null
+    );
+    assert_eq!(
+        result(&url, "eth_getBalance", json!([account])).await,
+        json!("0xb")
+    );
+    let logs = result(&url, "eth_getLogs", json!([{}])).await;
+    assert_eq!(logs, json!([{"blockNumber": "0xb", "blockHash": h(11)}]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_committed_head_requests_pass_through() {
+    let chain = Arc::new(MockChain::default());
+    chain.best.store(11, Ordering::SeqCst);
+    let tip = CommittedTip::default();
+    let server = Server::builder()
+        .set_rpc_middleware(RpcServiceBuilder::new().layer(CommittedLatestLayer::new(tip)))
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let _handle = server.start(mock_reth(chain));
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["latest", false])).await["number"],
+        json!("0xb")
+    );
+}
+
+/// Filters are polled up to N; a commit of several blocks gives each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filters_poll_up_to_the_committed_head() {
+    let d1 = D1::new();
+    let (url, _server) = d1.server().await;
+
+    let blocks = result(&url, "eth_newBlockFilter", json!([])).await;
+    let logs = result(&url, "eth_newFilter", json!([{}])).await;
+    let pinned = result(&url, "eth_newFilter", json!([{"fromBlock": "0x9"}])).await;
+    // As reth: the first poll includes the head at install (N, never B).
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([blocks])).await,
+        json!([h(10)])
+    );
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([logs])).await,
+        json!([{"blockNumber": "0xa", "blockHash": h(10)}])
+    );
+    // B stays the execution head: nothing new.
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([blocks])).await,
+        json!([])
+    );
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([logs])).await,
+        json!([])
+    );
+    // A commit of three blocks at once.
+    d1.el_head(14);
+    d1.commit(13);
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([blocks])).await,
+        json!([h(11), h(12), h(13)])
+    );
+    let changes = result(&url, "eth_getFilterChanges", json!([logs])).await;
+    let numbers: Vec<_> = changes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|log| log["blockNumber"].clone())
+        .collect();
+    assert_eq!(numbers, vec![json!("0xb"), json!("0xc"), json!("0xd")]);
+    // An explicit fromBlock, as reth, bounds every poll; never above N.
+    let all = result(&url, "eth_getFilterLogs", json!([pinned])).await;
+    assert_eq!(
+        all.as_array().unwrap().last().unwrap()["blockNumber"],
+        json!("0xd")
+    );
+    assert_eq!(all.as_array().unwrap().len(), 5);
+
+    assert_eq!(
+        result(&url, "eth_uninstallFilter", json!([logs])).await,
+        json!(true)
+    );
+    // Gone here: reth answers for it.
+    assert_eq!(
+        result(&url, "eth_uninstallFilter", json!([logs])).await,
+        json!(false)
+    );
+    let invalid = post(&url, call(1, "eth_newFilter", json!([{"address": 5}]))).await;
+    assert_eq!(invalid["error"]["code"], json!(INVALID_PARAMS_CODE));
+}
+
+async fn next_item(subscription: &mut jsonrpsee::core::server::Subscription) -> Option<Value> {
+    tokio::time::timeout(Duration::from_millis(300), subscription.next::<Value>())
+        .await
+        .ok()
+        .flatten()
+        .map(|item| item.unwrap().0)
+}
+
+/// (c) newHeads never emits an uncommitted block and never one twice; a
+/// commit that jumps several blocks emits each once, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_heads_follow_the_committed_head_only() {
+    let d1 = D1::new();
+    let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
+    let mut heads = module
+        .subscribe_unbounded("eth_subscribe", ["newHeads"])
+        .await
+        .unwrap();
+    let mut logs = module
+        .subscribe_unbounded(
+            "eth_subscribe",
+            vec![json!("logs"), json!({"fromBlock": "0x0", "address": []})],
+        )
+        .await
+        .unwrap();
+
+    // B (11) is the execution head; nothing is committed after 10.
+    assert_eq!(
+        next_item(&mut heads).await,
+        None,
+        "the uncommitted B is not emitted"
+    );
+    assert_eq!(next_item(&mut logs).await, None);
+
+    // B commits; its child becomes the execution head.
+    d1.el_head(12);
+    d1.commit(11);
+    assert_eq!(next_item(&mut heads).await.unwrap()["hash"], json!(h(11)));
+    assert_eq!(
+        next_item(&mut logs).await.unwrap()["blockNumber"],
+        json!("0xb")
+    );
+    assert_eq!(next_item(&mut heads).await, None, "12 is not committed");
+
+    // The same head again, then a jump of three.
+    d1.commit(11);
+    d1.el_head(15);
+    d1.commit(14);
+    let mut numbers = Vec::new();
+    while let Some(header) = next_item(&mut heads).await {
+        numbers.push(header["number"].clone());
+    }
+    assert_eq!(numbers, vec![json!("0xc"), json!("0xd"), json!("0xe")]);
+    let mut numbers = Vec::new();
+    while let Some(log) = next_item(&mut logs).await {
+        numbers.push(log["blockNumber"].clone());
+    }
+    assert_eq!(numbers, vec![json!("0xc"), json!("0xd"), json!("0xe")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_subscriptions_are_reths() {
+    let d1 = D1::new();
+    let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
+    let mut pending = module
+        .subscribe_unbounded("eth_subscribe", ["newPendingTransactions"])
+        .await
+        .unwrap();
+    assert_eq!(next_item(&mut pending).await, Some(json!("0xabc")));
+    // Without a committed head newHeads is reth's too.
+    let detached = CommittedTip::default().pubsub_module(mock_reth(d1.chain.clone()).into());
+    let mut heads = detached
+        .subscribe_unbounded("eth_subscribe", ["newHeads"])
+        .await
+        .unwrap();
+    assert_eq!(next_item(&mut heads).await, Some(json!("0xabc")));
+    let invalid = module
+        .subscribe_unbounded("eth_subscribe", vec![json!("logs"), json!({"address": 5})])
+        .await;
+    assert!(invalid.is_err());
+}

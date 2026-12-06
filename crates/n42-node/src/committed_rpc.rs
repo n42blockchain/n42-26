@@ -1,0 +1,1190 @@
+//! JSON-RPC `latest` is the consensus-committed head.
+//!
+//! The execution layer's canonical head can be a block consensus has not
+//! committed: a leader building on a certified but uncommitted LockedQC block
+//! `B` makes `B` reth's head through the build's forkchoice update. Every
+//! JSON-RPC entry that reads "latest" must instead answer at the committed
+//! head `N`, the block whose commit the orchestrator has finalized on the
+//! execution layer ([`n42_consensus_service::committed_head`]).
+//!
+//! One resolver, [`CommittedTip::latest`], gives that number. The JSON-RPC
+//! middleware ([`CommittedLatestLayer`]) rewrites a request's `latest` (and an
+//! omitted block that defaults to it) into `N` before reth sees it:
+//!
+//! - `eth_blockNumber` answers `N`;
+//! - a block parameter `latest` (or an EIP-1898 `{blockNumber: "latest"}`, or
+//!   an omitted block that defaults to `latest`) becomes `N`;
+//! - a block number above `N` answers as reth does for a block it does not
+//!   have (`null`, or its "block not found" error), so `B` is not reachable
+//!   by number. By hash nothing changes;
+//! - `eth_getLogs` ranges end at `N`: `latest`/omitted bounds become `N`, a
+//!   later `toBlock` is clamped to `N`, a `fromBlock` above `N` is empty;
+//! - log and block filters (`eth_newFilter`, `eth_newBlockFilter`,
+//!   `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) are
+//!   kept here and polled up to `N`; pending-transaction filters stay reth's;
+//! - `pending`, `safe`, `finalized` and `earliest` keep their meaning.
+//!
+//! A batch reads `N` once ([`CommittedPinLayer`]), and `N` never moves back,
+//! so no two answers of one session disagree about `latest`.
+//!
+//! `eth_subscribe` `newHeads` and `logs` are fed from the committed head
+//! instead of reth's canonical-state notifications
+//! ([`CommittedTip::pubsub_module`]): each committed block once, in order,
+//! including every block of a commit that advances several at once. Other
+//! subscription kinds are reth's.
+//!
+//! Without a published head (an observer, or before the orchestrator starts)
+//! everything passes through unchanged.
+
+use alloy_primitives::B256;
+use jsonrpsee::{
+    MethodResponse, Methods, PendingSubscriptionSink, RpcModule, SubscriptionMessage,
+    SubscriptionSink,
+    core::{
+        SubscriptionResult,
+        middleware::{Batch, BatchEntry, Notification, RpcServiceT},
+        server::{BatchResponseBuilder, ResponsePayload},
+    },
+    types::{ErrorObject, ErrorObjectOwned, Id, Request, error::INVALID_PARAMS_CODE},
+};
+use n42_consensus_service::committed_head::{CommittedHead, CommittedHeadHandle};
+use serde_json::{Map, Value, json, value::RawValue};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    future::Future,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
+use tower::Layer;
+use tracing::{debug, info, warn};
+
+/// Reads the execution layer's chain for the resolver.
+pub trait ChainLookup: Send + Sync + 'static {
+    /// The number of the canonical block `hash`.
+    fn number_of(&self, hash: B256) -> Option<u64>;
+    /// The hash of the canonical block `number`.
+    fn hash_of(&self, number: u64) -> Option<B256>;
+    /// The execution layer's canonical head number.
+    fn best_number(&self) -> Option<u64>;
+}
+
+/// [`ChainLookup`] over a reth provider.
+#[derive(Clone, Debug)]
+pub struct ProviderChain<P>(pub P);
+
+impl<P> ChainLookup for ProviderChain<P>
+where
+    P: reth_storage_api::BlockNumReader + reth_storage_api::BlockHashReader + Send + Sync + 'static,
+{
+    fn number_of(&self, hash: B256) -> Option<u64> {
+        self.0.block_number(hash).ok().flatten()
+    }
+
+    fn hash_of(&self, number: u64) -> Option<B256> {
+        self.0.block_hash(number).ok().flatten()
+    }
+
+    fn best_number(&self) -> Option<u64> {
+        self.0.best_block_number().ok()
+    }
+}
+
+/// The resolver of `latest`: the committed head's number.
+#[derive(Clone, Default)]
+pub struct CommittedTip {
+    inner: Arc<TipInner>,
+}
+
+#[derive(Default)]
+struct TipInner {
+    head: Option<CommittedHeadHandle>,
+    chain: OnceLock<Arc<dyn ChainLookup>>,
+    /// The last head resolved to a number; never moves back.
+    resolved: Mutex<Option<(B256, u64)>>,
+    /// The execution head last reported as ahead of `latest`.
+    held_reported: AtomicU64,
+}
+
+impl std::fmt::Debug for CommittedTip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommittedTip")
+            .field("attached", &self.is_attached())
+            .field("resolved", &self.resolved())
+            .finish()
+    }
+}
+
+impl CommittedTip {
+    /// The resolver of the head `head` publishes; `None`: no committed head
+    /// (an observer), every request passes through.
+    pub fn new(head: Option<CommittedHeadHandle>) -> Self {
+        Self {
+            inner: Arc::new(TipInner {
+                head,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Whether a committed head is published to this resolver.
+    pub fn is_attached(&self) -> bool {
+        self.inner.head.is_some()
+    }
+
+    /// Gives the resolver the execution layer's chain. Once only.
+    pub fn set_chain(&self, chain: Arc<dyn ChainLookup>) {
+        let _ = self.inner.chain.set(chain);
+    }
+
+    fn resolved(&self) -> Option<(B256, u64)> {
+        *self
+            .inner
+            .resolved
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn subscribe(&self) -> Option<watch::Receiver<Option<CommittedHead>>> {
+        self.inner.head.as_ref().map(CommittedHeadHandle::subscribe)
+    }
+
+    fn hash_of(&self, number: u64) -> Option<B256> {
+        self.inner.chain.get()?.hash_of(number)
+    }
+
+    /// The number `latest` names: the committed head's. `None` while no head
+    /// is published or resolvable; the request then passes through.
+    pub fn latest(&self) -> Option<u64> {
+        let head = self.inner.head.as_ref()?.current()?;
+        let chain = self.inner.chain.get()?;
+        let number = {
+            let mut resolved = self
+                .inner
+                .resolved
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match *resolved {
+                Some((hash, number)) if hash == head.hash => number,
+                previous => match chain.number_of(head.hash) {
+                    Some(number) if previous.is_none_or(|(_, before)| number >= before) => {
+                        *resolved = Some((head.hash, number));
+                        metrics::gauge!("n42_rpc_committed_head_number").set(number as f64);
+                        debug!(target: "n42::rpc", number, hash = %head.hash, view = head.view,
+                            "RPC latest advanced to the committed head");
+                        number
+                    }
+                    Some(number) => {
+                        // A committed head never moves back; keep the last.
+                        let (_, before) = previous.expect("guarded above");
+                        warn!(target: "n42::rpc", number, before, hash = %head.hash,
+                            "committed head resolved below the previous one; latest stays");
+                        before
+                    }
+                    None => {
+                        metrics::counter!("n42_rpc_committed_head_unresolved_total").increment(1);
+                        debug!(target: "n42::rpc", hash = %head.hash,
+                            "committed head not found on the execution layer yet; latest stays");
+                        previous?.1
+                    }
+                },
+            }
+        };
+        self.note_execution_head(chain.as_ref(), number);
+        Some(number)
+    }
+
+    /// Records how far the execution head is ahead of `latest`.
+    fn note_execution_head(&self, chain: &dyn ChainLookup, latest: u64) {
+        let Some(best) = chain.best_number() else {
+            return;
+        };
+        let held = best.saturating_sub(latest);
+        metrics::gauge!("n42_rpc_latest_held_back_blocks").set(held as f64);
+        if held == 0 {
+            return;
+        }
+        metrics::counter!("n42_rpc_latest_held_back_total").increment(1);
+        if self.inner.held_reported.swap(best, Ordering::Relaxed) != best {
+            info!(target: "n42::rpc", latest, execution_head = best, held_back = held,
+                "RPC latest held at the committed head; the execution head is ahead of it");
+        }
+    }
+
+    /// Wires the resolver into the node's RPC: the chain lookup over
+    /// `provider`, and `eth_subscribe` served from the committed head over
+    /// reth's `eth` methods `eth`. Nothing without a committed head.
+    pub fn install<P>(
+        &self,
+        provider: P,
+        eth: impl IntoIterator<Item = Methods>,
+        modules: &mut reth_rpc_builder::TransportRpcModules,
+    ) -> eyre::Result<()>
+    where
+        P: reth_storage_api::BlockNumReader
+            + reth_storage_api::BlockHashReader
+            + Send
+            + Sync
+            + 'static,
+    {
+        if !self.is_attached() {
+            return Ok(());
+        }
+        self.set_chain(Arc::new(ProviderChain(provider)));
+        let mut methods = RpcModule::new(());
+        for module in eth {
+            methods.merge(module)?;
+        }
+        modules.replace_configured(self.pubsub_module(methods.into()))?;
+        info!(target: "n42::rpc",
+            "JSON-RPC latest, logs ranges, filters and newHeads/logs subscriptions follow the committed head");
+        Ok(())
+    }
+}
+
+/// `0x`-prefixed hex quantity.
+fn quantity(number: u64) -> Value {
+    Value::String(format!("{number:#x}"))
+}
+
+/// A block parameter: a quantity, a tag, or an EIP-1898 object.
+#[derive(Debug, PartialEq)]
+enum BlockRef {
+    /// `latest`, `null` or an absent block number.
+    Latest,
+    Number(u64),
+    /// Another tag (`pending`, `safe`, `finalized`, `earliest`) or a hash.
+    Other,
+}
+
+fn block_ref(value: &Value) -> BlockRef {
+    let text = match value {
+        Value::Null => return BlockRef::Latest,
+        Value::String(text) => text.as_str(),
+        Value::Object(object) => match object.get("blockNumber") {
+            Some(Value::String(text)) => text.as_str(),
+            Some(Value::Null) | None if !object.contains_key("blockHash") => {
+                return BlockRef::Latest;
+            }
+            _ => return BlockRef::Other,
+        },
+        _ => return BlockRef::Other,
+    };
+    if text == "latest" {
+        return BlockRef::Latest;
+    }
+    text.strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .map_or(BlockRef::Other, BlockRef::Number)
+}
+
+/// Replaces the block in `slot` (a string or an EIP-1898 object) by `number`.
+fn set_block(slot: &mut Value, number: u64) {
+    match slot {
+        Value::Object(object) => {
+            object.insert("blockNumber".into(), quantity(number));
+        }
+        other => *other = quantity(number),
+    }
+}
+
+/// What reth answers for a block it does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beyond {
+    /// `null`.
+    Null,
+    /// `[]`.
+    Empty,
+    /// -32001 "block not found: 0x..".
+    NotFound,
+    /// -32000 "block 0x.. not found" (tracing).
+    TracingNotFound,
+    /// -32602 "request beyond head block" (`eth_feeHistory`).
+    PastHead,
+}
+
+/// How a method takes its block.
+#[derive(Clone, Copy, Debug)]
+struct BlockParam {
+    /// Its index in the positional parameters.
+    index: usize,
+    /// Omitted means `latest`.
+    defaults_to_latest: bool,
+    /// The parameter is a call-bundle state context `{blockNumber, ..}`.
+    state_context: bool,
+    beyond: Beyond,
+}
+
+const fn param(index: usize, defaults_to_latest: bool, beyond: Beyond) -> BlockParam {
+    BlockParam {
+        index,
+        defaults_to_latest,
+        state_context: false,
+        beyond,
+    }
+}
+
+/// Every method this layer resolves a block parameter of.
+fn block_param(method: &str) -> Option<BlockParam> {
+    use Beyond::*;
+    Some(match method {
+        "eth_getBlockByNumber"
+        | "eth_getHeaderByNumber"
+        | "eth_getBlockReceipts"
+        | "eth_getBlockTransactionCountByNumber"
+        | "eth_getUncleCountByBlockNumber"
+        | "eth_getUncleByBlockNumberAndIndex"
+        | "eth_getTransactionByBlockNumberAndIndex"
+        | "eth_getRawTransactionByBlockNumberAndIndex"
+        | "trace_block"
+        | "trace_replayBlockTransactions" => param(0, false, Null),
+        "debug_getRawTransactions" => param(0, false, Empty),
+        "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {
+            param(0, false, NotFound)
+        }
+        "debug_traceBlockByNumber" => param(0, false, TracingNotFound),
+        "eth_getBalance"
+        | "eth_getTransactionCount"
+        | "eth_getCode"
+        | "eth_call"
+        | "eth_estimateGas"
+        | "eth_createAccessList"
+        | "eth_simulateV1"
+        | "trace_callMany" => param(1, true, NotFound),
+        "eth_getAccount" | "eth_getAccountInfo" => param(1, false, NotFound),
+        "debug_traceCall" => param(1, true, TracingNotFound),
+        "eth_feeHistory" => param(1, false, PastHead),
+        "trace_call" | "eth_getStorageAt" | "eth_getProof" => param(2, true, NotFound),
+        "eth_callMany" | "debug_traceCallMany" => BlockParam {
+            index: 1,
+            defaults_to_latest: true,
+            state_context: true,
+            beyond: NotFound,
+        },
+        _ => return None,
+    })
+}
+
+/// The decision for one request at `latest` = `head`.
+#[derive(Debug, PartialEq)]
+enum Resolution {
+    /// Forward unchanged.
+    Pass,
+    /// Forward with these parameters.
+    Rewrite(Value),
+    /// Answer with this.
+    Answer(Result<Value, ErrorObjectOwned>),
+}
+
+fn beyond_answer(beyond: Beyond, requested: u64, head: u64) -> Result<Value, ErrorObjectOwned> {
+    use reth_rpc_eth_types::EthApiError;
+    let id = alloy_rpc_types_eth::BlockId::number(requested);
+    match beyond {
+        Beyond::Null => Ok(Value::Null),
+        Beyond::Empty => Ok(json!([])),
+        Beyond::NotFound => Err(EthApiError::HeaderNotFound(id).into()),
+        Beyond::TracingNotFound => Err(EthApiError::TracingBlockNotFound(id).into()),
+        Beyond::PastHead => Err(EthApiError::RequestBeyondHead { requested, head }.into()),
+    }
+}
+
+/// Resolves `method`'s block against `head` (the committed number).
+fn resolve(method: &str, params: Option<&RawValue>, head: u64) -> Resolution {
+    if method == "eth_blockNumber" {
+        return Resolution::Answer(Ok(quantity(head)));
+    }
+    let logs = method == "eth_getLogs" || method == "trace_filter";
+    let block = block_param(method);
+    if !logs && block.is_none() {
+        return Resolution::Pass;
+    }
+    let mut value = match params {
+        Some(params) => match serde_json::from_str::<Value>(params.get()) {
+            Ok(value) => value,
+            // Malformed parameters are the method's to reject.
+            Err(_) => return Resolution::Pass,
+        },
+        None => Value::Array(Vec::new()),
+    };
+    let Value::Array(items) = &mut value else {
+        // Named parameters are not resolved.
+        return Resolution::Pass;
+    };
+    if logs {
+        return match items.first_mut() {
+            Some(Value::Object(filter)) => match clamp_range(filter, head) {
+                Range::Unchanged => Resolution::Pass,
+                Range::Clamped => Resolution::Rewrite(value),
+                Range::Empty => Resolution::Answer(Ok(json!([]))),
+            },
+            _ => Resolution::Pass,
+        };
+    }
+    let block = block.expect("checked above");
+    if items.len() < block.index {
+        // Earlier parameters are missing; the method rejects the request.
+        return Resolution::Pass;
+    }
+    if items.len() == block.index {
+        if !block.defaults_to_latest {
+            return Resolution::Pass;
+        }
+        items.push(if block.state_context {
+            json!({ "blockNumber": quantity(head) })
+        } else {
+            quantity(head)
+        });
+        return Resolution::Rewrite(value);
+    }
+    let slot = &mut items[block.index];
+    if block.state_context {
+        match slot {
+            Value::Null => *slot = json!({ "blockNumber": quantity(head) }),
+            Value::Object(context) => match context.get("blockNumber") {
+                None | Some(Value::Null) => {
+                    context.insert("blockNumber".into(), quantity(head));
+                }
+                Some(number) => match block_ref(number) {
+                    BlockRef::Latest => {
+                        context.insert("blockNumber".into(), quantity(head));
+                    }
+                    BlockRef::Number(n) if n > head => {
+                        return Resolution::Answer(beyond_answer(block.beyond, n, head));
+                    }
+                    _ => return Resolution::Pass,
+                },
+            },
+            _ => return Resolution::Pass,
+        }
+        return Resolution::Rewrite(value);
+    }
+    match block_ref(slot) {
+        BlockRef::Latest if !slot.is_null() || block.defaults_to_latest => {
+            set_block(slot, head);
+            Resolution::Rewrite(value)
+        }
+        BlockRef::Number(n) if n > head => Resolution::Answer(beyond_answer(block.beyond, n, head)),
+        _ => Resolution::Pass,
+    }
+}
+
+/// What [`clamp_range`] did to a range.
+#[derive(Debug, PartialEq)]
+enum Range {
+    Unchanged,
+    Clamped,
+    /// It starts above `latest`.
+    Empty,
+}
+
+/// Ends a log (or trace) filter's range at `head`.
+fn clamp_range(filter: &mut Map<String, Value>, head: u64) -> Range {
+    if filter.contains_key("blockHash") {
+        return Range::Unchanged;
+    }
+    let tag = |filter: &Map<String, Value>, field: &str| {
+        filter.get(field).map_or(BlockRef::Latest, block_ref)
+    };
+    // A range from `pending` keeps reth's pending-block meaning.
+    if filter.get("fromBlock").and_then(Value::as_str) == Some("pending") {
+        return Range::Unchanged;
+    }
+    let mut changed = false;
+    match tag(filter, "fromBlock") {
+        BlockRef::Latest => {
+            filter.insert("fromBlock".into(), quantity(head));
+            changed = true;
+        }
+        BlockRef::Number(n) if n > head => return Range::Empty,
+        _ => {}
+    }
+    match tag(filter, "toBlock") {
+        BlockRef::Latest => {
+            filter.insert("toBlock".into(), quantity(head));
+            changed = true;
+        }
+        BlockRef::Number(n) if n > head => {
+            filter.insert("toBlock".into(), quantity(head));
+            changed = true;
+        }
+        _ => {}
+    }
+    if changed {
+        Range::Clamped
+    } else {
+        Range::Unchanged
+    }
+}
+
+/// The `latest` a batch's calls share.
+#[derive(Clone, Copy, Debug)]
+struct PinnedLatest(Option<u64>);
+
+/// Reads `latest` once per batch, for every call in it.
+#[derive(Clone, Debug, Default)]
+pub struct CommittedPinLayer {
+    tip: CommittedTip,
+}
+
+impl CommittedPinLayer {
+    pub fn new(tip: CommittedTip) -> Self {
+        Self { tip }
+    }
+}
+
+impl<S> Layer<S> for CommittedPinLayer {
+    type Service = CommittedPin<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        CommittedPin {
+            inner,
+            tip: self.tip.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CommittedPin<S> {
+    inner: S,
+    tip: CommittedTip,
+}
+
+impl<S> RpcServiceT for CommittedPin<S>
+where
+    S: RpcServiceT<
+            MethodResponse = MethodResponse,
+            BatchResponse = MethodResponse,
+            NotificationResponse = MethodResponse,
+        > + Send
+        + Sync
+        + Clone
+        + 'static,
+{
+    type MethodResponse = MethodResponse;
+    type BatchResponse = MethodResponse;
+    type NotificationResponse = MethodResponse;
+
+    fn call<'a>(
+        &self,
+        request: Request<'a>,
+    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+        self.inner.call(request)
+    }
+
+    fn batch<'a>(
+        &self,
+        mut batch: Batch<'a>,
+    ) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+        if self.tip.is_attached() {
+            let pinned = PinnedLatest(self.tip.latest());
+            for entry in batch.iter_mut().flatten() {
+                entry.extensions_mut().insert(pinned);
+            }
+        }
+        self.inner.batch(batch)
+    }
+
+    fn notification<'a>(
+        &self,
+        notification: Notification<'a>,
+    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
+        self.inner.notification(notification)
+    }
+}
+
+/// How long a filter lives without a poll (reth's default).
+const FILTER_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Debug)]
+enum FilterKind {
+    Logs(Map<String, Value>),
+    Blocks,
+}
+
+#[derive(Debug)]
+struct Installed {
+    kind: FilterKind,
+    /// The first block the next poll reads.
+    next: u64,
+    polled: Instant,
+}
+
+/// The log and block filters installed while a committed head is known.
+#[derive(Debug, Default)]
+struct Filters {
+    installed: Mutex<HashMap<String, Installed>>,
+}
+
+impl Filters {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Installed>> {
+        let mut installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        installed.retain(|_, filter| now.duration_since(filter.polled) < FILTER_TTL);
+        installed
+    }
+
+    fn install(&self, kind: FilterKind, head: u64) -> String {
+        let id = format!("{:#034x}", rand::random::<u128>());
+        self.lock().insert(
+            id.clone(),
+            Installed {
+                kind,
+                // As reth: the first poll starts at the head at install.
+                next: head,
+                polled: Instant::now(),
+            },
+        );
+        id
+    }
+}
+
+/// A filter request this layer serves.
+#[derive(Debug, PartialEq)]
+enum FilterOp {
+    New(Map<String, Value>),
+    NewBlocks,
+    Changes(String),
+    Logs(String),
+    Uninstall(String),
+}
+
+/// Whether this layer may change `method`'s request or answer it.
+fn reads_latest(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_blockNumber"
+            | "eth_getLogs"
+            | "trace_filter"
+            | "eth_newFilter"
+            | "eth_newBlockFilter"
+            | "eth_getFilterChanges"
+            | "eth_getFilterLogs"
+            | "eth_uninstallFilter"
+    ) || block_param(method).is_some()
+}
+
+/// The filter request `method` with `params`, if this layer serves it.
+fn filter_op(
+    method: &str,
+    params: Option<&RawValue>,
+) -> Option<Result<FilterOp, ErrorObjectOwned>> {
+    let params = || -> Vec<Value> {
+        params
+            .and_then(|params| serde_json::from_str::<Vec<Value>>(params.get()).ok())
+            .unwrap_or_default()
+    };
+    let id = || params().first().and_then(Value::as_str).map(str::to_owned);
+    Some(Ok(match method {
+        "eth_newBlockFilter" => FilterOp::NewBlocks,
+        "eth_newFilter" => {
+            let filter = params().into_iter().next()?;
+            if let Err(error) =
+                serde_json::from_value::<alloy_rpc_types_eth::Filter>(filter.clone())
+            {
+                return Some(Err(ErrorObject::owned(
+                    INVALID_PARAMS_CODE,
+                    format!("invalid filter: {error}"),
+                    None::<()>,
+                )));
+            }
+            match filter {
+                Value::Object(filter) => FilterOp::New(filter),
+                _ => return None,
+            }
+        }
+        "eth_getFilterChanges" => FilterOp::Changes(id()?),
+        "eth_getFilterLogs" => FilterOp::Logs(id()?),
+        "eth_uninstallFilter" => FilterOp::Uninstall(id()?),
+        _ => return None,
+    }))
+}
+
+/// Resolves `latest` to the committed head for the requests behind it.
+#[derive(Clone, Debug, Default)]
+pub struct CommittedLatestLayer {
+    tip: CommittedTip,
+    filters: Arc<Filters>,
+}
+
+impl CommittedLatestLayer {
+    pub fn new(tip: CommittedTip) -> Self {
+        Self {
+            tip,
+            filters: Arc::default(),
+        }
+    }
+}
+
+impl<S> Layer<S> for CommittedLatestLayer {
+    type Service = CommittedLatest<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        CommittedLatest {
+            inner,
+            tip: self.tip.clone(),
+            filters: self.filters.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CommittedLatest<S> {
+    inner: S,
+    tip: CommittedTip,
+    filters: Arc<Filters>,
+}
+
+/// What [`CommittedLatest::call`] does with a request.
+enum Action {
+    Forward(Option<Box<RawValue>>),
+    Answer(Result<Value, ErrorObjectOwned>),
+    Filter(FilterOp, u64),
+}
+
+fn response(id: Id<'_>, answer: Result<Value, ErrorObjectOwned>) -> MethodResponse {
+    let id = id.into_owned();
+    match answer {
+        Ok(value) => MethodResponse::response(id, ResponsePayload::success(value), usize::MAX),
+        Err(error) => MethodResponse::error(id, error),
+    }
+}
+
+impl<S> CommittedLatest<S> {
+    fn action(&self, request: &Request<'_>) -> Action {
+        if !reads_latest(&request.method) {
+            return Action::Forward(None);
+        }
+        let head = match request.extensions.get::<PinnedLatest>() {
+            Some(pinned) => pinned.0,
+            None if self.tip.is_attached() => self.tip.latest(),
+            None => None,
+        };
+        let Some(head) = head else {
+            return Action::Forward(None);
+        };
+        let params = request.params.as_deref();
+        if let Some(op) = filter_op(&request.method, params) {
+            return match op {
+                Ok(op) => Action::Filter(op, head),
+                Err(error) => Action::Answer(Err(error)),
+            };
+        }
+        match resolve(&request.method, params, head) {
+            Resolution::Pass => Action::Forward(None),
+            Resolution::Rewrite(params) => {
+                Action::Forward(serde_json::value::to_raw_value(&params).ok())
+            }
+            Resolution::Answer(answer) => Action::Answer(answer),
+        }
+    }
+}
+
+impl<S> CommittedLatest<S>
+where
+    S: RpcServiceT<
+            MethodResponse = MethodResponse,
+            BatchResponse = MethodResponse,
+            NotificationResponse = MethodResponse,
+        > + Send
+        + Sync
+        + Clone
+        + 'static,
+{
+    /// `eth_getLogs` with `filter` at `head`, as the request `like`.
+    async fn logs(
+        &self,
+        like: &Request<'_>,
+        mut filter: Map<String, Value>,
+        head: u64,
+    ) -> MethodResponse {
+        if clamp_range(&mut filter, head) == Range::Empty {
+            return response(like.id.clone(), Ok(json!([])));
+        }
+        let params = serde_json::value::to_raw_value(&json!([filter])).ok();
+        let mut request = Request::owned(
+            "eth_getLogs".to_owned(),
+            params,
+            like.id.clone().into_owned(),
+        );
+        request.extensions = like.extensions.clone();
+        self.inner.call(request).await
+    }
+
+    async fn filter(&self, request: Request<'_>, op: FilterOp, head: u64) -> MethodResponse {
+        let id = request.id.clone();
+        match op {
+            FilterOp::New(filter) => response(
+                id,
+                Ok(Value::String(
+                    self.filters.install(FilterKind::Logs(filter), head),
+                )),
+            ),
+            FilterOp::NewBlocks => response(
+                id,
+                Ok(Value::String(
+                    self.filters.install(FilterKind::Blocks, head),
+                )),
+            ),
+            FilterOp::Uninstall(filter) => {
+                if self.filters.lock().remove(&filter).is_some() {
+                    response(id, Ok(Value::Bool(true)))
+                } else {
+                    self.inner.call(request).await
+                }
+            }
+            FilterOp::Logs(filter) => {
+                let kind = self.filters.lock().get_mut(&filter).map(|installed| {
+                    installed.polled = Instant::now();
+                    installed.kind.clone()
+                });
+                match kind {
+                    Some(FilterKind::Logs(criteria)) => self.logs(&request, criteria, head).await,
+                    // As reth: a block filter has no logs.
+                    Some(FilterKind::Blocks) => response(
+                        id,
+                        Err(ErrorObject::owned(
+                            jsonrpsee::types::error::CALL_EXECUTION_FAILED_CODE,
+                            "filter not found",
+                            None::<()>,
+                        )),
+                    ),
+                    None => self.inner.call(request).await,
+                }
+            }
+            FilterOp::Changes(filter) => {
+                let polled = self.filters.lock().get_mut(&filter).map(|installed| {
+                    installed.polled = Instant::now();
+                    let from = installed.next;
+                    installed.next = installed.next.max(head + 1);
+                    (installed.kind.clone(), from)
+                });
+                let Some((kind, from)) = polled else {
+                    return self.inner.call(request).await;
+                };
+                if from > head {
+                    return response(id, Ok(json!([])));
+                }
+                match kind {
+                    FilterKind::Blocks => {
+                        let hashes: Option<Vec<B256>> = (from..=head)
+                            .map(|number| self.tip.hash_of(number))
+                            .collect();
+                        match hashes {
+                            Some(hashes) => response(id, Ok(json!(hashes))),
+                            None => response(
+                                id,
+                                Err(ErrorObject::owned(
+                                    jsonrpsee::types::error::INTERNAL_ERROR_CODE,
+                                    format!("block range {from:#x}..={head:#x} not found"),
+                                    None::<()>,
+                                )),
+                            ),
+                        }
+                    }
+                    FilterKind::Logs(mut criteria) => {
+                        // As reth: an explicit range bound overrides the poll's.
+                        if !criteria.contains_key("blockHash") {
+                            criteria
+                                .entry("fromBlock")
+                                .or_insert_with(|| quantity(from));
+                            criteria.entry("toBlock").or_insert_with(|| quantity(head));
+                        }
+                        self.logs(&request, criteria, head).await
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S> RpcServiceT for CommittedLatest<S>
+where
+    S: RpcServiceT<
+            MethodResponse = MethodResponse,
+            BatchResponse = MethodResponse,
+            NotificationResponse = MethodResponse,
+        > + Send
+        + Sync
+        + Clone
+        + 'static,
+{
+    type MethodResponse = MethodResponse;
+    type BatchResponse = MethodResponse;
+    type NotificationResponse = MethodResponse;
+
+    fn call<'a>(
+        &self,
+        mut request: Request<'a>,
+    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+        let action = self.action(&request);
+        let service = self.clone();
+        async move {
+            match action {
+                Action::Forward(params) => {
+                    if let Some(params) = params {
+                        metrics::counter!("n42_rpc_latest_resolved_total").increment(1);
+                        request.params = Some(Cow::Owned(params));
+                    }
+                    service.inner.call(request).await
+                }
+                Action::Answer(answer) => {
+                    if block_param(&request.method).is_some() || request.method == "eth_getLogs" {
+                        metrics::counter!("n42_rpc_beyond_committed_total").increment(1);
+                    }
+                    response(request.id, answer)
+                }
+                Action::Filter(op, head) => service.filter(request, op, head).await,
+            }
+        }
+    }
+
+    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+        let service = self.clone();
+        async move {
+            let touched = batch.iter().any(|entry| {
+                matches!(entry, Ok(BatchEntry::Call(request))
+                    if !matches!(service.action(request), Action::Forward(None)))
+            });
+            if !touched {
+                return service.inner.batch(batch).await;
+            }
+            // Entry by entry, in order, through `call`.
+            let mut builder = BatchResponseBuilder::new_with_limit(usize::MAX);
+            let mut got_notification = false;
+            for entry in batch {
+                let response = match entry {
+                    Ok(BatchEntry::Call(request)) => service.call(request).await,
+                    Ok(BatchEntry::Notification(notification)) => {
+                        service.inner.notification(notification).await;
+                        got_notification = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        let (error, id) = error.into_parts();
+                        MethodResponse::error(id, error)
+                    }
+                };
+                if let Err(too_large) = builder.append(response) {
+                    return too_large;
+                }
+            }
+            if builder.is_empty() && got_notification {
+                MethodResponse::notification()
+            } else {
+                MethodResponse::from_batch(builder.finish())
+            }
+        }
+    }
+
+    fn notification<'a>(
+        &self,
+        notification: Notification<'a>,
+    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
+        self.inner.notification(notification)
+    }
+}
+
+/// What a committed-head subscription emits per block.
+#[derive(Clone, Debug)]
+enum Feed {
+    Heads,
+    /// Logs matching this filter's addresses and topics.
+    Logs(Map<String, Value>),
+}
+
+impl Feed {
+    async fn items_at(&self, eth: &Methods, number: u64) -> Result<Vec<Value>, String> {
+        match self {
+            Self::Heads => eth
+                .call::<_, Option<Value>>("eth_getHeaderByNumber", [quantity(number)])
+                .await
+                .map_err(|error| error.to_string())?
+                .map(|header| vec![header])
+                .ok_or_else(|| format!("header {number:#x} not found")),
+            Self::Logs(criteria) => {
+                let mut filter = criteria.clone();
+                filter.insert("fromBlock".into(), quantity(number));
+                filter.insert("toBlock".into(), quantity(number));
+                eth.call::<_, Vec<Value>>("eth_getLogs", [Value::Object(filter)])
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        }
+    }
+}
+
+impl CommittedTip {
+    /// `eth_subscribe`/`eth_unsubscribe` with `newHeads` and `logs` fed from
+    /// the committed head; other kinds are passed to reth's `eth` methods.
+    pub fn pubsub_module(&self, eth: Methods) -> RpcModule<()> {
+        let mut module = RpcModule::new(());
+        let tip = self.clone();
+        module
+            .register_subscription(
+                "eth_subscribe",
+                "eth_subscription",
+                "eth_unsubscribe",
+                move |params, pending, _, _| {
+                    let tip = tip.clone();
+                    let eth = eth.clone();
+                    async move {
+                        let params: Vec<Value> = params.parse().unwrap_or_default();
+                        let feed = match params.first().and_then(Value::as_str) {
+                            Some("newHeads") => Some(Feed::Heads),
+                            Some("logs") => match logs_criteria(params.get(1)) {
+                                Ok(criteria) => Some(Feed::Logs(criteria)),
+                                Err(error) => {
+                                    pending.reject(error).await;
+                                    return Ok(());
+                                }
+                            },
+                            _ => None,
+                        };
+                        match feed {
+                            Some(feed) if tip.is_attached() => {
+                                subscribe_committed(tip, eth, feed, pending).await
+                            }
+                            _ => delegate(eth, params, pending).await,
+                        }
+                    }
+                },
+            )
+            .expect("eth_subscribe registers once");
+        module
+    }
+}
+
+/// The addresses and topics of a `logs` subscription; ranges do not apply.
+fn logs_criteria(filter: Option<&Value>) -> Result<Map<String, Value>, ErrorObjectOwned> {
+    let Some(filter) = filter.filter(|filter| !filter.is_null()) else {
+        return Ok(Map::new());
+    };
+    serde_json::from_value::<alloy_rpc_types_eth::Filter>(filter.clone()).map_err(|error| {
+        ErrorObject::owned(
+            INVALID_PARAMS_CODE,
+            format!("Invalid params for logs: {error}"),
+            None::<()>,
+        )
+    })?;
+    let mut criteria = filter.as_object().cloned().unwrap_or_default();
+    for field in ["fromBlock", "toBlock", "blockHash"] {
+        criteria.remove(field);
+    }
+    Ok(criteria)
+}
+
+async fn subscribe_committed(
+    tip: CommittedTip,
+    eth: Methods,
+    feed: Feed,
+    pending: PendingSubscriptionSink,
+) -> SubscriptionResult {
+    let Some(changes) = tip.subscribe() else {
+        return Ok(());
+    };
+    let sink = pending.accept().await?;
+    tokio::spawn(pipe_committed(tip, eth, feed, sink, changes));
+    Ok(())
+}
+
+/// Sends `feed` for every committed block after the one current at the
+/// subscription, each once, in order.
+async fn pipe_committed(
+    tip: CommittedTip,
+    eth: Methods,
+    feed: Feed,
+    sink: SubscriptionSink,
+    mut changes: watch::Receiver<Option<CommittedHead>>,
+) {
+    let mut emitted = tip.latest();
+    loop {
+        tokio::select! {
+            _ = sink.closed() => return,
+            changed = changes.changed() => if changed.is_err() { return },
+        }
+        let Some(head) = tip.latest() else {
+            continue;
+        };
+        let mut next = emitted.map_or(head, |emitted| emitted + 1);
+        while next <= head {
+            let items = match feed.items_at(&eth, next).await {
+                Ok(items) => items,
+                Err(error) => {
+                    // Retried from this block at the next commit.
+                    metrics::counter!("n42_rpc_committed_subscription_errors_total").increment(1);
+                    warn!(target: "n42::rpc", number = next, %error,
+                        "committed-head subscription could not read a committed block");
+                    break;
+                }
+            };
+            for item in items {
+                let Ok(message) =
+                    SubscriptionMessage::new(sink.method_name(), sink.subscription_id(), &item)
+                else {
+                    return;
+                };
+                if sink.send(message).await.is_err() {
+                    return;
+                }
+            }
+            emitted = Some(next);
+            next += 1;
+        }
+    }
+}
+
+/// Serves the subscription `params` from reth's `eth` methods.
+async fn delegate(
+    eth: Methods,
+    params: Vec<Value>,
+    pending: PendingSubscriptionSink,
+) -> SubscriptionResult {
+    let mut upstream = match eth.subscribe("eth_subscribe", params, 1024).await {
+        Ok(upstream) => upstream,
+        Err(jsonrpsee::core::server::MethodsError::JsonRpc(error)) => {
+            pending.reject(error).await;
+            return Ok(());
+        }
+        Err(error) => {
+            pending
+                .reject(ErrorObject::owned(
+                    jsonrpsee::types::error::INTERNAL_ERROR_CODE,
+                    error.to_string(),
+                    None::<()>,
+                ))
+                .await;
+            return Ok(());
+        }
+    };
+    let sink = pending.accept().await?;
+    tokio::spawn(async move {
+        loop {
+            let item = tokio::select! {
+                _ = sink.closed() => return,
+                item = upstream.next::<Value>() => item,
+            };
+            let Some(Ok((item, _))) = item else {
+                return;
+            };
+            let Ok(message) =
+                SubscriptionMessage::new(sink.method_name(), sink.subscription_id(), &item)
+            else {
+                return;
+            };
+            if sink.send(message).await.is_err() {
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
