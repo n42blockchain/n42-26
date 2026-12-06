@@ -44,11 +44,9 @@ pub trait ConsensusNetwork: Send + Sync {
     /// All known validator-index → `PeerId` mappings.
     fn all_validator_peers(&self) -> Vec<(u32, PeerId)>;
 
-    /// The operator's static trusted peers (never this node): declared
-    /// member addresses, usable before any member authenticates.
-    fn static_trusted_peers(&self) -> Vec<PeerId> {
-        Vec::new()
-    }
+    /// TC gap R2: the validator count of the current view's set, which
+    /// sizes the view_cert server's global reply limit.
+    fn set_view_cert_committee_size(&self, _n: usize) {}
 
     /// Forward a batch of RLP-encoded transactions to the leader peer.
     fn forward_tx_batch(&self, peer: PeerId, txs: Vec<Vec<u8>>) -> Result<(), NetworkError>;
@@ -209,8 +207,8 @@ impl ConsensusNetwork for NetworkHandle {
         NetworkHandle::all_validator_peers(self)
     }
 
-    fn static_trusted_peers(&self) -> Vec<PeerId> {
-        NetworkHandle::static_trusted_peers(self)
+    fn set_view_cert_committee_size(&self, n: usize) {
+        NetworkHandle::set_view_cert_committee_size(self, n);
     }
 
     fn forward_tx_batch(&self, peer: PeerId, txs: Vec<Vec<u8>>) -> Result<(), NetworkError> {
