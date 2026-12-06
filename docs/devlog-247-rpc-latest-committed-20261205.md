@@ -174,7 +174,28 @@ without applying safe/finalized and leaves B as the head.
 - [x] Resolver, middleware, filters, subscriptions, wiring, tests.
 - [ ] Live mixed smoke: forced TC, then our member leads; sample `latest` densely.
 - Open, outside this PR:
-  - Cold start. Before the orchestrator publishes, and after a restart whose start-up
-    head is reth's persisted B, `latest` is reth's head until the next commit (PR-A,
-    `fix/rpc-tags-cold-start`).
+  - Cold start: closed after the merge with PR-A (see the last section), except the
+    window between the RPC server start and the orchestrator's start.
   - D2's stalled safe/finalized tags on reth itself are unchanged.
+
+## Merge with main after PR-A (#124) and #123
+
+- Conflict: only in `DEVLOG.md` (both index lines kept: 246, then 247). `main.rs` and
+  `orchestrator/mod.rs` merged cleanly. PR-A's `announce_startup_forkchoice_tags`,
+  the fcu_tags high-water marks and their main.rs wiring are unchanged.
+- The start-up head is no longer published at construction. After the journal replay,
+  right before `announce_startup_forkchoice_tags`, `publish_startup_committed_head`
+  publishes `startup_committed_head()`:
+  - the execution head, when it is the last CommitQC's block, or the CommitQC's block
+    descends from it by the fcu_tags links (the same check PR-A's announce uses), or
+    no block is committed yet (genesis or CP1 start);
+  - otherwise the CommitQC's block. The RPC resolver serves it once the provider
+    resolves it and passes requests through until then;
+  - nothing when there is neither.
+  A restart whose reth head is a persisted, uncommitted B above N therefore answers
+  `latest` = N. The window between the RPC server start and the orchestrator's start
+  still passes through.
+- Tests:
+  - `orchestrator::tests::rpc_latest_starts_at_the_commit_qc_block_below_a_persisted_uncommitted_head`
+    (head B → N; head N → N; head below N → that head; head of unknown lineage → N);
+  - `committed_rpc::tests::a_restart_on_a_persisted_uncommitted_head_answers_the_committed_block`.

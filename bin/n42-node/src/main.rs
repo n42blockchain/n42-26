@@ -73,7 +73,10 @@ use tracing::{debug, info, warn};
 
 /// E14 fork-choice tags of a Profile-1 node over reth: block links from the
 /// Profile-1 header registry (the block being committed may not be canonical
-/// yet) or else from reth, and the highest block reth has persisted.
+/// yet) or else from reth, and the highest block reth has persisted (its
+/// database tip until reth's first write in this run). The tags never fall
+/// below reth's stored safe/finalized block at start (P after a CP1 bundle
+/// start, the last run's tags after a restart).
 fn profile1_fcu_tags<N>(
     provider: reth_provider::providers::BlockchainProvider<N>,
 ) -> n42_consensus_service::fcu_tags::ForkchoiceTags
@@ -81,6 +84,9 @@ where
     N: reth_provider::providers::ProviderNodeTypes<Primitives = n42_tx_types::N42Primitives>,
 {
     let in_memory = provider.canonical_in_memory_state();
+    let stored_safe = in_memory.get_safe_num_hash().map(|block| block.number);
+    let stored_finalized = in_memory.get_finalized_num_hash().map(|block| block.number);
+    let database = provider.clone();
     n42_consensus_service::fcu_tags::ForkchoiceTags::new(
         move |hash| {
             if let Some(header) = n42_consensus::remembered_profile1_header(hash) {
@@ -98,6 +104,13 @@ where
                 .map(|block| (block.number, block.hash))
         },
     )
+    .with_database_tip(move || {
+        let provider = reth_provider::DatabaseProviderFactory::database_provider_ro(&database).ok()?;
+        let number = provider.last_block_number().ok()?;
+        let hash = provider.block_hash(number).ok()??;
+        Some((number, hash))
+    })
+    .with_floor(stored_safe, stored_finalized)
 }
 
 /// The exact native encoding of the canonical header `hash` for serving: the

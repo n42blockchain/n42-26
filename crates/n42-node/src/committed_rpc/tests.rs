@@ -131,6 +131,11 @@ fn mock_reth(chain: Arc<MockChain>) -> RpcModule<Arc<MockChain>> {
         })
         .unwrap();
     module
+        .register_method("eth_blockNumber", |_, chain, _| {
+            Ok::<_, ErrorObjectOwned>(quantity(chain.best()))
+        })
+        .unwrap();
+    module
         .register_method("eth_uninstallFilter", |_, _, _| {
             Ok::<_, ErrorObjectOwned>(false)
         })
@@ -686,4 +691,33 @@ async fn other_subscriptions_are_reths() {
         .subscribe_unbounded("eth_subscribe", vec![json!("logs"), json!({"address": 5})])
         .await;
     assert!(invalid.is_err());
+}
+
+/// Cold start: reth restarts with the persisted, uncommitted B as its head
+/// and the orchestrator publishes the CommitQC's block N
+/// (`publish_startup_committed_head`): latest answers N, and B only once
+/// committed. Before anything is published, requests pass through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_on_a_persisted_uncommitted_head_answers_the_committed_block() {
+    let chain = Arc::new(MockChain::default());
+    chain.best.store(11, Ordering::SeqCst);
+    let head = CommittedHeadHandle::default();
+    let tip = CommittedTip::new(Some(head.clone()));
+    tip.set_chain(chain.clone());
+    let d1 = D1 { chain, head, tip };
+    let (url, _server) = d1.server().await;
+    assert_eq!(
+        result(&url, "eth_blockNumber", json!([])).await,
+        json!("0xb"),
+        "nothing published yet: reth's head"
+    );
+    d1.commit(10);
+    assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xa"));
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["latest", false])).await["hash"],
+        json!(h(10))
+    );
+    assert_eq!(result(&url, "eth_getBlockByNumber", json!(["0xb", false])).await, Value::Null);
+    d1.commit(11);
+    assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xb"));
 }
