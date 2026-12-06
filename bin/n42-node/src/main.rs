@@ -4996,6 +4996,8 @@ fn main() {
                     // its vote floor VAT(N0) from them.
                     if profile1.is_some() && !follower_mode {
                         orchestrator = orchestrator.with_view_report();
+                        // TC gap: serve and ask `/rpc/view_cert/1`.
+                        orchestrator = orchestrator.with_view_cert();
                     }
                     if trusted_state_root_base.is_some() {
                         orchestrator = orchestrator.with_leader_disabled();

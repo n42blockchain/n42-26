@@ -1,0 +1,910 @@
+//! TC gap: the view certificate by direct request/response
+//! (`/rpc/view_cert/1/ssz_snappy`, cross-client rule draft 3, R1-R5).
+//!
+//! A member whose own Timeout(v) completed TC(v) on the others may never
+//! receive that TC by gossip (a byte-identical re-announced Timeout is a
+//! gossip duplicate; the members that moved on send nothing more in v). It
+//! pulls the certificate instead: it asks members for view `v`, and a member
+//! answers with its highest-ranked held certificate when that certificate
+//! lets the asker enter a view above `v`.
+//!
+//! This module holds the wire (codec, body layout, caps), the server's
+//! choice of certificate (R2), the decode of a received certificate into
+//! its native form (R4: the node then hands it to the consensus engine's
+//! gossip verification path), the client's ask schedule (R3) as a pure
+//! state machine, and the client's per-member request limiter. The node
+//! layer (consensus orchestrator) drives it.
+//!
+//! The certificate encodings are the view-report ones (kinds 1-3, see
+//! [`crate::view_report::ReportCertKind`]); kind 4 (JC) is not used. The
+//! body is not signed: a certificate verifies on its own.
+
+use std::collections::HashMap;
+use std::io;
+use std::time::{Duration, Instant};
+
+use alloy_primitives::B256;
+use futures::prelude::*;
+use libp2p::{PeerId, StreamProtocol, request_response};
+use n42_consensus::ValidatorSet;
+use n42_consensus::protocol::quorum::{
+    ConsensusSigningProfile, verify_commit_qc_with_profile, verify_qc_with_profile,
+    verify_tc_with_profile,
+};
+use n42_primitives::consensus::{H2V4ChainIdentity, QuorumCertificate, TimeoutCertificate};
+
+use crate::gov5_rpc::{encode_framed_payload, read_framed_payload_within};
+use crate::h2_bridge::timeout_certificate_from_h2;
+use crate::view_report::{
+    EnterRule, REPORT_MAX_TC, ReportCandidate, ReportCertKind, canonical_qc, canonical_tc,
+    native_qc,
+};
+
+/// The protocol id. Framed like `/rpc/view_report/1/ssz_snappy` (status
+/// framing).
+pub const VIEW_CERT_PROTOCOL: &str = "/rpc/view_cert/1/ssz_snappy";
+/// The request body: `view u64 LE`, exactly.
+pub const VIEW_CERT_REQUEST_LEN: usize = 8;
+/// `cert_kind u8 ‖ changes_hash (32) ‖ cert_len u32 LE`.
+pub const VIEW_CERT_HEADER: usize = 1 + 32 + 4;
+/// The response body cap: the header and the largest TC at 4,096
+/// validators (1,292 bytes).
+pub const VIEW_CERT_CAP: usize = VIEW_CERT_HEADER + REPORT_MAX_TC;
+const _: () = assert!(VIEW_CERT_CAP == 1 + 32 + 4 + 1292);
+
+/// Result code of a response with a certificate.
+pub const VIEW_CERT_SUCCESS: u8 = 0x00;
+/// Result code of a response without one (status framing,
+/// `RESOURCE_UNAVAILABLE`).
+pub const VIEW_CERT_RESOURCE_UNAVAILABLE: u8 = crate::sync_v11::result_code::RESOURCE_UNAVAILABLE;
+
+/// A reply not complete within this is a no-reply.
+pub const VIEW_CERT_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// R2: a server answers a member at most once per this long (the
+/// view_report limit).
+pub const VIEW_CERT_SERVE_INTERVAL: Duration = Duration::from_secs(1);
+/// R3 limits: the client asks one member at most once per this long, so
+/// two triggers that coincide ((a) on connection-up and a (b) step) never
+/// exceed the server's limit.
+pub const VIEW_CERT_CLIENT_INTERVAL: Duration = Duration::from_secs(1);
+/// R3(b): the first asks after the node's own Timeout(v), as offsets from
+/// that Timeout.
+pub const VIEW_CERT_ASK_OFFSETS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(7),
+];
+/// R3(b): after the last offset, one ask every this long while in `v`.
+pub const VIEW_CERT_ASK_PERIOD: Duration = Duration::from_secs(8);
+
+/// Wire bytes a framed body of `decoded` bytes may take (see
+/// `view_report::wire_cap`).
+const fn wire_cap(decoded: usize) -> usize {
+    decoded + decoded / 6 + 64
+}
+
+// ---------------------------------------------------------------- body
+
+/// Why a response body or its certificate is refused before the engine
+/// sees it. Every refusal is a fault of the server (R4: one misbehaviour).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewCertRefusal {
+    /// Above [`VIEW_CERT_CAP`].
+    Cap,
+    /// Shorter than its layout.
+    Truncated,
+    /// Bytes after the certificate.
+    Trailing,
+    /// `cert_kind` other than 1-3.
+    Kind,
+    /// Kind 1 with a non-zero changes_hash.
+    Changes,
+    /// The QC or TC does not decode canonically.
+    CertDecode,
+    /// The certificate decodes but its signatures do not verify as the
+    /// same certificate received by gossip.
+    Signature,
+}
+
+impl ViewCertRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cap => "over cap",
+            Self::Truncated => "truncated",
+            Self::Trailing => "trailing bytes",
+            Self::Kind => "unknown kind",
+            Self::Changes => "changes_hash on a Vote QC",
+            Self::CertDecode => "cert encoding",
+            Self::Signature => "cert signature",
+        }
+    }
+
+    /// The check id of the shared vectors (`view_cert_vectors.json`, the
+    /// V14-1 ids, and `cert_signature`).
+    pub fn check_id(self) -> &'static str {
+        match self {
+            Self::Cap => "over_cap",
+            Self::Truncated | Self::Trailing => "body_length",
+            Self::Kind => "unknown_kind",
+            Self::Changes => "changes_hash",
+            Self::CertDecode => "cert_encoding",
+            Self::Signature => "cert_signature",
+        }
+    }
+}
+
+impl std::fmt::Display for ViewCertRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A response body: `cert_kind ‖ changes_hash ‖ cert_len ‖ cert`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewCertBody {
+    /// Raw `cert_kind`; 1-3 after [`Self::decode`].
+    pub kind: u8,
+    pub changes_hash: B256,
+    pub cert: Vec<u8>,
+}
+
+impl ViewCertBody {
+    /// Caps, layout and kind; no trailing bytes. The certificate itself is
+    /// decoded by [`decode_view_cert`].
+    pub fn decode(body: &[u8]) -> Result<Self, ViewCertRefusal> {
+        if body.len() > VIEW_CERT_CAP {
+            return Err(ViewCertRefusal::Cap);
+        }
+        if body.len() < VIEW_CERT_HEADER {
+            return Err(ViewCertRefusal::Truncated);
+        }
+        let cert_len = u32::from_le_bytes(body[33..37].try_into().expect("4 bytes")) as usize;
+        let total = VIEW_CERT_HEADER
+            .checked_add(cert_len)
+            .ok_or(ViewCertRefusal::Truncated)?;
+        if body.len() < total {
+            return Err(ViewCertRefusal::Truncated);
+        }
+        if body.len() > total {
+            return Err(ViewCertRefusal::Trailing);
+        }
+        let kind = body[0];
+        if !matches!(
+            ReportCertKind::from_u8(kind),
+            Some(ReportCertKind::VoteQc | ReportCertKind::CommitQc | ReportCertKind::Tc)
+        ) {
+            return Err(ViewCertRefusal::Kind);
+        }
+        Ok(Self {
+            kind,
+            changes_hash: B256::from_slice(&body[1..33]),
+            cert: body[VIEW_CERT_HEADER..].to_vec(),
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VIEW_CERT_HEADER + self.cert.len());
+        out.push(self.kind);
+        out.extend_from_slice(self.changes_hash.as_slice());
+        out.extend_from_slice(&(self.cert.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.cert);
+        out
+    }
+}
+
+/// A received certificate in its native form, not yet verified: the node
+/// hands it to the engine's gossip verification path.
+#[derive(Clone, Debug)]
+pub enum ViewCert {
+    /// Kind 1 (`commit_domain` false) or kind 2 with its changes_hash.
+    Qc {
+        qc: Box<QuorumCertificate>,
+        commit_domain: bool,
+        changes_hash: B256,
+    },
+    /// Kind 3; `changes_hash` is the one of a Commit-domain HighQC.
+    Tc {
+        tc: Box<TimeoutCertificate>,
+        changes_hash: B256,
+    },
+}
+
+impl ViewCert {
+    pub fn kind(&self) -> ReportCertKind {
+        match self {
+            Self::Qc {
+                commit_domain: false,
+                ..
+            } => ReportCertKind::VoteQc,
+            Self::Qc { .. } => ReportCertKind::CommitQc,
+            Self::Tc { .. } => ReportCertKind::Tc,
+        }
+    }
+
+    /// The certificate's own view.
+    pub fn view(&self) -> u64 {
+        match self {
+            Self::Qc { qc, .. } => qc.view,
+            Self::Tc { tc, .. } => tc.view,
+        }
+    }
+
+    /// `enter(cert)` under the chain's rule.
+    pub fn enter(&self, rule: EnterRule) -> u64 {
+        rule.enter(self.kind(), self.view())
+    }
+}
+
+/// Decodes a body's certificate canonically (R4: canonical encoding). The
+/// aggregate, the domain and the quorum are checked by the engine.
+pub fn decode_view_cert(body: &ViewCertBody) -> Result<ViewCert, ViewCertRefusal> {
+    match ReportCertKind::from_u8(body.kind) {
+        Some(ReportCertKind::VoteQc) => {
+            if body.changes_hash != B256::ZERO {
+                return Err(ViewCertRefusal::Changes);
+            }
+            let qc = canonical_qc(&body.cert).map_err(|_| ViewCertRefusal::CertDecode)?;
+            let qc = native_qc(qc).map_err(|_| ViewCertRefusal::CertDecode)?;
+            Ok(ViewCert::Qc {
+                qc: Box::new(qc),
+                commit_domain: false,
+                changes_hash: B256::ZERO,
+            })
+        }
+        Some(ReportCertKind::CommitQc) => {
+            let qc = canonical_qc(&body.cert).map_err(|_| ViewCertRefusal::CertDecode)?;
+            let qc = native_qc(qc).map_err(|_| ViewCertRefusal::CertDecode)?;
+            Ok(ViewCert::Qc {
+                qc: Box::new(qc),
+                commit_domain: true,
+                changes_hash: body.changes_hash,
+            })
+        }
+        Some(ReportCertKind::Tc) => {
+            let tc = canonical_tc(&body.cert).map_err(|_| ViewCertRefusal::CertDecode)?;
+            let tc = timeout_certificate_from_h2(tc).map_err(|_| ViewCertRefusal::CertDecode)?;
+            Ok(ViewCert::Tc {
+                tc: Box::new(tc),
+                changes_hash: body.changes_hash,
+            })
+        }
+        Some(ReportCertKind::Jc) | None => Err(ViewCertRefusal::Kind),
+    }
+}
+
+/// R4 on an H2-v4 chain: the Commit domain is signed over the ZERO
+/// changes_hash only (`ConsensusSigningProfile::commit_message`, the
+/// gossip path's message; gov5 and n42-rs do the same). A kind-2 QC or a
+/// kind-3 TC (whose changes_hash is its Commit HighQC's) carrying a
+/// non-zero changes_hash is refused as a verification failure
+/// (`cert_signature`), whatever the aggregate: a QC signed over zero but
+/// carried with another hash is refused too. Kind 1 with a non-zero hash
+/// is refused at decode (`changes_hash`).
+pub fn require_v4_zero_changes_hash(cert: &ViewCert) -> Result<(), ViewCertRefusal> {
+    let carried = match cert {
+        ViewCert::Qc { changes_hash, .. } | ViewCert::Tc { changes_hash, .. } => changes_hash,
+    };
+    if *carried == B256::ZERO {
+        Ok(())
+    } else {
+        Err(ViewCertRefusal::Signature)
+    }
+}
+
+/// The certificate-level form of the R4 verification, through the very
+/// functions the gossip path calls (`n42_consensus::protocol::quorum`):
+/// after [`require_v4_zero_changes_hash`], kind 1 with
+/// `verify_qc_with_profile` (Vote domain), kind 2 with
+/// `verify_commit_qc_with_profile` (Commit domain; on H2-v4 its message
+/// pins the changes_hash to zero), kind 3 with `verify_tc_with_profile` and
+/// its HighQC (genesis, Vote or Commit domain, as the engine's embedded-QC
+/// check). The node does not call it before the engine (the engine
+/// verifies the certificate on its gossip path); the shared vectors check
+/// it.
+pub fn verify_view_cert(
+    identity: H2V4ChainIdentity,
+    set: &ValidatorSet,
+    cert: &ViewCert,
+) -> Result<(), ViewCertRefusal> {
+    require_v4_zero_changes_hash(cert)?;
+    let profile = ConsensusSigningProfile::H2V4(identity);
+    let genesis = |qc: &QuorumCertificate| {
+        qc.view == 0 && qc.block_hash == B256::ZERO && qc.signers.not_any()
+    };
+    let vote = |qc: &QuorumCertificate| verify_qc_with_profile(qc, set, profile).is_ok();
+    let commit = |qc: &QuorumCertificate| {
+        qc.view > 0 && verify_commit_qc_with_profile(qc, set, &B256::ZERO, profile).is_ok()
+    };
+    let ok = match cert {
+        ViewCert::Qc {
+            qc,
+            commit_domain: false,
+            ..
+        } => genesis(qc) || vote(qc),
+        ViewCert::Qc { qc, .. } => commit(qc),
+        ViewCert::Tc { tc, .. } => {
+            let high = &tc.high_qc;
+            (genesis(high) || vote(high) || commit(high))
+                && verify_tc_with_profile(tc, set, profile).is_ok()
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(ViewCertRefusal::Signature)
+    }
+}
+
+// ---------------------------------------------------------------- server
+
+/// R2: the held certificate with the highest `enter()`; on a tie the QC
+/// (it carries the block), then the higher view. JCs and certificates that
+/// would not fit the body are skipped.
+pub fn pick_view_cert(
+    candidates: impl IntoIterator<Item = ReportCandidate>,
+) -> Option<ReportCandidate> {
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            candidate.kind != ReportCertKind::Jc && candidate.cert.len() <= REPORT_MAX_TC
+        })
+        .max_by_key(|candidate| {
+            let is_qc = matches!(
+                candidate.kind,
+                ReportCertKind::VoteQc | ReportCertKind::CommitQc
+            );
+            (candidate.enter, is_qc, candidate.view)
+        })
+}
+
+/// R2: the answer to a request for `view`: the best certificate when it
+/// enters above `view`, RESOURCE_UNAVAILABLE otherwise.
+pub fn answer_view_cert(view: u64, best: Option<ReportCandidate>) -> ViewCertResponse {
+    match best {
+        Some(candidate) if candidate.enter > view => ViewCertResponse::Cert(ViewCertBody {
+            kind: candidate.kind as u8,
+            changes_hash: candidate.changes_hash,
+            cert: candidate.cert,
+        }),
+        _ => ViewCertResponse::Unavailable,
+    }
+}
+
+// ---------------------------------------------------------------- client
+
+/// R3 limits on the client: one request per member per second at most,
+/// whatever the trigger. Entries older than the interval are pruned, so the
+/// map holds at most the members asked within the last interval.
+#[derive(Debug)]
+pub struct AskLimiter {
+    interval: Duration,
+    last: HashMap<PeerId, Instant>,
+}
+
+impl Default for AskLimiter {
+    fn default() -> Self {
+        Self::new(VIEW_CERT_CLIENT_INTERVAL)
+    }
+}
+
+impl AskLimiter {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: HashMap::new(),
+        }
+    }
+
+    /// Whether `peer` may be asked at `now`; records the request if so.
+    pub fn admit(&mut self, peer: PeerId, now: Instant) -> bool {
+        let interval = self.interval;
+        self.last
+            .retain(|_, at| now.saturating_duration_since(*at) < interval);
+        if self.last.contains_key(&peer) {
+            return false;
+        }
+        self.last.insert(peer, now);
+        true
+    }
+
+    /// Peers asked within the last interval.
+    pub fn tracked(&self) -> usize {
+        self.last.len()
+    }
+}
+
+/// R3(b): the asks after one own Timeout(v), from `anchor` (the Timeout)
+/// up to `bound` (the armed timeout of v).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AskSchedule {
+    anchor: Instant,
+    bound: Instant,
+    /// Index of the next ask: 0-2 are the offsets, then one every period.
+    next: u32,
+}
+
+impl AskSchedule {
+    fn offset(step: u32) -> Duration {
+        match VIEW_CERT_ASK_OFFSETS.get(step as usize) {
+            Some(offset) => *offset,
+            None => {
+                let last = VIEW_CERT_ASK_OFFSETS[VIEW_CERT_ASK_OFFSETS.len() - 1];
+                let extra = step - VIEW_CERT_ASK_OFFSETS.len() as u32 + 1;
+                last + VIEW_CERT_ASK_PERIOD * extra
+            }
+        }
+    }
+
+    /// When the next ask is due, if before the bound.
+    fn due_at(&self) -> Option<Instant> {
+        let at = self.anchor + Self::offset(self.next);
+        (at < self.bound).then_some(at)
+    }
+}
+
+/// The client's triggers (R3) for one view, as a pure state machine. The
+/// node feeds it the current view, its own Timeouts and connection-ups,
+/// asks the members it is told to ask, and passes each request through an
+/// [`AskLimiter`].
+///
+/// - (a) [`Self::arm_start`]: in the start view, after the AM42 Timeout,
+///   each member is asked once as soon as its connection is up.
+/// - (b) [`Self::on_own_timeout`]: after each own Timeout(v), asks at 1, 3
+///   and 7 s, then every 8 s, all strictly before the armed timeout of v.
+///   A later own Timeout(v) (the timer's repeat) re-anchors the schedule.
+/// - Any view change cancels every pending ask ([`Self::sync_view`]).
+#[derive(Debug, Default)]
+pub struct ViewCertAsker {
+    /// The view the state below belongs to.
+    view: Option<u64>,
+    /// (a): armed in the start view; the members already asked.
+    start_armed: bool,
+    start_asked: std::collections::HashSet<PeerId>,
+    /// (b): the schedule after the last own Timeout(v).
+    schedule: Option<AskSchedule>,
+    /// Scheduled asks run (tests, logs).
+    asks_run: u64,
+}
+
+impl ViewCertAsker {
+    /// The node is in `view`: a different view cancels everything (R3, any
+    /// path). Returns whether pending asks were cancelled.
+    pub fn sync_view(&mut self, view: u64) -> bool {
+        if self.view == Some(view) {
+            return false;
+        }
+        let cancelled = self.start_armed || self.schedule.is_some();
+        self.view = Some(view);
+        self.start_armed = false;
+        self.start_asked.clear();
+        self.schedule = None;
+        cancelled
+    }
+
+    /// (a): the AM42 start entry announced Timeout(view) and the node is
+    /// still in its start view.
+    pub fn arm_start(&mut self, view: u64) {
+        self.sync_view(view);
+        self.start_armed = true;
+    }
+
+    /// (a): `member`'s connection is up in `view`. True when it is to be
+    /// asked now (once per member in the start view).
+    pub fn start_ask(&mut self, view: u64, member: PeerId) -> bool {
+        self.sync_view(view);
+        self.start_armed && self.start_asked.insert(member)
+    }
+
+    /// (b): the node sent its own Timeout(view) at `now`; `bound` is the
+    /// armed timeout of `view`.
+    pub fn on_own_timeout(&mut self, view: u64, now: Instant, bound: Instant) {
+        self.sync_view(view);
+        self.schedule = Some(AskSchedule {
+            anchor: now,
+            bound,
+            next: 0,
+        });
+    }
+
+    /// When the next scheduled ask (b) is due.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.schedule.as_ref().and_then(AskSchedule::due_at)
+    }
+
+    /// (b): whether a scheduled ask is due in `view` at `now`. Consumes it:
+    /// one ask per step; steps missed by a late timer collapse into this
+    /// one. A view change cancels instead.
+    pub fn take_due(&mut self, view: u64, now: Instant) -> bool {
+        self.sync_view(view);
+        let Some(schedule) = self.schedule.as_mut() else {
+            return false;
+        };
+        let Some(at) = schedule.due_at() else {
+            self.schedule = None;
+            return false;
+        };
+        if now < at {
+            return false;
+        }
+        while schedule
+            .due_at()
+            .is_some_and(|at| at <= now && schedule.next < u32::MAX)
+        {
+            schedule.next += 1;
+        }
+        self.asks_run += 1;
+        true
+    }
+
+    /// Whether (a) or (b) is armed.
+    pub fn is_armed(&self) -> bool {
+        self.start_armed || self.schedule.is_some()
+    }
+
+    /// Scheduled asks run so far.
+    pub fn asks_run(&self) -> u64 {
+        self.asks_run
+    }
+}
+
+// ---------------------------------------------------------------- codec
+
+/// The request: the view the asker is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewCertRequest(pub u64);
+
+/// A response: a certificate, or RESOURCE_UNAVAILABLE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewCertResponse {
+    Cert(ViewCertBody),
+    Unavailable,
+}
+
+/// The request body: `view u64 LE`.
+pub fn encode_request_body(request: &ViewCertRequest) -> [u8; VIEW_CERT_REQUEST_LEN] {
+    request.0.to_le_bytes()
+}
+
+/// Decodes a request body: exactly 8 bytes (more: over the cap; fewer:
+/// truncated).
+pub fn decode_request_body(body: &[u8]) -> Result<ViewCertRequest, ViewCertRefusal> {
+    if body.len() > VIEW_CERT_REQUEST_LEN {
+        return Err(ViewCertRefusal::Cap);
+    }
+    let bytes: [u8; VIEW_CERT_REQUEST_LEN] =
+        body.try_into().map_err(|_| ViewCertRefusal::Truncated)?;
+    Ok(ViewCertRequest(u64::from_le_bytes(bytes)))
+}
+
+/// Encodes a request: `varint(8) ‖ snappy-framed(view)`.
+pub fn encode_request(request: &ViewCertRequest) -> io::Result<Vec<u8>> {
+    encode_framed_payload(&encode_request_body(request), VIEW_CERT_REQUEST_LEN)
+}
+
+/// Encodes a response: `0x00 ‖ varint(len) ‖ snappy-framed(body)`, or
+/// `0x03 0x00` (the code and an empty error message: varint 0, no snappy
+/// frame), as the shared vectors have it.
+pub fn encode_response(response: &ViewCertResponse) -> io::Result<Vec<u8>> {
+    match response {
+        ViewCertResponse::Cert(body) => {
+            let framed = encode_framed_payload(&body.encode(), VIEW_CERT_CAP)?;
+            let mut out = Vec::with_capacity(1 + framed.len());
+            out.push(VIEW_CERT_SUCCESS);
+            out.extend_from_slice(&framed);
+            Ok(out)
+        }
+        ViewCertResponse::Unavailable => Ok(vec![VIEW_CERT_RESOURCE_UNAVAILABLE, 0x00]),
+    }
+}
+
+/// Reads a request; a declared length other than 8 is refused before any
+/// decompression.
+pub async fn read_request<T>(io: &mut T) -> io::Result<ViewCertRequest>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    let body = read_framed_payload_within(
+        io,
+        wire_cap(VIEW_CERT_REQUEST_LEN),
+        VIEW_CERT_REQUEST_LEN,
+        VIEW_CERT_REQUEST_LEN,
+    )
+    .await?;
+    decode_request_body(&body)
+        .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidData, refusal.as_str()))
+}
+
+/// Reads a response. Code 0: a body whose declared length is checked
+/// against [`VIEW_CERT_CAP`] before decompression and whose decoded length
+/// must equal it, then decoded by [`ViewCertBody::decode`]. Code 3:
+/// unavailable, decided on the code byte alone (what follows is not read).
+/// Any other code is an error.
+pub async fn read_response<T>(io: &mut T) -> io::Result<ViewCertResponse>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    let mut code = [0u8; 1];
+    io.read_exact(&mut code).await?;
+    match code[0] {
+        VIEW_CERT_SUCCESS => {
+            let body = read_framed_payload_within(
+                io,
+                wire_cap(VIEW_CERT_CAP),
+                VIEW_CERT_HEADER,
+                VIEW_CERT_CAP,
+            )
+            .await?;
+            let body = ViewCertBody::decode(&body)
+                .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidData, refusal.as_str()))?;
+            Ok(ViewCertResponse::Cert(body))
+        }
+        VIEW_CERT_RESOURCE_UNAVAILABLE => Ok(ViewCertResponse::Unavailable),
+        other => Err(io::Error::other(format!(
+            "view_cert peer returned code {other}"
+        ))),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ViewCertCodec;
+
+impl request_response::Codec for ViewCertCodec {
+    type Protocol = StreamProtocol;
+    type Request = ViewCertRequest;
+    type Response = ViewCertResponse;
+
+    async fn read_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Request>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        read_request(io).await
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Response>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        read_response(io).await
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        request: Self::Request,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&encode_request(&request)?).await
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        response: Self::Response,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&encode_response(&response)?).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+    use n42_consensus::LeaderSchedule;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn tenure8() -> EnterRule {
+        EnterRule {
+            schedule: LeaderSchedule {
+                tenure: 8,
+                rotate_on_timeout_from: Some(0),
+            },
+            epoch_length: 200,
+        }
+    }
+
+    fn candidate(kind: ReportCertKind, view: u64) -> ReportCandidate {
+        ReportCandidate {
+            kind,
+            view,
+            enter: tenure8().enter(kind, view),
+            changes_hash: B256::ZERO,
+            cert: vec![kind as u8, view as u8],
+        }
+    }
+
+    #[test]
+    fn caps_and_body_round_trip() {
+        assert_eq!(VIEW_CERT_CAP, 1329);
+        let body = ViewCertBody {
+            kind: 3,
+            changes_hash: B256::ZERO,
+            cert: vec![7; REPORT_MAX_TC],
+        };
+        let bytes = body.encode();
+        assert_eq!(bytes.len(), VIEW_CERT_CAP);
+        assert_eq!(ViewCertBody::decode(&bytes).unwrap(), body);
+        let mut over = bytes.clone();
+        over.push(0);
+        assert_eq!(ViewCertBody::decode(&over), Err(ViewCertRefusal::Cap));
+        assert_eq!(
+            ViewCertBody::decode(&bytes[..36]),
+            Err(ViewCertRefusal::Truncated)
+        );
+        // A response body over the cap is not even encoded.
+        let too_big = ViewCertResponse::Cert(ViewCertBody {
+            kind: 3,
+            changes_hash: B256::ZERO,
+            cert: vec![7; REPORT_MAX_TC + 1],
+        });
+        assert!(encode_response(&too_big).is_err());
+        // Requests: exactly 8 bytes.
+        assert_eq!(decode_request_body(&[0; 9]), Err(ViewCertRefusal::Cap));
+        assert_eq!(
+            decode_request_body(&[0; 7]),
+            Err(ViewCertRefusal::Truncated)
+        );
+        let wire = encode_request(&ViewCertRequest(200)).unwrap();
+        assert_eq!(
+            block_on(read_request(&mut futures::io::Cursor::new(wire))).unwrap(),
+            ViewCertRequest(200)
+        );
+        // A response declaring more than the cap is refused before any
+        // decompression; the unavailable reply is `0x03 0x00`.
+        assert!(
+            block_on(read_response(&mut futures::io::Cursor::new(vec![
+                0x00, 0xb2, 0x0a
+            ])))
+            .is_err()
+        );
+        assert_eq!(
+            encode_response(&ViewCertResponse::Unavailable).unwrap(),
+            vec![0x03, 0x00]
+        );
+        assert!(block_on(read_response(&mut futures::io::Cursor::new(vec![0x01]))).is_err());
+    }
+
+    #[test]
+    fn r2_ranks_by_enter_with_the_qc_winning_a_tie() {
+        // TC(9) enters 16 and outranks QC(12) (enters 13).
+        let held = [
+            candidate(ReportCertKind::VoteQc, 12),
+            candidate(ReportCertKind::Tc, 9),
+        ];
+        let best = pick_view_cert(held.clone()).unwrap();
+        assert_eq!((best.kind, best.view), (ReportCertKind::Tc, 9));
+        // QC(15) and TC(9) both enter 16: the QC.
+        let held = [
+            candidate(ReportCertKind::Tc, 9),
+            candidate(ReportCertKind::CommitQc, 15),
+        ];
+        let best = pick_view_cert(held.clone()).unwrap();
+        assert_eq!((best.kind, best.view), (ReportCertKind::CommitQc, 15));
+        // Answered only when it enters above the asked view.
+        assert!(matches!(
+            answer_view_cert(15, Some(best.clone())),
+            ViewCertResponse::Cert(_)
+        ));
+        assert_eq!(
+            answer_view_cert(16, Some(best)),
+            ViewCertResponse::Unavailable
+        );
+        assert_eq!(answer_view_cert(0, None), ViewCertResponse::Unavailable);
+        // A JC is never offered.
+        let jc = ReportCandidate {
+            kind: ReportCertKind::Jc,
+            view: 50,
+            enter: 51,
+            changes_hash: B256::ZERO,
+            cert: vec![4],
+        };
+        let best = pick_view_cert([jc, candidate(ReportCertKind::VoteQc, 3)]).unwrap();
+        assert_eq!(best.kind, ReportCertKind::VoteQc);
+    }
+
+    #[test]
+    fn r3b_schedule_is_1_3_7_then_every_8_bounded_by_the_armed_timeout() {
+        let t0 = Instant::now();
+        let mut asker = ViewCertAsker::default();
+        asker.on_own_timeout(10, t0, t0 + secs(60));
+        let mut fired = Vec::new();
+        for s in 0..=70 {
+            let now = t0 + secs(s);
+            if asker.take_due(10, now) {
+                fired.push(s);
+            }
+        }
+        assert_eq!(fired, vec![1, 3, 7, 15, 23, 31, 39, 47, 55]);
+        assert_eq!(asker.next_due(), None, "nothing at or after the bound");
+        // A short armed timeout bounds the schedule.
+        let mut asker = ViewCertAsker::default();
+        asker.on_own_timeout(10, t0, t0 + secs(5));
+        let fired: Vec<u64> = (0..=10)
+            .filter(|s| asker.take_due(10, t0 + secs(*s)))
+            .collect();
+        assert_eq!(fired, vec![1, 3]);
+        // A late timer collapses missed steps into one ask.
+        let mut asker = ViewCertAsker::default();
+        asker.on_own_timeout(10, t0, t0 + secs(60));
+        assert!(asker.take_due(10, t0 + secs(8)));
+        assert!(!asker.take_due(10, t0 + secs(8)));
+        assert_eq!(asker.next_due(), Some(t0 + secs(15)));
+    }
+
+    #[test]
+    fn r3_any_view_change_cancels_every_pending_ask() {
+        let t0 = Instant::now();
+        let peer = PeerId::random();
+        let mut asker = ViewCertAsker::default();
+        asker.arm_start(10);
+        asker.on_own_timeout(10, t0, t0 + secs(60));
+        assert!(asker.is_armed());
+        assert!(asker.sync_view(16), "a view change cancels");
+        assert!(!asker.is_armed());
+        assert_eq!(asker.next_due(), None);
+        assert!(!asker.take_due(16, t0 + secs(1)));
+        assert!(!asker.start_ask(16, peer), "(a) belongs to the start view");
+        // A scheduled ask for an old view is dropped when the view moved.
+        asker.on_own_timeout(16, t0, t0 + secs(60));
+        assert!(!asker.take_due(17, t0 + secs(1)));
+        assert!(!asker.is_armed());
+    }
+
+    #[test]
+    fn r3a_asks_each_member_once_in_the_start_view() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let mut asker = ViewCertAsker::default();
+        assert!(!asker.start_ask(10, a), "not armed before the AM42 Timeout");
+        asker.arm_start(10);
+        assert!(asker.start_ask(10, a));
+        assert!(!asker.start_ask(10, a), "one ask per member");
+        assert!(asker.start_ask(10, b));
+    }
+
+    #[test]
+    fn client_limiter_allows_one_request_per_member_per_second() {
+        let t0 = Instant::now();
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let mut limiter = AskLimiter::default();
+        assert!(limiter.admit(a, t0));
+        assert!(!limiter.admit(a, t0 + Duration::from_millis(999)));
+        assert!(limiter.admit(b, t0 + Duration::from_millis(10)));
+        assert!(limiter.admit(a, t0 + secs(1)));
+        // Old entries are pruned: the map stays bounded.
+        assert!(limiter.admit(b, t0 + secs(5)));
+        assert_eq!(limiter.tracked(), 1);
+        // Over a 60 s view, (a) plus (b) stay at most 10 requests a member.
+        let mut asker = ViewCertAsker::default();
+        let mut limiter = AskLimiter::default();
+        asker.arm_start(10);
+        let mut sent = 0;
+        if asker.start_ask(10, a) && limiter.admit(a, t0) {
+            sent += 1;
+        }
+        asker.on_own_timeout(10, t0, t0 + secs(60));
+        for ms in (0..=60_000).step_by(100) {
+            let now = t0 + Duration::from_millis(ms);
+            if asker.take_due(10, now) && limiter.admit(a, now) {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 10);
+    }
+}

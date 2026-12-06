@@ -36,16 +36,13 @@ use tracing::{debug, error, info, warn};
 const QC_DOMAIN_CACHE: usize = 8;
 
 /// `(view, block, aggregate)`: identifies a held QC.
-type QcKey = (u64, B256, [u8; 96]);
+pub(super) type QcKey = (u64, B256, [u8; 96]);
 
 /// Responder and requester state.
 #[derive(Debug, Default)]
 pub(super) struct ViewReportNode {
     /// Requester rounds; `Some` only while this node collects its floor.
     rounds: Option<ViewReportRounds>,
-    /// `(view, block, aggregate)` of a QC -> its domain (`Some(true)`:
-    /// Commit, `Some(false)`: Vote, `None`: neither verified).
-    qc_domains: Vec<(QcKey, Option<bool>)>,
 }
 
 impl ConsensusService {
@@ -158,51 +155,7 @@ impl ConsensusService {
             );
             return None;
         }
-        let rule = self.view_report_enter_rule();
-        let mut candidates = Vec::with_capacity(4);
-        let mut qcs = vec![
-            self.engine.locked_qc().clone(),
-            self.engine.last_committed_qc().clone(),
-        ];
-        let mut tcs: Vec<n42_primitives::consensus::TimeoutCertificate> = self
-            .engine
-            .highest_verified_tc()
-            .cloned()
-            .into_iter()
-            .collect();
-        // The best entry certificate: the record read at start counts as
-        // held, and a JC of an f+1 join lives only here.
-        match self.engine.best_entry_certificate() {
-            Some(EntryCertificate::Qc(qc)) => qcs.push(qc.clone()),
-            Some(EntryCertificate::Tc(tc)) => tcs.push((**tc).clone()),
-            Some(EntryCertificate::Jc(jc)) => {
-                if let Some(wire) = WireJoinCertificate::from_engine(jc) {
-                    candidates.push(ReportCandidate::jc(&wire));
-                }
-            }
-            None => {}
-        }
-        for qc in qcs {
-            let Some(commit_domain) = self.qc_domain(&qc) else {
-                continue;
-            };
-            // Profile 1 has no validator changes: the Commit-domain
-            // changes_hash is zero.
-            if let Some(candidate) = quorum_certificate_to_h2(&qc)
-                .ok()
-                .and_then(|wire| ReportCandidate::qc(&wire, commit_domain, B256::ZERO))
-            {
-                candidates.push(candidate);
-            }
-        }
-        for tc in tcs {
-            if let Some(candidate) = timeout_certificate_to_h2(&tc)
-                .ok()
-                .and_then(|wire| ReportCandidate::tc(&wire, B256::ZERO, rule))
-            {
-                candidates.push(candidate);
-            }
-        }
+        let candidates = self.held_certificate_candidates(true);
         let certificate = pick_report_certificate(candidates)?;
         // The report must back every view this node signed in: when the
         // certificate that backs it cannot be sent (e.g. its JC has no wire
@@ -228,6 +181,61 @@ impl ConsensusService {
         )
     }
 
+    /// The verified certificates this node holds, in wire form: the lock,
+    /// the last CommitQC, the highest TC it formed or verified, and the best
+    /// entry certificate (the record read at start counts as held; a JC
+    /// only with `include_jc`). A QC that verifies in neither domain is
+    /// never offered. Shared by the view-report responder and the
+    /// view-cert server (TC gap, R2).
+    pub(super) fn held_certificate_candidates(&mut self, include_jc: bool) -> Vec<ReportCandidate> {
+        let rule = self.view_report_enter_rule();
+        let mut candidates = Vec::with_capacity(4);
+        let mut qcs = vec![
+            self.engine.locked_qc().clone(),
+            self.engine.last_committed_qc().clone(),
+        ];
+        let mut tcs: Vec<n42_primitives::consensus::TimeoutCertificate> = self
+            .engine
+            .highest_verified_tc()
+            .cloned()
+            .into_iter()
+            .collect();
+        // The best entry certificate: the record read at start counts as
+        // held, and a JC of an f+1 join lives only here.
+        match self.engine.best_entry_certificate() {
+            Some(EntryCertificate::Qc(qc)) => qcs.push(qc.clone()),
+            Some(EntryCertificate::Tc(tc)) => tcs.push((**tc).clone()),
+            Some(EntryCertificate::Jc(jc)) if include_jc => {
+                if let Some(wire) = WireJoinCertificate::from_engine(jc) {
+                    candidates.push(ReportCandidate::jc(&wire));
+                }
+            }
+            Some(EntryCertificate::Jc(_)) | None => {}
+        }
+        for qc in qcs {
+            let Some(commit_domain) = self.qc_domain(&qc) else {
+                continue;
+            };
+            // Profile 1 has no validator changes: the Commit-domain
+            // changes_hash is zero.
+            if let Some(candidate) = quorum_certificate_to_h2(&qc)
+                .ok()
+                .and_then(|wire| ReportCandidate::qc(&wire, commit_domain, B256::ZERO))
+            {
+                candidates.push(candidate);
+            }
+        }
+        for tc in tcs {
+            if let Some(candidate) = timeout_certificate_to_h2(&tc)
+                .ok()
+                .and_then(|wire| ReportCandidate::tc(&wire, B256::ZERO, rule))
+            {
+                candidates.push(candidate);
+            }
+        }
+        candidates
+    }
+
     /// The domain a held QC verifies in: `Some(false)` Vote (also the
     /// genesis QC), `Some(true)` Commit, `None` neither (never sent). The
     /// engine accepts either domain for its lock and keeps no tag, so the
@@ -240,8 +248,7 @@ impl ConsensusService {
             return Some(false);
         }
         let key = (qc.view, qc.block_hash, qc.aggregate_signature.to_bytes());
-        let node = self.view_report.as_mut()?;
-        if let Some((_, domain)) = node.qc_domains.iter().find(|(held, _)| *held == key) {
+        if let Some((_, domain)) = self.held_qc_domains.iter().find(|(held, _)| *held == key) {
             return *domain;
         }
         let set = self.engine.epoch_manager().validator_set_for_view(qc.view);
@@ -253,10 +260,10 @@ impl ConsensusService {
         } else {
             None
         };
-        if node.qc_domains.len() >= QC_DOMAIN_CACHE {
-            node.qc_domains.remove(0);
+        if self.held_qc_domains.len() >= QC_DOMAIN_CACHE {
+            self.held_qc_domains.remove(0);
         }
-        node.qc_domains.push((key, domain));
+        self.held_qc_domains.push((key, domain));
         domain
     }
 

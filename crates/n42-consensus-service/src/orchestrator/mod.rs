@@ -10,6 +10,7 @@ mod range_import;
 mod range_sync;
 mod rejoin;
 mod state_mgmt;
+mod view_cert;
 mod view_jump_throttle;
 mod view_report;
 
@@ -1473,6 +1474,12 @@ pub struct ConsensusService {
     connected_peers: HashSet<PeerId>,
     /// V14-1 signed view report (Profile-1 validators): `None` disables it.
     view_report: Option<view_report::ViewReportNode>,
+    /// TC gap `/rpc/view_cert/1` (Profile-1 validators): `None` disables it.
+    view_cert: Option<view_cert::ViewCertNode>,
+    /// The domain of each held QC (`(view, block, aggregate)` -> `Some(true)`
+    /// Commit, `Some(false)` Vote, `None` neither), checked once; read by
+    /// the view-report and view-cert servers.
+    held_qc_domains: Vec<(view_report::QcKey, Option<bool>)>,
     /// Pending leader-proposal quorum gate for a specific view.
     ///
     /// `LeaderBuildWaitMode::Direct` means the gate will call
@@ -4056,6 +4063,8 @@ impl ConsensusService {
             committed_blocks: VecDeque::new(),
             connected_peers: HashSet::new(),
             view_report: None,
+            view_cert: None,
+            held_qc_domains: Vec::new(),
             leader_build_waiting_view: None,
             leader_build_not_before: None,
             sync_in_flight: false,
@@ -4359,6 +4368,8 @@ impl ConsensusService {
             committed_blocks: VecDeque::new(),
             connected_peers: HashSet::new(),
             view_report: None,
+            view_cert: None,
+            held_qc_domains: Vec::new(),
             leader_build_waiting_view: None,
             leader_build_not_before: None,
             sync_in_flight: false,
@@ -5236,6 +5247,17 @@ impl ConsensusService {
             };
             tokio::pin!(view_report_timer);
 
+            // TC gap R3(b): the next ask after this node's own Timeout.
+            self.view_cert_sync_view();
+            let view_cert_deadline = self.view_cert_deadline();
+            let view_cert_timer = async {
+                match view_cert_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(view_cert_timer);
+
             // Biased select: consensus-critical channels are checked FIRST.
             // Without biased, tokio randomly permutes branch order on each poll,
             // causing consensus votes to compete with high-frequency TX events.
@@ -5309,6 +5331,10 @@ impl ConsensusService {
 
                 _ = &mut view_report_timer => {
                     self.start_view_report_round();
+                }
+
+                _ = &mut view_cert_timer => {
+                    self.fire_view_cert_ask();
                 }
 
                 decoded = self.range_decoded.rx.recv(), if self.range_catchup.is_active() => {
@@ -6001,6 +6027,198 @@ impl ConsensusService {
         self.drain_h2_v4_bound_blocks().await;
     }
 
+    /// A consensus message from gossip or a direct stream, through the
+    /// orchestrator's checks (view-jump throttle, batch authentication,
+    /// validator-peer promotion) into the engine, then
+    /// [`Self::finish_consensus_input`]. Returns the engine's result, or
+    /// `None` when the message was dropped before the engine. The TC-gap
+    /// client hands the QCs of `/rpc/view_cert/1` replies to this path.
+    pub(super) async fn process_consensus_message(
+        &mut self,
+        source: PeerId,
+        message: Box<n42_primitives::ConsensusMessage>,
+        preauthenticated: Option<Option<AuthenticatedConsensusMessage>>,
+    ) -> Option<Result<(), n42_consensus::N42ConsensusError>> {
+        counter!("n42_consensus_messages_received").increment(1);
+        use n42_primitives::ConsensusMessage as CM;
+        let msg_type = match message.as_ref() {
+            CM::Proposal(_) => "Proposal",
+            CM::Vote(_) => "Vote",
+            CM::CommitVote(_) => "CommitVote",
+            CM::Timeout(_) => "Timeout",
+            CM::NewView(_) => "NewView",
+            CM::Decide(_) => "Decide",
+            _ => "Other",
+        };
+
+        // Rate-limit messages that would force the engine into the BLS-heavy
+        // QC view-jump path. We bypass Decide / NewView (they own their view
+        // logic and are cheaper to verify) and Timeout within the buffer
+        // window. Anything else more than FUTURE_VIEW_WINDOW ahead must
+        // consume a token from this peer's bucket or be dropped.
+        let needs_view_jump = !matches!(message.as_ref(), CM::Decide(_) | CM::NewView(_))
+            && message.view()
+                > self
+                    .engine
+                    .current_view()
+                    .saturating_add(FUTURE_VIEW_WINDOW);
+        if needs_view_jump && !self.view_jump_throttle.try_consume(source) {
+            counter!("n42_view_jump_throttled_total").increment(1);
+            debug!(
+                target: "n42::cl::orchestrator",
+                %source,
+                msg_type,
+                msg_view = message.view(),
+                current_view = self.engine.current_view(),
+                "view-jump message rate-limited"
+            );
+            return None;
+        }
+
+        let authenticated = match preauthenticated {
+            Some(Some(authenticated)) => Some(authenticated),
+            // CommitVote's signature domain includes proposal-derived
+            // validator_changes_hash. Batch verification happens before
+            // earlier events in this drain are dispatched, so a failed
+            // precheck can become valid after an earlier Proposal fills
+            // the cache. Re-run the canonical individual check in that
+            // case; Vote has no mutable domain and can be dropped here.
+            Some(None) if matches!(message.as_ref(), CM::CommitVote(_)) => {
+                counter!("n42_consensus_commit_vote_batch_domain_fallback_total").increment(1);
+                None
+            }
+            Some(None) => {
+                counter!("n42_consensus_vote_batch_invalid_total").increment(1);
+                debug!(
+                    target: "n42::cl::orchestrator",
+                    %source,
+                    msg_type,
+                    "dropping vote rejected by batch signature verification"
+                );
+                return None;
+            }
+            None => None,
+        };
+        let validator_index = authenticated
+            .as_ref()
+            .map(AuthenticatedConsensusMessage::signer)
+            .or_else(|| self.engine.authenticated_signer(message.as_ref()));
+        if let Some(validator_index) = validator_index
+            && let Err(error) = self
+                .network
+                .authenticate_validator_peer_reliable(source, validator_index)
+                .await
+        {
+            debug!(
+                target: "n42::cl::orchestrator",
+                %source,
+                validator_index,
+                error = %error,
+                "failed to promote authenticated validator peer"
+            );
+        }
+        // Save the message view before process_event consumes it via *message.
+        let msg_view = message.view();
+        // A body hash becomes eligible for execution only after the H2
+        // state machine has authenticated and accepted the corresponding
+        // message. Merely decoding a chain-bound envelope is not
+        // authentication: any connected peer can publish one.
+        //
+        // N1: bind only what the engine itself verified while processing
+        // this message (a proposer signature, or a QC whose aggregate
+        // signature verified), never every hash the message names. A
+        // stale message is dropped by the engine without verification,
+        // so a QC it carries must not reach the block pull. A recovering
+        // node that receives only a far-future Timeout/NewView/PrepareQC
+        // first still gets that message's QC: the QC jump verifies it.
+        // Bindings verified during other events (a buffered message
+        // replayed on a timer-driven view change) are taken here too.
+        debug!(target: "n42::cl::orchestrator", msg_type, view = self.engine.current_view(), "processing consensus message");
+        let result = match authenticated {
+            Some(authenticated) => self.engine.process_authenticated_message(authenticated),
+            None => self
+                .engine
+                .process_event(n42_consensus::ConsensusEvent::Message(*message)),
+        };
+        self.finish_consensus_input(source, msg_view, &result).await;
+        Some(result)
+    }
+
+    /// After the engine processed a consensus input from `source`: binds
+    /// and fetches the blocks the engine verified, releases bound bodies,
+    /// and logs a refusal (a bitmap mismatch triggers a sync). Shared by
+    /// gossiped messages and by `/rpc/view_cert/1` certificates.
+    pub(super) async fn finish_consensus_input(
+        &mut self,
+        source: PeerId,
+        msg_view: u64,
+        result: &Result<(), n42_consensus::N42ConsensusError>,
+    ) {
+        // Every entry is authenticated by the engine's own check, so
+        // it is bound even when the message as a whole was refused
+        // later (a verified QC in a proposal refused for safety).
+        let mut verified_bindings = self.engine.take_verified_block_bindings();
+        if self.h2_v4_identity.is_none() {
+            verified_bindings.clear();
+        }
+        verified_bindings.sort_unstable();
+        verified_bindings.dedup();
+        for (block_hash, view) in verified_bindings {
+            self.remember_h2_v4_block_view(block_hash, view);
+            if !self.pending_block_data.contains_key(&block_hash)
+                && !self.h2_v4_unbound_blocks.contains_key(&block_hash)
+            {
+                self.request_h2_v4_gov5_block(source, block_hash);
+            }
+        }
+        match result {
+            Ok(()) => {
+                // Release a body as soon as its authenticating message is
+                // accepted, before later Proposal/QC/Decide events in the
+                // same drained batch can commit descendants ahead of it.
+                self.drain_h2_v4_bound_blocks().await;
+            }
+            Err(e) => {
+                if matches!(e, n42_consensus::N42ConsensusError::SafetyViolation { .. }) {
+                    debug!(target: "n42::cl::orchestrator", error = %e, "benign safety check (QC ordering race)");
+                } else {
+                    warn!(target: "n42::cl::orchestrator", error = %e, "error processing consensus message");
+                    // Bitmap length mismatch means the peer used a different epoch's
+                    // validator set to sign the QC/TC — our epoch state has diverged.
+                    // Trigger sync so we can recover the missing epoch transition.
+                    let is_bitmap_mismatch = matches!(
+                        &e,
+                        n42_consensus::N42ConsensusError::InvalidQC { reason, .. }
+                            if reason.contains("bitmap length mismatch")
+                    ) || matches!(
+                        &e,
+                        n42_consensus::N42ConsensusError::InvalidTC { reason, .. }
+                            if reason.contains("bitmap length mismatch")
+                    );
+                    if is_bitmap_mismatch {
+                        let local_view = self.engine.current_view();
+                        warn!(
+                            target: "n42::cl::orchestrator",
+                            current_view = local_view,
+                            msg_view,
+                            "epoch state divergence detected (bitmap mismatch) — triggering sync"
+                        );
+                        // Sync from two epochs back up to the message's view so we
+                        // capture the validator-change block that caused the mismatch.
+                        // Using msg_view (not local_view) as the target is critical:
+                        // when local_view=0 and msg_view=45, initiate_sync(0,0) would
+                        // produce an invalid from_view=1 > to_view=0 request that the
+                        // peer rejects silently, leaving the node permanently stuck.
+                        let epoch_len = self.engine.epoch_manager().epoch_length().max(1);
+                        let from = local_view.saturating_sub(epoch_len * 2);
+                        let target = msg_view.max(local_view);
+                        self.initiate_sync(from, target);
+                    }
+                }
+            }
+        }
+    }
+
     async fn handle_network_event(&mut self, event: NetworkEvent) {
         self.handle_network_event_with_auth(event, None).await;
     }
@@ -6012,176 +6230,16 @@ impl ConsensusService {
     ) {
         match event {
             NetworkEvent::ConsensusMessage { source, message } => {
-                counter!("n42_consensus_messages_received").increment(1);
-                use n42_primitives::ConsensusMessage as CM;
-                let msg_type = match message.as_ref() {
-                    CM::Proposal(_) => "Proposal",
-                    CM::Vote(_) => "Vote",
-                    CM::CommitVote(_) => "CommitVote",
-                    CM::Timeout(_) => "Timeout",
-                    CM::NewView(_) => "NewView",
-                    CM::Decide(_) => "Decide",
-                    _ => "Other",
-                };
-
-                // Rate-limit messages that would force the engine into the BLS-heavy
-                // QC view-jump path. We bypass Decide / NewView (they own their view
-                // logic and are cheaper to verify) and Timeout within the buffer
-                // window. Anything else more than FUTURE_VIEW_WINDOW ahead must
-                // consume a token from this peer's bucket or be dropped.
-                let needs_view_jump = !matches!(message.as_ref(), CM::Decide(_) | CM::NewView(_))
-                    && message.view()
-                        > self
-                            .engine
-                            .current_view()
-                            .saturating_add(FUTURE_VIEW_WINDOW);
-                if needs_view_jump && !self.view_jump_throttle.try_consume(source) {
-                    counter!("n42_view_jump_throttled_total").increment(1);
-                    debug!(
-                        target: "n42::cl::orchestrator",
-                        %source,
-                        msg_type,
-                        msg_view = message.view(),
-                        current_view = self.engine.current_view(),
-                        "view-jump message rate-limited"
-                    );
-                    return;
-                }
-
-                let authenticated = match preauthenticated {
-                    Some(Some(authenticated)) => Some(authenticated),
-                    // CommitVote's signature domain includes proposal-derived
-                    // validator_changes_hash. Batch verification happens before
-                    // earlier events in this drain are dispatched, so a failed
-                    // precheck can become valid after an earlier Proposal fills
-                    // the cache. Re-run the canonical individual check in that
-                    // case; Vote has no mutable domain and can be dropped here.
-                    Some(None) if matches!(message.as_ref(), CM::CommitVote(_)) => {
-                        counter!("n42_consensus_commit_vote_batch_domain_fallback_total")
-                            .increment(1);
-                        None
-                    }
-                    Some(None) => {
-                        counter!("n42_consensus_vote_batch_invalid_total").increment(1);
-                        debug!(
-                            target: "n42::cl::orchestrator",
-                            %source,
-                            msg_type,
-                            "dropping vote rejected by batch signature verification"
-                        );
-                        return;
-                    }
-                    None => None,
-                };
-                let validator_index = authenticated
-                    .as_ref()
-                    .map(AuthenticatedConsensusMessage::signer)
-                    .or_else(|| self.engine.authenticated_signer(message.as_ref()));
-                if let Some(validator_index) = validator_index
-                    && let Err(error) = self
-                        .network
-                        .authenticate_validator_peer_reliable(source, validator_index)
-                        .await
-                {
-                    debug!(
-                        target: "n42::cl::orchestrator",
-                        %source,
-                        validator_index,
-                        error = %error,
-                        "failed to promote authenticated validator peer"
-                    );
-                }
-                // Save the message view before process_event consumes it via *message.
-                let msg_view = message.view();
-                // A body hash becomes eligible for execution only after the H2
-                // state machine has authenticated and accepted the corresponding
-                // message. Merely decoding a chain-bound envelope is not
-                // authentication: any connected peer can publish one.
-                //
-                // N1: bind only what the engine itself verified while processing
-                // this message (a proposer signature, or a QC whose aggregate
-                // signature verified), never every hash the message names. A
-                // stale message is dropped by the engine without verification,
-                // so a QC it carries must not reach the block pull. A recovering
-                // node that receives only a far-future Timeout/NewView/PrepareQC
-                // first still gets that message's QC: the QC jump verifies it.
-                // Bindings verified during other events (a buffered message
-                // replayed on a timer-driven view change) are taken here too.
-                debug!(target: "n42::cl::orchestrator", msg_type, view = self.engine.current_view(), "processing consensus message");
-                let result = match authenticated {
-                    Some(authenticated) => self.engine.process_authenticated_message(authenticated),
-                    None => self
-                        .engine
-                        .process_event(n42_consensus::ConsensusEvent::Message(*message)),
-                };
-                // Every entry is authenticated by the engine's own check, so
-                // it is bound even when the message as a whole was refused
-                // later (a verified QC in a proposal refused for safety).
-                let mut verified_bindings = self.engine.take_verified_block_bindings();
-                if self.h2_v4_identity.is_none() {
-                    verified_bindings.clear();
-                }
-                verified_bindings.sort_unstable();
-                verified_bindings.dedup();
-                for (block_hash, view) in verified_bindings {
-                    self.remember_h2_v4_block_view(block_hash, view);
-                    if !self.pending_block_data.contains_key(&block_hash)
-                        && !self.h2_v4_unbound_blocks.contains_key(&block_hash)
-                    {
-                        self.request_h2_v4_gov5_block(source, block_hash);
-                    }
-                }
-                match result {
-                    Ok(()) => {
-                        // Release a body as soon as its authenticating message is
-                        // accepted, before later Proposal/QC/Decide events in the
-                        // same drained batch can commit descendants ahead of it.
-                        self.drain_h2_v4_bound_blocks().await;
-                    }
-                    Err(e) => {
-                        if matches!(e, n42_consensus::N42ConsensusError::SafetyViolation { .. }) {
-                            debug!(target: "n42::cl::orchestrator", error = %e, "benign safety check (QC ordering race)");
-                        } else {
-                            warn!(target: "n42::cl::orchestrator", error = %e, "error processing consensus message");
-                            // Bitmap length mismatch means the peer used a different epoch's
-                            // validator set to sign the QC/TC — our epoch state has diverged.
-                            // Trigger sync so we can recover the missing epoch transition.
-                            let is_bitmap_mismatch = matches!(
-                                &e,
-                                n42_consensus::N42ConsensusError::InvalidQC { reason, .. }
-                                    if reason.contains("bitmap length mismatch")
-                            ) || matches!(
-                                &e,
-                                n42_consensus::N42ConsensusError::InvalidTC { reason, .. }
-                                    if reason.contains("bitmap length mismatch")
-                            );
-                            if is_bitmap_mismatch {
-                                let local_view = self.engine.current_view();
-                                warn!(
-                                    target: "n42::cl::orchestrator",
-                                    current_view = local_view,
-                                    msg_view,
-                                    "epoch state divergence detected (bitmap mismatch) — triggering sync"
-                                );
-                                // Sync from two epochs back up to the message's view so we
-                                // capture the validator-change block that caused the mismatch.
-                                // Using msg_view (not local_view) as the target is critical:
-                                // when local_view=0 and msg_view=45, initiate_sync(0,0) would
-                                // produce an invalid from_view=1 > to_view=0 request that the
-                                // peer rejects silently, leaving the node permanently stuck.
-                                let epoch_len = self.engine.epoch_manager().epoch_length().max(1);
-                                let from = local_view.saturating_sub(epoch_len * 2);
-                                let target = msg_view.max(local_view);
-                                self.initiate_sync(from, target);
-                            }
-                        }
-                    }
-                }
+                let _ = self
+                    .process_consensus_message(source, message, preauthenticated)
+                    .await;
             }
             NetworkEvent::PeerConnected(peer_id) => {
                 info!(target: "n42::cl::orchestrator", %peer_id, "consensus peer connected");
                 self.connected_peers.insert(peer_id);
                 gauge!("n42_connected_peers").set(self.connected_peers.len() as f64);
+                // TC gap R3(a): a member's connection is up in the start view.
+                self.view_cert_on_peer_connected(peer_id);
 
                 // A restart can recover a far-newer locked/commit QC while its
                 // execution head is intentionally still behind. No fresh
@@ -6418,6 +6476,20 @@ impl ConsensusService {
             } => {
                 self.handle_view_report_response(peer, nonce, outcome);
             }
+            NetworkEvent::ViewCertRequest {
+                peer,
+                request_id,
+                view,
+            } => {
+                self.handle_view_cert_request(peer, request_id, view);
+            }
+            NetworkEvent::ViewCertResponse {
+                peer,
+                view,
+                outcome,
+            } => {
+                self.handle_view_cert_response(peer, view, outcome).await;
+            }
             _ => {
                 // Verification receipts are handled by dedicated subsystems.
             }
@@ -6501,6 +6573,13 @@ mod tests {
         gov5_tx_publishes: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
         /// Every copy of a block body that left the node, by path.
         block_publishes: Arc<Mutex<Vec<&'static str>>>,
+        /// TC gap: `(peer, view)` of each view-cert request sent.
+        view_cert_requests: Arc<Mutex<Vec<(n42_network::PeerId, u64)>>>,
+        /// TC gap: each view-cert answer, by request id.
+        view_cert_responses:
+            Arc<Mutex<Vec<(u64, n42_network::view_cert::ViewCertResponse)>>>,
+        /// TC gap: each view-cert penalty.
+        view_cert_penalties: Arc<Mutex<Vec<(n42_network::PeerId, &'static str)>>>,
     }
 
     impl MockConsensusNetwork {
@@ -6531,6 +6610,18 @@ mod tests {
                 .lock()
                 .expect("mock H2-v4 broadcasts lock")
                 .clone()
+        }
+
+        fn take_view_cert_requests(&self) -> Vec<(n42_network::PeerId, u64)> {
+            std::mem::take(&mut *self.view_cert_requests.lock().expect("lock"))
+        }
+
+        fn take_view_cert_responses(&self) -> Vec<(u64, n42_network::view_cert::ViewCertResponse)> {
+            std::mem::take(&mut *self.view_cert_responses.lock().expect("lock"))
+        }
+
+        fn take_view_cert_penalties(&self) -> Vec<(n42_network::PeerId, &'static str)> {
+            std::mem::take(&mut *self.view_cert_penalties.lock().expect("lock"))
         }
     }
 
@@ -7001,6 +7092,36 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ConsensusNetwork for MockConsensusNetwork {
+        fn request_view_cert(
+            &self,
+            peer: n42_network::PeerId,
+            view: u64,
+        ) -> Result<(), n42_network::NetworkError> {
+            self.view_cert_requests
+                .lock()
+                .expect("lock")
+                .push((peer, view));
+            Ok(())
+        }
+
+        fn respond_view_cert(
+            &self,
+            request_id: u64,
+            response: n42_network::view_cert::ViewCertResponse,
+        ) {
+            self.view_cert_responses
+                .lock()
+                .expect("lock")
+                .push((request_id, response));
+        }
+
+        fn penalize_view_cert_peer(&self, peer: n42_network::PeerId, reason: &'static str) {
+            self.view_cert_penalties
+                .lock()
+                .expect("lock")
+                .push((peer, reason));
+        }
+
         fn broadcast_consensus(
             &self,
             msg: n42_primitives::ConsensusMessage,
@@ -14052,6 +14173,9 @@ mod tests {
 
     /// V14-1: the vote floor from signed view reports.
     mod v14_view_report;
+
+    /// TC gap: `/rpc/view_cert/1` server, client triggers and receipt.
+    mod view_cert;
 
     /// Adopting a verified QC advances the view (CP1 anchor at start, a
     /// fetched commit QC); a peer's Status head starts range catch-up.

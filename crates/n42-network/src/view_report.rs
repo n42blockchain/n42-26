@@ -579,7 +579,7 @@ pub struct CountedReport {
     pub certificate: ReportCertificate,
 }
 
-fn is_genesis_qc(qc: &H2QuorumCertificate) -> bool {
+pub(crate) fn is_genesis_qc(qc: &H2QuorumCertificate) -> bool {
     qc.view == 0
         && qc.block_hash == B256::ZERO
         && qc.aggregate_signature.is_empty()
@@ -587,7 +587,7 @@ fn is_genesis_qc(qc: &H2QuorumCertificate) -> bool {
 }
 
 /// Decodes a QC and requires the canonical encoding.
-fn canonical_qc(bytes: &[u8]) -> Result<H2QuorumCertificate, ReportRefusal> {
+pub(crate) fn canonical_qc(bytes: &[u8]) -> Result<H2QuorumCertificate, ReportRefusal> {
     let qc = decode_h2_qc(bytes).map_err(|_| ReportRefusal::CertDecode)?;
     if encode_h2_qc(&qc).map_err(|_| ReportRefusal::CertDecode)? != bytes {
         return Err(ReportRefusal::CertDecode);
@@ -595,7 +595,7 @@ fn canonical_qc(bytes: &[u8]) -> Result<H2QuorumCertificate, ReportRefusal> {
     Ok(qc)
 }
 
-fn canonical_tc(bytes: &[u8]) -> Result<H2TimeoutCertificate, ReportRefusal> {
+pub(crate) fn canonical_tc(bytes: &[u8]) -> Result<H2TimeoutCertificate, ReportRefusal> {
     let tc = decode_h2_tc(bytes).map_err(|_| ReportRefusal::CertDecode)?;
     if encode_h2_tc(&tc).map_err(|_| ReportRefusal::CertDecode)? != bytes {
         return Err(ReportRefusal::CertDecode);
@@ -603,7 +603,7 @@ fn canonical_tc(bytes: &[u8]) -> Result<H2TimeoutCertificate, ReportRefusal> {
     Ok(tc)
 }
 
-fn native_qc(qc: H2QuorumCertificate) -> Result<QuorumCertificate, ReportRefusal> {
+pub(crate) fn native_qc(qc: H2QuorumCertificate) -> Result<QuorumCertificate, ReportRefusal> {
     quorum_certificate_from_h2(qc).map_err(|_| ReportRefusal::CertDecode)
 }
 

@@ -197,6 +197,13 @@ impl ConsensusService {
         {
             return;
         }
+        // TC gap R3(b): this node's own Timeout(v), however it was sent
+        // (timer, AM33(b) join, AM42), schedules its view-cert asks.
+        if let EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(timeout)) = &output
+            && timeout.sender == self.engine.my_index()
+        {
+            self.view_cert_on_own_timeout(timeout.view);
+        }
         // N5: a NewView leaves only once the view it announces is persisted.
         if let EngineOutput::BroadcastMessage(ConsensusMessage::NewView(new_view)) = &output
             && self.withhold_unpersisted_new_view(new_view.view)
@@ -312,6 +319,8 @@ impl ConsensusService {
             }
             EngineOutput::ViewChanged { new_view } => {
                 self.handle_view_changed(new_view).await;
+                // TC gap R3: any view change cancels every pending ask.
+                self.view_cert_sync_view();
                 // The engine emits EpochTransition only when membership
                 // changes; a jump or a view advance across unchanged
                 // boundaries is picked up here, in O(1).

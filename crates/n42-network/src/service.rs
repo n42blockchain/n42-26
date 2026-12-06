@@ -44,6 +44,7 @@ use crate::sync_v11::{
     GOV5_BODIES_BY_RANGE_V2_PROTOCOL, RangeV2Request, RangeV2Response, RangeV2Verdict,
     check_range_v2_reply, range_v2_response, result_code,
 };
+use crate::view_cert::{ViewCertRequest, ViewCertResponse};
 use crate::view_report::{ServeQueue, ViewReportRequest, ViewReportResponse};
 use crate::transport::{
     N42Behaviour, N42BehaviourEvent, deterministic_validator_peer_id, quic_udp_port,
@@ -670,6 +671,23 @@ pub enum NetworkCommand {
         peer: PeerId,
         reason: &'static str,
     },
+    /// TC gap: ask a member for a certificate entering above `view`. The
+    /// answer arrives as [`NetworkEvent::ViewCertResponse`].
+    RequestViewCert {
+        peer: PeerId,
+        view: u64,
+    },
+    /// TC gap: answer the [`NetworkEvent::ViewCertRequest`] `request_id`.
+    RespondViewCert {
+        request_id: u64,
+        response: ViewCertResponse,
+    },
+    /// TC gap: a reply's certificate failed decoding or verification: one
+    /// gossip-Reject-weight penalty against `peer`.
+    PenalizeViewCertPeer {
+        peer: PeerId,
+        reason: &'static str,
+    },
     /// The node committed a block: `wire` is its CommitQC in the gov5 QC wire
     /// form, served by `commit_qc/1` as the persisted committed QC.
     NoteCommittedQc {
@@ -781,6 +799,21 @@ pub enum NetworkEvent {
         nonce: B256,
         outcome: Result<Vec<u8>, String>,
     },
+    /// TC gap: a member asks for a certificate entering above `view`.
+    /// Answer with [`NetworkHandle::respond_view_cert`]. Already limited to
+    /// members and to one request per member and second.
+    ViewCertRequest {
+        peer: PeerId,
+        request_id: u64,
+        view: u64,
+    },
+    /// TC gap: the reply to a [`NetworkCommand::RequestViewCert`] for
+    /// `view`: the response (untrusted, capped) or why there was none.
+    ViewCertResponse {
+        peer: PeerId,
+        view: u64,
+        outcome: Result<ViewCertResponse, String>,
+    },
     /// A peer on this genesis reported its (unauthenticated) head height in a
     /// Gov5 status exchange. Used only to size catch-up fetches.
     Gov5PeerStatus {
@@ -882,6 +915,8 @@ fn event_uses_data_backlog(event: &NetworkEvent) -> bool {
             | NetworkEvent::SyncRequestFailed { .. }
             | NetworkEvent::ViewReportRequest { .. }
             | NetworkEvent::ViewReportResponse { .. }
+            | NetworkEvent::ViewCertRequest { .. }
+            | NetworkEvent::ViewCertResponse { .. }
     )
 }
 
@@ -1268,6 +1303,32 @@ impl NetworkHandle {
         self.send(NetworkCommand::PenalizeViewReportPeer { peer, reason })
     }
 
+    /// TC gap: ask member `peer` for a certificate entering above `view`.
+    pub fn request_view_cert(&self, peer: PeerId, view: u64) -> Result<(), NetworkError> {
+        self.send(NetworkCommand::RequestViewCert { peer, view })
+    }
+
+    /// TC gap: answer a view-cert request.
+    pub fn respond_view_cert(
+        &self,
+        request_id: u64,
+        response: ViewCertResponse,
+    ) -> Result<(), NetworkError> {
+        self.send(NetworkCommand::RespondViewCert {
+            request_id,
+            response,
+        })
+    }
+
+    /// TC gap: penalize a peer whose reply failed decoding or verification.
+    pub fn penalize_view_cert_peer(
+        &self,
+        peer: PeerId,
+        reason: &'static str,
+    ) -> Result<(), NetworkError> {
+        self.send(NetworkCommand::PenalizeViewCertPeer { peer, reason })
+    }
+
     /// Record the CommitQC (gov5 QC wire) of the latest committed block, for
     /// `commit_qc/1` serving.
     pub fn note_committed_qc(&self, wire: Vec<u8>) -> Result<(), NetworkError> {
@@ -1376,6 +1437,14 @@ pub struct NetworkService {
         HashMap<libp2p::request_response::OutboundRequestId, (PeerId, B256)>,
     /// V14-1: penalties per peer (replies that failed check 1, 3 or 4).
     view_report_penalties: HashMap<PeerId, u64>,
+    /// TC gap: inbound view-cert requests handed to the node layer, by
+    /// local id. Members only (strangers are never queued), behind the
+    /// one-reply-per-member-and-second limiter.
+    view_cert_queue: ServeQueue<libp2p::request_response::ResponseChannel<ViewCertResponse>>,
+    /// TC gap: outbound requests and the view each carried.
+    pending_view_cert_requests: HashMap<libp2p::request_response::OutboundRequestId, (PeerId, u64)>,
+    /// TC gap: penalties per peer (certificates that failed verification).
+    view_cert_penalties: HashMap<PeerId, u64>,
     block_announce_topic_hash: gossipsub::TopicHash,
     mempool_topic_hash: gossipsub::TopicHash,
     blob_sidecar_topic_hash: gossipsub::TopicHash,
@@ -1945,6 +2014,13 @@ impl NetworkService {
             view_report_queue: ServeQueue::default(),
             pending_view_report_requests: HashMap::new(),
             view_report_penalties: HashMap::new(),
+            view_cert_queue: ServeQueue::new(
+                crate::view_report::ServeLimiter::new(crate::view_cert::VIEW_CERT_SERVE_INTERVAL),
+                0,
+                ServeQueue::<()>::PENDING_FOR,
+            ),
+            pending_view_cert_requests: HashMap::new(),
+            view_cert_penalties: HashMap::new(),
             block_announce_topic_hash,
             mempool_topic_hash,
             blob_sidecar_topic_hash,
@@ -2340,6 +2416,9 @@ impl NetworkService {
             }
             SwarmEvent::Behaviour(N42BehaviourEvent::ViewReport(event)) => {
                 self.handle_view_report_event(event);
+            }
+            SwarmEvent::Behaviour(N42BehaviourEvent::ViewCert(event)) => {
+                self.handle_view_cert_event(event);
             }
             SwarmEvent::Behaviour(N42BehaviourEvent::Gov5HotstuffDirect(event)) => {
                 self.handle_gov5_hotstuff_direct_event(event);
@@ -5166,6 +5245,90 @@ impl NetworkService {
         }
     }
 
+    /// TC gap `/rpc/view_cert/1/ssz_snappy` (R2): inbound requests from
+    /// members go to the node layer (it holds the certificates), at most one
+    /// per member and second; a stranger gets no reply. Replies go back with
+    /// the view of the request they answer.
+    fn handle_view_cert_event(
+        &mut self,
+        event: libp2p::request_response::Event<ViewCertRequest, ViewCertResponse>,
+    ) {
+        use libp2p::request_response::{Event, Message};
+        match event {
+            Event::Message {
+                peer,
+                message:
+                    Message::Request {
+                        request, channel, ..
+                    },
+                ..
+            } => {
+                // Served on the swarms that serve view reports (Profile-1
+                // participants); members only.
+                if !self.view_report_serving || !self.is_known_validator_peer(&peer) {
+                    // No reply: the channel drops and the stream closes.
+                    metrics::counter!("n42_view_cert_requests_dropped_total", "reason" => "not_member")
+                        .increment(1);
+                    return;
+                }
+                let request_id = match self.view_cert_queue.offer(
+                    peer,
+                    true,
+                    channel,
+                    Instant::now(),
+                ) {
+                    Ok(request_id) => request_id,
+                    Err((refusal, _channel)) => {
+                        tracing::trace!(target: "n42::net", %peer, ?refusal, "view cert request dropped");
+                        metrics::counter!("n42_view_cert_requests_dropped_total", "reason" => "rate_limited")
+                                .increment(1);
+                        return;
+                    }
+                };
+                self.emit_event(NetworkEvent::ViewCertRequest {
+                    peer,
+                    request_id,
+                    view: request.0,
+                });
+            }
+            Event::Message {
+                peer,
+                message:
+                    Message::Response {
+                        request_id,
+                        response,
+                    },
+                ..
+            } => {
+                let Some((_, view)) = self.pending_view_cert_requests.remove(&request_id) else {
+                    return;
+                };
+                self.emit_event(NetworkEvent::ViewCertResponse {
+                    peer,
+                    view,
+                    outcome: Ok(response),
+                });
+            }
+            Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                let Some((_, view)) = self.pending_view_cert_requests.remove(&request_id) else {
+                    return;
+                };
+                tracing::debug!(target: "n42::net", %peer, %error, "view cert: no reply");
+                self.emit_event(NetworkEvent::ViewCertResponse {
+                    peer,
+                    view,
+                    outcome: Err(error.to_string()),
+                });
+            }
+            Event::InboundFailure { .. } | Event::ResponseSent { .. } => {}
+        }
+    }
+
     fn handle_gov5_status_event(
         &mut self,
         event: libp2p::request_response::Event<Gov5Status, Gov5Status>,
@@ -5871,6 +6034,41 @@ impl NetworkService {
                 )
                 .increment(1);
                 tracing::info!(target: "n42::net", %peer, reason, penalties = *count, "V14-1 view report reply refused, peer penalized");
+            }
+            NetworkCommand::RequestViewCert { peer, view } => {
+                let request_id = self
+                    .swarm
+                    .behaviour_mut()
+                    .view_cert
+                    .send_request(&peer, ViewCertRequest(view));
+                self.pending_view_cert_requests
+                    .insert(request_id, (peer, view));
+            }
+            NetworkCommand::RespondViewCert {
+                request_id,
+                response,
+            } => {
+                let Some(channel) = self.view_cert_queue.take(request_id) else {
+                    return;
+                };
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .view_cert
+                    .send_response(channel, response);
+                metrics::counter!("n42_view_cert_served_total").increment(1);
+            }
+            NetworkCommand::PenalizeViewCertPeer { peer, reason } => {
+                let count = self.view_cert_penalties.entry(peer).or_default();
+                *count += 1;
+                // The weight of one gossip Reject, as for view reports.
+                metrics::counter!(
+                    "n42_profile1_gossip_validation_total",
+                    "verdict" => "reject",
+                    "topic" => crate::view_cert::VIEW_CERT_PROTOCOL
+                )
+                .increment(1);
+                tracing::info!(target: "n42::net", %peer, reason, penalties = *count, "view cert reply refused, peer penalized");
             }
             NetworkCommand::NoteCommittedBlock { hash } => {
                 if let Some(reader) = &self.gov5_canonical_blocks {
@@ -8022,6 +8220,126 @@ mod view_report_tests {
             service.pending_data_events.back(),
             Some(NetworkEvent::ViewReportRequest { request_id: 3, .. })
         ));
+    }
+
+    /// TC gap R2 over a real libp2p connection: a member is answered at
+    /// most once per second, a stranger never (no reply: the stream closes).
+    #[tokio::test]
+    async fn view_cert_serves_members_only_once_per_second() {
+        use crate::view_cert::{ViewCertBody, ViewCertResponse};
+        let genesis = B256::repeat_byte(0x43);
+        let member_key = libp2p::identity::Keypair::generate_ed25519();
+        let member_peer = member_key.public().to_peer_id();
+        let build = |key: libp2p::identity::Keypair, expected: HashMap<u32, PeerId>| {
+            let mut config = crate::transport::TransportConfig::for_network_size(4);
+            config.profile1_max_block_bytes = Some(64 << 20);
+            let swarm =
+                crate::transport::build_interop_participant_swarm(key, config, 0, genesis).unwrap();
+            let peer = *swarm.local_peer_id();
+            let (service, handle, _consensus_rx, data_rx) =
+                NetworkService::new_profile1_participant(
+                    swarm, expected, false, 1143, genesis, 64 << 20,
+                )
+                .unwrap();
+            (service, handle, data_rx, peer)
+        };
+        let (mut server, server_handle, mut server_rx, server_peer) = build(
+            libp2p::identity::Keypair::generate_ed25519(),
+            HashMap::from([(1, member_peer)]),
+        );
+        let (member, member_handle, mut member_rx, _) = build(member_key, HashMap::new());
+        let (stranger, stranger_handle, mut stranger_rx, _) = build(
+            libp2p::identity::Keypair::generate_ed25519(),
+            HashMap::new(),
+        );
+        server
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    server.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        let tasks = [
+            tokio::spawn(server.run()),
+            tokio::spawn(member.run()),
+            tokio::spawn(stranger.run()),
+        ];
+        member_handle.dial(addr.clone()).unwrap();
+        stranger_handle.dial(addr).unwrap();
+
+        let body = ViewCertBody {
+            kind: 3,
+            changes_hash: B256::ZERO,
+            cert: vec![0x5A; 300],
+        };
+        // The member asks until the connection is up and it is answered.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut tick = tokio::time::interval(Duration::from_millis(1100));
+        let reply = loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    assert!(tokio::time::Instant::now() < deadline, "no view cert exchange");
+                    member_handle.request_view_cert(server_peer, 16).unwrap();
+                }
+                Some(event) = server_rx.recv() => {
+                    if let NetworkEvent::ViewCertRequest { request_id, view, peer } = event {
+                        assert_eq!((peer, view), (member_peer, 16), "only the member is handed up");
+                        server_handle
+                            .respond_view_cert(request_id, ViewCertResponse::Cert(body.clone()))
+                            .unwrap();
+                    }
+                }
+                Some(event) = member_rx.recv() => {
+                    if let NetworkEvent::ViewCertResponse { peer, view: 16, outcome: Ok(reply) } = event {
+                        assert_eq!(peer, server_peer);
+                        break reply;
+                    }
+                }
+            }
+        };
+        assert_eq!(reply, ViewCertResponse::Cert(body));
+
+        // Within the second the member is not answered; a stranger never is.
+        member_handle.request_view_cert(server_peer, 17).unwrap();
+        stranger_handle.request_view_cert(server_peer, 18).unwrap();
+        let mut member_outcome = None;
+        let mut stranger_outcome = None;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while member_outcome.is_none() || stranger_outcome.is_none() {
+                tokio::select! {
+                    Some(event) = server_rx.recv() => {
+                        assert!(
+                            !matches!(event, NetworkEvent::ViewCertRequest { .. }),
+                            "neither request is handed up"
+                        );
+                    }
+                    Some(event) = member_rx.recv() => {
+                        if let NetworkEvent::ViewCertResponse { view: 17, outcome, .. } = event {
+                            member_outcome = Some(outcome);
+                        }
+                    }
+                    Some(event) = stranger_rx.recv() => {
+                        if let NetworkEvent::ViewCertResponse { view: 18, outcome, .. } = event {
+                            stranger_outcome = Some(outcome);
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both hear an outcome");
+        assert!(member_outcome.unwrap().is_err(), "rate limited: no reply");
+        assert!(stranger_outcome.unwrap().is_err(), "a stranger: no reply");
+        for task in tasks {
+            task.abort();
+        }
     }
 
     #[tokio::test]

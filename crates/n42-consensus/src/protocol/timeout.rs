@@ -498,7 +498,7 @@ impl ConsensusEngine {
         }
 
         if nv.view <= view {
-            self.adopt_stale_new_view_qc(&nv);
+            self.adopt_stale_tc_qc(nv.view, &nv.timeout_cert);
             return Ok(());
         }
 
@@ -525,71 +525,106 @@ impl ConsensusEngine {
             });
         }
 
+        self.enter_view_by_received_tc(nv.view, nv.timeout_cert)
+    }
+
+    /// The TC rule `/rpc/view_cert/1` (TC gap, R4): a TC received by direct
+    /// request/response is processed exactly as the TC of a gossiped
+    /// NewView. The checks and the state changes are the ones of
+    /// [`Self::process_new_view`] (the same functions, called with the view
+    /// the TC leads to): AM34, the AM38 adoption when that view is already
+    /// reached, the TC and HighQC verification, then the view advance with
+    /// its lock update and entry record. Only the NewView's leader
+    /// signature is absent, because the certificate is not wrapped in a
+    /// NewView; it signs nothing a gossiped NewView would not make it sign.
+    pub fn process_view_cert_tc(&mut self, tc: TimeoutCertificate) -> ConsensusResult<()> {
+        self.check_signing_profile()?;
+        if !crate::validator::certifiable_view(tc.view) {
+            return Err(am34_invalid_tc(tc.view));
+        }
+        let target = self.view_after_tc(tc.view);
+        if target <= self.round_state.current_view() {
+            self.adopt_stale_tc_qc(target, &tc);
+            return Ok(());
+        }
+        self.enter_view_by_received_tc(target, tc)
+    }
+
+    /// A received TC that leads to `target`, above the current view: the
+    /// TC and HighQC checks, then the advance. Shared by a gossiped NewView
+    /// (after its leader signature) and by `/rpc/view_cert/1`.
+    fn enter_view_by_received_tc(
+        &mut self,
+        target: ViewNumber,
+        tc: TimeoutCertificate,
+    ) -> ConsensusResult<()> {
+        let view = self.round_state.current_view();
         // The NewView must be for the view the TC leads to: TC view + 1, or
         // the next tenure window under rotate-on-timeout (sync standard 10.2).
-        let expected_view = self.view_after_tc(nv.timeout_cert.view);
-        if expected_view != nv.view {
+        let expected_view = self.view_after_tc(tc.view);
+        if expected_view != target {
             return Err(ConsensusError::InvalidTC {
-                view: nv.timeout_cert.view,
+                view: tc.view,
                 reason: format!(
                     "NewView for view {} carries a TC for view {}, which leads to view {}",
-                    nv.view, nv.timeout_cert.view, expected_view
+                    target, tc.view, expected_view
                 ),
             });
         }
         super::quorum::verify_tc_with_profile(
-            &nv.timeout_cert,
-            self.validator_set_for_view(nv.timeout_cert.view),
+            &tc,
+            self.validator_set_for_view(tc.view),
             self.signing_profile,
         )?;
 
         // Verify TC's high_qc signature to prevent injection of forged QCs.
-        self.verify_embedded_qc(&nv.timeout_cert.high_qc)?;
+        self.verify_embedded_qc(&tc.high_qc)?;
         // Outputs first: a full output channel leaves lock, epoch and view
         // as they were.
-        let advance = self.reserve_view_advance(nv.view, false)?;
-        self.note_verified_qc(&nv.timeout_cert.high_qc);
-        self.note_verified_tc(&nv.timeout_cert);
+        let advance = self.reserve_view_advance(target, false)?;
+        self.note_verified_qc(&tc.high_qc);
+        self.note_verified_tc(&tc);
         self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
-            nv.timeout_cert.clone(),
+            tc.clone(),
         )));
 
-        self.round_state.update_locked_qc(&nv.timeout_cert.high_qc);
+        self.round_state.update_locked_qc(&tc.high_qc);
 
-        tracing::info!(target: "n42::cl::timeout", old_view = view, new_view = nv.view, "received NewView, advancing");
+        tracing::info!(target: "n42::cl::timeout", old_view = view, new_view = target, "received NewView, advancing");
 
-        // Buffered-message replay may push the view beyond nv.view; the
+        // Buffered-message replay may push the view beyond the target; the
         // ViewChanged names the view reached.
-        self.finish_view_advance(nv.view, advance);
+        self.finish_view_advance(target, advance);
         Ok(())
     }
 
-    /// AM38 item 1: a NewView for a view this node already reached still
-    /// carries a TC whose high QC may be above the local lock. Verify the TC
-    /// and that QC as for a current NewView and adopt the QC when higher. The
-    /// view does not change, and a NewView that fails verification is ignored
+    /// AM38 item 1: a TC leading to `target`, a view this node already
+    /// reached (a stale NewView, or a late `/rpc/view_cert/1` reply), still
+    /// carries a HighQC that may be above the local lock. Verify the TC and
+    /// that QC as for a current NewView and adopt the QC when higher. The
+    /// view does not change, and a TC that fails verification is ignored
     /// exactly as a stale one was before.
-    fn adopt_stale_new_view_qc(&mut self, nv: &NewView) {
-        let high_qc = &nv.timeout_cert.high_qc;
+    fn adopt_stale_tc_qc(&mut self, target: ViewNumber, tc: &TimeoutCertificate) {
+        let high_qc = &tc.high_qc;
         // Nothing to adopt: skip the BLS work for the common duplicate copy.
         if high_qc.view <= self.round_state.locked_qc().view {
             return;
         }
-        match self.verify_stale_new_view(nv) {
+        match self.verify_stale_tc(target, tc) {
             Ok(()) => {
                 tracing::debug!(target: "n42::cl::timeout",
-                    nv_view = nv.view,
+                    nv_view = target,
                     qc_view = high_qc.view,
                     "adopting the high QC of a stale NewView (AM38)"
                 );
                 let high_qc = high_qc.clone();
                 self.note_verified_qc(&high_qc);
                 self.round_state.update_locked_qc(&high_qc);
-                self.note_verified_tc(&nv.timeout_cert);
+                self.note_verified_tc(tc);
             }
             Err(error) => {
                 tracing::debug!(target: "n42::cl::timeout",
-                    nv_view = nv.view,
+                    nv_view = target,
                     qc_view = high_qc.view,
                     %error,
                     "ignoring stale NewView whose TC or high QC does not verify"
@@ -598,28 +633,28 @@ impl ConsensusEngine {
         }
     }
 
-    /// The TC and high-QC checks of [`Self::process_new_view`], for a NewView
-    /// whose view this node already reached.
-    fn verify_stale_new_view(&self, nv: &NewView) -> ConsensusResult<()> {
-        let high_qc = &nv.timeout_cert.high_qc;
-        let expected_view = self.view_after_tc(nv.timeout_cert.view);
-        if expected_view != nv.view {
+    /// The TC and high-QC checks of [`Self::enter_view_by_received_tc`], for
+    /// a TC leading to `target`, a view this node already reached.
+    fn verify_stale_tc(&self, target: ViewNumber, tc: &TimeoutCertificate) -> ConsensusResult<()> {
+        let high_qc = &tc.high_qc;
+        let expected_view = self.view_after_tc(tc.view);
+        if expected_view != target {
             return Err(ConsensusError::InvalidTC {
-                view: nv.timeout_cert.view,
+                view: tc.view,
                 reason: format!(
                     "NewView for view {} carries a TC for view {}, which leads to view {}",
-                    nv.view, nv.timeout_cert.view, expected_view
+                    target, tc.view, expected_view
                 ),
             });
         }
         let tc_set = self
             .epoch_manager
-            .known_validator_set_for_view(nv.timeout_cert.view)
+            .known_validator_set_for_view(tc.view)
             .ok_or_else(|| ConsensusError::InvalidTC {
-                view: nv.timeout_cert.view,
+                view: tc.view,
                 reason: "validator set of the TC view is not known".to_string(),
             })?;
-        super::quorum::verify_tc_with_profile(&nv.timeout_cert, tc_set, self.signing_profile)?;
+        super::quorum::verify_tc_with_profile(tc, tc_set, self.signing_profile)?;
         self.verify_embedded_qc(high_qc)
     }
 
