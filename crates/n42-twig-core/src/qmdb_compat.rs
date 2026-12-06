@@ -85,6 +85,90 @@ pub fn encode_gov5_account_value(nonce: u64, balance: &[u8; 32], code_hash: &Has
     value
 }
 
+/// A gov5 `StateAccount.MarshalV2` leaf, decoded by
+/// [`decode_gov5_account_value`]. The balance is 32 bytes big-endian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gov5AccountValue {
+    pub nonce: u64,
+    pub balance: [u8; 32],
+    /// `None` when the leaf carries no code hash (empty code).
+    pub code_hash: Option<Hash>,
+}
+
+/// A value that is not the canonical `MarshalV2` encoding.
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+#[error("QMDB account leaf is not a canonical gov5 MarshalV2 encoding")]
+pub struct Gov5AccountDecodeError;
+
+/// Strict inverse of [`encode_gov5_account_value`]: only the exact bytes the
+/// encoder writes decode. Unknown bitmap bits, a present zero nonce, a
+/// non-minimal LEB128 or balance, a zero or empty-code hash marked present,
+/// and trailing bytes are refused. An all-absent leaf (`[0]`) decodes to the
+/// empty account; whether that means "absent" is the caller's choice.
+pub fn decode_gov5_account_value(value: &[u8]) -> Result<Gov5AccountValue, Gov5AccountDecodeError> {
+    let invalid = Gov5AccountDecodeError;
+    let bitmap = *value.first().ok_or(invalid)?;
+    if bitmap & !0x0b != 0 {
+        return Err(invalid);
+    }
+    let mut at = 1;
+    let mut nonce = 0u64;
+    if bitmap & 1 != 0 {
+        for index in 0..10 {
+            let byte = *value.get(at).ok_or(invalid)?;
+            at += 1;
+            if index == 9 && byte > 1 {
+                return Err(invalid);
+            }
+            nonce |= u64::from(byte & 0x7f) << (index * 7);
+            if byte & 0x80 == 0 {
+                // A present zero nonce or a zero final group is nonminimal.
+                if byte == 0 {
+                    return Err(invalid);
+                }
+                break;
+            }
+        }
+    }
+    let mut balance = [0u8; 32];
+    if bitmap & 2 != 0 {
+        let len = usize::from(*value.get(at).ok_or(invalid)?);
+        at += 1;
+        if len == 0 || len > 32 {
+            return Err(invalid);
+        }
+        let bytes = value.get(at..at + len).ok_or(invalid)?;
+        if bytes[0] == 0 {
+            return Err(invalid);
+        }
+        balance[32 - len..].copy_from_slice(bytes);
+        at += len;
+    }
+    let code_hash = if bitmap & 8 != 0 {
+        let hash: Hash = value
+            .get(at..at + 32)
+            .ok_or(invalid)?
+            .try_into()
+            .expect("32-byte slice");
+        if hash == NULL_HASH || hash == GOV5_EMPTY_CODE_HASH {
+            return Err(invalid);
+        }
+        at += 32;
+        Some(hash)
+    } else {
+        None
+    };
+    // Canonical fields were checked in place, without re-encoding.
+    if at != value.len() {
+        return Err(invalid);
+    }
+    Ok(Gov5AccountValue {
+        nonce,
+        balance,
+        code_hash,
+    })
+}
+
 /// One deterministic QMDB mutation. `None` deactivates the current live slot for `key`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct QmdbOperation {
@@ -1697,6 +1781,58 @@ impl QmdbCompatTree {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gov5_account_value_decode_is_the_strict_inverse_of_encode() {
+        let mut big = [0u8; 32];
+        big[31] = 1;
+        for nonce in [0, 1, 127, 128, u64::MAX] {
+            for balance in [[0u8; 32], big, [0xff; 32]] {
+                for code in [None, Some([0xab; 32])] {
+                    let encoded =
+                        encode_gov5_account_value(nonce, &balance, &code.unwrap_or(NULL_HASH));
+                    assert_eq!(
+                        decode_gov5_account_value(&encoded),
+                        Ok(Gov5AccountValue {
+                            nonce,
+                            balance,
+                            code_hash: code
+                        })
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            decode_gov5_account_value(&[0]),
+            Ok(Gov5AccountValue {
+                nonce: 0,
+                balance: [0; 32],
+                code_hash: None
+            })
+        );
+        for value in [
+            vec![],
+            vec![0, 1],
+            vec![4],
+            vec![1, 0],
+            vec![1, 0x81, 0],
+            vec![2, 0],
+            vec![2, 1, 0],
+            vec![2, 2, 0, 1],
+            vec![2, 33],
+            vec![8],
+            [vec![8], vec![0; 32]].concat(),
+            [vec![8], GOV5_EMPTY_CODE_HASH.to_vec()].concat(),
+            [vec![1], vec![0xff; 10], vec![1]].concat(),
+            [vec![1], vec![0xff; 9], vec![2]].concat(),
+        ] {
+            assert_eq!(
+                decode_gov5_account_value(&value),
+                Err(Gov5AccountDecodeError),
+                "{value:?}"
+            );
+        }
+    }
+
     use super::*;
 
     #[derive(serde::Deserialize)]

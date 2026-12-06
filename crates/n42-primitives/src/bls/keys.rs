@@ -255,6 +255,20 @@ mod public_key_serde_tests {
     }
 }
 
+/// Why bytes are not a valid signature point
+/// ([`BlsSignature::from_bytes_validated`]).
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum SignatureFormatError {
+    #[error("signature is {0} bytes, expected 96")]
+    Length(usize),
+    #[error("signature is not a canonical compressed G2 point: {0:?}")]
+    Encoding(BLST_ERROR),
+    #[error("signature is the G2 identity")]
+    Identity,
+    #[error("signature is not in the G2 prime-order subgroup")]
+    NotInSubgroup,
+}
+
 #[derive(Clone)]
 pub struct BlsSignature(pub(crate) Signature);
 
@@ -262,6 +276,28 @@ impl BlsSignature {
     pub fn from_bytes(bytes: &[u8; 96]) -> Result<Self, BlsError> {
         let sig = Signature::from_bytes(bytes).map_err(|_| BlsError::InvalidSignature)?;
         Ok(Self(sig))
+    }
+
+    /// Decodes an untrusted 96-byte compressed G2 signature and validates it
+    /// as a point: exactly 96 bytes, a canonical compressed encoding that
+    /// decompresses onto the curve, not the identity, and in the prime-order
+    /// subgroup. Each refusal is a [`SignatureFormatError`], so a caller can
+    /// tell a malformed signature from one that fails verification.
+    ///
+    /// [`Self::from_bytes`] only decompresses; the aggregate verifiers still
+    /// group-check, so this constructor changes no verification outcome, only
+    /// which error a malformed signature gets.
+    pub fn from_bytes_validated(bytes: &[u8]) -> Result<Self, SignatureFormatError> {
+        let bytes: &[u8; 96] = bytes
+            .try_into()
+            .map_err(|_| SignatureFormatError::Length(bytes.len()))?;
+        let sig = Signature::from_bytes(bytes).map_err(SignatureFormatError::Encoding)?;
+        match sig.validate(true) {
+            Ok(()) => Ok(Self(sig)),
+            Err(BLST_ERROR::BLST_PK_IS_INFINITY) => Err(SignatureFormatError::Identity),
+            Err(BLST_ERROR::BLST_POINT_NOT_IN_GROUP) => Err(SignatureFormatError::NotInSubgroup),
+            Err(other) => Err(SignatureFormatError::Encoding(other)),
+        }
     }
 
     pub fn to_bytes(&self) -> [u8; 96] {
@@ -454,6 +490,60 @@ mod tests {
         assert!(BlsPublicKey::from_bytes(&[0xFF; 48]).is_err());
         assert!(BlsSignature::from_bytes(&[0xFF; 96]).is_err());
         assert!(BlsSecretKey::from_bytes(&[0xFF; 32]).is_err());
+    }
+
+    #[test]
+    fn validated_signature_refuses_length_identity_and_subgroup() {
+        let good = test_key(7).sign_h2_v4(b"m").to_bytes();
+        assert_eq!(BlsSignature::from_bytes_validated(&good).unwrap().to_bytes(), good);
+
+        assert_eq!(
+            BlsSignature::from_bytes_validated(&good[..95]).err(),
+            Some(SignatureFormatError::Length(95))
+        );
+        let mut long = good.to_vec();
+        long.push(0);
+        assert_eq!(
+            BlsSignature::from_bytes_validated(&long).err(),
+            Some(SignatureFormatError::Length(97))
+        );
+
+        // The compressed identity decompresses but is refused.
+        let mut identity = [0u8; 96];
+        identity[0] = 0xc0;
+        assert!(BlsSignature::from_bytes(&identity).is_ok());
+        assert_eq!(
+            BlsSignature::from_bytes_validated(&identity).err(),
+            Some(SignatureFormatError::Identity)
+        );
+
+        // No compression flag, or an x that is not on the curve.
+        assert!(matches!(
+            BlsSignature::from_bytes_validated(&[0u8; 96]),
+            Err(SignatureFormatError::Encoding(_))
+        ));
+        assert!(matches!(
+            BlsSignature::from_bytes_validated(&[0xff; 96]),
+            Err(SignatureFormatError::Encoding(_))
+        ));
+
+        // A point on the curve outside the subgroup: try x = 0..; the first
+        // x that decompresses is (with overwhelming probability) not in G2.
+        let mut found = false;
+        for x in 0u8..=255 {
+            let mut bytes = [0u8; 96];
+            bytes[0] = 0x80;
+            bytes[95] = x;
+            if BlsSignature::from_bytes(&bytes).is_ok() {
+                assert_eq!(
+                    BlsSignature::from_bytes_validated(&bytes).err(),
+                    Some(SignatureFormatError::NotInSubgroup)
+                );
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no curve point found for the subgroup case");
     }
 
     #[test]

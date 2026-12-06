@@ -70,12 +70,11 @@ pub const RANGE_V2_CLIENT_BUDGET: usize = RANGE_V2_DEFAULT_BYTES as usize;
 const DEFAULT_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 /// The longest `retry_after_ms` honoured; a larger one is clamped.
 const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
-/// One header (HEADERS_ONLY, commit_qc) is at most 64 KiB (§6.1).
-pub const MAX_SYNC_HEADER_BYTES: usize = 64 << 10;
-/// A QC wire is at most 2048 bytes (§6.1).
-pub const MAX_QC_WIRE_BYTES: usize = 2048;
-/// At most 256 headers in one commit_qc reply (§5.2).
-pub const MAX_COMMIT_QC_HEADERS: usize = 256;
+/// The `commit_qc/1` payload codec and its bounds live in `n42-chainspec` so a
+/// light client can decode it without this crate; the paths here are unchanged.
+pub use n42_chainspec::profile1::commit_qc::{
+    CommitQcPayload, MAX_COMMIT_QC_HEADERS, MAX_QC_WIRE_BYTES, MAX_SYNC_HEADER_BYTES,
+};
 /// Fixed request size of `commit_qc/1`.
 pub const COMMIT_QC_REQUEST_LEN: usize = 40;
 /// The largest commit_qc SUCCESS payload a decoder accepts.
@@ -855,86 +854,6 @@ impl CommitQcRequest {
     /// The `(0, 0)` "your highest" form.
     pub fn is_highest(&self) -> bool {
         self.number == 0 && self.hash == B256::ZERO
-    }
-}
-
-/// `qc_len u32 || QC wire || header_count u16 || header_count x (u32 len || RLP header)`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CommitQcPayload {
-    pub qc_wire: Vec<u8>,
-    /// From the QC's block downwards.
-    pub headers: Vec<Vec<u8>>,
-}
-
-impl CommitQcPayload {
-    pub fn encode(&self) -> io::Result<Vec<u8>> {
-        if self.qc_wire.len() > MAX_QC_WIRE_BYTES
-            || self.headers.len() > MAX_COMMIT_QC_HEADERS
-            || self
-                .headers
-                .iter()
-                .any(|header| header.len() > MAX_SYNC_HEADER_BYTES)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "commit_qc payload exceeds its bounds",
-            ));
-        }
-        let mut out = Vec::with_capacity(
-            6 + self.qc_wire.len() + self.headers.iter().map(|h| 4 + h.len()).sum::<usize>(),
-        );
-        out.extend_from_slice(&(self.qc_wire.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.qc_wire);
-        out.extend_from_slice(&(self.headers.len() as u16).to_le_bytes());
-        for header in &self.headers {
-            out.extend_from_slice(&(header.len() as u32).to_le_bytes());
-            out.extend_from_slice(header);
-        }
-        Ok(out)
-    }
-
-    pub fn decode(encoded: &[u8]) -> io::Result<Self> {
-        Self::decode_bounded(encoded, MAX_COMMIT_QC_HEADERS)
-    }
-
-    /// [`Self::decode`] with another bound on the header count. A CP1
-    /// bundle (n42-rs `docs/CP1_CHECKPOINT_START.md` section 2) carries the
-    /// same payload from the QC's block down to `max(P-255, 1)`, so a QC on
-    /// `P+k` comes with up to `k+256` headers; the network limit stays
-    /// [`MAX_COMMIT_QC_HEADERS`].
-    pub fn decode_bounded(encoded: &[u8], max_headers: usize) -> io::Result<Self> {
-        let mut cursor = encoded;
-        let mut take = |len: usize| -> io::Result<&[u8]> {
-            if cursor.len() < len {
-                return Err(invalid_data("commit_qc payload is truncated"));
-            }
-            let (head, rest) = cursor.split_at(len);
-            cursor = rest;
-            Ok(head)
-        };
-        let qc_len = u32::from_le_bytes(take(4)?.try_into().expect("four bytes")) as usize;
-        if qc_len > MAX_QC_WIRE_BYTES {
-            return Err(invalid_data("commit_qc QC exceeds 2048 bytes"));
-        }
-        let qc_wire = take(qc_len)?.to_vec();
-        let count = u16::from_le_bytes(take(2)?.try_into().expect("two bytes")) as usize;
-        if count > max_headers {
-            return Err(invalid_data(format!(
-                "commit_qc carries {count} headers, more than {max_headers}"
-            )));
-        }
-        let mut headers = Vec::with_capacity(count);
-        for _ in 0..count {
-            let len = u32::from_le_bytes(take(4)?.try_into().expect("four bytes")) as usize;
-            if len > MAX_SYNC_HEADER_BYTES {
-                return Err(invalid_data("commit_qc header exceeds 64 KiB"));
-            }
-            headers.push(take(len)?.to_vec());
-        }
-        if !cursor.is_empty() {
-            return Err(invalid_data("commit_qc payload has trailing bytes"));
-        }
-        Ok(Self { qc_wire, headers })
     }
 }
 
