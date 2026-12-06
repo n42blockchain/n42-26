@@ -40,6 +40,29 @@
 //!         ctx = n42_verifier_init(chainId)
 //!     }
 //!
+//!     /// Persistent key + durable signed-height record (recommended).
+//!     /// `secretKey` (32 bytes) comes from the Keychain, created once with
+//!     /// `n42_generate_secret_key`; `recordDir` is an app-private directory
+//!     /// excluded from backup (e.g. Application Support with
+//!     /// `isExcludedFromBackup`).
+//!     init?(chainId: UInt64, genesisHash: [UInt8], secretKey: [UInt8], recordDir: String) {
+//!         ctx = recordDir.withCString { dir in
+//!             n42_verifier_init_with_key(chainId, genesisHash, secretKey, dir)
+//!         }
+//!         if ctx == nil { return nil }
+//!     }
+//!
+//!     /// Restored key only: set signed_floor once (highest known final height).
+//!     func setSignedFloor(_ floor: UInt64) -> Int32 {
+//!         return n42_set_signed_floor(ctx, floor)
+//!     }
+//!
+//!     func signedRecordInfo() -> String? {
+//!         var buf = [CChar](repeating: 0, count: 2048)
+//!         let len = n42_signed_record_info(ctx, &buf, buf.count)
+//!         return len > 0 ? String(cString: buf) : nil
+//!     }
+//!
 //!     deinit {
 //!         n42_verifier_free(ctx)
 //!     }
@@ -96,9 +119,20 @@
 //! | `-3` | Output buffer too small |
 //! | `-4` | Invalid cert hash length (expected 0 or 32 bytes) |
 //! | `-5` | QUIC connection failed |
+//! | `-6` | Signed-height record state (floor already set / not a restored key) |
+//! | `-7` | Signed-height record I/O failed |
 //! | `1`  | Packet decode failed |
 //! | `2`  | Block verification failed |
 //! | `3`  | Receipt serialization failed |
+//! | `4`  | Signed-height record refused the (height, hash); nothing signed |
+//! | `5`  | Signed-height record write failed; nothing signed |
+//!
+//! ## Signed-height record
+//!
+//! See the SDK doc `crates/n42-mobile-ffi/README.md` and `n42_verifier_init_with_key`
+//! in the header: a receipt for (height, hash) is signed only after the record is
+//! durable; a restored key (record missing, unreadable or corrupt) signs nothing until
+//! its `signed_floor` is set once, and then only above it.
 //!
 //! ## Memory Management
 //!
@@ -136,6 +170,11 @@ mod tests {
         assert!(N42_C_HEADER.contains("n42_get_stats"));
         assert!(N42_C_HEADER.contains("n42_disconnect"));
         assert!(N42_C_HEADER.contains("n42_verifier_free"));
+        assert!(N42_C_HEADER.contains("n42_verifier_init_with_key"));
+        assert!(N42_C_HEADER.contains("n42_generate_secret_key"));
+        assert!(N42_C_HEADER.contains("n42_set_signed_floor"));
+        assert!(N42_C_HEADER.contains("n42_signed_record_info"));
+        assert!(N42_C_HEADER.contains("N42_VERIFY_RECORD_REFUSED"));
     }
 
     #[test]
