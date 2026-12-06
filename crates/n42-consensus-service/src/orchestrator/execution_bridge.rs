@@ -1775,6 +1775,7 @@ impl ConsensusService {
         }
 
         let fcu_state = self.fcu_state(broadcast.block_hash, broadcast.block_hash);
+        self.publish_ahead_of_forkchoice(broadcast.block_hash, broadcast.view);
         match engine_handle
             .fork_choice_updated_for(ExecutionPath::HISTORICAL_SEQUENTIAL, fcu_state)
             .await
@@ -1986,6 +1987,7 @@ impl ConsensusService {
                     }
                     info!(target: "n42::cl::exec_bridge", %retry_hash, "syncing block retry succeeded");
                     let fcu = self.fcu_state(retry_hash, retry_hash);
+                    self.publish_ahead_of_forkchoice(retry_hash, retry_broadcast.view);
                     match engine_handle
                         .fork_choice_updated_for(ExecutionPath::HISTORICAL_SEQUENTIAL, fcu)
                         .await

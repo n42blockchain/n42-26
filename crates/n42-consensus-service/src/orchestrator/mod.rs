@@ -2556,6 +2556,7 @@ impl ConsensusService {
         }
 
         let forkchoice = self.fcu_state(block_hash, block_hash);
+        self.publish_ahead_of_forkchoice(block_hash, view);
         let started = Instant::now();
         let result = el
             .fork_choice_updated_for(ExecutionPath::HISTORICAL_SEQUENTIAL, forkchoice)
@@ -4570,6 +4571,23 @@ impl ConsensusService {
         handle.publish(crate::committed_head::CommittedHead { hash, view });
     }
 
+    /// E14 order: publishes the committed block `hash` (at `view`) to
+    /// JSON-RPC's `latest` before the forkchoice update that makes it the
+    /// head and moves `safe`/`finalized` to its ancestors. The resolver
+    /// advances `latest` only once reth holds `hash` as canonical, which
+    /// reth does before it moves the tags (`apply_chain_update`), so `safe`
+    /// never reaches `latest` in between. Only after start-up has decided
+    /// (journal replay keeps its own order), and never below the validated
+    /// head.
+    pub(super) fn publish_ahead_of_forkchoice(&self, hash: B256, view: u64) {
+        publish_ahead_of_forkchoice(
+            self.committed_head.as_ref(),
+            hash,
+            view,
+            self.execution_validated_head_view,
+        );
+    }
+
     /// Publishes `head_block_hash`, the head whose commit was finalized.
     pub(super) fn publish_committed_head(&self) {
         if let Some(handle) = &self.committed_head
@@ -6575,6 +6593,23 @@ impl ConsensusService {
     }
 }
 
+/// [`ConsensusOrchestrator::publish_ahead_of_forkchoice`] for a task that
+/// holds only the handle.
+pub(super) fn publish_ahead_of_forkchoice(
+    handle: Option<&crate::committed_head::CommittedHeadHandle>,
+    hash: B256,
+    view: u64,
+    validated_view: u64,
+) {
+    if let Some(handle) = handle
+        && handle.is_decided()
+        && hash != B256::ZERO
+        && view >= validated_view
+    {
+        handle.publish(crate::committed_head::CommittedHead { hash, view });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6720,6 +6755,10 @@ mod tests {
         new_payload_hashes: Arc<Mutex<Vec<B256>>>,
         /// new_payload and build requests in call order.
         calls: Arc<Mutex<Vec<(&'static str, B256)>>>,
+        /// JSON-RPC's committed head, read as each attribute-less
+        /// forkchoiceUpdated arrives (E14 order).
+        rpc_head: Arc<Mutex<Option<crate::committed_head::CommittedHeadHandle>>>,
+        rpc_heads_at_fcu: Arc<Mutex<Vec<Option<B256>>>>,
     }
 
     impl MockExecutionLayer {
@@ -6734,6 +6773,8 @@ mod tests {
                 fcu_states: Arc::new(Mutex::new(Vec::new())),
                 new_payload_hashes: Arc::new(Mutex::new(Vec::new())),
                 calls: Arc::new(Mutex::new(Vec::new())),
+                rpc_head: Arc::new(Mutex::new(None)),
+                rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -6756,6 +6797,8 @@ mod tests {
                 fcu_states: Arc::new(Mutex::new(Vec::new())),
                 new_payload_hashes: Arc::new(Mutex::new(Vec::new())),
                 calls: Arc::new(Mutex::new(Vec::new())),
+                rpc_head: Arc::new(Mutex::new(None)),
+                rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -6778,6 +6821,8 @@ mod tests {
                 fcu_states: Arc::new(Mutex::new(Vec::new())),
                 new_payload_hashes: Arc::new(Mutex::new(Vec::new())),
                 calls: Arc::new(Mutex::new(Vec::new())),
+                rpc_head: Arc::new(Mutex::new(None)),
+                rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -6866,6 +6911,18 @@ mod tests {
                 .lock()
                 .expect("mock execution-layer lock")
                 .push((state.head_block_hash, state.safe_block_hash, state.finalized_block_hash));
+            if let Some(handle) = self
+                .rpc_head
+                .lock()
+                .expect("mock execution-layer lock")
+                .as_ref()
+            {
+                let published = handle.current().map(|head| head.hash);
+                self.rpc_heads_at_fcu
+                    .lock()
+                    .expect("mock execution-layer lock")
+                    .push(published);
+            }
             let mut statuses = self.fcu_statuses.lock().expect("mock execution-layer lock");
             let status = if statuses.len() > 1 {
                 statuses.pop_front().expect("non-empty FCU status queue")
@@ -8158,6 +8215,81 @@ mod tests {
             }),
             "B's finalized commit advances JSON-RPC latest"
         );
+    }
+
+    /// E14 order: the committed head is published to JSON-RPC's `latest`
+    /// before the forkchoice update that moves `safe`/`finalized` to its
+    /// parent, on the finalize path (sync and async) and the background
+    /// import path.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_latest_is_published_before_the_forkchoice_moves_safe() {
+        use crate::committed_head::CommittedHeadHandle;
+        let parent = B256::repeat_byte(0x70);
+        for path in ["finalize", "async finalize", "background import"] {
+            let block = B256::repeat_byte(0xA1);
+            let (engine, output_rx) = make_test_engine_locked_on(block);
+            let (network, _cmd_rx, _prx) = make_test_network();
+            let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+            let mock_el = Arc::new(MockExecutionLayer::new(
+                PayloadStatusEnum::Valid,
+                PayloadStatusEnum::Valid,
+            ));
+            let mut orch =
+                ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+            orch.el = Some(mock_el.clone());
+            orch.async_finalize_fcu = path == "async finalize";
+            orch.head_block_hash = parent;
+            let handle = CommittedHeadHandle::default();
+            *mock_el.rpc_head.lock().unwrap() = Some(handle.clone());
+            let mut orch = orch.with_committed_head(handle.clone());
+            orch.publish_startup_committed_head();
+            assert_eq!(handle.current().map(|head| head.hash), Some(parent));
+
+            if path == "background import" {
+                orch.pending_block_data
+                    .insert(block, test_block_data(parent, block, 1).into());
+                orch.handle_block_committed(1, block, test_commit_qc(1, block), None)
+                    .await;
+                orch.handle_commit_execution_timeout(1, block);
+                let (hash, view, outcome, block_ts) =
+                    tokio::time::timeout(Duration::from_secs(2), orch.import_done_rx.recv())
+                        .await
+                        .expect("background import should finish")
+                        .expect("background import channel should remain open");
+                orch.handle_import_done(hash, view, outcome, block_ts).await;
+            } else {
+                orch.finalize_committed_block(1, block, test_commit_qc(1, block))
+                    .await;
+                if orch.async_finalize_fcu {
+                    tokio::time::timeout(Duration::from_secs(2), orch.finalize_done_rx.recv())
+                        .await
+                        .expect("async finalize should finish")
+                        .expect("finalize channel should remain open");
+                }
+            }
+            assert_eq!(mock_el.fcu_heads(), vec![block], "{path}");
+            assert_eq!(
+                *mock_el.rpc_heads_at_fcu.lock().unwrap(),
+                vec![Some(block)],
+                "{path}: latest names the block before reth moves safe to its parent"
+            );
+        }
+    }
+
+    /// Start-up keeps its own order: an update before the decision publishes
+    /// nothing, and a stale completion never moves the published head back.
+    #[test]
+    fn publishing_ahead_of_a_forkchoice_waits_for_the_startup_decision() {
+        use crate::committed_head::{CommittedHead, CommittedHeadHandle};
+        let handle = CommittedHeadHandle::default();
+        let block = B256::repeat_byte(0xA1);
+        publish_ahead_of_forkchoice(Some(&handle), block, 5, 0);
+        assert!(!handle.is_decided());
+        handle.pass_through();
+        publish_ahead_of_forkchoice(Some(&handle), block, 5, 0);
+        assert_eq!(handle.current(), Some(CommittedHead { hash: block, view: 5 }));
+        publish_ahead_of_forkchoice(Some(&handle), B256::repeat_byte(0x01), 4, 5);
+        assert_eq!(handle.current().map(|head| head.hash), Some(block));
     }
 
     /// RPC `latest` after a restart (cold start): reth's persisted head is

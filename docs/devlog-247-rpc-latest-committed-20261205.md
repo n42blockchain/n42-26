@@ -318,3 +318,61 @@ could answer `latest` = B.
   - `cp1_rpc::tests::hashes_below_the_first_body_are_gated_by_their_numbers`;
   - `init_snapshot` `cp1_init_writes_a_datadir_the_node_starts_from` now also fills
     `SnapshotHashes` from the datadir it wrote.
+
+### Second fix in the same PR: `safe` reached `latest` for about 1 ms
+
+- **Finding:** in mxv1 m3's 100 ms tag sampler on 88eeb12, the sample at 05:47:01.038Z read
+  latest = safe = finalized = 44. From the log:
+  - .036981: "block committed" (height 45);
+  - .038487: "RPC latest held at the committed head … latest=44 execution_head=45";
+  - .038531: reth "Canonical chain committed number=45".
+
+  The orchestrator published the committed head to the watch only after the finalize FCU
+  returned (`advance_execution_validated_head`). But that FCU had already made 45 canonical
+  and moved safe and finalized to 44. In between, safe was not ≤ latest − 1, which breaks
+  E14.
+- **Ruling (n42-b2):** publish before the FCU, and also keep a clamp as a second guard.
+- **Order fix (`n42-consensus-service`):**
+  - `publish_ahead_of_forkchoice(hash, view)` runs right before every forkchoice update
+    that moves the tags to a committed block's ancestors:
+    - finalize, sync and async (`consensus_loop` `finalize_committed_block`), and its
+      eager-import retry;
+    - background committed import (`background_import`, which gets the handle);
+    - import FCU and its retry (`execution_bridge`);
+    - H2-v4 catch-up (`mod.rs`) and range import.
+  - It publishes only after start-up has decided, so the journal replay keeps #127's order.
+    It never publishes below the validated head's view.
+  - `advance_execution_validated_head` still publishes afterwards. That publish has the same
+    hash, so it is a no-op for the resolver.
+- **Why this holds by construction:**
+  - The resolver (`CommittedTip::resolve_latest`) now moves `latest` to a published hash only
+    once reth holds that hash as canonical (`hash_of(number_of(hash)) == hash`). Before
+    then, `latest` stays at the previous number, so a published-but-not-canonical head never
+    names a block that reth's by-number reads cannot serve.
+  - Within one FCU, reth makes the head canonical first (`apply_chain_update` →
+    `on_canonical_chain_update`) and moves safe and finalized afterwards
+    (`ensure_consistent_forkchoice_state`).
+- **Clamp (`n42-node` `committed_rpc`):**
+  - While `latest` is held at the committed head N, `safe` and `finalized` block parameters
+    are rewritten to `min(reth's tag, N − 1)`. At N = 0 all three are 0.
+  - This covers a block parameter as a string or EIP-1898 object, call-bundle state contexts,
+    and `eth_getLogs` / `trace_filter` bounds.
+  - It also covers the remaining window in which one request reads `latest` just before
+    the FCU lands and the next reads `safe` just after.
+  - reth's tags are read only when a request names one of them. Counter:
+    `n42_rpc_tag_capped_total{tag}`.
+  - Side effect at a CP1 start: the init writes safe = finalized = P while latest = P, so
+    the tags now answer P − 1, which is the E14 value.
+- **Tests:**
+  - `n42-consensus-service`:
+    - `orchestrator::tests::rpc_latest_is_published_before_the_forkchoice_moves_safe`: the
+      mock EL reads the watch as each FCU arrives, on the sync finalize, async finalize and
+      background-import paths. Removing the finalize publish or the background-import
+      publish fails it.
+    - `publishing_ahead_of_a_forkchoice_waits_for_the_startup_decision`.
+  - `n42-node` `committed_rpc::tests`:
+    - `an_out_of_order_forkchoice_never_lifts_safe_to_latest` (forced: reth's tags at N while
+      the committed head is N; this includes a batch reading 10/9/9);
+    - `at_genesis_every_tag_is_block_zero`;
+    - `a_head_published_ahead_of_its_forkchoice_waits_for_reth`;
+    - `safe_and_finalized_are_answered_at_most_one_below_latest`.

@@ -779,6 +779,7 @@ impl ConsensusService {
         if let Some(head) = last_fcu {
             let hash = blocks[head].hash;
             let forkchoice = self.fcu_state(hash, hash);
+            self.publish_ahead_of_forkchoice(hash, blocks[head].view);
             let started = Instant::now();
             let result = match self.el.clone() {
                 Some(el) => {

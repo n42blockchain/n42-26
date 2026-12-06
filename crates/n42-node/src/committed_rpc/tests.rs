@@ -20,6 +20,8 @@ fn h(number: u64) -> B256 {
 #[derive(Debug, Default)]
 struct MockChain {
     best: AtomicU64,
+    /// reth's `(safe, finalized)`, once a forkchoice update set them.
+    tags: std::sync::Mutex<Option<(u64, u64)>>,
 }
 
 impl MockChain {
@@ -48,6 +50,14 @@ impl ChainLookup for MockChain {
 
     fn best_number(&self) -> Option<u64> {
         Some(self.best())
+    }
+
+    fn safe_number(&self) -> Option<u64> {
+        self.tags.lock().unwrap().map(|(safe, _)| safe)
+    }
+
+    fn finalized_number(&self) -> Option<u64> {
+        self.tags.lock().unwrap().map(|(_, finalized)| finalized)
     }
 }
 
@@ -978,4 +988,131 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
         &post(&url, call(1, "eth_getBlockByNumber", json!(["0xa", false]))).await,
         "P stays below the first body",
     );
+}
+
+#[test]
+fn safe_and_finalized_are_answered_at_most_one_below_latest() {
+    let tags = Tags {
+        latest: 10,
+        safe: Some(9),
+        finalized: Some(9),
+    };
+    let at = |method: &str, params: Value| {
+        let raw = serde_json::value::to_raw_value(&params).unwrap();
+        resolve_at(method, Some(&raw), &tags)
+    };
+    assert_eq!(
+        at("eth_getBlockByNumber", json!(["safe", false])),
+        Resolution::Rewrite(json!(["0x9", false]))
+    );
+    let who = "0x0000000000000000000000000000000000000001";
+    assert_eq!(
+        at("eth_getBalance", json!([who, {"blockNumber": "finalized"}])),
+        Resolution::Rewrite(json!([who, {"blockNumber": "0x9"}]))
+    );
+    assert_eq!(
+        at("eth_callMany", json!([[], {"blockNumber": "safe"}])),
+        Resolution::Rewrite(json!([[], {"blockNumber": "0x9"}]))
+    );
+    assert_eq!(
+        at("eth_getLogs", json!([{"fromBlock": "finalized", "toBlock": "safe"}])),
+        Resolution::Rewrite(json!([{"fromBlock": "0x9", "toBlock": "0x9"}]))
+    );
+    // `pending` and an unknown tag stay reth's.
+    assert_eq!(at("eth_getBlockByNumber", json!(["pending", false])), Resolution::Pass);
+    let unknown = Tags::at(10);
+    let raw = serde_json::value::to_raw_value(&json!(["safe", false])).unwrap();
+    assert_eq!(
+        resolve_at("eth_getBlockByNumber", Some(&raw), &unknown),
+        Resolution::Pass
+    );
+}
+
+/// The clamp on its own: reth applies the forkchoice update that makes
+/// N + 1 its head and moves safe and finalized to N before the committed
+/// head N + 1 reaches the resolver (mxv1 m3, 05:47:01.038Z: 44/44/44).
+/// `safe` and `finalized` still answer N - 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_out_of_order_forkchoice_never_lifts_safe_to_latest() {
+    let d1 = D1::new();
+    *d1.chain.tags.lock().unwrap() = Some((10, 10));
+    let (url, _server) = d1.server().await;
+    let number = |block: Value| block["number"].clone();
+    assert_eq!(result(&url, "eth_blockNumber", json!([])).await, json!("0xa"));
+    assert_eq!(
+        number(result(&url, "eth_getBlockByNumber", json!(["safe", false])).await),
+        json!("0x9")
+    );
+    assert_eq!(
+        number(result(&url, "eth_getHeaderByNumber", json!(["finalized"])).await),
+        json!("0x9")
+    );
+    let who = "0x0000000000000000000000000000000000000001";
+    assert_eq!(
+        result(&url, "eth_getBalance", json!([who, "safe"])).await,
+        json!("0x9")
+    );
+    // A batch reads one latest and tags below it.
+    let batch = post(
+        &url,
+        json!([
+            call(1, "eth_getBlockByNumber", json!(["latest", false])),
+            call(2, "eth_getBlockByNumber", json!(["safe", false])),
+            call(3, "eth_getBlockByNumber", json!(["finalized", false])),
+        ]),
+    )
+    .await;
+    let mut numbers: Vec<(u64, Value)> = batch
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|answer| (answer["id"].as_u64().unwrap(), answer["result"]["number"].clone()))
+        .collect();
+    numbers.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        numbers,
+        vec![(1, json!("0xa")), (2, json!("0x9")), (3, json!("0x9"))]
+    );
+
+    // N + 1 reaches the resolver: reth's tags (N) are below it and pass.
+    d1.commit(11);
+    assert_eq!(
+        number(result(&url, "eth_getBlockByNumber", json!(["safe", false])).await),
+        json!("0xa")
+    );
+}
+
+/// At genesis latest, safe and finalized are all block 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_genesis_every_tag_is_block_zero() {
+    let chain = Arc::new(MockChain::default());
+    *chain.tags.lock().unwrap() = Some((0, 0));
+    let head = CommittedHeadHandle::default();
+    let tip = CommittedTip::new(Some(head.clone()));
+    tip.set_chain(chain.clone());
+    let d1 = D1 { chain, head, tip };
+    d1.commit(0);
+    let (url, _server) = d1.server().await;
+    for tag in ["latest", "safe", "finalized"] {
+        assert_eq!(
+            result(&url, "eth_getBlockByNumber", json!([tag, false])).await["number"],
+            json!("0x0"),
+            "{tag}"
+        );
+    }
+}
+
+/// The resolver moves `latest` to a published head only once reth holds it
+/// as canonical: the head is published ahead of its forkchoice update.
+#[test]
+fn a_head_published_ahead_of_its_forkchoice_waits_for_reth() {
+    let d1 = D1::new();
+    d1.el_head(10);
+    d1.commit(10);
+    assert_eq!(d1.tip.latest(), Some(10));
+    // Published, not yet canonical on reth.
+    d1.commit(11);
+    assert_eq!(d1.tip.latest(), Some(10));
+    d1.el_head(11);
+    assert_eq!(d1.tip.latest(), Some(11));
 }

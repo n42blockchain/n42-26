@@ -76,6 +76,14 @@ pub trait ChainLookup: Send + Sync + 'static {
     fn hash_of(&self, number: u64) -> Option<B256>;
     /// The execution layer's canonical head number.
     fn best_number(&self) -> Option<u64>;
+    /// The execution layer's `safe` block number.
+    fn safe_number(&self) -> Option<u64> {
+        None
+    }
+    /// The execution layer's `finalized` block number.
+    fn finalized_number(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// [`ChainLookup`] over a reth provider.
@@ -84,7 +92,12 @@ pub struct ProviderChain<P>(pub P);
 
 impl<P> ChainLookup for ProviderChain<P>
 where
-    P: reth_storage_api::BlockNumReader + reth_storage_api::BlockHashReader + Send + Sync + 'static,
+    P: reth_storage_api::BlockNumReader
+        + reth_storage_api::BlockHashReader
+        + reth_storage_api::BlockIdReader
+        + Send
+        + Sync
+        + 'static,
 {
     fn number_of(&self, hash: B256) -> Option<u64> {
         self.0.block_number(hash).ok().flatten()
@@ -96,6 +109,14 @@ where
 
     fn best_number(&self) -> Option<u64> {
         self.0.best_block_number().ok()
+    }
+
+    fn safe_number(&self) -> Option<u64> {
+        self.0.safe_block_number().ok().flatten()
+    }
+
+    fn finalized_number(&self) -> Option<u64> {
+        self.0.finalized_block_number().ok().flatten()
     }
 }
 
@@ -222,7 +243,12 @@ impl CommittedTip {
                 .unwrap_or_else(|error| error.into_inner());
             match *resolved {
                 Some((hash, number)) if hash == head.hash => number,
-                previous => match chain.number_of(head.hash) {
+                // Only once reth holds the head as canonical: the head is
+                // published ahead of the forkchoice update that makes it so.
+                previous => match chain
+                    .number_of(head.hash)
+                    .filter(|number| chain.hash_of(*number) == Some(head.hash))
+                {
                     Some(number) if previous.is_none_or(|(_, before)| number >= before) => {
                         *resolved = Some((head.hash, number));
                         metrics::gauge!("n42_rpc_committed_head_number").set(number as f64);
@@ -251,6 +277,33 @@ impl CommittedTip {
         };
         self.note_execution_head(chain.as_ref(), number);
         Latest::Number(number)
+    }
+
+    /// The tags at `latest`: E14 holds `safe` (and `finalized`) at or below
+    /// `latest - 1`. reth moves them in the forkchoice update that makes the
+    /// next head canonical, which can land before `latest` moves to it; a
+    /// tag above `latest - 1` is answered as `latest - 1` (0 at genesis).
+    fn tags(&self, latest: u64) -> Tags {
+        let cap = latest.saturating_sub(1);
+        let chain = self.inner.chain.get();
+        let capped = |tag: &'static str, number: Option<u64>| {
+            number.map(|number| {
+                if number > cap {
+                    metrics::counter!("n42_rpc_tag_capped_total", "tag" => tag).increment(1);
+                    debug!(target: "n42::rpc", tag, number, latest,
+                        "RPC tag held below the committed head");
+                }
+                number.min(cap)
+            })
+        };
+        Tags {
+            latest,
+            safe: capped("safe", chain.and_then(|chain| chain.safe_number())),
+            finalized: capped(
+                "finalized",
+                chain.and_then(|chain| chain.finalized_number()),
+            ),
+        }
     }
 
     /// Records how far the execution head is ahead of `latest`.
@@ -282,6 +335,7 @@ impl CommittedTip {
     where
         P: reth_storage_api::BlockNumReader
             + reth_storage_api::BlockHashReader
+            + reth_storage_api::BlockIdReader
             + Send
             + Sync
             + 'static,
@@ -345,6 +399,49 @@ fn set_block(slot: &mut Value, number: u64) {
         }
         other => *other = quantity(number),
     }
+}
+
+/// The blocks the resolver names the tags with: `latest`, and `safe` and
+/// `finalized` capped at `latest - 1` (`None`: reth answers the tag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tags {
+    latest: u64,
+    safe: Option<u64>,
+    finalized: Option<u64>,
+}
+
+impl Tags {
+    /// `latest` only; `safe` and `finalized` pass.
+    const fn at(latest: u64) -> Self {
+        Self {
+            latest,
+            safe: None,
+            finalized: None,
+        }
+    }
+
+    /// The number a `safe` or `finalized` block (a string or an EIP-1898
+    /// object) is answered at.
+    fn capped(&self, slot: &Value) -> Option<u64> {
+        let text = match slot {
+            Value::String(text) => text.as_str(),
+            Value::Object(object) => object.get("blockNumber")?.as_str()?,
+            _ => return None,
+        };
+        match text {
+            "safe" => self.safe,
+            "finalized" => self.finalized,
+            _ => None,
+        }
+    }
+}
+
+/// Whether raw parameters name the `safe` or `finalized` tag.
+fn names_a_held_tag(params: Option<&RawValue>) -> bool {
+    params.is_some_and(|params| {
+        let text = params.get();
+        text.contains("\"safe\"") || text.contains("\"finalized\"")
+    })
 }
 
 /// What reth answers for a block it does not have.
@@ -449,6 +546,12 @@ fn beyond_answer(beyond: Beyond, requested: u64, head: u64) -> Result<Value, Err
 
 /// Resolves `method`'s block against `head` (the committed number).
 fn resolve(method: &str, params: Option<&RawValue>, head: u64) -> Resolution {
+    resolve_at(method, params, &Tags::at(head))
+}
+
+/// [`resolve`], with `safe` and `finalized` answered as `tags` says.
+fn resolve_at(method: &str, params: Option<&RawValue>, tags: &Tags) -> Resolution {
+    let head = tags.latest;
     if method == "eth_blockNumber" {
         return Resolution::Answer(Ok(quantity(head)));
     }
@@ -471,7 +574,7 @@ fn resolve(method: &str, params: Option<&RawValue>, head: u64) -> Resolution {
     };
     if logs {
         return match items.first_mut() {
-            Some(Value::Object(filter)) => match clamp_range(filter, head) {
+            Some(Value::Object(filter)) => match clamp_range_at(filter, tags) {
                 Range::Unchanged => Resolution::Pass,
                 Range::Clamped => Resolution::Rewrite(value),
                 Range::Empty => Resolution::Answer(Ok(json!([]))),
@@ -510,7 +613,12 @@ fn resolve(method: &str, params: Option<&RawValue>, head: u64) -> Resolution {
                     BlockRef::Number(n) if n > head => {
                         return Resolution::Answer(beyond_answer(block.beyond, n, head));
                     }
-                    _ => return Resolution::Pass,
+                    _ => match tags.capped(number) {
+                        Some(n) => {
+                            context.insert("blockNumber".into(), quantity(n));
+                        }
+                        None => return Resolution::Pass,
+                    },
                 },
             },
             _ => return Resolution::Pass,
@@ -523,7 +631,13 @@ fn resolve(method: &str, params: Option<&RawValue>, head: u64) -> Resolution {
             Resolution::Rewrite(value)
         }
         BlockRef::Number(n) if n > head => Resolution::Answer(beyond_answer(block.beyond, n, head)),
-        _ => Resolution::Pass,
+        _ => match tags.capped(slot) {
+            Some(n) => {
+                set_block(slot, n);
+                Resolution::Rewrite(value)
+            }
+            None => Resolution::Pass,
+        },
     }
 }
 
@@ -538,6 +652,13 @@ enum Range {
 
 /// Ends a log (or trace) filter's range at `head`.
 fn clamp_range(filter: &mut Map<String, Value>, head: u64) -> Range {
+    clamp_range_at(filter, &Tags::at(head))
+}
+
+/// [`clamp_range`], with `safe` and `finalized` bounds answered as `tags`
+/// says.
+fn clamp_range_at(filter: &mut Map<String, Value>, tags: &Tags) -> Range {
+    let head = tags.latest;
     if filter.contains_key("blockHash") {
         return Range::Unchanged;
     }
@@ -549,6 +670,12 @@ fn clamp_range(filter: &mut Map<String, Value>, head: u64) -> Range {
         return Range::Unchanged;
     }
     let mut changed = false;
+    for field in ["fromBlock", "toBlock"] {
+        if let Some(n) = filter.get(field).and_then(|slot| tags.capped(slot)) {
+            filter.insert(field.into(), quantity(n));
+            changed = true;
+        }
+    }
     match tag(filter, "fromBlock") {
         BlockRef::Latest => {
             filter.insert("fromBlock".into(), quantity(head));
@@ -850,7 +977,12 @@ impl<S> CommittedLatest<S> {
                 Err(error) => Action::Answer(Err(error)),
             };
         }
-        match resolve(&request.method, params, head) {
+        let tags = if names_a_held_tag(params) {
+            self.tip.tags(head)
+        } else {
+            Tags::at(head)
+        };
+        match resolve_at(&request.method, params, &tags) {
             Resolution::Pass => Action::Forward(None),
             Resolution::Rewrite(params) => {
                 Action::Forward(serde_json::value::to_raw_value(&params).ok())
