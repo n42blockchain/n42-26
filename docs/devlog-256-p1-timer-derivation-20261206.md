@@ -62,6 +62,19 @@ applied only there; the coordinator decides on the native chains.
 
 ## 3. AM45 text and shared vectors
 
+n42-26 implements AM45 as finalized on n42-rs main 3394eb34d (vectors
+unchanged from d834ac440). Back-off rows are normative only for armable
+timers (<= 86,400,000 ms); `base-saturates-5x` is derivation-only, and the
+vector test checks only its effective pair.
+
+Open point (AM45 item 2 / AM33 (a)): the standard text says the first timer
+after a restart is `base_eff`, then `timeout(c)`. n42-26 arms the restored
+view with `timeout(c)` for the recovered `c` (constructor and
+`enter_live_at_start`, e2156ae8, devlog-243, "aligns n42-26 with the other two
+clients"). For c = 0 and 1 (g = 2) the two agree. This PR does not change
+that rule: it only feeds it `base_eff`/`max_eff`. Whether the restart timer
+goes back to `base_eff` is left to the coordinator, as a separate change.
+
 The ruling became AM45 (n42-rs d834ac440, `docs/MIXED_PRODUCTION_STANDARD.md`,
 "Amendment AM45"). The implementation matches its items 1-4: `ceil(3I/2)` and
 `5·base_eff` computed exactly and saturated to `2^64 - 1` (here `I + ceil(I/2)`

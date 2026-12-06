@@ -6,7 +6,9 @@
 //! - `gov5Cases` (8) and `cases` (15): `profile1_effective_timeouts(I, base,
 //!   max)` gives `(effectiveBaseMs, effectiveMaxMs)`.
 //! - `backoff`: the pacemaker built from the case's effective pair with a
-//!   committee of `n` has group `g` and `timeout(c)` for `c = 0..10`.
+//!   committee of `n` has group `g` and `timeout(c)` for `c = 0..10`. Rows
+//!   with a timer above one day are derivation-only (AM45): only their
+//!   effective pair is checked.
 //!
 //! Each case prints PASS/FAIL (`--nocapture`); the test fails if any fails.
 
@@ -15,7 +17,11 @@ use n42_consensus::protocol::Pacemaker;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of `vectors.json` as n42-rs published it (d834ac440).
+/// The largest timer AM45's back-off rows are normative for (one day).
+const ARMABLE_MAX_MS: u64 = 86_400_000;
+
+/// SHA-256 of `vectors.json` as n42-rs published it (d834ac440; unchanged
+/// in the final AM45 text at 3394eb34d).
 const AM45_SHA256: &str = "8c3c3ed243de7a92814684731cdb658407c38d386619cc47ff7d8ff927b6f825";
 
 fn vector() -> Value {
@@ -94,6 +100,7 @@ fn am45_backoff_matches_the_pacemaker() {
     let rows = v["backoff"].as_array().expect("backoff");
     assert_eq!(rows.len(), 5);
     let mut failed = Vec::new();
+    let mut derivation_only = 0;
     for row in rows {
         let name = row["case"].as_str().expect("case");
         let n = number(&row["n"]) as usize;
@@ -109,10 +116,23 @@ fn am45_backoff_matches_the_pacemaker() {
                 number(&row["effectiveBaseMs"]),
                 number(&row["effectiveMaxMs"]),
             );
-        let pacemaker = Pacemaker::with_committee_size(base_eff, max_eff, n);
-        pass &= u64::from(pacemaker.backoff_group()) == number(&row["g"]);
         let by_c = row["timeoutMsByC"].as_array().expect("timeoutMsByC");
         assert_eq!(by_c.len(), 11, "{label}: c = 0..10");
+        // AM45: back-off rows are normative only for armable values; a timer
+        // above one day is derivation-only (base-saturates-5x).
+        if by_c.iter().map(number).any(|ms| ms > ARMABLE_MAX_MS) {
+            println!(
+                "{} {label}: derivation only (timers above {ARMABLE_MAX_MS} ms are not armed)",
+                if pass { "PASS" } else { "FAIL" }
+            );
+            if !pass {
+                failed.push(label);
+            }
+            derivation_only += 1;
+            continue;
+        }
+        let pacemaker = Pacemaker::with_committee_size(base_eff, max_eff, n);
+        pass &= u64::from(pacemaker.backoff_group()) == number(&row["g"]);
         let got: Vec<u64> = (0..by_c.len() as u32)
             .map(|c| u64::try_from(pacemaker.timeout_duration(c).as_millis()).expect("u64 ms"))
             .collect();
@@ -128,4 +148,8 @@ fn am45_backoff_matches_the_pacemaker() {
         }
     }
     assert!(failed.is_empty(), "failed: {failed:?}");
+    assert_eq!(
+        derivation_only, 1,
+        "only base-saturates-5x is derivation-only"
+    );
 }
