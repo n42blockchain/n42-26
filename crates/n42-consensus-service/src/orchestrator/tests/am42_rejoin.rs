@@ -238,7 +238,8 @@ enum Stop {
 /// Live part of a timeout-count test: two timer timeouts each closed by a
 /// TC (view 3, c = 2, each view change persisted), then `in_view_3` runs in
 /// view 3 without a TC, then the node stops. Returns the view, `c` and the
-/// armed timeout at the stop.
+/// back-off timeout `timeout(c)` at the stop, which a restart arms. The live
+/// view 3 timer itself is the Timeout repeat, armed at the base on Profile 1.
 async fn live_until_stop(
     dir: &std::path::Path,
     in_view_3: impl FnOnce(&mut ConsensusService),
@@ -263,10 +264,16 @@ async fn live_until_stop(
     if stop == Stop::Graceful {
         orch.save_shutdown_state();
     }
+    let c = orch.engine.consecutive_timeouts();
+    assert_eq!(
+        orch.engine.pacemaker().armed_timeout(),
+        Duration::from_millis(12_000),
+        "the Timeout repeat is armed at the base"
+    );
     (
         orch.engine.current_view(),
-        orch.engine.consecutive_timeouts(),
-        orch.engine.pacemaker().armed_timeout(),
+        c,
+        orch.engine.pacemaker().timeout_duration(c),
     )
 }
 

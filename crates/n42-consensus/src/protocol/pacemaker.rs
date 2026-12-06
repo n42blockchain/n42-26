@@ -189,6 +189,21 @@ impl Pacemaker {
         );
     }
 
+    /// Re-arms the timer of a view this node already timed out in for
+    /// exactly the effective base (`timeout(0)`), whatever the back-off
+    /// count: while the view has no TC, its Timeout is re-sent every base
+    /// (Profile 1). The back-off still sizes the timers of later views.
+    pub fn reset_for_timeout_repeat(&mut self, view: ViewNumber) {
+        let duration = self.timeout_duration(0);
+        self.deadline = Instant::now() + duration;
+        self.armed_timeout = duration;
+        tracing::debug!(
+            view,
+            timeout_ms = duration.as_millis() as u64,
+            "pacemaker timer reset for the Timeout repeat"
+        );
+    }
+
     /// The duration the current view timer was armed with (deterministic,
     /// unlike [`Self::remaining`]).
     pub fn armed_timeout(&self) -> Duration {

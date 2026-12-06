@@ -159,3 +159,45 @@ Results (debug, `taskset -c 128-191`), all green:
   one window (f + 1 members on 6000 drag the fleet back into one timeout per
   tenure, audit note section 2.1).
 - Native chains: coordinator decision.
+
+## 6. Timeout repeat every base (coordinator ruling, all three clients)
+
+Rule: while a view has no TC, a member re-sends its Timeout for that view every
+`base_eff` (12 s on chain 94), independent of the back-off. The back-off governs
+only the timers of the next views.
+
+Before: after the first expiry `on_timeout` counted the timeout (`c + 1`) and
+re-armed the view with `arm_view_timer` = `timeout(c + 1)`. Every repeat
+(phase `TimedOut`, `crates/n42-consensus/src/protocol/timeout.rs`) re-armed
+`timeout(c)` again. So the repeat interval grew with the back-off: 48 s at c = 4
+on chain 94's derived timers.
+
+After: both re-arms in the view the node has timed out in (after the first
+expiry, and in the repeat branch) go through
+`ConsensusEngine::arm_timeout_repeat_timer`. On Profile 1 it arms
+`Pacemaker::reset_for_timeout_repeat`, which is exactly `timeout(0)` =
+`base_eff` (the base is pinned on P1). The other lines keep `timeout(c)`, as
+in section 2. The view's first expiry still follows `timeout(c)`, from view
+entry. A repeat does not change `c`: only the first expiry counts. The view
+after the TC is armed through `advance_to_view` at `timeout(c)` as before.
+
+Tests:
+- `state_machine::tests::profile1_timeout_repeats_every_base_regardless_of_backoff`:
+  - P1, n = 4, c = 4: the first expiry is armed at 48 s.
+  - After it, c = 5 and the repeat timer is 12 s. Three repeats each send one
+    Timeout, keep c = 5 and re-arm 12 s.
+  - The TC enters the next view at `timeout(5)` = 48 s.
+  - The other lines re-arm `timeout(c)`.
+  - Mutation check: with the old `arm_view_timer` in `on_timeout` the test fails
+    (repeat 48 s, expected 12 s).
+- Updated `n42-consensus-service` `orchestrator::tests::am42_rejoin::live_until_stop`.
+  It returned the live view's armed timer and the three restart tests compared
+  it with the restart timer. That live timer is now the repeat timer (12 s),
+  which the helper asserts. It returns `timeout(c)`, which the restart arms
+  (unchanged rule, see section 3).
+  - Affected: `crash_after_timer_timeout_restores_the_count_it_raised`,
+    `graceful_stop_after_timer_timeout_restores_the_same_count`,
+    `crash_after_am42_announce_keeps_the_uncounted_count`.
+
+Results after this change: n42-consensus lib 416, n42-consensus-service lib
+540 (7 ignored), the other targets as in section 4; clippy clean.

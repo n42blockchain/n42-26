@@ -218,7 +218,8 @@ impl ConsensusEngine {
             // Re-broadcasting ensures validators who missed the first message (network
             // jitter, late join) can still collect our vote for TC formation.
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
-            self.arm_view_timer(view);
+            // Profile 1: the repeat comes every base, not every timeout(c).
+            self.arm_timeout_repeat_timer(view);
             self.sign_and_emit_timeout(view)?;
 
             // Check if quorum was reached while we were waiting (messages may have
@@ -240,7 +241,8 @@ impl ConsensusEngine {
         // Reset pacemaker BEFORE processing to prevent the select! loop from spinning
         // on a deadline that stays in the past. If process_timeout forms a TC and calls
         // advance_to_view, the pacemaker will be reset again — a harmless double reset.
-        self.arm_view_timer(view);
+        // The re-armed timer is the first repeat's (base on Profile 1).
+        self.arm_timeout_repeat_timer(view);
 
         self.give_up_view(view)
     }

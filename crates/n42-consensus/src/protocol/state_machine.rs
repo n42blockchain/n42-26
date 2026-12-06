@@ -2116,6 +2116,20 @@ impl ConsensusEngine {
             .reset_for_view(view, self.round_state.consecutive_timeouts());
     }
 
+    /// Re-arms `view`'s timer after this node's Timeout for it: on Profile 1
+    /// the Timeout is re-sent every base (`base_eff`) until the view has a
+    /// TC, independent of the back-off; `c` is not touched, so the next
+    /// view's timer still follows `timeout(c)`. The other lines keep
+    /// `timeout(c)`.
+    pub(super) fn arm_timeout_repeat_timer(&mut self, view: ViewNumber) {
+        if self.vote_rules.profile1 {
+            self.sync_backoff_group();
+            self.pacemaker.reset_for_timeout_repeat(view);
+        } else {
+            self.arm_view_timer(view);
+        }
+    }
+
     pub(super) fn validator_set_for_view(&self, view: ViewNumber) -> &ValidatorSet {
         self.epoch_manager.validator_set_for_view(view)
     }
@@ -7852,6 +7866,91 @@ mod tests {
             Some(9),
             "the second view of the tenure times out"
         );
+    }
+
+    /// The Timeouts for `view` the engine broadcast since the last drain.
+    fn am33_timeouts_sent(rx: &mut mpsc::Receiver<EngineOutput>, view: ViewNumber) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|output| {
+                matches!(
+                    output,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) if t.view == view
+                )
+            })
+            .count()
+    }
+
+    /// Profile 1: while a view has no TC, the member re-sends its Timeout
+    /// every base (12 s on chain 94), whatever the back-off. With c = 4 the
+    /// view's first expiry is timeout(4) = 48 s; every repeat after it comes
+    /// 12 s later and leaves c alone; the view after the TC is armed at
+    /// timeout(c) as before. The other lines keep re-arming at timeout(c).
+    #[test]
+    fn profile1_timeout_repeats_every_base_regardless_of_backoff() {
+        let (base, max) = chain94_effective_timers();
+        for profile1 in [true, false] {
+            let rule = if profile1 { "profile 1" } else { "other lines" };
+            let (mut engine, sks, _, mut rx) = am33_engine(4, 0, (base, max), 0, 1, profile1);
+            // Four views end in TCs: c = 4.
+            for _ in 0..4 {
+                am33_time_out_view(&mut engine, &sks, &mut rx);
+            }
+            assert_eq!(engine.consecutive_timeouts(), 4, "{rule}");
+            let view = engine.current_view();
+            let first = engine.pacemaker().timeout_duration(4);
+            assert_eq!(
+                engine.pacemaker().armed_timeout(),
+                first,
+                "{rule}: first expiry"
+            );
+            if profile1 {
+                assert_eq!(am33_ms(first), 48_000);
+            }
+
+            // The first expiry: c + 1, one Timeout, the next repeat armed.
+            engine.on_timeout().expect("own timeout");
+            assert_eq!(am33_timeouts_sent(&mut rx, view), 1, "{rule}");
+            assert_eq!(engine.consecutive_timeouts(), 5, "{rule}");
+            let repeat = if profile1 {
+                std::time::Duration::from_millis(base)
+            } else {
+                engine.pacemaker().timeout_duration(5)
+            };
+            assert_eq!(engine.pacemaker().armed_timeout(), repeat, "{rule}: repeat");
+
+            // Repeats: one Timeout each, every base on Profile 1, c unchanged.
+            for _ in 0..3 {
+                engine.on_timeout().expect("repeat");
+                assert_eq!(engine.current_view(), view, "{rule}: no TC yet");
+                assert_eq!(am33_timeouts_sent(&mut rx, view), 1, "{rule}: re-sent");
+                assert_eq!(
+                    engine.consecutive_timeouts(),
+                    5,
+                    "{rule}: a repeat is not counted"
+                );
+                assert_eq!(engine.pacemaker().armed_timeout(), repeat, "{rule}: repeat");
+            }
+
+            // The TC: the next view's timer is timeout(c) (48 s at c = 5, g = 2).
+            for sender in 1..4u32 {
+                if engine.current_view() != view {
+                    break;
+                }
+                let event = am33_timeout_message(&engine, view, sender, &sks);
+                engine.process_event(event).expect("timeout");
+            }
+            while rx.try_recv().is_ok() {}
+            assert!(engine.current_view() > view, "{rule}: a TC for view {view}");
+            assert_eq!(engine.consecutive_timeouts(), 5, "{rule}");
+            assert_eq!(
+                engine.pacemaker().armed_timeout(),
+                engine.pacemaker().timeout_duration(5),
+                "{rule}: the next view follows the back-off"
+            );
+            if profile1 {
+                assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 48_000);
+            }
+        }
     }
 
     /// AM34 item 3 (v1.2) in the engine: at view 2^64-1 a member neither
