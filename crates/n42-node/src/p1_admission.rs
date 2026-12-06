@@ -1,25 +1,32 @@
-//! Profile 1 pool admission of EIP-7702 transactions, and the `pending`
+//! Profile 1 pool admission (refusals of transactions no Profile-1 block
+//! can carry), the eviction that goes with it, and the `pending`
 //! transaction count.
 //!
 //! Normative text: n42-rs `docs/P1_INCLUDABILITY_DRAFT.md` section 5.1
-//! ("Pool admission of a self-sponsored authorization", round 6; ruling
-//! n42-b2, 2026-12-06).
+//! ("Pool admission on Profile 1", rounds 6 and 7; rulings n42-b2,
+//! 2026-12-06).
 //!
-//! - **Admission.** On Profile 1 the pool refuses a type-4 transaction one of
+//! - **Admission** ([`Rules`]). On Profile 1 the pool refuses, each with
+//!   -32000 and its agreed message ([`Profile1Refusal`]): a legacy
+//!   transaction without a chain id (item 7); a type-4 transaction one of
 //!   whose authorization tuples recovers (EIP-7702's bounds,
-//!   [`recover_authority`]) to the transaction's own sender: stage 3
-//!   `authority_is_sender` refuses every block that carries it, so it could
-//!   never be included. The check is the pool validator's additional
-//!   stateless check ([`crate::pool::N42PoolBuilder`]), so it covers every
-//!   path into the pool: local RPC, network import and transaction forward
-//!   (both through [`crate::tx_bridge`]), re-injection after a reorg (reth
-//!   `maintain.rs`, `add_external_transactions`) and the reload of the local
-//!   transactions backup at start-up (reth `maintain.rs`,
-//!   `load_and_reinsert_transactions`). The trusted ingest, which skips the
-//!   validator, applies it too ([`crate::ingest`]). The pool is in memory: the
-//!   backup file is the only state it carries across a restart, so the
-//!   reload is also the eviction of such transactions pooled by an older
-//!   binary.
+//!   [`recover_authority`]) to its own sender (item 1); a transaction whose
+//!   sender has code in the pool's current state, a delegation designator
+//!   included (item 8). The block rules refuse every block carrying one, so
+//!   it could never be included. The check is the pool validator's
+//!   additional stateless check ([`crate::pool::N42PoolBuilder`]), so it
+//!   covers every path into the pool: local RPC, network import and
+//!   transaction forward (both through [`crate::tx_bridge`]), re-injection
+//!   after a reorg (reth `maintain.rs`, `add_external_transactions`) and the
+//!   reload of the local transactions backup at start-up (reth
+//!   `maintain.rs`, `load_and_reinsert_transactions`). The trusted ingest,
+//!   which skips the validator, applies it too ([`crate::ingest`],
+//!   [`installed`]). The pool is in memory: the backup file is the only
+//!   state it carries across a restart, so the reload is also the eviction
+//!   of such transactions pooled by an older binary.
+//! - **Eviction** of item 8 ([`evict_on_canonical_updates`]): when a block
+//!   gives an account code (a delegation lands), that account's pooled
+//!   transactions leave the pool on the same canonical-state update.
 //! - The cross-transaction case (an authority that sends another
 //!   transaction) is not refused here: both are admitted and the builder
 //!   includes one and defers the other.
@@ -32,32 +39,62 @@
 use crate::native_pool::N42PooledTransaction;
 use alloy_consensus::Transaction as _;
 use alloy_eips::eip7702::SignedAuthorization;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use alloy_rpc_types_eth::BlockId;
+use futures::{Stream, StreamExt};
 use jsonrpsee::{RpcModule, types::ErrorObjectOwned};
 use n42_consensus_service::deferred_check::recover_authority;
+use reth_chain_state::CanonStateNotification;
+use reth_execution_types::ExecutionOutcome;
+use reth_primitives_traits::NodePrimitives;
 use reth_rpc_eth_api::{RpcNodeCore, helpers::EthState};
+use reth_storage_api::{AccountReader, StateProviderFactory};
 use reth_transaction_pool::{
     PoolTransaction, TransactionOrigin, TransactionPool,
     error::{InvalidPoolTransactionError, PoolTransactionError},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, RwLock},
+};
+use tracing::info;
 
 /// The JSON-RPC error message (code -32000) of a refused self-sponsored
-/// authorization, byte-identical in all three clients (section 5.1).
+/// authorization, byte-identical in all three clients (section 5.1 item 1).
 pub const SELF_SPONSORED_AUTHORIZATION: &str =
     "self-sponsored authorization is not includable on Profile 1";
 
-/// The pool's refusal of a self-sponsored authorization on Profile 1.
+/// The message of a refused legacy transaction without a chain id
+/// (section 5.1 item 7).
+pub const LEGACY_WITHOUT_CHAIN_ID: &str =
+    "legacy transaction without chain id is not includable on Profile 1";
+
+/// The message of a refused transaction whose sender has code, an EIP-7702
+/// delegation designator included (section 5.1 item 8).
+pub const SENDER_WITH_CODE: &str = "sender with code or delegation is not includable on Profile 1";
+
+/// A Profile-1 admission refusal (section 5.1 items 1, 7 and 8). Each
+/// answers a local submission with -32000 and its agreed message.
 ///
 /// Not a bad transaction: its signature and form are valid, only the
 /// Profile-1 block rule makes it unincludable, so a peer that relays it is
 /// not penalised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{}", SELF_SPONSORED_AUTHORIZATION)]
-pub struct SelfSponsoredAuthorization;
+pub enum Profile1Refusal {
+    /// A type-4 transaction one of whose tuples recovers to its sender
+    /// (stage 3 `authority_is_sender`).
+    #[error("{}", SELF_SPONSORED_AUTHORIZATION)]
+    SelfSponsoredAuthorization,
+    /// A legacy transaction without a chain id (stage 0 `chain_id`, O1).
+    #[error("{}", LEGACY_WITHOUT_CHAIN_ID)]
+    LegacyWithoutChainId,
+    /// A sender with non-empty code in the pool's current state (stage 4
+    /// `sender_code`).
+    #[error("{}", SENDER_WITH_CODE)]
+    SenderWithCode,
+}
 
-impl PoolTransactionError for SelfSponsoredAuthorization {
+impl PoolTransactionError for Profile1Refusal {
     fn is_bad_transaction(&self) -> bool {
         false
     }
@@ -67,11 +104,29 @@ impl PoolTransactionError for SelfSponsoredAuthorization {
     }
 }
 
-impl SelfSponsoredAuthorization {
-    /// Whether `error` is this refusal.
-    pub fn is(error: &InvalidPoolTransactionError) -> bool {
-        matches!(error, InvalidPoolTransactionError::Other(other)
-            if other.as_any().downcast_ref::<Self>().is_some())
+impl Profile1Refusal {
+    /// The refusal `error` carries, if it is one.
+    pub fn of(error: &InvalidPoolTransactionError) -> Option<Self> {
+        match error {
+            InvalidPoolTransactionError::Other(other) => {
+                other.as_any().downcast_ref::<Self>().copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// The `reason` label of `n42_tx_import_refused_total` for a network
+    /// transaction refused this way.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::SelfSponsoredAuthorization => "p1_self_sponsored_authorization",
+            Self::LegacyWithoutChainId => "p1_legacy_without_chain_id",
+            Self::SenderWithCode => "p1_sender_with_code",
+        }
+    }
+
+    fn into_error(self) -> InvalidPoolTransactionError {
+        InvalidPoolTransactionError::Other(Box::new(self))
     }
 }
 
@@ -84,50 +139,186 @@ pub fn is_self_sponsored(sender: Address, authorizations: &[SignedAuthorization]
         .any(|authorization| recover_authority(authorization) == Some(sender))
 }
 
-/// The admission rule for one pool transaction (a no-op unless `profile1`).
-pub fn check_self_sponsored(
-    profile1: bool,
-    tx: &N42PooledTransaction,
-) -> Result<(), InvalidPoolTransactionError> {
-    if !profile1 {
-        return Ok(());
+/// Whether a code hash is non-empty code (a delegation designator included).
+pub fn is_code(code_hash: B256) -> bool {
+    code_hash != KECCAK256_EMPTY && code_hash != B256::ZERO
+}
+
+/// Whether an address has code in the pool's current state.
+pub type SenderCodeFn = Arc<dyn Fn(&Address) -> bool + Send + Sync>;
+
+/// [`SenderCodeFn`] over `provider`'s latest state, the state the pool
+/// validator reads. A read error answers "no code": the validator's own
+/// state read then reports it.
+pub fn sender_code_from<P>(provider: P) -> SenderCodeFn
+where
+    P: StateProviderFactory + Send + Sync + 'static,
+{
+    Arc::new(move |address| {
+        provider
+            .latest()
+            .ok()
+            .and_then(|state| state.basic_account(address).ok().flatten())
+            .and_then(|account| account.bytecode_hash)
+            .is_some_and(is_code)
+    })
+}
+
+/// The admission rules of a chain: none beyond reth's on a native chain;
+/// on Profile 1, section 5.1 items 1, 7 and 8.
+#[derive(Clone, Default)]
+pub struct Rules {
+    /// Whether the chain is Profile 1.
+    pub profile1: bool,
+    /// The sender-code read of item 8 (`None`: item 8 is not checked).
+    pub sender_code: Option<SenderCodeFn>,
+}
+
+impl std::fmt::Debug for Rules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rules")
+            .field("profile1", &self.profile1)
+            .field("sender_code", &self.sender_code.is_some())
+            .finish()
     }
-    match tx.authorization_list() {
-        Some(list) if is_self_sponsored(tx.sender(), list) => Err(
-            InvalidPoolTransactionError::Other(Box::new(SelfSponsoredAuthorization)),
-        ),
-        _ => Ok(()),
+}
+
+impl Rules {
+    /// Profile 1 with the sender-code read `sender_code`.
+    pub fn profile1(sender_code: SenderCodeFn) -> Self {
+        Self {
+            profile1: true,
+            sender_code: Some(sender_code),
+        }
+    }
+
+    /// The refusal for `tx`, if any: the stateless ones first, then the
+    /// sender's code (one state read).
+    pub fn refusal(&self, tx: &N42PooledTransaction) -> Option<Profile1Refusal> {
+        if !self.profile1 {
+            return None;
+        }
+        if tx.chain_id().is_none() {
+            return Some(Profile1Refusal::LegacyWithoutChainId);
+        }
+        if tx
+            .authorization_list()
+            .is_some_and(|list| is_self_sponsored(tx.sender(), list))
+        {
+            return Some(Profile1Refusal::SelfSponsoredAuthorization);
+        }
+        if self
+            .sender_code
+            .as_ref()
+            .is_some_and(|has_code| has_code(&tx.sender()))
+        {
+            return Some(Profile1Refusal::SenderWithCode);
+        }
+        None
+    }
+
+    /// [`Self::refusal`] as a pool error.
+    pub fn check(&self, tx: &N42PooledTransaction) -> Result<(), InvalidPoolTransactionError> {
+        self.refusal(tx)
+            .map_or(Ok(()), |refusal| Err(refusal.into_error()))
     }
 }
 
 /// The pool validator's additional stateless check: the up-front cost
-/// overflow (every chain) and, on Profile 1, the self-sponsored
-/// authorization.
+/// overflow (every chain), then `rules`. It runs before reth's stateful
+/// checks, so a sender with non-delegation code gets [`SENDER_WITH_CODE`]
+/// too, not reth's own bytecode error.
 pub fn stateless_validation(
-    profile1: bool,
+    rules: Rules,
 ) -> impl Fn(TransactionOrigin, &N42PooledTransaction) -> Result<(), InvalidPoolTransactionError>
 + Send
 + Sync
 + 'static {
     move |_origin, tx| {
         crate::native_pool::check_upfront_cost(tx)?;
-        check_self_sponsored(profile1, tx)
+        rules.check(tx)
     }
 }
 
-/// Whether this process enforces the Profile-1 admission rule on the paths
-/// that skip the pool validator (the trusted ingest). Set once by the pool
-/// builder from the genesis.
-static ENFORCED: AtomicBool = AtomicBool::new(false);
+/// The rules of this process, for the paths that skip the pool validator
+/// (the trusted ingest). Installed once by the pool builder.
+static INSTALLED: RwLock<Option<Rules>> = RwLock::new(None);
 
-/// Records whether the chain is Profile 1 (see [`ENFORCED`]).
-pub fn set_enforced(profile1: bool) {
-    ENFORCED.store(profile1, Ordering::Relaxed);
+/// Installs this process's rules (see [`INSTALLED`]).
+pub fn install(rules: Rules) {
+    *INSTALLED
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(rules);
 }
 
-/// Whether the admission rule applies in this process.
-pub fn enforced() -> bool {
-    ENFORCED.load(Ordering::Relaxed)
+/// The installed rules (none: a native chain's).
+pub fn installed() -> Rules {
+    INSTALLED
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// The accounts the chain segment `outcome` leaves with code (a delegation
+/// designator included).
+pub fn accounts_with_code<R>(outcome: &ExecutionOutcome<R>) -> Vec<Address> {
+    outcome
+        .bundle_accounts_iter()
+        .filter(|(_, account)| {
+            account
+                .info
+                .as_ref()
+                .is_some_and(|info| is_code(info.code_hash))
+        })
+        .map(|(address, _)| address)
+        .collect()
+}
+
+/// Section 5.1 item 8, eviction: removes the pooled transactions of each of
+/// `accounts` (accounts that now have code). Returns how many left.
+pub fn evict_senders<P: TransactionPool>(pool: &P, accounts: &[Address]) -> usize {
+    let mut evicted = 0;
+    for account in accounts {
+        if pool.get_transactions_by_sender(*account).is_empty() {
+            continue;
+        }
+        let removed = pool.remove_transactions_by_sender(*account).len();
+        evicted += removed;
+        info!(target: "n42::pool", %account, removed,
+            "profile 1: sender has code now, its pooled transactions leave the pool");
+    }
+    if evicted > 0 {
+        metrics::counter!("n42_pool_evicted_total", "reason" => Profile1Refusal::SenderWithCode.reason())
+            .increment(evicted as u64);
+    }
+    evicted
+}
+
+/// How many canonical updates an account that got code is evicted again
+/// for: a transaction validated against the state just before the update
+/// can enter the pool just after the update's eviction.
+const EVICTION_WINDOW: usize = 2;
+
+/// The Profile-1 eviction task: on every canonical-state update, the
+/// pooled transactions of the accounts the new blocks leave with code are
+/// removed (and again on the next update, [`EVICTION_WINDOW`]).
+pub async fn evict_on_canonical_updates<P, N, S>(pool: P, mut notifications: S)
+where
+    P: TransactionPool,
+    N: NodePrimitives,
+    S: Stream<Item = CanonStateNotification<N>> + Unpin,
+{
+    let mut recent: VecDeque<Vec<Address>> = VecDeque::with_capacity(EVICTION_WINDOW);
+    while let Some(notification) = notifications.next().await {
+        let accounts = accounts_with_code(notification.committed().execution_outcome());
+        if recent.len() == EVICTION_WINDOW {
+            recent.pop_front();
+        }
+        recent.push_back(accounts);
+        let window: Vec<Address> = recent.iter().flatten().copied().collect();
+        evict_senders(&pool, &window);
+    }
 }
 
 /// `eth_getTransactionCount(address, "pending")`: `state_nonce` (the
@@ -218,16 +409,29 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_is_not_a_bad_transaction_and_carries_the_agreed_message() {
-        let error = InvalidPoolTransactionError::Other(Box::new(SelfSponsoredAuthorization));
-        assert!(SelfSponsoredAuthorization::is(&error));
-        assert!(!SelfSponsoredAuthorization.is_bad_transaction());
+    fn the_refusals_are_not_bad_transactions_and_carry_the_agreed_messages() {
+        for (refusal, message) in [
+            (
+                Profile1Refusal::SelfSponsoredAuthorization,
+                "self-sponsored authorization is not includable on Profile 1",
+            ),
+            (
+                Profile1Refusal::LegacyWithoutChainId,
+                "legacy transaction without chain id is not includable on Profile 1",
+            ),
+            (
+                Profile1Refusal::SenderWithCode,
+                "sender with code or delegation is not includable on Profile 1",
+            ),
+        ] {
+            let error = refusal.into_error();
+            assert_eq!(Profile1Refusal::of(&error), Some(refusal));
+            assert!(!refusal.is_bad_transaction());
+            assert_eq!(error.to_string(), message);
+        }
         assert_eq!(
-            error.to_string(),
-            "self-sponsored authorization is not includable on Profile 1"
+            Profile1Refusal::of(&InvalidPoolTransactionError::Underpriced),
+            None
         );
-        assert!(!SelfSponsoredAuthorization::is(
-            &InvalidPoolTransactionError::Underpriced
-        ));
     }
 }

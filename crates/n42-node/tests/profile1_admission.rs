@@ -27,8 +27,8 @@ use n42_execution::{N42EvmConfig, N42EvmFactory};
 use n42_node::ingest::DirectPoolIngest;
 use n42_node::native_pool::N42PooledTransaction;
 use n42_node::p1_admission::{
-    SELF_SPONSORED_AUTHORIZATION, SelfSponsoredAuthorization, pending_transaction_count,
-    stateless_validation,
+    LEGACY_WITHOUT_CHAIN_ID, Profile1Refusal, Rules, SELF_SPONSORED_AUTHORIZATION,
+    SENDER_WITH_CODE, pending_transaction_count, sender_code_from, stateless_validation,
 };
 use n42_tx_types::{Block, N42Primitives, N42TxEnvelope};
 use reth_chainspec::ChainSpec;
@@ -57,6 +57,15 @@ const DELEGATE: Address = Address::repeat_byte(0x66);
 const SPONSOR: u8 = 1;
 const AUTHORITY: u8 = 2;
 const PAYER: u8 = 3;
+/// Funded and delegated (EIP-7702) to `DELEGATE` at genesis.
+const DELEGATED: u8 = 4;
+/// Funded at genesis with contract code (`PUSH1 0 PUSH1 0 REVERT`).
+const CODE_HOLDER: u8 = 5;
+
+/// An EIP-7702 delegation designator for `to`.
+fn delegation(to: Address) -> Bytes {
+    [&[0xef, 0x01, 0x00][..], to.as_slice()].concat().into()
+}
 
 type Validator = EthTransactionValidator<
     MockEthProvider<N42Primitives, ChainSpec>,
@@ -79,12 +88,25 @@ fn addr(seed: u8) -> Address {
 /// gov5's standard genesis as a Profile-1 chain, `SPONSOR`, `AUTHORITY`
 /// and `PAYER` funded.
 fn spec() -> Arc<ChainSpec> {
-    spec_with(None, &[addr(SPONSOR), addr(AUTHORITY), addr(PAYER)])
+    let mut genesis = genesis_with(None, &[addr(SPONSOR), addr(AUTHORITY), addr(PAYER)]);
+    genesis["alloc"][addr(DELEGATED).to_string()] = serde_json::json!({
+        "balance": "0x56bc75e2d63100000",
+        "code": delegation(DELEGATE).to_string(),
+    });
+    genesis["alloc"][addr(CODE_HOLDER).to_string()] = serde_json::json!({
+        "balance": "0x56bc75e2d63100000",
+        "code": "0x60006000fd",
+    });
+    profile1_spec(&genesis)
 }
 
 /// gov5's standard genesis as a Profile-1 chain, with `chain_id` if given
 /// and `funded` holding 100 ETH each.
 fn spec_with(chain_id: Option<u64>, funded: &[Address]) -> Arc<ChainSpec> {
+    profile1_spec(&genesis_with(chain_id, funded))
+}
+
+fn genesis_with(chain_id: Option<u64>, funded: &[Address]) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/profile1/gov5/V10/standard_genesis.json");
     let mut genesis: Value =
@@ -95,7 +117,11 @@ fn spec_with(chain_id: Option<u64>, funded: &[Address]) -> Arc<ChainSpec> {
     for who in funded {
         genesis["alloc"][who.to_string()] = serde_json::json!({ "balance": "0x56bc75e2d63100000" });
     }
-    let (spec, _, _) = profile1_chain_spec(&genesis).expect("a valid Profile-1 genesis");
+    genesis
+}
+
+fn profile1_spec(genesis: &Value) -> Arc<ChainSpec> {
+    let (spec, _, _) = profile1_chain_spec(genesis).expect("a valid Profile-1 genesis");
     assert!(n42_chainspec::profile1::genesis_declares_profile(
         &spec.genesis
     ));
@@ -105,10 +131,11 @@ fn spec_with(chain_id: Option<u64>, funded: &[Address]) -> Arc<ChainSpec> {
 fn provider(spec: &Arc<ChainSpec>) -> MockEthProvider<N42Primitives, ChainSpec> {
     let provider = MockEthProvider::<N42Primitives>::new().with_chain_spec((**spec).clone());
     for (who, account) in &spec.genesis.alloc {
-        provider.add_account(
-            *who,
-            ExtendedAccount::new(account.nonce.unwrap_or_default(), account.balance),
-        );
+        let mut extended = ExtendedAccount::new(account.nonce.unwrap_or_default(), account.balance);
+        if let Some(code) = &account.code {
+            extended = extended.with_bytecode(code.clone());
+        }
+        provider.add_account(*who, extended);
     }
     let genesis = SealedHeader::new(spec.genesis_header().clone(), spec.genesis_hash());
     provider.add_block(
@@ -127,6 +154,15 @@ fn validator(spec: &Arc<ChainSpec>, profile1: bool) -> Validator {
     validator_with_input_limit(spec, profile1, None)
 }
 
+/// The rules `N42PoolBuilder` installs, over `provider`'s latest state.
+fn rules(provider: &MockEthProvider<N42Primitives, ChainSpec>, profile1: bool) -> Rules {
+    if profile1 {
+        Rules::profile1(sender_code_from(provider.clone()))
+    } else {
+        Rules::default()
+    }
+}
+
 /// [`validator`] with `--txpool.max-tx-input-bytes` set (reth's default
 /// otherwise, 128 KiB).
 fn validator_with_input_limit(
@@ -134,15 +170,26 @@ fn validator_with_input_limit(
     profile1: bool,
     max_tx_input_bytes: Option<usize>,
 ) -> Validator {
+    validator_over(provider(spec), spec, profile1, max_tx_input_bytes)
+}
+
+/// [`validator`] over `provider`.
+fn validator_over(
+    provider: MockEthProvider<N42Primitives, ChainSpec>,
+    spec: &Arc<ChainSpec>,
+    profile1: bool,
+    max_tx_input_bytes: Option<usize>,
+) -> Validator {
     let evm_config =
         N42EvmConfig::with_evm_factory(spec.clone(), N42EvmFactory::with_fast_transfers(false));
+    let rules = rules(&provider, profile1);
     let mut builder =
-        TransactionValidationTaskExecutor::eth_builder(provider(spec), evm_config).no_eip4844();
+        TransactionValidationTaskExecutor::eth_builder(provider, evm_config).no_eip4844();
     if let Some(limit) = max_tx_input_bytes {
         builder = builder.with_max_tx_input_bytes(limit);
     }
     let mut validator = builder.build::<N42PooledTransaction, _>(InMemoryBlobStore::default());
-    validator.set_additional_stateless_validation(stateless_validation(profile1));
+    validator.set_additional_stateless_validation(stateless_validation(rules));
     validator
 }
 
@@ -306,11 +353,51 @@ fn cases(spec: &ChainSpec) -> Vec<(&'static str, Bytes, Admission, Admission)> {
             transfer(spec, PAYER, 0),
             Admission::Admitted,
         ),
+        // Round 7, item 7.
+        row(
+            "refuse_legacy_without_chain_id",
+            legacy_without_chain_id(PAYER, 0),
+            refusal(LEGACY_WITHOUT_CHAIN_ID),
+        ),
+        // Round 7, item 8: a delegated sender (reth alone admits it) and a
+        // sender with other code (reth alone refuses it with its own error).
+        row(
+            "refuse_sender_with_delegation",
+            transfer(spec, DELEGATED, 0),
+            refusal(SENDER_WITH_CODE),
+        ),
+        (
+            "refuse_sender_with_code",
+            Bytes::from(transfer(spec, CODE_HOLDER, 0).encoded_2718()),
+            refusal(SENDER_WITH_CODE),
+            Admission::Refused(-32003, "sender is not an EOA".to_string()),
+        ),
     ]
 }
 
+fn refusal(message: &str) -> Admission {
+    Admission::Refused(-32000, message.to_string())
+}
+
+/// A pre-EIP-155 legacy transfer (no chain id) from `seed`.
+fn legacy_without_chain_id(seed: u8, nonce: u64) -> N42TxEnvelope {
+    sign_tx_with_key_pair(
+        key(seed).0,
+        Transaction::Legacy(alloy_consensus::TxLegacy {
+            chain_id: None,
+            nonce,
+            gas_price: FEE_CAP,
+            gas_limit: 21_000,
+            to: TxKind::Call(RECIPIENT),
+            value: U256::from(1),
+            input: Bytes::new(),
+        }),
+    )
+    .into()
+}
+
 /// Local submission (RPC): the agreed code and message on Profile 1; the
-/// native pool admits every row.
+/// native pool keeps reth's own answers.
 #[tokio::test]
 async fn local_submission_by_the_table() {
     let spec = spec();
@@ -329,25 +416,44 @@ async fn local_submission_by_the_table() {
 }
 
 /// Network import, transaction forward and reorg re-injection all enter
-/// through `add_external_transactions`: refused there too, and not a bad
-/// transaction (no peer penalty).
+/// through `add_external_transactions`: each Profile-1 refusal applies
+/// there too, and none is a bad transaction (no peer penalty).
 #[tokio::test]
 async fn external_paths_refuse_without_penalty() {
     let spec = spec();
     let pool = pool(&spec, true);
-    let own = type4(&spec, SPONSOR, 0, vec![authorize(&spec, SPONSOR, 1)]);
+    let refused = [
+        (
+            type4(&spec, SPONSOR, 0, vec![authorize(&spec, SPONSOR, 1)]),
+            Profile1Refusal::SelfSponsoredAuthorization,
+        ),
+        (
+            legacy_without_chain_id(AUTHORITY, 0),
+            Profile1Refusal::LegacyWithoutChainId,
+        ),
+        (
+            transfer(&spec, DELEGATED, 0),
+            Profile1Refusal::SenderWithCode,
+        ),
+        (
+            transfer(&spec, CODE_HOLDER, 0),
+            Profile1Refusal::SenderWithCode,
+        ),
+    ];
     let sponsored = type4(&spec, PAYER, 0, vec![authorize(&spec, AUTHORITY, 0)]);
-    let results = pool
-        .add_external_transactions(vec![pooled(&own), pooled(&sponsored)])
-        .await;
-    let error = results[0].as_ref().expect_err("refused");
-    let PoolErrorKind::InvalidTransaction(invalid) = &error.kind else {
-        panic!("{error:?}");
-    };
-    assert!(SelfSponsoredAuthorization::is(invalid), "{invalid:?}");
-    assert!(!error.is_bad_transaction(), "no peer penalty");
-    assert!(results[1].is_ok());
-    assert!(!pool.contains(own.hash()));
+    let mut batch: Vec<_> = refused.iter().map(|(tx, _)| pooled(tx)).collect();
+    batch.push(pooled(&sponsored));
+    let results = pool.add_external_transactions(batch).await;
+    for ((tx, want), result) in refused.iter().zip(&results) {
+        let error = result.as_ref().expect_err("refused");
+        let PoolErrorKind::InvalidTransaction(invalid) = &error.kind else {
+            panic!("{error:?}");
+        };
+        assert_eq!(Profile1Refusal::of(invalid), Some(*want), "{invalid:?}");
+        assert!(!error.is_bad_transaction(), "no peer penalty: {want:?}");
+        assert!(!pool.contains(tx.hash()));
+    }
+    assert!(results[refused.len()].is_ok());
     assert!(pool.contains(sponsored.hash()));
 }
 
@@ -359,7 +465,10 @@ async fn trusted_ingest_refuses_when_enforced() {
     let pool = pool(&spec, true);
     let own = type4(&spec, SPONSOR, 0, vec![authorize(&spec, SPONSOR, 1)]);
     let sponsored = type4(&spec, PAYER, 0, vec![authorize(&spec, AUTHORITY, 0)]);
-    n42_node::p1_admission::set_enforced(true);
+    n42_node::p1_admission::install(Rules {
+        profile1: true,
+        sender_code: None,
+    });
     let results = pool.add_prevalidated(vec![pooled(&own), pooled(&sponsored)]);
     assert!(results[0].is_err(), "{:?}", results[0]);
     assert!(results[1].is_ok(), "{:?}", results[1]);
@@ -567,7 +676,8 @@ fn rule_refusal(spec: &ChainSpec, tx: &N42TxEnvelope) -> Option<String> {
 #[tokio::test]
 async fn static_refusals_pool_against_the_rule() {
     use alloy_consensus::Transaction as _;
-    const KNOWN_GAPS: &[&str] = &["chain_id: legacy without chain id (pre-EIP-155)"];
+    // Round 7 closed the last one (item 7, legacy without chain id).
+    const KNOWN_GAPS: &[&str] = &[];
     let spec = spec();
     let block_gas = spec.genesis_header().gas_limit;
     let floor_len = 10_000usize;
@@ -821,4 +931,145 @@ async fn rs_admission_vectors() {
             "{name}: native"
         );
     }
+}
+
+/// Section 5.1 item 8, eviction: a transaction is admitted; a block lands a
+/// delegation for its sender (executed by the stock executor over the
+/// genesis state); on that canonical-state update the sender's pooled
+/// transactions leave the pool (no longer found by hash, no longer
+/// pending), other senders' stay, and the sender's next transaction is
+/// refused at admission.
+#[tokio::test]
+async fn a_landed_delegation_evicts_the_senders_pooled_transactions() {
+    use alloy_consensus::{BlockBody, EMPTY_ROOT_HASH, Header};
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{AccountInfo, CacheDB, EmptyDB},
+    };
+    use reth_chain_state::CanonStateNotification;
+    use reth_evm::execute::{BasicBlockExecutor, Executor};
+    use reth_execution_types::{Chain, ExecutionOutcome};
+    use reth_primitives_traits::RecoveredBlock;
+
+    let spec = spec();
+    let provider = provider(&spec);
+    let pool = Pool::new(
+        validator_over(provider.clone(), &spec, true, None),
+        CoinbaseTipOrdering::default(),
+        InMemoryBlobStore::default(),
+        PoolConfig::default(),
+    );
+    let pending = transfer(&spec, AUTHORITY, 0);
+    let other = transfer(&spec, PAYER, 0);
+    for tx in [&pending, &other] {
+        pool.add_transaction(TransactionOrigin::Local, pooled(tx))
+            .await
+            .expect("admitted");
+    }
+    assert!(
+        pool.pending_transactions()
+            .iter()
+            .any(|tx| tx.hash() == pending.hash())
+    );
+
+    // Block 1: SPONSOR's type-4 carries AUTHORITY's authorization (nonce 0).
+    let carrier = type4(&spec, SPONSOR, 0, vec![authorize(&spec, AUTHORITY, 0)]);
+    let mut db = CacheDB::new(EmptyDB::default());
+    for (who, account) in &spec.genesis.alloc {
+        let mut info = AccountInfo {
+            balance: account.balance,
+            nonce: account.nonce.unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(code) = &account.code {
+            info.code_hash = keccak256(code);
+            info.code = Some(Bytecode::new_raw(code.clone()));
+        }
+        db.insert_account_info(who, info);
+    }
+    let header = Header {
+        number: 1,
+        timestamp: spec.genesis.timestamp + 1,
+        parent_hash: spec.genesis_hash(),
+        beneficiary: RECIPIENT,
+        gas_limit: spec.genesis.gas_limit,
+        base_fee_per_gas: spec.genesis_header().base_fee_per_gas,
+        parent_beacon_block_root: Some(B256::ZERO),
+        withdrawals_root: Some(EMPTY_ROOT_HASH),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        requests_hash: Some(n42_chainspec::profile1::PROFILE1_REQUESTS_HASH),
+        slot_number: Some(1),
+        ..Default::default()
+    };
+    let sender = carrier.try_recover().expect("sender");
+    let block = RecoveredBlock::new_unhashed(
+        Block {
+            header,
+            body: BlockBody {
+                transactions: vec![carrier],
+                ommers: vec![],
+                withdrawals: Some(Default::default()),
+            },
+        },
+        vec![sender],
+    );
+    let evm_config =
+        N42EvmConfig::with_evm_factory(spec.clone(), N42EvmFactory::with_fast_transfers(false));
+    let output = BasicBlockExecutor::new(evm_config, db)
+        .execute(&block)
+        .expect("the block executes");
+    let landed = output.state.state[&addr(AUTHORITY)]
+        .info
+        .clone()
+        .expect("the authority's post-state");
+    assert_eq!(
+        landed.code_hash,
+        keccak256(delegation(DELEGATE)),
+        "the delegation landed"
+    );
+    // The authority among the accounts the block leaves with code (the
+    // system contracts it touched are the others).
+    assert!(
+        n42_node::p1_admission::accounts_with_code(&ExecutionOutcome::new(
+            output.state.clone(),
+            vec![output.result.receipts.clone()],
+            1,
+            vec![],
+        ))
+        .contains(&addr(AUTHORITY))
+    );
+
+    // The canonical-state update, as the node's eviction task sees it.
+    let chain = Chain::<N42Primitives>::new(
+        [block],
+        ExecutionOutcome::new(output.state, vec![output.result.receipts], 1, vec![]),
+        Default::default(),
+    );
+    n42_node::p1_admission::evict_on_canonical_updates(
+        pool.clone(),
+        futures::stream::iter([CanonStateNotification::Commit {
+            new: Arc::new(chain),
+        }]),
+    )
+    .await;
+    assert!(pool.get(pending.hash()).is_none(), "gone by hash");
+    assert!(
+        !pool
+            .pending_transactions()
+            .iter()
+            .any(|tx| tx.hash() == pending.hash())
+    );
+    assert!(pool.get(other.hash()).is_some(), "other senders stay");
+
+    // The state now holds the delegation: the sender's next is refused.
+    provider.add_account(
+        addr(AUTHORITY),
+        ExtendedAccount::new(1, U256::from(10).pow(U256::from(20)))
+            .with_bytecode(delegation(DELEGATE)),
+    );
+    assert_eq!(
+        submit_raw(&pool, &transfer(&spec, AUTHORITY, 1).encoded_2718()).await,
+        refusal(SENDER_WITH_CODE)
+    );
 }

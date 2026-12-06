@@ -1,5 +1,5 @@
 use crate::native_pool::N42PooledTransaction;
-use crate::p1_admission::SelfSponsoredAuthorization;
+use crate::p1_admission::Profile1Refusal;
 use alloy_consensus::transaction::TxHashRef as _;
 use alloy_primitives::B256;
 use n42_tx_types::N42TxEnvelope;
@@ -42,20 +42,17 @@ const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// Batched network transaction import payload sent from the orchestrator.
 pub type TxImportBatch = Vec<Vec<u8>>;
 
-/// The `reason` label of a network transaction refused because it carries a
-/// self-sponsored EIP-7702 authorization on Profile 1 (`crate::p1_admission`):
-/// dropped, never relayed (a refused transaction raises no pending event) and
-/// its peer not penalised.
-pub const SELF_SPONSORED_REASON: &str = "p1_self_sponsored_authorization";
-
 /// The `reason` label of `n42_tx_import_refused_total` for a pool refusal of
 /// a network transaction, or `None` when the pool already holds it (not a
 /// refusal).
 fn import_refusal_reason(error: &PoolError) -> Option<&'static str> {
     match &error.kind {
         PoolErrorKind::AlreadyImported => None,
-        PoolErrorKind::InvalidTransaction(e) if SelfSponsoredAuthorization::is(e) => {
-            Some(SELF_SPONSORED_REASON)
+        // A Profile-1 admission refusal (`crate::p1_admission`): dropped,
+        // never relayed (a refused transaction raises no pending event) and
+        // its peer not penalised.
+        PoolErrorKind::InvalidTransaction(e) if Profile1Refusal::of(e).is_some() => {
+            Profile1Refusal::of(e).map(Profile1Refusal::reason)
         }
         PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip7702(e)) => {
             Some(match e {
@@ -582,20 +579,26 @@ mod tests {
             import_refusal_reason(&PoolError::new(h, PoolErrorKind::ReplacementUnderpriced)),
             Some("other")
         );
-        let self_sponsored = PoolError::new(
-            h,
-            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Other(Box::new(
-                SelfSponsoredAuthorization,
-            ))),
-        );
-        assert_eq!(
-            import_refusal_reason(&self_sponsored),
-            Some("p1_self_sponsored_authorization")
-        );
-        assert!(
-            !self_sponsored.is_bad_transaction(),
-            "no peer penalty for a self-sponsored authorization"
-        );
+        for (refusal, label) in [
+            (
+                Profile1Refusal::SelfSponsoredAuthorization,
+                "p1_self_sponsored_authorization",
+            ),
+            (
+                Profile1Refusal::LegacyWithoutChainId,
+                "p1_legacy_without_chain_id",
+            ),
+            (Profile1Refusal::SenderWithCode, "p1_sender_with_code"),
+        ] {
+            let error = PoolError::new(
+                h,
+                PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Other(Box::new(
+                    refusal,
+                ))),
+            );
+            assert_eq!(import_refusal_reason(&error), Some(label));
+            assert!(!error.is_bad_transaction(), "no peer penalty: {label}");
+        }
     }
 
     mod bridge {
@@ -632,9 +635,11 @@ mod tests {
                 origin: TransactionOrigin,
                 transaction: Self::Transaction,
             ) -> TransactionValidationOutcome<Self::Transaction> {
-                if let Err(error) =
-                    crate::p1_admission::check_self_sponsored(self.profile1, &transaction)
-                {
+                let rules = crate::p1_admission::Rules {
+                    profile1: self.profile1,
+                    sender_code: None,
+                };
+                if let Err(error) = rules.check(&transaction) {
                     return TransactionValidationOutcome::Invalid(transaction, error);
                 }
                 TransactionValidationOutcome::Valid {
@@ -928,7 +933,10 @@ mod tests {
             assert!(!pool.contains(own.tx_hash()));
             assert!(pool.contains(sponsored.tx_hash()));
             assert!(!bridge.is_recently_imported(own.tx_hash()));
-            assert_eq!(refused_counter(&recorder, SELF_SPONSORED_REASON), 1);
+            assert_eq!(
+                refused_counter(&recorder, "p1_self_sponsored_authorization"),
+                1
+            );
             assert_eq!(refused_counter(&recorder, "other"), 0);
             assert_eq!(
                 deliver_pending(&mut bridge, &mut listener).await,

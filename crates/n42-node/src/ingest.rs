@@ -184,11 +184,9 @@ where
             if let Err(error) = crate::native_pool::check_upfront_cost(&tx) {
                 return TransactionValidationOutcome::Invalid(tx, error);
             }
-            // Profile 1: a self-sponsored authorization is never includable
-            // (`crate::p1_admission`), on this path too.
-            if let Err(error) =
-                crate::p1_admission::check_self_sponsored(crate::p1_admission::enforced(), &tx)
-            {
+            // Profile 1: the admission refusals (`crate::p1_admission`) on
+            // this path too.
+            if let Err(error) = crate::p1_admission::installed().check(&tx) {
                 return TransactionValidationOutcome::Invalid(tx, error);
             }
             // Use tx nonce as state_nonce so the pool sees NO nonce gap.
