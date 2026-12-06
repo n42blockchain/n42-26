@@ -642,15 +642,141 @@ async fn r3a_start_view_asks_each_member_as_its_connection_comes_up() {
     assert!(requested(&net).is_empty());
 }
 
+/// mxv1 case B (rule draft 5): a member restarts into its start view while
+/// the others, having moved on, are silent. No member has sent a consensus
+/// message and there are no bindings, so the validator peer map is empty
+/// and every connected peer is unmapped. R3(a) and R3(b) ask the connected
+/// unmapped peers (at most n per step), the TC arrives, and the node enters
+/// its own tenure in time.
+#[tokio::test]
+async fn restart_with_an_empty_member_map_asks_the_silent_connected_peers() {
+    // The other members' peers and one more connected peer: four, n = 4.
+    let silent: Vec<PeerId> = (0..N).map(|_| PeerId::random()).collect();
+    // The member leading the tenure that TC(10) leads to (VAT(10) = 16).
+    let probe = member(0, 10, vote_qc(7), vec![]).0;
+    let me = probe.engine.leader_index_of_view(16) as u8;
+    let (mut node, net) = member(me, 10, vote_qc(7), vec![]);
+    assert!(net.all_validator_peers().is_empty(), "nobody mapped");
+    // Profile 1 without PeerId bindings (mxv1): connected peers count
+    // toward AM42's quorum-of-peers gate.
+    node.unbound_validator_peers = true;
+    node.engine.set_proposal_floor(1);
+    node.am42.start_entry_pending = true;
+    for peer in &silent {
+        node.handle_network_event(NetworkEvent::PeerConnected(*peer))
+            .await;
+    }
+
+    // R3(a): the AM42 start Timeout(10) asks every connected peer.
+    node.track_am42().await;
+    assert_eq!(node.engine.current_view(), 10);
+    let asked = net.take_view_cert_requests();
+    assert!(!asked.is_empty(), "asked > 0");
+    assert!(asked.iter().all(|(_, view)| *view == 10));
+    assert_eq!(
+        sorted(asked.into_iter().map(|(p, _)| p).collect()),
+        sorted(silent.clone()),
+        "the unmapped connected peers"
+    );
+
+    // R3(b): the own Timeout arms the schedule; a due step asks them again
+    // (1.05 s after the (a) asks).
+    while let Ok(output) = node.output_rx.try_recv() {
+        node.handle_engine_output(output).await;
+    }
+    assert!(node.view_cert_deadline().is_some(), "(b) armed");
+    let now = std::time::Instant::now();
+    if let Some(cert) = node.view_cert.as_mut() {
+        cert.asker.on_own_timeout(
+            10,
+            now - Duration::from_secs(1),
+            now + Duration::from_secs(60),
+        );
+    }
+    node.fire_view_cert_ask();
+    let due = node.view_cert_deadline().expect("deferred (b) asks");
+    tokio::time::sleep_until(due).await;
+    node.fire_view_cert_ask();
+    assert_eq!(requested(&net), sorted(silent.clone()), "(b) asks them too");
+
+    // An unmapped peer answers with TC(10), verified as gossip: the node
+    // enters view 16, the first view of its own tenure, with no penalty.
+    reply(&mut node, silent[0], 10, tc_body(&timeout_cert(10))).await;
+    assert_eq!(node.engine.current_view(), 16);
+    assert_eq!(node.engine.leader_index_of_view(16), u32::from(me));
+    assert!(net.take_view_cert_penalties().is_empty());
+    assert_eq!(node.view_cert_deadline(), None, "asks cancelled");
+}
+
+/// R3 step bound (rule draft 5): every connected mapped member is asked in
+/// each step, plus at most n unmapped connected peers, rotating through
+/// them across steps; (a) asks at most n unmapped peers in the start view.
+#[tokio::test]
+async fn ask_steps_bound_unmapped_peers_to_n_and_rotate() {
+    let peers: Vec<PeerId> = (0..N).map(|_| PeerId::random()).collect();
+    // Members 0 and 1 are mapped (0 is this node); 2 and 3 are not yet.
+    let bindings = vec![(0, peers[0]), (1, peers[1])];
+    let (mut node, net) = member(0, 10, vote_qc(7), bindings);
+    // Seven unmapped connected peers: more than n = 4.
+    let unmapped: Vec<PeerId> = sorted((0..7).map(|_| PeerId::random()).collect());
+    node.handle_network_event(NetworkEvent::PeerConnected(peers[1]))
+        .await;
+    for peer in &unmapped {
+        node.handle_network_event(NetworkEvent::PeerConnected(*peer))
+            .await;
+    }
+
+    // (a): the mapped member and the first n unmapped peers.
+    node.view_cert_on_start_timeout(10);
+    let asked = requested(&net);
+    assert_eq!(asked.len(), 1 + N as usize);
+    assert!(asked.contains(&peers[1]));
+    assert!(!asked.contains(&peers[0]), "never itself");
+    // A later connection is not asked under (a): n were already.
+    let late = PeerId::random();
+    node.handle_network_event(NetworkEvent::PeerConnected(late))
+        .await;
+    assert!(requested(&net).is_empty());
+    node.handle_network_event(NetworkEvent::PeerDisconnected(late))
+        .await;
+
+    // (b) steps, 1.05 s apart so the client limit defers nothing.
+    let mut steps = Vec::new();
+    for _ in 0..2 {
+        let now = std::time::Instant::now() + Duration::from_millis(1_100);
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        if let Some(cert) = node.view_cert.as_mut() {
+            cert.asker.on_own_timeout(
+                10,
+                now - Duration::from_secs(1),
+                now + Duration::from_secs(60),
+            );
+        }
+        node.fire_view_cert_ask();
+        let asked = requested(&net);
+        assert_eq!(asked.len(), 1 + N as usize, "the member and n unmapped");
+        assert!(asked.contains(&peers[1]), "a mapped member every step");
+        steps.push(asked);
+    }
+    // Rotation: the two steps together reach all seven unmapped peers.
+    let reached: std::collections::HashSet<PeerId> = steps
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|p| *p != peers[1])
+        .collect();
+    assert_eq!(reached.len(), unmapped.len());
+}
+
 /// R3(b) and the limits: each scheduled ask sends one request to each
-/// connected member (never itself, never a stranger), and no member is
-/// asked twice within a second whatever the trigger.
+/// connected member (never itself), and no member is asked twice within
+/// a second whatever the trigger. (Unmapped peers: the step-bound test.)
 #[tokio::test]
 async fn r3b_scheduled_asks_one_request_per_member_and_the_client_limit() {
     let peers: Vec<PeerId> = (0..N).map(|_| PeerId::random()).collect();
     let bindings: Vec<(u32, PeerId)> = (0..N).map(|i| (u32::from(i), peers[i as usize])).collect();
     let (mut node, net) = member(0, 10, vote_qc(7), bindings);
-    for peer in peers.iter().skip(1).chain([&PeerId::random()]) {
+    for peer in peers.iter().skip(1) {
         node.handle_network_event(NetworkEvent::PeerConnected(*peer))
             .await;
     }

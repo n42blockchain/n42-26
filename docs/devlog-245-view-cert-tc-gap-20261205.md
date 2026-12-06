@@ -286,3 +286,149 @@ With the check disabled, the test fails: kind 1 jumps to view 26.
 
 On Profile 1, `set_fixed_membership(true)` resolves every epoch to the
 genesis set, so this path does not fire there.
+
+## 10. Fix: the member set after a restart (mxv1 case B), rule draft 6
+
+**What happened.** In the live mxv1 round, m3 restarted from its journal.
+Its view_cert asks went to nobody: `asked=0` at start and again at 1, 3, 7
+and 15 s.
+
+**Why.** The client's target set was `NetworkHandle::all_validator_peers`.
+`validator_peer_map` is filled only in two ways:
+
+- from a configured PeerId binding (`route_expected_validator_peer`);
+  mxv1's genesis has none;
+- after a verified single-validator consensus message from that peer
+  (`authenticate_validator_peer`).
+
+After a restart the other members had moved on and sent nothing, so the
+map stayed empty. The server's members-only gate (`is_known_validator_peer`)
+had the same gap: it refused a freshly restarted requester as
+`not_member`.
+
+**Why not bind peers at connect time.** Binding a peer to a validator
+index when it connects would need a proof of the index, and there is none
+before a consensus message:
+
+- Noise authenticates only the libp2p key.
+- identify carries a *claimed* index, mapped only against configured
+  bindings.
+- No H2 status exchange is signed with the validator's BLS key.
+
+**Superseded first fix: the static trusted list.** The first version of
+this PR (commit eecdbc0) asked and served the operator's static trusted
+peers (`N42_TRUSTED_PEERS` and the dialed validator addresses). rs's rule
+amendment, draft 5, replaced that with the rule below, so the trusted
+list, its handle method and its trait method were removed again (commit
+add1873). Draft 6 then changed only the global limit (see below).
+
+**The rule: draft 6 (rs).** File `tc-gap-rule-draft.md`, sha256
+`e6e5cf88f181652ca4c3691475954b9b5ba8e1ab0a7153c5747448894cde205a`
+(draft 5 was `a3b2ead6f9a09df524360b78ae6b808293b5a55c70eaf4d16c5b3ccc94d443ca`).
+
+- R2 (server):
+  - It answers any connected peer. It never refuses one only because it
+    has seen no consensus message from it, or cannot map it to a member.
+  - Per-peer limit: one reply per second, keyed by the libp2p peer id.
+  - Global limit: G = 2 (n − 1) + 8 replies per second in total to peers
+    not mapped to a member. n is the validator count of the set of the
+    server's current view, so G is 14 at n = 4 and 20 at n = 7. Draft 6:
+    G counts and applies only to unmapped peers; a mapped member is held
+    to the per-peer limit alone. Under draft 5, G was shared, so about G
+    stranger peer ids asking once a second could use it up and starve the
+    members. Residual (in the rule): right after the server's own cold
+    start, before a member is mapped, that member competes for G until
+    its first signed message.
+  - The per-peer map is bounded with at least G + n entries (draft 6:
+    member replies are recorded too). Entries older than 1 s may be
+    evicted, and a full map never refuses what the two limits would admit.
+  - Every refusal is logged at debug or above.
+- R3 (client): "ask" means every mapped connected member, plus at most n
+  connected unmapped peers per ask step, rotating through them across
+  steps. The schedule, the 1.05 s spacing and the cancel rules are
+  unchanged.
+- R4 (receipt): applies whatever the sender.
+  - A reply from an unmapped peer is verified exactly as gossip.
+  - An unverifiable or low reply is dropped without penalty.
+  - An invalid reply counts against the transport peer.
+
+**Implementation.**
+
+- `n42_network::view_cert::view_cert_global_limit(n)` is the one place
+  that fixes G.
+- `ViewCertServeGate` replaces the members-only gate and the serve queue.
+  - The service passes `mapped` = `is_known_validator_peer(peer)` at the
+    moment of the request (a configured binding or an authenticated
+    consensus message).
+  - An unmapped peer is checked against the global window
+    (`GlobalReplyLimiter`, a 1 s deque) before the per-peer limiter, and
+    charged to it when admitted. It takes the bounded stranger path of
+    `ServeLimiter`: 4,096 entries, stale ones evicted first, and the
+    oldest evicted rather than refusing.
+  - A mapped member skips the global check, is not charged to it, and
+    takes the member path of the per-peer limiter (at most one entry per
+    member).
+  - The map bound: a const assertion requires `ServeLimiter::MAX_STRANGERS`
+    (4,096) ≥ G + n at `VIEW_CERT_MAX_SIZED_COMMITTEE` = 1024 (3,078), and
+    a test checks it for every n from 1 to 1024.
+  - A refused request is charged to neither limit.
+  - Refusals are counted in `n42_view_cert_requests_dropped_total{reason}`,
+    with reason `not_serving`, `global_limit`, `rate_limited` or
+    `queue_full`. They are logged at debug, at most once per second per
+    reason, with the suppressed count.
+- n reaches the network through `ConsensusNetwork::set_view_cert_committee_size`.
+  The orchestrator sets it on every view change from
+  `validator_set_for_view(current_view)`. It is an atomic on the handle.
+- **Client.** `view_cert_peer_classes` splits the connected peers into two
+  sorted lists, both excluding this node's own index:
+  - the mapped members;
+  - the peers not in `all_validator_peers`.
+
+  The targets differ by trigger:
+  - An R3(b) step takes every mapped member plus n unmapped peers, from a
+    rotating cursor.
+  - R3(a) asks each mapped member once. It also asks each unmapped peer
+    once as its connection comes up, until n of them have been asked in
+    the start view (`ViewCertAsker::start_ask_unmapped`).
+- Receipt is unchanged: it already verified every reply through the gossip
+  path, dropped an unknown-epoch reply, and penalised the transport peer
+  that sent an invalid certificate.
+
+**Tests.**
+
+- `restart_with_an_empty_member_map_asks_the_silent_connected_peers`
+  (orchestrator), with no member mapped and four silent connected peers:
+  - R3(a) at the AM42 start asks them (asked > 0), and R3(b) asks them
+    again.
+  - An unmapped peer's TC(10) moves the node to view 16, the first view of
+    its own tenure, with no penalty, and the asks are cancelled.
+- `ask_steps_bound_unmapped_peers_to_n_and_rotate` (orchestrator), with
+  seven unmapped peers and one mapped member:
+  - (a) asks the member and four unmapped peers, and a later connection is
+    not asked;
+  - each of two (b) steps asks the member and four unmapped peers;
+  - together the two steps reach all seven.
+- `view_cert_serves_any_connected_peer_once_per_second` (libp2p): a mapped
+  member is not answered twice within a second, and an unmapped,
+  unauthenticated connected peer is answered.
+- `r2_gate_serves_any_peer_once_per_second_under_the_global_limit`:
+  - fourteen peers are admitted at n = 4 and the fifteenth is refused as
+    `global_limit`;
+  - the per-peer limit is unchanged;
+  - a refusal charges nothing;
+  - the window moves on.
+- `r2_gate_map_bound_never_refuses_what_the_limits_admit`: 8,192 distinct
+  peers under G are all admitted.
+- `r2_draft6_members_are_never_starved_by_the_global_limit`:
+  - 14 unmapped peers saturate G at n = 4 and the 15th is still refused;
+  - a mapped member is then served anyway;
+  - unmapped replies are charged to G and member replies are not;
+  - the member's per-peer limit still holds.
+- `r2_draft6_limiter_map_holds_g_plus_n`: the map bound for n up to 1024.
+- `r2_global_limit_is_2_n_minus_1_plus_8_per_second` and
+  `r3a_unmapped_peers_are_asked_at_most_n_per_start_view` (unit).
+- With the fix removed, both reproduction tests fail:
+  - with the unmapped peers dropped from the client targets, the
+    orchestrator test fails with `asked > 0`;
+  - with the members-only gate restored, the libp2p test fails with "an
+    unmapped connected peer is served".

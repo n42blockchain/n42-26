@@ -6658,6 +6658,8 @@ mod tests {
             Arc<Mutex<Vec<(u64, n42_network::view_cert::ViewCertResponse)>>>,
         /// TC gap: each view-cert penalty.
         view_cert_penalties: Arc<Mutex<Vec<(n42_network::PeerId, &'static str)>>>,
+        /// TC gap: the committee size last given for the global limit.
+        view_cert_committee: Arc<Mutex<usize>>,
     }
 
     impl MockConsensusNetwork {
@@ -7240,6 +7242,10 @@ mod tests {
                 .expect("mock direct messages lock")
                 .push((peer, msg));
             Ok(())
+        }
+
+        fn set_view_cert_committee_size(&self, n: usize) {
+            *self.view_cert_committee.lock().expect("mock committee lock") = n;
         }
 
         fn all_validator_peers(&self) -> Vec<(u32, n42_network::PeerId)> {

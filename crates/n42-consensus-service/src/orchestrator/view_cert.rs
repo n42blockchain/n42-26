@@ -1,31 +1,37 @@
-//! TC gap, node side: `/rpc/view_cert/1/ssz_snappy` (cross-client rule
-//! draft 3; `n42_network::view_cert` holds the wire, the server's choice,
-//! the client's schedule and limiter).
+//! TC gap, node side: `/rpc/view_cert/1/ssz_snappy` (cross-client rule,
+//! draft 6; `n42_network::view_cert` holds the wire, the server's choice,
+//! the client's schedule and limiters).
 //!
-//! Server (R2): a member's request for view `v` is answered with the
-//! highest-ranked certificate this node holds as verified (the lock, the
-//! last CommitQC, the highest TC it formed or verified, the best entry
-//! certificate; never a JC), ranked by `enter(cert)` with the QC winning a
-//! tie, when it enters above `v`; RESOURCE_UNAVAILABLE otherwise. The body
-//! is unsigned, so the E < S silence of view reports does not apply. The
-//! network layer answers members only, once per member and second.
+//! Server (R2): a request for view `v` from any connected peer is answered
+//! with the highest-ranked certificate this node holds as verified (the
+//! lock, the last CommitQC, the highest TC it formed or verified, the best
+//! entry certificate; never a JC), ranked by `enter(cert)` with the QC
+//! winning a tie, when it enters above `v`; RESOURCE_UNAVAILABLE otherwise.
+//! The body is unsigned, so the E < S silence of view reports does not
+//! apply. The network layer limits replies to one per peer and second, and
+//! replies to peers not mapped to a member to `G = 2 * (n - 1) + 8` per
+//! second in total (draft 6: members are never held to G); this node keeps
+//! `n`, the validator count of its current view's set, up to date there.
 //!
-//! Client (R3): (a) in the AM42 start view after the AM42 Timeout, each
-//! member is asked once as soon as its connection is up; (b) after each own
-//! Timeout(v) (timer, AM33(b) join, AM42), every connected member is asked
-//! at 1, 3 and 7 s, then every 8 s, before the armed timeout of v. Any view
-//! change cancels every pending ask. One request per member per ask, and at
-//! most one per member per second whatever the trigger.
+//! Client (R3): "ask" means every connected mapped member plus at most n
+//! connected peers not mapped to a member yet, rotating through them across
+//! steps. (a) In the AM42 start view after the AM42 Timeout, each such peer
+//! is asked once as soon as its connection is up. (b) After each own
+//! Timeout(v) (timer, AM33(b) join, AM42) an ask runs at 1, 3 and 7 s, then
+//! every 8 s, before the armed timeout of v. Any view change cancels every
+//! pending ask. One request per peer per ask, and consecutive requests to a
+//! peer at least 1.05 s apart (delayed, never skipped).
 //!
-//! Receipt (R4): a reply entering at or below the current view is ignored
-//! without penalty, and one whose epoch's validator set is not known yet is
-//! dropped without penalty (draft 4; the next ask retries). Otherwise its
-//! certificate goes through the gossip path:
-//! a QC as the unsigned PrepareQC (kind 1) or Decide (kind 2) gossip
-//! message carrying it, through [`ConsensusService::process_consensus_message`];
-//! a TC through the engine's NewView TC path
+//! Receipt (R4), whatever the sender: a reply entering at or below the
+//! current view is ignored without penalty, and one whose epoch's validator
+//! set is not known yet is dropped without penalty (the next ask retries).
+//! Otherwise its certificate goes through the gossip path: a QC as the
+//! unsigned PrepareQC (kind 1) or Decide (kind 2) gossip message carrying
+//! it, through [`ConsensusService::process_consensus_message`]; a TC
+//! through the engine's NewView TC path
 //! (`ConsensusEngine::process_view_cert_tc`). A certificate that fails to
-//! decode or to verify counts as one misbehaviour of its sender.
+//! decode or to verify counts as one misbehaviour of the transport peer
+//! that sent it.
 
 use super::ConsensusService;
 use n42_consensus::N42ConsensusError;
@@ -45,6 +51,10 @@ pub(super) struct ViewCertNode {
     pub(super) limiter: AskLimiter,
     /// Requests sent (tests, logs).
     pub(super) requests_sent: u64,
+    /// R3 (draft 5): where the next ask step starts in the unmapped peers.
+    pub(super) unmapped_cursor: usize,
+    /// R2: the committee size last given to the network's global limit.
+    pub(super) committee: usize,
 }
 
 /// R4: an engine refusal that proves the certificate bad (one misbehaviour
@@ -67,6 +77,7 @@ impl ConsensusService {
     /// ask for them (R2, R3).
     pub fn with_view_cert(mut self) -> Self {
         self.view_cert = Some(ViewCertNode::default());
+        self.view_cert_sync_view();
         self
     }
 
@@ -99,27 +110,55 @@ impl ConsensusService {
 
     // ------------------------------------------------------------ client
 
-    /// The other members' peers that are connected now, one per peer.
-    fn view_cert_connected_members(&self) -> Vec<PeerId> {
+    /// `n`: the validator count of the set of the current view.
+    fn view_cert_committee(&self) -> usize {
+        self.engine
+            .epoch_manager()
+            .validator_set_for_view(self.engine.current_view())
+            .len() as usize
+    }
+
+    /// The connected peers to ask (rule draft 5), never this node: the
+    /// other members this node maps to a connected peer, and the connected
+    /// peers not mapped to any member yet (right after a restart no member
+    /// has sent a consensus message, so none is mapped). Both sorted.
+    fn view_cert_peer_classes(&self) -> (Vec<PeerId>, Vec<PeerId>) {
         let my_index = self.engine.my_index();
-        let mut peers: Vec<PeerId> = self
-            .network
-            .all_validator_peers()
+        let map = self.network.all_validator_peers();
+        let mapped: std::collections::HashSet<PeerId> = map.iter().map(|(_, peer)| *peer).collect();
+        let mut members: Vec<PeerId> = map
             .into_iter()
             .filter(|(index, peer)| *index != my_index && self.connected_peers.contains(peer))
             .map(|(_, peer)| peer)
             .collect();
-        peers.sort_unstable();
-        peers.dedup();
-        peers
+        members.sort_unstable();
+        members.dedup();
+        let mut unmapped: Vec<PeerId> = self
+            .connected_peers
+            .iter()
+            .filter(|peer| !mapped.contains(*peer))
+            .copied()
+            .collect();
+        unmapped.sort_unstable();
+        unmapped.dedup();
+        (members, unmapped)
     }
 
-    fn is_other_member_peer(&self, peer: &PeerId) -> bool {
-        let my_index = self.engine.my_index();
-        self.network
-            .all_validator_peers()
-            .into_iter()
-            .any(|(index, known)| index != my_index && known == *peer)
+    /// One ask step's targets: every connected mapped member, then at most
+    /// `n` unmapped connected peers, rotating through them across steps.
+    fn view_cert_step_targets(&mut self) -> Vec<PeerId> {
+        let n = self.view_cert_committee();
+        let (mut targets, unmapped) = self.view_cert_peer_classes();
+        let Some(node) = self.view_cert.as_mut() else {
+            return Vec::new();
+        };
+        if !unmapped.is_empty() {
+            let start = node.unmapped_cursor % unmapped.len();
+            let take = n.min(unmapped.len());
+            targets.extend(unmapped.iter().cycle().skip(start).take(take).copied());
+            node.unmapped_cursor = (start + take) % unmapped.len();
+        }
+        targets
     }
 
     /// One request for the current view to each of `peers`, through the
@@ -174,6 +213,14 @@ impl ConsensusService {
                 debug!(target: "n42::cl::rejoin", view, deferred, "view cert asks cancelled by a view change");
             }
         }
+        // R2: the server's global limit follows the current view's set.
+        let n = self.view_cert_committee();
+        if let Some(node) = self.view_cert.as_mut()
+            && node.committee != n
+        {
+            node.committee = n;
+            self.network.set_view_cert_committee_size(n);
+        }
     }
 
     /// R3(a): the AM42 start entry announced Timeout(`view`) and the node is
@@ -183,28 +230,45 @@ impl ConsensusService {
         if !self.view_cert_enabled() || self.engine.current_view() != view {
             return;
         }
-        let members = self.view_cert_connected_members();
+        let n = self.view_cert_committee();
+        let (members, unmapped) = self.view_cert_peer_classes();
         let Some(node) = self.view_cert.as_mut() else {
             return;
         };
         node.asker.arm_start(view);
-        let due: Vec<PeerId> = members
+        let mut due: Vec<PeerId> = members
             .into_iter()
             .filter(|peer| node.asker.start_ask(view, *peer))
             .collect();
+        due.extend(
+            unmapped
+                .into_iter()
+                .filter(|peer| node.asker.start_ask_unmapped(view, *peer, n)),
+        );
         self.send_view_cert_asks(due, "start");
     }
 
-    /// R3(a): a connection is up; ask that member if (a) is armed.
+    /// R3(a): a connection is up; if (a) is armed, ask that peer: a mapped
+    /// member always, an unmapped peer while fewer than `n` were asked.
     pub(super) fn view_cert_on_peer_connected(&mut self, peer: PeerId) {
-        if !self.view_cert_enabled() || !self.is_other_member_peer(&peer) {
+        if !self.view_cert_enabled() {
             return;
         }
         let view = self.engine.current_view();
+        let n = self.view_cert_committee();
+        let (members, unmapped) = self.view_cert_peer_classes();
         let Some(node) = self.view_cert.as_mut() else {
             return;
         };
-        if node.asker.start_ask(view, peer) {
+        let ask = if members.contains(&peer) {
+            node.asker.start_ask(view, peer)
+        } else if unmapped.contains(&peer) {
+            node.asker.start_ask_unmapped(view, peer, n)
+        } else {
+            // Mapped to this node's own index, or not connected.
+            false
+        };
+        if ask {
             self.send_view_cert_asks(vec![peer], "connection up");
         }
     }
@@ -247,7 +311,7 @@ impl ConsensusService {
             self.send_view_cert_requests(ready, 0, "deferred");
         }
         if scheduled {
-            let members = self.view_cert_connected_members();
+            let members = self.view_cert_step_targets();
             self.send_view_cert_asks(members, "after own timeout");
         }
     }

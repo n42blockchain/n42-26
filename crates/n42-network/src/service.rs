@@ -934,6 +934,10 @@ pub struct NetworkHandle {
     /// and successful consensus-message authentication can later overwrite it with
     /// a stronger binding for the same validator index.
     validator_peer_map: Arc<RwLock<HashMap<u32, PeerId>>>,
+    /// TC gap R2: the validator count `n` of the set of the node's current
+    /// view, set by the node layer; the view_cert server's global limit is
+    /// `view_cert_global_limit(n)`. 0 until set.
+    view_cert_committee: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl NetworkHandle {
@@ -945,7 +949,15 @@ impl NetworkHandle {
             command_tx,
             priority_tx,
             validator_peer_map: Arc::new(RwLock::new(HashMap::new())),
+            view_cert_committee: Arc::default(),
         }
+    }
+
+    /// TC gap R2: the validator count of the set of the current view, which
+    /// sizes the view_cert server's global reply limit.
+    pub fn set_view_cert_committee_size(&self, n: usize) {
+        self.view_cert_committee
+            .store(n, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns the PeerId for a given validator index, if known.
@@ -1440,7 +1452,14 @@ pub struct NetworkService {
     /// TC gap: inbound view-cert requests handed to the node layer, by
     /// local id. Members only (strangers are never queued), behind the
     /// one-reply-per-member-and-second limiter.
-    view_cert_queue: ServeQueue<libp2p::request_response::ResponseChannel<ViewCertResponse>>,
+    /// TC gap R2: the per-peer and global reply limits (rule draft 6).
+    view_cert_gate: crate::view_cert::ViewCertServeGate<
+        libp2p::request_response::ResponseChannel<ViewCertResponse>,
+    >,
+    /// The validator count behind the global limit, shared with the handle.
+    view_cert_committee: Arc<std::sync::atomic::AtomicUsize>,
+    /// Last debug log per refusal reason, and the refusals since.
+    view_cert_refusal_log: HashMap<&'static str, (Instant, u64)>,
     /// TC gap: outbound requests and the view each carried.
     pending_view_cert_requests: HashMap<libp2p::request_response::OutboundRequestId, (PeerId, u64)>,
     /// TC gap: penalties per peer (certificates that failed verification).
@@ -1969,10 +1988,12 @@ impl NetworkService {
         let h2_v4_topic_hash = h2_v4_observer_topic.map(|topic| topic.hash());
 
         let validator_peer_map = Arc::new(RwLock::new(HashMap::new()));
+        let view_cert_committee = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let handle = NetworkHandle {
             command_tx,
             priority_tx,
             validator_peer_map: validator_peer_map.clone(),
+            view_cert_committee: view_cert_committee.clone(),
         };
 
         let service = Self {
@@ -2014,11 +2035,9 @@ impl NetworkService {
             view_report_queue: ServeQueue::default(),
             pending_view_report_requests: HashMap::new(),
             view_report_penalties: HashMap::new(),
-            view_cert_queue: ServeQueue::new(
-                crate::view_report::ServeLimiter::new(crate::view_cert::VIEW_CERT_SERVE_INTERVAL),
-                0,
-                ServeQueue::<()>::PENDING_FOR,
-            ),
+            view_cert_gate: crate::view_cert::ViewCertServeGate::default(),
+            view_cert_committee,
+            view_cert_refusal_log: HashMap::new(),
             pending_view_cert_requests: HashMap::new(),
             view_cert_penalties: HashMap::new(),
             block_announce_topic_hash,
@@ -5151,6 +5170,24 @@ impl NetworkService {
 
     /// Whether `peer` is known to be a member: a configured validator
     /// binding, or a peer authenticated as a validator.
+    /// TC gap R2: logs a refused view_cert request at debug, at most once
+    /// per second per reason (with the count suppressed since), and counts
+    /// it in `n42_view_cert_requests_dropped_total{reason}`.
+    fn note_view_cert_refusal(&mut self, peer: PeerId, reason: &'static str) {
+        metrics::counter!("n42_view_cert_requests_dropped_total", "reason" => reason).increment(1);
+        let now = Instant::now();
+        let entry = self
+            .view_cert_refusal_log
+            .entry(reason)
+            .or_insert((now - Duration::from_secs(2), 0));
+        if now.saturating_duration_since(entry.0) >= Duration::from_secs(1) {
+            tracing::debug!(target: "n42::net", %peer, reason, suppressed = entry.1, "view cert request refused");
+            *entry = (now, 0);
+        } else {
+            entry.1 += 1;
+        }
+    }
+
     fn is_known_validator_peer(&self, peer: &PeerId) -> bool {
         self.authenticated_peer_validator_map.contains_key(peer)
             || self
@@ -5264,24 +5301,32 @@ impl NetworkService {
                 ..
             } => {
                 // Served on the swarms that serve view reports (Profile-1
-                // participants); members only.
-                if !self.view_report_serving || !self.is_known_validator_peer(&peer) {
-                    // No reply: the channel drops and the stream closes.
-                    metrics::counter!("n42_view_cert_requests_dropped_total", "reason" => "not_member")
-                        .increment(1);
+                // participants) to ANY connected peer (rule draft 6): never
+                // refused only because the peer is not mapped to a member
+                // yet. Two limits: one reply per peer and second (bounded
+                // map, oldest evicted), and the global limit G, which counts
+                // and applies to unmapped peers only. A refusal closes the
+                // stream without a reply.
+                if !self.view_report_serving {
+                    self.note_view_cert_refusal(peer, "not_serving");
                     return;
                 }
-                let request_id = match self.view_cert_queue.offer(
+                let committee = self
+                    .view_cert_committee
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                // Draft 6: a peer mapped to a member at this moment skips
+                // the global limit (the per-peer limit still applies).
+                let mapped = self.is_known_validator_peer(&peer);
+                let request_id = match self.view_cert_gate.offer(
                     peer,
-                    true,
+                    mapped,
                     channel,
                     Instant::now(),
+                    committee,
                 ) {
                     Ok(request_id) => request_id,
-                    Err((refusal, _channel)) => {
-                        tracing::trace!(target: "n42::net", %peer, ?refusal, "view cert request dropped");
-                        metrics::counter!("n42_view_cert_requests_dropped_total", "reason" => "rate_limited")
-                                .increment(1);
+                    Err((reason, _channel)) => {
+                        self.note_view_cert_refusal(peer, reason);
                         return;
                     }
                 };
@@ -6048,7 +6093,7 @@ impl NetworkService {
                 request_id,
                 response,
             } => {
-                let Some(channel) = self.view_cert_queue.take(request_id) else {
+                let Some(channel) = self.view_cert_gate.take(request_id) else {
                     return;
                 };
                 let _ = self
@@ -8221,11 +8266,8 @@ mod view_report_tests {
             Some(NetworkEvent::ViewReportRequest { request_id: 3, .. })
         ));
     }
-
-    /// TC gap R2 over a real libp2p connection: a member is answered at
-    /// most once per second, a stranger never (no reply: the stream closes).
     #[tokio::test]
-    async fn view_cert_serves_members_only_once_per_second() {
+    async fn view_cert_serves_any_connected_peer_once_per_second() {
         use crate::view_cert::{ViewCertBody, ViewCertResponse};
         let genesis = B256::repeat_byte(0x43);
         let member_key = libp2p::identity::Keypair::generate_ed25519();
@@ -8248,7 +8290,7 @@ mod view_report_tests {
             HashMap::from([(1, member_peer)]),
         );
         let (member, member_handle, mut member_rx, _) = build(member_key, HashMap::new());
-        let (stranger, stranger_handle, mut stranger_rx, _) = build(
+        let (stranger, stranger_handle, mut stranger_rx, stranger_peer) = build(
             libp2p::identity::Keypair::generate_ed25519(),
             HashMap::new(),
         );
@@ -8304,9 +8346,10 @@ mod view_report_tests {
                 }
             }
         };
-        assert_eq!(reply, ViewCertResponse::Cert(body));
+        assert_eq!(reply, ViewCertResponse::Cert(body.clone()));
 
-        // Within the second the member is not answered; a stranger never is.
+        // Within the second the member is not answered; the unmapped peer
+        // is, on its own per-peer allowance.
         member_handle.request_view_cert(server_peer, 17).unwrap();
         stranger_handle.request_view_cert(server_peer, 18).unwrap();
         let mut member_outcome = None;
@@ -8315,10 +8358,16 @@ mod view_report_tests {
             while member_outcome.is_none() || stranger_outcome.is_none() {
                 tokio::select! {
                     Some(event) = server_rx.recv() => {
-                        assert!(
-                            !matches!(event, NetworkEvent::ViewCertRequest { .. }),
-                            "neither request is handed up"
-                        );
+                        if let NetworkEvent::ViewCertRequest { request_id, view, peer } = event {
+                            assert_eq!(
+                                (peer, view),
+                                (stranger_peer, 18),
+                                "the rate-limited member is not handed up"
+                            );
+                            server_handle
+                                .respond_view_cert(request_id, ViewCertResponse::Cert(body.clone()))
+                                .unwrap();
+                        }
                     }
                     Some(event) = member_rx.recv() => {
                         if let NetworkEvent::ViewCertResponse { view: 17, outcome, .. } = event {
@@ -8336,7 +8385,12 @@ mod view_report_tests {
         .await
         .expect("both hear an outcome");
         assert!(member_outcome.unwrap().is_err(), "rate limited: no reply");
-        assert!(stranger_outcome.unwrap().is_err(), "a stranger: no reply");
+        assert_eq!(
+            stranger_outcome
+                .unwrap()
+                .expect("an unmapped connected peer is served"),
+            ViewCertResponse::Cert(body)
+        );
         for task in tasks {
             task.abort();
         }
