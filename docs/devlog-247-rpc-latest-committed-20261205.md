@@ -361,8 +361,17 @@ could answer `latest` = B.
     the FCU lands and the next reads `safe` just after.
   - reth's tags are read only when a request names one of them. Counter:
     `n42_rpc_tag_capped_total{tag}`.
-  - Side effect at a CP1 start: the init writes safe = finalized = P while latest = P, so
-    the tags now answer P − 1, which is the E14 value.
+  - The snapshot pivot is treated like genesis (coordinator correction, under PR-A #124 as
+    accepted by n42-b2 and rs):
+    - after a bundle start, safe = finalized = P from the first RPC answer; mxv1's Q5
+      acceptance checked 162/162;
+    - P − 1 has no state (stateFrom = P), so a safe-tagged state query at P − 1 would
+      answer -32010;
+    - so while N = P, the lowest state block, latest = safe = finalized = P and the clamp
+      does not apply;
+    - once N > P, the clamp applies, and safe = N − 1 ≥ P;
+    - the node passes P with `CommittedTip::set_snapshot_pivot`, taken from the CP1 anchor
+      record.
 - **Tests:**
   - `n42-consensus-service`:
     - `orchestrator::tests::rpc_latest_is_published_before_the_forkchoice_moves_safe`: the
@@ -376,3 +385,7 @@ could answer `latest` = B.
     - `at_genesis_every_tag_is_block_zero`;
     - `a_head_published_ahead_of_its_forkchoice_waits_for_reth`;
     - `safe_and_finalized_are_answered_at_most_one_below_latest`.
+    - `a_cp1_start_answers_latest_at_the_pivot_without_its_body` now also checks:
+      - at N = P, the safe and finalized header and state answer P;
+      - at N = P + 1, after an out-of-order FCU has put reth's tags at P + 1, they
+        answer P.

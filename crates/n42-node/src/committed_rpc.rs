@@ -162,6 +162,9 @@ struct TipInner {
     resolved: Mutex<Option<(B256, u64)>>,
     /// The execution head last reported as ahead of `latest`.
     held_reported: AtomicU64,
+    /// A CP1 node's snapshot pivot P: its lowest state block, whose tags
+    /// the init set to P itself.
+    pivot: OnceLock<u64>,
 }
 
 impl std::fmt::Debug for CommittedTip {
@@ -188,6 +191,12 @@ impl CommittedTip {
     /// Whether a committed head is published to this resolver.
     pub fn is_attached(&self) -> bool {
         self.inner.head.is_some()
+    }
+
+    /// A CP1 node: the snapshot pivot `pivot` is the lowest block with
+    /// state, and `safe = finalized = P` there (PR-A, accepted Q5).
+    pub fn set_snapshot_pivot(&self, pivot: u64) {
+        let _ = self.inner.pivot.set(pivot);
     }
 
     /// Gives the resolver the execution layer's chain. Once only.
@@ -282,9 +291,13 @@ impl CommittedTip {
     /// The tags at `latest`: E14 holds `safe` (and `finalized`) at or below
     /// `latest - 1`. reth moves them in the forkchoice update that makes the
     /// next head canonical, which can land before `latest` moves to it; a
-    /// tag above `latest - 1` is answered as `latest - 1` (0 at genesis).
+    /// tag above `latest - 1` is answered as `latest - 1`. The lowest state
+    /// block is the exception, where all three tags name it: genesis, and a
+    /// CP1 node's pivot P while `latest = P` (P - 1 has no state). Above P,
+    /// `safe = latest - 1 >= P`.
     fn tags(&self, latest: u64) -> Tags {
-        let cap = latest.saturating_sub(1);
+        let lowest = latest == 0 || self.inner.pivot.get() == Some(&latest);
+        let cap = if lowest { latest } else { latest - 1 };
         let chain = self.inner.chain.get();
         let capped = |tag: &'static str, number: Option<u64>| {
             number.map(|number| {

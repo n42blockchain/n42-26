@@ -3036,6 +3036,9 @@ fn main() {
         let committed_head = (!observer_mode)
             .then(n42_consensus_service::committed_head::CommittedHeadHandle::default);
         let committed_tip = n42_node::committed_rpc::CommittedTip::new(committed_head.clone());
+        if let Some((pivot, _)) = cp1_start {
+            committed_tip.set_snapshot_pivot(pivot);
+        }
         let mut n42_node = N42Node::new(consensus_state.clone())
             .with_validator_set_resolver(validator_set_resolver)
             .with_header_profile(header_profile)

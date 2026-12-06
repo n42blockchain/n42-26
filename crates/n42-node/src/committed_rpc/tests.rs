@@ -881,6 +881,9 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
     let head = CommittedHeadHandle::default();
     let tip = CommittedTip::new(Some(head.clone()));
     tip.set_chain(chain.clone());
+    // The init stores safe = finalized = P (PR-A).
+    *chain.tags.lock().unwrap() = Some((P, P));
+    tip.set_snapshot_pivot(P);
     let d1 = D1 { chain, head, tip };
     d1.commit(P);
     let bounds = SnapshotBounds::at(P, h(P + 1));
@@ -927,6 +930,19 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
         json!("0xa")
     );
     result(&url, "eth_getBalance", json!([who, {"blockHash": h(P)}])).await;
+    // At N = P the tags name P, as at genesis: P - 1 has no state.
+    for tag in ["safe", "finalized"] {
+        assert_eq!(
+            result(&url, "eth_getHeaderByNumber", json!([tag])).await["number"],
+            json!("0xa"),
+            "{tag} at N = P"
+        );
+        assert_eq!(
+            result(&url, "eth_getBalance", json!([who, tag])).await,
+            json!("0xa"),
+            "{tag} state at N = P"
+        );
+    }
 
     let below = |answer: &Value, what: &str| {
         assert_eq!(
@@ -969,9 +985,24 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
         "{ancestor}"
     );
 
-    // P + 1 executes and commits: its block is real and served.
+    // P + 1 executes and commits: its block is real and served. reth's
+    // forkchoice may already have moved the tags to P + 1 (out of order);
+    // safe and finalized answer P = N - 1.
     d1.el_head(P + 1);
+    *d1.chain.tags.lock().unwrap() = Some((P + 1, P + 1));
     d1.commit(P + 1);
+    for tag in ["safe", "finalized"] {
+        assert_eq!(
+            result(&url, "eth_getHeaderByNumber", json!([tag])).await["number"],
+            json!("0xa"),
+            "{tag} at N = P + 1"
+        );
+        assert_eq!(
+            result(&url, "eth_getBalance", json!([who, tag])).await,
+            json!("0xa"),
+            "{tag} state at N = P + 1"
+        );
+    }
     assert_eq!(
         result(&url, "eth_blockNumber", json!([])).await,
         json!("0xb")
