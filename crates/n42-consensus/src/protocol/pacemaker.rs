@@ -25,9 +25,10 @@ use tokio::time::{Instant, Sleep};
 /// fast timeouts on local/regional deployments.
 ///
 /// Profile 1 pins the base ([`Self::set_base_pinned`]): its genesis config
-/// digest commits to `baseTimeoutMs`/`maxTimeoutMs`, so every member arms
-/// exactly the configured base (backed off per the rule above) and the
-/// observed latencies are ignored.
+/// digest commits to `baseTimeoutMs`/`maxTimeoutMs`/`blockIntervalMs`, so
+/// every member arms exactly the base derived from them
+/// (`n42_chainspec::profile1::profile1_effective_timeouts`, backed off per the
+/// rule above) and the observed latencies are ignored.
 ///
 /// Ensures liveness: if the current leader is faulty or the network is slow,
 /// validators will eventually time out and trigger a view change.

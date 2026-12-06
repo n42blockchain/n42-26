@@ -27,6 +27,7 @@ pub use am39::{
 
 pub use config::{
     PROFILE_1, Profile1CommitteePool, Profile1Config, Profile1Validator, parse_dev_block_reward,
+    profile1_effective_timeouts,
 };
 pub use header::{
     PROFILE1_EXTRA_MAGIC, PROFILE1_MAX_EXTRA_LEN, PROFILE1_REQUESTS_HASH, PROFILE1_SEAL_LEN, Profile1Extra,

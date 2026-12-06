@@ -1,0 +1,148 @@
+# devlog-256: Profile 1 — effective pacemaker timers derived from the genesis (2026-12-06)
+
+Coordinator ruling (2026-12-06, all three clients; n42-rs writes the AM
+amendment text and the shared vectors):
+
+    base_eff = max(base, ceil(3·I/2))
+    max_eff  = max(max, 5·base_eff)
+
+with `I = blockIntervalMs`, `base = baseTimeoutMs`, `max = maxTimeoutMs` from
+`config.hotstuff`. They replace base and max wherever the pacemaker uses them.
+The genesis bytes and hash do not change: no config key, flag or environment
+variable. Chain 94 (I = 8000, base 6000, max 30000) runs 12000/60000.
+
+Background: `/data/n42-build/audit-notes/devnet/chain94-timers-n42-26.md`
+(sections 3.4 and 3.5). The view timer is armed at view entry. A view entered
+by a commit waits about `8 s − d` for its slot (A17) and commits `d′` later,
+so it needs `8 s − d + d′` on its timer. That is more than 6 s, so the second
+view of every tenure timed out and the TC skipped to the next tenure: one block
+and one TC per tenure. At 12 s the margin is `d′ − d < 4 s`.
+
+## 1. Design
+
+- One function, `n42_chainspec::profile1::profile1_effective_timeouts(I, base,
+  max) -> (base_eff, max_eff)` (`crates/n42-chainspec/src/profile1/config.rs`),
+  and the method `Profile1Config::effective_timeouts`.
+- `Profile1Config::consensus_config` (the only way a Profile-1 genesis reaches
+  the runtime `ConsensusConfig`) now puts the effective pair into
+  `base_timeout_ms`/`max_timeout_ms`. From there they reach `Pacemaker::new`
+  through both engine constructions in `bin/n42-node/src/main.rs`
+  (`ConsensusEngine::with_recovered_state_and_vote_log`, the restored and the
+  fresh start). So every pacemaker use reads them: `timeout(c)` and its cap,
+  the first timer after a restart (constructor and `enter_live_at_start`,
+  with the recovered `c`), the AM42 rejoin reset to base (`enter_live`), the
+  pinned P1 base, and the armed timeout the view-cert schedule reads.
+- `Profile1Config.base_timeout_ms`/`max_timeout_ms` keep the genesis values;
+  the AM39 digest and every genesis check still read them.
+- Arithmetic: `ceil(3·I/2)` is computed as `I + ceil(I/2)`, saturating in u64;
+  `5·base_eff` saturates too. `I = 0` gives `base_eff = base`. On Profile 1
+  all three values are >= 1 and `max >= base` (from_hotstuff), and
+  `max_eff >= 5·base_eff >= base_eff` holds.
+- One start-up log line, the shared normative text: info level, target
+  `n42::cli`, message "HotStuff Profile-1 view timer", fields
+  `genesisBaseTimeoutMs`, `genesisMaxTimeoutMs`, `blockIntervalMs`,
+  `baseTimeoutMs` (effective), `maxTimeoutMs` (effective), decimal ms. It
+  replaces "consensus config from the Profile 1 genesis" and is logged once,
+  only on Profile 1. On chain 94 / 4352 it reads 6000/30000/8000/12000/60000;
+  the values are the table test's first row (the line itself is in the binary
+  and has no test of its own).
+
+## 2. Scope: Profile 1 only
+
+Native (non-P1) chains do not have the same I. Their `ConsensusConfig` comes
+from `N42_CONSENSUS_CONFIG`, `dev()` or `dev_multi()` with
+`slot_time_ms = 8000`, but the orchestrator's slot pacing reads
+`N42_BLOCK_INTERVAL_MS` (default 0, no pacing;
+`crates/n42-consensus-service/src/orchestrator/mod.rs`, slot_time_ms), not
+`ConsensusConfig.slot_time_ms`. Applying the rule there would turn the
+single-validator dev config (4000/8000) into 12000/60000 for a node that does
+not pace at all, and it would override `N42_BASE/MAX_TIMEOUT_MS`, which the
+native lines keep. The ruling is written for Profile 1 (chain 94), so it is
+applied only there; the coordinator decides on the native chains.
+
+## 3. AM45 text and shared vectors
+
+The ruling became AM45 (n42-rs d834ac440, `docs/MIXED_PRODUCTION_STANDARD.md`,
+"Amendment AM45"). The implementation matches its items 1-4: `ceil(3I/2)` and
+`5·base_eff` computed exactly and saturated to `2^64 - 1` (here `I + ceil(I/2)`
+with a saturating add and a saturating multiply, which give the same value),
+`I = 0` keeps the base, applied to every pacemaker use, genesis and AM39
+digest on the raw values. Item 5 (the start line) is being corrected to the
+coordinator's text, which this PR follows (section 1).
+
+Vectors: `crates/n42-consensus/testdata/profile1/rs/AM45/` holds n42-rs's
+`vectors.json` (SHA-256 `8c3c3ed2...27b6f825`) and `SHA256SUMS`, byte-exact,
+with a PROVENANCE.md. `crates/n42-consensus/tests/profile1_am45.rs` checks the
+sha, every one of gov5's 8 cases and the 15 named cases against
+`profile1_effective_timeouts`, and the 5 back-off rows (`g` and `timeout(c)`
+for c = 0..10) against `Pacemaker::with_committee_size(base_eff, max_eff, n)`.
+All 28 pass.
+
+With the formula, `max_eff` is lifted whenever `max < 5·base_eff`, also when
+`base >= 1.5·I`. AM22's 8 s genesis (V1 `genesis_8s.json`, 8000/24000/96000)
+runs 24000/120000. The rule is a no-op only when `base >= ceil(1.5·I)` and
+`max >= 5·base`.
+
+V7 (`crates/n42-consensus/testdata/profile1/gov5/V7/`): gov5 regenerated
+`leader_schedule.json` on `origin/fix/p1-timer-floor` e5f2115c. Its second
+profile (V1 `genesis_8s.json`) now reports `maxTimeoutMs` 120000; the standard
+genesis profile (6000/30000, I = 500) is unchanged. Copied byte-exact with its
+README.md (sha256 `74b20675...c16757` and `088e72c7...b2319a`, recorded in
+PROVENANCE.md and `SCHEDULE_SHA256` in `tests/profile1_v7.rs`).
+`v7_profiles_are_profile_1s` now also checks that the vector's timers equal
+`Profile1Config::effective_timeouts()` and the node's `consensus_config()` for
+that genesis. AM33's vector is unaffected.
+
+## 4. Tests
+
+- `n42-chainspec` `profile1::config::tests::effective_timeouts_table`: the
+  table, including (8000, 6000, 30000) → (12000, 60000), (8000, 24000, 96000)
+  → (24000, 120000), (8000, 24000, 120000) unchanged, odd I rounding up,
+  I = 0, and saturation at u64::MAX.
+- `...::effective_timeouts_never_lower_and_cover_one_and_a_half_slots`: the
+  invariants over a grid.
+- `n42-consensus` `protocol::state_machine::tests::profile1_derived_timers_by_c_and_after_restart`:
+  n = 4 (g = 2), c = 0..8 → 12, 12, 24, 24, 48, 48, 60, 60, 60 s, both as
+  `timeout(c)` and as the first timer after a restart with that `c`
+  (`with_recovered_state` + `enter_live_at_start`).
+- `...::profile1_slot_paced_tenure_commits_every_view_under_the_derived_timers`:
+  a P1 engine (n = 4, T = 8) follows leader 1's tenure (views 8..15) on a
+  virtual clock. The tenure starts on a TC 2 s before its first slot, each
+  block is proposed at its 8 s slot and commits after d = 500, 3000, 200,
+  2900, 1000, 3000, 100, 2500 ms; the next view is entered at that commit. A
+  view times out if its commit lands at or after entry + the engine's armed
+  timer. With the derived 12000/60000, all 8 views commit and the engine
+  reaches view 16 with c = 0 throughout. Mutation check in the same test: with
+  the genesis values (6000/30000, the derivation before the ruling) view 8
+  commits and view 9 times out.
+
+Existing tests: none encoded the old effective values through
+`consensus_config()` (`profile1_vectors.rs` checks the raw `Profile1Config`
+fields, which are unchanged). The AM33 vector tests drive the pacemaker with
+explicit base/max and are unchanged. Updated: `profile1_v7.rs` (new V7 sha,
+plus the effective-timer check above).
+
+Results (debug, `taskset -c 128-191`), all green:
+
+| Crate | Target | Passed (ignored) |
+| --- | --- | --- |
+| n42-chainspec | lib | 41 |
+| n42-chainspec | profile1_am39 / profile1_env_allowlist / profile1_vectors | 10 / 7 / 16 |
+| n42-consensus | lib | 415 |
+| n42-consensus | bin n42-verify-commit | 5 (2) |
+| n42-consensus | chain94_committee_evidence / chaos_7node / integration_test | 2 / 12 / 67 |
+| n42-consensus | performance_bench | 0 (5) |
+| n42-consensus | profile1_am33 / profile1_am45 / profile1_v7 / qc_adopt_cold_start | 3 / 2 / 6 / 2 |
+| n42-consensus-service | lib / includability_property / p1_includability_vectors / profile1_v6 / view_entry_journal | 540 (7) / 4 / 4 / 20 / 9 |
+| n42-node | lib | 369 (12) |
+| n42-node | 26 integration targets | 117 (4) |
+
+`cargo clippy -p n42-chainspec -p n42-consensus -p n42-consensus-service
+-p n42-node -p n42-node-bin --all-targets -- -D warnings`: clean.
+
+## 5. Follow-up
+
+- gov5 and n42-rs make the same change; switch every member of chain 94 in
+  one window (f + 1 members on 6000 drag the fleet back into one timeout per
+  tenure, audit note section 2.1).
+- Native chains: coordinator decision.

@@ -7717,6 +7717,143 @@ mod tests {
         }
     }
 
+    /// Chain 94's genesis timers: I = 8000, base 6000, max 30000.
+    const CHAIN94_TIMERS: (u64, u64, u64) = (8000, 6000, 30_000);
+
+    /// The pacemaker `(base, max)` a Profile-1 node runs for chain 94: the
+    /// derivation the node applies to the genesis values.
+    fn chain94_effective_timers() -> (u64, u64) {
+        let (interval, base, max) = CHAIN94_TIMERS;
+        n42_chainspec::profile1::profile1_effective_timeouts(interval, base, max)
+    }
+
+    /// Chain 94 (n = 4, g = 2) under the derived timers 12000/60000:
+    /// timeout(c) for c = 0..8 is 12, 12, 24, 24, 48, 48, 60, 60, 60 s, both
+    /// when a view is entered with `c` and as the first timer after a restart
+    /// that recovered `c` (the constructor and the AM42 start entry).
+    #[test]
+    fn profile1_derived_timers_by_c_and_after_restart() {
+        let (base, max) = chain94_effective_timers();
+        assert_eq!((base, max), (12_000, 60_000));
+        let expected_s = [12u64, 12, 24, 24, 48, 48, 60, 60, 60];
+
+        let (mut live, _, _, _rx) = am33_engine(4, 0, (base, max), 0, 8, true);
+        live.arm_view_timer(live.current_view());
+        assert_eq!(live.pacemaker().backoff_group(), 2);
+        for (c, want) in expected_s.iter().enumerate() {
+            assert_eq!(
+                am33_ms(live.pacemaker().timeout_duration(c as u32)),
+                want * 1000,
+                "timeout({c})"
+            );
+        }
+
+        for (c, want) in expected_s.iter().enumerate() {
+            let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 8, true);
+            let (output_tx, _rx) = mpsc::channel(64);
+            let mut restarted = ConsensusEngine::with_recovered_state(
+                0,
+                sks[0].clone(),
+                EpochManager::new(vs),
+                base,
+                max,
+                output_tx,
+                5,
+                QuorumCertificate::genesis(),
+                QuorumCertificate::genesis(),
+                c as u32,
+                0,
+            );
+            enable_test_h2(&mut restarted);
+            restarted.set_vote_rules(crate::VoteRules::PROFILE1);
+            assert_eq!(restarted.consecutive_timeouts(), c as u32);
+            restarted.enter_live_at_start(false).expect("start entry");
+            assert_eq!(restarted.pacemaker().backoff_group(), 2);
+            assert_eq!(
+                am33_ms(restarted.pacemaker().armed_timeout()),
+                want * 1000,
+                "first timer after a restart with c = {c}"
+            );
+        }
+    }
+
+    /// One leader tenure (T = 8, n = 4) on chain 94's genesis timers, driven
+    /// on a virtual clock: each view's block is proposed at its 8 s slot and
+    /// commits `d` ms later (up to 3 s of jitter); the next view is entered
+    /// at that commit, and the view times out if its commit lands after
+    /// entry + the armed timer.
+    ///
+    /// Returns the views that committed and the view whose timer fired first
+    /// (if any). The tenure starts on a TC 2 s before its first slot.
+    fn run_slot_paced_tenure(base: u64, max: u64) -> (Vec<ViewNumber>, Option<ViewNumber>) {
+        let (interval, _, _) = CHAIN94_TIMERS;
+        let tenure = 8u64;
+        let (mut engine, sks, vs, mut rx) = am33_engine(4, 0, (base, max), 0, tenure, true);
+        // Views 8..15: leader 1's tenure; this node (0) follows.
+        engine.advance_to_view(tenure).expect("tenure start");
+        while rx.try_recv().is_ok() {}
+        let leader = engine.current_leader_index();
+        assert_eq!(leader, 1);
+
+        // Slot start of the tenure's first block, and the commit delay of
+        // each view's block after its slot start (build + two rounds +
+        // execution, jittered by up to 3 s).
+        let first_slot: u64 = 100_000;
+        let delays: [u64; 8] = [500, 3000, 200, 2900, 1000, 3000, 100, 2500];
+        let mut entered_at = first_slot - 2000;
+        let mut committed = Vec::new();
+        for (k, delay) in delays.iter().enumerate() {
+            let view = engine.current_view();
+            assert_eq!(view, tenure + k as u64);
+            assert_eq!(
+                engine.current_leader_index(),
+                leader,
+                "view {view}: same tenure"
+            );
+            assert_eq!(engine.consecutive_timeouts(), 0);
+            let deadline = entered_at + am33_ms(engine.pacemaker().armed_timeout());
+            // The proposal waits for the view's slot (A17), then commits.
+            let slot_start = first_slot + interval * k as u64;
+            let commit_at = slot_start + delay;
+            assert!(slot_start >= entered_at, "view {view}: a slot per view");
+            if commit_at >= deadline {
+                return (committed, Some(view));
+            }
+            am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+            committed.push(view);
+            entered_at = commit_at;
+        }
+        assert_eq!(engine.current_view(), 2 * tenure, "the next tenure");
+        (committed, None)
+    }
+
+    /// The derived timers (12000/60000 at I = 8000) commit all 8 views of a
+    /// slot-paced tenure with no timeout. The genesis base (6000, the
+    /// derivation before the ruling) times out the second view of the
+    /// tenure: the first view entered by a commit waits about 8 s - d for
+    /// its slot.
+    #[test]
+    fn profile1_slot_paced_tenure_commits_every_view_under_the_derived_timers() {
+        let (base, max) = chain94_effective_timers();
+        let (committed, timed_out) = run_slot_paced_tenure(base, max);
+        assert_eq!(timed_out, None, "no view times out");
+        assert_eq!(committed, (8..16).collect::<Vec<_>>());
+
+        // Mutation check: the old derivation (genesis values as they are).
+        let (_, genesis_base, genesis_max) = CHAIN94_TIMERS;
+        let (committed, timed_out) = run_slot_paced_tenure(genesis_base, genesis_max);
+        assert_eq!(
+            committed,
+            vec![8],
+            "only the view entered by the TC commits"
+        );
+        assert_eq!(
+            timed_out,
+            Some(9),
+            "the second view of the tenure times out"
+        );
+    }
+
     /// AM34 item 3 (v1.2) in the engine: at view 2^64-1 a member neither
     /// proposes, votes nor signs a timeout; a timeout, proposal or NewView
     /// whose certificate would be for that view is refused, and nothing
