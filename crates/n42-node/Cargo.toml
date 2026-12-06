@@ -104,6 +104,7 @@ reth-db-common.workspace = true
 bitvec.workspace = true
 libp2p.workspace = true
 evm2.workspace = true
+evm2-inspectors.workspace = true
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 reth-testing-utils.workspace = true
 reth-rpc-api.workspace = true

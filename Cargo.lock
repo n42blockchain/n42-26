@@ -7322,6 +7322,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "evm2",
+ "evm2-inspectors",
  "eyre",
  "futures",
  "hex",
