@@ -6,6 +6,7 @@ mod keystore;
 mod p1_cli_intake;
 #[cfg(feature = "pprof")]
 mod pprof_capture;
+mod rpc_forwarder;
 mod secret_file;
 
 // jemalloc is unix-only; tikv-jemallocator is a target.'cfg(unix)' dependency,
@@ -2175,6 +2176,12 @@ fn main() {
         && let Err(error) =
             p1_cli_intake::refuse_profile1_ungated_intake(&cli.command, &chain.genesis)
     {
+        eprintln!("Error: {error:?}");
+        std::process::exit(1);
+    }
+    // mx7702 (B1): reth's forwarder answers with the forwarder's hash
+    // whatever the local pool decides; n42 propagates transactions itself.
+    if let Err(error) = rpc_forwarder::refuse_rpc_forwarder(&cli.command) {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
     }
