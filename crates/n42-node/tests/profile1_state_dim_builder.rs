@@ -228,6 +228,7 @@ fn build(
                 .with_skip_state_root(true),
             args,
             |attributes| Box::new(pool.best_transactions_with_attributes(attributes)),
+            &Default::default(),
         )
         .expect("the build")
         .into_payload()
