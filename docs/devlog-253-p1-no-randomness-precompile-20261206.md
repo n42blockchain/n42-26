@@ -102,6 +102,41 @@ builder-request calls too (`engine-types/src/n42_evm.rs`), so the old remark
 that it makes them on Profile 1 was stale; test geneses may carry the
 predeploy code, the calls stay off either way.
 
+## 3a. Review follow-up: RPC and EIP-7702 tests
+
+The independent review of #141 found no blockers and asked for RPC-level
+evidence instead of the structural argument. Added to
+`profile1_no_randomness_precompile.rs`:
+
+- RPC, through reth's own helpers (no started node): `reth_rpc::EthApi` built
+  as `N42EthApiBuilder` builds it (the node's `N42EvmConfig`, the N42 RPC
+  converter `n42_receipt_converter`, a reth `Pool` over the node's validator)
+  over a reth `MockEthProvider` holding the vector's Profile-1 genesis, and
+  `reth_rpc::DebugApi` over it.
+  - `p1_rpc_eth_call_to_0302_is_empty`: `eth_call` to `0x0302` with data, and
+    through the STATICCALL caller, answer empty like `0x0101`; on the native
+    dev chain the same call still answers 32 bytes;
+  - `p1_rpc_estimate_gas_equals_the_control`: `eth_estimateGas` direct and
+    through every caller and probe equals the `0x0101` twin;
+  - `p1_rpc_create_access_list_lists_0302`: `create_access_list_at` (->
+    `create_access_list_with`) lists `0x0302`, with the twin's gas;
+  - `p1_rpc_call_tracer_shows_a_plain_call`: `debug_traceCall` with
+    `callTracer`: one inner CALL to `0x0302`, no output, no error, gas equal
+    to the twin's.
+- EIP-7702 `p1_delegation_to_0302_behaves_like_the_control`: one type-4
+  transaction delegates authority 1 to `0x0302` and authority 2 to `0x0101`
+  (authorities chosen with equal zero-byte counts so their calldata costs
+  the same); calls to each authority, direct and through the CALL caller,
+  agree in status, gas and empty output.
+
+Every one of these fails with the precompile forced on for Profile 1
+(checked), so each is sensitive to the switch.
+
+`direct_transfer::in_precompile_range` keeps `0x0302`: it only picks evm2
+over the batch fast path, never a result, and the range already sends
+`0x0101`-`0x01ff` to evm2 on every chain; the comment says why. The vector
+file is unchanged (v1, `511f2efe...410d`, passed 14/14 byte-exact by gov5).
+
 ## 4. Status
 
 - [x] switch, cache key, `randomness_precompile_active`

@@ -527,9 +527,16 @@ pub fn refusal(spec: SpecId, version: &Version) -> Option<&'static str> {
 /// and a transfer to any of them is left to evm2.
 ///
 /// On a Profile-1 chain 0x0302 is an ordinary account (no randomness
-/// precompile, see `N42EvmFactory::without_randomness_precompile`); a
-/// transfer to it still falls back here, which changes nothing but speed:
-/// evm2 then executes it with the chain's own precompile set.
+/// precompile, see `N42EvmFactory::without_randomness_precompile`), and a
+/// transfer to it still falls back here. That is harmless by construction:
+/// this test only chooses between the batch fast path and evm2, never what
+/// a transaction does, and the fallback is evm2 with the chain's own
+/// precompile set (where 0x0302 is plain on Profile 1). The range already
+/// sends ordinary addresses to evm2 on every chain (0x0101-0x01ff hold no
+/// precompile anywhere), so keeping 0x0302 in it costs only fast-path
+/// coverage for one address. Dropping it on Profile 1 would mean threading
+/// the chain kind into `DirectTransfers`, which is built from the block
+/// environment alone, for no change in any result.
 fn in_precompile_range(address: &Address) -> bool {
     (address.0[..18].iter().all(|b| *b == 0) && address.0[18] <= 1)
         || *address == crate::evm_factory::RANDOMNESS_PRECOMPILE_ADDR
