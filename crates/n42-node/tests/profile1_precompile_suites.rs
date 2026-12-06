@@ -130,9 +130,6 @@ const BLS12_PAIRING: Address = precompile(0x0f);
 const BLS12_MAP_FP_TO_G1: Address = precompile(0x10);
 const BLS12_MAP_FP2_TO_G2: Address = precompile(0x11);
 const P256VERIFY: Address = address!("0x0000000000000000000000000000000000000100");
-/// N42's randomness precompile (`n42_execution::precompile_random`).
-const RANDOMNESS: Address = address!("0x0000000000000000000000000000000000000302");
-
 /// The Osaka set, which evm2's Amsterdam version keeps unchanged.
 const STANDARD_SET: [Address; 18] = [
     precompile(0x01),
@@ -913,18 +910,14 @@ fn profile1_executor_runs_amsterdam_with_the_osaka_precompile_set() {
     for want in STANDARD_SET {
         assert!(addresses.contains(&want), "{want} is not active");
     }
-    // Anything beyond the Osaka set may only be N42's randomness precompile
-    // (present until fix/p1-no-randomness-precompile lands).
-    for got in &addresses {
-        assert!(
-            STANDARD_SET.contains(got) || *got == RANDOMNESS,
-            "unexpected precompile {got}"
-        );
-    }
-    println!(
-        "0x0302 randomness precompile present: {}",
-        addresses.contains(&RANDOMNESS)
-    );
+    // The exact set (whether N42's own addresses are active on Profile 1) is
+    // asserted by the tests that own it; here only the Osaka set must be
+    // active, and anything beyond it is reported.
+    let extra: Vec<&Address> = addresses
+        .iter()
+        .filter(|a| !STANDARD_SET.contains(a))
+        .collect();
+    println!("beyond the Osaka set: {extra:?}");
 }
 
 fn edge_cases() -> Vec<Case> {

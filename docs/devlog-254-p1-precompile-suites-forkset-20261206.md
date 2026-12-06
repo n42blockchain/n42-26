@@ -31,8 +31,9 @@ Report: `/data/n42-build/audit-notes/devnet/precompile-suites-p1-n42-26.md`.
 - **MODEXP gas oracle.** The test prices every MODEXP input itself (EIP-7883 with EIP-7823 bounds). The oracle must
   reproduce the Osaka gas of `modexp_eip7883.json` and EEST `eip7883/vectors.json` (91 values). `modexp.json`,
   `modexp_eip2565.json` and `eip7883/legacy.json` then take the oracle price.
-- **0x0302.** The active-set test asserts the Osaka 18 are active and allows only 0x0302 beyond them. It therefore
-  passes both before and after `fix/p1-no-randomness-precompile` lands.
+- **0x0302 is not asserted here.** The active-set test requires the Osaka 18 to be active, checks that the registry
+  matches the EVM factory, and only reports addresses beyond the Osaka set. Whether 0x0302 is active on P1 is owned by
+  `fix/p1-no-randomness-precompile` (#141). This test passes whether #141 merges before or after.
 
 ## 2. Implementation
 
