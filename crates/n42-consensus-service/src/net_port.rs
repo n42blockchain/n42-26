@@ -98,6 +98,24 @@ pub trait ConsensusNetwork: Send + Sync {
     /// V14-1: a reply failed check 1, 3 or 4 (one gossip-Reject weight).
     fn penalize_view_report_peer(&self, _peer: PeerId, _reason: &'static str) {}
 
+    /// TC gap: ask member `peer` for a certificate entering above `view`;
+    /// the answer arrives as `NetworkEvent::ViewCertResponse`.
+    fn request_view_cert(&self, _peer: PeerId, _view: u64) -> Result<(), NetworkError> {
+        Err(NetworkError::ChannelClosed)
+    }
+
+    /// TC gap: answer a `NetworkEvent::ViewCertRequest`.
+    fn respond_view_cert(
+        &self,
+        _request_id: u64,
+        _response: n42_network::view_cert::ViewCertResponse,
+    ) {
+    }
+
+    /// TC gap: a reply's certificate failed decoding or verification (one
+    /// gossip-Reject weight).
+    fn penalize_view_cert_peer(&self, _peer: PeerId, _reason: &'static str) {}
+
     /// Hand the network a committed block imported without its own CommitQC
     /// (range catch-up below a commit anchor), for the served committed head.
     fn note_committed_block(&self, _hash: alloy_primitives::B256) {}
@@ -236,6 +254,22 @@ impl ConsensusNetwork for NetworkHandle {
 
     fn penalize_view_report_peer(&self, peer: PeerId, reason: &'static str) {
         let _ = NetworkHandle::penalize_view_report_peer(self, peer, reason);
+    }
+
+    fn request_view_cert(&self, peer: PeerId, view: u64) -> Result<(), NetworkError> {
+        NetworkHandle::request_view_cert(self, peer, view)
+    }
+
+    fn respond_view_cert(
+        &self,
+        request_id: u64,
+        response: n42_network::view_cert::ViewCertResponse,
+    ) {
+        let _ = NetworkHandle::respond_view_cert(self, request_id, response);
+    }
+
+    fn penalize_view_cert_peer(&self, peer: PeerId, reason: &'static str) {
+        let _ = NetworkHandle::penalize_view_cert_peer(self, peer, reason);
     }
 
     fn note_committed_block(&self, hash: alloy_primitives::B256) {

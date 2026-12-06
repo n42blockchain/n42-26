@@ -720,12 +720,43 @@ pub fn verify_commit_qc(
     )
 }
 
+/// The one rule for a `changes_hash` carried with a Commit-domain
+/// certificate (cross-client ruling A): on H2-v4 the Commit domain is
+/// signed over the zero hash only ([`ConsensusSigningProfile::commit_message`]),
+/// so a non-zero carried hash is refused, before any signature work. Other
+/// profiles sign over the carried hash and accept any.
+pub fn commit_changes_hash_admissible(
+    signing_profile: ConsensusSigningProfile,
+    changes_hash: &B256,
+) -> bool {
+    !matches!(signing_profile, ConsensusSigningProfile::H2V4(_)) || *changes_hash == B256::ZERO
+}
+
+/// The refusal of [`commit_changes_hash_admissible`].
+fn require_commit_changes_hash(
+    view: ViewNumber,
+    changes_hash: &B256,
+    signing_profile: ConsensusSigningProfile,
+) -> ConsensusResult<()> {
+    if commit_changes_hash_admissible(signing_profile, changes_hash) {
+        Ok(())
+    } else {
+        Err(ConsensusError::InvalidQC {
+            view,
+            reason: "commit QC carries a non-zero changes_hash on H2-v4".to_string(),
+        })
+    }
+}
+
+/// Verifies a CommitQC under `signing_profile`. On H2-v4 a non-zero
+/// `changes_hash` is refused first ([`commit_changes_hash_admissible`]).
 pub fn verify_commit_qc_with_profile(
     qc: &QuorumCertificate,
     validator_set: &ValidatorSet,
     changes_hash: &B256,
     signing_profile: ConsensusSigningProfile,
 ) -> ConsensusResult<()> {
+    require_commit_changes_hash(qc.view, changes_hash, signing_profile)?;
     let quorum_size = validator_set.quorum_size();
     let signer_pks = collect_signer_keys(
         &qc.signers,
@@ -737,42 +768,6 @@ pub fn verify_commit_qc_with_profile(
     let message = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
     verify_aggregate_cached(
         signing_profile,
-        validator_set,
-        &qc.signers,
-        qc.view,
-        &message,
-        &qc.aggregate_signature,
-        &signer_pks,
-    )
-    .then_some(())
-        .ok_or_else(|| ConsensusError::InvalidQC {
-            view: qc.view,
-            reason: "commit QC aggregated signature verification failed".to_string(),
-        })
-}
-
-/// V14-1: verifies a Commit-domain QC under H2-v4 with the `changes_hash`
-/// it is carried with. [`ConsensusSigningProfile::commit_message`] pins the
-/// H2-v4 hash to zero (no reconfiguration on a v4 chain); a view report
-/// carries the hash explicitly, so it is checked as signed. Zero gives the
-/// same bytes as [`verify_commit_qc_with_profile`]. Behind V14-3's cache.
-pub fn verify_h2_v4_commit_qc_with_changes(
-    qc: &QuorumCertificate,
-    validator_set: &ValidatorSet,
-    identity: H2V4ChainIdentity,
-    changes_hash: &B256,
-) -> ConsensusResult<()> {
-    let quorum_size = validator_set.quorum_size();
-    let signer_pks = collect_signer_keys(
-        &qc.signers,
-        validator_set,
-        quorum_size,
-        qc.view,
-        CertKind::QC,
-    )?;
-    let message = h2_v4_commit_signing_message(identity, qc.view, qc.block_hash, *changes_hash);
-    verify_aggregate_cached(
-        ConsensusSigningProfile::H2V4(identity),
         validator_set,
         &qc.signers,
         qc.view,
@@ -836,7 +831,9 @@ pub fn verify_qc_any_domain_with_profile(
         return Ok(());
     }
 
-    // Fall back to commit (Round 2) message format.
+    // Fall back to commit (Round 2) message format; on H2-v4 only with the
+    // zero changes_hash (ruling A).
+    require_commit_changes_hash(qc.view, changes_hash, signing_profile)?;
     let commit_msg = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
     verify_aggregate_cached(
         signing_profile,
@@ -1668,6 +1665,67 @@ mod tests {
             .unwrap();
         verify_commit_qc_with_profile(&qc, &vs, &changes_hash, profile).unwrap();
         assert!(verify_commit_qc(&qc, &vs, &changes_hash).is_err());
+    }
+
+    /// Ruling A: on H2-v4 a Commit-domain certificate carried with a
+    /// non-zero changes_hash is refused, whether it was signed over that
+    /// hash or over zero, in the commit verifier and in the any-domain
+    /// fallback; the zero hash is accepted; Native keeps the carried hash.
+    #[test]
+    fn h2_v4_commit_qc_with_a_non_zero_changes_hash_is_refused() {
+        let (sks, vs) = test_validator_set(4);
+        let identity = H2V4ChainIdentity {
+            chain_id: 42,
+            genesis_hash: B256::repeat_byte(0xA6),
+        };
+        let profile = ConsensusSigningProfile::H2V4(identity);
+        let (view, block_hash) = (21, B256::repeat_byte(0xB6));
+        let non_zero = B256::repeat_byte(0x57);
+        let commit_qc = |message: &[u8]| {
+            let mut collector = VoteCollector::new(view, block_hash, vs.len());
+            for index in 0..3 {
+                collector
+                    .add_vote(index, profile.sign(&sks[index as usize], message))
+                    .unwrap();
+            }
+            collector
+                .build_qc_with_profile_message(&vs, message, profile)
+                .unwrap()
+        };
+        let over_zero = commit_qc(&profile.commit_message(view, block_hash, B256::ZERO));
+        let over_non_zero = commit_qc(&h2_v4_commit_signing_message(
+            identity, view, block_hash, non_zero,
+        ));
+        verify_commit_qc_with_profile(&over_zero, &vs, &B256::ZERO, profile).unwrap();
+        verify_qc_any_domain_with_profile(&over_zero, &vs, &B256::ZERO, profile).unwrap();
+        for qc in [&over_zero, &over_non_zero] {
+            let refused = verify_commit_qc_with_profile(qc, &vs, &non_zero, profile);
+            assert!(
+                matches!(&refused, Err(ConsensusError::InvalidQC { reason, .. }) if reason.contains("non-zero changes_hash")),
+                "{refused:?}"
+            );
+            assert!(verify_qc_any_domain_with_profile(qc, &vs, &non_zero, profile).is_err());
+        }
+        assert!(!commit_changes_hash_admissible(profile, &non_zero));
+        assert!(commit_changes_hash_admissible(profile, &B256::ZERO));
+        assert!(commit_changes_hash_admissible(
+            ConsensusSigningProfile::Native,
+            &non_zero
+        ));
+        // Native signs over the carried hash and keeps verifying it.
+        let native = ConsensusSigningProfile::Native;
+        let message = native.commit_message(view, block_hash, non_zero);
+        let mut collector = VoteCollector::new(view, block_hash, vs.len());
+        for index in 0..3 {
+            collector
+                .add_vote(index, native.sign(&sks[index as usize], &message))
+                .unwrap();
+        }
+        let qc = collector
+            .build_qc_with_profile_message(&vs, &message, native)
+            .unwrap();
+        verify_commit_qc(&qc, &vs, &non_zero).unwrap();
+        assert!(verify_commit_qc(&qc, &vs, &B256::ZERO).is_err());
     }
 
     #[test]

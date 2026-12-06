@@ -117,6 +117,7 @@ impl ConsensusService {
     /// base timeout.
     async fn run_am42_entry(&mut self, at_start: bool) {
         let leader_builds = self.leader_will_build();
+        let start_view = self.engine.current_view();
         let entry = if at_start {
             self.engine.enter_live_at_start(leader_builds)
         } else {
@@ -130,6 +131,11 @@ impl ConsensusService {
                 {
                     self.schedule_build_retry();
                 }
+            }
+            // TC gap R3(a): the start entry announced Timeout(v); while
+            // still in v, ask each member as its connection comes up.
+            Ok(RejoinEntry::TimedOut) if at_start => {
+                self.view_cert_on_start_timeout(start_view);
             }
             Ok(_) => {}
             Err(e) => {

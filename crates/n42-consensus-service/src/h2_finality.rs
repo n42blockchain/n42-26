@@ -1,6 +1,7 @@
 //! Read-only verification of chain-bound gov5 H2-v4 consensus traffic.
 
 use alloy_primitives::B256;
+use n42_consensus::protocol::quorum::{ConsensusSigningProfile, commit_changes_hash_admissible};
 use n42_consensus::{LeaderSchedule, ValidatorSet, certifiable_view};
 use n42_network::h2_v4::{
     H2V4Envelope, commit_signing_message, new_view_signing_message, proposal_signing_message,
@@ -33,6 +34,8 @@ pub enum H2V4FinalityError {
     InvalidSignature,
     #[error("H2-v4 CommitQC is for view 2^64-1, which no certificate may name (AM34)")]
     LastView,
+    #[error("H2-v4 Decide carries a non-zero changes_hash; the Commit domain is signed over zero")]
+    NonZeroChangesHash,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,11 +77,24 @@ pub enum H2V4ShadowError {
     InvalidGenesisQc { component: &'static str },
     #[error("H2-v4 {component} is for view 2^64-1, which no certificate may name (AM34)")]
     LastView { component: &'static str },
+    #[error(
+        "H2-v4 {component} carries a non-zero changes_hash; the Commit domain is signed over zero"
+    )]
+    NonZeroChangesHash { component: &'static str },
+}
+
+/// Ruling A through the one rule of every Commit-domain path
+/// ([`commit_changes_hash_admissible`]): on H2-v4 a non-zero changes_hash
+/// carried with a Commit-domain signature or certificate is refused before
+/// any pairing.
+fn zero_changes_hash(identity: n42_network::h2_v4::H2V4ChainIdentity, changes_hash: B256) -> bool {
+    commit_changes_hash_admissible(ConsensusSigningProfile::H2V4(identity), &changes_hash)
 }
 
 /// Verifies an H2-v4 Decide as a finality proof. This function is deliberately
 /// side-effect free: observers may use the result as a sync target, but it
-/// never enters the voting state machine.
+/// never enters the voting state machine. A non-zero envelope changes_hash
+/// is refused first (ruling A: the Commit domain is signed over zero).
 pub fn verify_h2_v4_decide(
     envelope: &H2V4Envelope,
     validator_set: &ValidatorSet,
@@ -89,6 +105,9 @@ pub fn verify_h2_v4_decide(
     verify_decide_fields(decide)?;
     if !certifiable_view(decide.commit_qc.view) {
         return Err(H2V4FinalityError::LastView);
+    }
+    if !zero_changes_hash(envelope.identity, envelope.changes_hash) {
+        return Err(H2V4FinalityError::NonZeroChangesHash);
     }
 
     let signer_indices = signer_indices(&decide.commit_qc, validator_set.len() as usize)?;
@@ -265,6 +284,11 @@ pub fn verify_h2_v4_shadow_message(
             (H2MessageKind::Vote, vote.view)
         }
         H2Message::CommitVote(vote) => {
+            if !zero_changes_hash(identity, changes_hash) {
+                return Err(H2V4ShadowError::NonZeroChangesHash {
+                    component: "CommitVote",
+                });
+            }
             verify_single_signature(
                 "CommitVote",
                 vote.voter,
@@ -367,6 +391,11 @@ pub fn verify_h2_v4_shadow_message(
                     component: "Decide CommitQC",
                 });
             }
+            if !zero_changes_hash(identity, changes_hash) {
+                return Err(H2V4ShadowError::NonZeroChangesHash {
+                    component: "Decide CommitQC",
+                });
+            }
             let message =
                 commit_signing_message(identity, decide.view, decide.block_hash, changes_hash);
             verify_qc(
@@ -439,6 +468,11 @@ fn verify_embedded_qc(
             return Ok(());
         }
         return Err(H2V4ShadowError::InvalidGenesisQc { component });
+    }
+    // Either domain may be the embedded QC's; a non-zero changes_hash is
+    // refused whatever the domain, as for a view report's TC (ruling A).
+    if !zero_changes_hash(identity, changes_hash) {
+        return Err(H2V4ShadowError::NonZeroChangesHash { component });
     }
     let vote = vote_signing_message(identity, qc.view, qc.block_hash);
     let commit = commit_signing_message(identity, qc.view, qc.block_hash, changes_hash);
@@ -859,19 +893,59 @@ mod tests {
         }
     }
 
+    /// gov5's pinned fixture is a quorum-signed Decide over changes_hash
+    /// 0x33..33. Under ruling A (H2-v4 Commit domain over zero only) it is
+    /// refused before any pairing; its bytes and sha pin are unchanged. The
+    /// same Decide re-signed over zero is accepted, and the checks after
+    /// the changes_hash rule still bind the domain and the quorum.
     #[test]
     fn verifies_gov5_finality_fixture_and_binds_domain() {
         let (envelope, validator_set) = fixture();
-        let proof = verify_h2_v4_decide(&envelope, &validator_set).unwrap();
-        assert_eq!(proof.view, 9001);
-        assert_eq!(proof.block_hash, B256::repeat_byte(0x44));
-
-        let mut wrong_changes = envelope.clone();
-        wrong_changes.changes_hash[0] ^= 1;
+        assert_eq!(envelope.changes_hash, B256::repeat_byte(0x33));
+        let H2Message::Decide(decide) = &envelope.message else {
+            unreachable!()
+        };
         assert_eq!(
-            verify_h2_v4_decide(&wrong_changes, &validator_set),
+            (decide.view, decide.block_hash),
+            (9001, B256::repeat_byte(0x44))
+        );
+        assert_eq!(
+            verify_h2_v4_decide(&envelope, &validator_set),
+            Err(H2V4FinalityError::NonZeroChangesHash)
+        );
+        assert_eq!(
+            verify_h2_v4_shadow_message(&envelope, &validator_set, LeaderSchedule::default(), 0),
+            Err(H2V4ShadowError::NonZeroChangesHash {
+                component: "Decide CommitQC"
+            })
+        );
+        // The fixture's aggregate is over 0x33..33: with the zero hash it
+        // does not verify.
+        let mut zero = envelope.clone();
+        zero.changes_hash = B256::ZERO;
+        assert_eq!(
+            verify_h2_v4_decide(&zero, &validator_set),
             Err(H2V4FinalityError::InvalidSignature)
         );
+
+        // A quorum-signed Decide over zero is a finality proof.
+        let (keys, shadow_set) = shadow_validators();
+        let identity = envelope.identity;
+        let (view, block_hash) = (9001, B256::repeat_byte(0x44));
+        let decide = H2V4Envelope {
+            identity,
+            changes_hash: B256::ZERO,
+            message: H2Message::Decide(H2Decide {
+                view,
+                block_hash,
+                commit_qc: aggregate_qc(&keys, identity, B256::ZERO, view, block_hash, true),
+            }),
+        };
+        let proof = verify_h2_v4_decide(&decide, &shadow_set).unwrap();
+        assert_eq!((proof.view, proof.block_hash), (view, block_hash));
+        assert_eq!(proof.changes_hash, B256::ZERO);
+        let envelope = decide;
+        let validator_set = shadow_set;
 
         let mut insufficient = envelope;
         let H2Message::Decide(decide) = &mut insufficient.message else {
@@ -894,7 +968,6 @@ mod tests {
             chain_id: 94,
             genesis_hash: B256::repeat_byte(0x11),
         };
-        let changes_hash = B256::repeat_byte(0x22);
         let view = 5;
         let block_hash = B256::repeat_byte(0x44);
         let genesis_qc = H2QuorumCertificate {
@@ -903,88 +976,111 @@ mod tests {
             aggregate_signature: Vec::new(),
             signers_bitmap: vec![0, 0],
         };
-        let prepare_qc = aggregate_qc(&keys, identity, changes_hash, view, block_hash, false);
-        let commit_qc = aggregate_qc(&keys, identity, changes_hash, view, block_hash, true);
-        let tc = aggregate_tc(&keys, identity, 7);
+        // Ruling A: with the zero changes_hash every kind verifies; with a
+        // non-zero one the Commit-domain kinds (CommitVote, Decide) and any
+        // embedded non-genesis QC are refused before pairing, and the kinds
+        // that never use the hash in the Commit domain still verify.
+        for changes_hash in [B256::ZERO, B256::repeat_byte(0x22)] {
+            let commit_high = aggregate_qc(&keys, identity, changes_hash, 4, block_hash, true);
+            let prepare_qc = aggregate_qc(&keys, identity, changes_hash, view, block_hash, false);
+            let commit_qc = aggregate_qc(&keys, identity, changes_hash, view, block_hash, true);
+            let tc = aggregate_tc(&keys, identity, 7);
 
-        let proposal = H2Message::Proposal(H2Proposal {
-            view,
-            block_hash,
-            justify_qc: genesis_qc.clone(),
-            proposer: 1,
-            signature: keys[1].sign_h2_v4(&proposal_signing_message(
-                identity,
+            let proposal = H2Message::Proposal(H2Proposal {
                 view,
                 block_hash,
-                changes_hash,
-            )),
-            prepare_qc: None,
-            tx_root_hash: B256::repeat_byte(0x55),
-        });
-        let vote = H2Message::Vote(H2Vote {
-            view,
-            block_hash,
-            voter: 2,
-            signature: keys[2].sign_h2_v4(&vote_signing_message(identity, view, block_hash)),
-            high_tc: None,
-        });
-        let commit_vote = H2Message::CommitVote(H2Vote {
-            view,
-            block_hash,
-            voter: 3,
-            signature: keys[3].sign_h2_v4(&commit_signing_message(
-                identity,
+                justify_qc: genesis_qc.clone(),
+                proposer: 1,
+                signature: keys[1].sign_h2_v4(&proposal_signing_message(
+                    identity,
+                    view,
+                    block_hash,
+                    changes_hash,
+                )),
+                prepare_qc: None,
+                tx_root_hash: B256::repeat_byte(0x55),
+            });
+            let vote = H2Message::Vote(H2Vote {
                 view,
                 block_hash,
-                changes_hash,
-            )),
-            high_tc: None,
-        });
-        let prepare = H2Message::PrepareQc(H2PrepareQc {
-            view,
-            block_hash,
-            qc: prepare_qc,
-        });
-        let timeout = H2Message::Timeout(H2Timeout {
-            view: 6,
-            high_qc: genesis_qc,
-            sender: 2,
-            signature: keys[2].sign_h2_v4(&timeout_signing_message(identity, 6)),
-            high_tc: None,
-        });
-        let new_view = H2Message::NewView(H2NewView {
-            view: 8,
-            timeout_certificate: tc,
-            leader: 0,
-            signature: keys[0].sign_h2_v4(&new_view_signing_message(identity, 8)),
-        });
-        let decide = H2Message::Decide(H2Decide {
-            view,
-            block_hash,
-            commit_qc,
-        });
+                voter: 2,
+                signature: keys[2].sign_h2_v4(&vote_signing_message(identity, view, block_hash)),
+                high_tc: None,
+            });
+            let commit_vote = H2Message::CommitVote(H2Vote {
+                view,
+                block_hash,
+                voter: 3,
+                signature: keys[3].sign_h2_v4(&commit_signing_message(
+                    identity,
+                    view,
+                    block_hash,
+                    changes_hash,
+                )),
+                high_tc: None,
+            });
+            let prepare = H2Message::PrepareQc(H2PrepareQc {
+                view,
+                block_hash,
+                qc: prepare_qc,
+            });
+            let timeout = H2Message::Timeout(H2Timeout {
+                view: 6,
+                high_qc: genesis_qc.clone(),
+                sender: 2,
+                signature: keys[2].sign_h2_v4(&timeout_signing_message(identity, 6)),
+                high_tc: None,
+            });
+            let new_view = H2Message::NewView(H2NewView {
+                view: 8,
+                timeout_certificate: tc,
+                leader: 0,
+                signature: keys[0].sign_h2_v4(&new_view_signing_message(identity, 8)),
+            });
+            let decide = H2Message::Decide(H2Decide {
+                view,
+                block_hash,
+                commit_qc,
+            });
 
-        for message in [
-            proposal,
-            vote,
-            commit_vote,
-            prepare,
-            timeout,
-            new_view,
-            decide,
-        ] {
-            let expected_kind = message.kind();
-            let envelope = H2V4Envelope {
-                identity,
-                changes_hash,
-                message,
-            };
-            assert_eq!(
-                verify_h2_v4_shadow_message(&envelope, &validator_set, LeaderSchedule::default(), 0)
-                    .unwrap()
-                    .kind,
-                expected_kind
-            );
+            let timeout_commit_high = H2Message::Timeout(H2Timeout {
+                view: 6,
+                high_qc: commit_high,
+                sender: 2,
+                signature: keys[2].sign_h2_v4(&timeout_signing_message(identity, 6)),
+                high_tc: None,
+            });
+
+            let non_zero = changes_hash != B256::ZERO;
+            for (message, refused_as) in [
+                (proposal, None),
+                (vote, None),
+                (commit_vote, Some("CommitVote")),
+                (prepare, None),
+                (timeout, None),
+                (timeout_commit_high, Some("Timeout HighQC")),
+                (new_view, None),
+                (decide, Some("Decide CommitQC")),
+            ] {
+                let expected_kind = message.kind();
+                let envelope = H2V4Envelope {
+                    identity,
+                    changes_hash,
+                    message,
+                };
+                let got = verify_h2_v4_shadow_message(
+                    &envelope,
+                    &validator_set,
+                    LeaderSchedule::default(),
+                    0,
+                );
+                match refused_as {
+                    Some(component) if non_zero => {
+                        assert_eq!(got, Err(H2V4ShadowError::NonZeroChangesHash { component }))
+                    }
+                    _ => assert_eq!(got.unwrap().kind, expected_kind),
+                }
+            }
         }
     }
 

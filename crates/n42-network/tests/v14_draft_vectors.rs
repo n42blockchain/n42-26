@@ -1,8 +1,10 @@
-//! n42-rs's v1.4 spec draft vectors (`docs/V14_SPEC_DRAFT.md`, rs branch
-//! `docs/v14-spec-draft` f9a59cc6e, schema `n42-v14-draft-vectors-1`;
-//! `fixtures/v14-draft/v14_draft_vectors.json` is a byte-exact copy of
-//! `crates/n42/h2-wire/testdata/v14_draft_vectors.json`), checked with this
-//! node's own H2 codec, H2-v4 domains and BLS.
+//! n42-rs's v1.4 spec draft vectors (`docs/V14_SPEC_DRAFT.md`), checked
+//! with this node's own H2 codec, H2-v4 domains and BLS. Written for schema
+//! `n42-v14-draft-vectors-1` (rs f9a59cc6e); since ruling A it reads the
+//! current file, `fixtures/v14-jc/v14_draft_vectors.json` (schema 5, rs
+//! feat/view-cert c8e518694), whose items 2 and 3, keys and set id equal
+//! schema 1's. Its JC entries (kind 4) and the JC caps are checked by
+//! `v14_jc_vectors`.
 //!
 //! V14-1's view report runs through the node's own library
 //! (`n42_network::view_report`: body layout, preimage and checks 1-5 through
@@ -30,9 +32,9 @@ use n42_primitives::{BlsPublicKey, BlsSecretKey, BlsSignature};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of the vector file at f9a59cc6e.
-const VECTORS_SHA256: &str = "b18640d9fec42561f6eeca38493da0227304336dc312c3d10369c1616007dff7";
-const VECTORS: &str = include_str!("fixtures/v14-draft/v14_draft_vectors.json");
+/// SHA-256 of the vector file at rs c8e518694.
+const VECTORS_SHA256: &str = "2619aac979419f89f918d56e6e6099863c81007a43c77b2363407219c53abeaf";
+const VECTORS: &str = include_str!("fixtures/v14-jc/v14_draft_vectors.json");
 
 fn vectors() -> Value {
     assert_eq!(
@@ -40,7 +42,7 @@ fn vectors() -> Value {
         VECTORS_SHA256
     );
     let v: Value = serde_json::from_str(VECTORS).unwrap();
-    assert_eq!(v["schema"], "n42-v14-draft-vectors-1");
+    assert_eq!(v["schema"], "n42-v14-draft-vectors-5");
     v
 }
 
@@ -217,7 +219,7 @@ fn reason_class(reason: &str) -> &'static str {
         r if r.starts_with("cert_kind") => "kind",
         r if r.contains("changes_hash must be zero") => "changes",
         r if r.starts_with("cert:") => "cert decode",
-        r if r.contains("certificate does not verify") => "certificate",
+        r if r.contains("certificate does not verify") || r == "TC HighQC" => "certificate",
         r if r.starts_with("bound") => "bound",
         r if r.contains("signature") => "signature",
         other => panic!("unmapped reason {other:?}"),
@@ -264,13 +266,8 @@ fn keys_set_id_and_caps() {
     .len();
     assert_eq!(qc_len as u64, number(&caps["qc_bytes"]));
     assert_eq!(tc_len as u64, number(&caps["tc_bytes"]));
-    assert_eq!(tc_len as u64, number(&caps["cert_cap"]));
-    assert_eq!(
-        (REPORT_FIXED + tc_len) as u64,
-        number(&caps["response_body_cap"])
-    );
-    // Schema 1's body cap was the TC's; the JC amendment (schema 3) raised
-    // the production cap to the JC's (`v14_jc_vectors::v14_jc_size_caps`).
+    // Schema 1's cert and body caps were the TC's; the JC amendment raised
+    // them to the JC's (`v14_jc_vectors::v14_jc_size_caps`).
     assert_eq!(REPORT_MAX_TC, tc_len);
     assert!(REPORT_CAP > REPORT_FIXED + tc_len);
     assert_eq!(number(&caps["request_body"]), 32);
@@ -288,7 +285,7 @@ fn v14_1_every_view_report_entry() {
         hash(&r["wrong_nonce"]),
         keccak256(b"n42-v14-vector-other-nonce")
     );
-    let mut checked = 0;
+    let (mut checked, mut non_jc) = (0, 0);
     for (name, entry) in r.as_object().unwrap() {
         let Some(result) = entry.get("result") else {
             continue;
@@ -297,23 +294,16 @@ fn v14_1_every_view_report_entry() {
         let body = bytes(&entry["response_body"]);
         let round_nonce = entry.get("checked_against_nonce").map_or(nonce, hash);
         let got = check_report(id, &keys, round_nonce, &body);
-        // Superseded by the JC amendment (schema 3), and checked by
-        // `v14_jc_vectors` under the new rules: the 1,439-byte body is under
-        // the raised cap (it fails the layout instead), and kind 4 is the
-        // JC, so these bytes fail the JC decode.
-        match name.as_str() {
-            "refuse_over_cap" => {
-                assert_eq!(body.len(), 1_439);
-                assert!(got.is_err(), "{name}");
-                assert_ne!(got, Err("cap"), "{name}");
-                continue;
-            }
-            "refuse_unknown_kind" => {
+        // Kind 4 is the JC since the amendment: those entries (and
+        // `refuse_unknown_kind`, schema 1's kind-4 body, now a JC that
+        // fails its decode) are checked by `v14_jc_vectors`.
+        if body.get(13) == Some(&4) {
+            if name == "refuse_unknown_kind" {
                 assert_eq!(got, Err("jc_empty_group"), "{name}");
-                continue;
             }
-            _ => {}
+            continue;
         }
+        non_jc += 1;
         if result["accept"].as_bool().unwrap() {
             assert_eq!(got, Ok(number(&result["cert_view"])), "{name}");
             // The body's fields and the preimage equal the entry's.
@@ -352,7 +342,13 @@ fn v14_1_every_view_report_entry() {
             assert_eq!(got, Err(want), "{name}: {}", result["reason"]);
         }
     }
-    assert_eq!(checked, 20);
+    assert_eq!(checked, 34);
+    // Schema 1's twenty, less `accept_commit_qc_with_changes_hash` (gone
+    // with ruling A) and `refuse_unknown_kind` (now kind 4), plus
+    // `refuse_unknown_kind_5`, `refuse_tc_view_0` and ruling A's
+    // `refuse_commit_qc_nonzero_changes_hash_v4` and
+    // `refuse_tc_vote_high_qc_nonzero_changes_hash_v4`.
+    assert_eq!(non_jc, 22);
 }
 
 // ---------------------------------------------------------------- V14-2
