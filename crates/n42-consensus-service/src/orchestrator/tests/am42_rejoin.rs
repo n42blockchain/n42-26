@@ -238,7 +238,8 @@ enum Stop {
 /// Live part of a timeout-count test: two timer timeouts each closed by a
 /// TC (view 3, c = 2, each view change persisted), then `in_view_3` runs in
 /// view 3 without a TC, then the node stops. Returns the view, `c` and the
-/// armed timeout at the stop.
+/// back-off timeout `timeout(c)` at the stop, which a restart arms. The live
+/// view 3 timer itself is the Timeout repeat, armed at the base on Profile 1.
 async fn live_until_stop(
     dir: &std::path::Path,
     in_view_3: impl FnOnce(&mut ConsensusService),
@@ -263,10 +264,16 @@ async fn live_until_stop(
     if stop == Stop::Graceful {
         orch.save_shutdown_state();
     }
+    let c = orch.engine.consecutive_timeouts();
+    assert_eq!(
+        orch.engine.pacemaker().armed_timeout(),
+        Duration::from_millis(12_000),
+        "the Timeout repeat is armed at the base"
+    );
     (
         orch.engine.current_view(),
-        orch.engine.consecutive_timeouts(),
-        orch.engine.pacemaker().armed_timeout(),
+        c,
+        orch.engine.pacemaker().timeout_duration(c),
     )
 }
 
@@ -427,4 +434,47 @@ async fn crash_after_am42_announce_keeps_the_uncounted_count() {
     let restarted = restart_from_disk(dir.path());
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
     assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+}
+
+/// S1: the snapshot is stale (its write failed after view 3), but the vote
+/// log holds Timeout(5). The restarted node at view 3 signs no Timeout(3) at
+/// its start entry, and the durable Timeout watermark stays 5.
+#[tokio::test]
+async fn restart_below_the_journalled_timeout_signs_nothing_and_keeps_the_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log_path = dir.path().join("vote_log.bin");
+    {
+        let log = crate::persistence::FileVoteLog::open(vote_log_path.clone()).unwrap();
+        use n42_consensus::VoteLogWriter;
+        log.record_timeout(5).unwrap();
+    }
+    let record = crate::persistence::load_vote_log(&vote_log_path).unwrap();
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        test_key(0),
+        EpochManager::new(backoff_validator_set()),
+        12_000,
+        60_000,
+        output_tx,
+        3,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        2,
+        record.last_voted_view,
+        record.last_commit_voted_view,
+        Arc::new(crate::persistence::FileVoteLog::open(vote_log_path.clone()).unwrap()),
+    );
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    engine.set_proposal_floor(3);
+    engine.set_timeout_floor(record.last_timeout_view);
+    let mut restarted = backoff_orchestrator(engine, output_rx);
+    assert!(run_start_entry(&mut restarted).await.is_empty());
+    assert_eq!(restarted.engine.current_view(), 3);
+    assert_eq!(
+        crate::persistence::load_vote_log(&vote_log_path)
+            .unwrap()
+            .last_timeout_view,
+        5
+    );
 }

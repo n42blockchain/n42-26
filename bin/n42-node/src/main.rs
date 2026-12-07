@@ -2268,11 +2268,20 @@ fn main() {
         let consensus_config_from_file = consensus_config_path.is_some() || profile1.is_some();
         let mut consensus_config = match consensus_config_path {
             _ if profile1.is_some() => {
-                info!(target: "n42::cli", "consensus config from the Profile 1 genesis");
-                profile1
-                    .as_ref()
-                    .expect("checked by the guard")
-                    .consensus_config()
+                let config = profile1.as_ref().expect("checked by the guard");
+                let (effective_base_ms, effective_max_ms) = config.effective_timeouts();
+                // The one start-up line with the genesis and effective view
+                // timers (consensus config from the Profile 1 genesis): the
+                // message and field names are the shared normative text.
+                info!(target: "n42::cli",
+                    genesisBaseTimeoutMs = config.base_timeout_ms,
+                    genesisMaxTimeoutMs = config.max_timeout_ms,
+                    blockIntervalMs = config.block_interval_ms,
+                    baseTimeoutMs = effective_base_ms,
+                    maxTimeoutMs = effective_max_ms,
+                    "HotStuff Profile-1 view timer"
+                );
+                config.consensus_config()
             }
             Some(path) => {
                 info!(target: "n42::cli", path, "loading consensus config from file");

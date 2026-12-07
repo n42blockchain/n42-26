@@ -439,20 +439,56 @@ impl Profile1Config {
             .collect()
     }
 
+    /// The pacemaker's `(base, max)` in ms derived from this genesis; see
+    /// [`profile1_effective_timeouts`].
+    pub fn effective_timeouts(&self) -> (u64, u64) {
+        profile1_effective_timeouts(
+            self.block_interval_ms,
+            self.base_timeout_ms,
+            self.max_timeout_ms,
+        )
+    }
+
     /// The consensus configuration of a Profile-1 chain: every value from
-    /// the genesis (A2, A3, A16-A18).
+    /// the genesis (A2, A3, A16-A18). The timers are the effective ones
+    /// ([`Self::effective_timeouts`]), which every pacemaker use reads.
     pub fn consensus_config(&self) -> crate::ConsensusConfig {
+        let (base_timeout_ms, max_timeout_ms) = self.effective_timeouts();
         crate::ConsensusConfig {
             slot_time_ms: self.block_interval_ms,
             validator_set_size: self.validators.len() as u32,
             fault_tolerance: self.fault_tolerance(),
-            base_timeout_ms: self.base_timeout_ms,
-            max_timeout_ms: self.max_timeout_ms,
+            base_timeout_ms,
+            max_timeout_ms,
             initial_validators: self.validator_infos(),
             epoch_length: self.epoch_length,
             max_historical_epochs: crate::default_max_historical_epochs(),
         }
     }
+}
+
+/// The effective pacemaker timers of a Profile-1 chain from its genesis
+/// `blockIntervalMs` (I), `baseTimeoutMs` and `maxTimeoutMs`, in ms
+/// (coordinator ruling of 2026-12-06, the same in all three clients):
+///
+/// - `base_eff = max(base, ceil(3·I/2))`
+/// - `max_eff  = max(max, 5·base_eff)`
+///
+/// The view timer is armed at view entry and a view entered by a commit
+/// waits about one slot for its proposal, so a base below 1.5 slots times
+/// out the second view of every tenure. The genesis values (and so the AM39
+/// digest and the genesis hash) are unchanged; only the pacemaker reads the
+/// derived pair. u64 arithmetic saturates; `I = 0` leaves the base as it is.
+pub fn profile1_effective_timeouts(
+    block_interval_ms: u64,
+    base_timeout_ms: u64,
+    max_timeout_ms: u64,
+) -> (u64, u64) {
+    // ceil(3·I/2) = I + ceil(I/2), which cannot overflow before saturating.
+    let slot_floor = block_interval_ms.saturating_add(block_interval_ms.div_ceil(2));
+    let base = base_timeout_ms.max(slot_floor);
+    let max = max_timeout_ms.max(base.saturating_mul(5));
+    (base, max)
 }
 
 /// `config.n42Profile`: the JSON number 1, nothing else (P4).
@@ -461,5 +497,67 @@ fn check_profile_field(value: Option<&Value>) -> Result<(), Error> {
         Some(Value::Number(number)) if number.as_u64() == Some(PROFILE_1) => Ok(()),
         Some(other) => Err(Error(format!("config.n42Profile {other} is not implemented"))),
         None => Err(Error("config: mandatory field \"n42Profile\" missing".to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile1_effective_timeouts;
+
+    /// `(I, base, max)` and the expected `(base_eff, max_eff)`.
+    type Row = ((u64, u64, u64), (u64, u64));
+
+    /// The derivation table: `(I, base, max) -> (base_eff, max_eff)`.
+    #[test]
+    fn effective_timeouts_table() {
+        let rows: &[Row] = &[
+            // Chain 94.
+            ((8000, 6000, 30000), (12000, 60000)),
+            // AM22's 8 s genesis: the base already covers 1.5 slots, but
+            // 5 · 24000 = 120000 lifts the max.
+            ((8000, 24000, 96000), (24000, 120000)),
+            // Nothing to lift.
+            ((8000, 24000, 120000), (24000, 120000)),
+            ((8000, 12000, 60000), (12000, 60000)),
+            // The max alone is lifted.
+            ((8000, 12000, 30000), (12000, 60000)),
+            // Odd intervals round up: ceil(3 · 1001 / 2) = 1502.
+            ((1001, 1000, 2000), (1502, 7510)),
+            ((1, 1, 1), (2, 10)),
+            // I = 0: the base stands, the max is at least 5 · base.
+            ((0, 6000, 30000), (6000, 30000)),
+            ((0, 6000, 6000), (6000, 30000)),
+            ((0, 0, 0), (0, 0)),
+            // Large values saturate instead of wrapping.
+            ((u64::MAX, 1, 1), (u64::MAX, u64::MAX)),
+            ((u64::MAX / 2, 1, 1), ((1 << 63) + (1 << 62) - 1, u64::MAX)),
+            ((u64::MAX - 1, 1, 1), (u64::MAX, u64::MAX)),
+            ((1 << 62, 1, 1), ((1 << 62) + (1 << 61), u64::MAX)),
+            ((0, u64::MAX / 4, 0), (u64::MAX / 4, u64::MAX)),
+            ((0, u64::MAX, u64::MAX), (u64::MAX, u64::MAX)),
+        ];
+        for &((interval, base, max), expected) in rows {
+            assert_eq!(
+                profile1_effective_timeouts(interval, base, max),
+                expected,
+                "I = {interval}, base = {base}, max = {max}"
+            );
+        }
+    }
+
+    /// `base_eff >= ceil(3·I/2)` and `max_eff >= 5·base_eff >= base_eff`
+    /// (unless saturated), and the configured values are never lowered.
+    #[test]
+    fn effective_timeouts_never_lower_and_cover_one_and_a_half_slots() {
+        for interval in [0u64, 1, 2, 3, 999, 1000, 7999, 8000, 8001, 12_345] {
+            for base in [1u64, 500, 6000, 12_000, 24_000] {
+                for max in [base, base * 2, base * 5, base * 10] {
+                    let (b, m) = profile1_effective_timeouts(interval, base, max);
+                    assert!(b >= base && m >= max && m >= b);
+                    assert_eq!(b, base.max((3 * interval).div_ceil(2)));
+                    assert!(m >= 5 * b);
+                }
+            }
+        }
     }
 }

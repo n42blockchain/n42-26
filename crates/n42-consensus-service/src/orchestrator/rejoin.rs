@@ -132,9 +132,10 @@ impl ConsensusService {
                     self.schedule_build_retry();
                 }
             }
-            // TC gap R3(a): the start entry announced Timeout(v); while
-            // still in v, ask each member as its connection comes up.
-            Ok(RejoinEntry::TimedOut) if at_start => {
+            // TC gap R3(a): the start entry announced Timeout(v), or the
+            // start view is below the journalled Timeout; while still in v,
+            // ask each member as its connection comes up.
+            Ok(RejoinEntry::TimedOut | RejoinEntry::BelowJournalledTimeout) if at_start => {
                 self.view_cert_on_start_timeout(start_view);
             }
             Ok(_) => {}
