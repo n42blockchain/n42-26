@@ -25,9 +25,10 @@ use tokio::time::{Instant, Sleep};
 /// fast timeouts on local/regional deployments.
 ///
 /// Profile 1 pins the base ([`Self::set_base_pinned`]): its genesis config
-/// digest commits to `baseTimeoutMs`/`maxTimeoutMs`, so every member arms
-/// exactly the configured base (backed off per the rule above) and the
-/// observed latencies are ignored.
+/// digest commits to `baseTimeoutMs`/`maxTimeoutMs`/`blockIntervalMs`, so
+/// every member arms exactly the base derived from them
+/// (`n42_chainspec::profile1::profile1_effective_timeouts`, backed off per the
+/// rule above) and the observed latencies are ignored.
 ///
 /// Ensures liveness: if the current leader is faulty or the network is slow,
 /// validators will eventually time out and trigger a view change.
@@ -42,7 +43,8 @@ pub struct Pacemaker {
     /// Cursor for circular buffer insertion.
     latency_cursor: usize,
     /// Duration the current deadline was armed with by the last
-    /// [`Self::reset_for_view`] (the base timeout before the first one).
+    /// [`Self::reset_for_view`] or [`Self::reset_for_timeout_repeat`] (the
+    /// base timeout before the first one).
     armed_timeout: Duration,
     /// Validator-set size the AM33 backoff group is derived from; 0 = none
     /// (group 1, the pre-AM33 rule).
@@ -185,6 +187,21 @@ impl Pacemaker {
             consecutive_timeouts,
             backoff_group = self.backoff_group(),
             "pacemaker timer reset"
+        );
+    }
+
+    /// Re-arms the timer of a view this node already timed out in for
+    /// exactly the effective base (`timeout(0)`), whatever the back-off
+    /// count: while the view has no TC, its Timeout is re-sent every base
+    /// (Profile 1). The back-off still sizes the timers of later views.
+    pub fn reset_for_timeout_repeat(&mut self, view: ViewNumber) {
+        let duration = self.timeout_duration(0);
+        self.deadline = Instant::now() + duration;
+        self.armed_timeout = duration;
+        tracing::debug!(
+            view,
+            timeout_ms = duration.as_millis() as u64,
+            "pacemaker timer reset for the Timeout repeat"
         );
     }
 

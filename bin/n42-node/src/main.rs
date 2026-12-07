@@ -7,6 +7,7 @@ mod p1_cli_intake;
 #[cfg(feature = "pprof")]
 mod pprof_capture;
 mod rpc_forwarder;
+mod rpc_pending_block;
 mod secret_file;
 
 // jemalloc is unix-only; tikv-jemallocator is a target.'cfg(unix)' dependency,
@@ -2148,7 +2149,10 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let cli = Cli::<chainspec_parser::N42ChainSpecParser>::parse_from(args);
+    // Profile 1: whether `--rpc.pending-block` was given, read before the
+    // parse consumes the arguments (an explicit `full` is refused below).
+    let pending_block_set_by_operator = rpc_pending_block::pending_block_set_by_operator(&args);
+    let mut cli = Cli::<chainspec_parser::N42ChainSpecParser>::parse_from(args);
     // AM39: a Profile-1 genesis with empty extraData parses (the pre-AM39
     // vectors replay) but initialises no datadir and starts no node. Checked
     // before the command runs, so before any datadir is opened. Every command
@@ -2182,6 +2186,19 @@ fn main() {
     // mx7702 (B1): reth's forwarder answers with the forwarder's hash
     // whatever the local pool decides; n42 propagates transactions itself.
     if let Err(error) = rpc_forwarder::refuse_rpc_forwarder(&cli.command) {
+        eprintln!("Error: {error:?}");
+        std::process::exit(1);
+    }
+    // Profile 1: the JSON-RPC `pending` block is empty (no pool
+    // transactions), so `pending` state reads answer the latest state; the
+    // pool-built block ignores the Profile-1 includability rules.
+    if let Some(genesis) = cli.command.chain_spec().map(|chain| chain.genesis.clone())
+        && let Err(error) = rpc_pending_block::profile1_pending_block(
+            &mut cli.command,
+            &genesis,
+            pending_block_set_by_operator,
+        )
+    {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
     }
@@ -2251,11 +2268,20 @@ fn main() {
         let consensus_config_from_file = consensus_config_path.is_some() || profile1.is_some();
         let mut consensus_config = match consensus_config_path {
             _ if profile1.is_some() => {
-                info!(target: "n42::cli", "consensus config from the Profile 1 genesis");
-                profile1
-                    .as_ref()
-                    .expect("checked by the guard")
-                    .consensus_config()
+                let config = profile1.as_ref().expect("checked by the guard");
+                let (effective_base_ms, effective_max_ms) = config.effective_timeouts();
+                // The one start-up line with the genesis and effective view
+                // timers (consensus config from the Profile 1 genesis): the
+                // message and field names are the shared normative text.
+                info!(target: "n42::cli",
+                    genesisBaseTimeoutMs = config.base_timeout_ms,
+                    genesisMaxTimeoutMs = config.max_timeout_ms,
+                    blockIntervalMs = config.block_interval_ms,
+                    baseTimeoutMs = effective_base_ms,
+                    maxTimeoutMs = effective_max_ms,
+                    "HotStuff Profile-1 view timer"
+                );
+                config.consensus_config()
             }
             Some(path) => {
                 info!(target: "n42::cli", path, "loading consensus config from file");
@@ -3043,6 +3069,18 @@ fn main() {
         let committed_head = (!observer_mode)
             .then(n42_consensus_service::committed_head::CommittedHeadHandle::default);
         let committed_tip = n42_node::committed_rpc::CommittedTip::new(committed_head.clone());
+        // reth starts its IPC server without the node's RPC middleware, so
+        // over IPC `latest`, `eth_getLogs` and filter polls would follow
+        // reth's head, which can be a certified but uncommitted block. A
+        // Profile-1 validator delivers logs of committed blocks only and
+        // serves JSON-RPC over HTTP and WebSocket only.
+        if committed_head.is_some() && profile1.is_some() && !builder.config().rpc.ipcdisable {
+            builder.config_mut().rpc.ipcdisable = true;
+            warn!(
+                target: "n42::cli",
+                "Profile 1: the IPC endpoint bypasses the committed-head RPC layer; IPC disabled"
+            );
+        }
         if let Some((pivot, _)) = cp1_start {
             committed_tip.set_snapshot_pivot(pivot);
         }

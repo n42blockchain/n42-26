@@ -25,8 +25,9 @@ use n42_primitives::BlsSecretKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of `leader_schedule.json` as gov5 published it (08ecf671).
-const SCHEDULE_SHA256: &str = "a08180b1fc9625c0b6cd6128b775e40dcdf04a900b9ba3bf45aa9210340fd445";
+/// SHA-256 of `leader_schedule.json` as gov5 published it (e5f2115c, the
+/// effective Profile-1 timers of the chain-94 timer ruling).
+const SCHEDULE_SHA256: &str = "74b20675866c3a2697b7518a6d68bd83577b9d8b50de1c75039d8a9df7c16757";
 
 fn vector() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -107,6 +108,19 @@ fn v7_profiles_are_profile_1s() {
     assert_eq!(
         config.validators.len() as u64,
         number(&profiles[1]["validators"])
+    );
+    // The vector reports the effective timers (base 24000, max 120000 for
+    // the 96000 in the genesis); so does the node's consensus config.
+    let timers = (
+        number(&profiles[1]["baseTimeoutMs"]),
+        number(&profiles[1]["maxTimeoutMs"]),
+    );
+    assert_eq!(timers, (24_000, 120_000));
+    assert_eq!(config.effective_timeouts(), timers);
+    let consensus = config.consensus_config();
+    assert_eq!(
+        (consensus.base_timeout_ms, consensus.max_timeout_ms),
+        timers
     );
 }
 

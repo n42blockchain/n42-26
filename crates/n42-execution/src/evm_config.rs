@@ -116,13 +116,13 @@ pub fn profile1_amsterdam_execution_at<C: reth_chainspec::EthChainSpec + ?Sized>
 ///
 /// This is gov5's rule (`UsesEIP8282BuilderRequests(time)` = Glamsterdam and
 /// not `IsN42Native`) and the mixed production standard's D2 ("no EIP-8282
-/// calls"). (n42-rs planned the same predicate, `!is_n42_native(genesis)`,
-/// in its EVM2_PORT_PLAN S1, but that gate did not land: as of 2026-11-28 it
-/// makes the calls on Profile 1, which is a latent split, not a shared rule.)
-/// evm2 (rev 66687c18) gates the two calls on its spec alone, and
-/// Profile 1 runs the Amsterdam spec from `amsterdamTime` (AM1), so without
-/// the gate n42-26 calls both predeploy addresses at the end of every such
-/// block. They have no code on N42 chains, but anyone can deploy it (the
+/// calls"). n42-rs main gates them the same way
+/// (`engine-types/src/n42_evm.rs`), so all three clients make no EIP-8282
+/// calls on an N42-native chain. evm2 (rev 66687c18) gates the two calls on
+/// its spec alone, and Profile 1 runs the Amsterdam spec from
+/// `amsterdamTime` (AM1), so without the gate n42-26 calls both predeploy
+/// addresses at the end of every such block. They have no code on N42 chains (some test geneses carry them;
+/// the calls stay off either way), but anyone can deploy it (the
 /// predeploys are deployable by Nick's method, and native chains admit
 /// pre-EIP-155 transactions); from then on a node making the calls diverges
 /// from gov5. An Ethereum-compatible chain (not native) keeps the calls
@@ -134,6 +134,19 @@ pub fn eip8282_builder_requests_active(genesis: &alloy_genesis::Genesis) -> bool
     !n42_chainspec::native::is_n42_native(genesis)
 }
 
+/// Whether EVMs of the chain with `genesis` carry the N42 randomness
+/// precompile at `0x0302`: on every chain but a Profile-1 one.
+///
+/// Profile 1 (gov5 interop, chain 94 and the mixed devnets) has nothing at
+/// `0x0302` in gov5 or n42-rs, so there it is an ordinary account in every
+/// respect: not in the precompile set, not pre-warmed (EIP-2929), no special
+/// gas, and not a precompile to any check that asks the EVM's precompile set
+/// (the transfer fast path, EIP-7702 delegation, access lists, tracing, gas
+/// estimation). N42-native chains keep the precompile.
+pub fn randomness_precompile_active(genesis: &alloy_genesis::Genesis) -> bool {
+    !n42_chainspec::profile1::genesis_declares_profile(genesis)
+}
+
 impl N42EvmConfig {
     /// Creates a new N42 EVM configuration from a chain spec.
     pub fn new(chain_spec: Arc<ChainSpec>) -> Self {
@@ -142,7 +155,17 @@ impl N42EvmConfig {
 
     /// Configure the transaction executor while retaining block-level system calls,
     /// receipts, withdrawals and restored-slot tracking.
+    ///
+    /// On a Profile-1 chain spec the factory loses the N42 randomness
+    /// precompile ([`randomness_precompile_active`]), whatever it was given:
+    /// every EVM, executor, builder and RPC call made from this configuration
+    /// then has exactly evm2's `Precompiles::base(spec)`.
     pub fn with_evm_factory(chain_spec: Arc<ChainSpec>, evm_factory: N42EvmFactory) -> Self {
+        let evm_factory = if randomness_precompile_active(chain_spec.genesis()) {
+            evm_factory
+        } else {
+            evm_factory.without_randomness_precompile()
+        };
         let inner = EthEvmConfig::new_with_evm_factory(chain_spec.clone(), evm_factory.clone());
         // A gov5 root rule's activation time in the genesis `config`, a
         // number or decimal text.
