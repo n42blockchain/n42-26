@@ -2484,6 +2484,14 @@ impl ConsensusService {
                 return false;
             }
         };
+        // Profile 1: the live proposal block can arrive here instead of
+        // through the follower import (its parent was buffered as reverse
+        // ancestry, so the release carries both). Its Round-1 vote needs the
+        // deferred check as well as the import; run it beside the import as
+        // the follower path does, or the vote waits until the view times out.
+        if !commit_covered && view >= self.engine.current_view() {
+            self.spawn_catchup_deferred_check(block_hash, view, block_number, &execution_data);
+        }
         // AM35: a catch-up block may be an unpersisted ancestor of the next
         // block this node commit-votes; keep it where the journal finds it.
         if let Some(journal) = self.block_journal.as_ref() {
@@ -4852,6 +4860,46 @@ impl ConsensusService {
             self.spawn_deferred_check_rerun(retry, &mut ledger);
             self.set_deferred_check_ledger(hash, ledger);
         }
+    }
+
+    /// Profile 1: the first deferred check of a block that reached execution
+    /// through the catch-up importer rather than the follower import. Its
+    /// report comes back through `deferred_check_rx` like a follower
+    /// import's, so a Retry re-runs once the parent imports. Not run for a
+    /// block whose verdict is already filed.
+    pub(super) fn spawn_catchup_deferred_check(
+        &self,
+        hash: B256,
+        view: u64,
+        block_number: u64,
+        payload: &ExecutionData,
+    ) {
+        if self.profile1.is_none() || self.halted() {
+            return;
+        }
+        let Some(el) = self.el.clone() else {
+            return;
+        };
+        if !el.runs_deferred_check() || self.deferred_check_ledger(hash).decided {
+            return;
+        }
+        let parent = payload.parent_hash();
+        let payload = payload.clone();
+        let tx = self.deferred_check_tx.clone();
+        metrics::counter!("n42_deferred_check_catchup_total").increment(1);
+        tokio::spawn(async move {
+            let outcome = el.deferred_check(&payload).await;
+            info!(target: "n42::profile1", %hash, view, block_number, ?outcome, "deferred check finished (catch-up import)");
+            let _ = tx
+                .send(DeferredCheckDone {
+                    hash,
+                    parent,
+                    outcome,
+                    payload: Some(payload),
+                    reruns: 0,
+                })
+                .await;
+        });
     }
 
     /// Runs a retried deferred check again, counting the re-run in the
