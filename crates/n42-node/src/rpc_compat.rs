@@ -14,8 +14,9 @@ use tower::Layer;
 /// Keeps gov5 H2's established JSON-RPC response shape while sharing reth's Ethereum RPC server.
 ///
 /// Reth annotates mined transaction and log objects with the non-standard `blockTimestamp`
-/// convenience field, while gov5 does not. Reth also serializes empty receipt log and topic lists
-/// as `[]`, while gov5's established receipt shape uses `null`. Top-level `eth_getLogs` results
+/// convenience field, while gov5 does not. Reth serializes an empty topic list inside a receipt log
+/// as `[]`, while gov5 uses `null`. An empty receipt `logs` list stays `[]`: gov5 serves it that
+/// way too (geth's shape, since gov5 3fc75ccb), as does n42-rs. Top-level `eth_getLogs` results
 /// retain an intentionally different gov5 shape: empty data is `""`, indexes are JSON numbers, and
 /// empty topics remain `[]`. Normalizing those response-only differences keeps cross-client
 /// responses structurally identical without changing block, transaction, receipt, or state
@@ -116,13 +117,6 @@ fn normalize_gov5_metadata(value: &mut Value) -> bool {
     match value {
         Value::Object(fields) => {
             let mut changed = fields.remove("blockTimestamp").is_some();
-            if fields
-                .get("logs")
-                .is_some_and(|logs| matches!(logs, Value::Array(entries) if entries.is_empty()))
-            {
-                fields.insert("logs".to_owned(), Value::Null);
-                changed = true;
-            }
             if fields
                 .get("topics")
                 .is_some_and(|topics| matches!(topics, Value::Array(entries) if entries.is_empty()))
@@ -295,7 +289,8 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_empty_receipt_logs_without_changing_top_level_log_results() {
+    fn keeps_empty_receipt_logs_and_top_level_log_results() {
+        // gov5 (since 3fc75ccb) and n42-rs serve an empty receipt `logs` as `[]`.
         let receipt = success(json!({
             "transactionHash": "0x01",
             "logs": []
@@ -304,7 +299,7 @@ mod tests {
         let value: Value = serde_json::from_str(normalized.as_ref()).unwrap();
         assert_eq!(
             value["result"],
-            json!({"transactionHash": "0x01", "logs": null})
+            json!({"transactionHash": "0x01", "logs": []})
         );
 
         let logs = success(json!([]));
@@ -431,7 +426,7 @@ mod tests {
             value[0]["result"],
             json!({"blockTimestamp": "0x02", "logs": [], "topics": []})
         );
-        assert_eq!(value[1]["result"], json!({"logs": null, "topics": null}));
+        assert_eq!(value[1]["result"], json!({"logs": [], "topics": null}));
         assert_eq!(
             value[2]["result"],
             json!({"blockTimestamp": "0x02", "logs": [], "topics": []})
