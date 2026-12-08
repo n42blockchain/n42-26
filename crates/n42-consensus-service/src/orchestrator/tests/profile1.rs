@@ -1437,6 +1437,7 @@ async fn view816_catchup_import_runs_the_deferred_check_for_the_live_block() {
     orch.el = Some(el.clone());
     let mut orch = orch.with_profile1_gate(gate);
     let source = n42_network::PeerId::random();
+    // Below the current view would never be voted; this block is covered.
     let view = orch.engine.current_view().max(1);
 
     // A commit-covered catch-up block: imported, not checked.
@@ -1453,7 +1454,9 @@ async fn view816_catchup_import_runs_the_deferred_check_for_the_live_block() {
     let block2 = Profile1Header::decode(&f.block2).unwrap();
     let wire2 = gov5_wire_block(&f.block2, block2.header.beneficiary);
     let decoded2 = orch.decode_wire_block(&wire2).unwrap();
-    let view2 = orch.engine.current_view().max(view + 1);
+    // The live block's view is the engine's current view (VIEW 816).
+    let view2 = orch.engine.current_view();
+    assert!(view2 >= 1);
     assert!(orch.import_h2_v4_catchup_block(source, decoded2, view2, false).await);
     let done = tokio::time::timeout(Duration::from_secs(5), orch.deferred_check_rx.recv())
         .await
