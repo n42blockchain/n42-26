@@ -136,6 +136,16 @@ impl ConsensusEngine {
         };
         let committed = self.reserve_output("BlockCommitted")?;
         let advance = self.reserve_view_advance(next_view, has_changes)?;
+        // AM48 F8 / section 4: a Decide above the view is a QC entry into
+        // `decide.view + 1`; its CommitQC is journalled as the entry record
+        // before the lock, the commit, the durable lock (locked_qc.bin) or
+        // the view move. A failed write adopts nothing. Decide(V) in V needs
+        // no write: its lock is V, not above the view the node is in.
+        if decide.view > current_view {
+            self.journal_view_entry(super::view_entry::EntryCertificate::Qc(
+                decide.commit_qc.clone(),
+            ))?;
+        }
 
         if let Some(permit) = gap_sync {
             tracing::warn!(target: "n42::cl::decision",

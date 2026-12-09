@@ -212,6 +212,25 @@ impl ConsensusEngine {
         }
     }
 
+    /// AM48 F8 and section 4: journals `cert` as the entry record before
+    /// the entry it backs moves the lock or the view. Called by every entry
+    /// on a QC or a TC (the QC jump, a received or formed TC). A failed write
+    /// is an error and changes nothing, not even the held best certificate,
+    /// so the caller adopts nothing (the node stays in its view, the lock
+    /// where it was). A record already durable at or above `enter(cert)`
+    /// is not rewritten.
+    pub(super) fn journal_view_entry(&mut self, cert: EntryCertificate) -> ConsensusResult<()> {
+        let enter = self.entry_enter(&cert);
+        if self.view_entry.durable_enter < enter {
+            self.vote_log.record_view_entry(&cert).map_err(|e| {
+                ConsensusError::VoteLogFsync(format!("view entry for view {enter}: {e}"))
+            })?;
+            self.view_entry.durable_enter = enter;
+        }
+        self.offer_entry_certificate(cert);
+        Ok(())
+    }
+
     /// Write order: before the first signature in `view` and before its
     /// vote-log watermark, makes the best held entry certificate durable
     /// when the journal does not yet back `view`. A failed write is an
