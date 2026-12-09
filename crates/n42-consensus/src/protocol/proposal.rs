@@ -270,6 +270,43 @@ impl ConsensusEngine {
         self.try_form_prepare_qc()
     }
 
+    /// AM36 item 5: a proposal's justify QC is for an earlier view than the
+    /// proposal. One that is not is malformed and refused here, before
+    /// anything in it is used and before any state changes for it: no vote,
+    /// no vote journal entry, no view change, no buffering. This is the one
+    /// place such a proposal is refused; every path a proposal takes calls
+    /// it (the message dispatch, and `process_proposal` for the replay of
+    /// the future-view buffer). Without it such a proposal from the leader
+    /// of its view moved the lock to the QC, possibly above the current
+    /// view, and had the Round-1 vote recorded.
+    pub(super) fn refuse_justify_not_below_view(
+        &mut self,
+        proposal: &Proposal,
+    ) -> ConsensusResult<()> {
+        if proposal.justify_qc.view < proposal.view {
+            return Ok(());
+        }
+        self.embedded_qc_of_rejected_proposal(&proposal.justify_qc);
+        Err(ConsensusError::InvalidQC {
+            view: proposal.view,
+            reason: format!(
+                "{} (justify QC view {})",
+                super::quorum::AM36_JUSTIFY_NOT_BELOW_VIEW,
+                proposal.justify_qc.view
+            ),
+        })
+    }
+
+    /// What happens to the justify QC of a proposal refused by
+    /// [`Self::refuse_justify_not_below_view`].
+    ///
+    /// HELD pending the coordinator's ruling (2026-12-09). The body does
+    /// nothing: the QC is dropped with the proposal. The alternative under
+    /// consideration is to treat it as a QC received on its own (verify it,
+    /// then the late-QC adoption or the QC jump, as for any other message's
+    /// QC); that would be done here and nowhere else.
+    fn embedded_qc_of_rejected_proposal(&mut self, _qc: &n42_primitives::QuorumCertificate) {}
+
     /// Processes a proposal from the leader.
     pub(super) fn process_proposal(&mut self, proposal: Proposal) -> ConsensusResult<()> {
         let view = self.round_state.current_view();
@@ -280,6 +317,9 @@ impl ConsensusEngine {
                 received: proposal.view,
             });
         }
+        // The message dispatch makes this check first; the replay of the
+        // future-view buffer comes here directly.
+        self.refuse_justify_not_below_view(&proposal)?;
         // AM34 item 3: a proposal for the last view could only lead to a QC
         // for it, which is invalid.
         if !crate::validator::certifiable_view(view) {

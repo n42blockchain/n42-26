@@ -588,6 +588,11 @@ impl TimeoutCollector {
 /// Why a certificate for the last view is refused (AM34 item 3).
 pub(crate) const AM34_LAST_VIEW: &str = "AM34: no QC or TC for view 2^64-1";
 
+/// Why a proposal whose justify QC is not for an earlier view is refused
+/// (AM36 item 5).
+pub(crate) const AM36_JUSTIFY_NOT_BELOW_VIEW: &str =
+    "AM36: a proposal's justify QC view is not below the proposal view";
+
 /// Distinguishes QC vs TC for error reporting in shared validation logic.
 #[derive(Debug, Clone, Copy)]
 enum CertKind {
