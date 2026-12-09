@@ -144,3 +144,62 @@ Not covered by a test: the dropped native parentless send (a forged-envelope
 flood); its removal is checked by review.
 
 Status: review fixes done; local CI and n42-52 approval pending.
+
+## Follow-up: delta-review lows (branch fix/vote-extends-justify-followup)
+
+Delta review of 50b16653..5b8acfc5 (integration d47a746d): merge, no blocker.
+Notes: `/data/n42-build/audit-notes/n42-26-pr166-delta-review-5b8acfc5.md`.
+Three low items, fixed on a follow-up branch off d47a746d:
+
+- **LOW-1, N4 on every Round-1 release.** The vote in `process_proposal`
+  (evidence already present) and the AM42 rejoin vote did not re-run
+  `deferred_vote_is_safe`. If a release was withheld because the lock rose
+  above the first justify, a relayed copy with a justify at or above the new
+  lock (or the rejoin) released it anyway: `extends_justify` checks only the
+  first copy's justify block. Both gates now also require
+  `deferred_vote_is_safe`. This was pre-existing on gov5/P1 and became
+  reachable on native with #166.
+  - Tests: `n4_a_relayed_copy_does_not_release_a_withheld_vote`,
+    `n4_the_rejoin_does_not_release_a_withheld_vote`.
+  - Mutations: removing either gate fails its test.
+- **LOW-2, `N42_COLOCATED_VOTE`.** Under a genesis justify (the first view)
+  `extends_justify` returned true without a parent, so the cached-data
+  parentless report still released a native vote with the knob on.
+  - Chosen fix: a genesis justify now also needs a known parent. Parentless
+    evidence releases no vote anywhere, on every profile, and the knob stays
+    a measurement route that releases nothing.
+  - Considered: a `cfg(test)` gate on the knob. It is not observable by any
+    test, and the variable is listed in Profile 1's forbidden set; the engine
+    rule covers every path.
+  - The AM42 rejoin waits (`AwaitingProposal`) whenever the parent is not
+    known, genesis justify included.
+  - Five tests that fed genesis-justify blocks parentless now report a parent.
+  - New tests: `genesis_justify_vote_waits_for_a_parent_too`,
+    `genesis_justify_rejoin_waits_for_a_parent`.
+  - Mutations: returning true on a genesis justify fails both tests;
+    restoring the old rejoin condition fails the rejoin test.
+- **LOW-3, docs.** The `vote_rules.rs` table now describes the R2 ancestry
+  row as it is: refused only on a known parent that is none of the copies'
+  justify blocks, otherwise signed. The Round-1 row now states the genesis
+  justify and N4. Documentation only, no test.
+
+Normal starts are not stopped (n42-52 asked for proof). The first block is
+voted once its import reports the parent:
+- fresh genesis, native:
+  `start_native_fresh_genesis_votes_the_first_block` (engine) and
+  `native_fresh_genesis_first_block_is_voted_on_its_eager_import`
+  (orchestrator, through `handle_eager_import_done`);
+- fresh genesis, Profile 1: `start_profile1_fresh_genesis_votes_the_first_block`;
+- restore from a checkpoint anchor with its QC, native and Profile 1:
+  `start_restored_from_an_anchor_qc_votes_the_first_block`;
+- restore from a CP1 bundle without a QC (genesis justify), native and
+  Profile 1: `start_restored_from_a_bundle_without_a_qc_votes_the_first_block`.
+
+Mutation: if a genesis justify never votes, the three genesis-justify tests
+and the orchestrator test fail.
+
+Open issue recorded in `docs/01-System-Architecture.md` (Open issues, item 3):
+a native follower casts no R1 in a view after a Syncing eager import
+(liveness). Deferred by n42-52 on 2026-12-09.
+
+Status: done. #166 merged as d47a746d; this branch is based on it.

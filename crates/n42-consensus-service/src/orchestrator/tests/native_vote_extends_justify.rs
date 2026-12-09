@@ -94,3 +94,37 @@ async fn native_eager_import_with_another_parent_gives_no_vote() {
         .await;
     assert_eq!(votes(&mut orch), 0);
 }
+
+/// LOW-2 must not stop a normal start: on a fresh genesis the view-1
+/// proposal carries the genesis QC (no block), and the eager import of the
+/// first block, reporting the genesis block as parent, releases the vote.
+#[tokio::test]
+async fn native_fresh_genesis_first_block_is_voted_on_its_eager_import() {
+    let (engine, output_rx) = make_test_engine_with_validator_count(4, 0);
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(64);
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+    let (block, genesis) = (B256::repeat_byte(0xB3), B256::repeat_byte(0x10));
+    let message = n42_consensus::protocol::quorum::proposal_signing_message(1, &block, &None);
+    let accepted = (1..4u8).any(|proposer| {
+        orch.engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                Proposal {
+                    view: 1,
+                    block_hash: block,
+                    justify_qc: QuorumCertificate::genesis(),
+                    proposer: u32::from(proposer),
+                    signature: test_key(proposer).sign(&message),
+                    prepare_qc: None,
+                    tx_root_hash: None,
+                    validator_changes: None,
+                },
+            )))
+            .is_ok()
+    });
+    assert!(accepted, "the view-1 leader's proposal is accepted");
+    assert_eq!(votes(&mut orch), 0, "no vote before the import");
+    orch.handle_eager_import_done(block, 1, genesis, 1, false, None)
+        .await;
+    assert_eq!(votes(&mut orch), 1, "the first block is voted");
+}

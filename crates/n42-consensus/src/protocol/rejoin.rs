@@ -166,14 +166,16 @@ impl ConsensusEngine {
         let block_hash = pending.block_hash;
         // The import that reports the block's parent may still come: wait
         // for it rather than give the view up.
-        if !self.round1_vote_evidence(block_hash)
-            || (pending.justify_block != alloy_primitives::B256::ZERO
-                && self.known_parent(block_hash).is_none())
-        {
+        if !self.round1_vote_evidence(block_hash) || self.known_parent(block_hash).is_none() {
             tracing::info!(target: "n42::cl::rejoin", view, %block_hash, "AM42: standing proposal still executing; its import releases the vote");
             return Ok(Some(RejoinEntry::AwaitingProposal));
         }
-        if !self.extends_justify(block_hash) || !self.round_state.may_vote_in(view) {
+        // N4: the lock may have risen above the proposal's justify since it
+        // arrived (the same rule as the import-gated release).
+        if !self.deferred_vote_is_safe()
+            || !self.extends_justify(block_hash)
+            || !self.round_state.may_vote_in(view)
+        {
             return Ok(None);
         }
         tracing::info!(target: "n42::cl::rejoin", view, %block_hash, "AM42: voting on the standing proposal");
