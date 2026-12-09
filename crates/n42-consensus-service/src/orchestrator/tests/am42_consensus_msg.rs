@@ -59,28 +59,101 @@ fn gossip_event(envelope: &n42_network::h2_v4::H2V4Envelope) -> NetworkEvent {
 #[tokio::test]
 async fn an_rpc_delivery_then_the_gossip_copy_reaches_the_engine_once() {
     let (mut orch, _network) = orchestrator();
+    let view = orch.engine.current_view();
     let envelope = timeout_envelope(&orch, 2);
     orch.handle_consensus_event_batch(vec![rpc_event(&envelope, 2)])
         .await;
     assert_eq!(orch.consensus_msg.rpc_delivered, 1);
+    assert_eq!(
+        orch.engine.timeouts_held(view),
+        1,
+        "the engine collected it"
+    );
     // The gossip copy was validated and forwarded by the network already;
     // here it only does not reach the engine a second time.
     orch.handle_consensus_event_batch(vec![gossip_event(&envelope)])
         .await;
     assert_eq!(orch.consensus_msg.gossip_not_redelivered, 1);
+    assert_eq!(orch.engine.timeouts_held(view), 1);
 }
 
 #[tokio::test]
 async fn a_gossip_delivery_then_the_rpc_copy_reaches_the_engine_once() {
     let (mut orch, _network) = orchestrator();
+    let view = orch.engine.current_view();
     let envelope = timeout_envelope(&orch, 3);
     orch.handle_consensus_event_batch(vec![gossip_event(&envelope)])
         .await;
     assert_eq!(orch.consensus_msg.gossip_not_redelivered, 0);
+    assert_eq!(
+        orch.engine.timeouts_held(view),
+        1,
+        "the engine collected it"
+    );
     orch.handle_consensus_event_batch(vec![rpc_event(&envelope, 3)])
         .await;
     assert_eq!(orch.consensus_msg.rpc_delivered, 0);
     assert_eq!(orch.consensus_msg.rpc_not_redelivered, 1);
+    assert_eq!(orch.engine.timeouts_held(view), 1);
+}
+
+/// The delivered set is filled only after the engine keeps the Timeout: an
+/// rpc copy the engine refuses (a bad signature, with the proof naming
+/// another member's key, so the engine checks it itself) leaves it empty,
+/// and gossip copies still reach the engine.
+#[tokio::test]
+async fn a_copy_the_engine_does_not_keep_does_not_hold_back_the_other_path() {
+    let (mut orch, _network) = orchestrator();
+    let view = orch.engine.current_view();
+    let envelope = timeout_envelope(&orch, 2);
+    let bad = {
+        let identity = test_h2_identity();
+        let message = ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: 2,
+            signature: test_key(2).sign_h2_v4(&h2_v4_timeout_signing_message(identity, view + 9)),
+        });
+        n42_network::consensus_to_h2_v4(identity, &message).unwrap()
+    };
+    let mut bad_event = rpc_event(&bad, 2);
+    if let NetworkEvent::ConsensusMsgTimeout { verified_key, .. } = &mut bad_event {
+        *verified_key = test_key(3).public_key().to_bytes();
+    }
+    orch.handle_consensus_event_batch(vec![bad_event]).await;
+    assert_eq!(orch.consensus_msg.rpc_delivered, 0);
+    assert!(orch.consensus_msg.delivered.is_empty());
+    assert_eq!(orch.engine.timeouts_held(view), 0);
+    // The same bytes on gossip are not held back (the engine judges them
+    // again and refuses them again), and a valid copy is collected.
+    orch.handle_consensus_event_batch(vec![gossip_event(&bad)])
+        .await;
+    assert_eq!(orch.consensus_msg.gossip_not_redelivered, 0);
+    orch.handle_consensus_event_batch(vec![gossip_event(&envelope)])
+        .await;
+    assert_eq!(orch.engine.timeouts_held(view), 1);
+    assert_eq!(orch.consensus_msg.delivered.len(), 1);
+}
+
+/// A far-future Timeout the engine does not keep (beyond its buffer, no
+/// certificate to jump with) does not fill the delivered set.
+#[tokio::test]
+async fn a_far_future_timeout_the_engine_does_not_keep_does_not_fill_the_set() {
+    let (mut orch, _network) = orchestrator();
+    let far = orch.engine.current_view() + 10_000;
+    let identity = test_h2_identity();
+    let message = ConsensusMessage::Timeout(TimeoutMessage {
+        view: far,
+        high_qc: QuorumCertificate::genesis(),
+        sender: 2,
+        signature: test_key(2).sign_h2_v4(&h2_v4_timeout_signing_message(identity, far)),
+    });
+    let envelope = n42_network::consensus_to_h2_v4(identity, &message).unwrap();
+    orch.handle_consensus_event_batch(vec![rpc_event(&envelope, 2)])
+        .await;
+    assert!(!orch.engine.keeps_timeout(far, 2));
+    assert!(orch.consensus_msg.delivered.is_empty());
+    assert_eq!(orch.consensus_msg.rpc_delivered, 0);
 }
 
 /// A Timeout from the receiver is collected by the engine: two members'

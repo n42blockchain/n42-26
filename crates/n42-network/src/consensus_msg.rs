@@ -309,6 +309,13 @@ impl ConsensusMsgReceiver {
         }
     }
 
+    /// A peer connected again: its entries (if any are left) are a
+    /// connected peer's budget from here on, never evicted for another
+    /// peer, even while it is refused for a full budget.
+    pub fn peer_connected(&mut self, peer: &PeerId) {
+        self.departed.remove(peer);
+    }
+
     fn count(&mut self, code: u8) {
         if let Some(count) = self.answered.get_mut(usize::from(code)) {
             *count += 1;
@@ -359,9 +366,10 @@ impl ConsensusMsgReceiver {
     /// peer cannot cycle views to buy more decodes and signature checks.
     fn admit(&mut self, peer: PeerId, key: (u8, u64), now: Instant, window: Duration) -> bool {
         let live = |at: &Instant| now.saturating_duration_since(*at) < window;
-        // A request means the peer is connected again: its entries are its
-        // own budget from here on, never evicted, even when it is refused.
-        self.departed.remove(&peer);
+        // The departed mark is cleared only by a new connection
+        // ([`Self::peer_connected`]), never by a request: a request the
+        // swarm hands over after the peer's last connection closed must not
+        // turn a departed peer's entries back into a connected peer's.
         if let Some(keys) = self.limits.get_mut(&peer) {
             if keys.get(&key).is_some_and(live) {
                 return false;

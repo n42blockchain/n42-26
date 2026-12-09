@@ -7,18 +7,21 @@
 //! request. A Timeout that passed arrives here as
 //! [`NetworkEvent::ConsensusMsgTimeout`]; it reaches the engine only if the
 //! delivered set does not already hold it, and the engine does not check the
-//! sender's signature again while the key that verified it is still the
-//! sender's.
+//! sender's signature again for exactly that Timeout while the key that
+//! verified it is still the sender's.
 //!
 //! The delivered set is apart from gossip's duplicate handling: gossip
 //! validation and forwarding never read it, so an rpc delivery never
-//! suppresses gossip forwarding. A gossip Timeout checks and fills it only
-//! to keep the engine from taking the same Timeout twice. Entries live
-//! `base_eff / 2`, so a re-send one `base_eff` later reaches the engine
-//! again even if the engine discarded the first copy.
+//! suppresses gossip forwarding. Either path reads it before the engine and
+//! fills it only after the engine kept the Timeout
+//! ([`n42_consensus::ConsensusEngine::keeps_timeout`]): a copy dropped before
+//! the engine (the view-jump throttle) or refused by it never holds back the
+//! other path's copy. Entries live `base_eff / 2`, so a re-send one
+//! `base_eff` later reaches the engine again.
 
 use std::time::{Duration, Instant};
 
+use alloy_primitives::B256;
 use metrics::counter;
 use n42_network::NetworkEvent;
 use n42_network::consensus_msg::{DeliveredSet, delivered_key, rate_limit_window};
@@ -97,9 +100,11 @@ impl ConsensusService {
 
     /// The gossip side of the delivered set, for an H2 message about to be
     /// handed to the engine: true when it is a Timeout the engine already
-    /// took (over rpc or an earlier gossip copy) within the set's lifetime.
+    /// kept (from rpc or an earlier gossip copy) within the set's lifetime.
     /// The gossip verdict and forwarding were decided before this, by the
     /// network; this only keeps the engine from taking the Timeout twice.
+    /// The set is filled by [`Self::consensus_msg_note_kept`], after the
+    /// engine.
     pub(super) fn consensus_msg_gossip_redelivery(&mut self, message: &H2Message) -> bool {
         if !self.consensus_msg_enabled() || !matches!(message, H2Message::Timeout(_)) {
             return false;
@@ -107,16 +112,60 @@ impl ConsensusService {
         let Some(id) = delivered_key(message) else {
             return false;
         };
-        let fresh = self.consensus_msg.delivered.note(id, Instant::now());
-        if !fresh {
+        let held = self.consensus_msg.delivered.contains(&id, Instant::now());
+        if held {
             self.consensus_msg.gossip_not_redelivered += 1;
             counter!("n42_consensus_msg_gossip_not_redelivered_total").increment(1);
         }
-        !fresh
+        held
+    }
+
+    /// The delivered-set key and `(view, sender)` of a Timeout about to go
+    /// to the engine; `None` for anything else or when the transport is off.
+    /// The key is the hash of the canonical H2 encoding, as the receiver
+    /// and the gossip check compute it.
+    pub(super) fn consensus_msg_timeout_key(
+        &self,
+        message: &ConsensusMessage,
+    ) -> Option<(B256, u64, u32)> {
+        let ConsensusMessage::Timeout(timeout) = message else {
+            return None;
+        };
+        if !self.consensus_msg_enabled() {
+            return None;
+        }
+        let identity = self.h2_v4_identity?;
+        let envelope = n42_network::consensus_to_h2_v4(identity, message).ok()?;
+        Some((
+            delivered_key(&envelope.message)?,
+            timeout.view,
+            timeout.sender,
+        ))
+    }
+
+    /// After the engine processed a Timeout from either path: fills the
+    /// delivered set only when the engine returned Ok and keeps the
+    /// Timeout. A Timeout dropped before the engine (`None`), refused, or
+    /// discarded leaves the set as it was, so the other path's copy still
+    /// reaches the engine.
+    pub(super) fn consensus_msg_note_kept(
+        &mut self,
+        key: Option<(B256, u64, u32)>,
+        result: &Option<Result<(), n42_consensus::N42ConsensusError>>,
+    ) -> bool {
+        let Some((id, view, sender)) = key else {
+            return false;
+        };
+        if !matches!(result, Some(Ok(()))) || !self.engine.keeps_timeout(view, sender) {
+            return false;
+        }
+        self.consensus_msg.delivered.note(id, Instant::now());
+        true
     }
 
     /// A Timeout from the AM42 receiver: the delivered set, then the engine
-    /// with the off-loop signature check.
+    /// with the off-loop signature check, then the delivered set again if
+    /// the engine kept it.
     pub(super) async fn handle_consensus_msg_timeout(&mut self, event: NetworkEvent) {
         let NetworkEvent::ConsensusMsgTimeout {
             source,
@@ -132,7 +181,7 @@ impl ConsensusService {
         let Some(id) = delivered_key(&envelope.message) else {
             return;
         };
-        if !self.consensus_msg.delivered.note(id, Instant::now()) {
+        if self.consensus_msg.delivered.contains(&id, Instant::now()) {
             self.consensus_msg.rpc_not_redelivered += 1;
             counter!("n42_consensus_msg_rpc_not_redelivered_total").increment(1);
             debug!(target: "n42::interop::h2v4", %source, "consensus_msg: Timeout already delivered");
@@ -148,13 +197,16 @@ impl ConsensusService {
                 return;
             }
         };
-        self.consensus_msg.rpc_delivered += 1;
-        counter!("n42_consensus_msg_delivered_total").increment(1);
+        let key = Some((id, timeout.view, timeout.sender));
         let message = Box::new(ConsensusMessage::Timeout(timeout.clone()));
         let authenticated = self.engine.timeout_checked_off_loop(timeout, verified_key);
-        let _ = self
+        let result = self
             .process_consensus_message(source, message, Some(Some(authenticated)))
             .await;
+        if self.consensus_msg_note_kept(key, &result) {
+            self.consensus_msg.rpc_delivered += 1;
+            counter!("n42_consensus_msg_delivered_total").increment(1);
+        }
     }
 
     /// The sender: this node's own Timeout also goes to every connected
@@ -163,6 +215,17 @@ impl ConsensusService {
     /// path; a failure is ignored.
     pub(super) fn consensus_msg_send_own_timeout(&self, message: &ConsensusMessage) {
         if !self.consensus_msg_enabled() {
+            return;
+        }
+        // The qualification forge flag corrupts the gossip copy's signature
+        // (debug builds only); an rpc copy with the real signature would
+        // reach peers first and hide what the run observes, so none is sent.
+        #[cfg(debug_assertions)]
+        if std::env::var("N42_QUALIFICATION_FORGE_CONSENSUS")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
             return;
         }
         let Some(identity) = self.h2_v4_identity else {

@@ -213,7 +213,7 @@ async fn the_response_is_one_byte_and_an_over_bound_request_is_refused() {
 }
 
 #[test]
-fn short_or_undecodable_bytes_are_invalid_and_still_cost_budget() {
+fn unkeyed_bytes_are_invalid_for_free_and_a_keyed_undecodable_one_costs_budget() {
     let v = v13();
     let ctx = ctx(&v);
     let keys = keys(&v);
@@ -225,6 +225,8 @@ fn short_or_undecodable_bytes_are_invalid_and_still_cost_budget() {
         answer(&mut receiver, &slots, peer, &[0; 10], now, ctx, &keys),
         RESULT_INVALID
     );
+    // Too short to name a kind and a view: no rate-limit key, no budget.
+    assert_eq!(receiver.rate_limit_entries(), 0);
     // Wrong chain identity at a valid header: Reject on gossip, 1 here,
     // and the key is spent.
     let mut foreign = hex_bytes(&v["messages"]["timeout"]["envelope"]);
@@ -233,6 +235,7 @@ fn short_or_undecodable_bytes_are_invalid_and_still_cost_budget() {
         answer(&mut receiver, &slots, peer, &foreign, now, ctx, &keys),
         RESULT_INVALID
     );
+    assert_eq!(receiver.rate_limit_entries(), 1);
     let good = hex_bytes(&v["messages"]["timeout"]["envelope"]);
     assert_eq!(
         answer(&mut receiver, &slots, peer, &good, now, ctx, &keys),
@@ -453,7 +456,7 @@ fn the_sender_marks_support_only_on_zero() {
     assert_eq!(sender.targets([d], now), vec![d]);
 }
 
-/// A departed peer that comes back and is refused for a full budget is a
+/// A departed peer that reconnects and is refused for a full budget is a
 /// connected peer again: its entries are not evicted for another peer.
 #[test]
 fn a_returning_full_peer_is_not_evictable() {
@@ -486,6 +489,7 @@ fn a_returning_full_peer_is_not_evictable() {
     }
     receiver.forget_peer_at(&a, now);
     // `a` reconnects and is refused (its budget is full): connected again.
+    receiver.peer_connected(&a);
     assert_eq!(
         answer(&mut receiver, &slots, a, &good, now, ctx, &keys),
         RESULT_RATE_LIMITED
@@ -496,4 +500,53 @@ fn a_returning_full_peer_is_not_evictable() {
         "no departed peer left to evict"
     );
     assert_eq!(receiver.rate_limit_entries(), 2 * PER_PEER_KEYS);
+}
+
+/// A request handed over after the peer's last connection closed does not
+/// clear the departed mark: only a new connection does, so the departed
+/// peer's entries stay the first evicted.
+#[test]
+fn a_request_after_disconnect_keeps_the_departed_mark() {
+    let v = v13();
+    let ctx = ctx(&v);
+    let keys = keys(&v);
+    let slots = verify_slots();
+    let mut receiver = ConsensusMsgReceiver::with_peer_limit(1);
+    let good = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+    let at_view = |view: u64| {
+        let mut bytes = good.clone();
+        let at = ENVELOPE_HEADER_LEN + 5;
+        bytes[at..at + 8].copy_from_slice(&view.to_le_bytes());
+        bytes
+    };
+    let now = Instant::now();
+    let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+    for (peer, base) in [(a, 1_000u64), (b, 2_000)] {
+        for i in 0..PER_PEER_KEYS as u64 - 1 {
+            answer(
+                &mut receiver,
+                &slots,
+                peer,
+                &at_view(base + i),
+                now,
+                ctx,
+                &keys,
+            );
+        }
+    }
+    receiver.forget_peer_at(&a, now);
+    // A late request from `a` (no reconnect) is admitted with its last key.
+    assert_eq!(
+        answer(&mut receiver, &slots, a, &at_view(1_999), now, ctx, &keys),
+        RESULT_INVALID
+    );
+    // `b` fills its budget; the backstop is now full.
+    answer(&mut receiver, &slots, b, &at_view(2_999), now, ctx, &keys);
+    assert_eq!(receiver.rate_limit_entries(), 2 * PER_PEER_KEYS);
+    // `a` is still departed, so its entries make room for `c`.
+    assert_eq!(
+        answer(&mut receiver, &slots, c, &good, now, ctx, &keys),
+        RESULT_TAKEN
+    );
+    assert_eq!(receiver.rate_limit_entries(), PER_PEER_KEYS + 1);
 }

@@ -162,10 +162,11 @@ fn rpc_and_gossip_agree_on_the_same_timeout_bytes() {
     }
 }
 
-/// V13's own two envelopes on the rpc path: 0 and 1, and both pass the
-/// gossip topic's AM36 checks (the signature is the engine's to judge).
+/// V13's own two envelopes: the rpc answers 0 and 1, and both pass the
+/// gossip topic's AM36 checks (on gossip the signature is the engine's to
+/// judge; the engine is not run here, V13's view is far ahead of it).
 #[test]
-fn the_v13_envelopes_on_both_paths() {
+fn the_v13_envelopes_get_their_rpc_answers_and_pass_the_topic_checks() {
     let setup = setup();
     let v13 = json("../n42-network/testdata/am42/consensus_msg.json");
     for (name, expected) in [
@@ -201,11 +202,13 @@ fn a_timeout_taken_over_rpc_is_collected_by_the_engine() {
     engine
         .process_authenticated_message(engine.timeout_checked_off_loop(timeout, key.unwrap()))
         .expect("collected");
+    assert_eq!(engine.timeouts_held(view), 1);
 }
 
 /// The engine does not check the sender signature again for a Timeout the
-/// receiver checked, but only while the key that verified it is the
-/// sender's: with any other key it checks, and refuses a bad signature.
+/// receiver checked, but only for exactly that Timeout and while the key
+/// that verified it is the sender's: with any other key it checks, and
+/// refuses a bad signature.
 #[test]
 fn the_engine_skips_the_second_check_only_for_the_senders_key() {
     let setup = setup();
@@ -217,16 +220,14 @@ fn the_engine_skips_the_second_check_only_for_the_senders_key() {
         ConsensusMessage::Timeout(timeout) => timeout,
         _ => unreachable!(),
     };
-    // The sender's key: no second check (a bad signature here could only
-    // come from a receiver bug; the receiver answers 1 for it).
+    // The sender's key, on the Timeout it verified: collected.
     let (mut engine, _rx) = setup.engine();
     let own = setup.sks[2].public_key().to_bytes();
-    assert!(
-        engine
-            .process_authenticated_message(engine.timeout_checked_off_loop(timeout(view + 1), own))
-            .is_ok()
-    );
-    // Another member's key: checked here, refused.
+    engine
+        .process_authenticated_message(engine.timeout_checked_off_loop(timeout(view), own))
+        .expect("collected");
+    assert_eq!(engine.timeouts_held(view), 1);
+    // Another member's key, on a bad signature: checked here, refused.
     let (mut engine, _rx) = setup.engine();
     let other = setup.sks[3].public_key().to_bytes();
     let result = engine
@@ -241,4 +242,5 @@ fn the_engine_skips_the_second_check_only_for_the_senders_key() {
         ),
         "{result:?}"
     );
+    assert_eq!(engine.timeouts_held(view), 0);
 }

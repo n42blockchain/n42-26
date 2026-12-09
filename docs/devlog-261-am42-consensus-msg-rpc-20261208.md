@@ -1,4 +1,4 @@
-# devlog-259: AM42 transport `/rpc/consensus_msg/1/ssz_snappy` (2026-12-08)
+# devlog-261: AM42 transport `/rpc/consensus_msg/1/ssz_snappy` (2026-12-08)
 
 Mixed production standard, "AM42 transport" (n42-rs 10b3f9ada), amended
 2026-12-08 and ruled by n42-52; vector V13 as repinned at n42-rs e69a47a99
@@ -112,3 +112,65 @@ Receiver and sender are done. A cross-client run (rs, gov5) is not done yet.
 - Cross-client leg against n42-rs's and gov5's builds once both ship it.
 - Decide with the coordinator whether the first Timeout of a view should go
   over rpc, or only repeats and the restart re-send (see the sender note).
+
+## Review follow-ups (2026-12-08)
+
+The independent review of #149 approved it with follow-ups (no safety or
+forgery bug). The coordinator's list, done in one commit:
+
+1. **Delivered set filled after the engine.** Both paths now only read the
+   set before the engine. It is filled only when the engine returned Ok and
+   `ConsensusEngine::keeps_timeout(view, sender)` holds (current-view
+   collector, a future view's collector, the future buffer, or the view is
+   already behind the engine). A Timeout dropped by the view-jump throttle,
+   refused, or discarded far ahead no longer holds back the other path's
+   copy. This replaces the earlier "fill before, TTL covers it" choice. The
+   gossip path keys the Timeout by re-encoding it to the canonical H2
+   message, which the tests show matches the receiver's key.
+2. **Off-loop proof bound to the exact message.**
+   `AuthenticatedVoteProof::Timeout` now carries the sender, view, signature
+   bytes and verifying key. The engine skips its own check only when all of
+   them match the Timeout it is processing, on H2-v4 signing, and while the
+   key is the sender's in that view. The contract is on
+   `timeout_checked_off_loop`: the caller must have verified exactly that
+   Timeout's signature over its view under that key. The test that showed a
+   bad signature with the right key accepted is gone. A new test moves a
+   proof onto a Timeout with a swapped signature and gets `InvalidSignature`.
+3. **Tests that overclaimed.**
+   - `the_v13_envelopes_on_both_paths` is now
+     `..._get_their_rpc_answers_and_pass_the_topic_checks`: V13's view is
+     far ahead of a fresh engine, so the engine is not run there.
+     `rpc_and_gossip_agree_on_the_same_timeout_bytes` runs it.
+   - `short_or_undecodable_...` is now
+     `unkeyed_bytes_are_invalid_for_free_and_a_keyed_undecodable_one_costs_budget`,
+     and asserts the entry counts.
+   - The "reaches the engine once" tests assert the collector count
+     (`ConsensusEngine::timeouts_held`).
+   - The line test no longer spins when C's lane closes.
+4. **Backstop.** It is sized from the swarm's `max_established_total`
+   (`NetworkService::set_consensus_msg_peer_limit`, set by the node from its
+   transport config; default `TransportConfig::default()`), not 512.
+5. **Followers and targets.** Without keys (a follower never sets them, or
+   the engine is not started), a request gets no reply, as from a peer
+   without the protocol. It used to be answered 2. The sender targets
+   connected validator peers only (authenticated or configured bindings).
+6. **Debug forge flag.** With `N42_QUALIFICATION_FORGE_CONSENSUS=1` (debug
+   builds) no rpc copy is sent, so a real-signature copy cannot overtake the
+   forged gossip one.
+7. **Departed mark.** Only a new connection clears it
+   (`ConsensusMsgReceiver::peer_connected` on `ConnectionEstablished`). A
+   request handed over after the last connection closed is admitted as
+   before, but leaves the departed peer's entries first in line for eviction.
+8. This devlog is 261 (#148 takes 260, #150 keeps 259).
+
+### Spec gaps left as they are
+
+- **Keys for the off-loop check.** The receiver checks against the
+  current epoch's member keys. Profile 1 keeps the genesis set, so this is
+  exact today. After a set change, a valid Timeout from the next epoch
+  could be answered 1 over rpc. Safety is not affected: the engine checks
+  any Timeout whose key does not match, and gossip still carries it.
+- **Gossip and rpc verdicts on a corrupted signature differ.** V13's
+  `timeout_corrupted_signature` passes the gossip topic's AM36 checks
+  (Accept, so it is forwarded) and is answered 1 over rpc. The engine is
+  the common verdict: it refuses the signature on either path.

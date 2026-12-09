@@ -6347,9 +6347,12 @@ impl ConsensusService {
     ) {
         match event {
             NetworkEvent::ConsensusMessage { source, message } => {
-                let _ = self
+                // AM42: a Timeout the engine keeps fills the delivered set.
+                let timeout_key = self.consensus_msg_timeout_key(&message);
+                let result = self
                     .process_consensus_message(source, message, preauthenticated)
                     .await;
+                self.consensus_msg_note_kept(timeout_key, &result);
             }
             event @ NetworkEvent::ConsensusMsgTimeout { .. } => {
                 self.handle_consensus_msg_timeout(event).await;
