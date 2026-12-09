@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod am48_adoption_tests;
 mod bounded_fifo;
 mod decision;
 pub mod failed_aggregate_cache;
