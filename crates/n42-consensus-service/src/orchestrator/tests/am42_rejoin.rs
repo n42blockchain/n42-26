@@ -186,14 +186,8 @@ async fn restart_mid_backoff_restores_consecutive_timeouts_and_armed_timeout() {
 
     // ---- Live: three consecutive timeouts, each view change persisted ----
     let (output_tx, output_rx) = mpsc::channel(1024);
-    let mut engine = ConsensusEngine::new(
-        0,
-        test_key(0),
-        backoff_validator_set(),
-        base,
-        max,
-        output_tx,
-    );
+    let mut engine =
+        ConsensusEngine::new(0, test_key(0), backoff_validator_set(), base, max, output_tx);
     engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
     let mut orch = backoff_orchestrator(engine, output_rx).with_state_persistence(path.clone());
     for _ in 0..3 {
@@ -267,14 +261,8 @@ async fn live_until_stop(
     stop: Stop,
 ) -> (u64, u32, Duration) {
     let (output_tx, output_rx) = mpsc::channel(1024);
-    let mut engine = ConsensusEngine::new(
-        0,
-        test_key(0),
-        backoff_validator_set(),
-        12_000,
-        60_000,
-        output_tx,
-    );
+    let mut engine =
+        ConsensusEngine::new(0, test_key(0), backoff_validator_set(), 12_000, 60_000, output_tx);
     engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
     engine.set_vote_log(Arc::new(
         crate::persistence::FileVoteLog::open(dir.join("vote_log.bin")).unwrap(),

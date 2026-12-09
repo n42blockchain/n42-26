@@ -437,8 +437,7 @@ impl ConsensusService {
         // `G + s·I`, and stamps that start. A view entered mid-slot (after a
         // TC, or a late parent) waits for the next boundary.
         let slot_timestamp = if self.profile1.is_some() {
-            let Some((stamp, start_ms)) = self.profile1_proposal_plan(parent, slot_timestamp)
-            else {
+            let Some((stamp, start_ms)) = self.profile1_proposal_plan(parent, slot_timestamp) else {
                 warn!(target: "n42::cl::exec_bridge", view = build_context.view, %parent,
                     "profile 1: the parent's timestamp is not known; cannot place the proposal on the slot grid, retrying");
                 if !is_ahead {
@@ -448,8 +447,7 @@ impl ConsensusService {
             };
             let now_ms = u128::from(now_unix_ms());
             if !is_ahead && start_ms > now_ms {
-                let wait =
-                    Duration::from_millis(u64::try_from(start_ms - now_ms).unwrap_or(u64::MAX));
+                let wait = Duration::from_millis(u64::try_from(start_ms - now_ms).unwrap_or(u64::MAX));
                 self.clear_leader_build_wait();
                 self.next_build_at = Some(Instant::now() + wait);
                 self.next_slot_timestamp = Some(stamp);
@@ -775,8 +773,7 @@ impl ConsensusService {
             },
             Err(refusal) => refusal,
         };
-        metrics::counter!("n42_leader_build_refused_total", "reason" => refusal.kind())
-            .increment(1);
+        metrics::counter!("n42_leader_build_refused_total", "reason" => refusal.kind()).increment(1);
         warn!(target: "n42::cl::exec_bridge", view, %refusal, kind = refusal.kind(),
             "not building: the engine may not propose in this view");
         self.next_build_at = None;
@@ -839,8 +836,7 @@ impl ConsensusService {
             .header(&parent)
             .map(|header| header.header.timestamp)
             .or_else(|| {
-                n42_consensus::remembered_profile1_header(&parent)
-                    .map(|header| header.header.timestamp)
+                n42_consensus::remembered_profile1_header(&parent).map(|header| header.header.timestamp)
             })
             .or_else(|| {
                 n42_consensus::remembered_gov5_native_header(&parent)
@@ -1214,10 +1210,11 @@ impl ConsensusService {
                 %hash,
                 view,
             );
-            let in_flight = super::EagerImportInFlight::enter(&self.eager_imports_in_flight, hash);
+            let in_flight =
+                super::EagerImportInFlight::enter(&self.eager_imports_in_flight, hash);
             // Profile 1, Phase B: the deferred check runs beside the import.
-            let deferred_check_tx =
-                (self.profile1.is_some() && !self.halted()).then(|| self.deferred_check_tx.clone());
+            let deferred_check_tx = (self.profile1.is_some() && !self.halted())
+                .then(|| self.deferred_check_tx.clone());
             tokio::spawn(async move {
                 let _in_flight = in_flight;
                 let block_data_at = std::time::Instant::now();
@@ -2100,11 +2097,7 @@ fn copy_payload(
     let transactions = std::mem::take(&mut data.payload.as_v1_mut().transactions);
     let mut copy = data.clone();
     copy.payload.as_v1_mut().transactions = if transactions.len() >= 4096 {
-        transactions
-            .par_iter()
-            .with_min_len(1024)
-            .cloned()
-            .collect()
+        transactions.par_iter().with_min_len(1024).cloned().collect()
     } else {
         transactions.clone()
     };
@@ -2442,40 +2435,40 @@ pub(super) async fn handle_built_payload(
             metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "normalize")
                 .record(normalize_started.elapsed().as_secs_f64() * 1000.0);
         } else {
-            let normalized = match n42_network::normalize_built_payload_for_gov5_h2(
-                execution_data,
-                current_view,
-                gov5_state_root,
-                gov5_receipts_root,
-                transactions_root,
-                header_qc.as_ref(),
-            ) {
-                Ok(normalized) => normalized,
-                Err(error) => {
-                    error!(target: "n42::interop::h2v4", original_hash = %hash, %error, "refusing to propose a payload that cannot be normalized to the gov5 H2 header profile");
-                    return;
-                }
-            };
-            hash = normalized.payload.block_hash();
-            // Native Cancun normalization changes commitments and H2 metadata,
-            // but preserves the EVM inputs. Move the builder result to the new
-            // hash only after the adapter checks that invariant. newPayload still
-            // performs full post-execution and QMDB validation before proposal.
-            if hash != original_hash
-                && let Some(ref cache) = exec_output_cache
-            {
-                let reuse_enabled = std::env::var_os("N42_GOV5_REUSE_BUILDER_EXECUTION")
-                    .is_none_or(|value| value != "0");
-                if !reuse_enabled
-                    || !normalized.preserves_execution_input
-                    || !cache.rekey_gov5_built(original_hash, hash)
-                {
-                    cache.evict(original_hash);
-                }
+        let normalized = match n42_network::normalize_built_payload_for_gov5_h2(
+            execution_data,
+            current_view,
+            gov5_state_root,
+            gov5_receipts_root,
+            transactions_root,
+            header_qc.as_ref(),
+        ) {
+            Ok(normalized) => normalized,
+            Err(error) => {
+                error!(target: "n42::interop::h2v4", original_hash = %hash, %error, "refusing to propose a payload that cannot be normalized to the gov5 H2 header profile");
+                return;
             }
-            execution_data = normalized.payload;
-            metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "normalize")
-                .record(normalize_started.elapsed().as_secs_f64() * 1000.0);
+        };
+        hash = normalized.payload.block_hash();
+        // Native Cancun normalization changes commitments and H2 metadata,
+        // but preserves the EVM inputs. Move the builder result to the new
+        // hash only after the adapter checks that invariant. newPayload still
+        // performs full post-execution and QMDB validation before proposal.
+        if hash != original_hash
+            && let Some(ref cache) = exec_output_cache
+        {
+            let reuse_enabled = std::env::var_os("N42_GOV5_REUSE_BUILDER_EXECUTION")
+                .is_none_or(|value| value != "0");
+            if !reuse_enabled
+                || !normalized.preserves_execution_input
+                || !cache.rekey_gov5_built(original_hash, hash)
+            {
+                cache.evict(original_hash);
+            }
+        }
+        execution_data = normalized.payload;
+        metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "normalize")
+            .record(normalize_started.elapsed().as_secs_f64() * 1000.0);
         }
     }
     let actual_parent = execution_data.parent_hash();
@@ -2789,14 +2782,7 @@ pub(super) async fn handle_built_payload(
         if eager_import_done_tx
             // The staking scan of the serialized payload is not
             // wired here; stay conservative and force the scan.
-            .send((
-                hash,
-                block_timestamp,
-                actual_parent,
-                block_number,
-                true,
-                None,
-            ))
+            .send((hash, block_timestamp, actual_parent, block_number, true, None))
             .await
             .is_err()
         {
@@ -3614,14 +3600,8 @@ mod payload_copy_tests {
             let mut data = payload(count);
             let reference = data.clone();
             let copy = copy_payload(&mut data);
-            assert_eq!(
-                copy.payload, reference.payload,
-                "{count} transactions: the copy"
-            );
-            assert_eq!(
-                data.payload, reference.payload,
-                "{count} transactions: the source"
-            );
+            assert_eq!(copy.payload, reference.payload, "{count} transactions: the copy");
+            assert_eq!(data.payload, reference.payload, "{count} transactions: the source");
         }
     }
 
@@ -3669,8 +3649,8 @@ mod payload_copy_tests {
 mod eager_import_guard_tests {
     use super::{
         BuiltPayloadLinkError, EAGER_IMPORT_GUARD_CAPACITY, EagerImportGuard,
-        compact_block_enabled, payload_was_fully_validated, should_broadcast_execution_output_with,
-        validate_built_payload_linkage,
+        compact_block_enabled, payload_was_fully_validated,
+        should_broadcast_execution_output_with, validate_built_payload_linkage,
     };
     use alloy_primitives::B256;
     use alloy_rpc_types_engine::PayloadStatusEnum;
@@ -3844,10 +3824,7 @@ mod seal_permit_tests {
         assert!(!poll_once(&mut ask).await, "waiting for the answer");
         let request = rx.try_recv().expect("the seal check was sent");
         assert_eq!(request.kind, ReadyKind::SealCheck);
-        assert!(
-            gate.decide(ready.block_hash, true),
-            "the grant reached the task"
-        );
+        assert!(gate.decide(ready.block_hash, true), "the grant reached the task");
         drop(ask);
         let report = rx.try_recv().expect("the unused grant is released");
         assert_eq!(report.kind, ReadyKind::SealAborted);

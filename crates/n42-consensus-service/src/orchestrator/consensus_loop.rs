@@ -123,7 +123,8 @@ impl ConsensusService {
         // timestamp, and the slot follows the parent's.
         if self.profile1.is_some()
             && let Some(context) = self.required_payload_build_context()
-            && let Some((stamp, start_ms)) = self.profile1_proposal_plan(context.parent_hash, None)
+            && let Some((stamp, start_ms)) =
+                self.profile1_proposal_plan(context.parent_hash, None)
         {
             let now_ms = u128::from(crate::now_unix_ms());
             let delay_ms = u64::try_from(start_ms.saturating_sub(now_ms)).unwrap_or(u64::MAX);
@@ -1695,8 +1696,11 @@ impl ConsensusService {
             .await
         {
             Ok(status) if matches!(status.status, PayloadStatusEnum::Valid) => {
-                let fcu =
-                    crate::fcu_tags::forkchoice_state(fcu_tags.as_ref(), block_hash, block_hash);
+                let fcu = crate::fcu_tags::forkchoice_state(
+                    fcu_tags.as_ref(),
+                    block_hash,
+                    block_hash,
+                );
                 if let (Some((handle, validated_view)), Some((view, _))) =
                     (committed_head.as_ref(), finalized.as_ref())
                 {
@@ -1721,9 +1725,9 @@ impl ConsensusService {
                         (ImportOutcome::Valid, block_timestamp)
                     }
                     Err(e)
-                        if finalized.as_ref().is_some_and(|(view, mark)| {
-                            finalized_by_descendant(&e, *view, mark)
-                        }) =>
+                        if finalized
+                            .as_ref()
+                            .is_some_and(|(view, mark)| finalized_by_descendant(&e, *view, mark)) =>
                     {
                         // The payload was accepted above; only the head move was
                         // refused, because a later committed block is final.
@@ -1901,12 +1905,7 @@ impl ConsensusService {
         self.consecutive_empty_skips = max_consecutive_empty_skips();
 
         if !self.engine.is_current_leader() {
-            let held: Vec<B256> = self
-                .ahead
-                .ready
-                .iter()
-                .map(|held| held.block_hash)
-                .collect();
+            let held: Vec<B256> = self.ahead.ready.iter().map(|held| held.block_hash).collect();
             self.refuse_held_payloads(held);
             self.ahead.clear();
         } else if self.take_ahead_build(new_view).await {
@@ -2842,6 +2841,5 @@ fn finalized_by_descendant(
     view: u64,
     finalized_mark: &std::sync::atomic::AtomicU64,
 ) -> bool {
-    finalized_mark.load(std::sync::atomic::Ordering::Relaxed) > view
-        && error.to_string().contains("too deep reorg")
+    finalized_mark.load(std::sync::atomic::Ordering::Relaxed) > view && error.to_string().contains("too deep reorg")
 }

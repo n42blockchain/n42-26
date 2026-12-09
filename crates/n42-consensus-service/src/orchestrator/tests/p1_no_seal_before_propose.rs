@@ -1057,11 +1057,7 @@ async fn h2_p1_a_retry_with_a_different_qc_is_not_sealed_again() {
     assert_eq!(emitted.hash, None);
     assert!(emitted.published.is_empty());
     assert!(proposals(&mut orch).is_empty());
-    assert_eq!(
-        orch.engine.sealed_in(2),
-        Some(block),
-        "the first mark stays"
-    );
+    assert_eq!(orch.engine.sealed_in(2), Some(block), "the first mark stays");
     assert_eq!(
         orch.engine.grant_seal(2, rebuilt),
         Err(ProposeRefusal::AlreadySealed { block })
