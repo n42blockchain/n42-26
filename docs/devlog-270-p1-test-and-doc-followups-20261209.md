@@ -86,13 +86,18 @@ Left out:
 
 ## 5. Checks
 
-- `cargo test -p n42-consensus -p n42-node -p n42-mobile-ffi` and `cargo clippy --all-targets -- -D warnings`:
-  see the PR description for the counts.
+- `cargo test -p n42-consensus -p n42-node -p n42-mobile-ffi`: no failure. `cargo clippy --all-targets -- -D
+  warnings`: clean. rustfmt on the touched files adds no diff over the base.
 - Mutations, in a second throwaway worktree, never committed:
 
 | Mutation of a production line | Test that fails |
 | --- | --- |
-MUTATION_ROWS_PLACEHOLDER
+| `restore_timeout_count` arms `arm_view_timer` (`timeout(c)` from now) instead of the restart arm | `am46a_vector_restart_rows_through_recovery` |
+| `view_timer_slot_anchor` asks the header of the zero hash, not of the highQC's block | same |
+| `arm_restart_timer` passes `SlotAnchor::NONE` | same |
+| `reset_for_restart_anchored` sizes the arm with a non-zero count | same |
+| The poll's `FilterKind::Logs` arm tests the `blockHash` key's presence instead of `names_a_block_hash` | `a_null_block_hash_filter_polls_every_block_committed_since_the_last_poll` alone (the other 23 `committed_rpc` tests pass) |
+| `profile1_view_timer_deadline_ms` returns AM46's `anchor + timeout` | `am46_unanchored_arm_rows` (`anchoredWouldBeMs`), `am46_vector_unanchored_arms` |
 
 - Tests-only proof: `git diff e404ff9a --stat` lists test data, two `tests` files, documentation, and two source
   files with a test module or doc comments. `state_machine.rs`: every hunk is below the `#[cfg(test)] mod tests`
