@@ -114,6 +114,10 @@ impl ConsensusEngine {
         // block can still recover validator_changes after this Decide advances the view.
         self.pending_changes_hashes
             .insert(decide.block_hash, decide.validator_changes_hash);
+        // AM50 (#170 Delta 2, HIGH-2): the source is a verified CommitQC,
+        // so this hash may fail a restored lock's re-check.
+        self.decided_changes_hashes
+            .insert(decide.block_hash, decide.validator_changes_hash);
 
         // Reserve every output of the commit before any state changes: a
         // full output channel then leaves lock, commit, epoch and view as

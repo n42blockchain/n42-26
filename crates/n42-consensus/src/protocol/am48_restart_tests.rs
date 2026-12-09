@@ -817,23 +817,38 @@ fn am50_set_becomes_known_then_verified_and_the_mark_is_cleared() {
     assert!(node.engine.verify_qc_any_domain_or_known(&lock).is_ok());
 }
 
-/// AM50 item 3a, case 1: the set becomes known and QC(31) FAILS under it →
-/// the node stops: the corruption is latched, every event and the timer are
-/// refused, nothing is signed. Native: a lock over a committee of another
-/// size (the bitmap does not fit the known set); H2-v4 without fixed
-/// membership: a lock signed by another committee of the same size.
+/// AM50 1c (FINAL sha256 d97cc5d8…e309) item (i), required test: the set
+/// of 31 becomes known only by carrying epoch 0's set forward (the restart
+/// enters 32). A GENUINE lock of another committee size (five members: the
+/// committed change that made epoch 1 five members is missing from the
+/// restored state) does not fit the carried set: not failed, no marker,
+/// still marked. Once the committed set of epoch 1 is restored, the lock
+/// verifies and the mark is cleared. Under H2-v4 without fixed membership,
+/// a lock of another committee of the same size is likewise only marked
+/// while the set is carried; under the settled (exact) set it FAILS: stop,
+/// marker, every later event refused, nothing signed.
 #[test]
-fn am50_set_becomes_known_then_fails_and_the_node_stops() {
+fn am50_a_carried_set_never_fails_a_lock_and_the_committed_set_decides() {
     let five: Vec<_> = (0..5u8)
         .map(|i| BlsSecretKey::key_gen(&[0xa0 + i; 32]).unwrap())
         .collect();
-    let native = Node::with_records(
+    let five_infos: Vec<_> = five
+        .iter()
+        .enumerate()
+        .map(|(i, sk)| ValidatorInfo {
+            address: Address::with_last_byte(0x50 + i as u8),
+            bls_public_key: sk.public_key(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    let five_set = ValidatorSet::new(&five_infos, 1);
+    let mut native = Node::with_records(
         0,
         BOUNDARY,
         ConsensusSigningProfile::Native,
         EpochManager::with_epoch_length(set(&keys(0x48)), 30),
         {
-            // QC(31) of a five-member committee (quorum 4).
+            // A genuine QC(31) of the five-member committee (quorum 4).
             let message = ConsensusSigningProfile::Native.vote_message(31, hash(31));
             let mut collector = VoteCollector::new(31, hash(31), 5);
             for i in 0..4u32 {
@@ -841,11 +856,54 @@ fn am50_set_becomes_known_then_fails_and_the_node_stops() {
                     .add_vote(i, five[i as usize].sign(&message))
                     .unwrap();
             }
-            collector.build_qc(&set(&five)).unwrap()
+            collector.build_qc(&five_set).unwrap()
         },
         commit_qc_p(29, &keys(0x48), ConsensusSigningProfile::Native, B256::ZERO),
     );
-    let h2 = Node::restored_with(
+    let restart = native.restart().unwrap();
+    assert_eq!(restart.unverified_lock, Some(31));
+    assert!(native.engine.epoch_manager.is_carried_epoch(1));
+    assert!(
+        native
+            .engine
+            .epoch_manager
+            .exact_validator_set_for_view(31)
+            .is_none()
+    );
+    let event = native
+        .engine
+        .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)));
+    assert!(event.is_ok(), "{event:?}");
+    assert!(native.engine.restore_corruption().is_none(), "not failed");
+    assert_eq!(
+        native.engine.unverified_lock_view(),
+        Some(31),
+        "still marked"
+    );
+    assert!(
+        !native
+            .journal
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("corruption:")),
+        "no marker"
+    );
+    // The committed change is restored: epoch 1 is the five-member set.
+    assert!(
+        native
+            .engine
+            .settle_carried_epoch_set(1, &five_infos, 1)
+            .unwrap()
+    );
+    assert_eq!(
+        native.engine.unverified_lock_view(),
+        None,
+        "verified, cleared"
+    );
+    assert!(native.engine.restore_corruption().is_none());
+
+    // H2-v4, a lock of another committee of the same size.
+    let mut h2 = Node::restored_with(
         0,
         Restored {
             lock_verifies: false,
@@ -854,36 +912,103 @@ fn am50_set_becomes_known_then_fails_and_the_node_stops() {
         h2_v4(),
         |vs| EpochManager::with_epoch_length(vs, 30),
     );
-    for (tag, mut node) in [("native", native), ("h2-v4", h2)] {
-        let restart = node.restart().unwrap();
-        assert_eq!(restart.unverified_lock, Some(31), "{tag}");
-        let first = node
-            .engine
-            .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)));
-        assert!(first.is_err(), "{tag}");
-        assert!(node.engine.restore_corruption().is_some(), "{tag}");
-        assert!(
-            node.engine.on_timeout().is_err(),
-            "{tag}: no Timeout either"
-        );
-        let pqc = PrepareQC {
-            view: 32,
-            block_hash: hash(32),
-            qc: prepare_qc(32, &node.sks),
-        };
-        assert!(
-            node.engine
-                .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(pqc)))
-                .is_err(),
-            "{tag}: every later event is refused"
-        );
-        assert!(node.journal.signed().is_empty(), "{tag}: nothing signed");
-    }
+    assert_eq!(h2.restart().unwrap().unverified_lock, Some(31));
+    assert!(
+        h2.engine
+            .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)))
+            .is_ok()
+    );
+    assert_eq!(
+        h2.engine.unverified_lock_view(),
+        Some(31),
+        "carried: marked"
+    );
+    assert!(
+        h2.journal
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("corruption:"))
+    );
+    let sks = h2.sks.clone();
+    assert!(
+        h2.engine
+            .settle_carried_epoch_set(1, &infos(&sks), 1)
+            .is_err(),
+        "the exact set: the forged lock FAILS"
+    );
+    assert!(h2.engine.restore_corruption().is_some());
+    assert!(h2.journal.calls().contains(&"corruption:31".to_string()));
+    assert!(h2.engine.on_timeout().is_err(), "no Timeout either");
+    let pqc = PrepareQC {
+        view: 32,
+        block_hash: hash(32),
+        qc: prepare_qc_p(32, &h2.sks, h2_v4()),
+    };
+    assert!(
+        h2.engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(pqc)))
+            .is_err(),
+        "every later event is refused"
+    );
+    assert!(h2.journal.signed().is_empty(), "nothing signed");
 }
 
-/// AM50 item 3a, case 2: the changes-hash cache fills for L's block (an
-/// imported proposal) → verified, mark cleared; a different cached hash →
-/// fails → stop.
+/// AM50 1c item (i), required test: under fixed membership the set is
+/// exact, so a lock with a bitmap of the wrong width still FAILS: the start
+/// is refused (no marker at restore: the start refusal is the outcome).
+/// The same lock marked at a re-check FAILS with the marker.
+#[test]
+fn am50_fixed_membership_wrong_width_bitmap_still_fails() {
+    let sks = keys(0x48);
+    let mut wide = prepare_qc(31, &sks);
+    wide.signers.push(true);
+    let fixed = |vs| {
+        let mut epochs = EpochManager::with_epoch_length(vs, 30);
+        epochs.set_fixed_membership(true);
+        epochs
+    };
+    let mut node = Node::with_records(
+        0,
+        BOUNDARY,
+        ConsensusSigningProfile::Native,
+        fixed(set(&sks)),
+        wide.clone(),
+        commit_qc_p(29, &sks, ConsensusSigningProfile::Native, B256::ZERO),
+    );
+    assert!(
+        node.engine
+            .epoch_manager
+            .exact_validator_set_for_view(31)
+            .is_some()
+    );
+    assert!(node.restart().is_err(), "refused at start");
+
+    // Marked, then re-checked against the exact set (the mark stands in for
+    // a lock marked before this node's set was fixed): FAIL with marker.
+    let mut node = Node::with_records(
+        0,
+        BOUNDARY,
+        ConsensusSigningProfile::Native,
+        EpochManager::with_epoch_length(set(&sks), 30),
+        wide,
+        commit_qc_p(29, &sks, ConsensusSigningProfile::Native, B256::ZERO),
+    );
+    assert_eq!(node.restart().unwrap().unverified_lock, Some(31));
+    node.engine.epoch_manager.set_fixed_membership(true);
+    assert!(
+        node.engine
+            .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)))
+            .is_err()
+    );
+    assert!(node.engine.restore_corruption().is_some());
+    assert!(node.journal.calls().contains(&"corruption:31".to_string()));
+}
+
+/// AM50 3a, case 2, with #170 Delta 2 HIGH-2 and AM50 1c (ii): the
+/// changes-hash cache fills for L's block from a proposal → verified when
+/// it matches, mark cleared. A proposal hash that does not match is not
+/// authoritative: still marked, no stop, no marker. A hash from a verified
+/// Decide that does not match FAILS: stop and marker.
 #[test]
 fn am50_native_changes_cache_fills_then_verified_or_stops() {
     let mut node = native_changes_lock(0);
@@ -902,9 +1027,94 @@ fn am50_native_changes_cache_fills_then_verified_or_stops() {
     assert!(
         node.engine
             .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)))
+            .is_ok()
+    );
+    assert!(node.engine.restore_corruption().is_none());
+    assert_eq!(node.engine.unverified_lock_view(), Some(8));
+    assert!(
+        node.journal
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("corruption:"))
+    );
+
+    node.engine
+        .decided_changes_hashes
+        .insert(hash(8), B256::repeat_byte(9));
+    assert!(
+        node.engine
+            .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)))
             .is_err()
     );
     assert!(node.engine.restore_corruption().is_some());
+    assert!(node.journal.calls().contains(&"corruption:8".to_string()));
+}
+
+/// #170 Delta 2 HIGH-2, the reviewer's probe, required test: a valid leader
+/// of 9 proposes L's own block (hash(8)) with FORGED validator changes, a
+/// valid signature and a verified justify. The forged hash reaches the
+/// changes cache, and the re-check after the event does not latch: no
+/// stop, no marker, the lock stays marked. A verified Decide carries the
+/// authoritative hash: a Decide whose CommitQC verifies over another hash
+/// for this node's view is recorded as decided (the source the re-check
+/// may fail on).
+#[test]
+fn am50_a_forged_changes_proposal_for_ls_block_does_not_brick_the_node() {
+    let probe = native_changes_lock(0);
+    let leader = probe.engine.leader_index_for_view(9);
+    let index = (leader + 1) % 4;
+    let mut node = native_changes_lock(index);
+    node.restart().unwrap();
+    assert_eq!(node.engine.current_view(), 9);
+    let forged = Some(vec![n42_primitives::consensus::ValidatorChange::Remove {
+        address: Address::with_last_byte(3),
+    }]);
+    let forged_hash = crate::EpochManager::hash_changes(forged.as_ref().unwrap());
+    assert_ne!(forged_hash, CHANGES);
+    let message = ConsensusSigningProfile::Native.proposal_message(9, hash(8), &forged);
+    let proposal = n42_primitives::consensus::Proposal {
+        view: 9,
+        block_hash: hash(8),
+        justify_qc: prepare_qc(8, &node.sks),
+        proposer: leader,
+        signature: node.sks[leader as usize].sign(&message),
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: forged,
+    };
+    let _ = node
+        .engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+            proposal,
+        )));
+    assert_eq!(
+        node.engine.pending_changes_hashes.get(&hash(8)).copied(),
+        Some(forged_hash),
+        "the probe reaches the cache"
+    );
+    assert!(node.engine.restore_corruption().is_none(), "no latch");
+    assert!(
+        node.journal
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("corruption:")),
+        "no marker"
+    );
+    assert_eq!(node.engine.unverified_lock_view(), Some(8), "still marked");
+
+    // The source the re-check may fail on: a verified Decide records its
+    // hash as decided.
+    let decide = ConsensusMessage::Decide(n42_primitives::consensus::Decide {
+        view: 9,
+        block_hash: hash(9),
+        commit_qc: commit_qc_p(9, &node.sks, ConsensusSigningProfile::Native, CHANGES),
+        validator_changes_hash: CHANGES,
+    });
+    let _ = node.engine.process_event(ConsensusEvent::Message(decide));
+    assert_eq!(
+        node.engine.decided_changes_hashes.get(&hash(9)).copied(),
+        Some(CHANGES)
+    );
 }
 
 /// AM50 item 7a: an uncheckable C (engine only: n42-26's snapshot guard
@@ -1109,7 +1319,7 @@ fn f1_round1_or_timeout_at_16_then_prepare_qc_15_casts_no_commit_vote() {
 
 /// The case-1 node whose lock (QC(31)) FAILS its re-check at the first
 /// entry: H2-v4, membership not fixed, the lock signed by another committee
-/// of the same size.
+/// of the same size, and epoch 1's committed set held (AM50 1c: exact).
 fn failing_h2_lock() -> Node {
     let mut node = Node::restored_with(
         0,
@@ -1122,6 +1332,17 @@ fn failing_h2_lock() -> Node {
     );
     let restart = node.restart().unwrap();
     assert_eq!(restart.unverified_lock, Some(31));
+    // AM50 1c: epoch 1 was carried forward by the restart; the committed
+    // set of epoch 1 (the node's own committee) is now held, so the next
+    // re-check is authoritative and FAILS (settled directly: no re-check).
+    assert!(node.engine.epoch_manager.is_carried_epoch(1));
+    let sks = node.sks.clone();
+    assert!(
+        node.engine
+            .epoch_manager
+            .settle_carried_epoch(1, &infos(&sks), 1)
+            .unwrap()
+    );
     node
 }
 

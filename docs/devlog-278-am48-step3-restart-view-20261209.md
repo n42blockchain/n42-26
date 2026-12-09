@@ -374,3 +374,86 @@ after #170 merges, citing `AM50-1b-FINAL-case2-checkable.md` sha256
 c905a263d95851a17bdfc1ad890b830474d6b70745aa08a2aaa4cb01900d625f. Until then the open issue in docs/01
 (item 5) stands: a case-2-marked native node rejects every carrier of L, and more than f marked nodes
 halt a native chain.
+
+## 10. Delta 2 (HIGH-2) and AM50 1c: FAIL only on authoritative inputs
+
+Review: "Delta 2: 68a23141" in `/data/n42-build/audit-notes/n42-26-pr170-review-e94cf39b.md`. Ruling:
+AM50 1c FINAL, `/data/n42-build/audit-notes/rulings/AM50-1c-FINAL-authoritative-fail.md`, sha256
+d97cc5d8fd9418bae8b75da33b19efe28d23f0428a46719044595c39440ee309 (n42-52, 2026-12-09; generalises
+HIGH-2 and MEDIUM-3).
+
+### Problem
+
+- HIGH-2 (native): with a case-2 lock marked, a valid leader proposed L's own block with forged
+  validator changes. `process_proposal` cached the forged changes hash, and the re-check treated the
+  mismatch as corruption: latch, plus (since section 9) the durable marker. One Byzantine leader could
+  brick an honest node.
+- MEDIUM-3 (native, dynamic membership): case 1 "becomes known" rested on `carry_epoch_forward`, which
+  assumes nothing changed. With a committed change missing from the restored state, a genuine lock
+  over another committee size failed the bitmap check: a false FAIL and an honest marker.
+
+### Rule (1c)
+
+FAILED (start refused, latch, marker) only when every input is authoritative:
+
+- (i) the set is known exactly: fixed membership, or staged, or derived from a committed change the
+  node holds; not a set carried forward;
+- (ii) a changes hash comes from a verified Decide, or is recomputed from the journalled block whose
+  hash equals the certificate's, or was persisted with L;
+- (iii) the certificate is the node's own durable record.
+
+Any other mismatch is "cannot be checked": mark, no refusal, no marker, re-check when the
+authoritative input arrives.
+
+### Implementation
+
+- `EpochManager::carried_epochs`: epochs whose set was carried forward. They are noted by
+  `carry_epoch_forward` and by `advance_to_epoch` (without a staged set: every crossed epoch; with
+  one: those after the first), and trimmed with history.
+- `exact_validator_set_for_view`: the known set, unless the epoch is carried. Fixed membership,
+  epochs disabled and a staged next set are exact.
+- `settle_carried_epoch` (engine: `settle_carried_epoch_set`, re-check around it, refused on
+  Profile 1) replaces a carried guess with the committed set of that epoch and the later carried
+  epochs, and marks them exact.
+- `decided_changes_hashes`: filled only in `decision.rs` after the Decide's CommitQC verified over
+  its hash.
+- `check_restored_qc`:
+  - A bitmap misfit or a signature failure is FAILED only under an exact set.
+  - On native, a decided hash completes the check: verified, or FAILED under an exact set.
+  - A proposal hash verifies the QC when it matches; a mismatch is uncheckable.
+- (ii)'s journalled-block recompute and the hash persisted with L are AM50 1b, the follow-up after
+  #170. Until then only a verified Decide is authoritative for a changes hash.
+- (iii) holds by construction: the restore checks only the restored lock and committed QC.
+- Profile 1: unchanged. Fixed membership makes every set exact and H2-v4 has no case 2, so the
+  restore outcome and the refusals are the same. The node-level guard (section 9, item 4) stays. No
+  cell rerun.
+- Open, for n42-52 with 1b: no production path calls `settle_carried_epoch_set` yet. A committed
+  change for an epoch this node already carried arrives today through
+  `apply_validator_changes_from_sync`, which stages the next epoch instead. Wiring the sync path to
+  settle a carried epoch is native dynamic-membership work (MEDIUM-3's area). Until then such a lock
+  stays marked rather than failing, which is the safe side of 1c.
+
+### Tests
+
+- Required by 1c:
+  - A forged-changes proposal for L's block from a valid leader (the reviewer's probe): the forged
+    hash reaches the cache; no latch, no marker, still marked.
+  - A carried set with a genuine five-member lock: not failed, no marker, still marked; the
+    committed set restored → verified, mark cleared.
+  - Fixed membership with a wrong-width bitmap: still refused at start; re-checked → FAIL and marker.
+- Also:
+  - A decided hash mismatch → FAIL and marker; a proposal hash mismatch → still marked.
+  - A verified Decide records its hash as decided.
+  - H2-v4 with another committee: only marked under the carried set; FAIL and marker once the exact
+    set is settled.
+  - The marker and main-path tests now settle the epoch first (an authoritative FAIL).
+
+### Mutations (each caught)
+
+A proposal mismatch FAILS; the Decide hash not recorded; the exact lookup ignores carried epochs;
+`advance_to_epoch` notes no carried epoch; a bitmap misfit FAILS under any set; the decided hash
+ignored; settling does not mark the epoch exact.
+
+Results (target `/data/n42-build/ci-targets/n42-26/am48s3g`, taskset 144-159): n42-consensus lib 544,
+n42-consensus-service lib 576 plus integration, n42-node lib 381, n42-node bin 53, n42-init-snapshot
+39, all ok.

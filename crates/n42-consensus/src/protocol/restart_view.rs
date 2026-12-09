@@ -21,10 +21,15 @@
 //! - Checked and verified: the repair. The QC is journalled as the entry
 //!   record before the view moves (F8, section 4), the view is its view + 1
 //!   and the back-off count `c` resets (1.6).
-//! - Checked and FAILED (AM50 item 6): the start is refused (corruption
-//!   tripwire, fail closed): a bitmap that does not fit the KNOWN set, or a
-//!   failed signature under H2-v4 or gov5 legacy (a zero-hash commit domain
-//!   and a known set: the check is complete).
+//! - Checked and FAILED (AM50 item 6 as amended by AM50 1c, FINAL sha256
+//!   d97cc5d8fd9418bae8b75da33b19efe28d23f0428a46719044595c39440ee309):
+//!   the start is refused (corruption tripwire, fail closed) only when every
+//!   input is authoritative: a bitmap that does not fit a set known EXACTLY
+//!   (fixed membership, restored, staged or settled from a committed
+//!   change; not carried forward), or a failed signature under such a set
+//!   under H2-v4 or gov5 legacy, or on native with a changes hash from a
+//!   verified Decide. A mismatch against a carried set or a proposal's
+//!   changes hash cannot be checked (marked, no refusal, no marker).
 //! - Cannot be CHECKED from restored state (AM50 item 1): the set of the
 //!   QC's view is not known or staged (a native chain's next epoch), or, on
 //!   native, the signature verifies in neither the prepare nor the
@@ -407,8 +412,29 @@ impl ConsensusEngine {
                 "the validator set of the certificate's view is not known or staged".into(),
             );
         };
+        // AM50 1c (FINAL sha256
+        // d97cc5d8fd9418bae8b75da33b19efe28d23f0428a46719044595c39440ee309):
+        // FAILED only when every input is authoritative. (i) the set is
+        // known exactly (not carried forward across a boundary); (ii) a
+        // changes hash comes from a verified Decide (the journalled-block
+        // recompute and the hash stored with L are AM50 1b, not yet here);
+        // (iii) the QC is the node's own durable record (the restored lock
+        // and committed QC are). Otherwise a mismatch cannot be checked.
+        let exact = self
+            .epoch_manager
+            .exact_validator_set_for_view(qc.view)
+            .is_some();
+        let fail_or_uncheckable = |error: ConsensusError, what: &str| {
+            if exact {
+                Checked::Failed(error)
+            } else {
+                Checked::Uncheckable(format!(
+                    "{what} under a validator set carried forward across an epoch boundary (not known exactly, AM50 1c): {error}"
+                ))
+            }
+        };
         if let Err(error) = super::quorum::qc_signers_well_formed(qc, set) {
-            return Checked::Failed(error);
+            return fail_or_uncheckable(error, "the bitmap does not fit");
         }
         let zero = super::quorum::verify_qc_any_domain_with_profile(
             qc,
@@ -416,31 +442,57 @@ impl ConsensusEngine {
             &B256::ZERO,
             self.signing_profile,
         );
-        match zero {
-            Ok(()) => Checked::Verified,
+        let error = match zero {
+            Ok(()) => return Checked::Verified,
             Err(error) if self.signing_profile != ConsensusSigningProfile::Native => {
-                Checked::Failed(error)
+                return fail_or_uncheckable(error, "the signature fails");
             }
-            Err(error) => match self.pending_changes_hashes.get(&qc.block_hash).copied() {
-                // AM50 item 3a, native: the changes-hash cache holds this
-                // block's hash (an imported proposal): the check is complete.
-                Some(changes) if changes != B256::ZERO => {
-                    match super::quorum::verify_commit_qc_with_profile(
+            Err(error) => error,
+        };
+        // Native: a commit QC over validator changes signs a changes hash.
+        // (ii) Only one from a VERIFIED Decide for this block is
+        // authoritative (#170 Delta 2, HIGH-2).
+        if let Some(changes) = self.decided_changes_hashes.get(&qc.block_hash).copied() {
+            if changes == B256::ZERO {
+                return fail_or_uncheckable(error, "the signature fails");
+            }
+            return match super::quorum::verify_commit_qc_with_profile(
+                qc,
+                set,
+                &changes,
+                self.signing_profile,
+            ) {
+                Ok(()) => Checked::Verified,
+                Err(error) => {
+                    fail_or_uncheckable(error, "the signature fails with the decided changes hash")
+                }
+            };
+        }
+        // A hash from a proposal (an imported one, or this node's own)
+        // verifies the QC when it matches; a mismatch is no proof of
+        // corruption (a Byzantine leader can send forged changes for L's
+        // block with a valid signature): the QC stays uncheckable, marked.
+        match self.pending_changes_hashes.get(&qc.block_hash).copied() {
+            Some(changes)
+                if changes != B256::ZERO
+                    && super::quorum::verify_commit_qc_with_profile(
                         qc,
                         set,
                         &changes,
                         self.signing_profile,
-                    ) {
-                        Ok(()) => Checked::Verified,
-                        Err(error) => Checked::Failed(error),
-                    }
-                }
-                Some(_) => Checked::Failed(error),
-                None => Checked::Uncheckable(
-                    "native: the signature verifies in neither the prepare domain nor the zero-changes commit domain; a commit QC over validator changes signs a changes hash that is not restored"
-                        .into(),
-                ),
-            },
+                    )
+                    .is_ok() =>
+            {
+                Checked::Verified
+            }
+            Some(_) => Checked::Uncheckable(
+                "native: the changes hash a proposal gave for the certificate's block does not verify it; a proposal's changes are not authoritative (AM50 1c (ii))"
+                    .into(),
+            ),
+            None => Checked::Uncheckable(
+                "native: the signature verifies in neither the prepare domain nor the zero-changes commit domain; a commit QC over validator changes signs a changes hash that is not restored"
+                    .into(),
+            ),
         }
     }
 

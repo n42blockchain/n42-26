@@ -453,6 +453,12 @@ pub struct ConsensusEngine {
     /// time so the same `changes_hash` enters the BLS message that
     /// `verify_commit_qc` will check on the receiving side.
     pub(super) pending_changes_hashes: BoundedFifoMap<B256, B256>,
+    /// AM50 (#170 Delta 2, HIGH-2): `validator_changes_hash` per block
+    /// learned from a VERIFIED Decide (its CommitQC verified over it). Only
+    /// such a hash may fail the re-check of a lock kept unverified at
+    /// restore; a hash from a proposal (any leader may send forged
+    /// changes) leaves the lock uncheckable.
+    pub(super) decided_changes_hashes: BoundedFifoMap<B256, B256>,
     /// AM50 (FINAL sha256 a5fa0323…7f816): the restored lock and last
     /// committed QC that could not be checked at restart, and a re-check
     /// that later failed (the corruption latch). See `restart_view`.
@@ -616,6 +622,7 @@ impl ConsensusEngine {
             last_committed_timing: None,
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
+            decided_changes_hashes: BoundedFifoMap::new(64),
             unverified_at_restore: Default::default(),
             vote_log,
             leader_schedule: crate::validator::leader_schedule(),
@@ -746,6 +753,7 @@ impl ConsensusEngine {
             last_committed_timing: None,
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
+            decided_changes_hashes: BoundedFifoMap::new(64),
             unverified_at_restore: Default::default(),
             vote_log,
             leader_schedule: crate::validator::leader_schedule(),
@@ -1187,6 +1195,26 @@ impl ConsensusEngine {
         self.refuse_set_change_on_profile1()?;
         self.epoch_manager
             .apply_committed_changes_from_sync(changes)
+    }
+
+    /// AM50 1c item (i), 3a: the committed set of a carried-forward `epoch`
+    /// is now held (a committed change this node recovered): the carried
+    /// guess is replaced and the epoch's set is known exactly
+    /// ([`crate::EpochManager::settle_carried_epoch`]). A restored QC kept
+    /// unverified is re-checked against it at once. Refused on Profile 1
+    /// (fixed membership never carries a guess).
+    pub fn settle_carried_epoch_set(
+        &mut self,
+        epoch: u64,
+        validators: &[n42_chainspec::ValidatorInfo],
+        fault_tolerance: u32,
+    ) -> crate::error::ConsensusResult<bool> {
+        self.refuse_set_change_on_profile1()?;
+        self.with_restore_recheck(|engine| {
+            engine
+                .epoch_manager
+                .settle_carried_epoch(epoch, validators, fault_tolerance)
+        })
     }
 
     /// AM5: a Profile-1 chain runs the genesis validator set for good; a

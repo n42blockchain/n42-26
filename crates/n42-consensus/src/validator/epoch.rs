@@ -3,7 +3,7 @@ use crate::error::{ConsensusError, ConsensusResult};
 use alloy_primitives::Address;
 use n42_chainspec::ValidatorInfo;
 use n42_primitives::consensus::ValidatorChange;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default upper bound on retained historical epoch validator sets.
 ///
@@ -89,6 +89,12 @@ pub struct EpochManager {
     /// and AM40). A future or unrecorded epoch then resolves exactly
     /// instead of failing or falling back with a warning.
     fixed_membership: bool,
+    /// AM50 1c (FINAL sha256 d97cc5d8…e309) item (i): epochs whose set was
+    /// carried forward across a boundary on the assumption that nothing
+    /// changed (no staged set). Their set is known but not exactly; a
+    /// restored certificate never FAILS against it. Kept for the epochs
+    /// still held (history and current).
+    carried_epochs: BTreeSet<u64>,
 }
 
 impl EpochManager {
@@ -105,6 +111,7 @@ impl EpochManager {
             pending_adds: Vec::new(),
             pending_removes: Vec::new(),
             fixed_membership: false,
+            carried_epochs: BTreeSet::new(),
         }
     }
 
@@ -136,6 +143,7 @@ impl EpochManager {
             pending_adds: Vec::new(),
             pending_removes: Vec::new(),
             fixed_membership: false,
+            carried_epochs: BTreeSet::new(),
         }
     }
 
@@ -168,6 +176,7 @@ impl EpochManager {
             pending_adds: Vec::new(),
             pending_removes: Vec::new(),
             fixed_membership: false,
+            carried_epochs: BTreeSet::new(),
         }
     }
 
@@ -224,6 +233,7 @@ impl EpochManager {
             pending_adds: Vec::new(),
             pending_removes: Vec::new(),
             fixed_membership: false,
+            carried_epochs: BTreeSet::new(),
         })
     }
 
@@ -337,6 +347,59 @@ impl EpochManager {
         self.historical_sets.get(&epoch).or(fixed)
     }
 
+    /// AM50 1c item (i): the set of `view` when it is known EXACTLY: fixed
+    /// membership, epochs disabled, or an epoch whose set this node holds
+    /// from its restored or committed state or a staged committed change.
+    /// `None` when unknown or carried forward across a boundary on the
+    /// assumption that nothing changed.
+    pub fn exact_validator_set_for_view(&self, view: u64) -> Option<&ValidatorSet> {
+        let set = self.known_validator_set_for_view(view)?;
+        if self.fixed_membership || self.epoch_length == 0 {
+            return Some(set);
+        }
+        let epoch = self.epoch_for_view(view);
+        let staged_next = epoch == self.current_epoch + 1 && self.next_set.is_some();
+        (staged_next || !self.carried_epochs.contains(&epoch)).then_some(set)
+    }
+
+    /// AM50 1c item (i): whether `epoch`'s set was carried forward.
+    pub fn is_carried_epoch(&self, epoch: u64) -> bool {
+        self.carried_epochs.contains(&epoch)
+    }
+
+    /// AM50 1c item (i), 3a: the set of a carried-forward `epoch` becomes
+    /// known exactly from a committed change this node now holds (the
+    /// committed set of that epoch). Replaces the carried guess for `epoch`
+    /// and for every later carried epoch up to the current one (they
+    /// carried it), and marks them exact. Returns false (nothing changes)
+    /// when `epoch` is not a carried epoch.
+    pub fn settle_carried_epoch(
+        &mut self,
+        epoch: u64,
+        validators: &[ValidatorInfo],
+        fault_tolerance: u32,
+    ) -> ConsensusResult<bool> {
+        if self.fixed_membership
+            || !self.carried_epochs.contains(&epoch)
+            || epoch > self.current_epoch
+        {
+            return Ok(false);
+        }
+        let set = ValidatorSet::try_new(validators, fault_tolerance)?;
+        let mut e = epoch;
+        while e <= self.current_epoch && self.carried_epochs.remove(&e) {
+            if e == self.current_epoch {
+                self.current_set = set.clone();
+            } else {
+                self.historical_sets.insert(e, set.clone());
+            }
+            e += 1;
+        }
+        tracing::info!(target: "n42::cl::epoch", epoch, through = e - 1, validators = set.len(),
+            "AM50 1c: a carried-forward epoch set settled from a committed change");
+        Ok(true)
+    }
+
     /// Declares the membership fixed: see [`Self::is_fixed_membership`].
     pub fn set_fixed_membership(&mut self, fixed: bool) {
         self.fixed_membership = fixed;
@@ -411,8 +474,9 @@ impl EpochManager {
 
         self.historical_sets
             .insert(self.current_epoch, self.current_set.clone());
-        self.trim_historical();
         self.current_epoch += 1;
+        self.carried_epochs.insert(self.current_epoch);
+        self.trim_historical();
 
         tracing::info!(
             target: "n42::cl::epoch",
@@ -457,9 +521,13 @@ impl EpochManager {
             }
             // Epochs from_epoch+1 .. target_epoch-1 carried the new set.
             self.record_carried_epochs(from_epoch + 1, target_epoch, first_kept);
+            // AM50 1c (i): from_epoch+1 holds the staged set (exact); the
+            // later ones carried it.
+            self.note_carried_epochs(from_epoch + 2, target_epoch, first_kept);
             true
         } else {
             self.record_carried_epochs(from_epoch, target_epoch, first_kept);
+            self.note_carried_epochs(from_epoch + 1, target_epoch, first_kept);
             false
         };
         self.current_epoch = target_epoch;
@@ -483,6 +551,14 @@ impl EpochManager {
         }
     }
 
+    /// AM50 1c (i): notes the epochs `start..=end` (those at or above
+    /// `first_kept`) as carried forward.
+    fn note_carried_epochs(&mut self, start: u64, end: u64, first_kept: u64) {
+        for epoch in start.max(first_kept)..=end {
+            self.carried_epochs.insert(epoch);
+        }
+    }
+
     /// Returns the number of historical epoch sets stored.
     pub fn historical_epoch_count(&self) -> usize {
         self.historical_sets.len()
@@ -500,6 +576,15 @@ impl EpochManager {
                 self.historical_sets.remove(&oldest);
             }
         }
+        // AM50 1c (i): only the epochs still held keep their carried note.
+        let floor = self
+            .historical_sets
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(self.current_epoch)
+            .min(self.current_epoch);
+        self.carried_epochs.retain(|epoch| *epoch >= floor);
     }
 
     // ── Commit-then-Activate: dynamic validator set changes ──────────────
