@@ -10,8 +10,8 @@
 //! | Rule | Today | Profile 1 |
 //! |---|---|---|
 //! | Signing profile | native, H2-v4 or gov5 legacy | H2-v4 (chain-bound) only; any other refuses every event |
-//! | Round 1 | import-gated: block data or its import, and the block's parent (reported by `BlockImportedWithParent`) is the justify QC's block; an unknown parent abstains (n42-52 ruling 2026-12-09; the native optimistic vote is gone) | only after this node executed the block (`BlockImportedWithParent`) and its parent is the justify QC's block; block data without its execution (`BlockImported`) is not evidence |
-//! | CommitVote ancestry | a PrepareQC for the proposal held here waits for the block's parent and is refused unless it is the justify block; with no proposal held, not judged | the same |
+//! | Round 1 | import-gated: block data or its import, and the block's parent (reported by `BlockImportedWithParent`) is the justify QC's block; an unknown parent abstains, also under a genesis justify (n42-52 ruling 2026-12-09; the native optimistic vote is gone); the release re-checks the lock (N4) on every path | only after this node executed the block (`BlockImportedWithParent`) and its parent is the justify QC's block; block data without its execution (`BlockImported`) is not evidence |
+//! | CommitVote ancestry | refused only when the block's parent is known and is none of the justify blocks the copies of the proposal held here carried; not judged (signed) with no proposal held, a genesis justify, or the parent not known | the same |
 //! | CommitVote | on the PrepareQC | only after this node's own execution of the block |
 //!
 //! The rules are a chain constant: [`VoteRules::installed`] reads the profile

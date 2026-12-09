@@ -583,7 +583,11 @@ impl ConsensusEngine {
         if self.refused_blocks.get(&proposal.block_hash).is_some() {
             tracing::warn!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, "Round-1 vote withheld: the deferred check refused the block");
         } else if self.round1_vote_evidence(proposal.block_hash) {
-            if !self.extends_justify(proposal.block_hash) {
+            // N4 as on the release path: a relayed copy of a proposal whose
+            // vote was withheld (the lock rose above the first justify) must
+            // not release it here; the pending vote stays bound to the first
+            // justify, which `deferred_vote_is_safe` judges.
+            if !self.deferred_vote_is_safe() || !self.extends_justify(proposal.block_hash) {
                 return Ok(());
             }
             tracing::info!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, checked, "import-gated vote: block evidence present and its parent is the justify block");
@@ -1013,16 +1017,20 @@ impl ConsensusEngine {
     /// refuses exactly this (`extendsJustify`); it wedges instead when a
     /// Rust quorum does not.
     ///
-    /// A genesis justify (no block) passes. An unknown parent abstains on
-    /// every profile: the vote waits until an import reports the parent
-    /// (n42-52 ruling 2026-12-09; before, only Profile 1 abstained and the
-    /// native profile voted on the proposal alone).
+    /// A genesis justify (no block) has nothing to compare with, but the
+    /// vote still waits for an import that reports the block with a parent:
+    /// parentless evidence (block data alone, `N42_COLOCATED_VOTE`) never
+    /// releases a vote, not even in the first view (#166 delta review
+    /// LOW-2). An unknown parent abstains on every profile: the vote waits
+    /// until an import reports the parent (n42-52 ruling 2026-12-09; before,
+    /// only Profile 1 abstained and the native profile voted on the proposal
+    /// alone).
     pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
         };
         if pending.justify_block == B256::ZERO {
-            return true;
+            return self.known_parent(block_hash).is_some();
         }
         let Some(parent) = self.known_parent(block_hash) else {
             // The block's parent has to be the justify block, so a parent
