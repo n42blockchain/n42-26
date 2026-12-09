@@ -136,3 +136,67 @@ alternative, so only equal-view QCs — an equivocating quorum — differ).
   removing the swap from either path fails its test.
 - Still open (F5): the per-proposal cap counts unchecked copies buffered
   earlier, before their epoch became current.
+
+## Follow-up after n42-52's second review (2026-12-09)
+
+Review: `/data/n42-build/audit-notes/n42-26-pr169-second-review-n42-52-2026-12-09.md`
+(APPROVE WITH NOTES; #169 merged as main 3aed4e60).
+
+### Tests (gaps the review found)
+
+- m3 (drop the parent-match filter in `promote_matching_justify`) used to
+  survive. `swapj_the_swap_target_matches_the_parent_not_only_the_highest`:
+  primary QC(2) on X, genuine QC(3) on the parent P, relayed real QC(4) on Y,
+  PrepareQC(5, B) before the import. The vote goes out with QC(3). Profile 1
+  only: on native the PrepareQC casts CommitVote(5), and after that 1.5a
+  forbids any Round-1 vote in view 5, so the scenario cannot be built there.
+- m4 (skip verifying the justify on a live repeat copy):
+  `swapj_a_forged_justify_on_a_live_repeat_copy_is_refused`.
+- m1b (no N4 at cast time):
+  `swapj_n4_refuses_a_swapped_justify_below_the_lock_at_cast_time`.
+- The reviewer's other probes are kept as tests:
+  `swapj_an_equivocating_leader_gets_one_block_voted`,
+  `swapj_no_vote_after_a_timeout_in_the_view`, and
+  `fixed_membership_boundary_copies_are_checked_before_buffering`
+  (am48_adoption_tests). The last one now enters V + 1 with
+  `advance_to_view`. The probe used a CommitQC(V), which raises the lock above
+  the proposal's justify, so the replay refused the proposal by rank.
+
+Mutation runs, each caught by the named test: m3, m4, m1b, and turning off
+the dedupe below.
+
+### Cost (P2P-OPEN row 2): byte-identical future copies
+
+A copy that is byte-identical to a buffered future proposal is now dropped
+before any verification. `buffers_identical_proposal` looks for the same view,
+proposer and block, then compares the bincode encodings. It sits before the QC
+jump, the carrier and justify checks, the kept-copy re-check (`kept_holds`)
+and the piggyback check. Before this, a duplicate cost up to about 5 pairings.
+
+The dedupe applies only to a proposal that is checked at ingress now, meaning
+its set is known and it is in the current epoch or the membership is fixed.
+A copy buffered unchecked while its set was unknown is not deduplicated. A
+later copy, arriving after the set is staged, must still reach the QC jump.
+`carrier_rule_unknown_set_does_not_move` failed on the first version, which
+had no such condition. One edge remains: a copy buffered unchecked can become
+checkable through an epoch change. An identical copy arriving after that is
+dropped and does not jump early. The kept copy is still checked on replay.
+
+A test-only thread-local counter (`VERIFICATIONS`) is incremented in
+`check_proposal_carrier`, `verify_qc_any_domain_or_known` and
+`piggybacked_qc_verifies`.
+`swapj_a_byte_identical_buffered_copy_is_not_verified_again` asserts that a
+duplicate leaves the counter at 0. Live repeat copies (the current view) still
+take the full path; gossip dedup bounds them.
+
+### Nits (recorded, not changed)
+
+- `commit_vote_ancestry` (proposal.rs ~728) returns "linked" for a genesis
+  justify even when alternatives are held. It does not look at the
+  alternatives in that case. This is harmless, because the #168 rule already
+  required a known parent for the genesis justify.
+- `promote_matching_justify` (~1035) does nothing when the current justify
+  already matches the parent, even if a higher alternative on the same parent
+  is held. The vote then carries the lower QC on the same block. It is safe
+  (same block, and N4 holds for the lower one), but it is not the
+  highest-view preference.
