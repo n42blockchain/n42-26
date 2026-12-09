@@ -8310,7 +8310,8 @@ mod tests {
 
     /// n42-rs's AM46 vector with the AM46a values
     /// (`testdata/profile1/rs/AM46/vectors.json`, a byte-exact copy of
-    /// n42-rs 2b1301613), checked by SHA-256.
+    /// n42-rs 8e6616f2e, which carries AM46a's values only), checked by
+    /// SHA-256.
     fn am46_vector() -> serde_json::Value {
         use sha2::Digest;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -8318,7 +8319,7 @@ mod tests {
         let raw = std::fs::read(path).expect("AM46 vector");
         assert_eq!(
             hex::encode(sha2::Sha256::digest(&raw)),
-            "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad",
+            "fd01b8b19d32e3330998273a36e96b36b25285fbc71899c49641c5da58fe1958",
             "AM46 is not n42-rs's byte-exact copy"
         );
         serde_json::from_slice(&raw).expect("json")
@@ -8432,8 +8433,9 @@ mod tests {
     /// AM46 `anchorRows` through the engine: the view is entered at
     /// `entryMs` by a QC (c = 0, a Decide on a block stamped P) or by a TC
     /// (c > 0, after c - 1 earlier TCs), and the armed deadline is AM46a's
-    /// `am46aDeadlineMs` (margin `am46aMarginMs`, winning side `am46aTerm`;
-    /// `deadlineMs` is AM46's and no longer this build's). P = 0 means the header is not held. Row 17 (view 1 on
+    /// `am46aDeadlineMs` (margin `am46aMarginMs`, winning side `am46aTerm`),
+    /// never later than AM46's `anchor + timeout(c)`. P = 0 means the header
+    /// is not held. Row 17 (view 1 on
     /// a fresh genesis, P = G; ruling M1) is the start's arm at `entryMs`,
     /// kept through the leader's start-up re-check.
     #[test]
@@ -8477,7 +8479,7 @@ mod tests {
                 && entry + am33_ms(engine.pacemaker().armed_anchor_delay())
                     == am46_u64(&row["anchorMs"])
                 && am46a_term(&engine) == row["am46aTerm"].as_str().expect("term")
-                && got <= am46_u64(&row["deadlineMs"]);
+                && got <= am46_u64(&row["anchorMs"]) + am46_u64(&row["timeoutMs"]);
             println!(
                 "{} anchorRows {name}: deadline {got}, vector {want}",
                 if pass { "PASS" } else { "FAIL" }
@@ -8489,67 +8491,118 @@ mod tests {
         assert!(failed.is_empty(), "failed: {failed:?}");
     }
 
-    /// AM46 `restart` rows under AM46a: a restart at `restartMs` with the
-    /// persisted count `c` arms `max(now + base_eff, anchor + m(0))` (the
-    /// constructor and the journal restore), and `c` is kept. The rows'
-    /// `deadlineMs` is AM46's (`anchor + base_eff`); the AM46a value is
-    /// computed from the row's anchor, and `am46a_vector_restart_rows` runs
-    /// the rows that carry it.
+    /// AM46a `am46a.restart` (15) through the real restart path: an engine
+    /// recovered from a snapshot (`with_recovered_state`) whose highQC
+    /// certifies a block, the anchor installed, then
+    /// `restore_timeout_count`, which makes the restart arm. The arm at
+    /// `restartMs` is `max(now + base_eff, anchor + m(0))` whatever the
+    /// count `c`, read from the header of the highQC's block; `c` is kept,
+    /// both when it comes from the snapshot and when the timeout-count
+    /// journal supplies it.
     #[test]
-    fn am46_vector_restart_rows() {
+    fn am46a_vector_restart_rows_through_recovery() {
         let v = am46_vector();
-        let rows = v["restart"].as_array().expect("restart");
-        assert_eq!(rows.len(), 4);
-        let k = &v["constants"];
+        let g = am46_u64(&v["constants"]["genesisTime"]);
+        let rows = v["am46a"]["restart"].as_array().expect("am46a restart");
+        assert_eq!(rows.len(), 15);
         for row in rows {
             let interval = am46_u64(&row["blockIntervalMs"]);
             let parent = am46_u64(&row["parentTime"]);
             let restart = am46_u64(&row["restartMs"]);
-            let c = am46_u64(&row["c"]) as u32;
             let (base, max) = n42_chainspec::profile1::profile1_effective_timeouts(
                 interval,
-                am46_u64(&k["baseTimeoutMs"]),
-                am46_u64(&k["maxTimeoutMs"]),
+                am46_u64(&row["baseTimeoutMs"]),
+                am46_u64(&row["baseTimeoutMs"]) * 5,
             );
-            let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 1, true);
-            let (output_tx, _rx) = mpsc::channel(64);
-            let mut engine = ConsensusEngine::with_recovered_state(
-                0,
-                sks[0].clone(),
-                EpochManager::new(vs),
-                base,
-                max,
-                output_tx,
-                5,
-                QuorumCertificate::genesis(),
-                QuorumCertificate::genesis(),
-                c,
-                0,
-            );
-            enable_test_h2(&mut engine);
-            engine.set_vote_rules(crate::VoteRules::PROFILE1);
-            engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(
-                am46_u64(&k["genesisTime"]),
-                interval,
-                Arc::new(move |_: &B256| Some(parent)),
-                Arc::new(move || restart),
-            ));
-            engine.restore_timeout_count(Some(4), None);
-            assert_eq!(engine.consecutive_timeouts(), c, "c = {c}: kept");
-            let want = n42_chainspec::profile1::profile1_view_timer_deadline_ms(
-                restart,
-                am46_u64(&row["anchorMs"]),
-                base,
-                interval,
-                base,
-            );
-            assert_eq!(am46_deadline(&engine, restart), want, "restart c = {c}");
-            assert!(want < am46_u64(&row["deadlineMs"]), "earlier than AM46");
-            assert_eq!(
-                restart + am33_ms(engine.pacemaker().armed_anchor_delay()),
-                am46_u64(&row["anchorMs"]),
-                "restart c = {c}: anchor"
-            );
+            // The snapshot of a member that committed one block: a lock on
+            // a real block and the view after it.
+            let (locked_qc, committed_qc, view, sks, vs) = {
+                let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let (mut donor, sks, vs, mut rx) =
+                    am46_engine_n(7, (g, base, max), interval, Some(parent), clock);
+                am33_decide_view(&mut donor, &sks, &vs, &mut rx);
+                (
+                    donor.locked_qc().clone(),
+                    donor.last_committed_qc().clone(),
+                    donor.current_view(),
+                    sks,
+                    vs,
+                )
+            };
+            assert_ne!(locked_qc.block_hash, B256::ZERO, "a non-genesis highQC");
+            for (c, from_journal) in [
+                (0u32, false),
+                (1, false),
+                (4, false),
+                (9, false),
+                (1, true),
+                (4, true),
+                (9, true),
+            ] {
+                let label = format!(
+                    "{} {} c={c} journal={from_journal}",
+                    row["shape"], row["entry"]
+                );
+                let (output_tx, _rx) = mpsc::channel(64);
+                let mut engine = ConsensusEngine::with_recovered_state(
+                    0,
+                    sks[0].clone(),
+                    EpochManager::new(vs.clone()),
+                    base,
+                    max,
+                    output_tx,
+                    view,
+                    locked_qc.clone(),
+                    committed_qc.clone(),
+                    if from_journal { 0 } else { c },
+                    0,
+                );
+                enable_test_h2(&mut engine);
+                engine.set_vote_rules(crate::VoteRules::PROFILE1);
+                let asked: Arc<std::sync::Mutex<Vec<B256>>> = Default::default();
+                let a = asked.clone();
+                let held = locked_qc.block_hash;
+                engine.set_view_timer_anchor(
+                    super::super::view_timer_anchor::ViewTimerAnchor::new(
+                        g,
+                        interval,
+                        Arc::new(move |hash: &B256| {
+                            a.lock().expect("asked").push(*hash);
+                            (*hash == held).then_some(parent)
+                        }),
+                        Arc::new(move || restart),
+                    ),
+                );
+                let used =
+                    engine.restore_timeout_count(Some(view - 1), from_journal.then_some((view, c)));
+                assert_eq!(used, from_journal, "{label}: journal");
+                assert_eq!(engine.current_view(), view, "{label}: view");
+                assert_eq!(engine.consecutive_timeouts(), c, "{label}: c kept");
+                if interval > 0 {
+                    assert_eq!(
+                        asked.lock().expect("asked").last(),
+                        Some(&held),
+                        "{label}: the highQC block's header is read"
+                    );
+                }
+                let pm = engine.pacemaker();
+                assert_eq!(
+                    am46_deadline(&engine, restart),
+                    am46_u64(&row["deadlineMs"]),
+                    "{label}"
+                );
+                assert_eq!(
+                    am33_ms(pm.armed_margin()),
+                    am46_u64(&row["marginMs"]),
+                    "{label}: m(0)"
+                );
+                assert_eq!(
+                    restart + am33_ms(pm.armed_anchor_delay()),
+                    am46_u64(&row["anchorMs"]),
+                    "{label}: anchor"
+                );
+                assert_eq!(am33_ms(pm.armed_timeout()), base, "{label}: base_eff");
+            }
         }
     }
 
@@ -9258,25 +9311,30 @@ mod tests {
                 am46_u64(&row["anchoredWouldBeMs"]),
                 "{arm}"
             );
-            // Nor AM46a's anchored deadline for the same entry.
+            // `anchoredWouldBeMs` is AM46a's anchored deadline for the same
+            // entry, as this build computes it on the vector's constants
+            // (n = 4; the f+1 row's engine has seven members).
             let k = &v["constants"];
             let base = am46_u64(&k["baseTimeoutMs"]);
-            let timeout = am33_ms(
-                engine
-                    .pacemaker()
-                    .timeout_duration(row["c"].as_u64().unwrap_or(0) as u32),
+            let mut constants_pm = Pacemaker::with_committee_size(
+                base,
+                am46_u64(&k["maxTimeoutMs"]),
+                am46_u64(&k["n"]) as usize,
             );
+            constants_pm.set_base_pinned(true);
+            let timeout =
+                am33_ms(constants_pm.timeout_duration(row["c"].as_u64().unwrap_or(0) as u32));
             let anchor = n42_chainspec::profile1::profile1_view_timer_anchor_ms(
                 am46_u64(&k["genesisTime"]),
                 interval,
                 parent,
                 now,
             );
-            assert_ne!(
-                am46_deadline(&engine, now),
+            assert_eq!(
                 n42_chainspec::profile1::profile1_view_timer_deadline_ms(
                     now, anchor, timeout, interval, base
                 ),
+                am46_u64(&row["anchoredWouldBeMs"]),
                 "{arm}: AM46a anchored"
             );
             assert_eq!(
@@ -9352,7 +9410,7 @@ mod tests {
                 // Item 2: never earlier than the unanchored timer, never
                 // later than AM46.
                 && got >= entry + am46_u64(&row["timeoutMs"])
-                && got <= am46_u64(&row["am46DeadlineMs"]);
+                && got <= am46_u64(&row["anchorMs"]) + am46_u64(&row["timeoutMs"]);
             println!(
                 "{} am46a {label}: deadline {got} ({term}), vector {} ({})",
                 if pass { "PASS" } else { "FAIL" },
@@ -9371,8 +9429,8 @@ mod tests {
 
     /// AM46a `am46a.restart` (15): the restart arm at `restartMs` is
     /// `max(now + base_eff, anchor + m(0))` whatever the count `c`, which is
-    /// kept. (`am46_vector_restart_rows` drives the arm through the
-    /// constructor and the journal restore.)
+    /// kept. (`am46a_vector_restart_rows_through_recovery` drives the same
+    /// rows through the constructor and the journal restore.)
     #[test]
     fn am46a_vector_restart_rows() {
         let v = am46_vector();
@@ -9417,7 +9475,7 @@ mod tests {
                 );
                 assert_eq!(am33_ms(pm.armed_timeout()), base, "{label}: base_eff");
                 assert!(
-                    am46_deadline(&engine, restart) <= am46_u64(&row["am46DeadlineMs"]),
+                    am46_deadline(&engine, restart) <= am46_u64(&row["anchorMs"]) + base,
                     "{label}: not later than AM46"
                 );
             }

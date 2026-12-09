@@ -13,12 +13,20 @@
 //!   record is monotonic: an unsigned gap below the top is refused, never
 //!   filled).
 //!
-//! A persistent record that is missing or corrupt (bad checksum, wrong length,
-//! wrong key) while the key is present is the "restored key" case: the record
-//! never starts empty. The floor is set once, either explicitly
+//! A persistent record that is missing while the key is present is the
+//! "restored key" case ([`Floor::Pending`]): the record never starts empty.
+//! The floor is set once, either explicitly
 //! ([`SignedHeightRecord::set_restore_floor`]) or, failing that, to the height
 //! of the first verified block offered for signing (that block is refused, and
 //! only later heights are signed).
+//!
+//! A record that is present but corrupt (bad checksum, wrong length, wrong
+//! key) is moved aside as `*.corrupt-<unix_ms>` and means the key certainly
+//! signed before ([`Floor::Required`]): the first verified block does NOT
+//! set the floor. Nothing is signed until the floor is set explicitly, and
+//! it is then never below the highest height salvaged from the damaged file.
+//! The same holds on a later open while a `*.corrupt-*` copy exists and no
+//! record does.
 //!
 //! A record file that is present but cannot be read (any read error other than
 //! "not found": a locked device, `EACCES`, `EIO`) is NOT the restored-key case.
@@ -263,8 +271,11 @@ impl SignedHeightRecord {
 
     /// Opens (or prepares) the persistent record of `key` under `dir`.
     ///
-    /// A missing or corrupt record yields [`Floor::Pending`]; a corrupt file is
-    /// moved aside (`*.corrupt-<unix_ms>`) for inspection. A record that is
+    /// A missing record yields [`Floor::Pending`] (the first verified block
+    /// may set the floor). A corrupt record yields [`Floor::Required`] (only
+    /// an explicit floor, at least the salvaged height) and is moved aside
+    /// (`*.corrupt-<unix_ms>`); so does a missing record next to such a
+    /// copy. A record that is
     /// present but cannot be read fails the open with
     /// [`RecordError::Unreadable`] and is left untouched. A record that is
     /// already open, in this process (by record id) or in another one (lock

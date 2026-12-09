@@ -1497,6 +1497,44 @@ async fn a_null_or_ignored_block_hash_does_not_hide_a_range() {
     );
 }
 
+/// #155 fourth review, T1: an installed filter with a null `blockHash` is
+/// polled from its cursor, not at the head alone. Two blocks commit between
+/// two polls; both are answered. (A poll that took the `blockHash` key for a
+/// named block would leave `fromBlock` unset and read the head block only.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_null_block_hash_filter_polls_every_block_committed_since_the_last_poll() {
+    let d1 = D1::new();
+    let (url, _server) = d1.server().await;
+    let block = |number: u64| json!({"blockNumber": quantity(number), "blockHash": h(number)});
+    let filter = result(&url, "eth_newFilter", json!([{"blockHash": null}])).await;
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        json!([block(10)])
+    );
+    // Reth's head runs ahead (B = 13); blocks 11 and 12 commit.
+    d1.el_head(13);
+    d1.commit(11);
+    d1.commit(12);
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        json!([block(11), block(12)]),
+        "both blocks committed since the last poll"
+    );
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        json!([])
+    );
+    // Three more, with block 13 still above the committed head at the end.
+    d1.el_head(16);
+    for number in 13..=15 {
+        d1.commit(number);
+    }
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        json!([block(13), block(14), block(15)])
+    );
+}
+
 /// Reviews N1 and N3: the layer's own refusals, with no CP1 gate under it:
 /// on a genesis-synced validator and in the start-up window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
