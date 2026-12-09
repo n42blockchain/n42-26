@@ -986,7 +986,8 @@ pub struct NetworkHandle {
 
 /// AM42 transport settings the node layer keeps current: the rate-limit
 /// window (`base_eff / 2` of the live timer, 0 until set) and the members'
-/// keys the sender's signature is checked against (unset: not serving).
+/// keys the sender's signature is checked against. Until both are set a
+/// member answers 2 ("not accepted now") and any other node gives no reply.
 #[derive(Clone, Debug, Default)]
 pub struct ConsensusMsgShared {
     window_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -1561,6 +1562,10 @@ pub struct NetworkService {
     view_cert_penalties: HashMap<PeerId, u64>,
     /// AM42 transport: served on the swarms that serve view reports.
     consensus_msg_serving: bool,
+    /// This node holds a validator key and will run the consensus loop
+    /// ([`NetworkService::set_consensus_msg_member`]): until its node layer
+    /// sets the window and the keys it answers 2, not silence.
+    consensus_msg_member: bool,
     consensus_msg_config: ConsensusMsgShared,
     consensus_msg_receiver: crate::consensus_msg::ConsensusMsgReceiver,
     consensus_msg_sender: crate::consensus_msg::ConsensusMsgSender,
@@ -2150,6 +2155,7 @@ impl NetworkService {
             pending_view_cert_requests: HashMap::new(),
             view_cert_penalties: HashMap::new(),
             consensus_msg_serving: h2_v4_participant && profile1_max_block_bytes.is_some(),
+            consensus_msg_member: false,
             consensus_msg_config,
             consensus_msg_receiver: crate::consensus_msg::ConsensusMsgReceiver::with_peer_limit(
                 consensus_msg_backstop_peers(),
@@ -5349,26 +5355,49 @@ impl NetworkService {
                     },
                 ..
             } => {
-                let (Some(identity), true) = (self.h2_v4_identity, self.consensus_msg_serving)
-                else {
-                    // No reply: the channel drops and the stream closes.
-                    return;
-                };
-                let (Some(window), Some(keys)) = (
-                    self.consensus_msg_config.window(),
-                    self.consensus_msg_config.keys(),
-                ) else {
-                    // No keys: a follower (the node layer never sets them)
-                    // or an engine not started yet. Not served, as a peer
-                    // without the protocol: no reply, the channel drops and
-                    // the sender never counts this node as supporting it.
-                    metrics::counter!(
-                        "n42_consensus_msg_requests_total",
-                        "result" => "unsupported",
-                        "stage" => "not_ready"
-                    )
-                    .increment(1);
-                    return;
+                let settings = self
+                    .consensus_msg_config
+                    .window()
+                    .zip(self.consensus_msg_config.keys());
+                let state = crate::consensus_msg::serving_state(
+                    self.h2_v4_identity.is_some() && self.consensus_msg_serving,
+                    self.consensus_msg_member,
+                    settings.is_some(),
+                );
+                let (identity, window, keys) = match (state, self.h2_v4_identity, settings) {
+                    (
+                        crate::consensus_msg::Serving::Ready,
+                        Some(identity),
+                        Some((window, keys)),
+                    ) => (identity, window, keys),
+                    (crate::consensus_msg::Serving::NotReady, ..) => {
+                        // A member whose consensus loop has not set the
+                        // window and the keys yet: "not accepted now" (2),
+                        // before any decode or signature check and without
+                        // a rate-limit entry. The sender keeps the peer and
+                        // tries again with its next Timeout.
+                        self.answer_consensus_msg(
+                            peer,
+                            channel,
+                            crate::consensus_msg::RESULT_RATE_LIMITED,
+                            "not_ready",
+                        );
+                        return;
+                    }
+                    _ => {
+                        // Not a node that takes these (no Profile-1
+                        // participant service, or a follower, whose node
+                        // layer never sets the keys): no reply, the channel
+                        // drops, and the sender never counts this node as
+                        // supporting the protocol.
+                        metrics::counter!(
+                            "n42_consensus_msg_requests_total",
+                            "result" => "unsupported",
+                            "stage" => "not_served"
+                        )
+                        .increment(1);
+                        return;
+                    }
                 };
                 let ctx = ReceiveContext { identity, window };
                 match self.consensus_msg_receiver.receive(
@@ -5508,6 +5537,15 @@ impl NetworkService {
         self.consensus_msg_config
             .window()
             .map_or(Duration::from_secs(48), |window| window * 8)
+    }
+
+    /// AM42: whether this node is a member that will run the consensus loop
+    /// (it holds a validator key; not a follower or observer). Such a node
+    /// answers 2 ("not accepted now") to `/rpc/consensus_msg/1` until its
+    /// node layer has set the window and the keys; any other node gives no
+    /// reply. Call before running the service.
+    pub fn set_consensus_msg_member(&mut self, member: bool) {
+        self.consensus_msg_member = member;
     }
 
     /// AM42: sizes the receiver's backstop after the swarm's
@@ -9051,6 +9089,180 @@ mod view_report_tests {
             for task in tasks {
                 task.abort();
             }
+        }
+    }
+
+    /// AM42, ruled 2026-12-09 (n42-52): result 2 is "not accepted now; the
+    /// sender backs off and may retry", and a receiver that is not ready
+    /// gives it. A member whose node layer has not set the window and the
+    /// keys answers 2 to anything, garbage included (nothing is decoded),
+    /// and spends none of the peer's rate budget: once ready, the Timeout it
+    /// refused is taken. A node that is not a member stays silent.
+    #[tokio::test]
+    async fn a_member_not_ready_answers_two_before_any_decode() {
+        use crate::consensus_msg::{
+            ConsensusMsgRequest, PER_PEER_KEYS, RESULT_INVALID, RESULT_RATE_LIMITED, RESULT_TAKEN,
+        };
+        use libp2p::request_response::{Event, Message};
+
+        let v13: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/am42/consensus_msg.json")).unwrap();
+        let hex_of = |v: &serde_json::Value| {
+            hex::decode(v.as_str().unwrap().trim_start_matches("0x")).unwrap()
+        };
+        let identity = H2V4ChainIdentity {
+            chain_id: v13["chainId"].as_u64().unwrap(),
+            genesis_hash: B256::from_slice(&hex_of(&v13["genesisHash"])),
+        };
+        let timeout_bytes = hex_of(&v13["messages"]["timeout"]["envelope"]);
+        let sender_key: [u8; 48] = hex_of(&v13["sender"]["blsPublicKey"]).try_into().unwrap();
+        let keys: Vec<n42_primitives::BlsPublicKey> = (0..4u8)
+            .map(|i| {
+                if i == 1 {
+                    n42_primitives::BlsPublicKey::from_bytes(&sender_key).unwrap()
+                } else {
+                    n42_primitives::BlsSecretKey::key_gen(&[0x40 + i; 32])
+                        .unwrap()
+                        .public_key()
+                }
+            })
+            .collect();
+
+        // One request from a bare client swarm; the result byte, or `None`
+        // when the server gives no reply.
+        async fn ask(
+            client: &mut Swarm<crate::transport::N42Behaviour>,
+            server: PeerId,
+            bytes: Vec<u8>,
+        ) -> Option<u8> {
+            let id = client
+                .behaviour_mut()
+                .consensus_msg
+                .send_request(&server, ConsensusMsgRequest(bytes));
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match client.select_next_some().await {
+                        SwarmEvent::Behaviour(N42BehaviourEvent::ConsensusMsg(
+                            Event::Message {
+                                message:
+                                    Message::Response {
+                                        request_id,
+                                        response,
+                                    },
+                                ..
+                            },
+                        )) if request_id == id => break Some(response),
+                        SwarmEvent::Behaviour(N42BehaviourEvent::ConsensusMsg(
+                            Event::OutboundFailure { request_id, .. },
+                        )) if request_id == id => break None,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("an answer or a failure")
+        }
+
+        for member in [true, false] {
+            let (mut server, server_handle, mut server_rx, _data, server_peer) =
+                chain94_participant(identity, 2);
+            assert!(server.consensus_msg_serving);
+            server.set_consensus_msg_member(member);
+            server
+                .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+                .unwrap();
+            let addr = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let SwarmEvent::NewListenAddr { address, .. } =
+                        server.swarm.select_next_some().await
+                    {
+                        break address.with(libp2p::multiaddr::Protocol::P2p(server_peer));
+                    }
+                }
+            })
+            .await
+            .expect("listener ready");
+            let server_task = tokio::spawn(server.run());
+            let (client, _c_handle, _c_rx, _c_data, _) = chain94_participant(identity, 1);
+            let mut client = client.swarm;
+            client.dial(addr).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let SwarmEvent::ConnectionEstablished { peer_id, .. } =
+                        client.select_next_some().await
+                        && peer_id == server_peer
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("connected");
+
+            if !member {
+                // A follower's (or observer's) node layer never sets the
+                // keys: no reply, as a peer without the protocol.
+                assert_eq!(
+                    ask(&mut client, server_peer, timeout_bytes.clone()).await,
+                    None
+                );
+                server_task.abort();
+                continue;
+            }
+
+            // Not ready: 2 for garbage (a ready receiver answers 1 to it),
+            // more often than a ready receiver's whole per-peer budget, and
+            // 2 for a valid Timeout. Nothing is handed up.
+            for round in 0..PER_PEER_KEYS + 4 {
+                let garbage = vec![0xFF; 64 + round];
+                assert_eq!(
+                    ask(&mut client, server_peer, garbage).await,
+                    Some(RESULT_RATE_LIMITED),
+                    "round {round}"
+                );
+            }
+            assert_eq!(
+                ask(&mut client, server_peer, vec![0xAB; 8]).await,
+                Some(RESULT_RATE_LIMITED)
+            );
+            assert_eq!(
+                ask(&mut client, server_peer, timeout_bytes.clone()).await,
+                Some(RESULT_RATE_LIMITED)
+            );
+            assert!(server_rx.try_recv().is_err(), "nothing handed up");
+
+            // Ready (the node layer's first sync): the ruled order, on an
+            // untouched budget. Garbage is decoded and invalid; the Timeout
+            // refused above is taken (a spent `(kind, view)` entry would
+            // answer 2) and handed up.
+            server_handle.set_consensus_msg_base_eff(Duration::from_secs(12));
+            server_handle.set_consensus_msg_keys(keys.clone());
+            assert_eq!(
+                ask(&mut client, server_peer, vec![0xAB; 8]).await,
+                Some(RESULT_INVALID)
+            );
+            assert_eq!(
+                ask(&mut client, server_peer, timeout_bytes.clone()).await,
+                Some(RESULT_TAKEN)
+            );
+            let handed_up = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(NetworkEvent::ConsensusMsgTimeout { verified_key, .. }) =
+                        server_rx.recv().await
+                    {
+                        break verified_key;
+                    }
+                }
+            })
+            .await
+            .expect("handed up");
+            assert_eq!(handed_up, sender_key);
+            // The same Timeout again within the window: the rate limit's 2.
+            assert_eq!(
+                ask(&mut client, server_peer, timeout_bytes.clone()).await,
+                Some(RESULT_RATE_LIMITED)
+            );
+            server_task.abort();
         }
     }
 

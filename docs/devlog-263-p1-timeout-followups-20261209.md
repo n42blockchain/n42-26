@@ -12,7 +12,16 @@ first signing (timer expiry, f+1 join, AM42 announce). When that first signing f
 The repeat path journals, signs and broadcasts, but did not count the message. The member then needed 2f + 1
 Timeouts from others, or a peer's TC or NewView, although its own signed Timeout was on the wire. If it was the
 next leader it could not form the TC from exactly 2f + 1 Timeouts that included its own.
-Found in the second #153 review (finding L3); pre-existing, and reachable only after a local disk fault.
+Found in the second #153 review (finding L3); pre-existing, and reachable after any failure of the first signing:
+the journal write, or a broadcast the output channel could not take (the watermark is written, nothing is counted,
+the phase is `TimedOut`). The fix covers both.
+
+**Scope.** The repeat branch is not gated on Profile 1: the fix applies on every signing line (native H2 and the
+gov5 profile too), where `give_up_view` already counts the own Timeout. The title and the index line say
+"Profile 1" because the item came from the Profile 1 list; the new tests of this PR run Profile 1 engines.
+(Corrected after the independent review of da3d0d16,
+`/data/n42-build/audit-notes/n42-26-pr154-review-da3d0d16.md`, findings L2 and N1; devlog-266 adds a test on a
+non-Profile-1 engine.)
 
 **Fix** (`crates/n42-consensus/src/protocol/timeout.rs`, repeat path of `on_timeout`). After the repeat signs, the
 engine checks whether the current view's collector already holds its own index (`TimeoutCollector::holds`). If not,
@@ -49,7 +58,8 @@ All in `crates/n42-consensus/src/protocol/state_machine.rs`.
   consecutive Decides check that the lookup is asked for the block the highQC certifies and that the armed delay
   is the one for that block's time. Before, every engine test used one time for all hashes.
 
-The two timing tests sleep 150 ms each (three sleeps in the failing-journal tests, two in the repeat test). The
+The timing tests sleep 150 ms at a time: one sleep in each of the two failing-journal join tests (the expiry test
+has none) and two in the repeat test, 600 ms in all (count corrected after the same review, N2). The
 workspace's tokio has no `test-util`, so the clock cannot be paused; the margins (75 ms of 150 ms) tolerate a
 loaded machine.
 
@@ -74,4 +84,5 @@ nothing was changed here.
 
 - Done: items 11 and 12, #150 nits 4 and 5, the devlog-259 sentence.
 - Open: item 7 (needs a ruling on the AM42 result byte); the other items of the next-pin list are handled elsewhere.
+  Ruled on 2026-12-09 and implemented in devlog-266, which also closes the review's L1, N3 and N5.
 - Verification: see the PR for the local CI counts.
