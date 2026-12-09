@@ -492,9 +492,11 @@ impl ConsensusService {
                 self.view_cert_on_start_view();
             }
             Err(e) => {
-                // The engine refuses a jump only when its output channel is
-                // full or closed, untouched: keep the anchor for a bounded
-                // retry from the loop instead of starting without it.
+                // The engine refuses a jump, untouched, when its output
+                // channel is full or closed or when the entry record cannot
+                // be journalled (AM48 F8): keep the anchor for a bounded
+                // retry from the loop; after CP1_ANCHOR_MAX_ATTEMPTS the
+                // node starts without it.
                 self.cp1_anchor_attempts = self.cp1_anchor_attempts.saturating_add(1);
                 if self.cp1_anchor_attempts < CP1_ANCHOR_MAX_ATTEMPTS {
                     warn!(target: "n42::cl::orchestrator", qc_view = qc.view, error = %e,

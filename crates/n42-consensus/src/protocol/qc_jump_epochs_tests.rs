@@ -501,15 +501,20 @@ fn the_message_qc_jump_journals_its_entry_before_the_first_vote() {
 }
 
 /// Write order on the adoption path (`adopt_verified_qc`: range catch-up's
-/// fetched QC and the CP1 anchor seeding): nothing at the jump, the entry
-/// before the first Timeout in the new view.
+/// fetched QC and the CP1 anchor seeding): the entry at the jump (AM48 F8,
+/// before the lock and the view move), nothing signed, and no second entry
+/// write before the first Timeout in the new view.
 #[test]
 fn an_adopted_far_qc_journals_its_entry_before_the_first_timeout() {
     let (mut engine, sks, vs, _rx) = engine_at_view_8(1, CHANNEL);
     let journal = journalled(&mut engine);
     let qc = commit_qc(QC_VIEW, B256::repeat_byte(0x7A), &sks, &vs);
     assert_eq!(engine.adopt_verified_qc(&qc).unwrap(), QcAdoption::Jumped);
-    assert!(journal.calls().is_empty(), "the jump signs nothing");
+    assert_eq!(
+        journal.calls(),
+        [format!("entry:qc:{QC_VIEW}")],
+        "the jump journals its entry and signs nothing"
+    );
     engine.on_timeout().unwrap();
     assert_eq!(
         journal.calls(),
@@ -521,8 +526,9 @@ fn an_adopted_far_qc_journals_its_entry_before_the_first_timeout() {
 }
 
 /// Write order on the TC advance: a TC for view 8 enters view 9; the TC is
-/// durable before NewView(9) (when this node leads 9) and before the
-/// first Timeout in 9.
+/// durable at the entry (AM48 F8, every member, not only 9's leader), so
+/// before NewView(9) (when this node leads 9) and before the first Timeout
+/// in 9.
 #[test]
 fn a_tc_advance_journals_the_tc_before_any_signature_in_the_new_view() {
     for index in 0..4u32 {
@@ -542,12 +548,7 @@ fn a_tc_advance_journals_the_tc_before_any_signature_in_the_new_view() {
                 .unwrap();
         }
         assert_eq!(engine.current_view(), START_VIEW + 1, "validator {index}");
-        let new_view_sent = drain(&mut rx).iter().any(|output| {
-            matches!(
-                output,
-                EngineOutput::BroadcastMessage(ConsensusMessage::NewView(_))
-            )
-        });
+        drain(&mut rx);
         // The f+1 join may have signed Timeout(8) on the way (AM33(b));
         // what follows it belongs to view 9.
         let in_view_9 = || {
@@ -559,19 +560,11 @@ fn a_tc_advance_journals_the_tc_before_any_signature_in_the_new_view() {
             calls[start..].to_vec()
         };
         let entry = format!("entry:tc:{START_VIEW}");
-        if new_view_sent {
-            assert_eq!(
-                in_view_9(),
-                std::slice::from_ref(&entry),
-                "validator {index}"
-            );
-        } else {
-            assert!(
-                in_view_9().is_empty(),
-                "validator {index}: {:?}",
-                in_view_9()
-            );
-        }
+        assert_eq!(
+            in_view_9(),
+            std::slice::from_ref(&entry),
+            "validator {index}"
+        );
         engine.on_timeout().unwrap();
         assert_eq!(
             in_view_9(),

@@ -399,6 +399,10 @@ impl Cluster {
     }
 }
 
+/// Offset of `cert_kind` in a view_entry.bin slot: magic (4), version (1),
+/// seq (8), len (4).
+const ENTRY_KIND_OFFSET: usize = 17;
+
 #[test]
 fn normal_running_never_reads_as_unbacked() {
     let mut cluster = Cluster::new(None);
@@ -424,10 +428,26 @@ fn normal_running_never_reads_as_unbacked() {
     assert!(join_view >= lagging + 2);
     cluster.isolated = None;
     cluster.time_out(&[0, 1, 2]);
+    // The JC is journalled when node 3 joins; the same delivery may then
+    // complete the TC that the buffered Timeouts form, whose entry is
+    // journalled at once (AM48 F8), so the JC is checked among the writes,
+    // not only in the record left between deliveries.
+    let written: Vec<u8> = cluster.nodes[3]
+        .io
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            JournalOp::Write {
+                file: JournalFile::ViewEntry,
+                bytes,
+                ..
+            } if bytes.len() > ENTRY_KIND_OFFSET => Some(bytes[ENTRY_KIND_OFFSET]),
+            _ => None,
+        })
+        .collect();
     assert!(
-        cluster.nodes[3].kinds.contains(&4),
-        "node 3 entered {join_view} by a JC: {:?}",
-        cluster.nodes[3].kinds
+        written.contains(&4),
+        "node 3 entered {join_view} by a JC: {written:?}"
     );
     assert!(cluster.view(3) > join_view);
     let target = cluster.view(0) + 3;

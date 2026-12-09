@@ -325,8 +325,8 @@ async fn v14_1_voting_node_does_not_collect_and_non_h2_node_does_not_serve() {
 /// v1.4 entry record: a member whose journal is unbacked (it signed in
 /// view 12 but holds no durable certificate entering 12: a first upgrade)
 /// keeps its vote log but sends no view report, so it is not counted
-/// towards 2f+1. Once it enters a view by a certificate with enter >= S and
-/// signs there (the entry record is written first), it answers again.
+/// towards 2f+1. Once it enters a view by a certificate with enter >= S
+/// (journalled at the entry, AM48 F8), it answers again.
 #[tokio::test]
 async fn v14_1_unbacked_member_withholds_its_report_until_an_entry_backs_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -388,25 +388,19 @@ async fn v14_1_unbacked_member_withholds_its_report_until_an_entry_backs_it() {
         "two members are not 2f+1"
     );
 
-    // A verified QC for 13 moves it to 14; its Timeout there writes the
-    // entry (enter 14 >= S) first, and it answers again.
+    // A verified QC for 13 moves it to 14, and the entry (enter 14 >= S) is
+    // journalled at the entry itself, before the lock or the view moves
+    // (AM48 F8): the member is backed again without signing anything.
     unbacked
         .orch
         .engine
         .adopt_view_report_qc(&vote_qc(13))
         .unwrap();
     assert_eq!(unbacked.orch.engine.current_view(), 14);
-    assert!(!unbacked.orch.engine.view_reports_backed(), "no entry yet");
-    // It now HOLDS a verified certificate entering 14 >= S, but this node
-    // takes the stricter form of the silence rule: it answers only once such
-    // a certificate is journalled.
-    assert_eq!(
-        answer(&mut unbacked, requester.peer, nonce).await,
-        None,
-        "held but not journalled: still silent"
+    assert!(
+        unbacked.orch.engine.view_reports_backed(),
+        "the entry is journalled at the entry"
     );
-    unbacked.orch.engine.on_timeout().unwrap();
-    assert!(unbacked.orch.engine.view_reports_backed());
     assert_eq!(
         crate::view_entry::load_view_entry(&member_path)
             .certificate()

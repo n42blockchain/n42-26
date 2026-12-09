@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use super::bounded_fifo::BoundedFifoMap;
 use super::pacemaker::Pacemaker;
+use super::qc_adopt::QcDomain;
 use super::quorum::{ConsensusSigningProfile, TimeoutCollector, VoteCollector};
 #[cfg(test)]
 use super::quorum::{commit_signing_message, signing_message, timeout_signing_message};
@@ -1218,7 +1219,9 @@ impl ConsensusEngine {
     /// QC is self-authenticating and may be above the lock: a late
     /// Timeout's high QC, a late PrepareQC, and a late Proposal's justify
     /// and piggybacked PrepareQC. A late Decide and a late NewView adopt
-    /// theirs in `process_decide` and `process_new_view`.
+    /// theirs in `process_decide` and `process_new_view`. The carrier is
+    /// below the view, so AM48 1.2 takes a QC up to the view in place and
+    /// enters `qc.view + 1` above it.
     pub(super) fn adopt_late_qcs(&mut self, msg: &ConsensusMessage) {
         match msg {
             ConsensusMessage::Timeout(timeout) => self.adopt_qc_if_higher(&timeout.high_qc, false),
@@ -1240,19 +1243,29 @@ impl ConsensusEngine {
         }
     }
 
-    /// Verifies `qc` and adopts it as the lock when it is above the lock.
-    /// The BLS check runs only for a QC above the lock, so repeated copies
-    /// cost nothing. `prepare_only` limits the check to the prepare domain
-    /// (a PrepareQC); otherwise a prepare or a commit QC is accepted (a
-    /// justify or a high QC).
+    /// AM48 1.2, the one adoption rule for a QC carried by a message this
+    /// node does not otherwise process for its QC (a late, stale or refused
+    /// message, a Timeout whose sender signature fails, a reported QC below
+    /// the view). Verifies `qc` (the BLS check runs only when the QC would
+    /// change something, so repeated copies cost nothing) and then, with V
+    /// the current view:
+    ///
+    /// - `qc.view <= V`: raises the lock in place when the QC is above it.
+    ///   None of these carriers is a verified message for a view above V,
+    ///   so a QC of V never moves the node here (n42-52's carrier rule:
+    ///   nothing that moves the view is taken from a carrier that is itself
+    ///   rejected);
+    /// - `qc.view > V`: enters `qc.view + 1` ([`Self::jump_to_verified_qc`]).
+    ///
+    /// A lock is never taken above the view. An entry whose journal write
+    /// fails changes nothing (F8); adoption is liveness only, so errors are
+    /// logged, not returned. `prepare_only` limits the check to the prepare
+    /// domain (a PrepareQC); otherwise either domain is accepted (a justify
+    /// or a high QC).
     pub(super) fn adopt_qc_if_higher(&mut self, qc: &QuorumCertificate, prepare_only: bool) {
-        // A QC above the current view is not adopted as the lock: a lock
-        // above the view could not be snapshotted (see `process_timeout`);
-        // such a QC moves the view through the QC jump path instead.
-        if qc.view == 0
-            || qc.view <= self.round_state.locked_qc().view
-            || qc.view > self.round_state.current_view()
-        {
+        let view = self.round_state.current_view();
+        let enters = qc.view > view;
+        if qc.view == 0 || (!enters && qc.view <= self.round_state.locked_qc().view) {
             return;
         }
         let verified = if prepare_only {
@@ -1262,20 +1275,28 @@ impl ConsensusEngine {
         } else {
             self.verify_qc_any_domain_or_known(qc)
         };
-        match verified {
-            Ok(()) => {
-                tracing::debug!(target: "n42::cl::engine",
-                    qc_view = qc.view,
-                    locked_view = self.round_state.locked_qc().view,
-                    "adopting a verified QC above the lock from a message not otherwise processed (AM38)"
-                );
-                self.note_verified_qc(qc);
-                self.round_state.update_locked_qc(qc);
-            }
-            Err(error) => {
-                tracing::debug!(target: "n42::cl::engine", qc_view = qc.view, %error, "ignoring a QC that does not verify");
-            }
+        if let Err(error) = verified {
+            tracing::debug!(target: "n42::cl::engine", qc_view = qc.view, %error, "ignoring a QC that does not verify");
+            return;
         }
+        self.note_verified_qc(qc);
+        if enters {
+            if let Err(error) = self.jump_to_verified_qc(qc, view, QcDomain::Unknown) {
+                tracing::debug!(target: "n42::cl::engine",
+                    view,
+                    qc_view = qc.view,
+                    %error,
+                    "AM48 1.2: the entry on a verified QC did not happen; nothing adopted"
+                );
+            }
+            return;
+        }
+        tracing::debug!(target: "n42::cl::engine",
+            qc_view = qc.view,
+            locked_view = self.round_state.locked_qc().view,
+            "adopting a verified QC above the lock in place (AM38 item 1, AM48 1.2)"
+        );
+        self.round_state.update_locked_qc(qc);
     }
 
     /// AM35: the highest lock already made durable by `record_lock` (after
@@ -1645,10 +1666,12 @@ impl ConsensusEngine {
         {
             return true;
         }
-        self.future_msg_buffer.iter().any(|(buffered_view, message)| {
-            *buffered_view == view
-                && matches!(message, ConsensusMessage::Timeout(t) if t.sender == sender)
-        })
+        self.future_msg_buffer
+            .iter()
+            .any(|(buffered_view, message)| {
+                *buffered_view == view
+                    && matches!(message, ConsensusMessage::Timeout(t) if t.sender == sender)
+            })
     }
 
     /// Processes an exact Vote/CommitVote message authenticated by
@@ -1704,7 +1727,7 @@ impl ConsensusEngine {
                     // the S2 rule (the single sender's msg_view never controls
                     // the jump) and lets a lagging next leader reach the timeout
                     // view, request missing blocks, and form the recovery TC.
-                    if self.try_qc_view_jump(&msg, view)? {
+                    if self.try_qc_view_jump(&msg, view, authenticated_proof)? {
                         let new_current = self.round_state.current_view();
                         if view == new_current {
                             return self.dispatch_message(msg, authenticated_proof);
@@ -1713,10 +1736,12 @@ impl ConsensusEngine {
                             && view <= new_current.saturating_add(FUTURE_VIEW_WINDOW)
                             && self.future_msg_buffer.len() < MAX_FUTURE_MESSAGES
                         {
+                            self.refuse_failing_future_proposal(&msg)?;
                             self.future_msg_buffer.push((view, msg));
                         }
                         return Ok(());
                     }
+                    self.refuse_failing_future_proposal(&msg)?;
                     if self.future_msg_buffer.len() >= MAX_FUTURE_MESSAGES {
                         // Evict the oldest (lowest view) entry.
                         if let Some(min_idx) = self
@@ -1740,14 +1765,16 @@ impl ConsensusEngine {
                 }
 
                 // Beyond FUTURE_VIEW_WINDOW: attempt QC-based view jump.
-                if self.try_qc_view_jump(&msg, view)? {
+                if self.try_qc_view_jump(&msg, view, authenticated_proof)? {
                     let new_current = self.round_state.current_view();
                     if view == new_current {
                         return self.dispatch_message(msg, authenticated_proof);
-                    } else if view > new_current
+                    }
+                    if view > new_current
                         && view <= new_current.saturating_add(FUTURE_VIEW_WINDOW)
                         && self.future_msg_buffer.len() < MAX_FUTURE_MESSAGES
                     {
+                        self.refuse_failing_future_proposal(&msg)?;
                         self.future_msg_buffer.push((view, msg));
                     }
                 }
@@ -1854,6 +1881,7 @@ impl ConsensusEngine {
         &mut self,
         msg: &ConsensusMessage,
         msg_view: ViewNumber,
+        proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<bool> {
         let current_view = self.round_state.current_view();
 
@@ -1904,23 +1932,166 @@ impl ConsensusEngine {
             return Ok(false);
         }
         self.note_verified_qc(qc);
-        self.jump_to_verified_qc(qc, msg_view)
+        // AM48 1.2: a QC below the view is taken in place (the carrier's view
+        // is not quorum-authenticated and never moves the node by itself).
+        if qc.view < current_view {
+            self.round_state.update_locked_qc(qc);
+            return Ok(false);
+        }
+        // AM48 1.2 with n42-52's carrier rule: a QC of the current view moves
+        // this node to V + 1 only when the carrier itself holds (the
+        // proposer's or the Timeout sender's signature; a PrepareQC whose QC
+        // is of its own view and block). Otherwise the QC is taken in place
+        // and the message is buffered or dropped as before. A QC above the
+        // view proves a quorum reached it and jumps whatever carried it.
+        if qc.view == current_view && !self.carrier_holds(msg, proof) {
+            tracing::debug!(target: "n42::cl::engine",
+                current_view,
+                msg_view,
+                "AM48 1.2: the carrier of a QC of the current view does not hold; taken in place"
+            );
+            self.round_state.update_locked_qc(qc);
+            return Ok(false);
+        }
+        let domain = match msg {
+            ConsensusMessage::Decide(_) => QcDomain::Commit,
+            _ => QcDomain::Unknown,
+        };
+        self.jump_to_verified_qc(qc, msg_view, domain)
+    }
+
+    /// P2P-OPEN row 2: a future Proposal whose view's validator set is known
+    /// exactly is checked before it is buffered. A wrong proposer or a bad
+    /// signature is refused here, so it never takes a buffer slot (nor
+    /// evicts an honest message) to be refused only on replay. A proposal
+    /// whose set is not known yet is buffered as before and checked on
+    /// replay.
+    fn refuse_failing_future_proposal(&self, msg: &ConsensusMessage) -> ConsensusResult<()> {
+        let ConsensusMessage::Proposal(proposal) = msg else {
+            return Ok(());
+        };
+        let Some(checked) = self.check_proposal_carrier(proposal) else {
+            return Ok(());
+        };
+        if let Err(error) = &checked {
+            tracing::debug!(target: "n42::cl::engine",
+                view = proposal.view,
+                proposer = proposal.proposer,
+                %error,
+                "refusing a future proposal whose proposer or signature fails (not buffered)"
+            );
+        }
+        checked
+    }
+
+    /// The proposer and signature checks of `process_proposal`, for a
+    /// proposal of any view: `None` when the set of its view is not known
+    /// exactly, else the same refusal `process_proposal` would return.
+    fn check_proposal_carrier(
+        &self,
+        proposal: &n42_primitives::consensus::Proposal,
+    ) -> Option<ConsensusResult<()>> {
+        let set = self
+            .epoch_manager
+            .known_validator_set_for_view(proposal.view)?;
+        let expected = self.leader_in_set(proposal.view, set);
+        if proposal.proposer != expected {
+            return Some(Err(ConsensusError::InvalidProposer {
+                view: proposal.view,
+                expected,
+                actual: proposal.proposer,
+            }));
+        }
+        let pk = match set.get_public_key(proposal.proposer) {
+            Ok(pk) => pk,
+            Err(error) => return Some(Err(error)),
+        };
+        if self.signing_profile.is_gov5()
+            && proposal
+                .validator_changes
+                .as_ref()
+                .is_some_and(|changes| !changes.is_empty())
+        {
+            return Some(Err(ConsensusError::H2V4ValidatorChangesUnsupported));
+        }
+        let message = self.signing_profile.proposal_message(
+            proposal.view,
+            proposal.block_hash,
+            &proposal.validator_changes,
+        );
+        if !self
+            .signing_profile
+            .verify_single(pk, &message, &proposal.signature)
+        {
+            return Some(Err(ConsensusError::InvalidSignature {
+                view: proposal.view,
+                validator_index: proposal.proposer,
+            }));
+        }
+        Some(Ok(()))
+    }
+
+    /// AM48 1.2, n42-52's carrier rule: whether a future-view message that
+    /// carries a QC of the current view holds by itself, so that the QC may
+    /// move this node. A Proposal needs the view's leader as proposer and
+    /// its signature; a Timeout its sender's signature under the exactly
+    /// known set of its view; a PrepareQC (no signature of its own) a QC of
+    /// its own view and block. A Decide's QC is commit-domain and decides
+    /// the view. Anything else does not hold.
+    fn carrier_holds(&self, msg: &ConsensusMessage, proof: Option<AuthenticatedVoteProof>) -> bool {
+        match msg {
+            ConsensusMessage::Proposal(proposal) => {
+                matches!(self.check_proposal_carrier(proposal), Some(Ok(())))
+            }
+            ConsensusMessage::Timeout(timeout) => {
+                let Some(set) = self
+                    .epoch_manager
+                    .known_validator_set_for_view(timeout.view)
+                else {
+                    return false;
+                };
+                set.get_public_key(timeout.sender)
+                    .is_ok_and(|pk| self.timeout_signature_holds(pk, timeout, proof))
+            }
+            // Defence in depth (review M7): in the future-view path a
+            // PrepareQC whose QC is of the current view never has its own
+            // view (that view is above V), so this check alone already
+            // keeps it in place; it is kept explicit so that the rule does
+            // not depend on where the caller sits.
+            ConsensusMessage::PrepareQC(pqc) => {
+                pqc.qc.view == pqc.view && pqc.qc.block_hash == pqc.block_hash
+            }
+            ConsensusMessage::Decide(_) => true,
+            ConsensusMessage::NewView(_)
+            | ConsensusMessage::Vote(_)
+            | ConsensusMessage::CommitVote(_) => false,
+        }
     }
 
     /// The QC jump for a `qc` already verified and noted: lock on it and
-    /// move to `qc.view + 1` when that is ahead of the current view.
+    /// move to `qc.view + 1` when that is ahead of the current view (AM48
+    /// 1.2, `T = qc.view + 1`; nothing is signed on entry).
     ///
-    /// The jump is all-or-nothing with respect to the output channel: every
-    /// output it emits (SyncRequired, at most one EpochTransition,
-    /// ViewChanged) is reserved before any state changes. A full or closed
-    /// channel returns an error with the engine untouched (view, lock,
-    /// epoch manager, timers), and a later message carrying the QC retries
-    /// the whole jump. The work does not depend on the jump distance: the
-    /// epoch manager moves to the target epoch arithmetically.
+    /// For `qc.view` equal to the current view V and a QC that is not known
+    /// to be commit-domain, this node first casts its CommitVote(V) when it
+    /// can be released now ([`Self::commit_vote_before_leaving`], a SHOULD
+    /// of AM48 1.2). A commit-domain QC (`domain` = [`QcDomain::Commit`]: a
+    /// Decide, a commit-QC pull, the CP1 anchor) casts none.
+    ///
+    /// The jump is all-or-nothing with respect to the output channel and
+    /// the entry journal: every output it emits (SyncRequired, at most one
+    /// EpochTransition, ViewChanged) is reserved, and the QC is journalled
+    /// as the entry record of `qc.view + 1` (AM48 F8), before any state
+    /// changes. A full or closed channel or a failed journal write returns
+    /// an error with the engine untouched (view, lock, epoch manager,
+    /// timers), and a later message carrying the QC retries the whole
+    /// jump. The work does not depend on the jump distance: the epoch
+    /// manager moves to the target epoch arithmetically.
     pub(super) fn jump_to_verified_qc(
         &mut self,
         qc: &QuorumCertificate,
         msg_view: ViewNumber,
+        domain: QcDomain,
     ) -> ConsensusResult<bool> {
         let current_view = self.round_state.current_view();
 
@@ -1932,9 +2103,15 @@ impl ConsensusEngine {
         if target_view <= current_view {
             return Ok(false);
         }
+        if qc.view == current_view && domain == QcDomain::Unknown {
+            self.commit_vote_before_leaving(qc);
+        }
 
         let sync_permit = self.reserve_output("SyncRequired")?;
         let advance = self.reserve_view_advance(target_view, false)?;
+        // AM48 F8: the entry is durable before the lock or the view moves; a
+        // failed write leaves both where they were.
+        self.journal_view_entry(super::view_entry::EntryCertificate::Qc(qc.clone()))?;
 
         tracing::info!(target: "n42::cl::engine",
             current_view,
@@ -1954,6 +2131,47 @@ impl ConsensusEngine {
         self.finish_view_advance(target_view, advance);
 
         Ok(true)
+    }
+
+    /// AM48 1.2 (SHOULD): before a prepare-domain QC of the current view V
+    /// moves this follower to V + 1, cast its CommitVote(V) when 1.5a allows
+    /// it and it can be released now. This is the PrepareQC(V) path itself
+    /// ([`Self::process_prepare_qc`]): it re-checks the QC in the prepare
+    /// domain (a commit-domain QC fails there and casts nothing), holds the
+    /// vote when the block is not executed (Profile 1) or cannot be made
+    /// durable (AM35), and writes the lock and the vote log before signing.
+    /// A vote it holds is dropped by the view advance, as before AM48.
+    ///
+    /// Not for V's leader: its own CommitVote goes into its commit
+    /// collector, which the advance closes.
+    fn commit_vote_before_leaving(&mut self, qc: &QuorumCertificate) {
+        let view = self.round_state.current_view();
+        if qc.view != view
+            || !self.round_state.may_commit_vote_in(view)
+            || self.is_leader_for_view(view)
+            || !self.is_local_validator_active_for_view(view)
+        {
+            return;
+        }
+        let pqc = match self.held_prepare_qc.take() {
+            Some(held) if held.view == view && held.block_hash == qc.block_hash => held,
+            other => {
+                self.held_prepare_qc = other;
+                PrepareQC {
+                    view,
+                    block_hash: qc.block_hash,
+                    qc: qc.clone(),
+                }
+            }
+        };
+        if let Err(error) = self.process_prepare_qc(pqc) {
+            tracing::debug!(target: "n42::cl::engine",
+                view,
+                block_hash = %qc.block_hash,
+                %error,
+                "AM48 1.2: no CommitVote before leaving the view on its QC"
+            );
+        }
     }
 
     // ── Internal helpers ──
@@ -10430,14 +10648,16 @@ mod tests {
         assert_eq!(engine.locked_qc().view, 4);
     }
 
-    /// N7: a QC above the current view is never adopted as the lock from a
-    /// message that is not otherwise processed (it could not be persisted).
+    /// N7 / AM48 1.2: a QC above the current view is never adopted as the
+    /// lock in place from a message that is not otherwise processed; it
+    /// enters `qc.view + 1`, so the lock stays below the view.
     #[test]
-    fn n7_a_qc_above_the_view_is_not_adopted_by_the_late_path() {
+    fn n7_a_qc_above_the_view_enters_its_successor_on_the_late_path() {
         let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
         let qc9 = build_test_prepare_qc(9, B256::repeat_byte(0x99), &sks, &vs, &[0, 1, 2]);
         engine.adopt_qc_if_higher(&qc9, true);
-        assert_eq!(engine.locked_qc().view, 0);
+        assert_eq!(engine.current_view(), 10);
+        assert_eq!(engine.locked_qc().view, 9);
     }
 
     // ── E7a: no vote after a Timeout ──
@@ -12548,6 +12768,37 @@ mod tests {
         (votes, commit_votes)
     }
 
+    /// AM48 1.2 (step 2): the leader's valid Proposal(2) carrying
+    /// PrepareQC(1) moves this node from view 1 to 2, and before leaving
+    /// view 1 it casts CommitVote(1) on the justify block (no proposal of
+    /// view 1 is held, so the R2 ancestry check does not judge it; the test
+    /// engine has no AM35 store to hold it). Drains the outputs of that
+    /// delivery and checks the only vote among them is exactly that one,
+    /// so the counts that follow are about the view-2 block under test.
+    fn vej_left_view_1_with_commit_vote_on(
+        rx: &mut mpsc::Receiver<EngineOutput>,
+        justify: B256,
+    ) {
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let votes: Vec<_> = outputs
+            .iter()
+            .filter_map(|o| match o {
+                EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) => {
+                    Some((false, v.view, v.block_hash))
+                }
+                EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(v)) => {
+                    Some((true, v.view, v.block_hash))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            votes,
+            vec![(true, 1, justify)],
+            "AM48 1.2: CommitVote(1) on the justify block before leaving view 1, nothing else"
+        );
+    }
+
     fn vej_import(engine: &mut ConsensusEngine, block_hash: B256, parent_hash: B256) {
         engine
             .process_event(ConsensusEvent::BlockImportedWithParent {
@@ -12710,6 +12961,7 @@ mod tests {
                 vej_native_proposal(&sks, &vs, block, justify),
             )))
             .unwrap();
+        vej_left_view_1_with_commit_vote_on(&mut rx, justify);
         vej_import(&mut engine, block, B256::repeat_byte(0x77));
         engine
             .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
@@ -12736,6 +12988,7 @@ mod tests {
                 vej_native_proposal(&sks, &vs, block, justify),
             )))
             .unwrap();
+        vej_left_view_1_with_commit_vote_on(&mut rx, justify);
         engine
             .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
                 n42_primitives::consensus::PrepareQC {
@@ -12768,6 +13021,11 @@ mod tests {
                     vej_native_proposal(&sks, &vs, block, justify),
                 )))
                 .unwrap();
+            if justify == first {
+                // The first copy moved the node from view 1; the second is
+                // a view-2 message and moves nothing.
+                vej_left_view_1_with_commit_vote_on(&mut rx, first);
+            }
         }
         vej_import(&mut engine, block, second);
         assert_eq!(
@@ -12828,6 +13086,7 @@ mod tests {
                 vej_native_proposal(&sks, &vs, block, justify),
             )))
             .unwrap();
+        vej_left_view_1_with_commit_vote_on(&mut rx, justify);
         engine
             .process_event(ConsensusEvent::BlockImported(block))
             .unwrap();
