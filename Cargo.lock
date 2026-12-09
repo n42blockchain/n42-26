@@ -7229,6 +7229,7 @@ dependencies = [
  "blst",
  "hex",
  "jni 0.22.4",
+ "libc",
  "n42-bmt-core",
  "n42-chainspec",
  "n42-execution",

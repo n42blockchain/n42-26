@@ -10,6 +10,11 @@ use jni::sys::{jbyteArray, jint, jlong, jstring};
 
 use crate::VerifierContext;
 
+thread_local! {
+    /// Code of the last `nativeInitWithKey` on this thread (0 = success).
+    static LAST_INIT_ERROR: std::cell::Cell<jint> = const { std::cell::Cell::new(0) };
+}
+
 /// Casts `&[u8]` to `&[i8]` for JNI's `set_byte_array_region`.
 ///
 /// # Safety
@@ -32,7 +37,8 @@ pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeInit<'caller>(
 /// `N42Verifier.nativeInitWithKey(chainId: Long, genesisHash: ByteArray, secretKey: ByteArray, recordDir: String): Long`
 ///
 /// Persistent key plus durable signed-height record; see `n42_verifier_init_with_key`.
-/// Returns 0 on any invalid argument (genesisHash and secretKey must be 32 bytes).
+/// Returns 0 on failure (genesisHash and secretKey must be 32 bytes); the reason is then
+/// available from `nativeLastInitError` on the same thread.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeInitWithKey<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
@@ -48,6 +54,7 @@ pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeInitWithKey<'call
                 Ok(b) if b.len() == 32 => b,
                 _ => {
                     tracing::warn!(target: "n42::ffi::android", "genesisHash must be 32 bytes in nativeInitWithKey");
+                    LAST_INIT_ERROR.set(-1);
                     return Ok(0);
                 }
             };
@@ -55,6 +62,7 @@ pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeInitWithKey<'call
                 Ok(b) if b.len() == 32 => b,
                 _ => {
                     tracing::warn!(target: "n42::ffi::android", "secretKey must be 32 bytes in nativeInitWithKey");
+                    LAST_INIT_ERROR.set(-1);
                     return Ok(0);
                 }
             };
@@ -63,6 +71,7 @@ pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeInitWithKey<'call
                 Err(_) => {
                     tracing::warn!(target: "n42::ffi::android", "recordDir conversion failed in nativeInitWithKey");
                     sk.fill(0);
+                    LAST_INIT_ERROR.set(-1);
                     return Ok(0);
                 }
             };
@@ -70,21 +79,37 @@ pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeInitWithKey<'call
                 Ok(s) => s,
                 Err(_) => {
                     sk.fill(0);
+                    LAST_INIT_ERROR.set(-1);
                     return Ok(0);
                 }
             };
+            let mut code: std::ffi::c_int = 0;
             let ptr = unsafe {
-                crate::n42_verifier_init_with_key(
+                crate::n42_verifier_init_with_key_ex(
                     chain_id as u64,
                     genesis.as_ptr(),
                     sk.as_ptr(),
                     c_dir.as_ptr(),
+                    &mut code,
                 )
             };
             sk.fill(0);
+            LAST_INIT_ERROR.set(code);
             Ok(ptr as jlong)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `N42Verifier.nativeLastInitError(): Int`
+///
+/// The code of the last `nativeInitWithKey` made on the calling thread: 0, or
+/// one of the `n42_verifier_init_with_key_ex` error codes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeLastInitError<'caller>(
+    _env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> jint {
+    LAST_INIT_ERROR.get()
 }
 
 /// `N42Verifier.nativeGenerateSecretKey(): ByteArray?`

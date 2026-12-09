@@ -37,6 +37,7 @@
 //! anything before, so starting it empty is correct, and it cannot outlive the
 //! process.
 
+use crate::file_lock;
 use alloy_primitives::B256;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -108,8 +109,14 @@ pub(crate) struct SignedEntry {
 pub(crate) enum Floor {
     /// Ephemeral fresh key only: no floor.
     Unbounded,
-    /// Restored key whose floor is not set yet: nothing is signed.
+    /// Restored key (no record at all) whose floor is not set yet: nothing is
+    /// signed. The floor is set explicitly or by the first verified block.
     Pending,
+    /// The record was found corrupt, so the key certainly signed before:
+    /// nothing is signed until the floor is set explicitly. `min` is the
+    /// highest height salvaged from the damaged file (0 if none); the floor
+    /// is never set below it.
+    Required { min: u64 },
     /// Every height `<= floor` is refused.
     At(u64),
 }
@@ -151,8 +158,16 @@ pub(crate) enum RecordError {
     NotMonotonic { height: u64, last: u64 },
     #[error("restored key: signed_floor set to {floor}; signing only above it")]
     FloorSetOnRestore { floor: u64 },
+    #[error(
+        "corrupt record: signed_floor must be set explicitly before anything is signed (salvaged minimum {min})"
+    )]
+    FloorRequired { min: u64 },
     #[error("signed_floor can only be set once, for a restored key")]
     FloorAlreadySet,
+    #[error(
+        "record {path} has format version {found}, this library reads version {RECORD_FORMAT_VERSION}; left untouched"
+    )]
+    UnsupportedVersion { path: String, found: u16 },
     #[error("record {0} is already open (in this process or another one)")]
     InUse(String),
     #[error("record {path} is present but cannot be read; left untouched: {source}")]
@@ -166,7 +181,12 @@ impl RecordError {
     pub(crate) fn is_refusal(&self) -> bool {
         !matches!(
             self,
-            Self::Io(_) | Self::InUse(_) | Self::Unreadable { .. } | Self::FloorAlreadySet
+            Self::Io(_)
+                | Self::InUse(_)
+                | Self::Unreadable { .. }
+                | Self::UnsupportedVersion { .. }
+                | Self::FloorRequired { .. }
+                | Self::FloorAlreadySet
         )
     }
 }
@@ -193,7 +213,7 @@ struct LockFile(File);
 
 impl Drop for LockFile {
     fn drop(&mut self) {
-        if let Err(e) = self.0.unlock() {
+        if let Err(e) = file_lock::unlock(&self.0) {
             warn!(error = %e, "could not release the signed-height record lock");
         }
     }
@@ -274,20 +294,53 @@ impl SignedHeightRecord {
             .create(true)
             .truncate(false)
             .open(dir.join(format!("{name}.lock")))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(RecordError::InUse(path.display().to_string()));
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(RecordError::Io(e)),
+        match file_lock::try_lock_exclusive(&lock) {
+            Ok(true) => {}
+            Ok(false) => return Err(RecordError::InUse(path.display().to_string())),
+            Err(e) => return Err(RecordError::Io(e)),
         }
         let lock = LockFile(lock);
 
-        let (floor, entries, load) = match fs::read(&path) {
-            Ok(bytes) => match decode(&bytes, &key) {
+        let unreadable = |source: io::Error| {
+            // Present but out of reach (locked device, EACCES, EIO), or not a
+            // regular file: the record may be intact. Never treat it as lost;
+            // never write over it. The caller retries the open later.
+            warn!(%record_id, error = %source, "signed-height record unreadable; open refused");
+            RecordError::Unreadable {
+                path: path.display().to_string(),
+                source,
+            }
+        };
+        // Look at the path itself first, without following a link: a dangling
+        // symlink reads as "not found" although a record was put there.
+        let present = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => return Err(unreadable(io::Error::other("not a regular file"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(unreadable(e)),
+        };
+        // Corrupt copies moved aside by an earlier open whose floor was never
+        // set: the explicit-floor requirement survives a restart.
+        let aside_min = salvage_from_aside(&dir, &name, &key);
+
+        let (floor, entries, load) = if present {
+            // `NotFound` here means the file vanished after the check above;
+            // that is refused as well.
+            let bytes = fs::read(&path).map_err(unreadable)?;
+            match decode(&bytes, &key) {
                 Ok((floor, entries)) => (Floor::At(floor), entries, LoadOutcome::Loaded),
                 Err(reason) => {
-                    warn!(%record_id, reason, "signed-height record corrupt; restored-key case");
+                    if let Some(found) = foreign_version(&bytes) {
+                        // An intact record written by another (newer) library
+                        // version: not ours to discard.
+                        warn!(%record_id, found, "signed-height record has an unknown format version; open refused");
+                        return Err(RecordError::UnsupportedVersion {
+                            path: path.display().to_string(),
+                            found,
+                        });
+                    }
+                    let min = salvage_min_floor(&bytes, &key).max(aside_min).unwrap_or(0);
+                    warn!(%record_id, reason, min, "signed-height record corrupt; explicit floor required");
                     let ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -296,23 +349,23 @@ impl SignedHeightRecord {
                     if let Err(e) = fs::rename(&path, &aside) {
                         warn!(%record_id, error = %e, "could not move corrupt record aside");
                     }
-                    (Floor::Pending, BTreeMap::new(), LoadOutcome::Corrupt)
+                    (
+                        Floor::Required { min },
+                        BTreeMap::new(),
+                        LoadOutcome::Corrupt,
+                    )
                 }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                info!(%record_id, "no signed-height record; restored-key case");
-                (Floor::Pending, BTreeMap::new(), LoadOutcome::Missing)
             }
-            Err(e) => {
-                // Present but out of reach (locked device, EACCES, EIO): the
-                // record may be intact. Never treat it as lost; never write
-                // over it. The caller retries the open later.
-                warn!(%record_id, error = %e, "signed-height record unreadable; open refused");
-                return Err(RecordError::Unreadable {
-                    path: path.display().to_string(),
-                    source: e,
-                });
-            }
+        } else if let Some(min) = aside_min {
+            info!(%record_id, min, "no signed-height record, but a corrupt copy was set aside; explicit floor required");
+            (
+                Floor::Required { min },
+                BTreeMap::new(),
+                LoadOutcome::Corrupt,
+            )
+        } else {
+            info!(%record_id, "no signed-height record; restored-key case");
+            (Floor::Pending, BTreeMap::new(), LoadOutcome::Missing)
         };
         // A stale temp file is a write that never got renamed: never signed.
         let _ = fs::remove_file(&tmp);
@@ -346,14 +399,19 @@ impl SignedHeightRecord {
             .map(|(h, e)| (*h, e.block_hash))
     }
 
-    /// Sets `signed_floor` of a restored key, once, durably.
+    /// Sets `signed_floor` of a restored key, once, durably. After a corrupt
+    /// record the floor is raised to the height salvaged from it if `floor`
+    /// is lower (a higher floor only ever refuses more).
     pub(crate) fn set_restore_floor(&mut self, floor: u64) -> Result<(), RecordError> {
-        if self.floor != Floor::Pending {
-            return Err(RecordError::FloorAlreadySet);
-        }
+        let prev = self.floor;
+        let floor = match prev {
+            Floor::Pending => floor,
+            Floor::Required { min } => floor.max(min),
+            Floor::Unbounded | Floor::At(_) => return Err(RecordError::FloorAlreadySet),
+        };
         self.floor = Floor::At(floor);
         if let Err(e) = self.persist() {
-            self.floor = Floor::Pending;
+            self.floor = prev;
             return Err(e.into());
         }
         info!(record_id = %self.record_id, floor, "signed_floor set for restored key");
@@ -376,6 +434,12 @@ impl SignedHeightRecord {
                 // block is the highest height known; it becomes the floor.
                 self.set_restore_floor(height)?;
                 return Err(RecordError::FloorSetOnRestore { floor: height });
+            }
+            Floor::Required { min } => {
+                // A corrupt record: the key signed before, at heights this
+                // library can no longer see. The height of a packet (which the
+                // hub chooses) must not become the floor.
+                return Err(RecordError::FloorRequired { min });
             }
             Floor::At(floor) if height <= floor => {
                 return Err(RecordError::BelowFloor { height, floor });
@@ -432,10 +496,11 @@ impl SignedHeightRecord {
 
     /// JSON summary for the SDK.
     pub(crate) fn info_json(&self) -> serde_json::Value {
-        let (floor, pending) = match self.floor {
-            Floor::Unbounded => (None, false),
-            Floor::Pending => (None, true),
-            Floor::At(f) => (Some(f), false),
+        let (floor, pending, required, min) = match self.floor {
+            Floor::Unbounded => (None, false, false, None),
+            Floor::Pending => (None, true, false, None),
+            Floor::Required { min } => (None, true, true, Some(min)),
+            Floor::At(f) => (Some(f), false, false, None),
         };
         serde_json::json!({
             "record_id": format!("{:#x}", self.record_id),
@@ -446,6 +511,8 @@ impl SignedHeightRecord {
             "genesis": format!("{:#x}", self.key.genesis),
             "signed_floor": floor,
             "floor_pending": pending,
+            "floor_required": required,
+            "salvaged_min_floor": min,
             "last_signed_height": self.last_signed().map(|(h, _)| h),
             "entries": self.entries.len(),
         })
@@ -528,6 +595,71 @@ pub(crate) fn encode(key: &RecordKey, floor: u64, entries: &BTreeMap<u64, Signed
     let sum = Sha256::digest(&out);
     out.extend_from_slice(&sum);
     out
+}
+
+/// The format version of a record that is intact (magic prefix and checksum
+/// are right) but written in a version this library does not read. Version 1
+/// was never released and is not reported here: it is handled as corrupt.
+fn foreign_version(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 8 + CHECKSUM_LEN || bytes[..6] != RECORD_MAGIC[..6] {
+        return None;
+    }
+    let found = u16::from_be_bytes([bytes[6], bytes[7]]);
+    if found == RECORD_FORMAT_VERSION || found == 1 {
+        return None;
+    }
+    let (body, sum) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
+    (Sha256::digest(body).as_slice() == sum).then_some(found)
+}
+
+/// The highest height that can still be read from a damaged record of `key`:
+/// its floor and the heights of its leading well-formed entries. `None` when
+/// the header does not parse or belongs to another key, chain or genesis.
+///
+/// The checksum did not hold, so this is a lower bound for the new floor, not
+/// a trusted value: a damaged height can only raise the floor.
+fn salvage_min_floor(bytes: &[u8], key: &RecordKey) -> Option<u64> {
+    if bytes.len() < HEADER_LEN
+        || bytes[..8] != RECORD_MAGIC
+        || bytes[8..56] != key.pubkey
+        || bytes[56..64] != key.chain_id.to_le_bytes()
+        || bytes[64..96] != key.genesis[..]
+    {
+        return None;
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().expect("8 bytes"));
+    let mut best = u64_at(96);
+    let count = u32::from_le_bytes(bytes[104..108].try_into().expect("4 bytes")) as usize;
+    for i in 0..count.min(MAX_ENTRIES) {
+        let o = HEADER_LEN + i * ENTRY_LEN;
+        if o + ENTRY_LEN > bytes.len() {
+            break;
+        }
+        let h = u64_at(o);
+        if h <= best {
+            break;
+        }
+        best = h;
+    }
+    Some(best)
+}
+
+/// Salvages from every `<name>.corrupt-*` file in `dir`. `Some` when at least
+/// one such file exists (with 0 when nothing could be read from them).
+fn salvage_from_aside(dir: &Path, name: &str, key: &RecordKey) -> Option<u64> {
+    let prefix = format!("{name}.corrupt-");
+    let mut found = None;
+    for entry in fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let min = fs::read(entry.path())
+            .ok()
+            .and_then(|bytes| salvage_min_floor(&bytes, key))
+            .unwrap_or(0);
+        found = Some(found.map_or(min, |f: u64| f.max(min)));
+    }
+    found
 }
 
 /// Parses and validates a record against `key`.
@@ -743,7 +875,7 @@ mod tests {
         .unwrap();
         let rb = SignedHeightRecord::open(dir.path(), b_key).unwrap();
         assert_eq!(rb.load, LoadOutcome::Corrupt);
-        assert_eq!(rb.floor(), Floor::Pending);
+        assert_eq!(rb.floor(), Floor::Required { min: 0 });
     }
 
     #[test]
@@ -796,21 +928,32 @@ mod tests {
         assert_eq!(r.auth(301, h(1)).unwrap(), Authorization::Recorded);
     }
 
+    /// A corrupt record means the key signed before: the first packet must
+    /// not choose the floor (N2). An explicit floor is required, it is never
+    /// below what the damaged file still shows, and this survives a restart.
     #[test]
-    fn corrupt_record_is_restored_key_case() {
+    fn corrupt_record_requires_an_explicit_floor() {
         type Damage = fn(&mut Vec<u8>);
-        let cases: [(&str, Damage); 4] = [
-            ("bit flip", |b| b[60] ^= 1),
-            ("truncated", |b| b.truncate(b.len() - 1)),
-            ("empty", |b| b.clear()),
-            ("garbage", |b| *b = vec![0xff; 300]),
+        // (name, damage, height salvaged from the damaged file)
+        let cases: [(&str, Damage, u64); 5] = [
+            ("bit flip in the binding", |b| b[60] ^= 1, 0),
+            (
+                "bit flip in an entry hash",
+                |b| b[HEADER_LEN + 20] ^= 1,
+                410,
+            ),
+            ("truncated", |b| b.truncate(b.len() - 1), 410),
+            ("empty", |b| b.clear(), 0),
+            ("garbage", |b| *b = vec![0xff; 300], 0),
         ];
-        for (name, damage) in cases {
+        for (name, damage, salvaged) in cases {
             let dir = tempfile::tempdir().unwrap();
             let k = key(6, 7, 9);
             {
                 let mut r = open_with_floor(dir.path(), k, 0);
-                r.auth(400, h(1)).unwrap();
+                for i in 400..=410 {
+                    r.auth(i, h(1)).unwrap();
+                }
             }
             let path = dir.path().join(k.file_name());
             let mut bytes = fs::read(&path).unwrap();
@@ -819,7 +962,7 @@ mod tests {
 
             let mut r = SignedHeightRecord::open(dir.path(), k).unwrap();
             assert_eq!(r.load, LoadOutcome::Corrupt, "{name}");
-            assert_eq!(r.floor(), Floor::Pending, "{name}");
+            assert_eq!(r.floor(), Floor::Required { min: salvaged }, "{name}");
             // Moved aside, never silently reused or overwritten in place.
             assert!(!path.exists(), "{name}");
             let aside = fs::read_dir(dir.path())
@@ -827,11 +970,148 @@ mod tests {
                 .filter_map(|e| e.ok())
                 .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
             assert!(aside, "{name}");
-            // Never starts empty: the first block sets the floor and is refused.
-            assert!(r.auth(401, h(2)).is_err(), "{name}");
-            assert!(r.auth(400, h(2)).is_err(), "{name}");
-            assert_eq!(r.auth(402, h(2)).unwrap(), Authorization::Recorded);
+            // The review's probe: the first packet neither sets the floor nor
+            // opens the way for a second hash at a signed height.
+            for height in [400, 405, 500] {
+                assert!(
+                    matches!(
+                        r.auth(height, h(2)),
+                        Err(RecordError::FloorRequired { min }) if min == salvaged
+                    ),
+                    "{name}"
+                );
+            }
+            assert_eq!(r.floor(), Floor::Required { min: salvaged }, "{name}");
+            assert!(!path.exists(), "{name}: nothing written while required");
+            drop(r);
+
+            // A restart finds no record, only the copy set aside: still required.
+            let mut r = SignedHeightRecord::open(dir.path(), k).unwrap();
+            assert_eq!(r.load, LoadOutcome::Corrupt, "{name}");
+            assert_eq!(r.floor(), Floor::Required { min: salvaged }, "{name}");
+            assert!(r.auth(500, h(2)).is_err(), "{name}");
+
+            // An explicit floor below the salvaged height is raised to it.
+            r.set_restore_floor(100).unwrap();
+            let floor = salvaged.max(100);
+            assert_eq!(r.floor(), Floor::At(floor), "{name}");
+            assert!(
+                matches!(r.auth(floor, h(2)), Err(RecordError::BelowFloor { .. })),
+                "{name}"
+            );
+            assert_eq!(r.auth(floor + 1, h(2)).unwrap(), Authorization::Recorded);
+            assert!(matches!(
+                r.set_restore_floor(1000),
+                Err(RecordError::FloorAlreadySet)
+            ));
+            drop(r);
+            let r = SignedHeightRecord::open(dir.path(), k).unwrap();
+            assert_eq!(r.load, LoadOutcome::Loaded, "{name}");
+            assert_eq!(r.floor(), Floor::At(floor), "{name}");
         }
+    }
+
+    #[test]
+    fn salvage_reads_floor_and_leading_entries_only() {
+        let k = key(18, 7, 9);
+        let mut entries = BTreeMap::new();
+        for i in [20u64, 30, 40] {
+            entries.insert(i, entry(i as u8));
+        }
+        let good = encode(&k, 7, &entries);
+        assert_eq!(salvage_min_floor(&good, &k), Some(40));
+        // Header only.
+        assert_eq!(salvage_min_floor(&good[..HEADER_LEN], &k), Some(7));
+        // Cut inside the second entry: only the first one counts.
+        assert_eq!(
+            salvage_min_floor(&good[..HEADER_LEN + ENTRY_LEN + 10], &k),
+            Some(20)
+        );
+        // Too short, another key, another version: nothing.
+        assert_eq!(salvage_min_floor(&good[..HEADER_LEN - 1], &k), None);
+        assert_eq!(salvage_min_floor(&good, &key(19, 7, 9)), None);
+        let mut other_version = good.clone();
+        other_version[7] = 3;
+        assert_eq!(salvage_min_floor(&other_version, &k), None);
+        // An inflated count does not read the checksum as an entry.
+        let mut inflated = good.clone();
+        inflated[104..108].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(salvage_min_floor(&inflated, &k), Some(40));
+    }
+
+    /// N3: something at the record path that is not a regular file is not a
+    /// missing record. A dangling symlink reads as "not found" when followed.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_at_record_path_fails_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let k = key(25, 7, 9);
+        let path = dir.path().join(k.file_name());
+        let target = elsewhere.path().join("record-moved-away");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(matches!(
+            fs::read(&path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            SignedHeightRecord::open(dir.path(), k),
+            Err(RecordError::Unreadable { .. })
+        ));
+        // The link is still there and nothing was created behind it.
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+        // A link to an existing file is refused as well.
+        fs::write(&target, b"x").unwrap();
+        assert!(matches!(
+            SignedHeightRecord::open(dir.path(), k),
+            Err(RecordError::Unreadable { .. })
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"x");
+        // With the link gone the record is simply missing.
+        fs::remove_file(&path).unwrap();
+        let r = SignedHeightRecord::open(dir.path(), k).unwrap();
+        assert_eq!(r.load, LoadOutcome::Missing);
+    }
+
+    /// N4: an intact record in a newer format is refused, not discarded.
+    #[test]
+    fn unknown_format_version_fails_open_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key(26, 7, 9);
+        let mut entries = BTreeMap::new();
+        entries.insert(5, entry(5));
+        let v2 = encode(&k, 0, &entries);
+        let mut v3 = v2[..v2.len() - CHECKSUM_LEN].to_vec();
+        v3[7] = 3;
+        let sum = Sha256::digest(&v3);
+        v3.extend_from_slice(&sum);
+        assert_eq!(foreign_version(&v3), Some(3));
+        assert_eq!(foreign_version(&v2), None);
+        // A wrong checksum is damage, not another version.
+        let mut damaged = v3.clone();
+        damaged[20] ^= 1;
+        assert_eq!(foreign_version(&damaged), None);
+
+        let path = dir.path().join(k.file_name());
+        fs::write(&path, &v3).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                SignedHeightRecord::open(dir.path(), k),
+                Err(RecordError::UnsupportedVersion { found: 3, .. })
+            ));
+        }
+        assert_eq!(fs::read(&path).unwrap(), v3);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            2,
+            "record and lock only"
+        );
     }
 
     /// H1: a record that exists but cannot be read is not a lost record. The
@@ -974,23 +1254,20 @@ mod tests {
         let k = key(15, 7, 9);
         let lock_path = dir.path().join(format!("{}.lock", k.file_name()));
         let other = File::create(&lock_path).unwrap();
-        other.try_lock().unwrap();
+        assert!(file_lock::try_lock_exclusive(&other).unwrap());
         assert!(matches!(
             SignedHeightRecord::open(dir.path(), k),
             Err(RecordError::InUse(_))
         ));
         // Unlock, not just close: see `LockFile`.
-        other.unlock().unwrap();
+        file_lock::unlock(&other).unwrap();
         drop(other);
         let r = SignedHeightRecord::open(dir.path(), k).unwrap();
         // The record holds the lock for as long as it lives.
         let probe = File::open(&lock_path).unwrap();
-        assert!(matches!(
-            probe.try_lock(),
-            Err(fs::TryLockError::WouldBlock)
-        ));
+        assert!(!file_lock::try_lock_exclusive(&probe).unwrap());
         drop(r);
-        probe.try_lock().unwrap();
+        assert!(file_lock::try_lock_exclusive(&probe).unwrap());
     }
 
     /// L2: a relative directory is resolved once at open.
@@ -1033,7 +1310,7 @@ mod tests {
         fs::write(dir.path().join(k.file_name()), &v1).unwrap();
         let r = SignedHeightRecord::open(dir.path(), k).unwrap();
         assert_eq!(r.load, LoadOutcome::Corrupt);
-        assert_eq!(r.floor(), Floor::Pending);
+        assert_eq!(r.floor(), Floor::Required { min: 0 });
     }
 
     #[test]

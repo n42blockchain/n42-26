@@ -34,8 +34,7 @@ class N42Verifier private constructor(private val nativePtr: Long) {
          *   and kept in app-private, Keystore-protected storage.
          * @param recordDir App-private directory excluded from backup
          *   (e.g. `context.noBackupFilesDir.absolutePath`).
-         * @return A new N42Verifier, or null on an invalid argument, if the record is in use, or
-         *   if the record file is present but cannot be read (device still locked: retry later).
+         * @return A new N42Verifier, or null on failure; [lastInitError] then gives the reason.
          */
         fun createWithKey(
             chainId: Long,
@@ -47,12 +46,21 @@ class N42Verifier private constructor(private val nativePtr: Long) {
             return if (ptr != 0L) N42Verifier(ptr) else null
         }
 
+        /**
+         * Why the last [createWithKey] on this thread returned null (0 if it succeeded):
+         * -1 invalid argument, -6 record already open, -7 record I/O or record present but
+         * unreadable (device still locked: retry later, do not delete the record),
+         * -8 invalid secret key, -9 internal, -10 record written in a newer format.
+         */
+        fun lastInitError(): Int = nativeLastInitError()
+
         /** Generates a random 32-byte BLS secret key for [createWithKey]. */
         fun generateSecretKey(): ByteArray? = nativeGenerateSecretKey()
 
         // Native methods (JNI)
         @JvmStatic private external fun nativeInit(chainId: Long): Long
         @JvmStatic private external fun nativeInitWithKey(chainId: Long, genesisHash: ByteArray, secretKey: ByteArray, recordDir: String): Long
+        @JvmStatic private external fun nativeLastInitError(): Int
         @JvmStatic private external fun nativeGenerateSecretKey(): ByteArray?
         @JvmStatic private external fun nativeSetSignedFloor(ptr: Long, floor: Long): Int
         @JvmStatic private external fun nativeSignedRecordInfo(ptr: Long): String?
@@ -105,7 +113,11 @@ class N42Verifier private constructor(private val nativePtr: Long) {
 
     /**
      * Restored key only (record missing or corrupt): set signed_floor once; afterwards only
-     * heights above it are signed. Pass a height that is at least the highest height this key
+     * heights above it are signed. After a corrupt record this call is required (verifyAndSend
+     * fails with code 6 until then) and the floor is never set below the height salvaged from
+     * the damaged file.
+     *
+     * Pass a height that is at least the highest height this key
      * has ever seen or signed, NOT the highest final height (the phone signs before finality).
      * If unknown, pass the current chain tip or higher.
      * @return 0 on success, -1 if floor is negative, -6 if already set or not a restored key,

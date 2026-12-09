@@ -64,6 +64,10 @@ n42-bmt-core.workspace = true
 n42-twig-core.workspace = true
 tempfile.workspace = true
 
+# flock(2) for the signed-height record lock (std has no file lock on Android)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Android JNI (only used on Android targets)
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"

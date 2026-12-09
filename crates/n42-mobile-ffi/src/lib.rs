@@ -14,6 +14,7 @@ use std::time::Instant;
 use tracing::{error, info, warn};
 
 mod context;
+mod file_lock;
 mod signed_record;
 mod transport;
 
@@ -82,6 +83,10 @@ enum FfiError {
     RecordState(String),
     #[error("signed-height record I/O: {0}")]
     RecordSetupIo(String),
+    #[error("signed-height record needs an explicit floor; nothing signed: {0}")]
+    RecordFloorRequired(String),
+    #[error("signed-height record format: {0}")]
+    RecordVersion(String),
     #[error("invalid BLS secret key: {0}")]
     InvalidKey(String),
     #[error("internal error: {0}")]
@@ -91,7 +96,9 @@ enum FfiError {
 impl FfiError {
     /// Maps a record error raised while authorizing a receipt.
     fn from_record_authorize(e: RecordError) -> Self {
-        if e.is_refusal() {
+        if matches!(e, RecordError::FloorRequired { .. }) {
+            Self::RecordFloorRequired(e.to_string())
+        } else if e.is_refusal() {
             Self::RecordRefused(e.to_string())
         } else {
             Self::RecordIo(e.to_string())
@@ -104,6 +111,7 @@ impl FfiError {
             RecordError::Io(_) | RecordError::Unreadable { .. } => {
                 Self::RecordSetupIo(e.to_string())
             }
+            RecordError::UnsupportedVersion { .. } => Self::RecordVersion(e.to_string()),
             other => Self::RecordState(other.to_string()),
         }
     }
@@ -123,6 +131,8 @@ impl FfiError {
             Self::SerializeFailed(_) => 3,
             Self::RecordRefused(_) => 4,
             Self::RecordIo(_) => 5,
+            Self::RecordFloorRequired(_) => 6,
+            Self::RecordVersion(_) => -10,
             Self::RecordState(_) => -6,
             Self::RecordSetupIo(_) => -7,
             Self::InvalidKey(_) => -8,
@@ -274,10 +284,18 @@ pub unsafe extern "C" fn n42_generate_secret_key(out_buf: *mut u8) -> c_int {
 /// chain_id u64 BE ‖ genesis_hash 32)`: a second key, chain or genesis uses a
 /// different record and can neither share nor reset this one.
 ///
-/// If the record is missing or corrupt, the key is treated as restored:
-/// nothing is signed until `signed_floor` is set once, either by
-/// `n42_set_signed_floor` or, failing that, to the height of the first
-/// verified block (that block is not signed).
+/// If the record is missing, the key is treated as restored: nothing is
+/// signed until `signed_floor` is set once, either by `n42_set_signed_floor`
+/// or, failing that, to the height of the first verified block (that block
+/// is not signed).
+///
+/// If the record is corrupt, the key certainly signed before: nothing is
+/// signed until the app calls `n42_set_signed_floor` (`n42_verify_and_send`
+/// returns 6 until then; the first block does not set the floor). The floor
+/// is never set below the highest height still readable in the damaged file.
+///
+/// A record written in a newer format version fails the open (-10) and is
+/// left untouched.
 ///
 /// If the record file is present but cannot be read (for example on a device
 /// that is still locked after a reboot), the open fails and the file is left
@@ -315,6 +333,7 @@ pub unsafe extern "C" fn n42_verifier_init_with_key(
 /// -6 (`N42_ERR_RECORD_STATE`: the record is already open),
 /// -7 (`N42_ERR_RECORD_IO`: the directory cannot be created or locked, or the
 /// record is present but unreadable; nothing was changed, retry later),
+/// -10 (`N42_ERR_RECORD_VERSION`: the record has a newer format version),
 /// -9 (`N42_ERR_INTERNAL`).
 ///
 /// # Safety
@@ -384,6 +403,10 @@ unsafe fn init_with_key(
 /// and a floor below them would allow a second hash there. If the app cannot
 /// know that height, pass the current chain tip (or higher).
 ///
+/// After a corrupt record this call is required before anything is signed,
+/// and the floor becomes `max(floor, salvaged_min_floor)` (see
+/// `n42_signed_record_info`).
+///
 /// Returns 0, -1 (null ctx), -6 (`N42_ERR_RECORD_STATE`: the floor is already
 /// set or the record is not a restored one), or -7 (`N42_ERR_RECORD_IO`).
 ///
@@ -404,7 +427,8 @@ pub unsafe extern "C" fn n42_set_signed_floor(ctx: *mut VerifierContext, floor: 
 /// Writes the signed-height record summary as a null-terminated JSON string.
 ///
 /// Fields: record_id, persistent, format_version, load (ephemeral|loaded|missing|corrupt),
-/// chain_id, genesis, signed_floor (null if none), floor_pending,
+/// chain_id, genesis, signed_floor (null if none), floor_pending, floor_required
+/// (corrupt record: `n42_set_signed_floor` must be called), salvaged_min_floor,
 /// last_signed_height (null if none), entries.
 /// Returns bytes written (excluding the null), -1, or -3 (buffer too small).
 ///
@@ -2024,6 +2048,8 @@ mod tests {
         assert_eq!(FfiError::RecordIo("test".into()).into_code(), 5);
         assert_eq!(FfiError::RecordState("test".into()).into_code(), -6);
         assert_eq!(FfiError::RecordSetupIo("test".into()).into_code(), -7);
+        assert_eq!(FfiError::RecordFloorRequired("test".into()).into_code(), 6);
+        assert_eq!(FfiError::RecordVersion("test".into()).into_code(), -10);
         assert_eq!(FfiError::InvalidKey("test".into()).into_code(), -8);
         assert_eq!(FfiError::Internal("test".into()).into_code(), -9);
     }
@@ -2502,5 +2528,79 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(record_info(ctx)["last_signed_height"], 7);
         unsafe { n42_verifier_free(ctx) };
+    }
+
+    /// N2 through the FFI: after a corrupt record the first block does not
+    /// set the floor; code 6 until the app sets it, also after a restart.
+    #[test]
+    fn test_ffi_corrupt_record_requires_explicit_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 999) }, 0);
+        for h in 1000..=1010 {
+            sign(ctx, h, 0xaa).unwrap();
+        }
+        unsafe { n42_verifier_free(ctx) };
+        let rec = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "rec"))
+            .unwrap();
+        // The review's probe: the file shortened by one byte.
+        let bytes = std::fs::read(&rec).unwrap();
+        std::fs::write(&rec, &bytes[..bytes.len() - 1]).unwrap();
+
+        for _restart in 0..2 {
+            let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+            let info = record_info(ctx);
+            assert_eq!(info["load"], "corrupt");
+            assert_eq!(info["floor_required"], true);
+            assert_eq!(info["floor_pending"], true);
+            assert_eq!(info["salvaged_min_floor"], 1010);
+            assert_eq!(sign(ctx, 1000, 0xbb).unwrap_err(), 6);
+            assert_eq!(sign(ctx, 1005, 0xbb).unwrap_err(), 6);
+            assert_eq!(sign(ctx, 2000, 0xbb).unwrap_err(), 6);
+            assert!(record_info(ctx)["signed_floor"].is_null());
+            unsafe { n42_verifier_free(ctx) };
+        }
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        // A floor below the salvaged height is raised to it.
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 1003) }, 0);
+        let info = record_info(ctx);
+        assert_eq!(info["signed_floor"], 1010);
+        assert_eq!(info["floor_required"], false);
+        assert_eq!(sign(ctx, 1005, 0xbb).unwrap_err(), 4);
+        assert_eq!(sign(ctx, 1010, 0xbb).unwrap_err(), 4);
+        sign(ctx, 1011, 0xbb).unwrap();
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    /// N4 through the FFI: a newer record format has its own code.
+    #[test]
+    fn test_ffi_newer_record_version_fails_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 0) }, 0);
+        sign(ctx, 1, 1).unwrap();
+        unsafe { n42_verifier_free(ctx) };
+        let rec = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "rec"))
+            .unwrap();
+        let mut bytes = std::fs::read(&rec).unwrap();
+        bytes.truncate(bytes.len() - 32);
+        bytes[7] = 3;
+        let sum = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&sum);
+        std::fs::write(&rec, &bytes).unwrap();
+        let (ctx, err) = init_with_key_ex(4242, [9u8; 32], &sk, dir.path());
+        assert!(ctx.is_null());
+        assert_eq!(err, -10);
+        assert_eq!(std::fs::read(&rec).unwrap(), bytes);
     }
 }

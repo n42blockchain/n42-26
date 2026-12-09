@@ -27,12 +27,17 @@ enum {
                                         present but unreadable (nothing was changed) */
     N42_ERR_INVALID_KEY       = -8,  /* not a valid BLS secret key */
     N42_ERR_INTERNAL          = -9,  /* runtime could not be created */
+    N42_ERR_RECORD_VERSION    = -10, /* record written in a newer format version;
+                                        left untouched */
     N42_VERIFY_DECODE_ERROR   =  1,  /* packet decode failed (verify_and_send) */
     N42_VERIFY_EXEC_ERROR     =  2,  /* block verification failed (verify_and_send) */
     N42_VERIFY_SEND_ERROR     =  3,  /* receipt serialization failed (verify_and_send) */
     N42_VERIFY_RECORD_REFUSED =  4,  /* verified, but the signed-height record refuses
                                         to sign this (height, hash); nothing signed */
     N42_VERIFY_RECORD_IO      =  5,  /* verified, but the record write failed;
+                                        nothing signed */
+    N42_VERIFY_FLOOR_REQUIRED =  6,  /* verified, but the record was found corrupt and
+                                        n42_set_signed_floor has not been called;
                                         nothing signed */
 };
 
@@ -92,12 +97,22 @@ int n42_generate_secret_key(uint8_t* out_buf);
  * Two processes that use two different directories for one key are NOT
  * detected.
  *
- * Restored key. If the record is missing or corrupt (a corrupt file is moved
- * aside as *.corrupt-<unix_ms>) while the key is present, the key is treated
- * as restored: the record never starts empty. Nothing is signed until
- * signed_floor is set, once: by n42_set_signed_floor, or else to the height
- * of the first verified block, which is refused. Only heights above the
- * floor are signed afterwards.
+ * Restored key. If the record is missing while the key is present, the key
+ * is treated as restored: the record never starts empty. Nothing is signed
+ * until signed_floor is set, once: by n42_set_signed_floor, or else to the
+ * height of the first verified block, which is refused. Only heights above
+ * the floor are signed afterwards.
+ *
+ * Corrupt record. If the record is present but does not decode (it is moved
+ * aside as *.corrupt-<unix_ms>), the key certainly signed before. The first
+ * verified block does NOT set the floor: n42_verify_and_send returns
+ * N42_VERIFY_FLOOR_REQUIRED (6) until the app calls n42_set_signed_floor.
+ * The floor is then max(the value passed, the highest height still readable
+ * in the damaged file). This state survives a restart for as long as the
+ * *.corrupt-* file is there and no floor has been set.
+ *
+ * Newer format. A record with an unknown format version fails the open
+ * (N42_ERR_RECORD_VERSION) and is left untouched.
  *
  * Unreadable record. If the record file is present but cannot be read (for
  * example a device still locked after a reboot), the open FAILS and the file
@@ -125,6 +140,7 @@ VerifierContext* n42_verifier_init_with_key(uint64_t chain_id,
  *                 N42_ERR_RECORD_STATE (-6) record already open,
  *                 N42_ERR_RECORD_IO (-7) directory not creatable or lockable,
  *                   or record present but unreadable (retry later),
+ *                 N42_ERR_RECORD_VERSION (-10) record in a newer format,
  *                 N42_ERR_INTERNAL (-9).
  * @return  Pointer to the context, or NULL on failure.
  */
@@ -156,7 +172,9 @@ int n42_set_signed_floor(VerifierContext* ctx, uint64_t floor);
  * Get the signed-height record summary as a JSON string.
  *
  * JSON fields: record_id, persistent, format_version, load ("ephemeral" |
- * "loaded" | "missing" | "corrupt"), chain_id, genesis, signed_floor
+ * "loaded" | "missing" | "corrupt"), floor_required (true after a corrupt
+ * record until n42_set_signed_floor), salvaged_min_floor (null if none),
+ * chain_id, genesis, signed_floor
  * (null if none), floor_pending, last_signed_height (null if none), entries.
  *
  * @return  Bytes written (excluding null), or N42_ERR_INVALID_INPUT (-1),
@@ -217,7 +235,9 @@ int n42_poll_packet(VerifierContext* ctx, uint8_t* out_buf, size_t buf_len);
  *          N42_VERIFY_EXEC_ERROR (2) if block verification fails,
  *          N42_VERIFY_SEND_ERROR (3) if receipt serialization fails,
  *          N42_VERIFY_RECORD_REFUSED (4) if the signed-height record refuses,
- *          N42_VERIFY_RECORD_IO (5) if the record write fails.
+ *          N42_VERIFY_RECORD_IO (5) if the record write fails,
+ *          N42_VERIFY_FLOOR_REQUIRED (6) if a corrupt record still needs
+ *          n42_set_signed_floor.
  *          On 4 and 5 no signature was produced or sent.
  */
 int n42_verify_and_send(VerifierContext* ctx, const uint8_t* data, size_t len);

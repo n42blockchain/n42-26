@@ -55,8 +55,9 @@ one. The file also carries the key, `chain_id` and G and is refused if they do n
 (`n42_verifier_init_with_key` returns NULL; the `_ex` variant reports `N42_ERR_RECORD_STATE`, -6):
 
 - in one process, by record id, whatever `record_dir` the second call names;
-- across processes on the same directory, by an exclusive lock on `signed-height-<id>.rec.lock`, held
-  while the context lives (a filesystem without file locks fails the open).
+- across processes on the same directory, by an exclusive `flock` on `signed-height-<id>.rec.lock`, held
+  while the context lives (a filesystem without file locks fails the open). The library calls `flock(2)`
+  directly; Rust's `File::try_lock` is not implemented for Android.
 
 **Not detected:** two processes that use two different directories for the same key (for example an app
 and its extension with separate containers). Each would keep its own record. Always use one directory per
@@ -75,22 +76,35 @@ magic "N42SHR" 00 02 (8) ‖ pubkey (48) ‖ chain_id u64 LE ‖ G (32) ‖ sign
 receipt signature covers. Version 1 (entries without the digest) was never released; a version 1 file is
 handled as a corrupt record.
 
-**Restored key.** If the record is missing or corrupt (bad checksum, length, magic, binding or ordering;
-the file is moved aside as `*.corrupt-<unix_ms>`) while the key is present, the key is treated as restored
-or newly installed. The record never starts empty: nothing is signed until `signed_floor` is set, once,
-and then only heights above it are signed. A floor that is already set cannot be changed
+**Restored key (record missing).** If there is no record while the key is present, the key is treated as
+restored or newly installed. The record never starts empty: nothing is signed until `signed_floor` is set,
+once, and then only heights above it are signed. A floor that is already set cannot be changed
 (`N42_ERR_RECORD_STATE`, -6).
+
+**Corrupt record.** If the record is present but does not decode (bad checksum, length, magic, binding or
+ordering), it is moved aside as `*.corrupt-<unix_ms>`. A corrupt record means the key certainly signed
+before, so the first verified block does **not** set the floor: `n42_verify_and_send` returns
+`N42_VERIFY_FLOOR_REQUIRED` (6) and signs nothing until the app calls `n42_set_signed_floor`
+(`floor_required: true` in `n42_signed_record_info`). The floor then becomes the larger of the value
+passed and `salvaged_min_floor`, the highest height still readable in the damaged file (its floor and its
+leading well-formed entries; a damaged height can only raise the floor). The requirement survives a
+restart: while a `*.corrupt-*` file exists and there is no record, the open reports `load: "corrupt"`.
+The `*.corrupt-*` files are not removed by the library.
+
+**Newer format.** An intact record with an unknown format version (for example after an app downgrade)
+fails the init with `N42_ERR_RECORD_VERSION` (-10) and is left untouched.
 
 **Which floor.** The floor passed to `n42_set_signed_floor` must be **at least the highest height this
 key has ever seen or signed a receipt for. It is NOT the highest final height.** The phone signs before
 finality, so it may have signed heights above the last final one; a floor at the final height would let
 it sign a second hash at those heights. If the app cannot know the highest height the key has signed, it
-passes the current chain tip or higher. If the app sets nothing, the height of the first verified block
-becomes the floor and that block is not signed; that height comes from the hub and is not authenticated
-yet. This stays the app's responsibility until the phone verifies finality itself (phone steps 3 and 4).
+passes the current chain tip or higher. If the app sets nothing and the record was missing (not corrupt),
+the height of the first verified block becomes the floor and that block is not signed; that height comes
+from the hub and is not authenticated yet. This stays the app's responsibility until the phone verifies finality itself (phone steps 3 and 4).
 
 **Unreadable record.** A record file that is present but cannot be read (any read error other than "not
-found": iOS before the first unlock after a reboot, `EACCES`, `EIO`) is **not** the restored-key case.
+found": iOS before the first unlock after a reboot, `EACCES`, `EIO`), or anything at the record path that
+is not a regular file (a directory, a symlink, even a dangling one), is **not** the restored-key case.
 The init fails (`N42_ERR_RECORD_IO`, -7, from the `_ex` variant) and the file is left untouched. Retry the
 init later; do not delete the record and do not fall back to another directory.
 
@@ -101,7 +115,10 @@ init later; do not delete the record and do not fall back to another directory.
   path). No bound on the jump above the last signed height is enforced: the phone has no trusted clock or
   slot time to derive one from, and a phone that was offline legitimately jumps far.
 - The signature does not yet bind the chain; records are per chain, the signed message is not.
-- There is one copy of the record: a single corruption discards it (restored-key case).
+- There is one copy of the record: a single corruption discards its entries (corrupt-record case above).
+- A first packet fixes the height: if a hub sends header H with wrong transactions, the phone signs its
+  own computed receipts root for H, and the correct packet for H is then refused (4). One height is lost
+  per such packet. The computed root is not compared with the header's before signing.
 
 **Integration notes.**
 
@@ -115,6 +132,7 @@ init later; do not delete the record and do not fall back to another directory.
 
 See the enum at the top of `include/n42_mobile.h`. Record-related: `-6` record state (floor already set,
 record already open), `-7` record I/O (including a present but unreadable record), `-8` invalid key, `-9`
-internal (management calls and `n42_verifier_init_with_key_ex`); `4` refused, `5` record write failed (`n42_verify_and_send`, nothing signed).
+internal, `-10` newer record format (management calls and `n42_verifier_init_with_key_ex`); `6` corrupt
+record needs `n42_set_signed_floor`; `4` refused, `5` record write failed (`n42_verify_and_send`, nothing signed).
 
 Receipt message format and DST are unchanged by the record (they change in phone step 3).

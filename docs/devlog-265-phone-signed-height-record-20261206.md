@@ -1,6 +1,6 @@
 # devlog-265: phone step 2, durable signed-height record (n42-mobile-ffi)
 
-Date: 2026-12-06; review fixes 2026-12-09 (section 6). Branch `feat/phone-signed-height-record`, cut from
+Date: 2026-12-06; review fixes 2026-12-09 (sections 6 and 7). Branch `feat/phone-signed-height-record`, cut from
 origin/main 35b99e77; main was merged in again at a0849998 (main 5638e8a8).
 Plan: `/data/n42-build/lc-phone/plan.md` step 2 (approved by n42-b2). Spec: n42-rs
 `docs/spec/LIGHT_CLIENT_PROOF_V1.md` §5 rule 3 (sha256 1807d176…cff7, the version with the tx-root rule).
@@ -8,7 +8,7 @@ Numbered 265: first filed as 250, then 257; renumbered at a0849998 because main 
 263/264 belong to PRs #154/#155.
 
 Sections 1 to 5 are the record as first written. Where section 6 changed something, the item is marked
-"(changed, section 6)"; section 6 is the current state.
+"(changed, section 6)"; sections 6 and 7 are the current state (section 7 where they differ).
 
 ## 1. Design decisions
 
@@ -127,7 +127,7 @@ apps use the legacy init), so the file format could still change without a migra
   and between `fork` and `exec` the child holds a copy of every descriptor, which kept a just-dropped
   record locked and made an immediate reopen fail now and then (2 of 9 runs before the change). **Limit:** two
   processes using two different directories for one key cannot be caught by a file lock; documented in the
-  README and the header.
+  README and the header. (`File::try_lock` does not work on Android: replaced in section 7.)
 - **M4, floor of a restored key.** README, header, Kotlin, Swift notes and the Rust docs now say the floor
   must be at least the highest height the key has ever seen or signed, NOT the highest final height (the
   phone signs before finality), and that the first-block fallback is a hub-chosen height.
@@ -163,3 +163,66 @@ change. Clippy `-D warnings` clean on both crates, all targets.
 - A/B record copies, so that one corruption does not discard the whole record.
 - The record should take main's `ReceiptAuthorization` (step-1 seam in `n42-mobile` `prepare.rs`) instead
   of raw values; a JNI variant of the `_ex` init.
+
+## 7. Second review round (2026-12-09)
+
+Re-review of 841b2c7a: `/data/n42-build/audit-notes/n42-26-pr136-review-841b2c7a.md` (verdict: fix N1, then
+merge; H1, M1-M3 and L1-L3 confirmed by mutation).
+
+- **N1, the lock did not work on Android.** Section 6 used `std::fs::File::try_lock`/`unlock`. Rust std
+  1.97.1 implements them with `flock` for Linux, the BSDs and Apple targets only; for
+  `target_os = "android"` they are a stub that returns `Unsupported`. The open therefore failed with -7 on
+  every Android device, every time (fail closed, but the persistent-key API was dead there). Host tests
+  cannot see this. New module `src/file_lock.rs` calls `libc::flock(fd, LOCK_EX | LOCK_NB)` and `LOCK_UN`
+  under `cfg(unix)` (bionic has `flock`; `EINTR` is retried, any other error fails the open); other
+  platforms get `Unsupported` and fail closed. New dependency `libc = "0.2"` under `cfg(unix)` (0.2.191,
+  already in the lock file).
+- **N3, non-regular file at the record path.** `fs::symlink_metadata` is checked first. Anything present
+  that is not a regular file (a directory, a symlink, even a dangling one, which `fs::read` reports as
+  "not found") fails the open with `Unreadable` and is left alone. A file that vanishes between the check
+  and the read is refused too.
+- **N2, corrupt record.** New state `Floor::Required { min }`. A record that is present but does not
+  decode no longer takes the first packet's height as its floor: `authorize` returns
+  `RecordError::FloorRequired` (`n42_verify_and_send` code 6, `N42_VERIFY_FLOOR_REQUIRED`) until
+  `n42_set_signed_floor` is called. Only a missing record keeps the first-packet rule. `min` is salvaged
+  from the damaged file when its 108-byte header still has the right magic, key, chain and genesis: the
+  stored floor and the heights of the leading complete, ascending entries. `set_restore_floor` uses
+  `max(floor, min)`. The checksum did not hold, so `min` is only a lower bound; a damaged height can raise
+  the floor (up to disabling the key), never lower it. That direction was chosen on purpose.
+  The requirement survives a restart: the corrupt file was moved aside, so the next open finds no record;
+  it then looks for `<name>.corrupt-*` files and, if there is one, opens as `Required` again (salvaging
+  from them). Once a floor is set the record exists and loads normally. A later loss of the record with an
+  old `*.corrupt-*` file still present also asks for an explicit floor (conservative).
+  `n42_signed_record_info` gained `floor_required` and `salvaged_min_floor`.
+- **N4, newer format version.** A file with the `N42SHR` prefix, a valid checksum and a version other than
+  1 or 2 fails the open with `RecordError::UnsupportedVersion` (-10, `N42_ERR_RECORD_VERSION`) and is not
+  moved. Version 1 stays "corrupt" (no deployed records).
+- **N5, JNI reason.** `nativeInitWithKey` now calls the `_ex` init and keeps the code in a thread-local;
+  new `nativeLastInitError()` / Kotlin `N42Verifier.lastInitError()`. A thread-local was chosen over an
+  out array to keep the existing JNI signature.
+- **N6.** `ios.rs` code table: -8, -9, -10 and 6 added; -6 and -7 lines completed.
+- **N9** is now stated in the README (a first bad packet fixes the height). **Not changed:** N7 (a `flock`
+  that is accepted but not enforced), N8 (explicit unlock in a forked child without `exec`), N10
+  (`*.corrupt-*` files are never removed), and L4, L5, L6, L7 from the first review.
+
+**What was and was not compiled for Android.** `rustup target add aarch64-linux-android` (toolchain
+1.97.1) succeeded. `cargo check -p n42-mobile-ffi --target aarch64-linux-android --lib` does **not** run
+on this host: it stops in the build script of `secp256k1-sys` (v0.10.1, v0.11.0, v0.14.1) with
+`cc-rs: failed to find tool "aarch64-linux-android-clang"`. No Android NDK is installed, so the crate as a
+whole has still never been compiled for Android. What was done instead: a scratch crate outside the repo
+includes the real `src/android.rs` and `src/file_lock.rs` by path, with stub functions whose signatures
+are copied mechanically from `lib.rs`, and real `jni` 0.22.4 and `libc`. For
+`--target aarch64-linux-android`, `cargo clippy --lib -- -D warnings` on it is clean. This type-checks the
+whole JNI module (including L1 and N5) and the lock code against the Android target for the first time.
+It does not prove that the rest of the crate builds for Android, and nothing was executed on a device.
+
+Tests added: corrupt record needs an explicit floor (five kinds of damage, with restart, record level;
+the review's one-byte truncation through the FFI with code 6); salvage bounds; dangling symlink and a
+symlink to a file; unknown version (record level and FFI, -10). The lock tests use `file_lock`.
+
+Counts: n42-mobile-ffi lib 84 passed (22 in `signed_record`, 15 record tests through the FFI), run 11 times
+in a row without a failure; twig_rpc_e2e 0+1 ignored; n42-mobile lib 129, doc tests 3, sbmt_rpc_e2e 0+1
+ignored. Clippy `-D warnings` clean on both crates, all targets (host).
+
+**Open for step 3:** as in section 6 (finality-authenticated heights, chain binding L6, A/B copies, the
+`ReceiptAuthorization` seam), plus a full Android build of the crate with the NDK, and N7, N8, N10.
