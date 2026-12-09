@@ -95,7 +95,7 @@ async fn main() -> eyre::Result<()> {
     let swarm = build_interop_observer_swarm(keypair, transport, genesis_hash)?;
     // Participant mode only so the service may publish on the G2 topics;
     // no validator index, no expected peers, no engine behind it.
-    let (mut service, handle, _consensus_rx, mut events) =
+    let (mut service, handle, mut consensus_events, mut events) =
         NetworkService::new_profile1_participant(
             swarm,
             HashMap::new(),
@@ -131,7 +131,13 @@ async fn main() -> eyre::Result<()> {
     loop {
         tokio::select! {
             _ = &mut deadline => break,
-            event = events.recv() => {
+            // A participant service routes H2-v4 messages to the consensus lane.
+            event = async {
+                tokio::select! {
+                    e = consensus_events.recv() => e,
+                    e = events.recv() => e,
+                }
+            } => {
                 let Some(event) = event else { break };
                 let NetworkEvent::H2V4Message { source, envelope } = event else { continue };
                 match &envelope.message {
