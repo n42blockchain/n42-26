@@ -1,12 +1,14 @@
 //! n42-rs's AM46 vector (Profile 1 slot-anchored view timer;
 //! `testdata/profile1/rs/AM46/vectors.json`, a byte-exact copy of n42-rs
-//! 62a56f961 `crates/n42/h2-consensus/testdata/profile1/AM46/`) against this
+//! 6c1926c70 `crates/n42/h2-consensus/testdata/profile1/AM46/`) against this
 //! node's anchor, derivation and pacemaker. Every section runs:
 //!
 //! - `anchorRows` (16): `δ`, the anchor and `deadline = anchor + timeout(c)`.
 //! - `derivation` (7): `profile1_effective_timeouts` gives the AM46 pair.
 //! - `restart` (4): `deadline = anchor + base_eff` for every `c`.
-//! - `unanchoredArms` (4): `now + base_eff`, never the anchored deadline.
+//! - `unanchoredArms` (5): `now + base_eff`, never the anchored deadline
+//!   (`anchor + timeout(c)` for the row with `c`: the entry into a view
+//!   this member already sent a Timeout in).
 //!
 //! The same rows run through the engine's arms in
 //! `src/protocol/state_machine.rs` (`am46_vector_*`). Each case prints
@@ -19,8 +21,9 @@ use n42_consensus::protocol::Pacemaker;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of `vectors.json` as n42-rs published it (62a56f961).
-const AM46_SHA256: &str = "f469f71212b0dbf13fccfee45cedff5a06f7606eb11eb995c221579f3b5d94c0";
+/// SHA-256 of `vectors.json` as n42-rs published it (6c1926c70; it replaced
+/// 62a56f961 with one more `unanchoredArms` row).
+const AM46_SHA256: &str = "dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba";
 
 fn vector() -> Value {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/rs/AM46");
@@ -180,15 +183,17 @@ fn am46_unanchored_arm_rows() {
     let (g, n, base, max) = constants(&v);
     let pm = pacemaker(n, base, max);
     let rows = v["unanchoredArms"].as_array().expect("unanchoredArms");
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     let mut failed = Vec::new();
     for row in rows {
         let label = format!("unanchored {}", row["arm"].as_str().expect("arm"));
         let now = number(&row["nowMs"]);
         let deadline = now + ms(pm.timeout_duration(0));
+        // A row with `c` (a view entry) would have armed anchor + timeout(c).
+        let c = row["c"].as_u64().unwrap_or(0) as u32;
         let anchored =
             profile1_view_timer_anchor_ms(g, number(&row["blockIntervalMs"]), parent(row), now)
-                + ms(pm.timeout_duration(0));
+                + ms(pm.timeout_duration(c));
         let pass =
             deadline == number(&row["deadlineMs"]) && anchored == number(&row["anchoredWouldBeMs"]);
         println!(

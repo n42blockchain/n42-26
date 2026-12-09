@@ -2139,11 +2139,14 @@ impl ConsensusEngine {
 
     /// Arms the timer of a view entered by a QC or TC. Profile 1 (AM46 item
     /// 2): `anchor + timeout(c)` for a view this member has not timed out
-    /// in; a view it already sent a Timeout in (a stale restart catching up
-    /// to its journal) keeps the unanchored `now + timeout(c)`. The other
-    /// lines: `now + timeout(c)`.
+    /// in. A view it already sent Timeout(v) in (a stale restart catching up
+    /// to its journal) arms `now + base_eff`, unanchored, as the Timeout
+    /// repeat does (n42-52 ruling on AM46): the timer only paces re-sends
+    /// there; `c` is unchanged. The other lines: `now + timeout(c)`.
     pub(super) fn arm_entry_timer(&mut self, view: ViewNumber) {
-        if self.vote_rules.profile1 && self.round_state.last_timeout_view() < view {
+        if !self.vote_rules.profile1 {
+            self.arm_view_timer(view);
+        } else if self.round_state.last_timeout_view() < view {
             self.sync_backoff_group();
             let delay = self.view_timer_anchor_delay(view, "view entry");
             self.pacemaker.reset_for_view_anchored(
@@ -2152,7 +2155,8 @@ impl ConsensusEngine {
                 delay,
             );
         } else {
-            self.arm_view_timer(view);
+            self.sync_backoff_group();
+            self.pacemaker.reset_for_timeout_repeat(view);
         }
     }
 
@@ -8047,7 +8051,7 @@ mod tests {
     }
 
     /// n42-rs's AM46 vector (`testdata/profile1/rs/AM46/vectors.json`, a
-    /// byte-exact copy of n42-rs 62a56f961), checked by SHA-256.
+    /// byte-exact copy of n42-rs 6c1926c70), checked by SHA-256.
     fn am46_vector() -> serde_json::Value {
         use sha2::Digest;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -8055,7 +8059,7 @@ mod tests {
         let raw = std::fs::read(path).expect("AM46 vector");
         assert_eq!(
             hex::encode(sha2::Sha256::digest(&raw)),
-            "f469f71212b0dbf13fccfee45cedff5a06f7606eb11eb995c221579f3b5d94c0",
+            "dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba",
             "AM46 is not n42-rs's byte-exact copy"
         );
         serde_json::from_slice(&raw).expect("json")
@@ -8207,22 +8211,90 @@ mod tests {
         }
     }
 
+    /// n42-52 ruling on AM46: entering view v by a QC after this member
+    /// already sent Timeout(v) (its journalled Timeout view is at or above
+    /// v) arms `now + base_eff`, unanchored, whatever `c`, and leaves `c`
+    /// unchanged; the view above the journalled one is anchored again.
+    #[test]
+    fn am46_qc_entry_into_a_view_already_timed_out_in_arms_the_base_unanchored() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (mut engine, sks, vs, mut rx) = am46_engine(8000, Some(1_700_000_800), clock.clone());
+        // The journal holds Timeout(2) (a stale restart below it).
+        assert_eq!(engine.current_view(), 1);
+        engine.set_timeout_floor(2);
+        clock.store(now, Ordering::SeqCst);
+        am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+        assert_eq!(engine.current_view(), 2);
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am46_deadline(&engine, now), now + 6000);
+
+        // Control: the view above the journalled Timeout is anchored, at the
+        // next slot start (1700000808000) + 6 s.
+        am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+        assert_eq!(engine.current_view(), 3);
+        assert_eq!(am46_deadline(&engine, now), 1_700_000_814_000);
+    }
+
+    /// The same by a TC with c > 0: entering a view this member already
+    /// sent a Timeout in arms `now + base_eff` (not timeout(c), not the
+    /// anchor), and the entry leaves `c` unchanged.
+    #[test]
+    fn am46_tc_entry_into_a_view_already_timed_out_in_keeps_c() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (mut engine, sks, _vs, mut rx) = am46_engine(8000, Some(1_700_000_800), clock.clone());
+        am33_time_out_view(&mut engine, &sks, &mut rx);
+        am33_time_out_view(&mut engine, &sks, &mut rx);
+        assert_eq!(engine.consecutive_timeouts(), 2);
+        let view = engine.current_view();
+        let after_tc = engine.view_after_tc(view);
+        // This member's own expiry in `view` counts (c = 3), and its
+        // journal already holds Timeout(after_tc).
+        engine.on_timeout().expect("own timeout");
+        assert_eq!(engine.consecutive_timeouts(), 3);
+        engine.set_timeout_floor(after_tc);
+        clock.store(now, Ordering::SeqCst);
+        for sender in 1..4u32 {
+            if engine.current_view() != view {
+                break;
+            }
+            let event = am33_timeout_message(&engine, view, sender, &sks);
+            engine.process_event(event).expect("timeout");
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(engine.current_view(), after_tc);
+        assert_eq!(engine.consecutive_timeouts(), 3, "c unchanged by the entry");
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
+        assert_eq!(am46_deadline(&engine, now), now + 6000);
+    }
+
     /// AM46 `unanchoredArms`: with the anchor installed, the re-broadcast
     /// arms (the Timeout repeat after an expiry, the catch-up arm after the
-    /// first expiry, the AM42 announce re-arm) and the return from catch-up
-    /// arm `now + base_eff`, never `anchoredWouldBeMs`.
+    /// first expiry, the AM42 announce re-arm), the return from catch-up and
+    /// the entry by a TC into a view this member already sent a Timeout in
+    /// (`c` kept) arm `now + base_eff`, never `anchoredWouldBeMs`.
     #[test]
     fn am46_vector_unanchored_arms() {
         use std::sync::atomic::Ordering;
         let v = am46_vector();
         let rows = v["unanchoredArms"].as_array().expect("unanchoredArms");
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         for row in rows {
             let arm = row["arm"].as_str().expect("arm");
             let interval = am46_u64(&row["blockIntervalMs"]);
             let now = am46_u64(&row["nowMs"]);
             let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
-            let (mut engine, _sks, _vs, mut rx) =
+            let (mut engine, sks, _vs, mut rx) =
                 am46_engine(interval, Some(am46_u64(&row["parentTime"])), clock.clone());
             match arm {
                 // The first expiry's re-arm paces the repeat (the catch-up
@@ -8239,6 +8311,20 @@ mod tests {
                 "return-from-catch-up" => {
                     engine.set_catching_up(true);
                     engine.enter_live(false).expect("entry");
+                }
+                // c TCs, then a TC into the next view, whose Timeout this
+                // member's journal already holds (a stale restart below it):
+                // its own expiry there signs and counts nothing, so c stays.
+                "entry-into-timed-out-view" => {
+                    let c = am46_u64(&row["c"]) as u32;
+                    for _ in 0..c {
+                        am33_time_out_view(&mut engine, &sks, &mut rx);
+                    }
+                    let next = engine.view_after_tc(engine.current_view());
+                    engine.set_timeout_floor(next);
+                    am33_time_out_view(&mut engine, &sks, &mut rx);
+                    assert_eq!(engine.current_view(), next, "{arm}");
+                    assert_eq!(engine.consecutive_timeouts(), c, "{arm}: c kept");
                 }
                 other => panic!("unknown arm {other}"),
             }

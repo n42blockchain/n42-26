@@ -1,7 +1,8 @@
 # devlog-259: Profile 1 slot-anchored view timer (AM46)
 
 Date: 2026-12-08. Base: main 104df49c. Ruled text: AM46 draft 3 (`am46-slot-anchored-timer-draft3.md`,
-sha256 96410c09…4275). Shared vector: n42-rs 62a56f961 `testdata/profile1/AM46/vectors.json` (sha256 f469f712…94c0).
+sha256 96410c09…4275). Shared vector: n42-rs 6c1926c70 `testdata/profile1/AM46/vectors.json` (sha256 dc8b2125…44ba; it replaced 62a56f961,
+f469f712…94c0).
 
 ## 1. Design decisions
 
@@ -82,9 +83,28 @@ sha256 96410c09…4275). Shared vector: n42-rs 62a56f961 `testdata/profile1/AM46
 
 ## 5. Status and next
 
-- [x] Anchor, derivation, restart arm, unanchored arms, start record, vectors (rs 62a56f961).
+- [x] Anchor, derivation, restart arm, unanchored arms, start record, vectors (rs 6c1926c70).
+- [x] n42-52 ruling: entry into a view already timed out in arms `now + base_eff` (section 6).
 - [ ] Follow-up: n42-26's AM27 whole-second "stampable" leader skip in `plan_proposal`; outside this PR.
 - [ ] Chain 94 keeps its pin under the FREEZE.
   - AM46 arrives with the next binary upgrade.
   - The cutover bound becomes `T_t <= 14 + 90 = 104 s` (draft 3), to be confirmed against [P] step 2(b) when the
     freeze is lifted.
+
+## 6. Ruling: entering a view this member already timed out in (n42-52, 2026-12-08)
+
+- **The rule.** Suppose this member enters view v by a QC or TC after it has already sent Timeout(v), so its journalled
+  Timeout view is at least v. This happens to a stale restart catching up to its journal.
+  - The timer is now `now + base_eff`, not anchored, and `c` is unchanged. Before, it was `now + timeout(c)`.
+  - `arm_entry_timer` takes this branch on Profile 1 with `reset_for_timeout_repeat`, the same arm as the Timeout
+    repeat.
+  - Other product lines keep `timeout(c)`.
+- **Why.** In such a view the timer only paces re-sends: `on_timeout` signs nothing below the journalled Timeout.
+- **Tests.**
+  - `am46_qc_entry_into_a_view_already_timed_out_in_arms_the_base_unanchored` (QC entry, then an anchored control
+    view).
+  - `am46_tc_entry_into_a_view_already_timed_out_in_keeps_c` (TC entry with c = 3, which discriminates against the
+    old `timeout(c)` arm).
+- **Vector.** rs added the matching `unanchoredArms` row "entry-into-timed-out-view" (c = 4, deadline `now + 6000`,
+  anchored would be `anchor + 24000`) at 6c1926c70. The copy is updated, and the row runs in `tests/profile1_am46.rs`
+  and through the engine (`am46_vector_unanchored_arms`).
