@@ -66,6 +66,45 @@ pub const RESULT_INVALID: u8 = 1;
 /// that is not ready ([`Serving::NotReady`]). Dropped without validation.
 pub const RESULT_RATE_LIMITED: u8 = 2;
 
+/// The members' keys by the view they govern: what a Timeout's signature
+/// is checked against, chosen by the Timeout's view.
+#[derive(Clone, Debug)]
+pub enum Committees {
+    /// One set for every view: a Profile-1 chain (AM5, the genesis set in
+    /// every epoch). The only variant the node installs.
+    Fixed(std::sync::Arc<Vec<BlsPublicKey>>),
+    /// A set known for the views `first..=last` only. No line that serves
+    /// this protocol has one (it is served on Profile 1 alone); it states
+    /// the rule for a receiver whose set can change, and the vector case
+    /// `view_in_an_epoch_without_committee` runs through it.
+    Views {
+        first: u64,
+        last: u64,
+        keys: std::sync::Arc<Vec<BlsPublicKey>>,
+    },
+}
+
+impl Committees {
+    /// The keys that govern `view`; `None` when this receiver does not have
+    /// that view's committee. The answer is then 2
+    /// ([`ConsensusMsgReceiver::no_committee`]), never 1: a 1 is given only
+    /// after a check against the committee that governs the view.
+    pub fn for_view(&self, view: u64) -> Option<&std::sync::Arc<Vec<BlsPublicKey>>> {
+        match self {
+            Self::Fixed(keys) => Some(keys),
+            Self::Views { first, last, keys } => (*first..=*last).contains(&view).then_some(keys),
+        }
+    }
+}
+
+/// The view of a Timeout envelope; `None` for another kind.
+pub const fn timeout_view(envelope: &H2V4Envelope) -> Option<u64> {
+    match &envelope.message {
+        H2Message::Timeout(timeout) => Some(timeout.view),
+        _ => None,
+    }
+}
+
 /// How this node answers `/rpc/consensus_msg/1` requests right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Serving {
@@ -320,6 +359,14 @@ impl ConsensusMsgReceiver {
         RESULT_RATE_LIMITED
     }
 
+    /// A Timeout whose view's committee this receiver does not have
+    /// ([`Committees::for_view`]): answered 2 before any signature check,
+    /// its rate-limit entry kept (n42-52, 2026-12-09, case (ii)).
+    pub fn no_committee(&mut self) -> u8 {
+        self.count(RESULT_RATE_LIMITED);
+        RESULT_RATE_LIMITED
+    }
+
     /// The answer once the signature was checked: 0 when valid (whether or
     /// not the engine already has the Timeout), 1 otherwise.
     pub fn finish(&mut self, signature_valid: bool) -> u8 {
@@ -469,6 +516,11 @@ impl ConsensusMsgReceiver {
 /// (H2-v4 timeout domain, the set's key at the sender's index). Returns the
 /// key that verified, so the engine can skip a second check only while that
 /// key is still the sender's. Meant for a blocking thread.
+///
+/// `keys` must be the committee that governs the Timeout's view
+/// ([`Committees::for_view`]): a result 1 is a verdict against that
+/// committee. On Profile 1, the only line that serves the protocol, it is
+/// the genesis set for every view (AM5).
 pub fn verify_timeout_signature(
     identity: H2V4ChainIdentity,
     keys: &[BlsPublicKey],

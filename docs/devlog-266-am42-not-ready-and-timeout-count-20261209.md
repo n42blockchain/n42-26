@@ -94,12 +94,22 @@ the add, and I did not build a fault hook for it.
 - `n42-consensus`, `state_machine.rs`: `timeout_first_signed_by_an_announce_counts_toward_the_tc` (both orders, as
   the repeat test of #154) and `timeout_resent_with_no_collector_is_counted`.
 
-A zero-byte request got no reply from the not-ready member in a first version of the test. It never reaches the
-service's handler (the framing fails first); I did not trace where, and the test uses 8 bytes instead. Not changed.
+A zero-byte request got no reply from the not-ready member in a first version of the test; the test uses 8 bytes
+instead. The trace, from the independent review of 6b912e83
+(`/data/n42-build/audit-notes/n42-26-pr156-review-6b912e83.md`, check 5): `frame_encode` of an empty payload emits
+nothing (`snappy_pool.rs`), so the wire is the single length byte `00`. The reader requires a snappy stream
+identifier even for a declared length of 0 (`gov5_rpc.rs`, `read_framed_payload_within`), reaches the end of the
+stream and returns `UnexpectedEof`. libp2p reports an inbound failure, the handler never runs and the stream closes
+without a byte. So the node's own encoder writes an empty frame its own reader refuses. The failure is the same on
+ready and not-ready nodes and on followers, creates no state and reveals nothing; an empty request sent with a
+stream identifier does reach the handler (2 when not ready, 1 when ready). Not changed.
 
 ## 4. Status and follow-ups
 
 - Done: item 7 as ruled; review findings L1, L2, N1, N2, N3, N5. N4 (a comment in a #154 test) is not touched.
-- Open: the rs vector case; whether catch-up should also answer 2 (section 1).
+- Open when this was written: the rs vector case; whether catch-up should also answer 2 (section 1); and a case
+  this devlog did not name, "no committee for the view" (the review's L1, scenario B): the receiver checks a
+  Timeout against the one set it holds, whatever the Timeout's view. All three are closed in devlog-267: the vector
+  is vendored, catch-up with a running loop stays 0 by ruling, and the missing committee cannot arise on Profile 1.
 - Verification: clippy and the tests of `n42-consensus`, `n42-network` and `n42-consensus-service`; the numbers
   are in the PR. Local CI is sequenced by the coordinator.

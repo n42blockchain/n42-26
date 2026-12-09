@@ -4262,8 +4262,11 @@ fn main() {
                 net_service.set_consensus_msg_peer_limit(max_established_total);
                 // AM42: a validator answers 2 ("not accepted now") until its
                 // consensus loop is up; a follower or observer never serves.
-                net_service
-                    .set_consensus_msg_member(profile1_node && !observer_mode && !follower_mode);
+                net_service.set_consensus_msg_member(consensus_msg_member(
+                    profile1_node,
+                    observer_mode,
+                    follower_mode,
+                ));
                 #[cfg(feature = "test-hooks")]
                 if let Some(hook) = gossip_oversize {
                     net_service.arm_gossip_oversize(hook.at);
@@ -5433,6 +5436,48 @@ fn jemalloc_counters() -> Vec<(&'static str, u64)> {
     .into_iter()
     .filter_map(|(label, name)| unsafe { read(name) }.map(|bytes| (label, bytes)))
     .collect()
+}
+
+/// AM42: whether this node answers `/rpc/consensus_msg/1` as a member: a
+/// Profile-1 validator (it holds a key and runs the consensus loop). Such a
+/// node answers 2 until its loop is up; a follower or an observer never
+/// serves, and no other line serves the protocol.
+const fn consensus_msg_member(
+    profile1_node: bool,
+    observer_mode: bool,
+    follower_mode: bool,
+) -> bool {
+    profile1_node && !observer_mode && !follower_mode
+}
+
+#[cfg(test)]
+mod consensus_msg_member_tests {
+    use super::consensus_msg_member;
+
+    /// Only a Profile-1 validator is a member; `main` hands exactly this
+    /// value to `NetworkService::set_consensus_msg_member`.
+    #[test]
+    fn only_a_profile1_validator_is_a_member() {
+        for profile1 in [false, true] {
+            for observer in [false, true] {
+                for follower in [false, true] {
+                    assert_eq!(
+                        consensus_msg_member(profile1, observer, follower),
+                        profile1 && !observer && !follower,
+                        "profile1 {profile1}, observer {observer}, follower {follower}"
+                    );
+                }
+            }
+        }
+        // The call site: one call, fed by the three role variables.
+        let source = include_str!("main.rs");
+        let call = "net_service.set_consensus_msg_member(consensus_msg_member(\n                    profile1_node,\n                    observer_mode,\n                    follower_mode,\n                ));";
+        assert_eq!(
+            source.matches(call).count(),
+            1,
+            "the member flag is wired once"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -991,7 +991,7 @@ pub struct NetworkHandle {
 #[derive(Clone, Debug, Default)]
 pub struct ConsensusMsgShared {
     window_ms: Arc<std::sync::atomic::AtomicU64>,
-    keys: Arc<RwLock<Option<Arc<Vec<n42_primitives::BlsPublicKey>>>>>,
+    keys: Arc<RwLock<Option<crate::consensus_msg::Committees>>>,
 }
 
 impl ConsensusMsgShared {
@@ -1002,7 +1002,7 @@ impl ConsensusMsgShared {
         }
     }
 
-    fn keys(&self) -> Option<Arc<Vec<n42_primitives::BlsPublicKey>>> {
+    fn keys(&self) -> Option<crate::consensus_msg::Committees> {
         self.keys
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1035,13 +1035,20 @@ impl NetworkHandle {
     }
 
     /// AM42 transport: the members' BLS keys by validator index, against
-    /// which a Timeout's sender signature is checked.
+    /// which a Timeout's sender signature is checked, for every view. The
+    /// protocol is served on Profile 1 only, whose set is the genesis set
+    /// in every epoch (AM5).
     pub fn set_consensus_msg_keys(&self, keys: Vec<n42_primitives::BlsPublicKey>) {
+        self.set_consensus_msg_committees(crate::consensus_msg::Committees::Fixed(Arc::new(keys)));
+    }
+
+    /// AM42 transport: the members' keys by the view they govern.
+    pub fn set_consensus_msg_committees(&self, committees: crate::consensus_msg::Committees) {
         *self
             .consensus_msg_config
             .keys
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(keys));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(committees);
     }
 
     /// AM42 transport: send this node's own Timeout to every connected peer.
@@ -5373,8 +5380,10 @@ impl NetworkService {
                     (crate::consensus_msg::Serving::NotReady, ..) => {
                         // A member whose consensus loop has not set the
                         // window and the keys yet: "not accepted now" (2),
-                        // before any decode or signature check and without
-                        // a rate-limit entry. The sender keeps the peer and
+                        // before the envelope decode and any signature
+                        // check (the codec has read and decompressed the
+                        // frame, as for every request) and without a
+                        // rate-limit entry. The sender keeps the peer and
                         // tries again with its next Timeout.
                         self.answer_consensus_msg(
                             peer,
@@ -5411,6 +5420,18 @@ impl NetworkService {
                         self.answer_consensus_msg(peer, channel, code, "admit");
                     }
                     Received::Verify(envelope, permit) => {
+                        // The committee that governs the Timeout's view. On
+                        // Profile 1 (every serving node) it is always there;
+                        // a receiver without it answers 2, never 1.
+                        let Some(keys) = crate::consensus_msg::timeout_view(&envelope)
+                            .and_then(|view| keys.for_view(view))
+                            .cloned()
+                        else {
+                            drop(permit);
+                            let code = self.consensus_msg_receiver.no_committee();
+                            self.answer_consensus_msg(peer, channel, code, "no_committee");
+                            return;
+                        };
                         let done = self.consensus_msg_checked_tx.clone();
                         tokio::task::spawn_blocking(move || {
                             let verified_key = crate::consensus_msg::verify_timeout_signature(

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const V13: &[u8] = include_bytes!("../../testdata/am42/consensus_msg.json");
-const V13_SHA256: &str = "141e249e6e88801f7747a07de23656d63bc3be73357cbe3a2c94ec474e019723";
+const V13_SHA256: &str = "0f4c9af7722c49baa0a85a9734703d69532619994f8e3700e7152885417b87a4";
 
 fn v13() -> Value {
     serde_json::from_slice(V13).expect("V13")
@@ -59,16 +59,38 @@ fn answer(
     ctx: ReceiveContext,
     keys: &[BlsPublicKey],
 ) -> u8 {
+    let committees = Committees::Fixed(Arc::new(keys.to_vec()));
+    answer_with(receiver, slots, peer, bytes, now, ctx, &committees).0
+}
+
+/// As the service's handler: the keys are chosen by the Timeout's view, and
+/// a view without a committee is answered before any signature check. Also
+/// returns whether a signature was checked.
+fn answer_with(
+    receiver: &mut ConsensusMsgReceiver,
+    slots: &Arc<tokio::sync::Semaphore>,
+    peer: PeerId,
+    bytes: &[u8],
+    now: Instant,
+    ctx: ReceiveContext,
+    committees: &Committees,
+) -> (u8, bool) {
     match receiver.receive(peer, bytes, now, ctx, slots) {
-        Received::Answer(code) => code,
+        Received::Answer(code) => (code, false),
         Received::Verify(envelope, _permit) => {
-            receiver.finish(verify_timeout_signature(ctx.identity, keys, &envelope).is_some())
+            match timeout_view(&envelope).and_then(|view| committees.for_view(view)) {
+                Some(keys) => {
+                    let valid = verify_timeout_signature(ctx.identity, keys, &envelope).is_some();
+                    (receiver.finish(valid), true)
+                }
+                None => (receiver.no_committee(), false),
+            }
         }
     }
 }
 
 #[test]
-fn the_vendored_v13_is_rs_e69a47a99() {
+fn the_vendored_v13_is_rs_655566fc5() {
     use sha2::{Digest, Sha256};
     assert_eq!(hex::encode(Sha256::digest(V13)), V13_SHA256);
     let v = v13();
@@ -92,7 +114,15 @@ fn every_v13_case_gives_its_results() {
     let ctx = ctx(&v);
     let keys = keys(&v);
     let cases = v["cases"].as_array().expect("cases");
-    assert!(cases.len() >= 7, "V13 lists seven cases");
+    assert!(cases.len() >= 9, "V13 lists nine cases");
+    for ruled in ["receiver_not_ready", "view_in_an_epoch_without_committee"] {
+        assert!(
+            cases
+                .iter()
+                .any(|case| case["name"].as_str() == Some(ruled)),
+            "V13 has {ruled}"
+        );
+    }
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
@@ -108,7 +138,34 @@ fn every_v13_case_gives_its_results() {
             let held =
                 (in_flight > 0).then(|| slots.clone().try_acquire_many_owned(in_flight).unwrap());
             let now = start + Duration::from_millis(step["atMs"].as_u64().unwrap());
-            let got = answer(&mut receiver, &slots, peer, &bytes, now, ctx, &keys);
+            // `receiverReady: false`: a member whose node layer has not set
+            // the window and the keys. The service answers from the serving
+            // state alone, before the receiver sees the request.
+            let ready = step["receiverReady"].as_bool().unwrap_or(true);
+            // `committeeKnown: false`: the receiver's keys do not cover the
+            // Timeout's view (here: a set that ends one view below it).
+            let committees = if step["committeeKnown"].as_bool().unwrap_or(true) {
+                Committees::Fixed(Arc::new(keys.clone()))
+            } else {
+                let (_, view) = peek_kind_and_view(&bytes).expect("a keyed envelope");
+                Committees::Views {
+                    first: 1,
+                    last: view - 1,
+                    keys: Arc::new(keys.clone()),
+                }
+            };
+            let got = match serving_state(true, true, ready) {
+                Serving::NotReady => RESULT_RATE_LIMITED,
+                Serving::Ready => {
+                    let (code, checked) =
+                        answer_with(&mut receiver, &slots, peer, &bytes, now, ctx, &committees);
+                    if step["committeeKnown"].as_bool() == Some(false) {
+                        assert!(!checked, "{name} step {i}: no signature check");
+                    }
+                    code
+                }
+                Serving::Unsupported => unreachable!("a serving member"),
+            };
             drop(held);
             assert_eq!(
                 u64::from(got),
@@ -483,6 +540,74 @@ fn the_sender_keeps_a_peer_that_answers_not_ready() {
     // Ready: the first 0 marks it.
     sender.on_sent(peer, Some(RESULT_TAKEN), false, now, retry);
     assert!(sender.supports(&peer));
+}
+
+/// Ruled 2026-12-09 (n42-52), case (ii): a Timeout whose view lies where the
+/// receiver has no committee is answered 2 whether its signature is valid or
+/// not, with no signature check; 1 is given only after a check against the
+/// committee that governs the view. With the committee known the same bytes
+/// get 0 and 1. A fixed set (Profile 1, the only serving line) knows every
+/// view, so it never answers 2 here.
+#[test]
+fn a_view_without_a_committee_is_answered_two_never_one() {
+    let v = v13();
+    let ctx = ctx(&v);
+    let keys = Arc::new(keys(&v));
+    let valid = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+    let forged = hex_bytes(&v["messages"]["timeout_corrupted_signature"]["envelope"]);
+    let (_, view) = peek_kind_and_view(&valid).unwrap();
+    assert_eq!(peek_kind_and_view(&forged), Some((5, view)));
+    let slots = verify_slots();
+    let now = Instant::now();
+    let run = |committees: &Committees, bytes: &[u8]| {
+        let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+        let got = answer_with(
+            &mut receiver,
+            &slots,
+            PeerId::random(),
+            bytes,
+            now,
+            ctx,
+            committees,
+        );
+        (got, receiver.answered, receiver.rate_limit_entries())
+    };
+
+    // The set ends below the view (a later epoch), or starts above it (an
+    // epoch this receiver no longer has): 2 for both signatures, unchecked,
+    // the rate-limit entry kept.
+    for (first, last) in [(1, view - 1), (view + 1, u64::MAX)] {
+        let committees = Committees::Views {
+            first,
+            last,
+            keys: keys.clone(),
+        };
+        assert!(committees.for_view(view).is_none());
+        for bytes in [&valid, &forged] {
+            let ((code, checked), answered, entries) = run(&committees, bytes);
+            assert_eq!(code, RESULT_RATE_LIMITED, "{first}..={last}");
+            assert!(!checked, "no signature check");
+            assert_eq!(answered, [0, 0, 1]);
+            assert_eq!(entries, 1, "the entry is kept");
+        }
+    }
+
+    // The committee known, by range or fixed: 0 and 1, after the check.
+    let ranged = Committees::Views {
+        first: view,
+        last: view,
+        keys: keys.clone(),
+    };
+    for committees in [ranged, Committees::Fixed(keys)] {
+        assert_eq!(run(&committees, &valid).0, (RESULT_TAKEN, true));
+        assert_eq!(run(&committees, &forged).0, (RESULT_INVALID, true));
+        // A fixed set has every view's committee.
+        if matches!(committees, Committees::Fixed(_)) {
+            for view in [1, view, u64::MAX] {
+                assert!(committees.for_view(view).is_some());
+            }
+        }
+    }
 }
 
 /// The serving state: only a member (a validator that will run the consensus
