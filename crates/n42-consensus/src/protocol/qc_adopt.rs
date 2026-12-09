@@ -14,8 +14,8 @@
 //!   the QC jump (lock on it, move to
 //!   `qc.view + 1`, ask for sync, emit `ViewChanged`), exactly as the QC of
 //!   a far-future message. The jump is journalled as the jump always is: the
-//!   lock is offered as the view entry before the first signature in the new
-//!   view, and the orchestrator snapshots on `ViewChanged`;
+//!   QC is the durable view entry before the lock or the view moves (AM48
+//!   F8), and the orchestrator snapshots on `ViewChanged`;
 //! - below the view and above the lock: taken as the lock (AM38 item 1).
 //!
 //! The vote floor (AM43) and every vote clock are untouched: the jump casts
@@ -32,11 +32,23 @@ use crate::error::ConsensusResult;
 pub enum QcAdoption {
     /// At or above the view, verified: the engine jumped to `qc.view + 1`.
     Jumped,
-    /// Below the view (or the genesis QC): no jump; the QC raised the lock
-    /// if it was above it and verified.
+    /// Below the view (or the genesis QC), or a prepare-domain QC of the
+    /// view: no jump; the QC raised the lock if it was above it and
+    /// verified.
     NotAbove,
     /// At or above the view but it does not verify: ignored.
     Unverified,
+}
+
+/// The signing domain of a QC that enters a view, as far as the path knows
+/// it (AM48 1.2): a commit-domain QC of the current view casts no
+/// CommitVote before the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QcDomain {
+    /// A Decide, a commit-QC pull or the CP1 anchor: CommitQC exists.
+    Commit,
+    /// Either domain (a justify, a high QC, a reported QC).
+    Unknown,
 }
 
 impl ConsensusEngine {
@@ -44,16 +56,30 @@ impl ConsensusEngine {
     /// `commit_qc/1` answer, the CP1 anchor QC, a counted view report's QC).
     /// The caller may have verified it already; the engine verifies it again
     /// with the same check as a message-carried QC (either domain, the set
-    /// of the QC's own epoch). The genesis QC is ignored.
+    /// of the QC's own epoch). The genesis QC is ignored. These QCs are
+    /// commit-domain, so a QC of the current view casts no CommitVote
+    /// before the entry (AM48 1.2, objection 1).
     pub fn adopt_verified_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<QcAdoption> {
         if qc.view == 0 {
             return Ok(QcAdoption::NotAbove);
         }
-        if qc.view >= self.round_state.current_view() {
+        let view = self.round_state.current_view();
+        // n42-52's carrier rule: these answers carry no signature of their
+        // own, so a prepare-domain QC of the current view is taken in place
+        // (only a CommitQC decides V and moves the node to V + 1).
+        if qc.view == view
+            && self.resolve_qc_validator_set(qc).is_ok_and(|set| {
+                super::quorum::verify_qc_with_profile(qc, set, self.signing_profile).is_ok()
+            })
+        {
+            self.adopt_qc_if_higher(qc, true);
+            return Ok(QcAdoption::NotAbove);
+        }
+        if qc.view >= view {
             return match self.verify_qc_any_domain_or_known(qc) {
                 Ok(()) => {
                     self.note_verified_qc(qc);
-                    self.jump_to_verified_qc(qc, qc.view)?;
+                    self.jump_to_verified_qc(qc, qc.view, QcDomain::Commit)?;
                     Ok(QcAdoption::Jumped)
                 }
                 Err(error) => {
@@ -64,6 +90,23 @@ impl ConsensusEngine {
         }
         self.adopt_qc_if_higher(qc, false);
         Ok(QcAdoption::NotAbove)
+    }
+
+    /// AM48 1.2: a `/rpc/view_cert/1` reply's prepare-domain QC of the
+    /// current view V moves this node to V + 1 (ruling 2: the view_cert reply
+    /// moves the node even under the B+ hold).
+    /// The orchestrator first processes the reply as the PrepareQC(V) it
+    /// is (lock, and the CommitVote when it can be released now) and then
+    /// calls this while the node is still in V. Verified again in the
+    /// prepare domain; nothing happens for any other view.
+    pub fn enter_on_view_cert_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<bool> {
+        if qc.view == 0 || qc.view != self.round_state.current_view() {
+            return Ok(false);
+        }
+        let set = self.resolve_qc_validator_set(qc)?;
+        super::quorum::verify_qc_with_profile(qc, set, self.signing_profile)?;
+        self.note_verified_qc(qc);
+        self.jump_to_verified_qc(qc, qc.view, QcDomain::Unknown)
     }
 }
 
@@ -199,13 +242,14 @@ mod tests {
                 .iter()
                 .any(|o| matches!(o, EngineOutput::ViewChanged { new_view: 41 }))
         );
-        assert!(
-            journal.0.lock().unwrap().is_empty(),
-            "the jump signs nothing"
+        assert_eq!(
+            journal.0.lock().unwrap().clone(),
+            vec!["entry:qc:40".to_string()],
+            "the jump journals its entry first (AM48 F8) and signs nothing"
         );
 
-        // The first signature in the new view (a Timeout) is preceded by the
-        // view entry the jump earned.
+        // The first signature in the new view (a Timeout) follows the view
+        // entry the jump earned.
         engine.on_timeout().unwrap();
         let calls = journal.0.lock().unwrap().clone();
         assert_eq!(
