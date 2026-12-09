@@ -18,7 +18,7 @@ pub mod view_timer_anchor;
 mod vote_floor;
 mod voting;
 
-pub use pacemaker::Pacemaker;
+pub use pacemaker::{Pacemaker, SlotAnchor};
 pub use propose_gate::ProposeRefusal;
 pub use qc_adopt::QcAdoption;
 pub use quorum::{TimeoutCollector, VoteCollector};

@@ -1,10 +1,16 @@
-//! AM46: the slot-anchored view timer (Profile 1).
+//! AM46 / AM46a: the slot-anchored view timer (Profile 1).
 //!
 //! A view entered by a QC or TC (one this member has not timed out in) arms
-//! `anchor + timeout(c)`, and a restart arms `anchor + base_eff`, where
-//! `anchor` is the first slot start after the highQC block's slot that is
-//! not before `entry + δ`, capped at `entry + I`
-//! ([`n42_chainspec::profile1::profile1_view_timer_anchor_ms`]). Every
+//! `max(entry + timeout(c), anchor + m(c))`, and a restart arms the same at
+//! `c = 0` (`max(now + base_eff, anchor + m(0))`). `anchor` is AM46's: the
+//! first slot start after the highQC block's slot that is not before
+//! `entry + δ`, capped at `entry + I`
+//! ([`n42_chainspec::profile1::profile1_view_timer_anchor_ms`]). AM46a: the
+//! anchor only guarantees the margin `m(c) = min(timeout(c),
+//! ceil(timeout(c)·I / (2·base_eff)))` after the slot start
+//! ([`n42_chainspec::profile1::profile1_view_timer_margin_ms`]); AM46 added
+//! the whole timeout there. With `base >= ceil(3I / 2)` (chain 94) the
+//! deadline is `entry + timeout(c)` exactly, the AM45 timer. Every
 //! re-broadcast arm and the return from catch-up stay `now + base_eff`.
 //! Liveness only: no safety rule reads the clock or the deadline.
 
@@ -49,7 +55,7 @@ pub struct AnchorPoint {
 }
 
 impl AnchorPoint {
-    /// How long after the arming instant the timer starts counting.
+    /// `anchor − entry`: how long after the arming instant the anchor lies.
     pub fn delay(&self) -> Duration {
         Duration::from_millis(self.anchor_ms.saturating_sub(self.entry_ms))
     }
@@ -95,6 +101,11 @@ impl ViewTimerAnchor {
                     })
             }),
         )
+    }
+
+    /// The slot length `I` (ms) of the grid.
+    pub fn block_interval_ms(&self) -> u64 {
+        self.block_interval_ms
     }
 
     /// The anchor for a view entered now, whose highQC certifies `parent`.

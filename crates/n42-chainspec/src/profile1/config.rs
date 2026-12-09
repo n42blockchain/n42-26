@@ -550,6 +550,58 @@ pub fn profile1_view_timer_anchor_ms(
     u64::try_from(anchor).unwrap_or(u64::MAX)
 }
 
+/// AM46a item 1: the margin `m(c)` (ms) an anchored Profile-1 view timer
+/// keeps after the slot anchor, for `timeout_ms = timeout(c)`:
+///
+/// ```text
+/// m = min(T, ceil(T·I / (2·base_eff))) = min(T, (T·I + 2·base_eff − 1) / (2·base_eff))
+/// ```
+///
+/// Integer milliseconds, the product in 128 bits. `I = 0` gives 0. A zero
+/// `base_eff` (no Profile-1 genesis has one) gives `T`, the cap. It grows
+/// in proportion to the back-off and is `ceil(I / 2)` at `c = 0` when
+/// `base_eff >= I / 2`, the margin AM45's base lift gave.
+pub fn profile1_view_timer_margin_ms(
+    timeout_ms: u64,
+    block_interval_ms: u64,
+    base_eff_ms: u64,
+) -> u64 {
+    if block_interval_ms == 0 {
+        return 0;
+    }
+    if base_eff_ms == 0 {
+        return timeout_ms;
+    }
+    let divisor = 2 * u128::from(base_eff_ms);
+    let scaled = (u128::from(timeout_ms) * u128::from(block_interval_ms)).div_ceil(divisor);
+    u64::try_from(scaled).map_or(timeout_ms, |scaled| scaled.min(timeout_ms))
+}
+
+/// AM46a item 1: the deadline (unix ms) of a Profile-1 view timer armed at
+/// `entry_ms` with `timeout_ms = timeout(c)` and the AM46 anchor
+/// `anchor_ms` ([`profile1_view_timer_anchor_ms`], its cap `anchor <=
+/// entry + I` already applied):
+///
+/// ```text
+/// deadline = max(entry + T, anchor + m(c))
+/// ```
+///
+/// The restart arm is the same with `T = base_eff` (`c = 0`). Never
+/// earlier than the unanchored timer and never later than AM46's `anchor +
+/// T`; with `base >= ceil(3I / 2)` it is `entry + T` exactly. Saturates.
+pub fn profile1_view_timer_deadline_ms(
+    entry_ms: u64,
+    anchor_ms: u64,
+    timeout_ms: u64,
+    block_interval_ms: u64,
+    base_eff_ms: u64,
+) -> u64 {
+    let margin = profile1_view_timer_margin_ms(timeout_ms, block_interval_ms, base_eff_ms);
+    entry_ms
+        .saturating_add(timeout_ms)
+        .max(anchor_ms.saturating_add(margin))
+}
+
 /// `config.n42Profile`: the JSON number 1, nothing else (P4).
 fn check_profile_field(value: Option<&Value>) -> Result<(), Error> {
     match value {
