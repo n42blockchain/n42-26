@@ -16,8 +16,10 @@
 //! Receiver order (fixed by the standard; n42-52, 2026-12-09): rate limit by
 //! transport peer id, decode with the AM36 verdict gossip gives the same
 //! bytes (fail: 1), the committee that governs the Timeout's view (absent:
-//! 2), the sender's index against that committee (out of range: 1), a
-//! signature-check slot (none free: 2), BLS check of the sender's signature,
+//! 2), the sender's index against that committee (out of range: 1), the
+//! Timeout's HighQC signer-bitmap width against that committee's size
+//! (mismatch: 1), a signature-check slot (none free: 2),
+//! BLS check of the sender's signature,
 //! the delivered-to-engine set, engine. Another kind than a Timeout is
 //! answered 0 after the decode and takes none of the later steps.
 //! - The rate-limit key is `(peer, message kind, view)`, read from the
@@ -63,7 +65,10 @@ pub const CONSENSUS_MSG_PROTOCOL: &str = "/rpc/consensus_msg/1/ssz_snappy";
 pub const CONSENSUS_MSG_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Taken or ignored (a duplicate, a stale view, another kind).
 pub const RESULT_TAKEN: u8 = 0;
-/// Invalid: decode, AM36 validation or the signature check failed.
+/// Invalid: decode, AM36 validation or the signature check failed, or
+/// (judged before a signature-check slot is asked for) the Timeout's sender
+/// index or its HighQC's signer-bitmap width does not fit the committee that
+/// governs its view.
 pub const RESULT_INVALID: u8 = 1;
 /// Not accepted now; the sender backs off and may retry (n42-52,
 /// 2026-12-09): rate-limited, no signature-check slot free, or a receiver
@@ -117,6 +122,39 @@ pub fn sender_in_committee(envelope: &H2V4Envelope, keys: &[BlsPublicKey]) -> bo
             usize::try_from(timeout.sender).is_ok_and(|index| index < keys.len())
         }
         _ => false,
+    }
+}
+
+/// The width of an H2 signer bitmap: the count field, 0 for the empty field.
+/// The decoder has already checked the shape (exact length, zero padding),
+/// so this is the length the engine's bitmap gets (`h2_bridge`), which the
+/// engine compares with the set size (`collect_signer_keys`).
+fn signer_bitmap_width(bitmap: &[u8]) -> usize {
+    match bitmap {
+        [lo, hi, ..] => usize::from(u16::from_le_bytes([*lo, *hi])),
+        _ => 0,
+    }
+}
+
+/// Whether a QC's signer bitmap is `committee_size` wide. A QC for view 0 is
+/// not judged: the engine takes a genesis QC whatever its bitmap
+/// (`verify_embedded_qc`), and the receiver must not refuse what the engine
+/// would accept.
+fn qc_width_fits(qc: &crate::h2_wire::H2QuorumCertificate, committee_size: usize) -> bool {
+    qc.view == 0 || signer_bitmap_width(&qc.signers_bitmap) == committee_size
+}
+
+/// Whether a Timeout envelope's HighQC fits the committee that governs its
+/// view: its signer bitmap is `keys.len()` wide (n42-52, 2026-12-09: a check
+/// against the committee, so only after the committee lookup and only for a
+/// Timeout). A piggybacked HighTC, and the HighQC inside it, is not judged
+/// by width: an honest node forwards a higher TC it has not verified (gov5's
+/// rule, as n42-rs follows), and its views were already checked with the
+/// decode (AM36). `true` for another kind.
+pub fn certificates_fit_committee(envelope: &H2V4Envelope, keys: &[BlsPublicKey]) -> bool {
+    match &envelope.message {
+        H2Message::Timeout(timeout) => qc_width_fits(&timeout.high_qc, keys.len()),
+        _ => true,
     }
 }
 
@@ -357,9 +395,11 @@ impl ConsensusMsgReceiver {
     /// the sender's index against that committee, then a signature-check
     /// slot. Without that committee the answer is 2 and no slot is taken
     /// ([`Self::no_committee`]); a sender index that committee does not
-    /// have is answered 1, before a slot is asked for
-    /// ([`Self::not_a_member`]); with no slot free the answer is 2. In
-    /// every case the budget entry stays consumed.
+    /// have, or a HighQC whose signer bitmap is not that committee's width,
+    /// is answered 1, before a slot is asked for
+    /// ([`Self::not_a_member`], [`Self::certificate_width_mismatch`]); with
+    /// no slot free the answer is 2. In every case the budget entry stays
+    /// consumed.
     pub fn receive(
         &mut self,
         peer: PeerId,
@@ -378,6 +418,9 @@ impl ConsensusMsgReceiver {
                 };
                 if !sender_in_committee(&envelope, keys) {
                     return Received::Answer(self.not_a_member());
+                }
+                if !certificates_fit_committee(&envelope, keys) {
+                    return Received::Answer(self.certificate_width_mismatch());
                 }
                 match slots.clone().try_acquire_owned() {
                     Ok(permit) => Received::Verify(envelope, keys.clone(), permit),
@@ -409,6 +452,17 @@ impl ConsensusMsgReceiver {
     /// kept (n42-52, 2026-12-09). The check needs only the committee, so a
     /// full set of slots does not turn this 1 into a 2.
     fn not_a_member(&mut self) -> u8 {
+        self.count(RESULT_INVALID);
+        RESULT_INVALID
+    }
+
+    /// A Timeout whose HighQC signer bitmap is not the width of the committee
+    /// that governs its view: answered 1 once that committee
+    /// is known, before a slot is asked for and with no signature check,
+    /// its rate-limit entry kept and nothing more held against the peer:
+    /// the HighQC is not covered by the Timeout's signature (n42-52,
+    /// 2026-12-09).
+    fn certificate_width_mismatch(&mut self) -> u8 {
         self.count(RESULT_INVALID);
         RESULT_INVALID
     }
