@@ -199,6 +199,12 @@ impl CommittedTip {
         let _ = self.inner.pivot.set(pivot);
     }
 
+    /// A CP1 node's first block with a body, P + 1: the lowest block whose
+    /// logs it can read.
+    fn first_body(&self) -> Option<u64> {
+        self.inner.pivot.get().map(|pivot| pivot.saturating_add(1))
+    }
+
     /// Gives the resolver the execution layer's chain. Once only.
     pub fn set_chain(&self, chain: Arc<dyn ChainLookup>) {
         let _ = self.inner.chain.set(chain);
@@ -825,14 +831,14 @@ impl Filters {
         installed
     }
 
-    fn install(&self, kind: FilterKind, head: u64) -> String {
+    /// Installs a filter whose first poll reads from `next`.
+    fn install(&self, kind: FilterKind, next: u64) -> String {
         let id = format!("{:#034x}", rand::random::<u128>());
         self.lock().insert(
             id.clone(),
             Installed {
                 kind,
-                // As reth: the first poll starts at the head at install.
-                next: head,
+                next,
                 polled: Instant::now(),
             },
         );
@@ -949,6 +955,21 @@ fn refused_while_unknown(method: &str, params: Option<&RawValue>) -> bool {
     }
 }
 
+/// Whether `params` are named: a non-empty JSON object.
+fn named_params(params: Option<&RawValue>) -> bool {
+    params
+        .and_then(|params| serde_json::from_str::<Map<String, Value>>(params.get()).ok())
+        .is_some_and(|named| !named.is_empty())
+}
+
+fn named_params_error(method: &str) -> ErrorObjectOwned {
+    ErrorObject::owned(
+        INVALID_PARAMS_CODE,
+        format!("{method}: named parameters are not supported; send them by position"),
+        None::<()>,
+    )
+}
+
 /// What [`CommittedLatest::call`] does with a request.
 enum Action {
     /// Refused: the committed head is not known yet.
@@ -982,8 +1003,17 @@ impl<S> CommittedLatest<S> {
             Latest::Unknown if refused_while_unknown(&request.method, params) => {
                 return Action::Unavailable;
             }
+            Latest::Unknown if named_params(params) => {
+                return Action::Answer(Err(named_params_error(&request.method)));
+            }
             Latest::Unknown => return Action::Forward(None),
         };
+        // Named parameters are read by none of the resolvers below: a
+        // forwarded request would see the execution layer's `latest`, and a
+        // filter would be installed there instead of here.
+        if named_params(params) {
+            return Action::Answer(Err(named_params_error(&request.method)));
+        }
         if let Some(op) = filter_op(&request.method, params) {
             return match op {
                 Ok(op) => Action::Filter(op, head),
@@ -1039,14 +1069,27 @@ where
     async fn filter(&self, request: Request<'_>, op: FilterOp, head: u64) -> MethodResponse {
         let id = request.id.clone();
         match op {
-            FilterOp::New(filter) => response(
-                id,
-                Ok(Value::String(
-                    self.filters.install(FilterKind::Logs(filter), head),
-                )),
-            ),
+            FilterOp::New(filter) => {
+                // As reth, the first poll starts at the head at install. A
+                // CP1 node at its pivot has no body for it: there the first
+                // poll starts at the first block with one, or it would be
+                // refused and the blocks committed meanwhile skipped. A
+                // filter with a range of its own is read at that range.
+                let ranged = filter.contains_key("fromBlock") || filter.contains_key("blockHash");
+                let next = match self.tip.first_body() {
+                    Some(first) if !ranged => head.max(first),
+                    _ => head,
+                };
+                response(
+                    id,
+                    Ok(Value::String(
+                        self.filters.install(FilterKind::Logs(filter), next),
+                    )),
+                )
+            }
             FilterOp::NewBlocks => response(
                 id,
+                // As reth: the first poll starts at the head at install.
                 Ok(Value::String(
                     self.filters.install(FilterKind::Blocks, head),
                 )),

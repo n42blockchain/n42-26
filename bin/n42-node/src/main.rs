@@ -1546,6 +1546,24 @@ fn starhub_disabled(profile1_node: bool, starhub_port: u16) -> bool {
     profile1_node && starhub_port == 0
 }
 
+/// The mobile hub port from `N42_STARHUB_PORT` (`raw`); 9443 when unset.
+/// On Profile 1 a value that is not a port stops the start: an operator who
+/// wrote `off` must not get a listener on the default port. The other
+/// product lines keep falling back to the default.
+fn starhub_port(profile1_node: bool, raw: Option<&str>) -> eyre::Result<u16> {
+    const DEFAULT: u16 = 9443;
+    let Some(raw) = raw else {
+        return Ok(DEFAULT);
+    };
+    match raw.parse() {
+        Ok(port) => Ok(port),
+        Err(error) if profile1_node => Err(eyre::eyre!(
+            "N42_STARHUB_PORT={raw:?} is not a port ({error}); use 0 to switch the mobile hub off"
+        )),
+        Err(_) => Ok(DEFAULT),
+    }
+}
+
 fn n42_listen_ip() -> eyre::Result<std::net::Ipv4Addr> {
     std::env::var("N42_LISTEN_IP")
         .unwrap_or_else(|_| "0.0.0.0".into())
@@ -4370,7 +4388,10 @@ fn main() {
                     }
                 }
 
-                let starhub_port = env_parse("N42_STARHUB_PORT").unwrap_or(9443);
+                let starhub_port = starhub_port(
+                    profile1_node,
+                    std::env::var("N42_STARHUB_PORT").ok().as_deref(),
+                )?;
                 let shard_count = env_parse("N42_STARHUB_SHARDS").unwrap_or(1);
                 let low_mem = env_bool("N42_LOW_MEMORY");
                 let max_conns_per_shard: usize = env_parse("N42_STARHUB_MAX_CONNS")
@@ -5450,7 +5471,22 @@ fn jemalloc_counters() -> Vec<(&'static str, u64)> {
 
 #[cfg(test)]
 mod starhub_switch_tests {
-    use super::starhub_disabled;
+    use super::{starhub_disabled, starhub_port};
+
+    /// On Profile 1 a value that is not a port stops the start instead of
+    /// binding the default port; unset is still the default, and the other
+    /// product lines keep their fallback.
+    #[test]
+    fn an_unreadable_port_stops_a_profile1_node() {
+        assert_eq!(starhub_port(true, None).unwrap(), 9443);
+        assert_eq!(starhub_port(true, Some("0")).unwrap(), 0);
+        assert_eq!(starhub_port(true, Some("9740")).unwrap(), 9740);
+        for raw in ["off", "0 ", "-0", "", "65536", "0x0"] {
+            let error = starhub_port(true, Some(raw)).unwrap_err().to_string();
+            assert!(error.contains("N42_STARHUB_PORT"), "{raw:?}: {error}");
+            assert_eq!(starhub_port(false, Some(raw)).unwrap(), 9443, "{raw:?}");
+        }
+    }
 
     /// Port 0 switches the hub off on Profile 1 only; any other port, and
     /// port 0 on the other product lines, starts it as before.

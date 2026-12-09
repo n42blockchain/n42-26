@@ -998,6 +998,71 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
         assert_eq!(answer["error"]["data"]["requested"], json!("0x5"), "{what}");
     }
 
+    // The spellings the server reads as a block below the first body are
+    // refused like the canonical one (review M1).
+    let padded = format!("0x{:064x}", 5);
+    for from in ["0X5", padded.as_str()] {
+        let filter = result(&url, "eth_newFilter", json!([{"fromBlock": from}])).await;
+        for (method, params) in [
+            ("eth_getFilterLogs", json!([filter])),
+            ("eth_getLogs", json!([{"fromBlock": from}])),
+        ] {
+            let answer = post(&url, call(1, method, params)).await;
+            assert_eq!(
+                answer["error"]["code"],
+                json!(BELOW_SNAPSHOT_CODE),
+                "{method} {from}: {answer}"
+            );
+            assert_eq!(answer["error"]["data"]["requested"], json!("0x5"), "{from}");
+        }
+    }
+    for from in ["Earliest", "EARLIEST"] {
+        let filter = result(&url, "eth_newFilter", json!([{"fromBlock": from}])).await;
+        for (method, params) in [
+            ("eth_getFilterLogs", json!([filter])),
+            ("eth_getLogs", json!([{"fromBlock": from}])),
+        ] {
+            let answer = post(&url, call(1, method, params)).await;
+            assert_eq!(
+                answer["error"]["code"],
+                json!(BELOW_SNAPSHOT_CODE),
+                "{method} {from}: {answer}"
+            );
+        }
+    }
+    for from in ["0X5", "0x_5", "0o5", "0b101", "5_"] {
+        let answer = post(&url, call(1, "trace_filter", json!([{"fromBlock": from}]))).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BELOW_SNAPSHOT_CODE),
+            "trace_filter {from}: {answer}"
+        );
+    }
+    // Named parameters are refused, never forwarded unchecked (review M2).
+    for (method, params) in [
+        ("eth_newFilter", json!({"filter": {"fromBlock": "0x5"}})),
+        ("eth_getLogs", json!({"filter": {"fromBlock": "0x5"}})),
+        ("trace_filter", json!({"filter": {"fromBlock": "0x5"}})),
+        (
+            "eth_getBalance",
+            json!({"address": who, "block_number": "0x5"}),
+        ),
+    ] {
+        let answer = post(&url, call(1, method, params)).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(INVALID_PARAMS_CODE),
+            "{method}: {answer}"
+        );
+    }
+    // A filter installed at N = P starts at the first block with a body:
+    // its first poll is empty, not refused (review M3).
+    let early = result(&url, "eth_newFilter", json!([{}])).await;
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([early])).await,
+        json!([])
+    );
+
     let ancestor = post(
         &url,
         call(1, "eth_getBlockByHash", json!([h(P - 1), false])),
@@ -1043,6 +1108,89 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
         &post(&url, call(1, "eth_getBlockByNumber", json!(["0xa", false]))).await,
         "P stays below the first body",
     );
+    // The filter installed at N = P receives P + 1, and P + 2 after it.
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([early])).await,
+        json!([{"blockNumber": "0xb", "blockHash": h(P + 1)}])
+    );
+    d1.el_head(P + 2);
+    d1.commit(P + 2);
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([early])).await,
+        json!([{"blockNumber": "0xc", "blockHash": h(P + 2)}])
+    );
+}
+
+/// A CP1 node without a committed head (an observer): filter requests reach
+/// the CP1 gate itself, which refuses a range below the first body when the
+/// filter is installed (review L4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cp1_observer_refuses_a_filter_below_the_snapshot_at_install() {
+    use crate::cp1_rpc::{BELOW_SNAPSHOT_CODE, Cp1SnapshotLayer, SnapshotBounds, SnapshotHashes};
+    use jsonrpsee::types::error::METHOD_NOT_FOUND_CODE;
+    const P: u64 = 10;
+    let chain = Arc::new(MockChain::default());
+    chain.best.store(P + 2, Ordering::SeqCst);
+    let tip = CommittedTip::default();
+    let bounds = SnapshotBounds::at(P, h(P + 1));
+    let hashes = SnapshotHashes::default();
+    assert!(hashes.fill((bounds.headers_from..=P).map(|number| (h(number), number))));
+    let server = Server::builder()
+        .set_rpc_middleware(
+            RpcServiceBuilder::new()
+                .layer(CommittedPinLayer::new(tip.clone()))
+                .layer(ConcurrentBatchLayer::default())
+                .layer(CommittedLatestLayer::new(tip))
+                .layer(Cp1SnapshotLayer::new(bounds).with_hashes(hashes)),
+        )
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let _server = server.start(mock_reth(chain));
+
+    let padded = format!("0x{:064x}", 5);
+    for filter in [
+        json!({"fromBlock": "0x5"}),
+        json!({"fromBlock": "0X5"}),
+        json!({"fromBlock": padded}),
+        json!({"toBlock": "0x5"}),
+        json!({"blockHash": h(P)}),
+    ] {
+        for method in ["eth_newFilter", "trace_filter"] {
+            if method == "trace_filter" && filter.get("fromBlock") == Some(&json!(padded)) {
+                continue;
+            }
+            let answer = post(&url, call(1, method, json!([filter]))).await;
+            assert_eq!(
+                answer["error"]["code"],
+                json!(BELOW_SNAPSHOT_CODE),
+                "{method} {filter}: {answer}"
+            );
+        }
+    }
+    // Named parameters: refused by the gate.
+    for method in ["eth_newFilter", "trace_filter", "eth_getLogs"] {
+        let answer = post(
+            &url,
+            call(1, method, json!({"filter": {"fromBlock": "0x5"}})),
+        )
+        .await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(INVALID_PARAMS_CODE),
+            "{method}: {answer}"
+        );
+    }
+    // A range the node holds is forwarded: the mock has neither method.
+    for method in ["eth_newFilter", "trace_filter"] {
+        let answer = post(&url, call(1, method, json!([{"fromBlock": "0xb"}]))).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(METHOD_NOT_FOUND_CODE),
+            "{method}: {answer}"
+        );
+    }
 }
 
 #[test]

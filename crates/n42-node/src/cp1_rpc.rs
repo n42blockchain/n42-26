@@ -19,11 +19,19 @@
 //! - still serves block 0 (genesis is stored for real) for header and block
 //!   requests;
 //! - gates the range methods by both ends of their range: `eth_getLogs` and
-//!   `eth_newFilter` (`fromBlock`, `toBlock`, `blockHash`; a filter that
-//!   could only return part of its range is refused when it is installed),
-//!   and `trace_filter` (`fromBlock`, `toBlock`; traces need bodies, so the
-//!   lowest block is `number`, and block 0 is refused like any other block
-//!   below it).
+//!   `eth_newFilter` (`fromBlock`, `toBlock`, `blockHash`), and
+//!   `trace_filter` (`fromBlock`, `toBlock`, `blockHash`; traces need bodies,
+//!   so the lowest block is `number`, and block 0 is refused like any other
+//!   block below it). `eth_newFilter` reaches this layer only on a node
+//!   without a committed head, where it is refused when it is installed.
+//!   With a committed head [`crate::committed_rpc`] keeps the filter and
+//!   reads it through `eth_getLogs`, so the refusal comes when the filter is
+//!   read;
+//! - reads every block parameter with the server's own types, so each
+//!   spelling the server accepts is checked, and answers "invalid params"
+//!   (`-32602`) to what it cannot read on a gated method: a block or filter
+//!   the server's types reject, and named (object) parameters. It never
+//!   forwards a gated request it has not checked.
 //!
 //! The init indexes the real headers `headersFrom..=H` by hash, and reth
 //! reads each as a block with an empty body (H included: the bundle carries
@@ -238,37 +246,57 @@ enum Gate {
     Rewrite(Value),
     /// Answer with this error.
     Refuse(u64),
+    /// Answer "invalid params": the gate cannot read the request.
+    Invalid(String),
 }
 
-/// A block parameter: a quantity, a tag, a hash, or an EIP-1898 object.
-enum BlockRef {
+/// One way the server may read a block parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reading {
     Number(u64),
     Earliest,
+    /// `latest`, `pending`, `safe` or `finalized`: never below the snapshot.
+    Tag,
     Hash(B256),
-    Other,
 }
 
-fn block_ref(value: &Value) -> BlockRef {
-    let text = match value {
-        Value::String(text) => text.as_str(),
-        Value::Object(object) => match (object.get("blockNumber"), object.get("blockHash")) {
-            (Some(Value::String(text)), _) => text.as_str(),
-            (None, Some(Value::String(hash))) => {
-                return hash.parse().map_or(BlockRef::Other, BlockRef::Hash);
-            }
-            _ => return BlockRef::Other,
-        },
-        _ => return BlockRef::Other,
-    };
-    if text == "earliest" {
-        return BlockRef::Earliest;
+impl From<alloy_eips::BlockNumberOrTag> for Reading {
+    fn from(block: alloy_eips::BlockNumberOrTag) -> Self {
+        use alloy_eips::BlockNumberOrTag::*;
+        match block {
+            Number(n) => Self::Number(n),
+            Earliest => Self::Earliest,
+            Latest | Pending | Safe | Finalized => Self::Tag,
+        }
     }
-    if text.len() == 66 {
-        return text.parse().map_or(BlockRef::Other, BlockRef::Hash);
+}
+
+/// Every way the server may read `value` as a block: as a number or tag
+/// (`eth_getBlockByNumber` and the like) and as a block id (a hash, or an
+/// EIP-1898 object). The server's own types do the reading, so the gate
+/// accepts exactly the spellings the server accepts: tags in any case, an
+/// upper-case `0X`, a quantity padded with zeros to the length of a hash.
+/// The gate does not know which of the two types a method takes, so a
+/// string both read is checked both ways. `hash_only`: the parameter of a
+/// by-hash method, a hash and nothing else. Empty when nothing reads it.
+fn readings(value: &Value, hash_only: bool) -> Vec<Reading> {
+    if hash_only {
+        return serde_json::from_value::<B256>(value.clone())
+            .map(Reading::Hash)
+            .into_iter()
+            .collect();
     }
-    text.strip_prefix("0x")
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        .map_or(BlockRef::Other, BlockRef::Number)
+    let mut readings = Vec::new();
+    if let Ok(block) = serde_json::from_value::<alloy_eips::BlockNumberOrTag>(value.clone()) {
+        readings.push(block.into());
+    }
+    match serde_json::from_value::<alloy_eips::BlockId>(value.clone()) {
+        Ok(alloy_eips::BlockId::Number(block)) => readings.push(block.into()),
+        Ok(alloy_eips::BlockId::Hash(hash)) => readings.push(Reading::Hash(hash.block_hash)),
+        Err(_) => {}
+    }
+    readings.dedup();
+    readings
 }
 
 /// Replaces the block in `slot` (a string or an EIP-1898 object) by `number`.
@@ -282,47 +310,118 @@ fn set_block(slot: &mut Value, number: u64) {
     }
 }
 
-/// Checks one block reference; maps `earliest` in place.
+/// Why the gate does not forward a request.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// A block below what the node holds.
+    Below(u64),
+    /// Parameters the gate cannot read. It never forwards what it has not
+    /// checked.
+    Unreadable(String),
+}
+
+/// Checks one reading against the lowest block of `kind`. `Ok(true)` when
+/// it is `earliest`, which the caller maps.
+fn check_reading(
+    reading: Reading,
+    kind: Kind,
+    bounds: &SnapshotBounds,
+    hashes: &SnapshotHashes,
+) -> Result<bool, Refusal> {
+    let lowest = bounds.lowest(kind);
+    match reading {
+        // Genesis is stored for real; its header and block are served.
+        Reading::Number(0) if matches!(kind, Kind::Header | Kind::Block) => Ok(false),
+        Reading::Number(n) if n < lowest => Err(Refusal::Below(n)),
+        Reading::Hash(hash) => match hashes.number(&hash) {
+            Some(n) if n < lowest => Err(Refusal::Below(n)),
+            _ => Ok(false),
+        },
+        Reading::Earliest => Ok(true),
+        Reading::Number(_) | Reading::Tag => Ok(false),
+    }
+}
+
+/// Checks one block parameter; maps `earliest` in place.
 fn check_ref(
     slot: &mut Value,
+    hash_only: bool,
     kind: Kind,
     bounds: &SnapshotBounds,
     hashes: &SnapshotHashes,
     rewritten: &mut bool,
-) -> Result<(), u64> {
-    let lowest = bounds.lowest(kind);
-    match block_ref(slot) {
-        // Genesis is stored for real; its header and block are served.
-        BlockRef::Number(0) if matches!(kind, Kind::Header | Kind::Block) => Ok(()),
-        BlockRef::Number(n) if n < lowest => Err(n),
-        BlockRef::Hash(hash) => match hashes.number(&hash) {
-            Some(n) if n < lowest => Err(n),
-            _ => Ok(()),
-        },
-        BlockRef::Earliest => {
-            set_block(slot, lowest);
-            *rewritten = true;
-            Ok(())
-        }
-        _ => Ok(()),
+) -> Result<(), Refusal> {
+    // An explicit null is an omitted block: `latest`.
+    if slot.is_null() {
+        return Ok(());
     }
+    let readings = readings(slot, hash_only);
+    if readings.is_empty() {
+        return Err(Refusal::Unreadable(format!("invalid block: {slot}")));
+    }
+    let mut earliest = false;
+    for reading in readings {
+        earliest |= check_reading(reading, kind, bounds, hashes)?;
+    }
+    if earliest {
+        set_block(slot, bounds.lowest(kind));
+        *rewritten = true;
+    }
+    Ok(())
 }
 
-/// Checks one end of a `trace_filter` range: a quantity as a hex or decimal
-/// string or a JSON number. Anything else is the method's to reject.
-fn check_quantity(slot: &Value, lowest: u64) -> Result<(), u64> {
-    let number = match slot {
-        Value::String(text) => match text.strip_prefix("0x") {
-            Some(hex) => u64::from_str_radix(hex, 16).ok(),
-            None => text.parse().ok(),
-        },
-        Value::Number(number) => number.as_u64(),
-        _ => None,
-    };
-    match number {
-        Some(n) if n < lowest => Err(n),
-        _ => Ok(()),
+/// Checks an `eth_getLogs` / `eth_newFilter` filter, read as the server
+/// reads it; maps `earliest` in place.
+fn check_log_filter(
+    filter: &mut Value,
+    bounds: &SnapshotBounds,
+    hashes: &SnapshotHashes,
+    rewritten: &mut bool,
+) -> Result<(), Refusal> {
+    use alloy_rpc_types_eth::{Filter, FilterBlockOption};
+    let parsed = serde_json::from_value::<Filter>(filter.clone())
+        .map_err(|error| Refusal::Unreadable(format!("invalid filter: {error}")))?;
+    let lowest = bounds.lowest(Kind::Logs);
+    match parsed.block_option {
+        FilterBlockOption::AtBlockHash(hash) => {
+            check_reading(Reading::Hash(hash), Kind::Logs, bounds, hashes)?;
+        }
+        FilterBlockOption::Range {
+            from_block,
+            to_block,
+        } => {
+            for (field, block) in [("fromBlock", from_block), ("toBlock", to_block)] {
+                let Some(block) = block else { continue };
+                if check_reading(block.into(), Kind::Logs, bounds, hashes)?
+                    && let Value::Object(filter) = filter
+                {
+                    filter.insert(field.into(), Value::String(format!("{lowest:#x}")));
+                    *rewritten = true;
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+/// Checks a `trace_filter` filter, read as the server reads it: plain
+/// quantities for the range, or a block hash.
+fn check_trace_filter(
+    filter: &Value,
+    bounds: &SnapshotBounds,
+    hashes: &SnapshotHashes,
+) -> Result<(), Refusal> {
+    use alloy_rpc_types_trace::filter::TraceFilter;
+    let parsed = serde_json::from_value::<TraceFilter>(filter.clone())
+        .map_err(|error| Refusal::Unreadable(format!("invalid trace filter: {error}")))?;
+    // An omitted end defaults to `latest`.
+    for number in [parsed.from_block, parsed.to_block].into_iter().flatten() {
+        check_reading(Reading::Number(number), Kind::Traces, bounds, hashes)?;
+    }
+    if let Some(hash) = parsed.block_hash {
+        check_reading(Reading::Hash(hash), Kind::Traces, bounds, hashes)?;
+    }
+    Ok(())
 }
 
 fn gate(
@@ -342,42 +441,33 @@ fn gate(
         return Gate::Pass;
     };
     let mut rewritten = false;
-    let result = match (&mut value, kind) {
-        (Value::Array(items), Kind::Logs) => match items.get_mut(index) {
-            Some(Value::Object(filter)) => {
-                let mut result = Ok(());
-                for field in ["fromBlock", "toBlock", "blockHash"] {
-                    if let Some(slot) = filter.get_mut(field) {
-                        result = result.and(check_ref(slot, kind, bounds, hashes, &mut rewritten));
-                    }
-                }
-                result
+    let result = match &mut value {
+        Value::Array(items) => match (items.get_mut(index), kind) {
+            // An omitted block defaults to `latest`; an omitted filter is
+            // the method's to reject.
+            (None, _) => Ok(()),
+            (Some(filter), Kind::Logs) => check_log_filter(filter, bounds, hashes, &mut rewritten),
+            (Some(filter), Kind::Traces) => check_trace_filter(filter, bounds, hashes),
+            (Some(slot), _) => {
+                // `eth_getBlockByHash` and the like take a hash only.
+                let hash_only = method.contains("Hash");
+                check_ref(slot, hash_only, kind, bounds, hashes, &mut rewritten)
             }
-            _ => Ok(()),
         },
-        (Value::Array(items), Kind::Traces) => match items.get(index) {
-            Some(Value::Object(filter)) => {
-                let lowest = bounds.lowest(kind);
-                let mut result = Ok(());
-                // An omitted end defaults to `latest`.
-                for field in ["fromBlock", "toBlock"] {
-                    if let Some(slot) = filter.get(field) {
-                        result = result.and(check_quantity(slot, lowest));
-                    }
-                }
-                result
-            }
-            _ => Ok(()),
-        },
-        (Value::Array(items), _) => match items.get_mut(index) {
-            Some(slot) => check_ref(slot, kind, bounds, hashes, &mut rewritten),
-            // An omitted block defaults to `latest`.
-            None => Ok(()),
-        },
-        _ => Ok(()),
+        // No parameters at all.
+        Value::Null => Ok(()),
+        Value::Object(named) if named.is_empty() => Ok(()),
+        // Named parameters would reach the method unchecked: the gate reads
+        // blocks by position only.
+        Value::Object(_) => Err(Refusal::Unreadable(format!(
+            "{method}: named parameters are not supported on a node started from a snapshot; \
+             send them by position"
+        ))),
+        other => Err(Refusal::Unreadable(format!("invalid parameters: {other}"))),
     };
     match result {
-        Err(requested) => Gate::Refuse(requested),
+        Err(Refusal::Below(requested)) => Gate::Refuse(requested),
+        Err(Refusal::Unreadable(message)) => Gate::Invalid(message),
         Ok(()) if rewritten => Gate::Rewrite(value),
         Ok(()) => Gate::Pass,
     }
@@ -459,6 +549,14 @@ impl<S> Cp1SnapshotService<S> {
             Gate::Refuse(requested) => Action::Answer(MethodResponse::error(
                 request.id.clone().into_owned(),
                 bounds.below_error(requested),
+            )),
+            Gate::Invalid(message) => Action::Answer(MethodResponse::error(
+                request.id.clone().into_owned(),
+                ErrorObject::owned(
+                    jsonrpsee::types::error::INVALID_PARAMS_CODE,
+                    message,
+                    None::<()>,
+                ),
             )),
         }
     }

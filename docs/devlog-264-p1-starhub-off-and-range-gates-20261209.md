@@ -44,9 +44,10 @@ blocks and `eth_getLogs` ranges below the snapshot, but two range methods passed
 
 ### Change
 - `eth_newFilter` is gated like `eth_getLogs`: `fromBlock`, `toBlock` and `blockHash`, with `earliest` mapped to
-  the first block with a body. A filter that could only return part of its range is refused when it is installed.
+  the first block with a body. On a node without a committed head a filter that could only return part of its
+  range is refused when it is installed.
 - `trace_filter` is gated by `fromBlock` and `toBlock` (new `Kind::Traces`; lowest block = the first block with a
-  body). The ends are plain quantities, accepted as hex or decimal strings or JSON numbers. Block 0 is refused:
+  body). The ends are plain quantities, read as the server reads them (section 3). Block 0 is refused:
   genesis is stored, but there is no gap-free range from it. An omitted end is `latest` and passes.
 - Both answer `-32010 "block below the snapshot"` with the usual `data`.
 
@@ -54,8 +55,9 @@ blocks and `eth_getLogs` ranges below the snapshot, but two range methods passed
 The committed-head layer keeps log filters itself and sits outside the CP1 layer, so `eth_newFilter` does not
 reach the gate there. The filter is installed, and `eth_getFilterLogs` / `eth_getFilterChanges` answer `-32010`
 when the stored range starts below the snapshot, because the layer reads the filter through `eth_getLogs`, which
-is gated. The answer is an error, never a partial list. Refusing at install there would need the committed layer
-to know the snapshot bounds; not done.
+is gated. For a request the gate reads (section 3) the answer is an error, not a partial list. Refusing at
+install there would need the committed layer to know the snapshot bounds; not done. Such a filter fails on every
+read; reth would serve its new blocks.
 
 ### Not gated (listed, not hacked)
 - `eth_feeHistory`: its range is `newestBlock - blockCount + 1 ..= newestBlock` and can reach below the first real
@@ -65,12 +67,80 @@ to know the snapshot bounds; not done.
 - Filters read by id (`eth_getFilterLogs`, `eth_getFilterChanges`): no range in the request; covered at install
   or through `eth_getLogs` as described above.
 - Native-snapshot (non-CP1) nodes have no such gate at all (devlog 262).
+- IPC: reth applies `rpc_middleware` to HTTP and WS only, so no layer of this stack (pin, committed head, CP1
+  gate) sees an IPC request. Local access only; pre-existing.
+- `trace_filter` with only `blockHash`: reth 2.11 ignores the hash and traces `latest`. The gate refuses a hash
+  of a block below the first body, but while `latest` is still the pivot H the answer is an empty list from H's
+  placeholder body, not `-32010`. The window closes when H + 1 commits.
+- Methods outside the `gated()` table (for example `eth_getTransactionByHash`, `eth_getTransactionReceipt`,
+  `debug_traceTransaction`, `trace_transaction`, `eth_callMany`, `eth_simulateV1`) are forwarded as before.
 
 ### Tests
 - `a_log_filter_is_refused_when_it_is_installed`, `a_trace_filter_range_below_the_first_body_is_refused`
   (`cp1_rpc/tests.rs`).
 - `a_cp1_start_answers_latest_at_the_pivot_without_its_body` (the node's middleware order) now also reads a
   filter installed below the snapshot and calls `trace_filter` there.
+
+## 3. Review of 231d8bc0: the gate reads what the server reads
+
+Review: `/data/n42-build/audit-notes/n42-26-pr155-review-231d8bc0.md`. The hub half held; the gate half held for
+canonical requests only. Fixed in the same PR.
+
+### M1: spellings
+The gate compared tags case-sensitively and parsed quantities with `from_str_radix`. The server accepts more:
+`0X5`, `Earliest`, a quantity padded with zeros to 64 digits (which the gate took for an unknown hash), and for
+`trace_filter` (ruint) `0x_5`, `0o5`, `0b101`, `5_`. Each passed the gate and named block 5. The first three also
+passed the `eth_getLogs` gate before this PR.
+
+- Decision: the gate no longer has a parser of its own. It deserialises with the server's types:
+  `alloy_rpc_types_eth::Filter` for `eth_getLogs` / `eth_newFilter`, `alloy_rpc_types_trace::filter::TraceFilter`
+  for `trace_filter`, `BlockNumberOrTag` and `BlockId` for single block parameters, `B256` for by-hash methods.
+  Whatever spelling the server reads, the gate reads the same number.
+- Considered and dropped: normalising the string (lower-case, strip `_`) before the old parser. It would be a
+  second copy of alloy's and ruint's rules and would drift with them.
+- The gate does not know whether a method takes a `BlockNumberOrTag` or a `BlockId`, and a zero-padded 66-character
+  string is a number for the first and a hash for the second. It is checked both ways (`readings()`).
+- A gated request the gate cannot read is answered `-32602` (invalid params) and not forwarded: a block or filter
+  the server's types reject, a block of the wrong JSON type. Before, these passed for the method to reject. An
+  explicit `null` block and an omitted trailing block are still `latest` and pass.
+- `trace_filter` with `"fromBlock": "earliest"` was passed for reth to reject; it is now `-32602` from the gate.
+
+### M2: named parameters
+jsonrpsee decodes object params by name, and both layers read params by position only, so
+`{"params": {"filter": {"fromBlock": "0x5"}}}` passed both.
+
+- Decision: refuse, not map. The CP1 gate answers `-32602` to non-empty object params on a gated method. The
+  committed-head layer answers `-32602` to them on every method it resolves (`reads_latest`), once a head is known
+  or while the start-up decision is pending; there the hole was not a snapshot matter only: a named request read
+  the execution layer's `latest`, and a named `eth_newFilter` was installed in reth's store instead of the layer's.
+- Considered and dropped: mapping by reth's argument names. The names are Rust identifiers of a dependency
+  (`filter`, `block_number`, ...), not an API, and no client of ours sends named params.
+- Not changed: a pass-through node that is not a CP1 node (no committed head, genesis-synced) still forwards named
+  params; neither layer changes anything for it.
+
+### M3: a filter installed at the pivot lost its first window
+`eth_newFilter [{}]` at head = H stored `next = H`. The first poll after H+1..H+3 asked for `fromBlock = H`, was
+refused, and `next` had already moved to H+4.
+
+- Fix: the committed tip knows the pivot; a log filter without a range of its own starts at
+  `max(head, H + 1)`. Its first poll at head = H is empty, and H+1 onward is delivered once.
+- A filter with its own `fromBlock` or `blockHash` keeps `next = head`: it is read at its own range, and refused
+  there when that range is below the snapshot. Block filters are unchanged (H's hash is real).
+
+### L1: an unparsable `N42_STARHUB_PORT`
+`env_parse(..).unwrap_or(9443)` turned `off`, `"0 "` or `-0` into a listener on 9443. `starhub_port()` now stops a
+Profile-1 node with the value in the error. Unset is still 9443; the other product lines keep the fallback.
+
+### Tests added
+- `the_spellings_the_server_accepts_are_gated` (every M1 row, both log methods, `trace_filter`, single block
+  parameters, unreadable blocks), `named_parameters_are_refused_on_gated_methods` (`cp1_rpc/tests.rs`).
+- `a_cp1_start_answers_latest_at_the_pivot_without_its_body`: M1 and M2 through the node's middleware order, and
+  the M3 filter (empty at H, then H+1, then H+2).
+- `a_cp1_observer_refuses_a_filter_below_the_snapshot_at_install`: `eth_newFilter` and `trace_filter` through the
+  stack on a node without a committed head (review L4); a held range is forwarded.
+- `an_unreadable_port_stops_a_profile1_node` (n42-node binary).
+- Not covered by a test: the `main()` wiring of the hub switch (review L2); the node check below is its evidence
+  and was made on 231d8bc0, not repeated after these fixes.
 
 ## Node check
 A debug build of this branch, started twice as a Profile-1 follower (`N42_FOLLOWER_MODE=1`, no validator key) on
@@ -87,6 +157,8 @@ a validator signing blocks with the hub off; the packet loop's path there is the
 ## Status
 - [x] Hub off switch, tests.
 - [x] `eth_newFilter` and `trace_filter` gated, tests.
+- [x] Review fixes M1, M2, M3, L1; module doc, tests and this log for L3, L4, L5.
+- [ ] `trace_filter` with only `blockHash` while `latest` = H; IPC.
 - [ ] `eth_feeHistory` below the first real header.
 - [ ] Cutover manual: replace "firewall P_HUB" by `P_HUB=0` once a pin contains this change (the launcher is
       frozen for pin 104df49c and its port check would need a look at port 0).
