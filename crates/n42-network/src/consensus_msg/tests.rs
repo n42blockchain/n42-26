@@ -957,11 +957,13 @@ fn new_view_with_tc_width(v: &Value, width: usize) -> Vec<u8> {
     crate::h2_v4::encode_envelope(&new_view).unwrap()
 }
 
-/// n42-52, 2026-12-09: a Timeout's certificate bitmap widths are judged
-/// against the committee that governs its view, after the committee lookup
-/// and the sender-index check and before a slot: a width other than the
-/// committee's size is 1 with the committee known and 2 without; a genesis
-/// HighQC is not judged (the engine takes it); another kind is not judged.
+/// n42-52, 2026-12-09 (ruling on #163 M1, option B): a Timeout's HighQC
+/// bitmap width is judged against the committee that governs its view,
+/// after the committee lookup and the sender-index check and before a slot:
+/// a width other than the committee's size is 1 with the committee known
+/// and 2 without. A genesis HighQC is not judged (the engine takes it); a
+/// piggybacked HighTC and its HighQC are not judged by width; another kind
+/// is not judged.
 #[test]
 fn a_certificate_not_the_committees_width_is_answered_one_before_a_slot() {
     let v = v13();
@@ -993,12 +995,17 @@ fn a_certificate_not_the_committees_width_is_answered_one_before_a_slot() {
     };
 
     // The committee's width, or a genesis HighQC: the path is unchanged
-    // (0 after the signature check).
+    // (0 after the signature check). A HighTC of any width, with a HighQC of
+    // any width inside it, is not judged by width.
     for fits in [
         timeout_with(&v, None, None),
         timeout_with(&v, Some(n), None),
         timeout_with(&v, Some(n), Some((n, Some(n)))),
         timeout_with(&v, None, Some((n, None))),
+        timeout_with(&v, Some(n), Some((n - 1, Some(n)))),
+        timeout_with(&v, Some(n), Some((n, Some(n + 1)))),
+        timeout_with(&v, None, Some((n + 8, None))),
+        timeout_with(&v, Some(n), Some((n + 1, Some(n - 1)))),
     ] {
         assert_eq!(
             run(&fits, &known, MAX_VERIFY_IN_FLIGHT).0,
@@ -1006,15 +1013,13 @@ fn a_certificate_not_the_committees_width_is_answered_one_before_a_slot() {
         );
     }
 
-    // Any certificate another width: 1 with the committee known, with no
-    // slot free and with every slot free alike, no signature check, the
-    // entry kept; 2 without the committee.
+    // A HighQC of another width: 1 with the committee known, with no slot
+    // free and with every slot free alike, no signature check, the entry
+    // kept; 2 without the committee. A HighTC that fits does not save it.
     for wrong in [
         timeout_with(&v, Some(n - 1), None),
         timeout_with(&v, Some(n + 1), None),
-        timeout_with(&v, Some(n), Some((n - 1, Some(n)))),
-        timeout_with(&v, Some(n), Some((n, Some(n + 1)))),
-        timeout_with(&v, None, Some((n + 8, None))),
+        timeout_with(&v, Some(n - 1), Some((n, Some(n)))),
     ] {
         for free in [0, MAX_VERIFY_IN_FLIGHT] {
             let ((code, checked), answered, entries) = run(&wrong, &known, free);
@@ -1089,8 +1094,10 @@ fn certificates_fit_committee_widths() {
     assert!(fits(&timeout_with(&v, None, None)));
     assert!(fits(&timeout_with(&v, Some(n), Some((n, Some(n))))));
     assert!(!fits(&timeout_with(&v, Some(n - 1), None)));
-    assert!(!fits(&timeout_with(&v, Some(n), Some((n + 1, Some(n))))));
-    assert!(!fits(&timeout_with(&v, Some(n), Some((n, Some(n - 1))))));
+    assert!(!fits(&timeout_with(&v, Some(n + 1), Some((n, Some(n))))));
+    // A piggybacked HighTC is not judged by width, nor its HighQC.
+    assert!(fits(&timeout_with(&v, Some(n), Some((n + 1, Some(n))))));
+    assert!(fits(&timeout_with(&v, Some(n), Some((n, Some(n - 1))))));
     assert_eq!(signer_bitmap_width(&[]), 0);
     assert_eq!(signer_bitmap_width(&full_bitmap(7)), 7);
     let new_view = new_view_with_tc_width(&v, 3);
