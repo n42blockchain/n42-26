@@ -203,6 +203,13 @@ impl ConsensusService {
             && timeout.sender == self.engine.my_index()
         {
             self.view_cert_on_own_timeout(timeout.view);
+            // AM42 transport: every send of this node's Timeout (the first,
+            // each repeat every base, a restart's re-send) also goes over
+            // `/rpc/consensus_msg/1`, which gossip's duplicate caches do not
+            // hold back.
+            if let EngineOutput::BroadcastMessage(message) = &output {
+                self.consensus_msg_send_own_timeout(message);
+            }
         }
         // N5: a NewView leaves only once the view it announces is persisted.
         if let EngineOutput::BroadcastMessage(ConsensusMessage::NewView(new_view)) = &output

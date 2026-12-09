@@ -48,6 +48,18 @@ pub trait ConsensusNetwork: Send + Sync {
     /// sizes the view_cert server's global reply limit.
     fn set_view_cert_committee_size(&self, _n: usize) {}
 
+    /// AM42 transport: the live effective base timeout (the receiver's
+    /// window and delivered-set lifetime are half of it).
+    fn set_consensus_msg_base_eff(&self, _base_eff: std::time::Duration) {}
+
+    /// AM42 transport: the members' BLS keys by validator index.
+    fn set_consensus_msg_keys(&self, _keys: Vec<n42_primitives::BlsPublicKey>) {}
+
+    /// AM42 transport: this node's own Timeout to every connected peer.
+    fn send_consensus_msg(&self, _envelope: H2V4Envelope) -> Result<(), NetworkError> {
+        Ok(())
+    }
+
     /// Forward a batch of RLP-encoded transactions to the leader peer.
     fn forward_tx_batch(&self, peer: PeerId, txs: Vec<Vec<u8>>) -> Result<(), NetworkError>;
 
@@ -209,6 +221,18 @@ impl ConsensusNetwork for NetworkHandle {
 
     fn set_view_cert_committee_size(&self, n: usize) {
         NetworkHandle::set_view_cert_committee_size(self, n);
+    }
+
+    fn set_consensus_msg_base_eff(&self, base_eff: std::time::Duration) {
+        NetworkHandle::set_consensus_msg_base_eff(self, base_eff);
+    }
+
+    fn set_consensus_msg_keys(&self, keys: Vec<n42_primitives::BlsPublicKey>) {
+        NetworkHandle::set_consensus_msg_keys(self, keys);
+    }
+
+    fn send_consensus_msg(&self, envelope: H2V4Envelope) -> Result<(), NetworkError> {
+        NetworkHandle::send_consensus_msg(self, envelope)
     }
 
     fn forward_tx_batch(&self, peer: PeerId, txs: Vec<Vec<u8>>) -> Result<(), NetworkError> {

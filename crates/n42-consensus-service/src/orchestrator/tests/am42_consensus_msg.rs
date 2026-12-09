@@ -1,0 +1,142 @@
+//! AM42 transport through the orchestrator: the delivered-to-engine set
+//! between the rpc receiver and gossip, the receiver's live settings, and
+//! the sender of this node's own Timeouts.
+
+use super::*;
+use crate::profile1_header::Profile1ImportGate;
+use n42_chainspec::profile1::profile1_chain_spec;
+use n42_primitives::consensus::h2_v4_timeout_signing_message;
+
+fn gate() -> Profile1ImportGate {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../n42-chainspec/testdata/profile1/V1/genesis_8s.json");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (_, config, genesis) = profile1_chain_spec(&json).unwrap();
+    Profile1ImportGate::new(&config, genesis).unwrap()
+}
+
+/// Member 0 of a four-member Profile-1 set, on H2-v4.
+fn orchestrator() -> (ConsensusService, MockConsensusNetwork) {
+    let (mut engine, output_rx) = make_test_engine_with_validator_count(4, 0);
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    let network = MockConsensusNetwork::default();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(64);
+    let orch = ConsensusService::new(engine, Arc::new(network.clone()), net_event_rx, output_rx)
+        .with_h2_v4_participant(test_h2_identity())
+        .with_profile1_gate(gate());
+    (orch, network)
+}
+
+/// Member `sender`'s Timeout for the engine's current view.
+fn timeout_envelope(orch: &ConsensusService, sender: u8) -> n42_network::h2_v4::H2V4Envelope {
+    let identity = test_h2_identity();
+    let view = orch.engine.current_view();
+    let message = ConsensusMessage::Timeout(TimeoutMessage {
+        view,
+        high_qc: QuorumCertificate::genesis(),
+        sender: u32::from(sender),
+        signature: test_key(sender).sign_h2_v4(&h2_v4_timeout_signing_message(identity, view)),
+    });
+    n42_network::consensus_to_h2_v4(identity, &message).unwrap()
+}
+
+fn rpc_event(envelope: &n42_network::h2_v4::H2V4Envelope, sender: u8) -> NetworkEvent {
+    NetworkEvent::ConsensusMsgTimeout {
+        source: PeerId::random(),
+        envelope: Box::new(envelope.clone()),
+        verified_key: test_key(sender).public_key().to_bytes(),
+    }
+}
+
+fn gossip_event(envelope: &n42_network::h2_v4::H2V4Envelope) -> NetworkEvent {
+    NetworkEvent::H2V4Message {
+        source: PeerId::random(),
+        envelope: Box::new(envelope.clone()),
+    }
+}
+
+#[tokio::test]
+async fn an_rpc_delivery_then_the_gossip_copy_reaches_the_engine_once() {
+    let (mut orch, _network) = orchestrator();
+    let envelope = timeout_envelope(&orch, 2);
+    orch.handle_consensus_event_batch(vec![rpc_event(&envelope, 2)])
+        .await;
+    assert_eq!(orch.consensus_msg.rpc_delivered, 1);
+    // The gossip copy was validated and forwarded by the network already;
+    // here it only does not reach the engine a second time.
+    orch.handle_consensus_event_batch(vec![gossip_event(&envelope)])
+        .await;
+    assert_eq!(orch.consensus_msg.gossip_not_redelivered, 1);
+}
+
+#[tokio::test]
+async fn a_gossip_delivery_then_the_rpc_copy_reaches_the_engine_once() {
+    let (mut orch, _network) = orchestrator();
+    let envelope = timeout_envelope(&orch, 3);
+    orch.handle_consensus_event_batch(vec![gossip_event(&envelope)])
+        .await;
+    assert_eq!(orch.consensus_msg.gossip_not_redelivered, 0);
+    orch.handle_consensus_event_batch(vec![rpc_event(&envelope, 3)])
+        .await;
+    assert_eq!(orch.consensus_msg.rpc_delivered, 0);
+    assert_eq!(orch.consensus_msg.rpc_not_redelivered, 1);
+}
+
+/// A Timeout from the receiver is collected by the engine: two members'
+/// Timeouts over rpc and this node's own make the TC (quorum 3 of 4).
+#[tokio::test]
+async fn timeouts_taken_over_rpc_form_the_tc() {
+    let (mut orch, _network) = orchestrator();
+    let view = orch.engine.current_view();
+    orch.engine.on_timeout().unwrap();
+    assert_eq!(orch.engine.current_view(), view, "one Timeout is not a TC");
+    for sender in [2u8, 3] {
+        let envelope = {
+            let identity = test_h2_identity();
+            let message = ConsensusMessage::Timeout(TimeoutMessage {
+                view,
+                high_qc: QuorumCertificate::genesis(),
+                sender: u32::from(sender),
+                signature: test_key(sender)
+                    .sign_h2_v4(&h2_v4_timeout_signing_message(identity, view)),
+            });
+            n42_network::consensus_to_h2_v4(identity, &message).unwrap()
+        };
+        orch.handle_consensus_event_batch(vec![rpc_event(&envelope, sender)])
+            .await;
+    }
+    assert_eq!(orch.consensus_msg.rpc_delivered, 2);
+    assert!(orch.engine.current_view() > view, "the TC moved the view");
+}
+
+#[tokio::test]
+async fn the_receiver_gets_the_live_base_and_the_members_keys() {
+    let (mut orch, network) = orchestrator();
+    orch.consensus_msg_sync();
+    assert_eq!(
+        *network.consensus_msg_base_eff.lock().unwrap(),
+        Some(orch.engine.pacemaker().timeout_duration(0))
+    );
+    assert_eq!(*network.consensus_msg_keys.lock().unwrap(), 4);
+    assert_eq!(
+        orch.consensus_msg.delivered.ttl(),
+        orch.engine.pacemaker().timeout_duration(0) / 2
+    );
+}
+
+#[tokio::test]
+async fn this_nodes_own_timeout_also_goes_over_rpc() {
+    let (mut orch, network) = orchestrator();
+    orch.engine.on_timeout().unwrap();
+    let outputs: Vec<_> = std::iter::from_fn(|| orch.output_rx.try_recv().ok()).collect();
+    for output in outputs {
+        orch.handle_engine_output(output).await;
+    }
+    let sent = network.consensus_msgs.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        &sent[0].message,
+        n42_network::h2_wire::H2Message::Timeout(t) if t.sender == 0
+    ));
+}
