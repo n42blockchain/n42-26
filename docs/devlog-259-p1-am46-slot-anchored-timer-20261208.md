@@ -138,7 +138,7 @@ This follow-up is on branch `fix/am46-view1-and-f1-join`, off `ca59e51f`. #150 i
   - In code, `advance_to_view` arms `anchor + timeout(c)`. The join's `on_timeout` follows in the same call and re-arms
     with `arm_timeout_repeat_timer`, which gives `now + base_eff`. So the timer the member is left with is already the
     ruled one.
-  - The comment at the join in `timeout.rs` now states this. An entry that signs nothing keeps the anchored arm.
+  - The comment at the join in `timeout.rs` now states this. An f+1 entry that does not join (the member already sent a Timeout at or above the view) keeps the entry's arm; a join whose Timeout write fails signs nothing and has the base arm (section 8).
 - **Tests.**
   - `am46_view1_on_a_fresh_genesis_is_anchored`:
     - entry G + 3.5 s gives deadline G + 14 s, with P = G and with P unknown;
