@@ -539,28 +539,28 @@ impl ConsensusEngine {
         // block's parent was known) is gone: it signed for a block that did
         // not extend its justify (n42-52 ruling, 2026-12-09).
         //
-        // N6: the proposer's signature covers (view, block, changes), not
-        // the justify. A relayed copy of the same signed proposal may
-        // carry another valid justify; the vote waiting for the import
-        // stays bound to the first one, or the copy could make the
-        // deferred vote fail its extends-justify check.
+        // N6 / P2P-OPEN row 3 (n42-52, swapped justify): the proposer's
+        // signature covers (view, block, changes), not the justify. A
+        // relayed copy of the same signed proposal may carry another valid
+        // justify; this copy passed the whole rule above (proposer and
+        // signature, justify verified, below the view, rank against the
+        // lock), so its justify is kept as an alternative. The vote is cast
+        // with the justify the block's parent matches, chosen at cast time
+        // ([`Self::promote_matching_justify`]); a stale copy that arrived
+        // first can no longer cost the genuine copy its Round-1 vote.
         let same_commitment = self.pending_proposal.as_ref().is_some_and(|pending| {
             pending.view == view && pending.block_hash == proposal.block_hash
         });
         if same_commitment {
             tracing::debug!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash,
                 justify_view = proposal.justify_qc.view,
-                "repeated proposal: keeping the first justify for the pending vote");
-            // The CommitVote's ancestry check accepts any copy's justify
-            // block (it only refuses a block known not to link).
+                "repeated proposal: keeping its justify as an alternative");
             if let Some(pending) = self.pending_proposal.as_mut() {
-                let justify_block = proposal.justify_qc.block_hash;
-                if justify_block != pending.justify_block
-                    && !pending.other_justify_blocks.contains(&justify_block)
-                    && pending.other_justify_blocks.len() < MAX_OTHER_JUSTIFY_BLOCKS
-                {
-                    pending.other_justify_blocks.push(justify_block);
-                }
+                note_alt_justify(
+                    pending,
+                    proposal.justify_qc.block_hash,
+                    proposal.justify_qc.view,
+                );
             }
         } else {
             self.pending_proposal = Some(super::state_machine::PendingProposal {
@@ -568,7 +568,7 @@ impl ConsensusEngine {
                 block_hash: proposal.block_hash,
                 justify_block: proposal.justify_qc.block_hash,
                 justify_view: proposal.justify_qc.view,
-                other_justify_blocks: Vec::new(),
+                alt_justifies: Vec::new(),
             });
         }
         let checked = self.checked_parents.get(&proposal.block_hash).is_some();
@@ -576,9 +576,10 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, "Round-1 vote withheld: the deferred check refused the block");
         } else if self.round1_vote_evidence(proposal.block_hash) {
             // N4 as on the release path: a relayed copy of a proposal whose
-            // vote was withheld (the lock rose above the first justify) must
-            // not release it here; the pending vote stays bound to the first
-            // justify, which `deferred_vote_is_safe` judges.
+            // vote was withheld (the lock rose above its justify) must not
+            // release it here; `deferred_vote_is_safe` judges the justify
+            // the vote would be cast with, after the swap.
+            self.promote_matching_justify(proposal.block_hash);
             if !self.deferred_vote_is_safe() || !self.extends_justify(proposal.block_hash) {
                 return Ok(());
             }
@@ -733,9 +734,14 @@ impl ConsensusEngine {
             return CommitAncestry::Linked;
         };
         // The proposer's signature does not cover the justify: a relayed
-        // copy may carry another one. A parent any copy's justify names
+        // copy may carry another one. A parent any kept copy's justify names
         // links.
-        if parent == pending.justify_block || pending.other_justify_blocks.contains(&parent) {
+        if parent == pending.justify_block
+            || pending
+                .alt_justifies
+                .iter()
+                .any(|(block, _)| *block == parent)
+        {
             CommitAncestry::Linked
         } else {
             CommitAncestry::NotLinked(parent)
@@ -910,6 +916,7 @@ impl ConsensusEngine {
             && self.round_state.may_vote_in(pending.view)
         {
             let view = pending.view;
+            self.promote_matching_justify(block_hash);
             if self.deferred_vote_is_safe() && self.extends_justify(block_hash) {
                 // A follower (observer) runs the same gate but never signs;
                 // say so instead of claiming a vote went out.
@@ -1001,6 +1008,55 @@ impl ConsensusEngine {
         false
     }
 
+    /// P2P-OPEN row 3 (n42-52, swapped justify): before the Round-1 vote in
+    /// the pending proposal's view, makes the justify the vote is cast with
+    /// the one the block's parent matches, when the current one does not
+    /// and a kept alternative does (the highest view among those that
+    /// match). A genesis justify is swapped like any other (#169 review
+    /// L2: kept, N4 would refuse it once a relayed genuine copy raised the
+    /// lock); the target is never genesis, since its block must be the
+    /// known non-zero parent. Every alternative passed the full proposal rule when it
+    /// arrived; the extends rule, N4 ([`Self::deferred_vote_is_safe`]), the
+    /// vote order, the floor and has-voted are all run again by the caller
+    /// and by `send_vote` after this. The vote signs (view, block) only and
+    /// the vote log keeps the view: a swap changes no signed or journalled
+    /// bytes. No swap once a Round-1 vote in the view was cast.
+    pub(super) fn promote_matching_justify(&mut self, block_hash: B256) {
+        let voted_view = self.round_state.last_voted_view();
+        let Some(parent) = self.known_parent(block_hash) else {
+            return;
+        };
+        let Some(pending) = self.pending_proposal.as_mut() else {
+            return;
+        };
+        if pending.block_hash != block_hash
+            || voted_view >= pending.view
+            || parent == B256::ZERO
+            || pending.justify_block == parent
+        {
+            return;
+        }
+        let Some(index) = pending
+            .alt_justifies
+            .iter()
+            .enumerate()
+            .filter(|(_, (block, _))| *block == parent)
+            .max_by_key(|(_, (_, alt_view))| *alt_view)
+            .map(|(index, _)| index)
+        else {
+            return;
+        };
+        let (alt_block, alt_view) = pending.alt_justifies[index];
+        pending.alt_justifies[index] = (pending.justify_block, pending.justify_view);
+        tracing::info!(target: "n42::interop::h2v4",
+            view = pending.view, %block_hash,
+            from_view = pending.justify_view, to_view = alt_view,
+            "P2P-OPEN row 3: Round-1 vote uses the relayed copy's justify the block's parent matches"
+        );
+        pending.justify_block = alt_block;
+        pending.justify_view = alt_view;
+    }
+
     /// The extends rule: a proposal's block has to be a child of the block its
     /// justify QC certifies. `is_safe_to_vote` compares views only, so without
     /// this a leader that never imported the certified block can propose a
@@ -1080,10 +1136,6 @@ impl ConsensusEngine {
     }
 }
 
-/// Justify blocks kept from relayed copies of one proposal (bounded: each
-/// copy needs a verified QC, but a peer can relay many).
-const MAX_OTHER_JUSTIFY_BLOCKS: usize = 4;
-
 /// The verdict of [`ConsensusEngine::commit_vote_ancestry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CommitAncestry {
@@ -1091,4 +1143,36 @@ pub(super) enum CommitAncestry {
     Linked,
     /// The block's known parent does not link: no CommitVote.
     NotLinked(B256),
+}
+
+/// Keeps a relayed copy's verified justify as an alternative of `pending`
+/// (P2P-OPEN row 3): at most [`MAX_ALT_JUSTIFIES`], no duplicates, and when
+/// full one replaces the lowest-view alternative only if its own view is
+/// strictly higher (a stale QC never pushes out a newer one).
+pub(super) fn note_alt_justify(
+    pending: &mut super::state_machine::PendingProposal,
+    justify_block: B256,
+    justify_view: ViewNumber,
+) {
+    use super::state_machine::MAX_ALT_JUSTIFIES;
+    if (pending.justify_block, pending.justify_view) == (justify_block, justify_view)
+        || pending
+            .alt_justifies
+            .contains(&(justify_block, justify_view))
+    {
+        return;
+    }
+    if pending.alt_justifies.len() < MAX_ALT_JUSTIFIES {
+        pending.alt_justifies.push((justify_block, justify_view));
+        return;
+    }
+    if let Some((index, (_, lowest))) = pending
+        .alt_justifies
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (_, view))| *view)
+        && *lowest < justify_view
+    {
+        pending.alt_justifies[index] = (justify_block, justify_view);
+    }
 }

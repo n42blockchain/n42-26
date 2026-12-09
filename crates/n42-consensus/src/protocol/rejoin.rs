@@ -170,8 +170,10 @@ impl ConsensusEngine {
             tracing::info!(target: "n42::cl::rejoin", view, %block_hash, "AM42: standing proposal still executing; its import releases the vote");
             return Ok(Some(RejoinEntry::AwaitingProposal));
         }
-        // N4: the lock may have risen above the proposal's justify since it
-        // arrived (the same rule as the import-gated release).
+        // P2P-OPEN row 3: the justify the block's parent matches, then N4:
+        // the lock may have risen above it since it arrived (the same rule
+        // as the import-gated release).
+        self.promote_matching_justify(block_hash);
         if !self.deferred_vote_is_safe()
             || !self.extends_justify(block_hash)
             || !self.round_state.may_vote_in(view)

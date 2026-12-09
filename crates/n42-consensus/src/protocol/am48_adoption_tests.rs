@@ -1048,6 +1048,86 @@ fn next_epoch_proposal_is_buffered_not_refused_at_ingress() {
     );
 }
 
+/// PR #169 review L3: a next-epoch proposal this node cannot check yet (its
+/// set is not the one staged now) is buffered unchecked. A copy with a bad
+/// signature and the genuine justify sent first must not make the genuine
+/// copy a "duplicate": unchecked copies are neither deduplicated nor
+/// ranked, so both are buffered and the replay accepts the genuine one.
+#[test]
+fn unchecked_bad_signature_copy_first_does_not_shadow_the_genuine_one() {
+    let sks = keys();
+    let vs = set(&sks);
+    let infos = |keys: &[BlsSecretKey]| -> Vec<ValidatorInfo> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, sk)| ValidatorInfo {
+                address: Address::with_last_byte(i as u8),
+                bls_public_key: sk.public_key(),
+                p2p_peer_id: None,
+            })
+            .collect()
+    };
+    let stale: Vec<BlsSecretKey> = (0..4u8)
+        .map(|i| BlsSecretKey::key_gen(&[0x90 + i; 32]).unwrap())
+        .collect();
+    let (tx, rx) = mpsc::channel(1024);
+    let mut epochs = crate::validator::EpochManager::with_epoch_length(vs.clone(), V);
+    epochs.stage_next_epoch(&infos(&stale), 1).unwrap();
+    let probe = ConsensusEngine::new(0, sks[0].clone(), vs.clone(), 60_000, 120_000, tx.clone());
+    let busy = [probe.leader_in_set(V, &vs), probe.leader_in_set(V + 1, &vs)];
+    let index = (0..4).find(|i| !busy.contains(i)).unwrap();
+    let mut engine = ConsensusEngine::with_epoch_manager(
+        index,
+        sks[index as usize].clone(),
+        epochs,
+        60_000,
+        120_000,
+        tx,
+    );
+    let journal = Arc::new(Journal::default());
+    engine.set_vote_log(journal.clone());
+    engine.advance_to_view(V).unwrap();
+    let mut node = Node {
+        engine,
+        journal,
+        rx,
+        sks,
+        vs,
+    };
+    node.drain();
+    let genuine = proposal(V + 1, node.qc(V), None, busy[1], &node.sks);
+    let mut forged = genuine.clone();
+    forged.signature = node.sks[(busy[1] as usize + 1) % 4].sign(&proposal_signing_message(
+        V + 1,
+        &genuine.block_hash,
+        &None,
+    ));
+    node.deliver(ConsensusMessage::Proposal(forged))
+        .expect("unchecked: buffered");
+    node.deliver(ConsensusMessage::Proposal(genuine))
+        .expect("unchecked: buffered");
+    assert_eq!(
+        node.engine.future_msg_buffer.len(),
+        2,
+        "the genuine copy is not a duplicate of the unchecked one"
+    );
+    node.engine
+        .epoch_manager_mut()
+        .stage_next_epoch(&infos(&node.sks), 1)
+        .unwrap();
+    let cqc = commit_qc(V, &node.sks, &node.vs);
+    assert_eq!(
+        node.engine.adopt_verified_qc(&cqc).unwrap(),
+        QcAdoption::Jumped
+    );
+    assert_eq!(node.engine.current_view(), V + 1);
+    assert_eq!(
+        node.engine.pending_proposal.as_ref().map(|p| p.view),
+        Some(V + 1),
+        "the genuine copy was replayed and accepted"
+    );
+}
+
 /// The commit rows of the shared vote-order table, at the engine: a node
 /// in view `node_view` with the row's watermarks receives Timeout(16)
 /// carrying PrepareQC(15) (property-2 rows: the node is already in 16 and
