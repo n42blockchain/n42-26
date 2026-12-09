@@ -3,6 +3,7 @@ use n42_primitives::consensus::{
     ConsensusMessage, PrepareQC, Proposal, QuorumCertificate, ViewNumber,
 };
 
+use super::qc_adopt::{QcCarrier, QcDomain};
 use super::state_machine::{ConsensusEngine, EngineOutput, EquivocationKind, SignedMessage};
 use crate::error::{ConsensusError, ConsensusResult};
 
@@ -296,59 +297,33 @@ impl ConsensusEngine {
                 proposal.justify_qc.view
             ),
         };
-        self.embedded_qc_of_rejected_proposal(&proposal.justify_qc, proposal.view);
+        self.embedded_qc_of_rejected_proposal(&proposal.justify_qc);
         Err(refusal)
     }
 
-    /// Rule A (n42-52, 2026-12-09; strict, coordinator ruling): the justify
-    /// QC of a proposal refused by [`Self::refuse_justify_not_below_view`]
-    /// goes the way a QC received on its own goes, after the same
-    /// verification and through the same state changes:
+    /// Rule A (n42-52, 2026-12-09; strict, coordinator ruling; AM48 1.2):
+    /// the justify QC of a proposal refused by
+    /// [`Self::refuse_justify_not_below_view`] goes the way a QC received on
+    /// its own goes, after the same verification and through the same state
+    /// changes ([`Self::adopt_qc_if_higher`], either domain, carrier at or
+    /// below the view):
     ///
     /// - The genesis QC (view 0) is skipped: it moves nothing.
-    /// - QC view at or below the current view V: in place, the adoption of
-    ///   a late or current Timeout's high QC (AM38 item 1,
-    ///   [`Self::adopt_qc_if_higher`]), which verifies the QC and adopts it
-    ///   as the lock when above it. The view and the timeout count stay. A
-    ///   QC of V itself does not move the node: PrepareQC(V) is public, and
-    ///   moving on it would let anyone push a node out of V's commit round
-    ///   before its CommitVote or the CommitQC.
-    /// - QC view above V: verified first (either domain, as the QC jump of a
-    ///   Timeout or a NewView verifies it), then [`Self::jump_to_verified_qc`]:
-    ///   lock and view move together to `qc.view + 1` through the normal
-    ///   view advance (entry record, timers, buffered replay). This also
-    ///   takes a node out of a restart whose durable lock is above its
-    ///   snapshot view, where an honest leader proposes with that lock.
+    /// - QC view at or below the current view V: in place, adopted as the
+    ///   lock when above it. The view and the timeout count stay. A QC of V
+    ///   itself does not move the node: PrepareQC(V) is public, and moving on
+    ///   it would let anyone push a node out of V's commit round before its
+    ///   CommitVote or the CommitQC.
+    /// - QC view above V: lock and view move together to `qc.view + 1`
+    ///   through the QC jump (entry record first, timers, buffered replay).
+    ///   This also takes a node out of a restart whose durable lock is above
+    ///   its snapshot view, where an honest leader proposes with that lock.
     ///
     /// Neither leaves a lock above the current view. A QC that does not
     /// verify changes nothing, and its error is only logged: the proposal's
     /// refusal is what the caller gets.
-    fn embedded_qc_of_rejected_proposal(&mut self, qc: &QuorumCertificate, proposal_view: u64) {
-        if qc.view == 0 {
-            return;
-        }
-        if qc.view <= self.round_state.current_view() {
-            self.adopt_qc_if_higher(qc, false);
-            return;
-        }
-        if let Err(error) = self.verify_qc_any_domain_or_known(qc) {
-            tracing::debug!(target: "n42::cl::proposal",
-                view = proposal_view,
-                qc_view = qc.view,
-                %error,
-                "the justify QC of a refused proposal does not verify; nothing moves"
-            );
-            return;
-        }
-        self.note_verified_qc(qc);
-        if let Err(error) = self.jump_to_verified_qc(qc, proposal_view) {
-            tracing::debug!(target: "n42::cl::proposal",
-                view = proposal_view,
-                qc_view = qc.view,
-                %error,
-                "the QC jump for a refused proposal's justify QC did not happen"
-            );
-        }
+    fn embedded_qc_of_rejected_proposal(&mut self, qc: &QuorumCertificate) {
+        self.adopt_qc_if_higher(qc, false, QcCarrier::AtOrBelowView);
     }
 
     /// Processes a proposal from the leader.
@@ -491,7 +466,24 @@ impl ConsensusEngine {
                         "accepted piggybacked PrepareQC from proposal"
                     );
                     self.note_verified_qc(piggybacked_qc);
-                    self.round_state.update_locked_qc(piggybacked_qc);
+                    // AM48 1.2: the carrier is this view's proposal, so a QC
+                    // up to the view is taken in place. A QC above it enters
+                    // `qc.view + 1`, and this proposal, now for a view left,
+                    // is not voted on.
+                    if piggybacked_qc.view > view {
+                        let piggybacked_qc = piggybacked_qc.clone();
+                        match self.jump_to_verified_qc(&piggybacked_qc, view, QcDomain::Unknown) {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::debug!(target: "n42::cl::proposal", view,
+                                    qc_view = piggybacked_qc.view, %error,
+                                    "AM48 1.2: the entry on a piggybacked PrepareQC did not happen; nothing adopted");
+                            }
+                        }
+                    } else {
+                        self.round_state.update_locked_qc(piggybacked_qc);
+                    }
                 }
                 Err(e) => {
                     // Invalid piggybacked QC is not fatal — the proposal itself is valid.

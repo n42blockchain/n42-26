@@ -17,6 +17,7 @@ use alloy_primitives::B256;
 use n42_primitives::BlsSignature;
 use n42_primitives::consensus::{QuorumCertificate, TimeoutCertificate, ViewNumber};
 
+use super::qc_adopt::{QcCarrier, QcDomain};
 use super::quorum::ConsensusSigningProfile;
 use crate::error::ConsensusResult;
 
@@ -74,15 +75,20 @@ impl ConsensusEngine {
     /// V14-1: a QC from a counted view report (verified by the requester
     /// against this set) is adopted on every path AM38 item 1 requires:
     /// verified again, then
-    /// - above the current view: the QC jump (lock on it, move to
-    ///   `qc.view + 1`, ask for sync), exactly as a far-future message's QC;
-    /// - above the lock and not above the view: taken as the lock.
+    /// - at or above the current view: the QC jump (lock on it, move to
+    ///   `qc.view + 1`, ask for sync), exactly as a far-future message's QC
+    ///   (AM48 1.2: a reply is a quorum statement, so a QC of the current
+    ///   view enters the next one too);
+    /// - above the lock and below the view: taken as the lock.
     pub fn adopt_view_report_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<()> {
-        if qc.view > self.round_state.current_view() {
+        // AM48 1.2: a view report reply is a quorum statement, so a QC of the
+        // current view enters the next one as well (CommitVote first, when it
+        // can be released now).
+        if qc.view > 0 && qc.view >= self.round_state.current_view() {
             match self.verify_qc_any_domain_or_known(qc) {
                 Ok(()) => {
                     self.note_verified_qc(qc);
-                    self.jump_to_verified_qc(qc, qc.view)?;
+                    self.jump_to_verified_qc(qc, qc.view, QcDomain::Unknown)?;
                 }
                 Err(error) => {
                     tracing::debug!(target: "n42::cl::engine", qc_view = qc.view, %error, "V14-1: report QC above the view does not verify");
@@ -90,7 +96,7 @@ impl ConsensusEngine {
             }
             return Ok(());
         }
-        self.adopt_qc_if_higher(qc, false);
+        self.adopt_qc_if_higher(qc, false, QcCarrier::AtOrBelowView);
         Ok(())
     }
 
