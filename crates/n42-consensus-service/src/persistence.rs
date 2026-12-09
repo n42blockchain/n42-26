@@ -1001,7 +1001,13 @@ impl FileVoteLog {
 
 impl VoteLogWriter for FileVoteLog {
     fn record_vote(&self, view: u64) -> ConsensusResult<()> {
-        self.record_at(0, view, "vote_persisted", None)
+        self.record_at(0, view, "vote_persisted", None)?;
+        // GATE BUILD ONLY: abort right after the R1 fsync in V+1.
+        if crate::gate_r1_gap::aborts_after_r1(crate::gate_r1_gap::armed(), view) {
+            eprintln!("GATE BUILD: aborting after the Round-1 vote fsync in view {view}");
+            std::process::abort();
+        }
+        Ok(())
     }
 
     fn ensure_block_durable(

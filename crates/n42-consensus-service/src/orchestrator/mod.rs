@@ -6145,6 +6145,13 @@ impl ConsensusService {
     ) -> Option<Result<(), n42_consensus::N42ConsensusError>> {
         counter!("n42_consensus_messages_received").increment(1);
         use n42_primitives::ConsensusMessage as CM;
+        // GATE BUILD ONLY: drop PrepareQC(V) and Decide(V) before the engine.
+        if matches!(message.as_ref(), CM::PrepareQC(_) | CM::Decide(_))
+            && crate::gate_r1_gap::drops(crate::gate_r1_gap::armed(), message.view())
+        {
+            warn!(target: "n42::gate", view = message.view(), %source, "GATE BUILD: dropped PrepareQC/Decide of the R1-gap view");
+            return None;
+        }
         let msg_type = match message.as_ref() {
             CM::Proposal(_) => "Proposal",
             CM::Vote(_) => "Vote",

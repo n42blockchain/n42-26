@@ -18,6 +18,7 @@ pub mod el;
 pub mod epoch_schedule;
 pub mod exec_cache;
 pub mod fcu_tags;
+pub mod gate_r1_gap;
 pub mod halt;
 pub mod fetch_backoff;
 pub mod mem_stats;

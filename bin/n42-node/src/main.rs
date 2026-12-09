@@ -2846,6 +2846,9 @@ fn main() {
         // after signing cannot drop the recorded view (HotStuff-2 paper
         // safety invariant — see crates/n42-consensus/src/vote_log.rs).
         let vote_log_path = data_dir.join("vote_log.bin");
+        // GATE BUILD ONLY (mxpin2): banner and the optional R1-gap file.
+        n42_consensus_service::gate_r1_gap::init(&data_dir)
+            .map_err(|e| eyre::eyre!("GATE BUILD: {e}"))?;
         // AM43: classify the consensus journal before opening the vote log
         // (opening creates it). A damaged or partial journal stops here.
         let journal_state = persistence::classify_journal(&vote_log_path).map_err(|e| {
