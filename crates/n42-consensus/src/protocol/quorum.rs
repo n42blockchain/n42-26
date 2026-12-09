@@ -422,6 +422,11 @@ impl TimeoutCollector {
         self.timeouts.len()
     }
 
+    /// Whether a Timeout from `validator_index` is held.
+    pub fn holds(&self, validator_index: u32) -> bool {
+        self.timeouts.contains_key(&validator_index)
+    }
+
     pub fn has_quorum(&self, quorum_size: usize) -> bool {
         self.timeouts.len() >= quorum_size
     }

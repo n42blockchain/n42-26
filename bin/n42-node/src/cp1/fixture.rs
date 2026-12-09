@@ -241,6 +241,40 @@ impl Fixture {
     pub(crate) fn verify(&self) -> eyre::Result<VerifiedBundle> {
         verify_bundle(self.dir.path(), &self.chain)
     }
+
+    /// Block `number` on the wire, `rlp([header, txs, verifiers, rewards,
+    /// ...])`, with `body` the RLP items after the header. The fixture's
+    /// headers commit to an empty body: `next_block_body()`.
+    pub(crate) fn block_rlp(&self, number: u64, body: &[Vec<u8>]) -> Vec<u8> {
+        let header = self.headers[number as usize].encode();
+        let payload_length = header.len() + body.iter().map(Vec::len).sum::<usize>();
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&header);
+        for item in body {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    /// The body every fixture header commits to: no transactions, no
+    /// verifiers, no rewards.
+    pub(crate) fn next_block_body() -> Vec<Vec<u8>> {
+        vec![vec![0xc0], vec![0xc0], vec![0xc0]]
+    }
+
+    /// Writes `raw` as `next-block.rlp` and lists it in the manifest.
+    pub(crate) fn write_next_block(&self, raw: &[u8]) {
+        std::fs::write(self.path(NEXT_BLOCK), raw).unwrap();
+        let sha = sha256_file(&self.path(NEXT_BLOCK)).unwrap();
+        self.write_manifest(|manifest| {
+            manifest.files_sha256.insert(NEXT_BLOCK.to_owned(), sha);
+        });
+    }
 }
 
 fn encode_payload(qc: &H2QuorumCertificate, headers: &[Vec<u8>]) -> Vec<u8> {
@@ -439,7 +473,9 @@ fn build_headers(
                 timestamp: parent.header.timestamp + interval,
                 extra_data: n42_chainspec::profile1::profile1_extra(view, &qc),
                 base_fee_per_gas: parent.header.next_block_base_fee(BaseFeeParams::ethereum()),
-                withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+                // gov5's rewards root of an empty reward list, so that
+                // the empty body binds (`Fixture::next_block_body`).
+                withdrawals_root: Some(n42_consensus::gov5_native_rewards_root(&[])),
                 blob_gas_used: Some(0),
                 excess_blob_gas: Some(0),
                 parent_beacon_block_root: Some(B256::ZERO),

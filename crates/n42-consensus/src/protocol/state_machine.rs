@@ -211,12 +211,25 @@ pub(super) enum AuthenticatedVoteProof {
         signer: u32,
         validator_changes_hash: B256,
     },
+    /// A Timeout whose sender signature was checked off the consensus loop
+    /// (AM42 transport): `signature` over `view`'s H2-v4 timeout domain
+    /// verified under `public_key`. Honoured only for the exact Timeout it
+    /// names (same sender, view and signature bytes) and only while that
+    /// key is still the sender's in the Timeout's view.
+    Timeout {
+        signer: u32,
+        view: u64,
+        public_key: [u8; 48],
+        signature: [u8; 96],
+    },
 }
 
 impl AuthenticatedVoteProof {
     fn signer(self) -> u32 {
         match self {
-            Self::Vote { signer } | Self::CommitVote { signer, .. } => signer,
+            Self::Vote { signer }
+            | Self::CommitVote { signer, .. }
+            | Self::Timeout { signer, .. } => signer,
         }
     }
 }
@@ -1528,6 +1541,103 @@ impl ConsensusEngine {
         }
     }
 
+    /// A Timeout whose sender signature the caller checked off the consensus
+    /// loop (the AM42 transport's receiver).
+    ///
+    /// Contract: the caller must have verified `timeout.signature` over the
+    /// H2-v4 timeout signing message of `timeout.view` under `public_key`,
+    /// and must pass the same `timeout` it verified. The proof binds the
+    /// sender index, the view and the signature bytes of that Timeout, so
+    /// the engine skips its own signature check only for exactly that
+    /// message, only on H2-v4 signing, and only while `public_key` is the
+    /// sender's key in the Timeout's view; in every other case it checks as
+    /// for any Timeout. The embedded certificates are verified as always.
+    pub fn timeout_checked_off_loop(
+        &self,
+        timeout: n42_primitives::consensus::TimeoutMessage,
+        public_key: [u8; 48],
+    ) -> AuthenticatedConsensusMessage {
+        AuthenticatedConsensusMessage {
+            proof: AuthenticatedVoteProof::Timeout {
+                signer: timeout.sender,
+                view: timeout.view,
+                public_key,
+                signature: timeout.signature.to_bytes(),
+            },
+            message: ConsensusMessage::Timeout(timeout),
+        }
+    }
+
+    /// Whether `timeout`'s sender signature holds under `pk`: by the
+    /// caller's off-loop check when `proof` names exactly this Timeout
+    /// (sender, view, signature bytes) and key, otherwise checked here.
+    pub(super) fn timeout_signature_holds(
+        &self,
+        pk: &n42_primitives::BlsPublicKey,
+        timeout: &n42_primitives::consensus::TimeoutMessage,
+        proof: Option<AuthenticatedVoteProof>,
+    ) -> bool {
+        // The off-loop check is the H2-v4 timeout domain's; another signing
+        // profile always checks here.
+        if let Some(AuthenticatedVoteProof::Timeout {
+            signer,
+            view,
+            public_key,
+            signature,
+        }) = proof
+            && matches!(self.signing_profile, ConsensusSigningProfile::H2V4(_))
+            && signer == timeout.sender
+            && view == timeout.view
+            && signature == timeout.signature.to_bytes()
+            && public_key == pk.to_bytes()
+        {
+            return true;
+        }
+        let msg = self.signing_profile.timeout_message(timeout.view);
+        self.signing_profile
+            .verify_single(pk, &msg, &timeout.signature)
+    }
+
+    /// Timeouts of `view` held in the current view's collector or a future
+    /// view's collector.
+    pub fn timeouts_held(&self, view: u64) -> usize {
+        match &self.timeout_collector {
+            Some(collector) if collector.view() == view => collector.timeout_count(),
+            _ => self
+                .future_timeout_collectors
+                .get(&view)
+                .map_or(0, TimeoutCollector::timeout_count),
+        }
+    }
+
+    /// Whether the engine keeps a Timeout of `view` from `sender`: in the
+    /// current view's collector, a future view's collector or the future
+    /// buffer, or the view is already behind the engine (the Timeout was
+    /// used or is stale). The AM42 delivered set is filled only then.
+    pub fn keeps_timeout(&self, view: u64, sender: u32) -> bool {
+        if view < self.round_state.current_view() {
+            return true;
+        }
+        if self
+            .timeout_collector
+            .as_ref()
+            .is_some_and(|collector| collector.view() == view && collector.holds(sender))
+        {
+            return true;
+        }
+        if self
+            .future_timeout_collectors
+            .get(&view)
+            .is_some_and(|collector| collector.holds(sender))
+        {
+            return true;
+        }
+        self.future_msg_buffer.iter().any(|(buffered_view, message)| {
+            *buffered_view == view
+                && matches!(message, ConsensusMessage::Timeout(t) if t.sender == sender)
+        })
+    }
+
     /// Processes an exact Vote/CommitVote message authenticated by
     /// [`Self::authenticate_vote_batch`] without repeating its pairing.
     pub fn process_authenticated_message(
@@ -1565,7 +1675,7 @@ impl ConsensusEngine {
             if view > current_view && !is_exempt {
                 if view <= current_view.saturating_add(FUTURE_VIEW_WINDOW) {
                     if let ConsensusMessage::Timeout(ref timeout) = msg
-                        && self.collect_future_timeout(timeout.clone())?
+                        && self.collect_future_timeout(timeout.clone(), authenticated_proof)?
                     {
                         return Ok(());
                     }
@@ -1684,7 +1794,7 @@ impl ConsensusEngine {
                 }
             }
             ConsensusMessage::PrepareQC(pqc) => self.process_prepare_qc(pqc),
-            ConsensusMessage::Timeout(t) => self.process_timeout(t),
+            ConsensusMessage::Timeout(t) => self.process_timeout_with(t, authenticated_proof),
             ConsensusMessage::NewView(nv) => self.process_new_view(nv),
             ConsensusMessage::Decide(d) => self.process_decide(d),
         }
@@ -5371,6 +5481,124 @@ mod tests {
             }
             other => panic!("expected InvalidSignature, got: {:?}", other),
         }
+    }
+
+    /// AM42 transport: a Timeout checked off the consensus loop skips the
+    /// engine's own check of the sender signature only while the key that
+    /// verified it is the sender's key in the view; any other key falls back
+    /// to the engine's check.
+    #[test]
+    fn timeout_checked_off_loop_is_trusted_only_for_the_senders_key() {
+        use crate::protocol::quorum::timeout_signing_message;
+        use n42_primitives::consensus::TimeoutMessage;
+
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        let view = 1u64;
+        engine.on_timeout().expect("timeout should succeed");
+        while rx.try_recv().is_ok() {}
+
+        // A signature over the wrong view, claimed checked against another
+        // member's key: the engine checks it and refuses it.
+        let bad = TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: 2,
+            signature: sks[2].sign(&timeout_signing_message(999)),
+        };
+        let wrong_key = sks[3].public_key().to_bytes();
+        let result =
+            engine.process_authenticated_message(engine.timeout_checked_off_loop(bad, wrong_key));
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::ConsensusError::InvalidSignature {
+                    validator_index: 2,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+
+        // A valid Timeout checked against the sender's own key is collected.
+        let good = TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: 2,
+            signature: sks[2].sign(&timeout_signing_message(view)),
+        };
+        let own_key = sks[2].public_key().to_bytes();
+        let before = engine
+            .timeout_collector
+            .as_ref()
+            .map_or(0, |collector| collector.timeout_count());
+        engine
+            .process_authenticated_message(engine.timeout_checked_off_loop(good, own_key))
+            .expect("collected");
+        let after = engine
+            .timeout_collector
+            .as_ref()
+            .map_or(0, |collector| collector.timeout_count());
+        assert_eq!(after, before + 1);
+    }
+
+    /// The off-loop proof names exactly the Timeout that was verified: the
+    /// same proof on a Timeout with another signature or view is not
+    /// trusted, and the engine's own check refuses it.
+    #[test]
+    fn timeout_checked_off_loop_is_bound_to_the_verified_message() {
+        use n42_primitives::consensus::TimeoutMessage;
+
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        engine.enable_h2_v4_signing(n42_primitives::consensus::H2V4ChainIdentity {
+            chain_id: 94,
+            genesis_hash: B256::repeat_byte(0x94),
+        });
+        let view = engine.current_view();
+        while rx.try_recv().is_ok() {}
+        let identity = n42_primitives::consensus::H2V4ChainIdentity {
+            chain_id: 94,
+            genesis_hash: B256::repeat_byte(0x94),
+        };
+        let signed = |signed_view: u64| {
+            sks[2].sign_h2_v4(&n42_primitives::consensus::h2_v4_timeout_signing_message(
+                identity,
+                signed_view,
+            ))
+        };
+        let verified = TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: 2,
+            signature: signed(view),
+        };
+        let own_key = sks[2].public_key().to_bytes();
+
+        // The proof of the verified Timeout, on a Timeout whose signature was
+        // swapped for a bad one: checked here and refused.
+        let mut swapped = engine.timeout_checked_off_loop(verified.clone(), own_key);
+        if let ConsensusMessage::Timeout(t) = &mut swapped.message {
+            t.signature = signed(view + 7);
+        }
+        let result = engine.process_authenticated_message(swapped);
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::ConsensusError::InvalidSignature {
+                    validator_index: 2,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(engine.timeouts_held(view), 0);
+
+        // The exact Timeout it was made for is collected.
+        engine
+            .process_authenticated_message(engine.timeout_checked_off_loop(verified, own_key))
+            .expect("collected");
+        assert_eq!(engine.timeouts_held(view), 1);
+        assert!(engine.keeps_timeout(view, 2));
+        assert!(!engine.keeps_timeout(view, 3));
     }
 
     #[test]

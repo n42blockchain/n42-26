@@ -1,0 +1,617 @@
+//! AM42 transport: `/rpc/consensus_msg/1/ssz_snappy` (mixed production
+//! standard, "AM42 transport", amended 2026-12-08 and ruled by n42-52; vector
+//! V13).
+//!
+//! One consensus message straight to a peer, so a byte-identical AM42
+//! re-broadcast of a Timeout is not held back by the gossip duplicate caches.
+//!
+//! - Request: one uncompressed v4 envelope, framed as the status request is:
+//!   `varint(len) ‖ snappy-framed(envelope)`. The declared length is checked
+//!   against the v4 decoder's bound (G5) before anything is decompressed. A
+//!   reader takes either chunk type (0x00 compressed, 0x01 uncompressed).
+//! - Response: one result byte, then the stream closes: [`RESULT_TAKEN`],
+//!   [`RESULT_INVALID`] or [`RESULT_RATE_LIMITED`].
+//!
+//! Receiver order (fixed by the standard): rate limit by transport peer id,
+//! decode with the AM36 verdict gossip gives the same bytes, BLS check of the
+//! sender's signature, the delivered-to-engine set, engine.
+//! - The rate-limit key is `(peer, message kind, view)`, read from the
+//!   envelope header alone; the window is `base_eff / 2` from the live timer.
+//!   The entry is recorded before decoding, so a request that fails decode or
+//!   the signature check still consumes the peer's budget.
+//! - Each transport peer holds at most [`PER_PEER_KEYS`] live keys; a full
+//!   peer is answered 2 and nothing of its own is evicted. A cap over all
+//!   peers is only a backstop; under pressure it evicts departed peers'
+//!   entries, never a connected peer's. There is no future-view bound: a
+//!   restarted joiner must take Timeouts far above its own view.
+//! - At most [`MAX_VERIFY_IN_FLIGHT`] signature checks run at once, off the
+//!   consensus loop; a request that finds none free is answered 2 and its
+//!   budget entry stays consumed.
+//! - The delivered set ([`DeliveredSet`]) is the node's, kept apart from
+//!   gossip's duplicate handling: delivery over rpc never suppresses gossip
+//!   forwarding. Entries live `base_eff / 2`, so a re-send after the engine
+//!   discarded the first copy reaches the engine again.
+//! - Nothing received here is republished on gossip.
+//!
+//! Sender: a node sends its own Timeout to each connected peer. A peer that
+//! does not list the protocol is skipped until it reconnects; only a result
+//! 0 marks a peer as taking it.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::time::{Duration, Instant};
+
+use alloy_primitives::{B256, keccak256};
+use futures::prelude::*;
+use libp2p::{PeerId, StreamProtocol, request_response};
+use n42_consensus::protocol::quorum::ConsensusSigningProfile;
+use n42_primitives::BlsPublicKey;
+use n42_primitives::consensus::H2V4ChainIdentity;
+
+use crate::gov5_rpc::{encode_framed_payload, read_framed_payload_within};
+use crate::h2_v4::{ENVELOPE_HEADER_LEN, H2V4Envelope, MAX_ENVELOPE_LEN, decode_envelope};
+use crate::h2_wire::{H2Message, H2MessageKind, encode_message};
+
+/// The protocol id.
+pub const CONSENSUS_MSG_PROTOCOL: &str = "/rpc/consensus_msg/1/ssz_snappy";
+/// How long a sender waits for the result byte.
+pub const CONSENSUS_MSG_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Taken or ignored (a duplicate, a stale view, another kind).
+pub const RESULT_TAKEN: u8 = 0;
+/// Invalid: decode, AM36 validation or the signature check failed.
+pub const RESULT_INVALID: u8 = 1;
+/// Rate-limited, or no signature-check slot free: dropped.
+pub const RESULT_RATE_LIMITED: u8 = 2;
+/// Live rate-limit keys one transport peer may hold within a window. An
+/// honest member needs two or three (its Timeout of the view, perhaps the
+/// next view's).
+pub const PER_PEER_KEYS: usize = 16;
+/// Signature checks of this path in flight at once (ruled by n42-52).
+pub const MAX_VERIFY_IN_FLIGHT: usize = 32;
+/// Consecutive sends left unanswered after which a peer is skipped until it
+/// reconnects or `retry_after` passes.
+pub const MAX_SEND_FAILURES: u32 = 3;
+/// Delivered-set entries held at most (oldest dropped first).
+pub const DELIVERED_CAP: usize = 8192;
+
+/// Compressed bytes a frame of `decoded` bytes may take on the wire.
+const fn wire_cap(decoded: usize) -> usize {
+    decoded + decoded / 6 + 64
+}
+
+/// The rate limit's window: half the live effective base timeout.
+pub fn rate_limit_window(base_eff: Duration) -> Duration {
+    base_eff / 2
+}
+
+/// The message kind byte and view of an envelope, read from its header and
+/// the first payload field without decoding anything else (the rate limit's
+/// key; every H2 payload starts with its view). `None` when the bytes are too
+/// short to hold them.
+pub fn peek_kind_and_view(envelope: &[u8]) -> Option<(u8, u64)> {
+    // header ‖ kind(1) ‖ payload_len(4) ‖ view(8) ‖ ...
+    let kind = *envelope.get(ENVELOPE_HEADER_LEN)?;
+    let at = ENVELOPE_HEADER_LEN + 1 + 4;
+    let view = envelope.get(at..at + 8)?;
+    Some((kind, u64::from_le_bytes(view.try_into().ok()?)))
+}
+
+/// One request: an uncompressed v4 envelope, exactly as it would be published
+/// on the consensus topic before compression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsensusMsgRequest(pub Vec<u8>);
+
+/// Codec of the protocol. The response is the result byte.
+#[derive(Clone, Debug, Default)]
+pub struct ConsensusMsgCodec;
+
+impl request_response::Codec for ConsensusMsgCodec {
+    type Protocol = StreamProtocol;
+    type Request = ConsensusMsgRequest;
+    type Response = u8;
+
+    async fn read_request<T>(&mut self, _: &StreamProtocol, io: &mut T) -> io::Result<Self::Request>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        read_framed_payload_within(io, wire_cap(MAX_ENVELOPE_LEN), 0, MAX_ENVELOPE_LEN)
+            .await
+            .map(ConsensusMsgRequest)
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _: &StreamProtocol,
+        io: &mut T,
+    ) -> io::Result<Self::Response>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let mut code = [0u8; 1];
+        io.read_exact(&mut code).await?;
+        Ok(code[0])
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _: &StreamProtocol,
+        io: &mut T,
+        request: Self::Request,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        let framed = encode_framed_payload(&request.0, MAX_ENVELOPE_LEN)?;
+        io.write_all(&framed).await?;
+        io.close().await
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _: &StreamProtocol,
+        io: &mut T,
+        code: Self::Response,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&[code]).await?;
+        io.close().await
+    }
+}
+
+/// What the service does with one request.
+#[derive(Debug)]
+pub enum Received {
+    /// Answer now with this result byte.
+    Answer(u8),
+    /// Check the sender's signature off the consensus loop, holding the
+    /// slot until the check is done.
+    Verify(Box<H2V4Envelope>, tokio::sync::OwnedSemaphorePermit),
+}
+
+/// The signature-check slots of the rpc path.
+pub fn verify_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_VERIFY_IN_FLIGHT))
+}
+
+/// What the receiver needs of the node for one request.
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiveContext {
+    /// This chain's identity.
+    pub identity: H2V4ChainIdentity,
+    /// The rate limit's window, `base_eff / 2` from the live timer.
+    pub window: Duration,
+}
+
+/// What happens next with a request after the rate limit, decode and AM36.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admitted {
+    /// Answer now: nothing more to check, nothing for the engine.
+    Answer(u8),
+    /// A Timeout whose sender signature is to be checked off the consensus
+    /// loop; a valid one goes to the node.
+    Verify(Box<H2V4Envelope>),
+}
+
+/// The receiver's rate limit (per transport peer, kind and view) and its
+/// result counters. Pure: the caller passes the clock.
+#[derive(Debug)]
+pub struct ConsensusMsgReceiver {
+    /// Rate-limit entries held at most over all peers (the backstop).
+    rate_limit_cap: usize,
+    /// Per transport peer: `(kind, view)` -> when it was taken.
+    limits: HashMap<PeerId, HashMap<(u8, u64), Instant>>,
+    /// Entries in `limits`, over every peer.
+    entries: usize,
+    /// Peers that disconnected while holding entries, and when. Their
+    /// entries stay until they expire (a reconnect inherits the spent
+    /// budget) and are the first evicted when the backstop is full.
+    departed: HashMap<PeerId, Instant>,
+    /// When every peer's expired entries were last dropped.
+    pruned_at: Option<Instant>,
+    /// Requests answered, by result byte.
+    pub answered: [u64; 3],
+    /// Requests that went on to decode: what peers can make this node spend.
+    pub decoded: u64,
+}
+
+impl ConsensusMsgReceiver {
+    /// A receiver whose backstop holds twice [`PER_PEER_KEYS`] for each of
+    /// `max_peers` peers (the swarm's connection limit), so the peers one
+    /// node can be connected to cannot fill it.
+    pub fn with_peer_limit(max_peers: usize) -> Self {
+        Self {
+            rate_limit_cap: PER_PEER_KEYS
+                .saturating_mul(max_peers.max(1))
+                .saturating_mul(2),
+            limits: HashMap::new(),
+            entries: 0,
+            departed: HashMap::new(),
+            pruned_at: None,
+            answered: [0; 3],
+            decoded: 0,
+        }
+    }
+
+    /// Rate-limit entries held at most over all peers.
+    pub const fn rate_limit_cap(&self) -> usize {
+        self.rate_limit_cap
+    }
+
+    /// Rate-limit entries held now.
+    pub const fn rate_limit_entries(&self) -> usize {
+        self.entries
+    }
+
+    /// The first half of the ruled order: rate limit, decode, AM36. An
+    /// answer given here is counted; a [`Admitted::Verify`] is counted by
+    /// [`Self::finish`] or [`Self::busy`].
+    pub fn admit_and_decode(
+        &mut self,
+        peer: PeerId,
+        bytes: &[u8],
+        now: Instant,
+        ctx: ReceiveContext,
+    ) -> Admitted {
+        let admitted = self.judge(peer, bytes, now, ctx);
+        if let Admitted::Answer(code) = admitted {
+            self.count(code);
+        }
+        admitted
+    }
+
+    /// One request in the ruled order up to the signature check: rate
+    /// limit, decode, AM36, then a signature-check slot. With no slot free
+    /// the answer is 2 and the budget entry stays consumed.
+    pub fn receive(
+        &mut self,
+        peer: PeerId,
+        bytes: &[u8],
+        now: Instant,
+        ctx: ReceiveContext,
+        slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Received {
+        match self.admit_and_decode(peer, bytes, now, ctx) {
+            Admitted::Answer(code) => Received::Answer(code),
+            Admitted::Verify(envelope) => match slots.clone().try_acquire_owned() {
+                Ok(permit) => Received::Verify(envelope, permit),
+                Err(_) => Received::Answer(self.busy()),
+            },
+        }
+    }
+
+    /// A request that found no signature-check slot free: answered 2, its
+    /// rate-limit entry kept (ruled by n42-52).
+    pub fn busy(&mut self) -> u8 {
+        self.count(RESULT_RATE_LIMITED);
+        RESULT_RATE_LIMITED
+    }
+
+    /// The answer once the signature was checked: 0 when valid (whether or
+    /// not the engine already has the Timeout), 1 otherwise.
+    pub fn finish(&mut self, signature_valid: bool) -> u8 {
+        let code = if signature_valid {
+            RESULT_TAKEN
+        } else {
+            RESULT_INVALID
+        };
+        self.count(code);
+        code
+    }
+
+    /// A disconnected peer: its entries stay until they expire, marked as a
+    /// departed peer's, so a reconnect under the same id inherits the spent
+    /// budget; under pressure they are evicted first.
+    pub fn forget_peer_at(&mut self, peer: &PeerId, now: Instant) {
+        if self.limits.contains_key(peer) {
+            self.departed.insert(*peer, now);
+        }
+    }
+
+    /// A peer connected again: its entries (if any are left) are a
+    /// connected peer's budget from here on, never evicted for another
+    /// peer, even while it is refused for a full budget.
+    pub fn peer_connected(&mut self, peer: &PeerId) {
+        self.departed.remove(peer);
+    }
+
+    fn count(&mut self, code: u8) {
+        if let Some(count) = self.answered.get_mut(usize::from(code)) {
+            *count += 1;
+        }
+    }
+
+    fn judge(&mut self, peer: PeerId, bytes: &[u8], now: Instant, ctx: ReceiveContext) -> Admitted {
+        if self
+            .pruned_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= ctx.window)
+        {
+            self.prune(now, ctx.window);
+        }
+        // 1. Rate limit, on the header alone. Bytes too short to name a kind
+        // and a view cannot be keyed and are not an envelope.
+        let Some(key) = peek_kind_and_view(bytes) else {
+            return Admitted::Answer(RESULT_INVALID);
+        };
+        if !self.admit(peer, key, now, ctx.window) {
+            return Admitted::Answer(RESULT_RATE_LIMITED);
+        }
+        self.decoded += 1;
+        // 2. Decode and AM36, as the gossip topic judges the same bytes: a
+        // decode failure (identity included) and a field out of range are
+        // Reject there, so 1 here. A stale view is Ignore there and still
+        // reaches the engine (AM36 rule 3), so it goes on here too.
+        let envelope = match decode_envelope(bytes, ctx.identity) {
+            Ok(envelope) => envelope,
+            Err(_) => return Admitted::Answer(RESULT_INVALID),
+        };
+        if envelope.changes_hash != B256::ZERO
+            || crate::gossipsub::profile1::h2_fields_in_range(&envelope.message).is_err()
+        {
+            return Admitted::Answer(RESULT_INVALID);
+        }
+        // Only a Timeout goes on: the sender side carries nothing else. Any
+        // other kind that passed AM36 is answered 0 and dropped.
+        if envelope.message.kind() != H2MessageKind::Timeout {
+            return Admitted::Answer(RESULT_TAKEN);
+        }
+        // 3. The sender's signature, before any state change: the caller's,
+        // off the consensus loop.
+        Admitted::Verify(Box::new(envelope))
+    }
+
+    /// Whether `key` may be taken from `peer` at `now`; records the entry
+    /// when it may. Nothing live is evicted to make room inside a peer, so a
+    /// peer cannot cycle views to buy more decodes and signature checks.
+    fn admit(&mut self, peer: PeerId, key: (u8, u64), now: Instant, window: Duration) -> bool {
+        let live = |at: &Instant| now.saturating_duration_since(*at) < window;
+        // The departed mark is cleared only by a new connection
+        // ([`Self::peer_connected`]), never by a request: a request the
+        // swarm hands over after the peer's last connection closed must not
+        // turn a departed peer's entries back into a connected peer's.
+        if let Some(keys) = self.limits.get_mut(&peer) {
+            if keys.get(&key).is_some_and(live) {
+                return false;
+            }
+            let before = keys.len();
+            keys.retain(|_, at| live(at));
+            self.entries -= before - keys.len();
+            if keys.len() >= PER_PEER_KEYS {
+                return false;
+            }
+        }
+        if self.entries >= self.rate_limit_cap {
+            self.prune(now, window);
+            self.evict_departed();
+            if self.entries >= self.rate_limit_cap {
+                return false;
+            }
+        }
+        if self
+            .limits
+            .entry(peer)
+            .or_default()
+            .insert(key, now)
+            .is_none()
+        {
+            self.entries += 1;
+        }
+        true
+    }
+
+    fn prune(&mut self, now: Instant, window: Duration) {
+        for keys in self.limits.values_mut() {
+            keys.retain(|_, at| now.saturating_duration_since(*at) < window);
+        }
+        self.limits.retain(|_, keys| !keys.is_empty());
+        self.entries = self.limits.values().map(HashMap::len).sum();
+        let limits = &self.limits;
+        self.departed.retain(|peer, _| limits.contains_key(peer));
+        self.pruned_at = Some(now);
+    }
+
+    /// Under pressure, after expired entries: departed peers' entries,
+    /// oldest departure first, until one entry fits. A connected peer's
+    /// entries are never evicted.
+    fn evict_departed(&mut self) {
+        let mut order: Vec<(Instant, PeerId)> = self
+            .departed
+            .iter()
+            .map(|(peer, at)| (*at, *peer))
+            .collect();
+        order.sort_unstable_by_key(|(at, _)| *at);
+        for (_, peer) in order {
+            if self.entries < self.rate_limit_cap {
+                break;
+            }
+            self.departed.remove(&peer);
+            if let Some(keys) = self.limits.remove(&peer) {
+                self.entries -= keys.len();
+            }
+        }
+    }
+}
+
+/// The sender's signature on a Timeout, checked as the engine checks it
+/// (H2-v4 timeout domain, the set's key at the sender's index). Returns the
+/// key that verified, so the engine can skip a second check only while that
+/// key is still the sender's. Meant for a blocking thread.
+pub fn verify_timeout_signature(
+    identity: H2V4ChainIdentity,
+    keys: &[BlsPublicKey],
+    envelope: &H2V4Envelope,
+) -> Option<[u8; 48]> {
+    let H2Message::Timeout(timeout) = &envelope.message else {
+        return None;
+    };
+    let key = keys.get(usize::try_from(timeout.sender).ok()?)?;
+    let profile = ConsensusSigningProfile::H2V4(identity);
+    profile
+        .verify_single(
+            key,
+            &profile.timeout_message(timeout.view),
+            &timeout.signature,
+        )
+        .then(|| key.to_bytes())
+}
+
+/// The delivered-set key of an H2 message: the hash of its canonical
+/// encoding, so a copy from either gossip topic and one from rpc agree.
+pub fn delivered_key(message: &H2Message) -> Option<B256> {
+    encode_message(message).ok().map(keccak256)
+}
+
+/// Timeouts handed to the engine by any path, and when. Kept apart from
+/// gossip's duplicate handling. An entry lives `ttl` (`base_eff / 2`): the
+/// engine may have discarded the copy (a future view outside its buffer),
+/// so the next re-send, one `base_eff` later, is handed over again.
+#[derive(Debug)]
+pub struct DeliveredSet {
+    ttl: Duration,
+    at: HashMap<B256, Instant>,
+    order: VecDeque<(B256, Instant)>,
+}
+
+impl DeliveredSet {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            at: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Follows the live `base_eff / 2`.
+    pub fn set_ttl(&mut self, ttl: Duration) {
+        self.ttl = ttl;
+    }
+
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Records `id` as delivered at `now`; true when it was not (or its
+    /// entry expired), i.e. the caller hands the message to the engine.
+    pub fn note(&mut self, id: B256, now: Instant) -> bool {
+        while let Some((old, at)) = self.order.front().copied() {
+            if now.saturating_duration_since(at) < self.ttl && self.order.len() < DELIVERED_CAP {
+                break;
+            }
+            self.order.pop_front();
+            if self.at.get(&old) == Some(&at) {
+                self.at.remove(&old);
+            }
+        }
+        let fresh = self
+            .at
+            .get(&id)
+            .is_none_or(|at| now.saturating_duration_since(*at) >= self.ttl);
+        if fresh {
+            self.at.insert(id, now);
+            self.order.push_back((id, now));
+        }
+        fresh
+    }
+
+    /// Whether `id` is delivered at `now`.
+    pub fn contains(&self, id: &B256, now: Instant) -> bool {
+        self.at
+            .get(id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < self.ttl)
+    }
+
+    pub fn len(&self) -> usize {
+        self.at.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+}
+
+/// The sender's view of its peers.
+#[derive(Debug, Default)]
+pub struct ConsensusMsgSender {
+    /// Peers skipped: `None` until they reconnect (no protocol), `Some(t)`
+    /// until `t` as well (sends left unanswered).
+    unsupported: HashMap<PeerId, Option<Instant>>,
+    /// Peers that answered 0: they take the protocol.
+    supported: HashSet<PeerId>,
+    failures: HashMap<PeerId, u32>,
+    /// Requests sent.
+    pub sent: u64,
+}
+
+impl ConsensusMsgSender {
+    /// A send's outcome. `unsupported`: the peer does not list the protocol.
+    /// `answer`: the result byte, `None` for no reply. Only an answer 0
+    /// marks a peer as taking it; 1 and 2 do not.
+    pub fn on_sent(
+        &mut self,
+        peer: PeerId,
+        answer: Option<u8>,
+        unsupported: bool,
+        now: Instant,
+        retry_after: Duration,
+    ) {
+        if unsupported {
+            self.mark_unsupported(peer, None);
+            return;
+        }
+        match answer {
+            Some(code) => {
+                self.failures.remove(&peer);
+                if code == RESULT_TAKEN {
+                    self.supported.insert(peer);
+                }
+            }
+            None => {
+                let failures = self.failures.entry(peer).or_default();
+                *failures += 1;
+                if *failures >= MAX_SEND_FAILURES {
+                    self.mark_unsupported(peer, Some(now + retry_after));
+                }
+            }
+        }
+    }
+
+    fn mark_unsupported(&mut self, peer: PeerId, until: Option<Instant>) {
+        self.supported.remove(&peer);
+        self.failures.remove(&peer);
+        self.unsupported.insert(peer, until);
+    }
+
+    /// Forgets what a disconnected peer was known to speak.
+    pub fn forget_peer(&mut self, peer: &PeerId) {
+        self.unsupported.remove(peer);
+        self.supported.remove(peer);
+        self.failures.remove(peer);
+    }
+
+    /// The peers of `peers` a message goes to.
+    pub fn targets(
+        &mut self,
+        peers: impl IntoIterator<Item = PeerId>,
+        now: Instant,
+    ) -> Vec<PeerId> {
+        self.unsupported
+            .retain(|_, until| until.is_none_or(|until| now < until));
+        peers
+            .into_iter()
+            .filter(|peer| !self.unsupported.contains_key(peer))
+            .collect()
+    }
+
+    /// Whether `peer` answered 0 since it connected.
+    pub fn supports(&self, peer: &PeerId) -> bool {
+        self.supported.contains(peer)
+    }
+
+    pub fn supported_peers(&self) -> usize {
+        self.supported.len()
+    }
+}
+
+#[cfg(test)]
+mod tests;

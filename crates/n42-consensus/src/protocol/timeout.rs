@@ -4,7 +4,7 @@ use n42_primitives::consensus::{
 
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
-use super::state_machine::{ConsensusEngine, EngineOutput};
+use super::state_machine::{AuthenticatedVoteProof, ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
 
 /// AM34 item 3: the refusal of a timeout or TC for view 2^64-1.
@@ -25,6 +25,7 @@ impl ConsensusEngine {
     pub(super) fn collect_future_timeout(
         &mut self,
         timeout: TimeoutMessage,
+        proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<bool> {
         let current_view = self.round_state.current_view();
         if !crate::validator::certifiable_view(timeout.view) {
@@ -65,11 +66,7 @@ impl ConsensusEngine {
         };
 
         let pk = view_set.get_public_key(timeout.sender)?;
-        let msg = self.signing_profile.timeout_message(timeout.view);
-        if !self
-            .signing_profile
-            .verify_single(pk, &msg, &timeout.signature)
-        {
+        if !self.timeout_signature_holds(pk, &timeout, proof) {
             // N7: the high QC is self-authenticating; adopt it even though
             // the sender's signature fails.
             self.adopt_qc_if_higher(&timeout.high_qc, false);
@@ -394,6 +391,16 @@ impl ConsensusEngine {
     /// Future timeouts are buffered by `process_message`; a single validator's
     /// timeout is never sufficient evidence to advance the local view.
     pub(super) fn process_timeout(&mut self, timeout: TimeoutMessage) -> ConsensusResult<()> {
+        self.process_timeout_with(timeout, None)
+    }
+
+    /// [`Self::process_timeout`]; `proof` may carry an off-loop check of the
+    /// sender's signature ([`ConsensusEngine::timeout_checked_off_loop`]).
+    pub(super) fn process_timeout_with(
+        &mut self,
+        timeout: TimeoutMessage,
+        proof: Option<AuthenticatedVoteProof>,
+    ) -> ConsensusResult<()> {
         let view = self.round_state.current_view();
 
         if !crate::validator::certifiable_view(timeout.view) {
@@ -419,11 +426,7 @@ impl ConsensusEngine {
         // Current-view timeout processing.
         let view_set = self.validator_set_for_view(view);
         let pk = view_set.get_public_key(timeout.sender)?;
-        let msg = self.signing_profile.timeout_message(view);
-        if !self
-            .signing_profile
-            .verify_single(pk, &msg, &timeout.signature)
-        {
+        if !self.timeout_signature_holds(pk, &timeout, proof) {
             // N7: the high QC is self-authenticating; adopt it even though
             // the sender's signature fails.
             self.adopt_qc_if_higher(&timeout.high_qc, false);

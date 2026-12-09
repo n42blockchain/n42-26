@@ -62,6 +62,7 @@ reth-engine-tree.workspace = true
 reth-chain-state.workspace = true
 reth-storage-overlay.workspace = true
 reth-storage-api.workspace = true
+reth-prune-types.workspace = true
 reth-trie-common.workspace = true
 reth-trie.workspace = true
 reth-rpc-builder.workspace = true
@@ -101,6 +102,7 @@ metrics-util = { version = "0.20", default-features = false, features = ["debugg
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
+reth-stages-types.workspace = true
 bitvec.workspace = true
 libp2p.workspace = true
 evm2.workspace = true

@@ -1,6 +1,7 @@
 mod ahead;
 pub(crate) mod bad_block_cache;
 mod consensus_loop;
+mod consensus_msg;
 mod execution_bridge;
 mod journal_replay;
 mod publish_gate;
@@ -1348,6 +1349,14 @@ pub struct ConsensusService {
     /// channel was full); retried from the loop up to
     /// [`range_sync::CP1_ANCHOR_MAX_ATTEMPTS`].
     cp1_anchor_attempts: u32,
+    /// Block P+1 of a CP1 start whose bundle carried `next-block.rlp`, with
+    /// the path of its stored copy: imported once at start
+    /// ([`Self::import_cp1_next_block`]), then the copy is removed.
+    cp1_next_block: Option<(n42_network::Gov5GossipBlock, std::path::PathBuf)>,
+    /// The stored copy of an imported CP1 next block, kept until reth holds
+    /// the block persisted (hash, number, path, last check): reth persists
+    /// asynchronously, and a crash before that must find the copy again.
+    cp1_next_block_cleanup: Option<(B256, u64, std::path::PathBuf, Option<Instant>)>,
     /// Stage timings of the current range catch-up run (devlog-195).
     catchup_timings: range_import::CatchupTimings,
     /// Payloads prepared ahead of the engine in range catch-up; 0 imports
@@ -1478,6 +1487,8 @@ pub struct ConsensusService {
     view_report: Option<view_report::ViewReportNode>,
     /// TC gap `/rpc/view_cert/1` (Profile-1 validators): `None` disables it.
     view_cert: Option<view_cert::ViewCertNode>,
+    /// AM42 transport: the delivered set and the receiver's live settings.
+    consensus_msg: consensus_msg::ConsensusMsgNode,
     /// The domain of each held QC (`(view, block, aggregate)` -> `Some(true)`
     /// Commit, `Some(false)` Vote, `None` neither), checked once; read by
     /// the view-report and view-cert servers.
@@ -2484,6 +2495,14 @@ impl ConsensusService {
                 return false;
             }
         };
+        // Profile 1: the live proposal block can arrive here instead of
+        // through the follower import (its parent was buffered as reverse
+        // ancestry, so the release carries both). Its Round-1 vote needs the
+        // deferred check as well as the import; run it beside the import as
+        // the follower path does, or the vote waits until the view times out.
+        if !commit_covered && view >= self.engine.current_view() {
+            self.spawn_catchup_deferred_check(block_hash, view, block_number, &execution_data);
+        }
         // AM35: a catch-up block may be an unpersisted ancestor of the next
         // block this node commit-votes; keep it where the journal finds it.
         if let Some(journal) = self.block_journal.as_ref() {
@@ -4017,6 +4036,8 @@ impl ConsensusService {
             range_decoded: range_sync::RangeDecodeLane::new(),
             cp1_anchor_qc: None,
             cp1_anchor_attempts: 0,
+            cp1_next_block: None,
+            cp1_next_block_cleanup: None,
             catchup_timings: Default::default(),
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
@@ -4068,6 +4089,7 @@ impl ConsensusService {
             connected_peers: HashSet::new(),
             view_report: None,
             view_cert: None,
+            consensus_msg: consensus_msg::ConsensusMsgNode::default(),
             held_qc_domains: Vec::new(),
             leader_build_waiting_view: None,
             leader_build_not_before: None,
@@ -4323,6 +4345,8 @@ impl ConsensusService {
             range_decoded: range_sync::RangeDecodeLane::new(),
             cp1_anchor_qc: None,
             cp1_anchor_attempts: 0,
+            cp1_next_block: None,
+            cp1_next_block_cleanup: None,
             catchup_timings: Default::default(),
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
@@ -4374,6 +4398,7 @@ impl ConsensusService {
             connected_peers: HashSet::new(),
             view_report: None,
             view_cert: None,
+            consensus_msg: consensus_msg::ConsensusMsgNode::default(),
             held_qc_domains: Vec::new(),
             leader_build_waiting_view: None,
             leader_build_not_before: None,
@@ -4482,6 +4507,124 @@ impl ConsensusService {
     pub fn with_cp1_anchor_qc(mut self, qc: QuorumCertificate) -> Self {
         self.cp1_anchor_qc = Some(qc);
         self
+    }
+
+    /// CP1 next-block amendment (rule 4): block P+1 from the bundle's
+    /// `next-block.rlp`, stored by the init at `path` and checked again by
+    /// the caller (its body bound to its header, its hash the header P+1
+    /// the init certified under the anchor Commit QC, its parent the pivot).
+    /// [`Self::run`] imports it before anything else uses the head.
+    pub fn with_cp1_next_block(
+        mut self,
+        block: n42_network::Gov5GossipBlock,
+        path: std::path::PathBuf,
+    ) -> Self {
+        self.cp1_next_block = Some((block, path));
+        self
+    }
+
+    /// CP1 next-block amendment (rule 4, second placement): executes the
+    /// stored block P+1 through the authorized catch-up import, as the block
+    /// a peer would have served. It is commit-covered: the init accepted it
+    /// only as the header P+1 that the anchor Commit QC certifies (the QC
+    /// names P+1 or a descendant linked down to it), so it becomes the head,
+    /// as a fetched P+1 does. Its execution result is checked later by
+    /// header(P+2), as in any deferred import (rule 3).
+    ///
+    /// The stored copy:
+    /// - imported: kept until reth holds P+1 persisted (reth persists
+    ///   asynchronously; a crash before that restarts at P and imports the
+    ///   copy again), then removed ([`Self::remove_persisted_cp1_next_block`]);
+    ///   a start that finds the head already past P removes it;
+    /// - not on the head (a restart past P, or a head that is not P):
+    ///   removed;
+    /// - refused by the execution layer: removed, the normal peer paths
+    ///   supply P+1 (they skip a block already stored; reth holds none);
+    /// - halted node: kept. A halted node changes nothing, its next start
+    ///   that is not halted imports the copy.
+    pub(super) async fn import_cp1_next_block(&mut self) {
+        let Some((block, path)) = self.cp1_next_block.take() else {
+            return;
+        };
+        let hash = block.block_hash;
+        let number = block.header.number;
+        if self.halted() {
+            info!(target: "n42::cl::orchestrator", %hash, number, path = %path.display(),
+                "CP1 next block not imported: the node is halted; the copy is kept for the next start");
+            counter!("n42_cp1_next_block_total", "outcome" => "halted").increment(1);
+            return;
+        }
+        let imported = if block.header.parent_hash != self.head_block_hash {
+            info!(target: "n42::cl::orchestrator", %hash, number, head = %self.head_block_hash,
+                head_number = self.head_block_number,
+                "CP1 next block not imported: the execution head is not its parent");
+            counter!("n42_cp1_next_block_total", "outcome" => "skipped").increment(1);
+            false
+        } else {
+            match n42_network::gov5_header_view(&block.header) {
+                Ok(view) => {
+                    self.remember_h2_v4_block_view(hash, view);
+                    self.remember_h2_v4_block_number(hash, number);
+                    let source = PeerId::random();
+                    if self
+                        .import_h2_v4_catchup_block(source, block, view, true)
+                        .await
+                        && self.head_block_hash == hash
+                    {
+                        info!(target: "n42::cl::orchestrator", %hash, number, view,
+                            "CP1 next block executed from the bundle; it is the head");
+                        counter!("n42_cp1_next_block_total", "outcome" => "imported").increment(1);
+                        true
+                    } else {
+                        warn!(target: "n42::cl::orchestrator", %hash, number, view,
+                            "CP1 next block from the bundle did not become the head; peers supply it");
+                        counter!("n42_cp1_next_block_total", "outcome" => "failed").increment(1);
+                        false
+                    }
+                }
+                Err(error) => {
+                    warn!(target: "n42::cl::orchestrator", %hash, number, %error,
+                        "CP1 next block has no header view; peers supply it");
+                    counter!("n42_cp1_next_block_total", "outcome" => "failed").increment(1);
+                    false
+                }
+            }
+        };
+        if imported {
+            self.cp1_next_block_cleanup = Some((hash, number, path, None));
+            self.remove_persisted_cp1_next_block();
+        } else {
+            remove_cp1_next_block_copy(&path);
+        }
+    }
+
+    /// Removes the stored copy of an imported CP1 next block once reth holds
+    /// it persisted as its canonical block (hash compared). Checked at most
+    /// once a second from the loop. Without a persisted-chain view (no block
+    /// journal) the copy stays; the next start finds the head past P and
+    /// removes it.
+    pub(super) fn remove_persisted_cp1_next_block(&mut self) {
+        let Some((hash, number, path, last)) = self.cp1_next_block_cleanup.as_mut() else {
+            return;
+        };
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        let Some(journal) = self.block_journal.as_ref() else {
+            info!(target: "n42::cl::orchestrator", %hash, number, path = %path.display(),
+                "CP1 next block copy kept: persistence is not observable here; the next start removes it");
+            self.cp1_next_block_cleanup = None;
+            return;
+        };
+        if !journal.is_persisted(*hash, *number) {
+            debug!(target: "n42::cl::orchestrator", %hash, number,
+                "CP1 next block copy kept until reth persists the block");
+            return;
+        }
+        remove_cp1_next_block_copy(path);
+        info!(target: "n42::cl::orchestrator", %hash, number, "CP1 next block persisted; stored copy removed");
+        self.cp1_next_block_cleanup = None;
     }
 
     /// Enables the complete H2-v4 participant profile: chain-bound POP BLS
@@ -4854,6 +4997,46 @@ impl ConsensusService {
         }
     }
 
+    /// Profile 1: the first deferred check of a block that reached execution
+    /// through the catch-up importer rather than the follower import. Its
+    /// report comes back through `deferred_check_rx` like a follower
+    /// import's, so a Retry re-runs once the parent imports. Not run for a
+    /// block whose verdict is already filed.
+    pub(super) fn spawn_catchup_deferred_check(
+        &self,
+        hash: B256,
+        view: u64,
+        block_number: u64,
+        payload: &ExecutionData,
+    ) {
+        if self.profile1.is_none() || self.halted() {
+            return;
+        }
+        let Some(el) = self.el.clone() else {
+            return;
+        };
+        if !el.runs_deferred_check() || self.deferred_check_ledger(hash).decided {
+            return;
+        }
+        let parent = payload.parent_hash();
+        let payload = payload.clone();
+        let tx = self.deferred_check_tx.clone();
+        metrics::counter!("n42_deferred_check_catchup_total").increment(1);
+        tokio::spawn(async move {
+            let outcome = el.deferred_check(&payload).await;
+            info!(target: "n42::profile1", %hash, view, block_number, ?outcome, "deferred check finished (catch-up import)");
+            let _ = tx
+                .send(DeferredCheckDone {
+                    hash,
+                    parent,
+                    outcome,
+                    payload: Some(payload),
+                    reruns: 0,
+                })
+                .await;
+        });
+    }
+
     /// Runs a retried deferred check again, counting the re-run in the
     /// block's `ledger`; its outcome comes back through `deferred_check_rx`
     /// like the first run's.
@@ -5215,6 +5398,9 @@ impl ConsensusService {
             // the orchestrator is a critical task, so this stops the node.
             panic!("{failure}; restore the execution layer or the journal before restarting");
         }
+        // CP1 next-block amendment: block P+1 from the bundle, before the
+        // start-up head is published and announced.
+        self.import_cp1_next_block().await;
 
         // JSON-RPC refuses `latest` until this decision: a published
         // committed head, or an explicit pass-through (a halted node, which
@@ -5243,6 +5429,9 @@ impl ConsensusService {
             // is retried once the loop has drained it (bounded).
             if self.cp1_anchor_qc.is_some() {
                 self.adopt_cp1_anchor_qc();
+            }
+            if self.cp1_next_block_cleanup.is_some() {
+                self.remove_persisted_cp1_next_block();
             }
             // AM42: catch-up suspends votes; leaving it (or starting with a
             // stored view) runs the item-1 entry.
@@ -5353,6 +5542,8 @@ impl ConsensusService {
 
             // TC gap R3(b): the next ask after this node's own Timeout.
             self.view_cert_sync_view();
+            // AM42 transport: the receiver's window follows the live base.
+            self.consensus_msg_sync();
             let view_cert_deadline = self.view_cert_deadline();
             let view_cert_timer = async {
                 match view_cert_deadline {
@@ -6337,9 +6528,21 @@ impl ConsensusService {
     ) {
         match event {
             NetworkEvent::ConsensusMessage { source, message } => {
-                let _ = self
+                // AM42: checked against the delivered set when this event is
+                // handled (not when the batch is prefiltered), so an earlier
+                // copy in the same batch, from either gossip topic or rpc,
+                // holds this one back; a Timeout the engine keeps fills it.
+                let timeout_key = self.consensus_msg_timeout_key(&message);
+                if self.consensus_msg_gossip_redelivery(timeout_key) {
+                    return;
+                }
+                let result = self
                     .process_consensus_message(source, message, preauthenticated)
                     .await;
+                self.consensus_msg_note_kept(timeout_key, &result);
+            }
+            event @ NetworkEvent::ConsensusMsgTimeout { .. } => {
+                self.handle_consensus_msg_timeout(event).await;
             }
             NetworkEvent::PeerConnected(peer_id) => {
                 info!(target: "n42::cl::orchestrator", %peer_id, "consensus peer connected");
@@ -6621,6 +6824,18 @@ pub(super) fn publish_ahead_of_forkchoice(
     }
 }
 
+/// Removes the stored copy of a CP1 next block (absent is fine).
+fn remove_cp1_next_block_copy(path: &std::path::Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(target: "n42::cl::orchestrator", path = %path.display(), %error,
+                "could not remove the stored CP1 next block");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6706,6 +6921,10 @@ mod tests {
         view_cert_penalties: Arc<Mutex<Vec<(n42_network::PeerId, &'static str)>>>,
         /// TC gap: the committee size last given for the global limit.
         view_cert_committee: Arc<Mutex<usize>>,
+        /// AM42 transport: envelopes sent, the base and key count last set.
+        consensus_msgs: Arc<Mutex<Vec<n42_network::h2_v4::H2V4Envelope>>>,
+        consensus_msg_base_eff: Arc<Mutex<Option<Duration>>>,
+        consensus_msg_keys: Arc<Mutex<usize>>,
     }
 
     impl MockConsensusNetwork {
@@ -7314,6 +7533,22 @@ mod tests {
 
         fn set_view_cert_committee_size(&self, n: usize) {
             *self.view_cert_committee.lock().expect("mock committee lock") = n;
+        }
+
+        fn set_consensus_msg_base_eff(&self, base_eff: Duration) {
+            *self.consensus_msg_base_eff.lock().unwrap() = Some(base_eff);
+        }
+
+        fn set_consensus_msg_keys(&self, keys: Vec<n42_primitives::BlsPublicKey>) {
+            *self.consensus_msg_keys.lock().unwrap() = keys.len();
+        }
+
+        fn send_consensus_msg(
+            &self,
+            envelope: n42_network::h2_v4::H2V4Envelope,
+        ) -> Result<(), n42_network::NetworkError> {
+            self.consensus_msgs.lock().unwrap().push(envelope);
+            Ok(())
         }
 
         fn all_validator_peers(&self) -> Vec<(u32, n42_network::PeerId)> {
@@ -14546,6 +14781,9 @@ mod tests {
     /// AM42: catch-up exit, start entry, leader behind.
     mod am42_rejoin;
 
+    /// AM42 transport: the delivered set, live settings and the sender.
+    mod am42_consensus_msg;
+
     /// AM43 interim: operator floor or abstain.
     mod am43_vote_floor;
 
@@ -14565,4 +14803,8 @@ mod tests {
 
     /// A staged direct successor of the head does not bound range catch-up.
     mod range_staged_head_successor;
+
+    /// CP1 next-block amendment: block P+1 from the bundle is executed at
+    /// start through the catch-up import, then its stored copy is removed.
+    mod cp1_next_block;
 }

@@ -3,6 +3,7 @@ pub mod codec;
 pub mod mem_stats;
 pub mod compact_receipts;
 pub mod consensus_direct;
+pub mod consensus_msg;
 pub mod dissemination;
 pub mod error;
 pub mod finalized_range;

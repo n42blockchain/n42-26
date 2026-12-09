@@ -17,6 +17,7 @@
 //! keeps today's behaviour.
 
 pub mod am39;
+pub mod commit_qc;
 pub mod config;
 pub mod header;
 

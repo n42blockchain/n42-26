@@ -8,13 +8,16 @@
 
 use alloy_primitives::B256;
 use n42_primitives::BlsSignature;
+use n42_primitives::consensus::h2_qc::{
+    H2_QC_MAX_BITMAP as MAX_BITMAP, H2_QC_MAX_SIGNATURE as MAX_SIGNATURE, H2QcWireError,
+};
+/// The QC type and its strict decoder live in `n42-primitives` so a light
+/// client can use them without this crate; the paths here are unchanged.
+pub use n42_primitives::consensus::h2_qc::H2QuorumCertificate;
 
 const MAX_ENVELOPE_PAYLOAD: usize = 8 * 1024;
-const MAX_SIGNATURE: usize = 256;
-const MAX_BITMAP: usize = 1024;
 const MAX_QC: usize = 2 * 1024;
 const MAX_HIGH_TC: usize = 4 * 1024;
-const MAX_VALIDATORS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -63,15 +66,6 @@ impl H2MessageKind {
 pub struct H2Envelope {
     pub kind: H2MessageKind,
     pub payload: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct H2QuorumCertificate {
-    pub view: u64,
-    pub block_hash: B256,
-    pub aggregate_signature: Vec<u8>,
-    /// Exact gov5 representation: uint16 validator count followed by bits.
-    pub signers_bitmap: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -182,6 +176,18 @@ pub enum H2WireError {
     InvalidBitmap,
     #[error("invalid gov5 H2 snappy payload: {0}")]
     InvalidSnappy(String),
+}
+
+impl From<H2QcWireError> for H2WireError {
+    fn from(error: H2QcWireError) -> Self {
+        match error {
+            H2QcWireError::Truncated => Self::Truncated,
+            H2QcWireError::TrailingBytes => Self::TrailingBytes,
+            H2QcWireError::FieldTooLarge { actual, max } => Self::FieldTooLarge { actual, max },
+            H2QcWireError::InvalidBlockHashLength(len) => Self::InvalidBlockHashLength(len),
+            H2QcWireError::InvalidBitmap => Self::InvalidBitmap,
+        }
+    }
 }
 
 /// Decode gov5's `type || payload_len_le || payload` envelope.
@@ -465,19 +471,7 @@ fn encode_decide(value: &H2Decide) -> Result<Vec<u8>, H2WireError> {
 }
 
 fn decode_qc(data: &[u8]) -> Result<H2QuorumCertificate, H2WireError> {
-    let mut offset = 0;
-    let view = read_u64(data, &mut offset)?;
-    let block_hash = read_hash(data, &mut offset)?;
-    let aggregate_signature = read_bytes_at(data, &mut offset, MAX_SIGNATURE)?.to_vec();
-    let signers_bitmap = read_bytes_at(data, &mut offset, MAX_BITMAP)?.to_vec();
-    validate_bitmap(&signers_bitmap)?;
-    finish(data, offset)?;
-    Ok(H2QuorumCertificate {
-        view,
-        block_hash,
-        aggregate_signature,
-        signers_bitmap,
-    })
+    Ok(n42_primitives::consensus::h2_qc::decode_h2_qc(data)?)
 }
 
 /// Decodes the canonical Gov5 SSZ representation of a quorum certificate.
@@ -570,27 +564,7 @@ fn encode_high_tc(value: &H2TimeoutCertificate) -> Result<Vec<u8>, H2WireError> 
 }
 
 fn validate_bitmap(bitmap: &[u8]) -> Result<(), H2WireError> {
-    if bitmap.is_empty() {
-        return Ok(());
-    }
-    if bitmap.len() < 2 {
-        return Err(H2WireError::InvalidBitmap);
-    }
-    let count = u16::from_le_bytes([bitmap[0], bitmap[1]]) as usize;
-    if count == 0 || count > MAX_VALIDATORS {
-        return Err(H2WireError::InvalidBitmap);
-    }
-    let expected = 2 + count.div_ceil(8);
-    if bitmap.len() != expected {
-        return Err(H2WireError::InvalidBitmap);
-    }
-    if !count.is_multiple_of(8) {
-        let used_mask = (1u8 << (count % 8)) - 1;
-        if bitmap[expected - 1] & !used_mask != 0 {
-            return Err(H2WireError::InvalidBitmap);
-        }
-    }
-    Ok(())
+    Ok(n42_primitives::consensus::h2_qc::validate_h2_bitmap(bitmap)?)
 }
 
 fn encode_envelope(kind: H2MessageKind, payload: &[u8]) -> Result<Vec<u8>, H2WireError> {

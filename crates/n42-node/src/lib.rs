@@ -3,6 +3,7 @@ pub mod blob_port;
 pub mod build_on_output;
 mod components;
 pub mod committed_rpc;
+pub mod cp1_history;
 pub mod cp1_rpc;
 pub mod el;
 pub mod engine_types;

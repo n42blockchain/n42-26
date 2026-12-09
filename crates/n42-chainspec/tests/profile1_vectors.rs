@@ -427,3 +427,150 @@ fn profile1_chain_spec_carries_no_reth_amsterdam() {
     }
     assert!(spec.genesis_header().block_access_list_hash.is_none());
 }
+
+/// The full hardfork list of a Profile-1 chain spec, as reth holds it: every
+/// fork a Profile-1 genesis names, active from block 0 or timestamp 0, in
+/// reth's order, and nothing else. Not present (so never active): Dao,
+/// MuirGlacier, ArrowGlacier and GrayGlacier (no field in a Profile-1
+/// `config`), Bpo1-Bpo5 and Bogota (their keys are refused, see
+/// [`a_profile1_genesis_naming_a_later_fork_is_refused`]) and Amsterdam
+/// (removed, AM1: the execution set is raised in the EVM configuration; the
+/// evm2 spec is asserted in n42-node's `profile1_precompile_suites.rs`).
+#[test]
+fn profile1_chain_spec_has_exactly_the_profile1_forks() {
+    use reth_chainspec::{EthereumHardfork as F, ForkCondition, Hardforks};
+    let expected: Vec<(&str, ForkCondition)> = vec![
+        ("Frontier", ForkCondition::Block(0)),
+        ("Homestead", ForkCondition::Block(0)),
+        ("Tangerine", ForkCondition::Block(0)),
+        ("SpuriousDragon", ForkCondition::Block(0)),
+        ("Byzantium", ForkCondition::Block(0)),
+        ("Constantinople", ForkCondition::Block(0)),
+        ("Petersburg", ForkCondition::Block(0)),
+        ("Istanbul", ForkCondition::Block(0)),
+        ("Berlin", ForkCondition::Block(0)),
+        ("London", ForkCondition::Block(0)),
+        (
+            "Paris",
+            ForkCondition::TTD {
+                activation_block_number: 0,
+                fork_block: Some(0),
+                total_difficulty: U256::ZERO,
+            },
+        ),
+        ("Shanghai", ForkCondition::Timestamp(0)),
+        ("Cancun", ForkCondition::Timestamp(0)),
+        ("Prague", ForkCondition::Timestamp(0)),
+        ("Osaka", ForkCondition::Timestamp(0)),
+    ];
+    for genesis in [genesis_8s(), v8_base_genesis()] {
+        let (spec, _, header) = profile1_chain_spec(&genesis).unwrap();
+        let forks: Vec<(&str, ForkCondition)> = spec
+            .forks_iter()
+            .map(|(fork, condition)| (fork.name(), condition))
+            .collect();
+        assert_eq!(forks, expected);
+
+        let active = |fork: F| {
+            let condition = spec.fork(fork);
+            condition.active_at_block(0)
+                || condition.active_at_timestamp(0)
+                || condition.active_at_timestamp(header.header.timestamp)
+                || condition.active_at_timestamp(u64::MAX)
+                || condition.active_at_block(u64::MAX)
+        };
+        for fork in F::VARIANTS {
+            let listed = expected.iter().any(|(name, _)| *name == fork.name());
+            // Paris is a TTD fork (total difficulty 0 from block 0).
+            let is_active = match fork {
+                F::Paris => spec.fork(*fork).active_at_ttd(U256::ZERO, U256::ZERO),
+                _ => active(*fork),
+            };
+            assert_eq!(is_active, listed, "{fork:?} active = {is_active}");
+        }
+        for fork in [
+            F::Bpo1,
+            F::Bpo2,
+            F::Bpo3,
+            F::Bpo4,
+            F::Bpo5,
+            F::Bogota,
+            F::Amsterdam,
+        ] {
+            assert_eq!(spec.fork(fork), ForkCondition::Never, "{fork:?}");
+        }
+        // The blob parameters stay Osaka's at every time (no BPO schedule).
+        use reth_chainspec::EthChainSpec;
+        assert_eq!(
+            spec.blob_params_at_timestamp(u64::MAX),
+            spec.blob_params_at_timestamp(0)
+        );
+        assert_eq!(
+            spec.blob_params_at_timestamp(0),
+            Some(spec.blob_params.osaka),
+            "Osaka's blob parameters"
+        );
+    }
+}
+
+/// A Profile-1 genesis naming a fork past Osaka/Amsterdam is refused: the
+/// BPO and Bogota time keys, their blob-schedule entries and any key the
+/// closed `config` list does not name.
+#[test]
+fn a_profile1_genesis_naming_a_later_fork_is_refused() {
+    let refused = |genesis: &Value, what: &str| {
+        let error = profile1_chain_spec(genesis)
+            .err()
+            .unwrap_or_else(|| panic!("{what} accepted"));
+        println!("{what}: {error}");
+        error.to_string()
+    };
+    for key in [
+        "bpo1Time",
+        "bpo2Time",
+        "bpo3Time",
+        "bpo4Time",
+        "bpo5Time",
+        "bogotaTime",
+        "verkleTime",
+        "pragueBlock",
+        "futureForkTime",
+        "daoForkBlock",
+        "muirGlacierBlock",
+        "arrowGlacierBlock",
+        "grayGlacierBlock",
+    ] {
+        for value in [serde_json::json!(0), serde_json::json!(u64::MAX)] {
+            let mut genesis = genesis_8s();
+            genesis["config"][key] = value.clone();
+            let error = refused(&genesis, &format!("config.{key} = {value}"));
+            assert!(error.contains(key), "config.{key}: refused for {error}");
+        }
+    }
+    // A blob-schedule entry for a later fork names no activation, so the
+    // chain-spec parser (which also replays the pre-AM39 vectors, extraData
+    // empty) takes it; the AM39 configDigest refuses it, at `init` and node
+    // start and at parse once extraData carries a digest.
+    for fork in ["bpo1", "bpo2", "bpo5", "amsterdam", "bogota"] {
+        let mut genesis = genesis_8s();
+        genesis["config"]["blobSchedule"][fork] =
+            genesis["config"]["blobSchedule"]["osaka"].clone();
+        let what = format!("config.blobSchedule.{fork}");
+        let (spec, _, _) = profile1_chain_spec(&genesis)
+            .unwrap_or_else(|e| panic!("{what}: the pre-AM39 parse refuses it now ({e})"));
+        let error = profile1::check_profile1_start_genesis(&spec.genesis)
+            .err()
+            .unwrap_or_else(|| panic!("{what} accepted at start"));
+        println!("{what}: parsed (extraData empty), refused at start: {error}");
+        let digest = profile1::am39::profile1_config_digest(genesis["config"].as_object().unwrap());
+        assert!(digest.is_err(), "{what}: AM39 digest of the config");
+        genesis["extraData"] = serde_json::json!(format!("0x{}", "11".repeat(32)));
+        let error = refused(&genesis, &format!("{what} with a written extraData"));
+        assert!(
+            error.contains("blobSchedule"),
+            "{what}: refused for {error}"
+        );
+    }
+    // The unchanged genesis loads (the refusals above are the keys').
+    assert!(profile1_chain_spec(&genesis_8s()).is_ok());
+}

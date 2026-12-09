@@ -13,6 +13,11 @@ pub use n42_primitives::consensus::{
 const PREFIX: &[u8; 7] = b"N42H2V4";
 const MAX_WIRE_SIZE: usize = 8192;
 const HEADER_SIZE: usize = 7 + 8 + 32 + 32 + 4;
+/// Bytes of the envelope header: magic, chain id, genesis hash, changes
+/// hash and the message length.
+pub const ENVELOPE_HEADER_LEN: usize = HEADER_SIZE;
+/// The v4 decoder's bound on a whole uncompressed envelope (G5).
+pub const MAX_ENVELOPE_LEN: usize = HEADER_SIZE + MAX_WIRE_SIZE;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct H2V4Envelope {

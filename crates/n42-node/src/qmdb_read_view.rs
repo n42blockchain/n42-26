@@ -8,7 +8,9 @@
 
 use alloy_primitives::{Address, B256, U256};
 use n42_twig_core::{
-    qmdb_compat::{GOV5_EMPTY_CODE_HASH, QmdbOperation, gov5_account_key, gov5_storage_key},
+    qmdb_compat::{
+        QmdbOperation, decode_gov5_account_value, gov5_account_key, gov5_storage_key,
+    },
     qmdb_leaf_tree::QmdbLeafTree,
 };
 use rayon::prelude::*;
@@ -259,73 +261,27 @@ impl QmdbReadView {
     }
 }
 
+/// The strict `MarshalV2` decode is shared with the light-client verifier
+/// (`n42_twig_core::qmdb_compat::decode_gov5_account_value`); an all-empty
+/// leaf reads as absent here (native Gov5's post-EIP-161 semantics).
 fn decode_account(value: &[u8]) -> Result<Option<Account>, QmdbReadError> {
-    let invalid = || QmdbReadError::InvalidAccount;
-    let bitmap = *value.first().ok_or_else(invalid)?;
-    if bitmap & !0x0b != 0 {
-        return Err(invalid());
-    }
-    let mut at = 1;
-    let mut nonce = 0u64;
-    if bitmap & 1 != 0 {
-        for index in 0..10 {
-            let byte = *value.get(at).ok_or_else(invalid)?;
-            at += 1;
-            if index == 9 && byte > 1 {
-                return Err(invalid());
-            }
-            nonce |= u64::from(byte & 0x7f) << (index * 7);
-            if byte & 0x80 == 0 {
-                // A present zero nonce or a zero final group is nonminimal.
-                if byte == 0 {
-                    return Err(invalid());
-                }
-                break;
-            }
-        }
-    }
-    let mut balance = U256::ZERO;
-    if bitmap & 2 != 0 {
-        let len = usize::from(*value.get(at).ok_or_else(invalid)?);
-        at += 1;
-        if len == 0 || len > 32 {
-            return Err(invalid());
-        }
-        let bytes = value.get(at..at + len).ok_or_else(invalid)?;
-        if bytes[0] == 0 {
-            return Err(invalid());
-        }
-        balance = U256::from_be_slice(bytes);
-        at += len;
-    }
-    let code_hash = if bitmap & 8 != 0 {
-        let hash = B256::from_slice(value.get(at..at + 32).ok_or_else(invalid)?);
-        if hash.is_zero() || hash.0 == GOV5_EMPTY_CODE_HASH {
-            return Err(invalid());
-        }
-        at += 32;
-        hash
-    } else {
-        B256::ZERO
-    };
-    // Canonical fields were checked in place, without re-encoding or allocating.
-    if at != value.len() {
-        return Err(invalid());
-    }
-    if nonce == 0 && balance.is_zero() && code_hash.is_zero() {
+    let account =
+        decode_gov5_account_value(value).map_err(|_| QmdbReadError::InvalidAccount)?;
+    let balance = U256::from_be_bytes(account.balance);
+    if account.nonce == 0 && balance.is_zero() && account.code_hash.is_none() {
         return Ok(None);
     }
     Ok(Some(Account {
-        nonce,
+        nonce: account.nonce,
         balance,
-        bytecode_hash: (!code_hash.is_zero()).then_some(code_hash),
+        bytecode_hash: account.code_hash.map(B256::from),
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use n42_twig_core::qmdb_compat::encode_gov5_account_value;
+    use n42_twig_core::qmdb_compat::{GOV5_EMPTY_CODE_HASH, encode_gov5_account_value};
 
     #[test]
     fn sharded_versions_match_tree_and_sequential_updates() {

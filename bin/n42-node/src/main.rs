@@ -3283,12 +3283,36 @@ fn main() {
         let stored_genesis_check = profile1
             .clone()
             .map(|config| (builder.config().chain.genesis.clone(), config));
+        // A datadir started from a snapshot (CP1 bundle or native snapshot)
+        // before the inits recorded the history boundary gets it here,
+        // before the engine and RPC start, so state reads at a block number
+        // above the snapshot never serve an unchanged key as never written
+        // (n42_node::cp1_history). A no-op on a datadir synced from genesis.
+        let cp1_history_pivot = cp1_start.map(|(pivot, _)| pivot);
+        let native_chain = !profile1_node;
         let handle = builder
             .node(n42_node)
             .on_component_initialized(move |node| {
                 if let Some((genesis, config)) = &stored_genesis_check {
                     check_profile1_stored_genesis(&node.provider, genesis, config)?;
                     info!(target: "n42::profile1", "stored header 0 carries the AM39 configDigest");
+                }
+                {
+                    use reth_provider::{DBProvider, DatabaseProviderFactory};
+                    let provider_rw = node.provider.database_provider_rw()?;
+                    if let Some(start) = n42_node::cp1_history::backfill_history_boundary(
+                        &provider_rw,
+                        cp1_history_pivot,
+                        native_chain,
+                    )? {
+                        provider_rw.commit()?;
+                        info!(
+                            target: "n42::node",
+                            start,
+                            cp1 = cp1_history_pivot.is_some(),
+                            "snapshot datadir: state history recorded as starting at the snapshot"
+                        );
+                    }
                 }
                 Ok(())
             })
@@ -4187,6 +4211,8 @@ fn main() {
                     genesis_hash,
                     std::env::var("N42_INTEROP_GENESIS_HASH").ok().as_deref(),
                 )?;
+                // AM42: the receiver's backstop follows the swarm's own limit.
+                let max_established_total = transport_config.max_established_total;
                 let swarm = if follower_mode {
                     // No validator index in Identify: the follower is not in the set.
                     build_interop_observer_swarm(keypair, transport_config, interop_genesis_hash)
@@ -4233,6 +4259,7 @@ fn main() {
                         )
                     }
                         .map_err(|e| eyre::eyre!("failed to create consensus network service: {e}"))?;
+                net_service.set_consensus_msg_peer_limit(max_established_total);
                 #[cfg(feature = "test-hooks")]
                 if let Some(hook) = gossip_oversize {
                     net_service.arm_gossip_oversize(hook.at);
@@ -4748,7 +4775,10 @@ fn main() {
                 // (chain, genesis, QMDB base, canonical pivot, anchor block
                 // linked to the head); a bounded read, and any failure logs a
                 // line and the node starts as before (never refuses).
-                let cp1_anchor_qc = if profile1_node
+                // `cp1_anchor_unbound`: the record does not bind to the
+                // snapshot this node holds; the stored next block is then
+                // not imported either.
+                let (cp1_anchor_qc, cp1_anchor_unbound) = if profile1_node
                     && snapshot.is_none()
                     && journal_state == persistence::JournalState::Missing
                 {
@@ -4759,14 +4789,14 @@ fn main() {
                         qmdb_execution_base,
                         |number| full_node.provider.block_hash(number).ok().flatten(),
                     ) {
-                        Ok(qc) => qc,
+                        Ok(qc) => (qc, false),
                         Err(error) => {
                             warn!(target: "n42::cli", %error, "CP1 anchor QC not adopted; starting without it");
-                            None
+                            (None, true)
                         }
                     }
                 } else {
-                    None
+                    (None, false)
                 };
 
                 let tx_chan_size = if low_mem { 256 } else { 4096 };
@@ -5075,6 +5105,39 @@ fn main() {
                     orchestrator = orchestrator.with_h2_v4_participant(identity);
                     if let Some(qc) = cp1_anchor_qc.clone() {
                         orchestrator = orchestrator.with_cp1_anchor_qc(qc);
+                    }
+                    // CP1 next-block amendment: block P+1 stored by the
+                    // init from the bundle's next-block.rlp, checked again
+                    // here against the record; the orchestrator executes
+                    // it at start. A copy that fails the checks, or whose
+                    // record did not bind to this node's snapshot (the
+                    // anchor QC above), is removed and the node starts
+                    // without it (peers supply P+1).
+                    if profile1_node
+                        && let Some(record) = cp1_anchor::Cp1Anchor::read(&data_dir)?
+                    {
+                        let path = cp1_anchor::next_block_path(&data_dir);
+                        let stored = if cp1_anchor_unbound {
+                            Err("the CP1 record does not bind to this node's snapshot (anchor QC not adopted)".to_owned())
+                        } else {
+                            record.read_next_block(&data_dir)
+                        };
+                        match stored {
+                            Ok(Some(block)) => {
+                                info!(target: "n42::cli", hash = %block.block_hash, number = block.header.number, "CP1 next block found; it is imported at start");
+                                orchestrator = orchestrator.with_cp1_next_block(block, path);
+                            }
+                            Ok(None) => {}
+                            Err(error) if !path.exists() => {
+                                debug!(target: "n42::cli", %error, "no CP1 next block stored");
+                            }
+                            Err(error) => {
+                                warn!(target: "n42::cli", %error, "CP1 next block not used; removing it, peers supply block P+1");
+                                if let Err(error) = std::fs::remove_file(&path) {
+                                    warn!(target: "n42::cli", path = %path.display(), %error, "could not remove the CP1 next block");
+                                }
+                            }
+                        }
                     }
                     // V14-1: a Profile-1 validator serves signed view
                     // reports, and an abstaining start (AM43 below) collects
