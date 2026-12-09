@@ -62,10 +62,14 @@ impl ConsensusEngine {
     }
 
     /// AM42 item 1 for a start with a stored view: as [`Self::enter_live`],
-    /// but the view timer is armed with the restored consecutive-timeout
-    /// count `c` instead of the base timeout, so a restart in the middle of
-    /// a back-off keeps the timeout the view had before the restart (as the
-    /// other clients do). `c` only sizes the timer; no safety rule reads it.
+    /// plus the restart announce of a journalled Timeout. Profile 1: the
+    /// view timer is item 1 (a)'s `now + base_eff`, not anchored (AM46 item
+    /// 2: the entry announces the view at once, so the timer only paces
+    /// re-sends), whatever the restored count `c`; the restart's own
+    /// anchored arm (`anchor + base_eff`) is the one the constructor and
+    /// [`Self::restore_timeout_count`] set before the entry. The other lines
+    /// arm timeout(c). `c` is kept and sizes the timers of later views; no
+    /// safety rule reads it.
     pub fn enter_live_at_start(&mut self, leader_builds: bool) -> ConsensusResult<RejoinEntry> {
         self.enter_live_with_timer(leader_builds, true)
     }
@@ -73,16 +77,17 @@ impl ConsensusEngine {
     fn enter_live_with_timer(
         &mut self,
         leader_builds: bool,
-        keep_backoff: bool,
+        at_start: bool,
     ) -> ConsensusResult<RejoinEntry> {
         self.check_signing_profile()?;
         self.set_catching_up(false);
         let view = self.round_state.current_view();
 
-        // (a) The view timer restarts at the base timeout, or at timeout(c)
-        // on a start entry. `c` is kept either way: the back-off still
-        // governs the timers of later views.
-        if keep_backoff {
+        // (a) The view timer restarts at the base timeout, from now (AM46:
+        // not anchored); a start entry off Profile 1 arms timeout(c). `c` is
+        // kept either way: the back-off still governs the timers of later
+        // views.
+        if at_start && !self.vote_rules.profile1 {
             self.arm_view_timer(view);
         } else {
             self.sync_backoff_group();
@@ -94,7 +99,7 @@ impl ConsensusEngine {
         // re-sends that Timeout now instead of waiting for the timer, even if
         // it had voted in v before timing out. Same view, `c` unchanged (E7a:
         // no vote and no build follow in v).
-        if keep_backoff {
+        if at_start {
             let signed = self.round_state.last_timeout_view();
             if signed == view {
                 tracing::info!(target: "n42::cl::rejoin", view, "AM42: restarted after Timeout(v), re-sending it at once");

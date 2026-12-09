@@ -468,27 +468,86 @@ impl Profile1Config {
 }
 
 /// The effective pacemaker timers of a Profile-1 chain from its genesis
-/// `blockIntervalMs` (I), `baseTimeoutMs` and `maxTimeoutMs`, in ms
-/// (coordinator ruling of 2026-12-06, the same in all three clients):
+/// `blockIntervalMs` (I), `baseTimeoutMs` and `maxTimeoutMs`, in ms (AM46
+/// item 3, replacing AM45 item 1's base lift; the same in all three
+/// clients):
 ///
-/// - `base_eff = max(base, ceil(3·I/2))`
+/// - `base_eff = base`
 /// - `max_eff  = max(max, 5·base_eff)`
 ///
-/// The view timer is armed at view entry and a view entered by a commit
-/// waits about one slot for its proposal, so a base below 1.5 slots times
-/// out the second view of every tenure. The genesis values (and so the AM39
-/// digest and the genesis hash) are unchanged; only the pacemaker reads the
-/// derived pair. u64 arithmetic saturates; `I = 0` leaves the base as it is.
+/// The slot wait a view entered between two slot starts has before its
+/// proposal now lives in the timer's anchor
+/// ([`profile1_view_timer_anchor_ms`]), so the base no longer has to cover
+/// 1.5 slots and `I` does not enter the derivation; it stays a parameter
+/// because the anchor and the vectors are keyed by it. The genesis values
+/// (and so the AM39 digest and the genesis hash) are unchanged; only the
+/// pacemaker reads the derived pair. u64 arithmetic saturates.
 pub fn profile1_effective_timeouts(
-    block_interval_ms: u64,
+    _block_interval_ms: u64,
     base_timeout_ms: u64,
     max_timeout_ms: u64,
 ) -> (u64, u64) {
-    // ceil(3·I/2) = I + ceil(I/2), which cannot overflow before saturating.
-    let slot_floor = block_interval_ms.saturating_add(block_interval_ms.div_ceil(2));
-    let base = base_timeout_ms.max(slot_floor);
+    let base = base_timeout_ms;
     let max = max_timeout_ms.max(base.saturating_mul(5));
     (base, max)
+}
+
+/// AM46: the follower's slot-boundary guard `δ = min(1000, floor(I/4))` in
+/// ms. It belongs to the view timer only; the leader's proposal rule (A17,
+/// AM27a) still means "not before entry".
+pub const fn profile1_view_timer_guard_ms(block_interval_ms: u64) -> u64 {
+    let quarter = block_interval_ms / 4;
+    if quarter < 1000 { quarter } else { 1000 }
+}
+
+/// AM46 item 1: the instant (unix ms) a Profile-1 view timer entered at
+/// `entry_ms` counts from, on the slot grid of genesis time `genesis_time`
+/// (G, unix seconds) and slot length `block_interval_ms` (I):
+///
+/// ```text
+/// sP     = P <= G ? 0 : I % 1000 == 0 ? floor((P - G)·1000 / I)
+///                                     : ceil((P - G)·1000 / I)   (AM27a)
+/// δ      = min(1000, floor(I / 4))
+/// s      = max(sP + 1, ceil((entry + δ - G·1000) / I))
+/// anchor = min(G·1000 + s·I, entry + I)
+/// ```
+///
+/// `parent_time` is P, the header time (unix seconds) of the block the
+/// member's highQC certifies at entry; `None` (the header is not held) is
+/// `P = 0`, which arms at once without waiting for the header. `I = 0`
+/// gives `entry` (no anchor). Always `entry <= anchor <= entry + I`.
+/// Saturates instead of wrapping.
+pub fn profile1_view_timer_anchor_ms(
+    genesis_time: u64,
+    block_interval_ms: u64,
+    parent_time: Option<u64>,
+    entry_ms: u64,
+) -> u64 {
+    if block_interval_ms == 0 {
+        return entry_ms;
+    }
+    let interval = u128::from(block_interval_ms);
+    let genesis_ms = u128::from(genesis_time) * 1000;
+    let parent = parent_time.unwrap_or(0);
+    let parent_slot = if parent <= genesis_time {
+        0
+    } else {
+        let offset = u128::from(parent - genesis_time) * 1000;
+        if block_interval_ms.is_multiple_of(1000) {
+            offset / interval
+        } else {
+            offset.div_ceil(interval)
+        }
+    };
+    let guard = u128::from(profile1_view_timer_guard_ms(block_interval_ms));
+    let entry = u128::from(entry_ms);
+    let entry_slot = (entry + guard)
+        .saturating_sub(genesis_ms)
+        .div_ceil(interval);
+    let slot = (parent_slot + 1).max(entry_slot);
+    let slot_start = genesis_ms.saturating_add(slot.saturating_mul(interval));
+    let anchor = slot_start.min(entry + interval);
+    u64::try_from(anchor).unwrap_or(u64::MAX)
 }
 
 /// `config.n42Profile`: the JSON number 1, nothing else (P4).
@@ -507,32 +566,27 @@ mod tests {
     /// `(I, base, max)` and the expected `(base_eff, max_eff)`.
     type Row = ((u64, u64, u64), (u64, u64));
 
-    /// The derivation table: `(I, base, max) -> (base_eff, max_eff)`.
+    /// The derivation table (AM46 item 3): `(I, base, max) -> (base_eff,
+    /// max_eff)`; `I` no longer lifts the base.
     #[test]
     fn effective_timeouts_table() {
         let rows: &[Row] = &[
-            // Chain 94.
-            ((8000, 6000, 30000), (12000, 60000)),
-            // AM22's 8 s genesis: the base already covers 1.5 slots, but
-            // 5 · 24000 = 120000 lifts the max.
+            // Chain 94: AM45 lifted this to (12000, 60000).
+            ((8000, 6000, 30000), (6000, 30000)),
+            // AM22's 8 s genesis: 5 · 24000 = 120000 lifts the max.
             ((8000, 24000, 96000), (24000, 120000)),
             // Nothing to lift.
             ((8000, 24000, 120000), (24000, 120000)),
             ((8000, 12000, 60000), (12000, 60000)),
             // The max alone is lifted.
             ((8000, 12000, 30000), (12000, 60000)),
-            // Odd intervals round up: ceil(3 · 1001 / 2) = 1502.
-            ((1001, 1000, 2000), (1502, 7510)),
-            ((1, 1, 1), (2, 10)),
-            // I = 0: the base stands, the max is at least 5 · base.
+            ((1001, 1000, 2000), (1000, 5000)),
+            ((1, 1, 1), (1, 5)),
             ((0, 6000, 30000), (6000, 30000)),
             ((0, 6000, 6000), (6000, 30000)),
             ((0, 0, 0), (0, 0)),
             // Large values saturate instead of wrapping.
-            ((u64::MAX, 1, 1), (u64::MAX, u64::MAX)),
-            ((u64::MAX / 2, 1, 1), ((1 << 63) + (1 << 62) - 1, u64::MAX)),
-            ((u64::MAX - 1, 1, 1), (u64::MAX, u64::MAX)),
-            ((1 << 62, 1, 1), ((1 << 62) + (1 << 61), u64::MAX)),
+            ((u64::MAX, 1, 1), (1, 5)),
             ((0, u64::MAX / 4, 0), (u64::MAX / 4, u64::MAX)),
             ((0, u64::MAX, u64::MAX), (u64::MAX, u64::MAX)),
         ];
@@ -545,19 +599,59 @@ mod tests {
         }
     }
 
-    /// `base_eff >= ceil(3·I/2)` and `max_eff >= 5·base_eff >= base_eff`
-    /// (unless saturated), and the configured values are never lowered.
+    /// `base_eff = base` and `max_eff >= 5·base_eff >= base_eff` (unless
+    /// saturated), and the configured values are never lowered, for any `I`.
     #[test]
-    fn effective_timeouts_never_lower_and_cover_one_and_a_half_slots() {
+    fn effective_timeouts_keep_the_base_and_never_lower() {
         for interval in [0u64, 1, 2, 3, 999, 1000, 7999, 8000, 8001, 12_345] {
             for base in [1u64, 500, 6000, 12_000, 24_000] {
                 for max in [base, base * 2, base * 5, base * 10] {
                     let (b, m) = profile1_effective_timeouts(interval, base, max);
-                    assert!(b >= base && m >= max && m >= b);
-                    assert_eq!(b, base.max((3 * interval).div_ceil(2)));
-                    assert!(m >= 5 * b);
+                    assert_eq!(b, base);
+                    assert!(m >= max && m >= 5 * b);
                 }
             }
         }
+    }
+
+    /// AM46 anchor edge cases beyond the shared vectors (which
+    /// n42-consensus `tests/profile1_am46.rs` runs): the bounds
+    /// `entry <= anchor <= entry + I`, entries before genesis, and saturation.
+    #[test]
+    fn view_timer_anchor_bounds() {
+        use super::{profile1_view_timer_anchor_ms, profile1_view_timer_guard_ms};
+        assert_eq!(profile1_view_timer_guard_ms(8000), 1000);
+        assert_eq!(profile1_view_timer_guard_ms(300), 75);
+        assert_eq!(profile1_view_timer_guard_ms(0), 0);
+        let g = 1_700_000_000u64;
+        for interval in [1u64, 3, 250, 300, 999, 1000, 7001, 8000, 12_000] {
+            for parent in [
+                None,
+                Some(0),
+                Some(g),
+                Some(g + 1),
+                Some(g + 800),
+                Some(g + 10_000),
+            ] {
+                for entry in [
+                    0u64,
+                    g * 1000 - 5,
+                    g * 1000,
+                    g * 1000 + 801_500,
+                    g * 1000 + 10_000_123,
+                ] {
+                    let anchor = profile1_view_timer_anchor_ms(g, interval, parent, entry);
+                    assert!(
+                        entry <= anchor && anchor <= entry + interval,
+                        "I {interval}, P {parent:?}, entry {entry}: {anchor}"
+                    );
+                }
+            }
+        }
+        assert_eq!(profile1_view_timer_anchor_ms(g, 0, Some(g + 800), 42), 42);
+        assert_eq!(
+            profile1_view_timer_anchor_ms(u64::MAX, u64::MAX, Some(u64::MAX), u64::MAX),
+            u64::MAX
+        );
     }
 }
