@@ -1269,3 +1269,74 @@ fn lock_never_above_view_on_any_adoption_path() {
         }
     }
 }
+
+/// n42-52 second review of #169: fixed membership, epoch boundary at V
+/// (epoch_length = V): forged copies of Proposal(V + 1) are checked and
+/// refused at ingress, never buffered unchecked; the genuine one is kept.
+#[test]
+fn fixed_membership_boundary_copies_are_checked_before_buffering() {
+    let sks = keys();
+    let vs = set(&sks);
+    let (tx, rx) = mpsc::channel(1024);
+    let mut epochs = crate::validator::EpochManager::with_epoch_length(vs.clone(), V);
+    epochs.set_fixed_membership(true);
+    let probe = ConsensusEngine::new(0, sks[0].clone(), vs.clone(), 60_000, 120_000, tx.clone());
+    let busy = [probe.leader_in_set(V, &vs), probe.leader_in_set(V + 1, &vs)];
+    let index = (0..4).find(|i| !busy.contains(i)).unwrap();
+    let mut engine = ConsensusEngine::with_epoch_manager(
+        index,
+        sks[index as usize].clone(),
+        epochs,
+        60_000,
+        120_000,
+        tx,
+    );
+    let journal = Arc::new(Journal::default());
+    engine.set_vote_log(journal.clone());
+    engine.advance_to_view(V).unwrap();
+    let mut node = Node {
+        engine,
+        journal,
+        rx,
+        sks,
+        vs,
+    };
+    node.drain();
+    assert_ne!(
+        node.engine.epoch_manager().epoch_for_view(V + 1),
+        node.engine.epoch_manager().current_epoch(),
+        "V + 1 is in the next epoch"
+    );
+    let genuine = proposal(V + 1, node.qc(V - 1), None, busy[1], &node.sks);
+    for k in 0..4usize {
+        let mut forged = genuine.clone();
+        forged.signature = node.sks[(busy[1] as usize + 1 + k % 3) % 4]
+            .sign(&proposal_signing_message(V + 1, &genuine.block_hash, &None));
+        assert!(
+            node.deliver(ConsensusMessage::Proposal(forged)).is_err(),
+            "bad signature refused"
+        );
+        let mut forged_justify = genuine.clone();
+        forged_justify.justify_qc.block_hash = B256::repeat_byte(0xF0 + k as u8);
+        assert!(
+            node.deliver(ConsensusMessage::Proposal(forged_justify))
+                .is_err(),
+            "forged justify refused"
+        );
+    }
+    assert_eq!(
+        node.engine.future_msg_buffer.len(),
+        0,
+        "nothing buffered unchecked"
+    );
+    node.deliver(ConsensusMessage::Proposal(genuine)).unwrap();
+    assert_eq!(node.engine.future_msg_buffer.len(), 1);
+    // Into V + 1 without raising the lock above the proposal's justify
+    // (a CommitQC(V) would, and the replay would then refuse it by rank).
+    node.engine.advance_to_view(V + 1).unwrap();
+    assert_eq!(node.engine.current_view(), V + 1);
+    assert_eq!(
+        node.engine.pending_proposal.as_ref().map(|p| p.view),
+        Some(V + 1)
+    );
+}
