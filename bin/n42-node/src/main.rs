@@ -5064,6 +5064,29 @@ fn main() {
                     if let Some(qc) = cp1_anchor_qc.clone() {
                         orchestrator = orchestrator.with_cp1_anchor_qc(qc);
                     }
+                    // CP1 next-block amendment: block P+1 stored by the
+                    // init from the bundle's next-block.rlp, checked again
+                    // here against the record; the orchestrator executes
+                    // it at start. A copy that fails the checks is removed
+                    // and the node starts without it (peers supply P+1).
+                    if profile1_node
+                        && let Some(record) = cp1_anchor::Cp1Anchor::read(&data_dir)?
+                    {
+                        let path = cp1_anchor::next_block_path(&data_dir);
+                        match record.read_next_block(&data_dir) {
+                            Ok(Some(block)) => {
+                                info!(target: "n42::cli", hash = %block.block_hash, number = block.header.number, "CP1 next block found; it is imported at start");
+                                orchestrator = orchestrator.with_cp1_next_block(block, path);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                warn!(target: "n42::cli", %error, "CP1 next block not used; removing it, peers supply block P+1");
+                                if let Err(error) = std::fs::remove_file(&path) {
+                                    warn!(target: "n42::cli", path = %path.display(), %error, "could not remove the CP1 next block");
+                                }
+                            }
+                        }
+                    }
                     // V14-1: a Profile-1 validator serves signed view
                     // reports, and an abstaining start (AM43 below) collects
                     // its vote floor VAT(N0) from them.

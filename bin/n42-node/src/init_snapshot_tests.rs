@@ -634,3 +634,65 @@ fn a_cp1_restart_finds_the_pivot_fields_after_pruning() {
     );
     reset_executed_fields_registry_for_tests();
 }
+
+/// CP1 next-block amendment on gov5's vector v2: the init verifies
+/// `next-block.rlp` with the bundle, stores block P+1 beside the record, and
+/// the node's start reads it back bound to the record (hash P+1, parent P).
+#[test]
+fn cp1_init_stores_the_verified_next_block_of_gov5_vector_v2() {
+    let vector = crate::cp1::tests::Gov5Vector::load();
+    let datadir = vector.dir.path().join("datadir");
+    let args = Args::try_parse_from([
+        "n42-init-snapshot".to_owned(),
+        "--chain".to_owned(),
+        vector.genesis_path().display().to_string(),
+        "--datadir".to_owned(),
+        datadir.display().to_string(),
+        "--bundle".to_owned(),
+        vector.bundle().display().to_string(),
+    ])
+    .unwrap();
+    let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+    let written = cp1_init(args, runner.runtime(), &[]).unwrap();
+    assert_eq!(written.anchor.pivot_hash, vector.hash("header_p_hash"));
+    assert_eq!(
+        written.anchor.next_block_hash,
+        Some(vector.hash("block_hash"))
+    );
+
+    let path = cp1_anchor::next_block_path(&written.node_dir);
+    let stored = std::fs::read(&path).unwrap();
+    let want = vector.json["next_block_file_hex"].as_str().unwrap();
+    assert_eq!(stored, alloy_primitives::hex::decode(want).unwrap());
+    let block = written
+        .anchor
+        .read_next_block(&written.node_dir)
+        .unwrap()
+        .expect("stored");
+    assert_eq!(block.block_hash, vector.hash("block_hash"));
+    assert_eq!(block.transactions.len(), 3);
+
+    // A record that names another P+1 does not take the stored block.
+    let mut other = written.anchor.clone();
+    other.next_block_hash = Some(B256::repeat_byte(9));
+    let message = other.read_next_block(&written.node_dir).unwrap_err();
+    assert!(message.contains("names block 5"), "{message}");
+    // Nor a record without one.
+    other.next_block_hash = None;
+    assert!(other.read_next_block(&written.node_dir).is_err());
+}
+
+/// A bundle without `next-block.rlp` stores none: the node starts as today.
+#[test]
+fn cp1_init_without_next_block_stores_none() {
+    let run = Run::new(3, 1);
+    let written = run.init(&[], &[]).unwrap();
+    assert!(!cp1_anchor::next_block_path(&written.node_dir).exists());
+    assert!(
+        written
+            .anchor
+            .read_next_block(&written.node_dir)
+            .unwrap()
+            .is_none()
+    );
+}

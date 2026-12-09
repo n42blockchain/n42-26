@@ -12,6 +12,7 @@
 //! | `next-header.rlp` | header P+1, raw RLP |
 //! | `commit-qc.bin` | `qc_len u32 ‖ QC ‖ count u16 ‖ count × (u32 len ‖ header RLP)`, headers from the QC's block down to max(P-255, 1) |
 //! | `bundle.json` | the manifest |
+//! | `next-block.rlp` | optional: block P+1 in full, gov5's block wire (CP1 next-block amendment, draft 4) |
 //!
 //! Nothing in the bundle is trusted. The chain id and the genesis hash come
 //! from the genesis file. Header P+1 is trusted once a Commit QC of the
@@ -50,6 +51,9 @@ pub const NEXT_HEADER: &str = "next-header.rlp";
 pub const COMMIT_QC: &str = "commit-qc.bin";
 /// The manifest.
 pub const MANIFEST: &str = "bundle.json";
+/// Block P+1 in full (optional): the bytes of the cross-client block wire,
+/// `rlp([header, txs, verifiers, rewards])`.
+pub const NEXT_BLOCK: &str = "next-block.rlp";
 /// The only manifest format a Profile-1 reader accepts (ruling 6).
 pub const FORMAT: &str = "n42-cp1-bundle/1";
 /// The data files every manifest must list.
@@ -703,10 +707,64 @@ pub fn check_dump(path: &Path, tree: &QmdbLeafTree, root: B256) -> eyre::Result<
     check.finish()
 }
 
+/// The CP1 next-block amendment (draft 4, rule 2): `next-block.rlp`, when the
+/// manifest lists it, is block P+1 with a body bound to header P+1. Its
+/// sha256 was checked with every listed file ([`check_manifest`]); here:
+/// - (a) the block's header is `next-header.rlp`, the header the anchor
+///   check certified (same hash);
+/// - (b) the transactions root of the body (the Ethereum transactions trie,
+///   A12) is header.TxRoot;
+/// - (c) the body has no ommers: the wire has no ommers slot, and the
+///   anchor check already holds header.OmmersHash to zero (B3);
+/// - (d) the rewards root of the body is header.WithdrawalsHash;
+/// - (e) the Profile-1 body rules no root binds: an empty verifier list and
+///   no fifth element.
+///
+/// (b), (d) and (e) are the Profile-1 block-wire decode, the one used for
+/// bodies_by_range/2 and gossip. A listed file that fails any check refuses
+/// the whole bundle; there is no fallback to importing without it. An
+/// unlisted file is not part of the bundle and is ignored, as are other
+/// unlisted files. Returns the file's bytes, `None` when it is not listed.
+pub fn check_next_block(
+    dir: &Path,
+    manifest: &Manifest,
+    anchor: &VerifiedAnchor,
+) -> eyre::Result<Option<Vec<u8>>> {
+    if !manifest.files_sha256.contains_key(NEXT_BLOCK) {
+        return Ok(None);
+    }
+    let path = dir.join(NEXT_BLOCK);
+    let raw = std::fs::read(&path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    check_next_block_bytes(&raw, &anchor.next)?;
+    Ok(Some(raw))
+}
+
+/// Rule 2 (a)-(e) on the bytes of a next block against the certified header
+/// P+1 `next`; returns the decoded block.
+pub fn check_next_block_bytes(
+    raw: &[u8],
+    next: &RawHeader,
+) -> eyre::Result<n42_network::Gov5GossipBlock> {
+    let block = n42_network::decode_profile1_block_rlp(raw)
+        .map_err(|error| eyre::eyre!("{NEXT_BLOCK}: not block P+1 with a bound body: {error}"))?;
+    if block.block_hash != next.hash {
+        eyre::bail!(
+            "{NEXT_BLOCK} is block {} {}, {NEXT_HEADER} is block {} {}",
+            block.header.number,
+            block.block_hash,
+            next.number(),
+            next.hash
+        );
+    }
+    Ok(block)
+}
+
 /// A bundle every check passed on.
 pub struct VerifiedBundle {
     pub manifest: Manifest,
     pub anchor: VerifiedAnchor,
+    /// `next-block.rlp`, verified (rule 2), when the bundle carries it.
+    pub next_block: Option<Vec<u8>>,
     pub tree: QmdbLeafTree,
     pub counts: QmdbFmt03Counts,
     pub accounts: u64,
@@ -734,10 +792,12 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
         (anchor.pivot.number(), anchor.pivot.hash),
         root,
     )?;
+    let next_block = check_next_block(dir, &manifest, &anchor)?;
     let (accounts, slots) = check_dump(&dir.join(STATE), &tree, root)?;
     Ok(VerifiedBundle {
         manifest,
         anchor,
+        next_block,
         tree,
         counts,
         accounts,
@@ -748,4 +808,4 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

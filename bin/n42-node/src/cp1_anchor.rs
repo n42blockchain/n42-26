@@ -270,6 +270,102 @@ impl Cp1Anchor {
     }
 }
 
+/// Block P+1 of a bundle that carried `next-block.rlp` (CP1 next-block
+/// amendment, rule 4, second placement): stored beside the record, not in
+/// the execution layer, and executed at the node's start by the normal
+/// authorized catch-up import. The node removes it once that import ran,
+/// whether it succeeded or not; on failure the peer paths supply P+1.
+pub const CP1_NEXT_BLOCK_FILE: &str = "cp1-next-block.rlp";
+
+/// The largest stored next block the start reads: the bound of a served
+/// block on the wire.
+pub const CP1_NEXT_BLOCK_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The stored next block's path in `data_dir`.
+pub fn next_block_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(CP1_NEXT_BLOCK_FILE)
+}
+
+/// Writes the verified `next-block.rlp` bytes into `data_dir` (temporary
+/// file, fsync, rename). The init writes it before the record, whose
+/// presence marks a complete init. (Used by the init binary, not by the
+/// node.)
+#[allow(dead_code)]
+pub fn write_next_block(data_dir: &Path, raw: &[u8]) -> eyre::Result<PathBuf> {
+    use std::io::Write as _;
+    let path = next_block_path(data_dir);
+    let tmp = path.with_extension("rlp.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(raw)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+impl Cp1Anchor {
+    /// The stored next block, read at the node's start: `Ok(None)` when
+    /// there is none. `Err` gives the reason it is not used (the caller
+    /// warns, removes the file and starts as without it: the peer paths
+    /// supply P+1). The block is used only when:
+    /// - the file is at most [`CP1_NEXT_BLOCK_MAX_BYTES`];
+    /// - it decodes as a Profile-1 block whose body is bound to its header
+    ///   (transactions root, rewards root, no verifiers, no fifth element);
+    /// - its hash is the record's `next_block_hash`, the header P+1 the init
+    ///   certified, and it is block P+1 on top of the record's pivot.
+    ///
+    /// (Used by the node, not by the init binary.)
+    #[allow(dead_code)]
+    pub fn read_next_block(
+        &self,
+        data_dir: &Path,
+    ) -> Result<Option<n42_network::Gov5GossipBlock>, String> {
+        use std::io::Read as _;
+        let path = next_block_path(data_dir);
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let mut raw = Vec::new();
+        file.take(CP1_NEXT_BLOCK_MAX_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if raw.len() as u64 > CP1_NEXT_BLOCK_MAX_BYTES {
+            return Err(format!(
+                "{}: above the {CP1_NEXT_BLOCK_MAX_BYTES}-byte bound",
+                path.display()
+            ));
+        }
+        let block = n42_network::decode_profile1_block_rlp(&raw)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let Some(next_hash) = self.next_block_hash else {
+            return Err(format!(
+                "{} is present, but {CP1_ANCHOR_FILE} names no block P+1",
+                path.display()
+            ));
+        };
+        let found = (
+            block.header.number,
+            block.block_hash,
+            block.header.parent_hash,
+        );
+        let expected = (self.pivot_number + 1, next_hash, self.pivot_hash);
+        if found != expected {
+            return Err(format!(
+                "{} is block {} {} (parent {}); {CP1_ANCHOR_FILE} names block {} {} (parent {})",
+                path.display(),
+                found.0,
+                found.1,
+                found.2,
+                expected.0,
+                expected.1,
+                expected.2
+            ));
+        }
+        Ok(Some(block))
+    }
+}
+
 /// The QMDB store of a Profile-1 node started by CP1: the base is the tree
 /// at P that `n42-init-snapshot` verified and wrote beside the branch
 /// checkpoint (`branch_state_path`), and it must be labelled with this
