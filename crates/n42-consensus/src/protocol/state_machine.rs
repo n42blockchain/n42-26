@@ -9354,6 +9354,25 @@ mod tests {
                 am46_u64(&row["anchoredWouldBeMs"]),
                 "{arm}: AM46a anchored"
             );
+            // Nor is the arm the anchored deadline of this engine itself
+            // (its own back-off group; the f+1 row has seven members, where
+            // the vector's value is not one it could arm).
+            let own_timeout = am33_ms(
+                engine
+                    .pacemaker()
+                    .timeout_duration(row["c"].as_u64().unwrap_or(0) as u32),
+            );
+            assert_ne!(
+                am46_deadline(&engine, now),
+                n42_chainspec::profile1::profile1_view_timer_deadline_ms(
+                    now,
+                    anchor,
+                    own_timeout,
+                    interval,
+                    base
+                ),
+                "{arm}: this engine's anchored deadline"
+            );
             assert_eq!(
                 engine.pacemaker().armed_margin(),
                 std::time::Duration::ZERO,

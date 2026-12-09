@@ -19,17 +19,27 @@ make the node check honest members' messages against keys that do not govern the
 a check against the governing committee), while the header gate keeps the genesis set.
 
 **What a healthy Profile-1 node writes** (read from the writers, and pinned by a test that runs the engine):
-- Writers of the file: `ConsensusService::build_snapshot` (`orchestrator/state_mgmt.rs`, every save), the Gov5
-  bootstrap bundle (`bootstrap.rs`, after `same_validators` against the configured set and an equal fault
-  tolerance) and the Gov5 state converter (`bin/n42-node/src/bootstrap_main.rs`, from the configured set).
+- Writers of the file: four (corrected after the review of f314143a, which found the fourth).
+  `ConsensusService::build_snapshot` (`orchestrator/state_mgmt.rs`, every save) is the only one on a Profile-1
+  path and stores the genesis set. The Gov5 bootstrap bundle (`bootstrap.rs`, after `same_validators` against
+  the configured set and an equal fault tolerance) and the Gov5 state converter
+  (`bin/n42-node/src/bootstrap_main.rs`) store the set and f of the consensus-config file they were given, not
+  of the genesis. `scripts/chain94-fleet.py` reads the converter's file, requires an empty
+  `scheduled_epoch_transition`, 7 validators and f = 2 in the config's address order, sets `p2p_peer_id` on each
+  entry and writes one copy per node; it changes only a field the check does not compare. The last three belong
+  to the gov5 lane (`N42_CONSENSUS_CONFIG`, `N42_GOV5_*`), which Profile 1 refuses, so no Profile-1 node reads
+  their output.
 - `scheduled_epoch_transition`: always `null`. `build_snapshot` stores `EpochManager::staged_epoch_info()`, and
   nothing stages a set on Profile 1; both bootstrap writers store `None`.
 - `current_epoch_validators`: with epochs on (`epochLength > 0`, as on chain 94), the tuple
   `(current epoch, ValidatorSet::validator_infos(), fault tolerance)`: one entry per validator in index order,
-  each with `address`, `bls_public_key` (48 bytes, hex) and, when bound, `p2p_peer_id`. With epochs off: `null`.
+  each with `address`, `bls_public_key` (48 bytes; written as a JSON array of 48 numbers, and read from that
+  form or from hex) and, when bound, `p2p_peer_id`. With epochs off the field is `null`; that cannot occur on
+  Profile 1, whose genesis requires `epochLength >= 1`.
   The set it is taken from is the one built from the genesis at the first start, or from the previous snapshot,
   so it is the genesis set by induction.
-- Format at the cutover pin: `git diff 104df49c HEAD` is empty for `persistence.rs` (the struct and its serde),
+- Format at the cutover pin: `git diff 104df49c HEAD` shows no change to the snapshot struct and its serde in
+  `persistence.rs` (the file itself gains the new check function), and is empty for
   `validator/set.rs` (`validator_infos`) and `n42-chainspec/src/lib.rs` (`ValidatorInfo`); the snapshot writer in
   `state_mgmt.rs` stores the same three fields. `n42-primitives/src/bls` has additions and one changed re-export line, no change to the key encoding. A snapshot written by
   104df49c therefore reads the same and no second format needs handling.
@@ -51,8 +61,9 @@ The refusal names the file and the first difference and tells the operator to re
 `consensus_state.json`. It is a start-up error in the shape of `refuse_profile1_epoch_schedule`.
 
 **Risk considered: refusing a live validator's own snapshot.** The check runs on every restart. It can only refuse
-when the stored list differs from `initial_validator_set` in length, key, address or fault tolerance. All three
-writers store exactly that set (above), and the stored form round-trips through the same `validator_infos()` the
+when the stored list differs from `initial_validator_set` in length, key, address or fault tolerance. The one
+writer on a Profile-1 path stores exactly that set (above; the gov5-lane writers store their config file's set),
+and the stored form round-trips through the same `validator_infos()` the
 check reads the genesis with. A genesis whose set changed under an existing data directory is the case the check
 exists for. I did not run it against a real chain-94 data directory (the keys are frozen and the files are not
 mine to read); the evidence is the writer code, the format diff against 104df49c and the tests of section 4.

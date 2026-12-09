@@ -119,9 +119,13 @@ int n42_generate_secret_key(uint8_t* out_buf);
  * Read salvaged_min_floor (n42_signed_record_info) before calling
  * n42_set_signed_floor. It is read from the damaged file without a checksum;
  * a damaged height can be far too large, and the floor is never set below
- * it. With an implausible value n42_set_signed_floor still returns N42_OK,
- * the floor cannot be set again, and the key signs nothing more: use a new
- * key instead (or remove the corrupt copy as the deliberate act above).
+ * it. If the value is implausible, do NOT call n42_set_signed_floor: the
+ * call would still return N42_OK, the floor could not be set again, and the
+ * key would sign nothing more. The remedy comes before the call: a new key,
+ * or removing the corrupt copies as the deliberate act above. Removing them
+ * takes effect at the next open, and every *.corrupt-* copy counts (the
+ * salvaged height is the highest over all of them). After the call the
+ * record exists with that floor and removing the copies changes nothing.
  *
  * Newer format. A record with an unknown format version fails the open
  * (N42_ERR_RECORD_VERSION) and is left untouched.

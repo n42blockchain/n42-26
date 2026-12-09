@@ -9278,6 +9278,143 @@ mod view_report_tests {
         }
     }
 
+    /// #159 review N3: the service hands the installed [`Committees`] to the
+    /// receiver as they are, so a `Views` range is applied to the Timeout's
+    /// view on the wire path too. A member whose range does not hold the
+    /// view answers 2 and hands nothing up (a service that turned the range
+    /// into a fixed set would check the signature and take the Timeout); a
+    /// member whose range holds it takes the Timeout.
+    ///
+    /// [`Committees`]: crate::consensus_msg::Committees
+    #[tokio::test]
+    async fn a_views_committee_reaches_the_receiver_through_the_service() {
+        use crate::consensus_msg::{
+            Committees, ConsensusMsgRequest, RESULT_RATE_LIMITED, RESULT_TAKEN,
+        };
+        use libp2p::request_response::{Event, Message};
+
+        let v13: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/am42/consensus_msg.json")).unwrap();
+        let hex_of = |v: &serde_json::Value| {
+            hex::decode(v.as_str().unwrap().trim_start_matches("0x")).unwrap()
+        };
+        let identity = H2V4ChainIdentity {
+            chain_id: v13["chainId"].as_u64().unwrap(),
+            genesis_hash: B256::from_slice(&hex_of(&v13["genesisHash"])),
+        };
+        let timeout = &v13["messages"]["timeout"];
+        let timeout_bytes = hex_of(&timeout["envelope"]);
+        let view = timeout["view"].as_u64().unwrap();
+        let sender_key: [u8; 48] = hex_of(&v13["sender"]["blsPublicKey"]).try_into().unwrap();
+        let keys: Arc<Vec<n42_primitives::BlsPublicKey>> = Arc::new(
+            (0..4u8)
+                .map(|i| {
+                    if i == 1 {
+                        n42_primitives::BlsPublicKey::from_bytes(&sender_key).unwrap()
+                    } else {
+                        n42_primitives::BlsSecretKey::key_gen(&[0x40 + i; 32])
+                            .unwrap()
+                            .public_key()
+                    }
+                })
+                .collect(),
+        );
+
+        // (first, last) of the range, and whether it holds the view.
+        for (first, last, held) in [
+            (view + 1, view + 100, false),
+            (0, view - 1, false),
+            (view, view, true),
+        ] {
+            let (mut server, server_handle, mut server_rx, _data, server_peer) =
+                chain94_participant(identity, 2);
+            server.set_consensus_msg_member(true);
+            server_handle.set_consensus_msg_base_eff(Duration::from_secs(12));
+            server_handle.set_consensus_msg_committees(Committees::Views {
+                first,
+                last,
+                keys: keys.clone(),
+            });
+            server
+                .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+                .unwrap();
+            let addr = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let SwarmEvent::NewListenAddr { address, .. } =
+                        server.swarm.select_next_some().await
+                    {
+                        break address.with(libp2p::multiaddr::Protocol::P2p(server_peer));
+                    }
+                }
+            })
+            .await
+            .expect("listener ready");
+            let server_task = tokio::spawn(server.run());
+            let (client, _c_handle, _c_rx, _c_data, _) = chain94_participant(identity, 1);
+            let mut client = client.swarm;
+            client.dial(addr).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let SwarmEvent::ConnectionEstablished { peer_id, .. } =
+                        client.select_next_some().await
+                        && peer_id == server_peer
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("connected");
+
+            let id = client
+                .behaviour_mut()
+                .consensus_msg
+                .send_request(&server_peer, ConsensusMsgRequest(timeout_bytes.clone()));
+            let answer = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match client.select_next_some().await {
+                        SwarmEvent::Behaviour(N42BehaviourEvent::ConsensusMsg(
+                            Event::Message {
+                                message:
+                                    Message::Response {
+                                        request_id,
+                                        response,
+                                    },
+                                ..
+                            },
+                        )) if request_id == id => break Some(response),
+                        SwarmEvent::Behaviour(N42BehaviourEvent::ConsensusMsg(
+                            Event::OutboundFailure { request_id, .. },
+                        )) if request_id == id => break None,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("an answer or a failure");
+
+            if held {
+                assert_eq!(answer, Some(RESULT_TAKEN), "{first}..={last}");
+                let handed_up = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(NetworkEvent::ConsensusMsgTimeout { verified_key, .. }) =
+                            server_rx.recv().await
+                        {
+                            break verified_key;
+                        }
+                    }
+                })
+                .await
+                .expect("handed up");
+                assert_eq!(handed_up, sender_key);
+            } else {
+                assert_eq!(answer, Some(RESULT_RATE_LIMITED), "{first}..={last}");
+                assert!(server_rx.try_recv().is_err(), "nothing handed up");
+            }
+            server_task.abort();
+        }
+    }
+
     #[tokio::test]
     async fn view_report_request_and_reply_over_libp2p_with_rate_limit() {
         let genesis = B256::repeat_byte(0x42);

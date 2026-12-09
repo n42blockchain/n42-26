@@ -1524,7 +1524,7 @@ async fn a_null_block_hash_filter_polls_every_block_committed_since_the_last_pol
         result(&url, "eth_getFilterChanges", json!([filter])).await,
         json!([])
     );
-    // Three more, with block 13 still above the committed head at the end.
+    // Three more, with block 16 still above the committed head at the end.
     d1.el_head(16);
     for number in 13..=15 {
         d1.commit(number);

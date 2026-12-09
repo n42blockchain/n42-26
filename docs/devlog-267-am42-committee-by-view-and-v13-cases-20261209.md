@@ -74,6 +74,13 @@ gov5 and rs reported the same for their side (the protocol is served on Profile 
 - `service.rs`, `handle_consensus_msg_event`: after the ruled admission (rate limit, decode, AM36, check slot) and
   before the signature check is spawned, the keys are taken with `for_view(timeout.view)`. `None` releases the slot
   and answers 2 (metric stage `no_committee`).
+- **Note (after #159, f314143a).** The three bullets above describe f4526043. Since #159 the lookup is inside
+  `ConsensusMsgReceiver::receive` (`consensus_msg.rs`): the service hands the installed `Committees` to the
+  receiver unchanged, the receiver takes the keys with `for_view` after the decode and AM36 and before a
+  signature-check slot is taken, and `no_committee()` is private to it. `service.rs` has no lookup and no metric
+  stage `no_committee` any more; the 2 is answered with the stage `admit`, like every other answer of the
+  admission. `a_views_committee_reaches_the_receiver_through_the_service` (devlog-270) runs a `Views` range
+  through the service.
 - Production Profile 1 always installs `Fixed`, so `for_view` is always `Some` there and the branch is not taken.
   `Views` is constructed only by tests. It is the rule stated in code for a line whose set can change, and such a
   line would also have to feed it from its epoch manager (`known_validator_set_for_view` per epoch), which nothing
