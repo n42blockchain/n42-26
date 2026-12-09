@@ -412,6 +412,9 @@ impl ConsensusService {
                 commit_domain,
                 changes_hash,
             } => {
+                // AM48 1.2: a prepare-domain QC of the current view moves
+                // the node to the next view after its PrepareQC path ran.
+                let entering_qc = (!commit_domain).then(|| (*qc).clone());
                 // The gossip message that carries exactly this QC and no
                 // signature of its own.
                 let message = if commit_domain {
@@ -428,8 +431,17 @@ impl ConsensusService {
                         qc: *qc,
                     })
                 };
-                self.process_consensus_message(peer, Box::new(message), None)
-                    .await
+                let result = self
+                    .process_consensus_message(peer, Box::new(message), None)
+                    .await;
+                if matches!(result, Some(Ok(())))
+                    && let Some(qc) = entering_qc
+                    && self.engine.current_view() == qc.view
+                    && let Err(error) = self.engine.enter_on_view_cert_qc(&qc)
+                {
+                    debug!(target: "n42::cl::rejoin", %peer, cert_view, %error, "view cert: no entry on the current view's QC");
+                }
+                result
             }
             ViewCert::Tc { tc, .. } => {
                 let result = self.engine.process_view_cert_tc(*tc);
