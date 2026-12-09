@@ -219,13 +219,21 @@ impl RoundState {
             && !self.timed_out_in(view)
     }
 
-    /// Returns `true` if this node has NOT yet voted in the given view and
-    /// has not sent a Timeout in it (E7a), and no AM42/AM43 condition
-    /// withholds votes.
+    /// Returns `true` if this node has NOT yet voted in the given view, has
+    /// cast no CommitVote in it or a later view, has not sent a Timeout in it
+    /// (E7a), and no AM42/AM43 condition withholds votes (AM48 1.5a: a
+    /// Round-1 vote in `v` needs `v` above all three watermarks).
+    ///
+    /// `view > last_commit_voted_view` matters only after a restart at a
+    /// snapshot view below the vote log's R2 watermark: live, a CommitVote is
+    /// cast only in the current view, after which the node never returns to
+    /// an earlier view.
     /// After returning `true`, the caller MUST call `record_vote(view)` before
     /// actually broadcasting the vote, to prevent double-voting after a crash.
     pub fn may_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_voted_view && self.vote_permitted(view)
+        view > self.last_voted_view
+            && view > self.last_commit_voted_view
+            && self.vote_permitted(view)
     }
 
     /// Records that this node has voted in `view`. Must be called immediately
@@ -235,14 +243,31 @@ impl RoundState {
             self.may_vote_in(view),
             "record_vote called without may_vote_in guard (or after a Timeout, E7a)"
         );
-        self.last_voted_view = view;
+        // Watermarks never decrease (AM48 5a').
+        self.last_voted_view = self.last_voted_view.max(view);
     }
 
     /// Returns `true` if this node has not cast an R2 commit vote in `view`
-    /// and has not sent a Timeout in it (E7a covers the CommitVote too), and
-    /// no AM42/AM43 condition withholds votes.
+    /// (AM48 1.5a: a CommitVote in `v` needs `v >= last_voted_view`,
+    /// `v > last_commit_voted_view` and `v` above the timeout view)
+    /// and has not sent a Timeout in it (E7a covers the CommitVote too), no
+    /// AM42/AM43 condition withholds votes, and `view` is not below the
+    /// Round-1 watermark.
+    ///
+    /// The last condition (`view >= last_voted_view`) matters only after a
+    /// restart: the view is taken from the snapshot, while the vote log may
+    /// hold a Round-1 vote for a later view (the vote is fsynced before the
+    /// snapshot of the view it was cast in is written, and a snapshot save
+    /// can fail). A CommitVote in such an earlier view could complete a
+    /// CommitQC for a block that conflicts with the one this node already
+    /// voted for later. Live, a node only votes in its current view and
+    /// views never go down, so `last_voted_view <= view` always holds there
+    /// and no honest CommitVote is refused; a CommitVote in a view with no
+    /// Round-1 vote of this node stays allowed.
     pub fn may_commit_vote_in(&self, view: ViewNumber) -> bool {
-        view > self.last_commit_voted_view && self.vote_permitted(view)
+        view > self.last_commit_voted_view
+            && view >= self.last_voted_view
+            && self.vote_permitted(view)
     }
 
     /// Records an R2 commit vote before its signature is produced.
@@ -251,7 +276,8 @@ impl RoundState {
             self.may_commit_vote_in(view),
             "record_commit_vote called without may_commit_vote_in guard (or after a Timeout, E7a)"
         );
-        self.last_commit_voted_view = view;
+        // Watermarks never decrease (AM48 5a').
+        self.last_commit_voted_view = self.last_commit_voted_view.max(view);
     }
 
     /// Enters the voting phase. A view this node timed out stays timed
@@ -537,5 +563,93 @@ mod tests {
         state.enter_pre_commit();
         state.advance_view(3);
         assert_eq!(state.phase(), Phase::WaitingForProposal);
+    }
+
+    /// AM48 1.5a for both phases, after a restart at view `view` with the
+    /// restored watermarks: a Round-1 vote in `v` needs `v > lvv`,
+    /// `v > lcvv` and `v > tv`; a CommitVote in `v` needs `v >= lvv`,
+    /// `v > lcvv` and `v > tv`. Columns: view, lvv, lcvv, tv (E7a timeout
+    /// view), incoming phase, signs.
+    #[test]
+    fn vote_watermark_table() {
+        const R1: bool = false;
+        const R2: bool = true;
+        #[rustfmt::skip]
+        let rows: [(&str, ViewNumber, ViewNumber, ViewNumber, ViewNumber, bool, bool); 16] = [
+            ("R1, all watermarks below",        15, 14, 14,  0, R1, true),
+            ("R1 repeat (v == lvv)",            15, 15, 14,  0, R1, false),
+            ("R1 after R2 in v (v == lcvv)",    15, 15, 15,  0, R1, false),
+            ("R1 after Timeout(v)",             15, 14, 14, 15, R1, false),
+            ("R1 below a later R1",             15, 16, 14,  0, R1, false),
+            ("R1 below a later R2",             15, 14, 16,  0, R1, false),
+            ("R1 below a later Timeout",        15, 14, 14, 16, R1, false),
+            ("R2 after own R1 in v",            15, 15, 14,  0, R2, true),
+            ("R2 without R1 in v",              15, 14, 14,  0, R2, true),
+            ("R2 repeat (v == lcvv)",           15, 15, 15,  0, R2, false),
+            ("R2 after Timeout(v)",             15, 15, 14, 15, R2, false),
+            ("R2 below a later R1",             15, 16, 14,  0, R2, false),
+            ("R2 below a later Timeout",        15, 15, 14, 16, R2, false),
+            ("R2 below a later R2",             15, 14, 16,  0, R2, false),
+            ("R1 far below a later R1",         15, 40, 14,  0, R1, false),
+            ("R2 far below a later R1",         15, 40, 14,  0, R2, false),
+        ];
+        for (name, view, lvv, lcvv, tv, phase, signs) in rows {
+            let mut state = RoundState::from_snapshot(
+                view,
+                QuorumCertificate::genesis(),
+                QuorumCertificate::genesis(),
+                0,
+                lvv,
+                lcvv,
+            );
+            state.record_timeout(tv);
+            let got = if phase == R2 {
+                state.may_commit_vote_in(view)
+            } else {
+                state.may_vote_in(view)
+            };
+            assert_eq!(got, signs, "{name}");
+        }
+    }
+
+    /// Recording a vote never lowers a watermark (AM48 5a'), even where a
+    /// release build skips the guard's debug assertion.
+    #[test]
+    fn vote_watermarks_never_decrease() {
+        let mut state = RoundState::from_snapshot(
+            20,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            20,
+            19,
+        );
+        state.record_timeout(18);
+        state.record_timeout(0);
+        assert_eq!(state.last_timeout_view(), 18);
+        state.raise_vote_floor(7);
+        state.raise_vote_floor(3);
+        assert_eq!(state.vote_floor(), 7);
+        state.advance_view(21);
+        state.record_vote(21);
+        state.record_commit_vote(21);
+        assert_eq!(state.last_voted_view(), 21);
+        assert_eq!(state.last_commit_voted_view(), 21);
+    }
+
+    /// The honest order, R1 then R2 in the same view, is still allowed, and so
+    /// is an R2 in a view where this node cast no R1 vote.
+    #[test]
+    fn honest_commit_votes_stay_allowed() {
+        let mut state = RoundState::new();
+        state.advance_view(5);
+        state.record_vote(5);
+        assert!(state.may_commit_vote_in(5));
+        state.record_commit_vote(5);
+        assert!(!state.may_commit_vote_in(5), "one CommitVote per view");
+
+        state.advance_view(6);
+        assert_eq!(state.last_voted_view(), 5);
+        assert!(state.may_commit_vote_in(6), "no R1 vote in 6");
     }
 }

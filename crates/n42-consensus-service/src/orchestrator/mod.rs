@@ -14798,6 +14798,9 @@ mod tests {
     /// TC gap: `/rpc/view_cert/1` server, client triggers and receipt.
     mod view_cert;
 
+    /// No CommitVote below the Round-1 watermark after a stale restart.
+    mod r2_after_r1_restart;
+
     /// Adopting a verified QC advances the view (CP1 anchor at start, a
     /// fetched commit QC); a peer's Status head starts range catch-up.
     mod qc_adopt;
