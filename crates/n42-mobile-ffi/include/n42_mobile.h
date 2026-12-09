@@ -21,8 +21,12 @@ enum {
     N42_ERR_BUFFER_TOO_SMALL  = -3,  /* output buffer insufficient */
     N42_ERR_INVALID_CERT_HASH = -4,  /* cert_hash_len != 0 and != 32 */
     N42_ERR_CONNECT_FAILED    = -5,  /* QUIC connection establishment failed */
-    N42_ERR_RECORD_STATE      = -6,  /* signed_floor already set / not a restored key */
-    N42_ERR_RECORD_IO         = -7,  /* signed-height record could not be written */
+    N42_ERR_RECORD_STATE      = -6,  /* signed_floor already set / not a restored key /
+                                        record already open */
+    N42_ERR_RECORD_IO         = -7,  /* signed-height record could not be written, or is
+                                        present but unreadable (nothing was changed) */
+    N42_ERR_INVALID_KEY       = -8,  /* not a valid BLS secret key */
+    N42_ERR_INTERNAL          = -9,  /* runtime could not be created */
     N42_VERIFY_DECODE_ERROR   =  1,  /* packet decode failed (verify_and_send) */
     N42_VERIFY_EXEC_ERROR     =  2,  /* block verification failed (verify_and_send) */
     N42_VERIFY_SEND_ERROR     =  3,  /* receipt serialization failed (verify_and_send) */
@@ -68,11 +72,12 @@ int n42_generate_secret_key(uint8_t* out_buf);
  * durably (temp file, fsync, rename, fsync of the directory). The phone
  * signs block (height h, hash) only if
  *   - h > signed_floor, and
- *   - h is above every height it has signed, or h was signed before with the
- *     same hash (an idempotent re-send).
- * A different hash at a signed height, a height <= signed_floor, and an
- * unsigned height below the last signed one are refused with
- * N42_VERIFY_RECORD_REFUSED. The last 1024 heights are kept; older ones are
+ *   - h is above every height it has signed, or the identical message (same
+ *     hash, same number, same receipts root) was signed at h before (an
+ *     idempotent re-send).
+ * A different hash or a different message at a signed height, a height
+ * <= signed_floor, and an unsigned height below the last signed one are
+ * refused with N42_VERIFY_RECORD_REFUSED. The last 1024 heights are kept; older ones are
  * pruned by raising signed_floor.
  *
  * Record file. `<record_dir>/signed-height-<hex(record_id)>.rec`, with
@@ -80,22 +85,31 @@ int n42_generate_secret_key(uint8_t* out_buf);
  *                      || chain_id (u64 big-endian) || genesis_hash(32)).
  * A second key, chain or genesis has its own record: it cannot share or
  * reset this one. Use an app-private directory that is excluded from
- * backup/restore, and one context per key at a time (a second open of the
- * same record in one process fails).
+ * backup/restore, always the same directory for a key, and one context per
+ * key at a time. A second open of the same record fails: in one process
+ * whatever directory is named, and across processes on the same directory
+ * (an exclusive lock on `<record>.lock` is held while the context lives).
+ * Two processes that use two different directories for one key are NOT
+ * detected.
  *
- * Restored key. If the record is missing, unreadable or corrupt (a corrupt
- * file is moved aside as *.corrupt-<unix_ms>) while the key is present, the
- * key is treated as restored: the record never starts empty. Nothing is
- * signed until signed_floor is set, once: by n42_set_signed_floor, or else
- * to the height of the first verified block, which is refused. Only heights
- * above the floor are signed afterwards.
+ * Restored key. If the record is missing or corrupt (a corrupt file is moved
+ * aside as *.corrupt-<unix_ms>) while the key is present, the key is treated
+ * as restored: the record never starts empty. Nothing is signed until
+ * signed_floor is set, once: by n42_set_signed_floor, or else to the height
+ * of the first verified block, which is refused. Only heights above the
+ * floor are signed afterwards.
+ *
+ * Unreadable record. If the record file is present but cannot be read (for
+ * example a device still locked after a reboot), the open FAILS and the file
+ * is left untouched. This is not the restored-key case: retry the init later.
  *
  * @param chain_id      The chain ID.
  * @param genesis_hash  32-byte genesis block hash G.
  * @param secret_key    32-byte BLS secret key (n42_generate_secret_key).
  * @param record_dir    Null-terminated UTF-8 directory path (created if absent).
  * @return  Pointer to the context, or NULL on an invalid argument or key, an
- *          uncreatable directory, or a record already open in this process.
+ *          uncreatable directory, an unreadable record, or a record that is
+ *          already open. Use n42_verifier_init_with_key_ex to learn which.
  */
 VerifierContext* n42_verifier_init_with_key(uint64_t chain_id,
                                             const uint8_t* genesis_hash,
@@ -103,9 +117,34 @@ VerifierContext* n42_verifier_init_with_key(uint64_t chain_id,
                                             const char* record_dir);
 
 /**
- * Set signed_floor of a restored key, once, durably. Pass the highest final
- * height the app can establish at restore time; afterwards only heights
+ * Same as n42_verifier_init_with_key, with an error code.
+ *
+ * @param out_err  NULL, or receives N42_OK on success and otherwise:
+ *                 N42_ERR_INVALID_INPUT (-1) null/empty/non-UTF-8 argument,
+ *                 N42_ERR_INVALID_KEY (-8) invalid secret key,
+ *                 N42_ERR_RECORD_STATE (-6) record already open,
+ *                 N42_ERR_RECORD_IO (-7) directory not creatable or lockable,
+ *                   or record present but unreadable (retry later),
+ *                 N42_ERR_INTERNAL (-9).
+ * @return  Pointer to the context, or NULL on failure.
+ */
+VerifierContext* n42_verifier_init_with_key_ex(uint64_t chain_id,
+                                               const uint8_t* genesis_hash,
+                                               const uint8_t* secret_key,
+                                               const char* record_dir,
+                                               int* out_err);
+
+/**
+ * Set signed_floor of a restored key, once, durably; afterwards only heights
  * above it are signed.
+ *
+ * The floor must be at least the highest height this key has ever seen or
+ * signed a receipt for, NOT the highest final height: the phone signs before
+ * finality, so it may have signed heights above the last final one, and a
+ * floor below them would allow a second hash there. If the app cannot know
+ * that height, pass the current chain tip or higher. (Until the phone
+ * verifies finality itself, phone steps 3 and 4, the library cannot check
+ * this value.)
  *
  * @return  N42_OK, or N42_ERR_INVALID_INPUT (-1) if ctx is NULL,
  *          N42_ERR_RECORD_STATE (-6) if the floor is already set (or the
@@ -116,8 +155,8 @@ int n42_set_signed_floor(VerifierContext* ctx, uint64_t floor);
 /**
  * Get the signed-height record summary as a JSON string.
  *
- * JSON fields: record_id, persistent, load ("ephemeral" | "loaded" |
- * "missing" | "unreadable" | "corrupt"), chain_id, genesis, signed_floor
+ * JSON fields: record_id, persistent, format_version, load ("ephemeral" |
+ * "loaded" | "missing" | "corrupt"), chain_id, genesis, signed_floor
  * (null if none), floor_pending, last_signed_height (null if none), entries.
  *
  * @return  Bytes written (excluding null), or N42_ERR_INVALID_INPUT (-1),

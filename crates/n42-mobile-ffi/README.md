@@ -9,7 +9,7 @@ states the rules an app integrator must know.
 | Step | C | Kotlin |
 |------|---|--------|
 | Create key once, store it in secure storage | `n42_generate_secret_key` | `N42Verifier.generateSecretKey()` |
-| Open a verifier with that key and its record | `n42_verifier_init_with_key` | `N42Verifier.createWithKey(...)` |
+| Open a verifier with that key and its record | `n42_verifier_init_with_key` (`_ex`: with an error code) | `N42Verifier.createWithKey(...)` |
 | Legacy: random key per start, in-memory record | `n42_verifier_init` | `N42Verifier.create(...)` |
 | Connect, poll, verify and send | `n42_connect`, `n42_poll_packet`, `n42_verify_and_send` | `connect`, `pollPacket`, `verifyAndSend` |
 | Restored key: set the floor once | `n42_set_signed_floor` | `setSignedFloor(floor)` |
@@ -23,16 +23,21 @@ the session.
 ## Signed-height record (Light client proof v1, section 5 rule 3)
 
 The phone keeps a durable, monotonic record per (device key, `chain_id`, genesis hash G) of the block hash
-it signed at each height above `signed_floor`.
+and the digest of the signed message at each height above `signed_floor`.
 
 **Signing rule.** `n42_verify_and_send` signs the receipt of block (height `h`, hash) only if
 
 - `h > signed_floor`, and
-- `h` is above every height already signed, or `h` was signed before with the same hash (an idempotent
-  re-send, for example after a crash between the record write and the send).
+- `h` is above every height already signed, or the identical message was signed at `h` before (an
+  idempotent re-send, for example after a crash between the record write and the send). The message is
+  `block_hash ‖ number ‖ computed receipts root`; the record stores its sha256, so the same hash with
+  another receipts root is a second message and is refused.
 
-A different hash at a signed height, a height `<= signed_floor`, and an unsigned height below the last
-signed one are refused with `N42_VERIFY_RECORD_REFUSED` (4). For a new height the record is written
+For V1 packets the height is the header's number, and a packet whose `block_number` field differs from its
+header is rejected (`N42_VERIFY_EXEC_ERROR`, 2).
+
+A different hash or message at a signed height, a height `<= signed_floor`, and an unsigned height below the
+last signed one are refused with `N42_VERIFY_RECORD_REFUSED` (4). For a new height the record is written
 durably (temp file, `fsync`, rename, `fsync` of the directory) **before** the signature is computed or
 sent; if that write fails the call returns `N42_VERIFY_RECORD_IO` (5) and nothing is signed. The newest
 1024 heights are kept; older ones are pruned by raising `signed_floor`, which only refuses more.
@@ -44,37 +49,72 @@ record_id = sha256("N42/phone-signed-height-record/v1" ‖ pubkey 48 ‖ chain_i
 ```
 
 A second key, a second chain or another genesis uses a different record and cannot share or reset this
-one. The file also carries the key, `chain_id` and G and is refused if they do not match. Opening the same
-record twice in one process fails (`n42_verifier_init_with_key` returns NULL).
+one. The file also carries the key, `chain_id` and G and is refused if they do not match.
 
-**File format (version 1).**
+**One context per record.** A second open of a record that is already open fails
+(`n42_verifier_init_with_key` returns NULL; the `_ex` variant reports `N42_ERR_RECORD_STATE`, -6):
+
+- in one process, by record id, whatever `record_dir` the second call names;
+- across processes on the same directory, by an exclusive lock on `signed-height-<id>.rec.lock`, held
+  while the context lives (a filesystem without file locks fails the open).
+
+**Not detected:** two processes that use two different directories for the same key (for example an app
+and its extension with separate containers). Each would keep its own record. Always use one directory per
+key.
+
+**File format (version 2).**
 
 ```text
-magic "N42SHR" 00 01 (8) ‖ pubkey (48) ‖ chain_id u64 LE ‖ G (32) ‖ signed_floor u64 LE ‖ count u32 LE
-‖ count × (height u64 LE ‖ block_hash 32)   heights strictly ascending, all > signed_floor, count <= 1024
+magic "N42SHR" 00 02 (8) ‖ pubkey (48) ‖ chain_id u64 LE ‖ G (32) ‖ signed_floor u64 LE ‖ count u32 LE
+‖ count × (height u64 LE ‖ block_hash 32 ‖ message_digest 32)
+      heights strictly ascending, all > signed_floor, count <= 1024
 ‖ sha256(all preceding bytes) (32)
 ```
 
-**Restored key.** If the record is missing, unreadable, or corrupt (bad checksum, length, magic, binding
-or ordering; the file is moved aside as `*.corrupt-<unix_ms>`) while the key is present, the key is treated
-as restored or newly installed. The record never starts empty: nothing is signed until `signed_floor` is
-set, once, and then only heights above it are signed. The app sets it with `n42_set_signed_floor` to the
-highest final height it can establish at restore time. If the app does not, the height of the first
-verified block becomes the floor and that block is not signed. A floor that is already set cannot be
-changed (`N42_ERR_RECORD_STATE`, -6). Until the phone verifies finality itself (phone step 3), the first
-verified block is the highest height the phone knows.
+`message_digest = sha256(block_hash 32 ‖ number u64 LE ‖ computed_receipts_root 32)`, the exact bytes the
+receipt signature covers. Version 1 (entries without the digest) was never released; a version 1 file is
+handled as a corrupt record.
+
+**Restored key.** If the record is missing or corrupt (bad checksum, length, magic, binding or ordering;
+the file is moved aside as `*.corrupt-<unix_ms>`) while the key is present, the key is treated as restored
+or newly installed. The record never starts empty: nothing is signed until `signed_floor` is set, once,
+and then only heights above it are signed. A floor that is already set cannot be changed
+(`N42_ERR_RECORD_STATE`, -6).
+
+**Which floor.** The floor passed to `n42_set_signed_floor` must be **at least the highest height this
+key has ever seen or signed a receipt for. It is NOT the highest final height.** The phone signs before
+finality, so it may have signed heights above the last final one; a floor at the final height would let
+it sign a second hash at those heights. If the app cannot know the highest height the key has signed, it
+passes the current chain tip or higher. If the app sets nothing, the height of the first verified block
+becomes the floor and that block is not signed; that height comes from the hub and is not authenticated
+yet. This stays the app's responsibility until the phone verifies finality itself (phone steps 3 and 4).
+
+**Unreadable record.** A record file that is present but cannot be read (any read error other than "not
+found": iOS before the first unlock after a reboot, `EACCES`, `EIO`) is **not** the restored-key case.
+The init fails (`N42_ERR_RECORD_IO`, -7, from the `_ex` variant) and the file is left untouched. Retry the
+init later; do not delete the record and do not fall back to another directory.
+
+**Known limits until phone step 3.**
+
+- Heights are not authenticated by finality. A hub can have the phone record one valid block labelled with
+  a very large height; every lower height is then refused for good (the only way out is the restored-key
+  path). No bound on the jump above the last signed height is enforced: the phone has no trusted clock or
+  slot time to derive one from, and a phone that was offline legitimately jumps far.
+- The signature does not yet bind the chain; records are per chain, the signed message is not.
+- There is one copy of the record: a single corruption discards it (restored-key case).
 
 **Integration notes.**
 
 - Keep the record in an app-private directory **excluded from backup and restore**
   (Android `Context.noBackupFilesDir`; iOS Application Support with `isExcludedFromBackup`). Restoring an
   old copy of a record would let the phone forget heights it signed later.
-- Use one context per key at a time, in one process.
+- Use one context per key at a time, and always the same record directory for that key.
 - Moving the key to a new device without its record is the restored-key case above.
 
 ## Error codes
 
-See the enum at the top of `include/n42_mobile.h`. Record-related: `-6` record state, `-7` record I/O
-(management calls); `4` refused, `5` record write failed (`n42_verify_and_send`, nothing signed).
+See the enum at the top of `include/n42_mobile.h`. Record-related: `-6` record state (floor already set,
+record already open), `-7` record I/O (including a present but unreadable record), `-8` invalid key, `-9`
+internal (management calls and `n42_verifier_init_with_key_ex`); `4` refused, `5` record write failed (`n42_verify_and_send`, nothing signed).
 
 Receipt message format and DST are unchanged by the record (they change in phone step 3).
