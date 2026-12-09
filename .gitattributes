@@ -6,3 +6,4 @@
 crates/n42-network/testdata/*.json -text
 crates/n42-network/testdata/am42/*.json -text
 crates/n42-consensus-service/testdata/*.json -text
+crates/n42-consensus-service/testdata/am48/** -text
