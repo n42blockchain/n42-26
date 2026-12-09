@@ -1417,3 +1417,61 @@ async fn journal_replay_admits_a_child_of_a_persisted_block_above_the_seeded_hea
     assert!(gate.header(&block1).is_some(), "the persisted block's header is held");
     assert!(gate.header(&block2).is_some(), "the locked block is admitted");
 }
+
+/// VIEW 816 (mx7702b): the live proposal block reached execution through
+/// the catch-up importer (its certified parent had been buffered as reverse
+/// ancestry, so the release carried both) and never got the deferred check
+/// the Profile-1 Round-1 vote needs; the vote waited until the view timed
+/// out. The catch-up importer now runs the check for a block of the current
+/// view that no CommitQC names, and its verdict comes back like a follower
+/// import's. A commit-covered block gets no vote and is not checked.
+#[tokio::test]
+async fn view816_catchup_import_runs_the_deferred_check_for_the_live_block() {
+    use crate::deferred_check::DeferredCheck;
+    let (f, gate) = v1();
+    let (engine, output_rx) = make_test_engine();
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+    let el = ScriptedCheck::new(vec![DeferredCheck::Checked]);
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+    orch.el = Some(el.clone());
+    let mut orch = orch.with_profile1_gate(gate);
+    let source = n42_network::PeerId::random();
+    // Below the current view would never be voted; this block is covered.
+    let view = orch.engine.current_view().max(1);
+
+    // A commit-covered catch-up block: imported, not checked.
+    let block1 = Profile1Header::decode(&f.block1).unwrap();
+    let wire1 = gov5_wire_block(&f.block1, block1.header.beneficiary);
+    let decoded1 = orch.decode_wire_block(&wire1).unwrap();
+    assert!(orch.import_h2_v4_catchup_block(source, decoded1, view, true).await);
+    tokio::task::yield_now().await;
+    assert!(orch.deferred_check_rx.try_recv().is_err());
+    assert!(el.checked().is_empty(), "a committed block needs no Round-1 check");
+
+    // The live proposal block of the current view, no CommitQC yet: the
+    // check runs beside the import and reports a definite verdict.
+    let block2 = Profile1Header::decode(&f.block2).unwrap();
+    let wire2 = gov5_wire_block(&f.block2, block2.header.beneficiary);
+    let decoded2 = orch.decode_wire_block(&wire2).unwrap();
+    // The live block's view is the engine's current view (VIEW 816).
+    let view2 = orch.engine.current_view();
+    assert!(view2 >= 1);
+    assert!(orch.import_h2_v4_catchup_block(source, decoded2, view2, false).await);
+    let done = tokio::time::timeout(Duration::from_secs(5), orch.deferred_check_rx.recv())
+        .await
+        .expect("the catch-up import runs the deferred check")
+        .unwrap();
+    assert_eq!((done.hash, done.parent, done.reruns), (block2.hash(), block1.hash(), 0));
+    assert!(matches!(done.outcome, DeferredCheck::Checked));
+    assert_eq!(el.checked(), vec![block2.hash()]);
+    orch.handle_deferred_check_report(done);
+
+    // Its verdict is filed: a second delivery of the same block does not
+    // check it again.
+    let decoded2 = orch.decode_wire_block(&wire2).unwrap();
+    assert!(orch.import_h2_v4_catchup_block(source, decoded2, view2, false).await);
+    tokio::task::yield_now().await;
+    assert!(orch.deferred_check_rx.try_recv().is_err());
+    assert_eq!(el.checked().len(), 1);
+}
