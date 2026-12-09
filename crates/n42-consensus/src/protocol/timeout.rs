@@ -2,6 +2,7 @@ use n42_primitives::consensus::{
     ConsensusMessage, NewView, TimeoutCertificate, TimeoutMessage, ViewNumber,
 };
 
+use super::qc_adopt::{QcCarrier, QcDomain};
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
 use super::state_machine::{AuthenticatedVoteProof, ConsensusEngine, EngineOutput};
@@ -68,8 +69,9 @@ impl ConsensusEngine {
         let pk = view_set.get_public_key(timeout.sender)?;
         if !self.timeout_signature_holds(pk, &timeout, proof) {
             // N7: the high QC is self-authenticating; adopt it even though
-            // the sender's signature fails.
-            self.adopt_qc_if_higher(&timeout.high_qc, false);
+            // the sender's signature fails. The carrier is a future view, so
+            // a QC of the current view enters the next one (AM48 1.2).
+            self.adopt_qc_if_higher(&timeout.high_qc, false, QcCarrier::AboveView);
             return Err(ConsensusError::InvalidSignature {
                 view: timeout.view,
                 validator_index: timeout.sender,
@@ -413,7 +415,7 @@ impl ConsensusEngine {
 
         if timeout.view < view {
             // AM38 item 1 (N3): a late Timeout's high QC may be above the lock.
-            self.adopt_qc_if_higher(&timeout.high_qc, false);
+            self.adopt_qc_if_higher(&timeout.high_qc, false, QcCarrier::AtOrBelowView);
             return Ok(());
         }
 
@@ -433,7 +435,7 @@ impl ConsensusEngine {
         if !self.timeout_signature_holds(pk, &timeout, proof) {
             // N7: the high QC is self-authenticating; adopt it even though
             // the sender's signature fails.
-            self.adopt_qc_if_higher(&timeout.high_qc, false);
+            self.adopt_qc_if_higher(&timeout.high_qc, false, QcCarrier::AtOrBelowView);
             return Err(ConsensusError::InvalidSignature {
                 view,
                 validator_index: timeout.sender,
@@ -456,10 +458,21 @@ impl ConsensusEngine {
         // AM38 item 1: adopt the verified QC now, not only once a TC forms.
         // Raising the lock mid-view only makes the vote rule stricter, and a
         // CommitVote still persists the then-current lock first
-        // (`persist_before_commit_vote`). A QC above the current view is not
-        // adopted here: a lock above the view could not be snapshotted, and
-        // such a QC moves the view through the QC jump path instead.
-        if timeout.high_qc.view <= view {
+        // (`persist_before_commit_vote`). AM48 1.2: a QC up to the current
+        // view is taken in place (the carrier is for this view); a QC above
+        // it enters `qc.view + 1`, and the Timeout, now for a view left, is
+        // not counted. A failed entry (F8) adopts nothing and the Timeout
+        // counts as before.
+        if timeout.high_qc.view > view {
+            match self.jump_to_verified_qc(&timeout.high_qc, view, QcDomain::Unknown) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(target: "n42::cl::timeout", view, qc_view = timeout.high_qc.view, %error,
+                        "AM48 1.2: the entry on a Timeout's high QC did not happen; nothing adopted");
+                }
+            }
+        } else {
             self.round_state.update_locked_qc(&timeout.high_qc);
         }
         // The view a TC for `view` leads to and its leader, who forms the TC
@@ -646,31 +659,53 @@ impl ConsensusEngine {
 
         // Verify TC's high_qc signature to prevent injection of forged QCs.
         self.verify_embedded_qc(&tc.high_qc)?;
-        // Outputs first: a full output channel leaves lock, epoch and view
-        // as they were.
-        let advance = self.reserve_view_advance(target, false)?;
         self.note_verified_qc(&tc.high_qc);
+        let entry = self.tc_entry(&tc, target);
+        // Outputs first: a full output channel leaves lock, epoch and view
+        // as they were. Then the entry record (AM48 F8): a failed write
+        // leaves them as well, and the held TC too.
+        let advance = self.reserve_view_advance(entry.view, false)?;
+        self.journal_view_entry(entry.certificate(&tc))?;
         self.note_verified_tc(&tc);
         self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
             tc.clone(),
         )));
 
         self.round_state.update_locked_qc(&tc.high_qc);
+        if entry.qc_wins {
+            self.round_state.reset_consecutive_timeouts();
+        }
 
-        tracing::info!(target: "n42::cl::timeout", old_view = view, new_view = target, "received NewView, advancing");
+        tracing::info!(target: "n42::cl::timeout", old_view = view, tc_target = target, new_view = entry.view, "received NewView, advancing");
 
-        // Buffered-message replay may push the view beyond the target; the
+        // Buffered-message replay may push the view beyond the entry; the
         // ViewChanged names the view reached.
-        self.finish_view_advance(target, advance);
+        self.finish_view_advance(entry.view, advance);
         Ok(())
+    }
+
+    /// AM48 1.3: the entry on a TC that leads to `vat` (`view_after_tc`,
+    /// above the current view): `T = max(VAT, high_qc.view + 1)`. The TC is
+    /// the entry certificate unless its HighQC enters strictly further
+    /// (`high_qc.view + 1 > VAT`); on a tie the TC wins and the timeout
+    /// count is kept, a QC win resets it (AM48 section 6).
+    fn tc_entry(&self, tc: &TimeoutCertificate, vat: ViewNumber) -> TcEntry {
+        let qc_enter = tc.high_qc.view.saturating_add(1);
+        let qc_wins = qc_enter > vat;
+        TcEntry {
+            view: if qc_wins { qc_enter } else { vat },
+            qc_wins,
+        }
     }
 
     /// AM38 item 1: a TC leading to `target`, a view this node already
     /// reached (a stale NewView, or a late `/rpc/view_cert/1` reply), still
     /// carries a HighQC that may be above the local lock. Verify the TC and
-    /// that QC as for a current NewView and adopt the QC when higher. The
-    /// view does not change, and a TC that fails verification is ignored
-    /// exactly as a stale one was before.
+    /// that QC as for a current NewView. The TC itself moves no view (AM48
+    /// 1.3, F2); its HighQC is a 1.2 source: up to the current view it is
+    /// adopted in place when higher, above it it enters `high_qc.view + 1`.
+    /// A TC that fails verification is ignored exactly as a stale one was
+    /// before.
     fn adopt_stale_tc_qc(&mut self, target: ViewNumber, tc: &TimeoutCertificate) {
         let high_qc = &tc.high_qc;
         // Nothing to adopt: skip the BLS work for the common duplicate copy.
@@ -682,12 +717,22 @@ impl ConsensusEngine {
                 tracing::debug!(target: "n42::cl::timeout",
                     nv_view = target,
                     qc_view = high_qc.view,
-                    "adopting the high QC of a stale NewView (AM38)"
+                    "adopting the high QC of a stale NewView (AM38, AM48 1.3)"
                 );
                 let high_qc = high_qc.clone();
                 self.note_verified_qc(&high_qc);
-                self.round_state.update_locked_qc(&high_qc);
                 self.note_verified_tc(tc);
+                let view = self.round_state.current_view();
+                if high_qc.view > view {
+                    if let Err(error) =
+                        self.jump_to_verified_qc(&high_qc, target, QcDomain::Unknown)
+                    {
+                        tracing::debug!(target: "n42::cl::timeout", view, qc_view = high_qc.view, %error,
+                            "AM48 1.3: the entry on a stale TC's high QC did not happen; nothing adopted");
+                    }
+                } else {
+                    self.round_state.update_locked_qc(&high_qc);
+                }
             }
             Err(error) => {
                 tracing::debug!(target: "n42::cl::timeout",
@@ -749,34 +794,42 @@ impl ConsensusEngine {
     }
 
     fn advance_with_tc(&mut self, tc: TimeoutCertificate, next_view: u64) -> ConsensusResult<()> {
+        // AM48 1.3: `next_view` is VAT; the HighQC may enter further.
+        let entry = self.tc_entry(&tc, next_view);
         tracing::info!(target: "n42::cl::timeout",
             view = tc.view,
-            "TC formed, advancing to view {}", next_view
+            vat = next_view,
+            "TC formed, advancing to view {}", entry.view
         );
 
         // Outputs first: a full output channel leaves lock, epoch and view
-        // as they were, and the next timeout retries.
+        // as they were, and the next timeout retries. VAT's leader still
+        // sends NewView(VAT) when it enters a later view (AM48 1.3).
         let is_leader = self.is_leader_for_view(next_view);
         let new_view_slot = if is_leader {
             Some(self.reserve_output("BroadcastMessage")?)
         } else {
             None
         };
-        let advance = self.reserve_view_advance(next_view, false)?;
+        let advance = self.reserve_view_advance(entry.view, false)?;
 
+        // Persist before acting, as on the vote path: the entry record is
+        // durable (fsync) before the in-memory lock moves and before
+        // NewView(VAT) is signed (AM48 F8, section 4). A failed write leaves
+        // the lock, the epoch, the view and the held TC as they were.
+        self.journal_view_entry(entry.certificate(&tc))?;
         self.note_verified_tc(&tc);
-        // v1.4 entry record: this TC enters `next_view`.
+        // v1.4 entry record: this TC enters VAT.
         self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
             tc.clone(),
         )));
-        // Persist before acting, as on the vote path: the leader's entry
-        // record is durable (fsync) before the in-memory lock moves and
-        // before NewView(next_view) is signed. A failed write leaves the
-        // lock, the epoch and the view as they were.
         if new_view_slot.is_some() {
             self.ensure_view_entry_durable(next_view)?;
         }
         self.round_state.update_locked_qc(&tc.high_qc);
+        if entry.qc_wins {
+            self.round_state.reset_consecutive_timeouts();
+        }
 
         // A verified timeout quorum advances locally even if the next leader
         // is offline. Only that leader may sign and announce NewView.
@@ -804,7 +857,26 @@ impl ConsensusEngine {
 
         // Buffered-message replay may push the view further; ViewChanged
         // names the view reached.
-        self.finish_view_advance(next_view, advance);
+        self.finish_view_advance(entry.view, advance);
         Ok(())
+    }
+}
+
+/// AM48 1.3: the view a TC entry enters and whether its HighQC set it.
+#[derive(Debug, Clone, Copy)]
+struct TcEntry {
+    view: ViewNumber,
+    qc_wins: bool,
+}
+
+impl TcEntry {
+    /// The entry certificate journalled for this entry: the HighQC when it
+    /// won strictly, else the TC.
+    fn certificate(&self, tc: &TimeoutCertificate) -> super::view_entry::EntryCertificate {
+        if self.qc_wins {
+            super::view_entry::EntryCertificate::Qc(tc.high_qc.clone())
+        } else {
+            super::view_entry::EntryCertificate::Tc(Box::new(tc.clone()))
+        }
     }
 }
