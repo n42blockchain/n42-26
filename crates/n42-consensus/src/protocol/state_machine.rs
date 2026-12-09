@@ -12768,6 +12768,37 @@ mod tests {
         (votes, commit_votes)
     }
 
+    /// AM48 1.2 (step 2): the leader's valid Proposal(2) carrying
+    /// PrepareQC(1) moves this node from view 1 to 2, and before leaving
+    /// view 1 it casts CommitVote(1) on the justify block (no proposal of
+    /// view 1 is held, so the R2 ancestry check does not judge it; the test
+    /// engine has no AM35 store to hold it). Drains the outputs of that
+    /// delivery and checks the only vote among them is exactly that one,
+    /// so the counts that follow are about the view-2 block under test.
+    fn vej_left_view_1_with_commit_vote_on(
+        rx: &mut mpsc::Receiver<EngineOutput>,
+        justify: B256,
+    ) {
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let votes: Vec<_> = outputs
+            .iter()
+            .filter_map(|o| match o {
+                EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) => {
+                    Some((false, v.view, v.block_hash))
+                }
+                EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(v)) => {
+                    Some((true, v.view, v.block_hash))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            votes,
+            vec![(true, 1, justify)],
+            "AM48 1.2: CommitVote(1) on the justify block before leaving view 1, nothing else"
+        );
+    }
+
     fn vej_import(engine: &mut ConsensusEngine, block_hash: B256, parent_hash: B256) {
         engine
             .process_event(ConsensusEvent::BlockImportedWithParent {
@@ -12930,6 +12961,7 @@ mod tests {
                 vej_native_proposal(&sks, &vs, block, justify),
             )))
             .unwrap();
+        vej_left_view_1_with_commit_vote_on(&mut rx, justify);
         vej_import(&mut engine, block, B256::repeat_byte(0x77));
         engine
             .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
@@ -12956,6 +12988,7 @@ mod tests {
                 vej_native_proposal(&sks, &vs, block, justify),
             )))
             .unwrap();
+        vej_left_view_1_with_commit_vote_on(&mut rx, justify);
         engine
             .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
                 n42_primitives::consensus::PrepareQC {
@@ -12988,6 +13021,11 @@ mod tests {
                     vej_native_proposal(&sks, &vs, block, justify),
                 )))
                 .unwrap();
+            if justify == first {
+                // The first copy moved the node from view 1; the second is
+                // a view-2 message and moves nothing.
+                vej_left_view_1_with_commit_vote_on(&mut rx, first);
+            }
         }
         vej_import(&mut engine, block, second);
         assert_eq!(
@@ -13048,6 +13086,7 @@ mod tests {
                 vej_native_proposal(&sks, &vs, block, justify),
             )))
             .unwrap();
+        vej_left_view_1_with_commit_vote_on(&mut rx, justify);
         engine
             .process_event(ConsensusEvent::BlockImported(block))
             .unwrap();

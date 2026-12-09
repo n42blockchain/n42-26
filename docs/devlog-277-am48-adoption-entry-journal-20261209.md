@@ -225,3 +225,28 @@ QC(V) (and q + 1 above V); new `carrier_rule_future_proposal`,
 no carrier check (3 tests), Proposal arm always true, Timeout arm always
 true, PrepareQC arm always true, fetched prepare-domain QC(V) jumps, no
 ingress refusal, set guessed instead of known.
+
+## 8. Merge with #166 (main d47a746d)
+
+The integration of step 2 on main with #166 (native vote extends-justify)
+failed five tests; none was a defect. Every R2 path, including the
+CommitVote cast before leaving V, goes through `process_prepare_qc` and so
+through #166's ancestry check.
+
+- Four `vej_` tests deliver the leader's Proposal(2, justify PrepareQC(1))
+  to a node in view 1. Step 2 moves the node to view 2 on that valid
+  carrier and first casts CommitVote(1) on the justify block (AM48 1.2; no
+  proposal of view 1 is held, so the ancestry check does not judge it, and
+  the test engine has no AM35 store to hold it). Their counters saw that
+  extra vote. The tests now drain the delivery and assert that its only
+  vote is exactly CommitVote(1) on the justify block
+  (`vej_left_view_1_with_commit_vote_on`); every assertion on the view-2
+  block under test is unchanged.
+- `commit_vote_before_leaving_on_a_higher_proposal`: after #166 a
+  parentless `BlockImported` no longer releases the native Round-1 vote,
+  so the CommitVote(V) became the first signature in V and wrote the
+  entry record before itself (the write order of v1.4). The test now
+  imports with the parent, restoring its premise that the follower voted
+  in V, and asserts that vote.
+- In production a CommitVote for a block this node never received is held
+  by the AM35 durability step (`ensure_block_durable` returns Unavailable).

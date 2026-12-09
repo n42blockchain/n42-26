@@ -876,10 +876,22 @@ fn commit_vote_before_leaving_on_a_higher_proposal() {
     let leader = node.engine.leader_index_of_view(V);
     let p = proposal(V, node.qc(9), None, leader, &node.sks);
     node.deliver(ConsensusMessage::Proposal(p)).unwrap();
+    // The import reports the parent (the justify block), so the native
+    // Round-1 vote in V is released (#166) before the CommitVote(V).
     node.engine
-        .process_event(ConsensusEvent::BlockImported(hash(V)))
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash: hash(V),
+            parent_hash: hash(9),
+        })
         .unwrap();
-    node.drain();
+    let voted = node.drain();
+    assert!(
+        voted.iter().any(|o| matches!(
+            o,
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) if v.view == V
+        )),
+        "the follower voted in V: {voted:?}"
+    );
 
     let next_leader = node.engine.leader_index_of_view(V + 1);
     let next = proposal(V + 1, node.qc(V), None, next_leader, &node.sks);
