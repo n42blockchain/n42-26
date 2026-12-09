@@ -243,7 +243,8 @@ impl RoundState {
             self.may_vote_in(view),
             "record_vote called without may_vote_in guard (or after a Timeout, E7a)"
         );
-        self.last_voted_view = view;
+        // Watermarks never decrease (AM48 5a').
+        self.last_voted_view = self.last_voted_view.max(view);
     }
 
     /// Returns `true` if this node has not cast an R2 commit vote in `view`
@@ -275,7 +276,8 @@ impl RoundState {
             self.may_commit_vote_in(view),
             "record_commit_vote called without may_commit_vote_in guard (or after a Timeout, E7a)"
         );
-        self.last_commit_voted_view = view;
+        // Watermarks never decrease (AM48 5a').
+        self.last_commit_voted_view = self.last_commit_voted_view.max(view);
     }
 
     /// Enters the voting phase. A view this node timed out stays timed
@@ -608,6 +610,31 @@ mod tests {
             };
             assert_eq!(got, signs, "{name}");
         }
+    }
+
+    /// Recording a vote never lowers a watermark (AM48 5a'), even where a
+    /// release build skips the guard's debug assertion.
+    #[test]
+    fn vote_watermarks_never_decrease() {
+        let mut state = RoundState::from_snapshot(
+            20,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            20,
+            19,
+        );
+        state.record_timeout(18);
+        state.record_timeout(0);
+        assert_eq!(state.last_timeout_view(), 18);
+        state.raise_vote_floor(7);
+        state.raise_vote_floor(3);
+        assert_eq!(state.vote_floor(), 7);
+        state.advance_view(21);
+        state.record_vote(21);
+        state.record_commit_vote(21);
+        assert_eq!(state.last_voted_view(), 21);
+        assert_eq!(state.last_commit_voted_view(), 21);
     }
 
     /// The honest order, R1 then R2 in the same view, is still allowed, and so
