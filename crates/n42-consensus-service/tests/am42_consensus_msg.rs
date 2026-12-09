@@ -208,7 +208,9 @@ fn a_timeout_taken_over_rpc_is_collected_by_the_engine() {
 /// The engine does not check the sender signature again for a Timeout the
 /// receiver checked, but only for exactly that Timeout and while the key
 /// that verified it is the sender's: with any other key it checks, and
-/// refuses a bad signature.
+/// refuses a bad signature. The skip is a contract: a proof built from a
+/// Timeout with a bad signature and the sender's key is trusted (only a
+/// receiver bug could build one; the receiver answers 1 for it).
 #[test]
 fn the_engine_skips_the_second_check_only_for_the_senders_key() {
     let setup = setup();
@@ -226,6 +228,13 @@ fn the_engine_skips_the_second_check_only_for_the_senders_key() {
     engine
         .process_authenticated_message(engine.timeout_checked_off_loop(timeout(view), own))
         .expect("collected");
+    assert_eq!(engine.timeouts_held(view), 1);
+    // A bad signature, with a proof built from that same Timeout and the
+    // sender's key: not checked again, collected (contract only).
+    let (mut engine, _rx) = setup.engine();
+    engine
+        .process_authenticated_message(engine.timeout_checked_off_loop(timeout(view + 1), own))
+        .expect("trusted by contract");
     assert_eq!(engine.timeouts_held(view), 1);
     // Another member's key, on a bad signature: checked here, refused.
     let (mut engine, _rx) = setup.engine();

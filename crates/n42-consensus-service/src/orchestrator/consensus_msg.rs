@@ -25,7 +25,6 @@ use alloy_primitives::B256;
 use metrics::counter;
 use n42_network::NetworkEvent;
 use n42_network::consensus_msg::{DeliveredSet, delivered_key, rate_limit_window};
-use n42_network::h2_wire::H2Message;
 use n42_primitives::ConsensusMessage;
 use tracing::debug;
 
@@ -98,18 +97,19 @@ impl ConsensusService {
         }
     }
 
-    /// The gossip side of the delivered set, for an H2 message about to be
-    /// handed to the engine: true when it is a Timeout the engine already
-    /// kept (from rpc or an earlier gossip copy) within the set's lifetime.
-    /// The gossip verdict and forwarding were decided before this, by the
-    /// network; this only keeps the engine from taking the Timeout twice.
-    /// The set is filled by [`Self::consensus_msg_note_kept`], after the
-    /// engine.
-    pub(super) fn consensus_msg_gossip_redelivery(&mut self, message: &H2Message) -> bool {
-        if !self.consensus_msg_enabled() || !matches!(message, H2Message::Timeout(_)) {
-            return false;
-        }
-        let Some(id) = delivered_key(message) else {
+    /// The gossip side of the delivered set, for a Timeout about to be
+    /// handed to the engine (its [`Self::consensus_msg_timeout_key`]): true
+    /// when the engine already kept it (from rpc or an earlier gossip copy,
+    /// in this batch or before) within the set's lifetime. Run per event at
+    /// handling time. The gossip verdict and forwarding were decided before
+    /// this, by the network; this only keeps the engine from taking the
+    /// Timeout twice. The set is filled by [`Self::consensus_msg_note_kept`],
+    /// after the engine.
+    pub(super) fn consensus_msg_gossip_redelivery(
+        &mut self,
+        key: Option<(B256, u64, u32)>,
+    ) -> bool {
+        let Some((id, _, _)) = key else {
             return false;
         };
         let held = self.consensus_msg.delivered.contains(&id, Instant::now());

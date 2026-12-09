@@ -6033,9 +6033,6 @@ impl ConsensusService {
                     let Some(identity) = self.h2_v4_identity else {
                         return Some(NetworkEvent::Gov5H2Message { source, message });
                     };
-                    if self.consensus_msg_gossip_redelivery(&message) {
-                        return None;
-                    }
                     let envelope = n42_network::h2_v4::H2V4Envelope {
                         identity,
                         changes_hash: B256::ZERO,
@@ -6071,9 +6068,6 @@ impl ConsensusService {
                     if envelope.identity != identity {
                         counter!("n42_h2_v4_participant_rejected_total", "reason" => "identity")
                             .increment(1);
-                        return None;
-                    }
-                    if self.consensus_msg_gossip_redelivery(&envelope.message) {
                         return None;
                     }
                     match n42_network::consensus_from_h2_v4(*envelope) {
@@ -6347,8 +6341,14 @@ impl ConsensusService {
     ) {
         match event {
             NetworkEvent::ConsensusMessage { source, message } => {
-                // AM42: a Timeout the engine keeps fills the delivered set.
+                // AM42: checked against the delivered set when this event is
+                // handled (not when the batch is prefiltered), so an earlier
+                // copy in the same batch, from either gossip topic or rpc,
+                // holds this one back; a Timeout the engine keeps fills it.
                 let timeout_key = self.consensus_msg_timeout_key(&message);
+                if self.consensus_msg_gossip_redelivery(timeout_key) {
+                    return;
+                }
                 let result = self
                     .process_consensus_message(source, message, preauthenticated)
                     .await;

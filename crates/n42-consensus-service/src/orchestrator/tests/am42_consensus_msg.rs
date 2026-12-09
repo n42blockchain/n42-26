@@ -213,3 +213,42 @@ async fn this_nodes_own_timeout_also_goes_over_rpc() {
         n42_network::h2_wire::H2Message::Timeout(t) if t.sender == 0
     ));
 }
+
+/// In one batch, the copies of one Timeout from both gossip topics and from
+/// rpc reach the engine once: the delivered set is read per event when it
+/// is handled, after the earlier copy was kept.
+#[tokio::test]
+async fn copies_in_one_batch_reach_the_engine_once() {
+    let (mut orch, _network) = orchestrator();
+    let view = orch.engine.current_view();
+    let envelope = timeout_envelope(&orch, 2);
+    orch.handle_consensus_event_batch(vec![
+        gossip_event(&envelope),
+        NetworkEvent::Gov5H2Message {
+            source: PeerId::random(),
+            message: Box::new(envelope.message.clone()),
+        },
+        rpc_event(&envelope, 2),
+    ])
+    .await;
+    assert_eq!(orch.engine.timeouts_held(view), 1);
+    assert_eq!(orch.consensus_msg.gossip_not_redelivered, 1);
+    assert_eq!(orch.consensus_msg.rpc_not_redelivered, 1);
+    assert_eq!(orch.consensus_msg.rpc_delivered, 0);
+
+    // rpc first, then both gossip copies, in one batch.
+    let (mut orch, _network) = orchestrator();
+    let envelope = timeout_envelope(&orch, 3);
+    orch.handle_consensus_event_batch(vec![
+        rpc_event(&envelope, 3),
+        gossip_event(&envelope),
+        NetworkEvent::Gov5H2Message {
+            source: PeerId::random(),
+            message: Box::new(envelope.message.clone()),
+        },
+    ])
+    .await;
+    assert_eq!(orch.engine.timeouts_held(view), 1);
+    assert_eq!(orch.consensus_msg.rpc_delivered, 1);
+    assert_eq!(orch.consensus_msg.gossip_not_redelivered, 2);
+}

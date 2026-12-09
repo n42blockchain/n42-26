@@ -5520,8 +5520,8 @@ impl NetworkService {
         );
     }
 
-    /// The sender: this node's own Timeout to every connected validator peer
-    /// not known to refuse the protocol.
+    /// The sender: this node's own Timeout to every connected peer not known
+    /// to refuse the protocol or backed off for not replying.
     fn send_consensus_msg(&mut self, envelope: H2V4Envelope) {
         if !self.consensus_msg_serving {
             return;
@@ -5533,14 +5533,12 @@ impl NetworkService {
                 return;
             }
         };
-        // Validator peers only: a follower or another non-member does not
-        // serve the transport and its Timeouts would not count anyway.
-        let connected: Vec<PeerId> = self
-            .swarm
-            .connected_peers()
-            .copied()
-            .filter(|peer| self.is_known_validator_peer(peer))
-            .collect();
+        // Every connected peer. In unbound Profile-1 mode (no
+        // `p2p_peer_id` bindings, the normal mode for mixed gov5/rs
+        // geneses) no peer is known as a validator, so a validator filter
+        // would send nothing. A follower gives no reply and the sender's
+        // back-off skips it after three sends.
+        let connected: Vec<PeerId> = self.swarm.connected_peers().copied().collect();
         let targets = self.consensus_msg_sender.targets(connected, Instant::now());
         for peer in &targets {
             let request_id = self.swarm.behaviour_mut().consensus_msg.send_request(
@@ -8874,13 +8872,10 @@ mod view_report_tests {
         }
         while c_rx.try_recv().is_ok() {}
 
-        // 1. Over rpc to B (A is connected to B only, and sends to validator
-        // peers only: B is member 2); B hands it up.
-        a_handle
-            .replace_expected_validator_peers(HashMap::from([(2, b_peer)]))
-            .unwrap();
-        // The binding goes on the ordinary command lane and the send on the
-        // priority lane, so the send is repeated until B has it.
+        // 1. Over rpc to B (A is connected to B only); B hands it up. The
+        // swarms are unbound (no `p2p_peer_id` bindings, no peer
+        // authenticated as a validator), as in mixed gov5/rs Profile-1
+        // runs: the sender must still reach B. Repeated until B has it.
         let delivered = tokio::time::timeout(Duration::from_secs(15), async {
             let mut resend = tokio::time::interval(Duration::from_millis(500));
             loop {

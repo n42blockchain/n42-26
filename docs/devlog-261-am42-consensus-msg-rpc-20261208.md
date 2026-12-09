@@ -174,3 +174,29 @@ forgery bug). The coordinator's list, done in one commit:
   `timeout_corrupted_signature` passes the gossip topic's AM36 checks
   (Accept, so it is forwarded) and is answered 1 over rpc. The engine is
   the common verdict: it refuses the signature on either path.
+
+## Delta review of df559150 (2026-12-08)
+
+- **High 1, sender targets.** The validator-peer filter is gone. In
+  unbound Profile-1 mode (no `p2p_peer_id` bindings,
+  `trust_signed_messages_without_peer_bindings`, the normal mode for mixed
+  gov5/rs geneses), no peer is ever known as a validator, so the filter sent
+  nothing. The sender again targets every connected peer. A follower gives
+  no reply, and the three-failure back-off skips it. The three-node line
+  test now runs unbound, with no injected binding.
+- **Medium 2, in-batch duplicates.** `handle_consensus_event_batch` no
+  longer checks the delivered set in its prefilter, where no copy in the
+  batch had been kept yet. Each Timeout is checked when its event is
+  handled. A Gov5-topic copy, an H2V4-topic copy and an rpc copy in one
+  batch now reach the engine once (test
+  `copies_in_one_batch_reach_the_engine_once`, in both orders).
+- **Low 1, the off-loop skip is contract-only.**
+  `timeout_checked_off_loop` does not verify anything itself. The engine
+  trusts the proof only because the caller (the AM42 receiver) verified
+  exactly that Timeout's signature over its view under the named key. The
+  binding to sender, view and signature bytes stops a proof from being
+  reused for another message. It does not stop a caller that builds a
+  proof without verifying.
+- **Low 2.** `the_engine_skips_the_second_check_only_for_the_senders_key`
+  now shows that case too: a bad signature, with a proof built from that
+  same Timeout and the sender's key, is collected.
