@@ -195,8 +195,12 @@ impl ConsensusEngine {
 
     /// Handles a view timeout triggered by the pacemaker.
     pub fn on_timeout(&mut self) -> ConsensusResult<()> {
-        // AM50 item 3: after a failed re-check nothing is signed.
-        self.recheck_unverified_at_restore()?;
+        // AM50 item 3a: re-checked before and after (second review N2);
+        // after a failed re-check nothing is signed.
+        self.with_restore_recheck(Self::on_timeout_unguarded)
+    }
+
+    fn on_timeout_unguarded(&mut self) -> ConsensusResult<()> {
         self.check_signing_profile()?;
         let view = self.round_state.current_view();
 
@@ -347,7 +351,7 @@ impl ConsensusEngine {
         // which also retries a record whose fsync failed).
         self.journal_timeout(view)?;
         let message = self.signing_profile.timeout_message(view);
-        let signature = self.signing_profile.sign(&self.secret_key, &message);
+        let signature = self.sign_consensus_message(&message)?;
         let timeout_msg = TimeoutMessage {
             view,
             high_qc: self.round_state.locked_qc().clone(),
@@ -619,6 +623,11 @@ impl ConsensusEngine {
     /// signature is absent, because the certificate is not wrapped in a
     /// NewView; it signs nothing a gossiped NewView would not make it sign.
     pub fn process_view_cert_tc(&mut self, tc: TimeoutCertificate) -> ConsensusResult<()> {
+        // AM50 item 3a (second review N2).
+        self.with_restore_recheck(|engine| engine.process_view_cert_tc_unguarded(tc))
+    }
+
+    fn process_view_cert_tc_unguarded(&mut self, tc: TimeoutCertificate) -> ConsensusResult<()> {
         self.check_signing_profile()?;
         if !crate::validator::certifiable_view(tc.view) {
             return Err(am34_invalid_tc(tc.view));
@@ -836,7 +845,7 @@ impl ConsensusEngine {
         // is offline. Only that leader may sign and announce NewView.
         if let Some(slot) = new_view_slot {
             let nv_message = self.signing_profile.new_view_message(next_view);
-            let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
+            let nv_sig = self.sign_consensus_message(&nv_message)?;
 
             let leader = self.local_validator_index_for_view(next_view).ok_or(
                 ConsensusError::LocalValidatorNotInSet {

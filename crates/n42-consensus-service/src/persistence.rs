@@ -406,7 +406,16 @@ impl ConsensusSnapshot {
 /// On POSIX systems, `rename` is atomic within the same filesystem.
 pub fn save_consensus_state(path: &Path, snapshot: &ConsensusSnapshot) -> io::Result<()> {
     // Validate snapshot before persisting to avoid writing corrupted state.
+    // AM48 1.5b (the SAVE guard): a hit keeps refusing to write (the file on
+    // disk, and its lock, stay as they were), logs at ERROR, counts and
+    // debug-asserts; it never panics in release. The restart repair (1.5b)
+    // covers a lock written above the snapshot's view.
     snapshot.validate().map_err(|e| {
+        tracing::error!(target: "n42::cl::sync", path = %path.display(), view = snapshot.current_view,
+            lock_view = snapshot.locked_qc.view, committed_view = snapshot.last_committed_qc.view,
+            reason = %e, "AM48 1.5b SAVE guard: refusing to persist an invalid consensus snapshot");
+        metrics::counter!("n42_am48_snapshot_save_refused_total").increment(1);
+        debug_assert!(false, "AM48 1.5b SAVE guard: invalid consensus snapshot: {e}");
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("refusing to persist invalid snapshot: {e}"),
@@ -1207,6 +1216,70 @@ impl VoteLogWriter for FileVoteLog {
         std::fs::rename(&tmp_path, &path).map_err(map_io_err)?;
         n42_jmt::snapshot::sync_parent_directory(&path).map_err(map_io_err)
     }
+
+    fn record_restore_corruption(&self, view: u64, reason: &str) -> ConsensusResult<()> {
+        // The vote-log mutex serializes it with the other journal writers.
+        let _guard = self
+            .file
+            .lock()
+            .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
+        write_restore_corruption_marker(&restore_corruption_marker_path(&self.path), view, reason)
+            .map_err(map_io_err)
+    }
+}
+
+/// AM50 (PR #170 second review, LOW-A): the marker a node writes when a
+/// lock or last committed QC it kept unverified at restore FAILS its later
+/// check. It sits beside `vote_log.bin`; while it is there the node refuses
+/// to start ([`refuse_restore_corruption_marker`]).
+pub const RESTORE_CORRUPTION_MARKER_FILE: &str = "am50_restore_corruption.txt";
+
+/// The marker path beside the vote log at `vote_log_path`.
+pub fn restore_corruption_marker_path(vote_log_path: &Path) -> PathBuf {
+    vote_log_path.with_file_name(RESTORE_CORRUPTION_MARKER_FILE)
+}
+
+fn write_restore_corruption_marker(path: &Path, view: u64, reason: &str) -> io::Result<()> {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let text = format!(
+        "AM50 restore corruption\n\
+         qc_view: {view}\n\
+         written_unix: {unix_secs}\n\
+         reason: {reason}\n\
+         \n\
+         The lock or last committed QC this node restored could not be checked at start and\n\
+         FAILED its check later: the consensus state in this data directory is corrupt.\n\
+         The node refuses to start while this file is here. To clear it: repair the consensus\n\
+         state first (restore consensus_state.json and locked_qc.bin from a known-good copy,\n\
+         or resync the node), then move this file out of the data directory.\n"
+    );
+    let mut file = File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    n42_jmt::snapshot::sync_parent_directory(path)
+}
+
+/// AM50 (second review LOW-A): refuses the start while the restore
+/// corruption marker is beside the vote log at `vote_log_path`. Checked
+/// before the engine is built, on every start path. `Err` carries the
+/// operator message (what happened, how to clear it).
+pub fn refuse_restore_corruption_marker(vote_log_path: &Path) -> Result<(), String> {
+    let path = restore_corruption_marker_path(vote_log_path);
+    match std::fs::read_to_string(&path) {
+        Ok(record) => Err(format!(
+            "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Repair the consensus state (restore consensus_state.json and locked_qc.bin from a known-good copy, or resync), then move the file out of the data directory to start. Record:\n{record}",
+            path.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "AM50: the restore corruption marker {} exists but cannot be read ({error}); treat it as present: repair the consensus state, then move the file out of the data directory",
+            path.display()
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1684,6 +1757,102 @@ mod tests {
         assert_eq!(loaded.last_voted_view, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AM48 1.5b SAVE guard (PR #170 second review, item 5): a snapshot
+    /// with its lock above its view is refused. The file on disk keeps the
+    /// earlier snapshot and its lock (a refusal never writes a cleared or
+    /// lowered lock), the refusal is counted, and debug builds assert.
+    #[test]
+    fn a_save_with_the_lock_above_the_view_is_refused_and_keeps_the_file() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus_state.json");
+        let earlier = ConsensusSnapshot {
+            locked_qc: lock_at(9),
+            ..genesis_snapshot(10)
+        };
+        save_consensus_state(&path, &earlier).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let above = ConsensusSnapshot {
+            locked_qc: lock_at(12),
+            ..genesis_snapshot(11)
+        };
+        let outcome = std::panic::catch_unwind(|| save_consensus_state(&path, &above));
+        match outcome {
+            Ok(result) => {
+                if cfg!(debug_assertions) {
+                    panic!("debug builds assert on a SAVE guard hit");
+                }
+                let error = result.expect_err("a lock above the view is refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("locked_qc.view (12) > current_view (11)")
+                );
+            }
+            Err(panic) => {
+                if !cfg!(debug_assertions) {
+                    panic!("release builds never panic: {panic:?}");
+                }
+                let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+                assert!(message.contains("AM48 1.5b SAVE guard"), "{message}");
+            }
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the file is untouched"
+        );
+        let loaded = load_consensus_state(&path).unwrap().unwrap();
+        assert_eq!((loaded.current_view, loaded.locked_qc.view), (10, 9));
+        assert!(!path.with_extension("json.tmp").exists());
+        let refused =
+            snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(key, _, _, value)| {
+                    (key.key().name() == "n42_am48_snapshot_save_refused_total").then_some(value)
+                });
+        assert_eq!(refused, Some(DebugValue::Counter(1)));
+    }
+
+    /// AM50 (PR #170 second review, LOW-A): the restore corruption marker
+    /// written through the vote-log sink refuses the next start with an
+    /// operator message; without it the start goes ahead. The marker is a
+    /// node state file (CP1 init refuses a directory holding it).
+    #[test]
+    fn the_restore_corruption_marker_refuses_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let vote_log_path = dir.path().join("vote_log.bin");
+        assert_eq!(refuse_restore_corruption_marker(&vote_log_path), Ok(()));
+        let log = FileVoteLog::open(vote_log_path.clone()).unwrap();
+        log.record_restore_corruption(31, "AM50: the lock QC fails its check")
+            .unwrap();
+        let marker = dir.path().join(RESTORE_CORRUPTION_MARKER_FILE);
+        assert_eq!(restore_corruption_marker_path(&vote_log_path), marker);
+        let record = std::fs::read_to_string(&marker).unwrap();
+        assert!(record.contains("qc_view: 31"), "{record}");
+        assert!(
+            record.contains("move this file out of the data directory"),
+            "{record}"
+        );
+        let refusal = refuse_restore_corruption_marker(&vote_log_path).unwrap_err();
+        assert!(refusal.contains(&marker.display().to_string()), "{refusal}");
+        assert!(
+            refusal.contains("then move the file out of the data directory"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("qc_view: 31"), "{refusal}");
+        // Cleared by the operator: the start goes ahead.
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(refuse_restore_corruption_marker(&vote_log_path), Ok(()));
     }
 
     /// A snapshot written without `consecutive_timeouts` still loads, with

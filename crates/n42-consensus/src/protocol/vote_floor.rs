@@ -62,6 +62,14 @@ impl ConsensusEngine {
         &mut self,
         floor: ViewNumber,
     ) -> ConsensusResult<Option<ViewNumber>> {
+        // AM50 item 3a (second review N2).
+        self.with_restore_recheck(|engine| engine.adopt_view_report_floor_unguarded(floor))
+    }
+
+    fn adopt_view_report_floor_unguarded(
+        &mut self,
+        floor: ViewNumber,
+    ) -> ConsensusResult<Option<ViewNumber>> {
         if !self.round_state.abstaining() {
             return Ok(None);
         }
@@ -83,6 +91,11 @@ impl ConsensusEngine {
     ///   a report result at the V14-1 acceptance threshold);
     /// - above the lock and below the view: taken as the lock.
     pub fn adopt_view_report_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<()> {
+        // AM50 item 3a (second review N2).
+        self.with_restore_recheck(|engine| engine.adopt_view_report_qc_unguarded(qc))
+    }
+
+    fn adopt_view_report_qc_unguarded(&mut self, qc: &QuorumCertificate) -> ConsensusResult<()> {
         // AM48 1.2: a QC of the current view from a view report reply enters
         // the next one as well (CommitVote first, when it can be released
         // now). A single reply is a single-sender carrier (ruling 2): B+
@@ -133,6 +146,10 @@ impl ConsensusEngine {
         let ConsensusSigningProfile::H2V4(identity) = self.signing_profile else {
             return None;
         };
+        // AM50 (second review N2): nothing is signed after a failed re-check.
+        if self.restore_corruption().is_some() {
+            return None;
+        }
         let message = n42_primitives::consensus::h2_v4_view_report_signing_message(
             identity,
             v_m,

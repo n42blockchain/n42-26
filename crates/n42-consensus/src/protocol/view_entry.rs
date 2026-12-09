@@ -105,6 +105,12 @@ pub(crate) struct ViewEntryState {
     /// The last view a signature was made in without a durable entry
     /// (logged once per view).
     unbacked_view: ViewNumber,
+    /// The record read at start (`None`: absent or damaged).
+    start_record: Option<EntryCertificate>,
+    /// The certificate of the durable record (`durable_enter`), so a QC
+    /// unverified at restore does not back view reports (AM50; PR #170
+    /// second review N3).
+    durable_cert: Option<EntryCertificate>,
 }
 
 impl ConsensusEngine {
@@ -147,11 +153,43 @@ impl ConsensusEngine {
     /// 2026-12-03): an `E < S` node answers once a certificate with
     /// `enter >= S` is *journalled* (the entry record, or the durable lock
     /// and snapshot QCs read at start), not merely held in memory.
+    ///
+    /// AM50 (PR #170 second review N3): a durable record that is a QC
+    /// unverified at restore backs nothing until it is verified.
     pub fn view_reports_backed(&self) -> bool {
-        self.view_entry
-            .durable_enter
-            .max(self.view_entry.start_enter)
-            >= self.signed_watermark()
+        let durable = match self.view_entry.durable_cert.as_ref() {
+            Some(EntryCertificate::Qc(qc)) if self.unverified_at_restore(qc) => 0,
+            _ => self.view_entry.durable_enter,
+        };
+        durable.max(self.view_entry.start_enter) >= self.signed_watermark()
+    }
+
+    /// AM50 (PR #170 second review N3): [`Self::restore_view_entry`] ran
+    /// before the restart view marked a lock or committed QC unverified, so
+    /// it held them as entry certificates. Called by the restart view once
+    /// the marks are set: a marked QC is dropped from the held best
+    /// certificate (it is not offered to view-cert or view-report requests)
+    /// and from `start_enter`; the start record and the other held
+    /// certificates are offered again.
+    pub(super) fn exclude_unverified_from_view_entry(&mut self) {
+        let marked = |engine: &Self, cert: &EntryCertificate| matches!(cert, EntryCertificate::Qc(qc) if engine.unverified_at_restore(qc));
+        if !self
+            .view_entry
+            .best
+            .as_ref()
+            .is_some_and(|(_, cert)| marked(self, cert))
+        {
+            return;
+        }
+        self.view_entry.best = None;
+        if let Some(record) = self.view_entry.start_record.clone()
+            && !marked(self, &record)
+        {
+            self.offer_entry_certificate(record);
+        }
+        self.offer_held_certificates();
+        let held = self.view_entry.best.as_ref().map_or(0, |(enter, _)| *enter);
+        self.view_entry.start_enter = self.view_entry.start_enter.min(held);
     }
 
     /// Start: classifies the journals and seeds the entry bookkeeping. Call
@@ -168,6 +206,8 @@ impl ConsensusEngine {
         if let Some(cert) = record {
             let enter = self.entry_enter(&cert);
             self.view_entry.durable_enter = enter;
+            self.view_entry.start_record = Some(cert.clone());
+            self.view_entry.durable_cert = Some(cert.clone());
             self.offer_entry_certificate(cert);
         }
         self.offer_held_certificates();
@@ -198,7 +238,7 @@ impl ConsensusEngine {
 
     /// The certificates the engine holds anyway: its lock, its durable lock,
     /// its last CommitQC and its highest verified TC.
-    fn offer_held_certificates(&mut self) {
+    pub(super) fn offer_held_certificates(&mut self) {
         let qcs = [
             self.round_state.locked_qc().clone(),
             self.durable_locked_qc.clone(),
@@ -230,6 +270,7 @@ impl ConsensusEngine {
                 ConsensusError::VoteLogFsync(format!("view entry for view {enter}: {e}"))
             })?;
             self.view_entry.durable_enter = enter;
+            self.view_entry.durable_cert = Some(cert.clone());
         }
         self.offer_entry_certificate(cert);
         Ok(())
@@ -255,6 +296,7 @@ impl ConsensusEngine {
                 ConsensusError::VoteLogFsync(format!("view entry for view {view}: {e}"))
             })?;
             self.view_entry.durable_enter = enter;
+            self.view_entry.durable_cert = Some(cert.clone());
         }
         if self
             .view_entry

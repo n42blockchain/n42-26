@@ -724,6 +724,12 @@ impl RangeCatchup {
         }
     }
 
+    /// Whether `hash` was noted as an anchor (strict or loose; tests).
+    #[cfg(test)]
+    pub(crate) fn holds_anchor(&self, hash: &B256) -> bool {
+        self.strict.contains(hash) || self.loose.contains(hash)
+    }
+
     /// A hash bound by a weaker consensus message (PrepareQC, a TC high QC,
     /// or the parent of a bound block). Executable in observe mode only.
     pub fn note_loose_anchor(&mut self, hash: B256) {

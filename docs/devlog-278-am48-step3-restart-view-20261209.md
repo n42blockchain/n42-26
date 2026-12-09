@@ -252,7 +252,9 @@ of every adoption and gossip path until verified, with the same marking as L.
   orchestrator's view-report / view-cert candidates drop it (the best entry certificate, L's own
   record, included); `may_propose` refuses (`ProposeRefusal::UnverifiedLock`, item 4). The own Timeout
   still carries L as high_qc (unchanged).
-- Re-check (item 3a) before and after every `process_event` and at `on_timeout`: verified → mark
+- Re-check (item 3a) before and after every `process_event` and at `on_timeout` (correction, section
+  9: this was not "every event"; the main message path and five other engine entries skipped it
+  until the second review): verified → mark
   cleared, INFO, `n42_am50_reverified_total`; superseded (the lock or C replaced by a certificate
   this node verified) → mark dropped; FAILED → ERROR, `n42_am50_restore_corruption_total`, the
   corruption is latched: every later event and the timer return `Err`, nothing is signed, and the
@@ -290,3 +292,85 @@ FAILED mark stays set and fails again on the next event, before any processing).
 ae9b80af…d80d): term, kill, r2, ahead PASS with the extended checker. ahead: snapshot 48, lvv/lcvv 52,
 tv 49, lock QC(52) → 53 (Certificate: Profile 1, the set is known, AM50 not taken;
 `unverified_lock=None`), two proposals, no signature at or below 52.
+
+## 9. Second review of #170 (n42-52, APPROVE WITH NOTES, 2026-12-09)
+
+Review: `/data/n42-build/audit-notes/n42-26-pr170-second-review-n42-52-2026-12-09.md` (caca4bef..fa586be6;
+no Profile-1 safety or start-refusal finding). Six items added on the branch; LOW-B and N1 are a
+separate follow-up (AM50 1b, ruled after this PR: `AM50-1b-FINAL-case2-checkable.md`).
+
+### Correction to section 8
+
+Section 8 and the PR text said the mark is re-checked "before and after every event". It was not:
+only `process_event` and `on_timeout` ran the re-check and the stop latch. `process_authenticated_message`
+(the orchestrator's main message path), `announce_timeout`, `revisit_standing_proposal`,
+`process_view_cert_tc` and the `adopt_*` entries skipped both; the stop waited for the run loop's
+next check. Fixed by N2 below.
+
+### Items
+
+1. LOW-A, durable start refusal. In the FAILED branch of the re-check the engine writes a marker
+   through the vote-log sink (`VoteLogWriter::record_restore_corruption`, default no-op) before it
+   returns `Err`. `FileVoteLog` writes `am50_restore_corruption.txt` beside `vote_log.bin` (view,
+   time, reason, how to clear), `sync_all` on the file, then the directory. `main.rs` checks it right
+   after the vote-log path is known, before the journal is classified, the vote log opened and either
+   engine constructor runs, so every start path refuses (`persistence::refuse_restore_corruption_marker`,
+   operator message: repair the consensus state, then move the file out). A marker write that fails
+   still stops the node and logs an ERROR saying the next start will not refuse. The file is in CP1
+   init's `NODE_STATE_FILES`. The marker is written once (the latch returns before the check).
+2. LOW-C. `range_sync.rs` (the first round's anchors: C strict, L loose) and the PeerConnected
+   ancestry seed in `orchestrator/mod.rs` skip a QC marked unverified at restore. The other range
+   readers (`:307`, `:592`), `h2_v4_known_committed`, `header_qc` and the startup head are unchanged
+   (on the node only L is ever marked; the reviewer rates them wasted fetches at most).
+3. N2. One helper, `with_restore_recheck`, runs the re-check before and after an entry; applied to
+   `process_authenticated_message`, `on_timeout`, `announce_timeout`, `enter_live`,
+   `enter_live_at_start`, `revisit_standing_proposal`, `process_view_cert_tc`, `adopt_verified_qc`,
+   `enter_on_view_cert_qc`, `adopt_view_report_floor`, `adopt_view_report_qc` (`process_event` keeps
+   its own two calls). At the signing gate: every consensus signature (Proposal, leader self-vote,
+   Vote, CommitVote, leader commit self-vote, Timeout, NewView: the seven `signing_profile.sign` call
+   sites) now goes through `sign_consensus_message`, which refuses once latched;
+   `check_signing_profile` refuses once latched; `sign_view_report` returns `None`. So no entry point,
+   listed or not, can sign after the latch.
+4. Node-level guard (AM50 item 7 as code): `refuse_profile1_unverified_restart` refuses the start
+   when `profile1_node` and `restart.unverified_lock` or `unverified_committed` is set; called once,
+   right after the restart view.
+5. SAVE guard (AM48 1.5b): `save_consensus_state` on a snapshot that fails `validate()` now logs
+   ERROR, counts `n42_am48_snapshot_save_refused_total` and `debug_assert!`s (no panic in release),
+   and still writes nothing. Test: a save with L 12 above V 11 leaves the earlier file (V 10, L 9)
+   byte-identical, no temp file, counter 1; debug builds assert, release builds return `Err`
+   (checked in both).
+6. N3. `restore_view_entry` runs before the marking, so it held L. The restart view now sets the
+   marks before its entry write and the view move, then `exclude_unverified_from_view_entry` drops a
+   marked QC from the held best entry certificate and from `start_enter` (the start record and the
+   other held certificates are offered again). `view_reports_backed` does not count a durable record
+   that is a marked QC (`durable_cert` is kept beside `durable_enter`). A re-check that verifies the
+   mark offers the held certificates again.
+
+### Tests
+
+`am48_restart_tests` (+4): the failed re-check writes the marker before stopping (once; a failed
+marker write still stops); the main message path (an authenticated Timeout) re-checks and stops, then
+every listed entry, `check_signing_profile`, `sign_consensus_message` and `sign_view_report` refuse,
+nothing signed or sent; the main message path clears a verified mark; a marked lock is no entry
+certificate and backs no view report (lvv 31 backed only by L) and is held again once verified.
+`orchestrator/tests/am50_restore_marks` (2): range anchor and PeerConnected ancestry fetch, each
+against an unmarked control. `persistence` (2): SAVE guard; marker refuses the start and clears. Node
+binary (2): Profile-1 guard; the marker check precedes the vote-log open and both engine
+constructors, the Profile-1 guard follows the restart view (source check).
+
+Mutations, each caught: marker write removed; main-path re-check removed; range guard removed;
+PeerConnected guard removed; N3 exclusion removed; N3 view-report check removed; a refused SAVE that
+clears the lock and writes; the signing-gate latch removed; the `check_signing_profile` latch
+removed.
+
+Results (target `/data/n42-build/ci-targets/n42-26/am48s3f`, taskset 144-159): n42-consensus lib 542,
+n42-consensus-service lib 576 plus integration, n42-node lib 381, n42-node bin 53, n42-init-snapshot
+39, all ok; clippy `-D warnings` clean.
+
+### Not in this PR
+
+LOW-B and N1 (case 2 checkable: fill L's changes hash from a local durable record at restore) follow
+after #170 merges, citing `AM50-1b-FINAL-case2-checkable.md` sha256
+c905a263d95851a17bdfc1ad890b830474d6b70745aa08a2aaa4cb01900d625f. Until then the open issue in docs/01
+(item 5) stands: a case-2-marked native node rejects every carrier of L, and more than f marked nodes
+halt a native chain.

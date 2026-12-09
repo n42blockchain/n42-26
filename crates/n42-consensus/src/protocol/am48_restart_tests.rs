@@ -122,6 +122,8 @@ fn h2_v4() -> ConsensusSigningProfile {
 struct Journal {
     calls: Mutex<Vec<String>>,
     fail_entry: AtomicBool,
+    /// The AM50 restore-corruption marker write fails while set.
+    fail_marker: AtomicBool,
 }
 
 impl Journal {
@@ -132,7 +134,11 @@ impl Journal {
     fn signed(&self) -> Vec<String> {
         self.calls()
             .into_iter()
-            .filter(|c| !c.starts_with("entry:") && !c.starts_with("floor:"))
+            .filter(|c| {
+                !c.starts_with("entry:")
+                    && !c.starts_with("floor:")
+                    && !c.starts_with("corruption:")
+            })
             .collect()
     }
 }
@@ -166,6 +172,18 @@ impl VoteLogWriter for Journal {
             EntryCertificate::Jc(_) => "entry:jc".to_string(),
         };
         self.calls.lock().unwrap().push(entry);
+        Ok(())
+    }
+    fn record_restore_corruption(&self, view: u64, _reason: &str) -> ConsensusResult<()> {
+        if self.fail_marker.load(Ordering::SeqCst) {
+            return Err(crate::error::ConsensusError::VoteLogFsync(
+                "injected marker write failure".into(),
+            ));
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("corruption:{view}"));
         Ok(())
     }
 }
@@ -748,12 +766,11 @@ fn am50_an_unverified_lock_is_not_held_and_justifies_no_proposal() {
         node.engine.may_propose(32),
         Err(super::propose_gate::ProposeRefusal::UnverifiedLock { lock_view: 31 })
     );
-    // The entry record written at restore is QC(31): the view-report and
-    // view-cert servers offer the best entry certificate, and the mark is
-    // what keeps it out (the orchestrator filters on it).
-    match node.engine.best_entry_certificate() {
-        Some(EntryCertificate::Qc(qc)) => assert!(node.engine.unverified_at_restore(qc)),
-        other => panic!("entry record {other:?}"),
+    // The entry record written at restore is QC(31); the view-report and
+    // view-cert servers offer the best entry certificate, which is not the
+    // marked lock (second review N3).
+    if let Some(EntryCertificate::Qc(qc)) = node.engine.best_entry_certificate() {
+        assert!(!node.engine.unverified_at_restore(qc), "{qc:?}");
     }
     node.engine.on_timeout().unwrap();
     let timeout = node
@@ -1088,4 +1105,155 @@ fn f1_round1_or_timeout_at_16_then_prepare_qc_15_casts_no_commit_vote() {
             "{tag} (engine alone): {outputs:?}"
         );
     }
+}
+
+/// The case-1 node whose lock (QC(31)) FAILS its re-check at the first
+/// entry: H2-v4, membership not fixed, the lock signed by another committee
+/// of the same size.
+fn failing_h2_lock() -> Node {
+    let mut node = Node::restored_with(
+        0,
+        Restored {
+            lock_verifies: false,
+            ..BOUNDARY
+        },
+        h2_v4(),
+        |vs| EpochManager::with_epoch_length(vs, 30),
+    );
+    let restart = node.restart().unwrap();
+    assert_eq!(restart.unverified_lock, Some(31));
+    node
+}
+
+/// A Timeout(32) of validator 1, checked off the consensus loop: the main
+/// message path (`process_authenticated_message`).
+fn authenticated_timeout(node: &Node) -> super::state_machine::AuthenticatedConsensusMessage {
+    let message = h2_v4().timeout_message(32);
+    let timeout = n42_primitives::consensus::TimeoutMessage {
+        view: 32,
+        high_qc: commit_qc_p(29, &node.sks, h2_v4(), B256::ZERO),
+        sender: 1,
+        signature: node.sks[1].sign_h2_v4(&message),
+    };
+    let public_key = node.sks[1].public_key().to_bytes();
+    node.engine.timeout_checked_off_loop(timeout, public_key)
+}
+
+/// PR #170 second review LOW-A: a failed re-check writes the durable
+/// restore-corruption marker through the vote-log sink before the error is
+/// returned, once; a failed marker write still stops the node.
+#[test]
+fn am50_a_failed_recheck_writes_the_marker_before_it_stops() {
+    let mut node = failing_h2_lock();
+    let first = node
+        .engine
+        .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)));
+    assert!(first.is_err());
+    assert_eq!(node.journal.calls(), vec!["entry:qc:31", "corruption:31"]);
+    // Latched: later entries refuse without writing it again.
+    assert!(node.engine.on_timeout().is_err());
+    assert_eq!(node.journal.calls(), vec!["entry:qc:31", "corruption:31"]);
+
+    let mut node = failing_h2_lock();
+    node.journal.fail_marker.store(true, Ordering::SeqCst);
+    assert!(
+        node.engine
+            .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)))
+            .is_err(),
+        "the node stops although the marker was not written"
+    );
+    assert!(node.engine.restore_corruption().is_some());
+    assert_eq!(node.journal.calls(), vec!["entry:qc:31"]);
+}
+
+/// PR #170 second review N2: the re-check runs on the main message path
+/// (`process_authenticated_message`), not only in `process_event`: a
+/// failing lock stops the node on an authenticated Timeout, and once
+/// latched every engine entry and every signing path refuses.
+#[test]
+fn am50_the_main_message_path_rechecks_and_every_entry_refuses_once_latched() {
+    let mut node = failing_h2_lock();
+    let message = authenticated_timeout(&node);
+    assert!(node.engine.process_authenticated_message(message).is_err());
+    assert!(node.engine.restore_corruption().is_some());
+    assert!(node.journal.calls().contains(&"corruption:31".to_string()));
+    let message = authenticated_timeout(&node);
+    assert!(node.engine.process_authenticated_message(message).is_err());
+    assert!(node.engine.check_signing_profile().is_err());
+    assert!(node.engine.announce_timeout().is_err());
+    assert!(node.engine.revisit_standing_proposal().is_err());
+    assert!(node.engine.enter_live(false).is_err());
+    assert!(node.engine.enter_live_at_start(false).is_err());
+    let qc = commit_qc_p(29, &node.sks, h2_v4(), B256::ZERO);
+    assert!(node.engine.adopt_verified_qc(&qc).is_err());
+    assert!(node.engine.adopt_view_report_qc(&qc).is_err());
+    assert!(node.engine.enter_on_view_cert_qc(&qc).is_err());
+    assert!(node.engine.adopt_view_report_floor(40).is_err());
+    assert!(node.engine.sign_consensus_message(b"any").is_err());
+    assert!(
+        node.engine
+            .sign_view_report(32, B256::ZERO, B256::ZERO)
+            .is_none()
+    );
+    assert!(node.journal.signed().is_empty(), "nothing signed");
+    assert!(
+        !node.drain().iter().any(|o| matches!(
+            o,
+            EngineOutput::BroadcastMessage(_) | EngineOutput::SendToValidator(..)
+        )),
+        "nothing sent"
+    );
+}
+
+/// PR #170 second review N2: the same path verifies a lock whose set became
+/// known and clears its mark (case 1, the set carried into epoch 1).
+#[test]
+fn am50_the_main_message_path_clears_a_verified_mark() {
+    let mut node = Node::restored_with(0, BOUNDARY, h2_v4(), |vs| {
+        EpochManager::with_epoch_length(vs, 30)
+    });
+    assert_eq!(node.restart().unwrap().unverified_lock, Some(31));
+    let message = authenticated_timeout(&node);
+    let _ = node.engine.process_authenticated_message(message);
+    assert_eq!(node.engine.unverified_lock_view(), None);
+    assert!(node.engine.restore_corruption().is_none());
+}
+
+/// PR #170 second review N3: the start bookkeeping read before the marking
+/// does not keep a marked lock. It is not the best entry certificate (not
+/// offered), it does not back view reports (lvv 31 is backed only by L's
+/// entry, 32), and once it verifies it is held again.
+#[test]
+fn am50_a_marked_lock_is_no_entry_certificate_and_backs_no_view_report() {
+    let r = Restored {
+        lvv: 31,
+        ..BOUNDARY
+    };
+    let mut node = native_epoch_boundary(r, 0);
+    assert!(
+        node.engine.view_reports_backed(),
+        "before the restart, L counts"
+    );
+    let restart = node.restart().unwrap();
+    assert_eq!(restart.unverified_lock, Some(31));
+    match node.engine.best_entry_certificate() {
+        Some(EntryCertificate::Qc(qc)) => {
+            assert_eq!(qc.view, 29, "the committed QC, not the marked lock")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        !node.engine.view_reports_backed(),
+        "only the marked L backs 31"
+    );
+    // Verified (epoch 1 entered, the set carried forward): held again.
+    let _ = node
+        .engine
+        .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)));
+    assert_eq!(node.engine.unverified_lock_view(), None);
+    match node.engine.best_entry_certificate() {
+        Some(EntryCertificate::Qc(qc)) => assert_eq!(qc.view, 31),
+        other => panic!("{other:?}"),
+    }
+    assert!(node.engine.view_reports_backed());
 }

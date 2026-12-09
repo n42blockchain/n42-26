@@ -99,6 +99,15 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     fn record_view_entry(&self, _cert: &EntryCertificate) -> ConsensusResult<()> {
         Ok(())
     }
+
+    /// AM50 (second review LOW-A): durably record that the lock or the last
+    /// committed QC kept unverified at restore FAILED its later check
+    /// (`view`, `reason`). The node checks the record before its engine is
+    /// built and refuses to start while it is there. MUST sync the file and
+    /// its directory before returning; on `Err` the engine still stops.
+    fn record_restore_corruption(&self, _view: u64, _reason: &str) -> ConsensusResult<()> {
+        Ok(())
+    }
 }
 
 /// AM43: the vote-floor value persisted when the journal was missing and no

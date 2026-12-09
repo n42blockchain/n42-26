@@ -60,6 +60,14 @@ impl ConsensusEngine {
     /// commit-domain, so a QC of the current view casts no CommitVote
     /// before the entry (AM48 1.2, objection 1).
     pub fn adopt_verified_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<QcAdoption> {
+        // AM50 item 3a (second review N2).
+        self.with_restore_recheck(|engine| engine.adopt_verified_qc_unguarded(qc))
+    }
+
+    fn adopt_verified_qc_unguarded(
+        &mut self,
+        qc: &QuorumCertificate,
+    ) -> ConsensusResult<QcAdoption> {
         if qc.view == 0 {
             return Ok(QcAdoption::NotAbove);
         }
@@ -100,6 +108,11 @@ impl ConsensusEngine {
     /// calls this while the node is still in V. Verified again in the
     /// prepare domain; nothing happens for any other view.
     pub fn enter_on_view_cert_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<bool> {
+        // AM50 item 3a (second review N2).
+        self.with_restore_recheck(|engine| engine.enter_on_view_cert_qc_unguarded(qc))
+    }
+
+    fn enter_on_view_cert_qc_unguarded(&mut self, qc: &QuorumCertificate) -> ConsensusResult<bool> {
         if qc.view == 0 || qc.view != self.round_state.current_view() {
             return Ok(false);
         }

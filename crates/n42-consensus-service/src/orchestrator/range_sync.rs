@@ -212,10 +212,20 @@ impl ConsensusService {
         if !was_active {
             // Replies of an earlier round still in the lane are stale.
             self.range_decoded.retire();
-            self.range_catchup
-                .note_strict_anchor(self.engine.last_committed_qc().block_hash);
-            self.range_catchup
-                .note_loose_anchor(self.engine.locked_qc().block_hash);
+            // AM50 (PR #170 second review, LOW-C): a lock or committed QC
+            // unverified at restore authenticates nothing until it is
+            // checked.
+            if !self
+                .engine
+                .unverified_at_restore(self.engine.last_committed_qc())
+            {
+                self.range_catchup
+                    .note_strict_anchor(self.engine.last_committed_qc().block_hash);
+            }
+            if !self.engine.unverified_at_restore(self.engine.locked_qc()) {
+                self.range_catchup
+                    .note_loose_anchor(self.engine.locked_qc().block_hash);
+            }
             let bound: Vec<B256> = self
                 .h2_v4_block_views
                 .iter()

@@ -1532,6 +1532,27 @@ fn listen_gov5_tcp(net_service: &mut NetworkService, default_port: u16) -> eyre:
 
 /// Profile 1 only: `N42_STARHUB_PORT=0` switches the mobile hub off. On the
 /// other product lines port 0 keeps its old meaning (an OS-chosen port).
+/// AM50 item 7 as code (PR #170 second review, item 4): on Profile 1
+/// (fixed membership, H2-v4) every restored lock and committed QC can be
+/// checked, so a restart that marked one unverified means the node runs
+/// under rules Profile 1 does not have: the start is refused.
+fn refuse_profile1_unverified_restart(
+    profile1_node: bool,
+    restart: &n42_consensus::RestartView,
+) -> eyre::Result<()> {
+    if !profile1_node {
+        return Ok(());
+    }
+    if restart.unverified_lock.is_some() || restart.unverified_committed.is_some() {
+        return Err(eyre::eyre!(
+            "refusing to start: profile 1: AM50 item 7: a restored QC could not be checked (unverified lock {:?}, unverified committed QC {:?}); Profile 1 has fixed membership and H2-v4 signing, so every restored QC must be checkable",
+            restart.unverified_lock,
+            restart.unverified_committed
+        ));
+    }
+    Ok(())
+}
+
 fn starhub_disabled(profile1_node: bool, starhub_port: u16) -> bool {
     profile1_node && starhub_port == 0
 }
@@ -2909,6 +2930,12 @@ fn main() {
         // after signing cannot drop the recorded view (HotStuff-2 paper
         // safety invariant — see crates/n42-consensus/src/vote_log.rs).
         let vote_log_path = data_dir.join("vote_log.bin");
+        // AM50 (PR #170 second review, LOW-A): a node whose restored lock or
+        // committed QC failed its later check wrote a marker beside the vote
+        // log; every start path refuses here, before the engine is built,
+        // until an operator repairs the state and clears it.
+        persistence::refuse_restore_corruption_marker(&vote_log_path)
+            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
         // AM43: classify the consensus journal before opening the vote log
         // (opening creates it). A damaged or partial journal stops here.
         let journal_state = persistence::classify_journal(&vote_log_path).map_err(|e| {
@@ -5421,6 +5448,7 @@ fn main() {
                     eyre::eyre!("refusing to start: AM48 1.5b restart view: {e}")
                 })?;
                 info!(target: "n42::cli", persisted_view = restart.persisted, restart_view = restart.view, source = ?restart.source, unverified_lock = ?restart.unverified_lock, unverified_committed = ?restart.unverified_committed, "AM48 1.5b restart view");
+                refuse_profile1_unverified_restart(profile1_node, &restart)?;
                 let orchestrator = orchestrator;
 
                 task_executor.spawn_critical_task(
@@ -6223,5 +6251,72 @@ mod observer_identity_tests {
         let mut wrong = range;
         wrong.last_state_root = B256::ZERO;
         assert!(ensure_finalized_range_matches_qmdb(&wrong, &checkpoint).is_err());
+    }
+}
+
+#[cfg(test)]
+mod am50_start_guard_tests {
+    use super::refuse_profile1_unverified_restart;
+    use n42_consensus::{RestartView, RestartViewSource};
+
+    fn restart(lock: Option<u64>, committed: Option<u64>) -> RestartView {
+        RestartView {
+            persisted: 40,
+            view: 49,
+            source: if lock.is_some() {
+                RestartViewSource::UnverifiedLock
+            } else {
+                RestartViewSource::Certificate
+            },
+            unverified_lock: lock,
+            unverified_committed: committed,
+        }
+    }
+
+    /// AM50 item 7 as code (PR #170 second review, item 4): a Profile-1
+    /// node refuses a restart that marked its lock or its committed QC
+    /// unverified; a verified restart starts, and off Profile 1 the marks
+    /// are AM50's ruled path.
+    #[test]
+    fn a_profile1_start_refuses_an_unverified_restored_qc() {
+        for (lock, committed) in [(Some(48), None), (None, Some(47)), (Some(48), Some(47))] {
+            let error = refuse_profile1_unverified_restart(true, &restart(lock, committed))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("AM50 item 7"), "{error}");
+            refuse_profile1_unverified_restart(false, &restart(lock, committed)).unwrap();
+        }
+        refuse_profile1_unverified_restart(true, &restart(None, None)).unwrap();
+    }
+
+    /// The guards are wired: the restore corruption marker refuses before
+    /// either engine constructor runs (every start path), and the Profile-1
+    /// guard follows the restart view, once.
+    #[test]
+    fn the_am50_start_guards_are_wired() {
+        let source = include_str!("main.rs");
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        let marker = body
+            .find("persistence::refuse_restore_corruption_marker(&vote_log_path)")
+            .expect("marker check wired");
+        assert_eq!(body.matches("refuse_restore_corruption_marker(").count(), 1);
+        for constructor in [
+            "ConsensusEngine::with_recovered_state_and_vote_log(",
+            "ConsensusEngine::with_epoch_manager_and_vote_log(",
+            "persistence::FileVoteLog::open(",
+        ] {
+            let at = body.find(constructor).expect(constructor);
+            assert!(marker < at, "{constructor} runs after the marker check");
+        }
+        let restore = body.find("orchestrator.restore_restart_view()").unwrap();
+        let guard = body
+            .find("refuse_profile1_unverified_restart(profile1_node, &restart)?;")
+            .expect("Profile-1 guard wired");
+        assert!(restore < guard);
+        assert_eq!(
+            body.matches("refuse_profile1_unverified_restart(profile1_node")
+                .count(),
+            1
+        );
     }
 }

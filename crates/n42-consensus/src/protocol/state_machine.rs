@@ -833,7 +833,14 @@ impl ConsensusEngine {
     /// A14: refuses to act under a signing profile the chain's rules do not
     /// reach (on Profile 1 anything but H2-v4), rather than sign or verify
     /// in another domain.
+    ///
+    /// AM50 (second review N2): also refuses once a restored QC failed its
+    /// later check (the corruption latch), on every entry that checks the
+    /// profile.
     pub(super) fn check_signing_profile(&self) -> ConsensusResult<()> {
+        if let Some(error) = self.restore_corruption() {
+            return Err(error);
+        }
         if self
             .vote_rules
             .signing_profile_allowed(self.signing_profile)
@@ -1719,7 +1726,10 @@ impl ConsensusEngine {
         authenticated: AuthenticatedConsensusMessage,
     ) -> ConsensusResult<()> {
         self.check_signing_profile()?;
-        self.process_message_inner(authenticated.message, Some(authenticated.proof))
+        // AM50 item 3a on the main message path (second review N2).
+        self.with_restore_recheck(|engine| {
+            engine.process_message_inner(authenticated.message, Some(authenticated.proof))
+        })
     }
 
     // ── Message dispatch ──

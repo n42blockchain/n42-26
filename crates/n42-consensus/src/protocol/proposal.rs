@@ -178,7 +178,7 @@ impl ConsensusEngine {
         let prop_msg = self
             .signing_profile
             .proposal_message(view, block_hash, &validator_changes);
-        let signature = self.signing_profile.sign(&self.secret_key, &prop_msg);
+        let signature = self.sign_consensus_message(&prop_msg)?;
         let vote_msg = self.signing_profile.vote_message(view, block_hash);
 
         // Use the epoch-aware index for the proposer field.  In the epoch-drift zone
@@ -253,7 +253,7 @@ impl ConsensusEngine {
         }
         self.round_state.record_vote(view);
         // Reuse the vote_msg computed above (same view + block_hash).
-        let leader_vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
+        let leader_vote_sig = self.sign_consensus_message(&vote_msg)?;
         if let Some(ref mut collector) = self.vote_collector {
             collector.add_verified_vote(self.my_index, leader_vote_sig)?;
         }
@@ -683,7 +683,7 @@ impl ConsensusEngine {
         let commit_msg = self
             .signing_profile
             .commit_message(view, pqc.block_hash, changes_hash);
-        let commit_sig = self.signing_profile.sign(&self.secret_key, &commit_msg);
+        let commit_sig = self.sign_consensus_message(&commit_msg)?;
         let leader = self.leader_index_for_view(view);
 
         let commit_vote = n42_primitives::consensus::CommitVote {
@@ -809,7 +809,7 @@ impl ConsensusEngine {
 
         let leader = self.leader_index_for_view(view);
         let vote_msg = self.signing_profile.vote_message(view, block_hash);
-        let vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
+        let vote_sig = self.sign_consensus_message(&vote_msg)?;
 
         let vote = n42_primitives::consensus::Vote {
             view,

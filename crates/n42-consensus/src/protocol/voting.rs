@@ -251,7 +251,7 @@ impl ConsensusEngine {
         let commit_msg = self
             .signing_profile
             .commit_message(view, block_hash, changes_hash);
-        let commit_sig = self.signing_profile.sign(&self.secret_key, &commit_msg);
+        let commit_sig = self.sign_consensus_message(&commit_msg)?;
         if let Some(ref mut collector) = self.commit_collector {
             collector.add_verified_vote(self.my_index, commit_sig)?;
         }

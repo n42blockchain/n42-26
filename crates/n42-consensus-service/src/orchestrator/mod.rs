@@ -6585,7 +6585,10 @@ impl ConsensusService {
                         self.engine.last_committed_qc().clone(),
                     ];
                     for qc in recovery_anchors {
+                        // AM50 (PR #170 second review, LOW-C): a QC
+                        // unverified at restore seeds no ancestry fetch.
                         if qc.view == 0
+                            || self.engine.unverified_at_restore(&qc)
                             || qc.block_hash == B256::ZERO
                             || qc.block_hash == self.head_block_hash
                         {
@@ -14829,6 +14832,10 @@ mod tests {
     /// Adopting a verified QC advances the view (CP1 anchor at start, a
     /// fetched commit QC); a peer's Status head starts range catch-up.
     mod qc_adopt;
+
+    /// AM50 (PR #170 second review, LOW-C): a lock unverified at restore
+    /// is no range anchor and seeds no ancestry fetch.
+    mod am50_restore_marks;
 
     /// No build, seal or publication where the engine may not propose; the
     /// view is reserved durably before the build.

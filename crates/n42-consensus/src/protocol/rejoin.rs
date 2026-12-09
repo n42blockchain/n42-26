@@ -58,6 +58,11 @@ impl ConsensusEngine {
     /// self-vote); a leader that cannot build passes `false` and times out
     /// at once (item 4).
     pub fn enter_live(&mut self, leader_builds: bool) -> ConsensusResult<RejoinEntry> {
+        // AM50 item 3a (second review N2).
+        self.with_restore_recheck(|engine| engine.enter_live_unguarded(leader_builds))
+    }
+
+    fn enter_live_unguarded(&mut self, leader_builds: bool) -> ConsensusResult<RejoinEntry> {
         self.enter_live_with_timer(leader_builds, false)
     }
 
@@ -72,6 +77,14 @@ impl ConsensusEngine {
     /// arm timeout(c). `c` is kept and sizes the timers of later views; no
     /// safety rule reads it.
     pub fn enter_live_at_start(&mut self, leader_builds: bool) -> ConsensusResult<RejoinEntry> {
+        // AM50 item 3a (second review N2).
+        self.with_restore_recheck(|engine| engine.enter_live_at_start_unguarded(leader_builds))
+    }
+
+    fn enter_live_at_start_unguarded(
+        &mut self,
+        leader_builds: bool,
+    ) -> ConsensusResult<RejoinEntry> {
         self.enter_live_with_timer(leader_builds, true)
     }
 
@@ -136,7 +149,7 @@ impl ConsensusEngine {
     /// AM42: re-evaluates the standing proposal without the rest of the
     /// entry (after a short missing-parent fetch).
     pub fn revisit_standing_proposal(&mut self) -> ConsensusResult<()> {
-        self.try_vote_standing_proposal().map(|_| ())
+        self.with_restore_recheck(|engine| engine.try_vote_standing_proposal().map(|_| ()))
     }
 
     /// AM42 item 1 (b): votes on the current view's pending proposal when the
@@ -191,6 +204,11 @@ impl ConsensusEngine {
     /// Timeout is sent again, and counted here if this node's collector does
     /// not hold it yet (its first signing failed).
     pub fn announce_timeout(&mut self) -> ConsensusResult<RejoinEntry> {
+        // AM50 item 3a (second review N2).
+        self.with_restore_recheck(|engine| engine.announce_timeout_unguarded())
+    }
+
+    fn announce_timeout_unguarded(&mut self) -> ConsensusResult<RejoinEntry> {
         self.check_signing_profile()?;
         let view = self.round_state.current_view();
         // Never a Timeout below one already signed (a restart from a stale

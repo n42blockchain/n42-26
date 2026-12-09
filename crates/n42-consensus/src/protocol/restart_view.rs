@@ -37,11 +37,17 @@
 //!     it (receivers verify).
 //!   - C (item 7a): does not set the view; marked the same way.
 //!   - A WARN with the reason and a counter (item 5). The mark is re-checked
-//!     before and after every event (item 3a) with the same lookup: once the
-//!     set is known (an epoch staged or entered), or on native once the
-//!     changes-hash cache holds an entry for the QC's block. Verified: the
-//!     mark is cleared. FAILED: the engine latches the corruption, refuses
-//!     every later event, and the orchestrator stops the node with an ERROR.
+//!     (item 3a) with the same lookup before and after every engine entry
+//!     the orchestrator calls (`process_event`, `on_timeout`, the
+//!     authenticated message path, the AM42 entries, the view-cert TC and
+//!     the adoption paths): once the set is known (an epoch staged or
+//!     entered), or on native once the changes-hash cache holds an entry for
+//!     the QC's block. Verified: the mark is cleared. FAILED: the engine
+//!     writes a durable restore-corruption marker through the vote-log sink
+//!     (the next start refuses until an operator clears it), latches the
+//!     corruption, refuses every later entry and every signature
+//!     (`sign_consensus_message`, `check_signing_profile`), and the
+//!     orchestrator stops the node with an ERROR.
 //!   - Not reachable under fixed membership (item 7, Profile 1): the set
 //!     lookup never returns unknown and the H2-v4 commit domain is zero.
 //! - An entry set by a watermark or by the entry record keeps `c`; at a tie
@@ -201,6 +207,10 @@ impl ConsensusEngine {
             }
         }
 
+        // Marked before the entry write and the view move, so neither holds
+        // the marked QCs (second review N3).
+        self.unverified_at_restore.lock = unverified_lock.clone();
+        self.unverified_at_restore.committed = unverified_committed.clone();
         if view > persisted {
             let advance = self.reserve_view_advance(view, false)?;
             if let Some(qc) = entry_qc.as_ref() {
@@ -237,8 +247,9 @@ impl ConsensusEngine {
             unverified_lock: unverified_lock.as_ref().map(|qc| qc.view),
             unverified_committed: unverified_committed.as_ref().map(|qc| qc.view),
         };
-        self.unverified_at_restore.lock = unverified_lock;
-        self.unverified_at_restore.committed = unverified_committed;
+        // N3: the start bookkeeping held the marked QCs before they were
+        // marked; drop them from it.
+        self.exclude_unverified_from_view_entry();
         Ok(result)
     }
 
@@ -326,6 +337,18 @@ impl ConsensusEngine {
                             "AM50: the {} QC kept unverified at restore fails its check (corruption): {error}",
                             term.name()
                         );
+                        // Second review LOW-A: the start refusal outlives
+                        // this process. The marker is durable (file and
+                        // directory synced) before the error is returned; a
+                        // failed write still stops the node, but the next
+                        // start will not refuse.
+                        if let Err(write_error) =
+                            self.vote_log.record_restore_corruption(qc.view, &reason)
+                        {
+                            tracing::error!(target: "n42::cl::engine", term = term.name(), qc_view = qc.view,
+                                %write_error,
+                                "AM50: the restore-corruption marker could not be written; the node stops, but the NEXT START WILL NOT REFUSE: do not restart this node before its consensus state is repaired");
+                        }
                         self.unverified_at_restore.corruption = Some((qc.view, reason));
                         return Err(self.restore_corruption().expect("latched"));
                     }
@@ -336,9 +359,40 @@ impl ConsensusEngine {
                     Term::Lock => self.unverified_at_restore.lock = None,
                     Term::Committed => self.unverified_at_restore.committed = None,
                 }
+                // Verified: held again (an entry certificate).
+                self.offer_held_certificates();
             }
         }
         Ok(())
+    }
+
+    /// Second review N2: runs `entry` between two AM50 re-checks, as
+    /// `process_event` does, for the engine entry points the orchestrator
+    /// calls outside `process_event` (the authenticated message path, the
+    /// AM42 entries, the `/rpc/view_cert/1` TC and the adoption paths). A
+    /// latched corruption refuses before `entry` runs.
+    pub(super) fn with_restore_recheck<T>(
+        &mut self,
+        entry: impl FnOnce(&mut Self) -> ConsensusResult<T>,
+    ) -> ConsensusResult<T> {
+        self.recheck_unverified_at_restore()?;
+        let result = entry(self);
+        self.recheck_unverified_at_restore()?;
+        result
+    }
+
+    /// Second review N2: every consensus signature (Proposal, Vote,
+    /// CommitVote, Timeout, NewView) is made here, so none is made once a
+    /// restored QC failed its later check, whichever entry point reached
+    /// the signing code.
+    pub(super) fn sign_consensus_message(
+        &self,
+        message: &[u8],
+    ) -> ConsensusResult<n42_primitives::BlsSignature> {
+        if let Some(error) = self.restore_corruption() {
+            return Err(error);
+        }
+        Ok(self.signing_profile.sign(&self.secret_key, message))
     }
 
     /// Checks a restored QC from the state at hand: its signature against
