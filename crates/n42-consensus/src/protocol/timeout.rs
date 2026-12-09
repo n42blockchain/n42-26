@@ -242,7 +242,20 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
             // Profile 1: the repeat comes every base, not every timeout(c).
             self.arm_timeout_repeat_timer(view);
-            self.sign_and_emit_timeout(view)?;
+            let timeout_msg = self.sign_and_emit_timeout(view)?;
+
+            // The view's first signing counts this node's own Timeout
+            // (`give_up_view`). When that signing failed (the journal write),
+            // this repeat is the first Timeout the node signs in the view and
+            // nothing has counted it: count it now, once, so a TC can form
+            // here from it and 2f others. `process_timeout` forms the TC on a
+            // quorum; the phase is already TimedOut, so it joins nothing.
+            let own_counted = self.timeout_collector.as_ref().is_some_and(|collector| {
+                collector.view() == view && collector.holds(self.my_index)
+            });
+            if !own_counted {
+                return self.process_timeout(timeout_msg);
+            }
 
             // Check if quorum was reached while we were waiting (messages may have
             // arrived between repeats). A quorum can advance even without the next leader.

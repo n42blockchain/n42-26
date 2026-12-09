@@ -492,10 +492,10 @@ pub struct ConsensusEngine {
     pub(super) highest_verified_tc: Option<n42_primitives::consensus::TimeoutCertificate>,
     /// v1.4 entry record: the certificate this node entered its view by and
     /// what the entry journal holds (`protocol::view_entry`).
+    pub(super) view_entry: super::view_entry::ViewEntryState,
     /// AM46: the slot grid the view timer anchors on (Profile 1); `None`
     /// arms every timer from now.
     pub(super) view_timer_anchor: Option<super::view_timer_anchor::ViewTimerAnchor>,
-    pub(super) view_entry: super::view_entry::ViewEntryState,
 }
 
 impl ConsensusEngine {
@@ -8695,6 +8695,30 @@ mod tests {
         (engine, sks, rx, log)
     }
 
+    /// [`am46_failing_log_engine`] after three views that ended in TCs: the
+    /// current view was entered with c = 3, so its timer is `anchor +
+    /// timeout(3)` = 12 s (n = 7, g = 3) and a `timeout(c)` arm can be told
+    /// from the 6 s base.
+    fn am46_failing_log_engine_backed_off(
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (
+        ConsensusEngine,
+        Vec<n42_primitives::BlsSecretKey>,
+        mpsc::Receiver<EngineOutput>,
+        Arc<FailingTimeoutLog>,
+    ) {
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
+        for _ in 0..3 {
+            am33_time_out_view(&mut engine, &sks, &mut rx);
+        }
+        assert_eq!(engine.consecutive_timeouts(), 3);
+        // The TC entry's anchored arm: P unknown (genesis lock), entry
+        // G + 801.5 s, slot 101 at G + 808 s.
+        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 12_000);
+        (engine, sks, rx, log)
+    }
+
     /// n42-52's refined ruling on AM46: the arm after a failed Timeout
     /// journal write is implementation-defined; n42-26 keeps `now +
     /// base_eff` and retries. Here the f+1 entry's join: nothing is signed,
@@ -8705,17 +8729,18 @@ mod tests {
         use std::sync::atomic::Ordering;
         let now = 1_700_000_801_500u64;
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
-        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine_backed_off(clock);
+        let target = engine.current_view() + 2;
         log.fail.store(true, Ordering::SeqCst);
         let mut results = Vec::new();
         for sender in [1u32, 2, 3] {
-            let event = am33_timeout_message(&engine, 3, sender, &sks);
+            let event = am33_timeout_message(&engine, target, sender, &sks);
             results.push(engine.process_event(event));
         }
         assert!(results[2].is_err(), "the join's journal write failed");
-        assert_eq!(engine.current_view(), 3, "f+1 entry");
-        assert_eq!(am33_timeouts_sent(&mut rx, 3), 0, "nothing signed");
-        am46_assert_base_arm_then_retry(&mut engine, &mut rx, &log, 3, now);
+        assert_eq!(engine.current_view(), target, "f+1 entry");
+        assert_eq!(am33_timeouts_sent(&mut rx, target), 0, "nothing signed");
+        am46_assert_base_arm_then_retry(&mut engine, &mut rx, &log, target, now);
     }
 
     /// The same for a join in a view already entered (AM33(b)): f+1
@@ -8725,19 +8750,18 @@ mod tests {
         use std::sync::atomic::Ordering;
         let now = 1_700_000_801_500u64;
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
-        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
-        engine.restore_timeout_count(None, None);
-        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine_backed_off(clock);
+        let view = engine.current_view();
         log.fail.store(true, Ordering::SeqCst);
         let mut results = Vec::new();
         for sender in [1u32, 2, 3] {
-            let event = am33_timeout_message(&engine, 1, sender, &sks);
+            let event = am33_timeout_message(&engine, view, sender, &sks);
             results.push(engine.process_event(event));
         }
         assert!(results[2].is_err(), "the join's journal write failed");
-        assert_eq!(engine.current_view(), 1);
-        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0, "nothing signed");
-        am46_assert_base_arm_then_retry(&mut engine, &mut rx, &log, 1, now);
+        assert_eq!(engine.current_view(), view);
+        assert_eq!(am33_timeouts_sent(&mut rx, view), 0, "nothing signed");
+        am46_assert_base_arm_then_retry(&mut engine, &mut rx, &log, view, now);
     }
 
     /// After a join whose Timeout write failed: the arm is `now + base_eff`,
@@ -8750,19 +8774,40 @@ mod tests {
         view: ViewNumber,
         now: u64,
     ) {
+        // The join counted (c = 4), so `timeout(c)` is 12 s here: the 6 s
+        // below is the base, not the back-off.
+        let backed_off = engine
+            .pacemaker()
+            .timeout_duration(engine.consecutive_timeouts());
+        assert_eq!(
+            am33_ms(backed_off),
+            12_000,
+            "timeout(c) differs from the base"
+        );
         assert_eq!(
             engine.pacemaker().armed_anchor_delay(),
             std::time::Duration::ZERO,
             "unanchored after the failed write"
         );
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
         assert_eq!(am46_deadline(engine, now), now + 6000);
         log.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        // The retry arms the base again, from the retry's instant: the
+        // deadline itself moves, not only the armed fields.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let before = engine.pacemaker().remaining();
         engine.on_timeout().expect("retry");
         assert_eq!(am33_timeouts_sent(rx, view), 1, "the retry signs");
+        assert_eq!(engine.current_view(), view, "four Timeouts, no TC");
+        assert!(
+            engine.pacemaker().remaining() > before + std::time::Duration::from_millis(75),
+            "the retry re-armed the timer"
+        );
         assert_eq!(
             engine.pacemaker().armed_anchor_delay(),
             std::time::Duration::ZERO
         );
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
         assert_eq!(am46_deadline(engine, now), now + 6000);
     }
 
@@ -8774,18 +8819,168 @@ mod tests {
         use std::sync::atomic::Ordering;
         let now = 1_700_000_801_500u64;
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
-        let (mut engine, _sks, mut rx, log) = am46_failing_log_engine(clock);
-        // The start's anchored arm.
-        engine.restore_timeout_count(None, None);
-        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
+        // The TC entry's anchored arm, at timeout(3) = 12 s.
+        let (mut engine, _sks, mut rx, log) = am46_failing_log_engine_backed_off(clock);
+        let view = engine.current_view();
         log.fail.store(true, Ordering::SeqCst);
         assert!(engine.on_timeout().is_err());
-        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0);
+        assert_eq!(am33_timeouts_sent(&mut rx, view), 0);
+        assert_eq!(engine.consecutive_timeouts(), 4, "the expiry counted");
+        assert_eq!(
+            am33_ms(engine.pacemaker().timeout_duration(4)),
+            12_000,
+            "timeout(c) differs from the base"
+        );
         assert_eq!(
             engine.pacemaker().armed_anchor_delay(),
             std::time::Duration::ZERO
         );
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
         assert_eq!(am46_deadline(&engine, now), now + 6000);
+    }
+
+    /// A Timeout first signed by the repeat path (the view's first signing
+    /// failed at the journal write) is counted in this member's own
+    /// collector, once: with 2f Timeouts from others (n = 7: 4) the TC forms
+    /// here. Before, only the first signing counted the own Timeout, so this
+    /// member needed 2f + 1 Timeouts from others or a peer's TC.
+    #[test]
+    fn timeout_first_signed_by_a_repeat_counts_toward_the_tc() {
+        use std::sync::atomic::Ordering;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_801_500));
+        let own_held = |engine: &ConsensusEngine| {
+            engine
+                .timeout_collector
+                .as_ref()
+                .is_some_and(|collector| collector.holds(engine.my_index))
+        };
+        let count = |engine: &ConsensusEngine| {
+            engine
+                .timeout_collector
+                .as_ref()
+                .map_or(0, |collector| collector.timeout_count())
+        };
+
+        // The timer expiry's write fails, the retry signs, then the others.
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock.clone());
+        log.fail.store(true, Ordering::SeqCst);
+        assert!(engine.on_timeout().is_err());
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0, "nothing signed");
+        assert!(!own_held(&engine));
+        log.fail.store(false, Ordering::SeqCst);
+        engine.on_timeout().expect("retry");
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 1, "the retry signs");
+        assert!(own_held(&engine), "the retry's Timeout is counted");
+        assert_eq!(count(&engine), 1);
+        // A later repeat re-sends and does not count again.
+        engine.on_timeout().expect("repeat");
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 1, "re-sent");
+        assert_eq!(count(&engine), 1, "counted once");
+        for sender in [1u32, 2, 3] {
+            let event = am33_timeout_message(&engine, 1, sender, &sks);
+            engine.process_event(event).expect("timeout");
+        }
+        assert_eq!(engine.current_view(), 1, "own + 3 < quorum 5");
+        let event = am33_timeout_message(&engine, 1, 4, &sks);
+        engine.process_event(event).expect("timeout");
+        assert_ne!(engine.current_view(), 1, "own + 2f others form the TC");
+
+        // The others' Timeouts come first (the f+1 join's write fails): the
+        // retry's own Timeout is the one that completes the quorum.
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
+        log.fail.store(true, Ordering::SeqCst);
+        let results: Vec<_> = [1u32, 2, 3, 4]
+            .into_iter()
+            .map(|sender| {
+                let event = am33_timeout_message(&engine, 1, sender, &sks);
+                engine.process_event(event)
+            })
+            .collect();
+        assert!(results[2].is_err(), "the join's journal write failed");
+        assert!(results[3].is_ok());
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0, "nothing signed");
+        assert_eq!((engine.current_view(), count(&engine)), (1, 4));
+        log.fail.store(false, Ordering::SeqCst);
+        engine.on_timeout().expect("retry");
+        assert_ne!(engine.current_view(), 1, "the retry's Timeout forms the TC");
+    }
+
+    /// The Timeout repeat re-arms the timer itself (the deadline, read back
+    /// with `remaining()`), not only the armed fields: without the re-arm the
+    /// event loop would spin on a deadline in the past.
+    #[test]
+    fn profile1_timeout_repeat_rearms_the_deadline() {
+        let (mut engine, _sks, _vs, mut rx) = am33_engine(4, 0, (6000, 30000), 0, 1, true);
+        engine.on_timeout().expect("own timeout");
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 1);
+        for _ in 0..2 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let before = engine.pacemaker().remaining();
+            assert!(before <= std::time::Duration::from_millis(6000 - 150));
+            engine.on_timeout().expect("repeat");
+            assert_eq!(am33_timeouts_sent(&mut rx, 1), 1, "re-sent");
+            assert!(
+                engine.pacemaker().remaining() > before + std::time::Duration::from_millis(75),
+                "the repeat re-armed the timer"
+            );
+        }
+    }
+
+    /// AM46: the anchor reads P from the block the highQC certifies, not
+    /// from another block's header. The header lookup here answers a
+    /// different time per hash, and a time for any other hash that would
+    /// move the anchor.
+    #[test]
+    fn am46_entry_anchor_reads_the_high_qc_blocks_header() {
+        use std::sync::atomic::Ordering;
+        let g = 1_700_000_000u64;
+        let times: Arc<std::sync::Mutex<HashMap<B256, u64>>> = Default::default();
+        let asked: Arc<std::sync::Mutex<Vec<B256>>> = Default::default();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (mut engine, sks, vs, mut rx) = am33_engine(4, 0, (6000, 30000), 0, 1, true);
+        let (t, a, c) = (times.clone(), asked.clone(), clock.clone());
+        engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(
+            g,
+            8000,
+            Arc::new(move |hash: &B256| {
+                a.lock().expect("asked").push(*hash);
+                // Any hash the test did not stamp: one slot later than the
+                // right block, which moves the anchor to the `entry + I` cap.
+                Some(
+                    t.lock()
+                        .expect("times")
+                        .get(hash)
+                        .copied()
+                        .unwrap_or(g + 900),
+                )
+            }),
+            Arc::new(move || c.load(Ordering::SeqCst)),
+        ));
+        let hash_of =
+            |view: u64| B256::from(alloy_primitives::U256::from(view).to_be_bytes::<32>());
+
+        // View 1 decides block 1 (slot 100, P = G + 800 s) at G + 801.5 s:
+        // slot 101 starts at G + 808 s, 6.5 s after the entry. With block
+        // 2's time (or any other) the anchor would be the cap, 8 s.
+        times.lock().expect("times").insert(hash_of(1), g + 800);
+        times.lock().expect("times").insert(hash_of(2), g + 808);
+        clock.store(g * 1000 + 801_500, Ordering::SeqCst);
+        am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+        assert_eq!(engine.round_state.locked_qc().block_hash, hash_of(1));
+        assert_eq!(asked.lock().expect("asked").last(), Some(&hash_of(1)));
+        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
+
+        // The next view decides block 2 (slot 101, P = G + 808 s) at
+        // G + 809.5 s: slot 102 at G + 816 s, again 6.5 s. Block 1 now
+        // answers a later time, so reading the previous highQC's block
+        // would give the 8 s cap.
+        times.lock().expect("times").insert(hash_of(1), g + 816);
+        clock.store(g * 1000 + 809_500, Ordering::SeqCst);
+        assert_eq!(engine.current_view(), 2);
+        am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+        assert_eq!(engine.round_state.locked_qc().block_hash, hash_of(2));
+        assert_eq!(asked.lock().expect("asked").last(), Some(&hash_of(2)));
+        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
     }
 
     /// AM46 `unanchoredArms`: with the anchor installed, the re-broadcast
