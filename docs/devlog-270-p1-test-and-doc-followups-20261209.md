@@ -161,8 +161,26 @@ epochs off cannot occur on Profile 1. devlog-267 section 3: a note that since #1
 
 | Mutation of a production line | Test that fails |
 | --- | --- |
-MUTATION_ROWS_2
+| The service turns a `Views` range into `Fixed` before `receive` | `a_views_committee_reaches_the_receiver_through_the_service` |
+| `Committees::for_view` ignores the range | same |
+| `Profile1Config::consensus_config()` gives the validators in reverse order | `the_genesis_set_main_builds_passes_the_snapshot_check` |
+| `profile1_snapshot_names_genesis_set` does not compare f | same |
+| `refuse_profile1_foreign_snapshot_set` skips the check on Profile 1 | same |
 
-**Checks.** CHECKS_2
+**Checks.** `cargo test -p n42-consensus -p n42-node -p n42-node-bin -p n42-network -p n42-mobile-ffi`: 1618
+passed, 0 failed, 25 ignored. `cargo clippy --all-targets -- -D warnings`: clean. rustfmt on the touched files
+adds no diff over main.
 
-**Tests-only proof against 563a454f, whole branch.** PROOF_2
+**Tests-only proof against 563a454f, whole branch.** `git diff 563a454f --stat` has 15 files: test data (3),
+documentation (6, with the README), two test files (`tests/profile1_am46.rs`, `committed_rpc/tests.rs`, the
+`#[cfg(test)] mod tests` of `committed_rpc.rs`), the C header and four Rust sources:
+
+| File | Where the diff is |
+| --- | --- |
+| `n42-consensus/src/protocol/state_machine.rs` | `#[cfg(test)] mod tests` opens at line 2602 on both sides and runs to the end of the file; the lines up to it are identical; the first hunk is at 8330 |
+| `n42-network/src/service.rs` | one hunk, 137 added lines at 9281, inside `#[cfg(test)] mod view_report_tests` (8606 to 9498, the end of the file) |
+| `bin/n42-node/src/main.rs` | one hunk, 70 added lines at 5690, inside `#[cfg(test)] mod profile1_snapshot_set_tests` (5604 to 5760) |
+| `n42-mobile-ffi/src/signed_record.rs` | every changed line is a `//!` or `///` line |
+| `n42-mobile-ffi/include/n42_mobile.h` | every changed line is a comment line |
+
+Nothing under `patches/`, `vendor/` or `scripts/`. The two compiled side effects of section 5 apply unchanged.
