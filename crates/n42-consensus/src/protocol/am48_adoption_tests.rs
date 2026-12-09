@@ -158,6 +158,8 @@ fn proposal(
 struct Journal {
     calls: Mutex<Vec<String>>,
     fail_entry: AtomicBool,
+    /// AM35: blocks are reported not durable (data missing) while set.
+    unavailable: AtomicBool,
 }
 
 impl Journal {
@@ -173,6 +175,18 @@ impl Journal {
 }
 
 impl VoteLogWriter for Journal {
+    fn ensure_block_durable(
+        &self,
+        _view: u64,
+        block_hash: B256,
+    ) -> ConsensusResult<crate::BlockDurability> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Ok(crate::BlockDurability::Unavailable {
+                missing: block_hash,
+            });
+        }
+        Ok(crate::BlockDurability::Durable)
+    }
     fn record_vote(&self, view: u64) -> ConsensusResult<()> {
         self.calls.lock().unwrap().push(format!("vote:{view}"));
         Ok(())
@@ -916,6 +930,122 @@ fn commit_vote_before_leaving_on_a_higher_proposal() {
     let entry = calls.iter().position(|c| c == "entry:qc:10").unwrap();
     assert!(commit < entry, "{calls:?}");
     assert_eq!(node.state().0, V + 1);
+}
+
+/// SHOULD row (native, AM35): the block of V cannot be made durable here
+/// (its data is missing), so no CommitVote(V) goes out before leaving; the
+/// node still enters V + 1 on the leader's Proposal(V + 1).
+#[test]
+fn no_commit_vote_before_leaving_when_the_block_is_not_durable() {
+    let mut node = Node::follower(5);
+    let leader = node.engine.leader_index_of_view(V);
+    let p = proposal(V, node.qc(9), None, leader, &node.sks);
+    node.deliver(ConsensusMessage::Proposal(p)).unwrap();
+    node.drain();
+    node.journal.unavailable.store(true, Ordering::SeqCst);
+    let next_leader = node.engine.leader_index_of_view(V + 1);
+    let next = proposal(V + 1, node.qc(V), None, next_leader, &node.sks);
+    let _ = node.deliver(ConsensusMessage::Proposal(next));
+    let outputs = node.drain();
+    assert_eq!(Node::commit_votes(&outputs, V), 0, "{outputs:?}");
+    assert!(!node.journal.calls().contains(&"commit:10".to_string()));
+    assert_eq!(node.state().0, V + 1);
+}
+
+/// Second review M4: a forged QC above V given to the adoption rule is
+/// neither adopted nor jumped to.
+#[test]
+fn forged_qc_above_view_is_not_adopted() {
+    let mut node = Node::follower(5);
+    let others: Vec<BlsSecretKey> = (0..4u8)
+        .map(|i| BlsSecretKey::key_gen(&[0x90 + i; 32]).unwrap())
+        .collect();
+    let other_set = set(&others);
+    let forged = prepare_qc(12, &others, &other_set);
+    node.engine.adopt_qc_if_higher(&forged, false);
+    assert_eq!(node.state(), (V, 5, KEPT));
+    node.engine.adopt_qc_if_higher(&forged, true);
+    assert_eq!(node.state(), (V, 5, KEPT));
+}
+
+/// Second review F1 (D2-1): a future Proposal of the next epoch is not
+/// refused at ingress against the next set staged now: a later Decide in
+/// the current epoch may re-stage it. On a non-fixed chain the honest
+/// leader's Proposal(V + 1) of epoch 1 (V is the last view of epoch 0) is
+/// buffered while this node holds another staged set, and accepted on
+/// replay once the set it was signed under is staged.
+#[test]
+fn next_epoch_proposal_is_buffered_not_refused_at_ingress() {
+    let sks = keys();
+    let vs = set(&sks);
+    let infos = |keys: &[BlsSecretKey]| -> Vec<ValidatorInfo> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, sk)| ValidatorInfo {
+                address: Address::with_last_byte(i as u8),
+                bls_public_key: sk.public_key(),
+                p2p_peer_id: None,
+            })
+            .collect()
+    };
+    let stale: Vec<BlsSecretKey> = (0..4u8)
+        .map(|i| BlsSecretKey::key_gen(&[0x90 + i; 32]).unwrap())
+        .collect();
+    let (tx, rx) = mpsc::channel(1024);
+    let mut epochs = crate::validator::EpochManager::with_epoch_length(vs.clone(), V);
+    epochs.stage_next_epoch(&infos(&stale), 1).unwrap();
+    let probe = ConsensusEngine::new(0, sks[0].clone(), vs.clone(), 60_000, 120_000, tx.clone());
+    let busy = [probe.leader_in_set(V, &vs), probe.leader_in_set(V + 1, &vs)];
+    let index = (0..4).find(|i| !busy.contains(i)).unwrap();
+    let mut engine = ConsensusEngine::with_epoch_manager(
+        index,
+        sks[index as usize].clone(),
+        epochs,
+        60_000,
+        120_000,
+        tx,
+    );
+    let journal = Arc::new(Journal::default());
+    engine.set_vote_log(journal.clone());
+    engine.advance_to_view(V).unwrap();
+    let mut node = Node {
+        engine,
+        journal,
+        rx,
+        sks,
+        vs,
+    };
+    node.drain();
+    let p = proposal(V + 1, node.qc(V), None, busy[1], &node.sks);
+
+    node.deliver(ConsensusMessage::Proposal(p))
+        .expect("a next-epoch proposal is buffered, not refused");
+    assert_eq!(
+        node.engine.current_view(),
+        V,
+        "the stale set does not hold it"
+    );
+    assert_eq!(node.engine.future_msg_buffer.len(), 1, "buffered");
+
+    // A later Decide in epoch 0 re-stages the next set: here, the set the
+    // leader signed under. The CommitQC(V) then moves the node into V + 1,
+    // and the replay accepts the buffered proposal.
+    node.engine
+        .epoch_manager_mut()
+        .stage_next_epoch(&infos(&node.sks), 1)
+        .unwrap();
+    let cqc = commit_qc(V, &node.sks, &node.vs);
+    assert_eq!(
+        node.engine.adopt_verified_qc(&cqc).unwrap(),
+        QcAdoption::Jumped
+    );
+    assert_eq!(node.engine.current_view(), V + 1);
+    assert!(node.engine.future_msg_buffer.is_empty(), "replayed");
+    assert_eq!(
+        node.engine.pending_proposal.as_ref().map(|p| p.view),
+        Some(V + 1),
+        "the replayed proposal was accepted"
+    );
 }
 
 /// The commit rows of the shared vote-order table, at the engine: a node

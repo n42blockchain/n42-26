@@ -1960,8 +1960,8 @@ impl ConsensusEngine {
         self.jump_to_verified_qc(qc, msg_view, domain)
     }
 
-    /// P2P-OPEN row 2: a future Proposal whose view's validator set is known
-    /// exactly is checked before it is buffered. A wrong proposer or a bad
+    /// P2P-OPEN row 2: a future Proposal of the current epoch (or of any
+    /// epoch under fixed membership) is checked before it is buffered. A wrong proposer or a bad
     /// signature is refused here, so it never takes a buffer slot (nor
     /// evicts an honest message) to be refused only on replay. A proposal
     /// whose set is not known yet is buffered as before and checked on
@@ -1970,6 +1970,18 @@ impl ConsensusEngine {
         let ConsensusMessage::Proposal(proposal) = msg else {
             return Ok(());
         };
+        // Second review F1 (D2-1): a later changes-carrying Decide in the
+        // current epoch re-stages the next set (`commit_pending_changes`),
+        // so a proposal of a later epoch checked against the set staged now
+        // may be an honest one this node would accept on replay. Refuse at
+        // ingress only when its view is in the current epoch or the
+        // membership is fixed; otherwise buffer it and check it on replay.
+        let epochs = &self.epoch_manager;
+        if !epochs.is_fixed_membership()
+            && epochs.epoch_for_view(proposal.view) != epochs.current_epoch()
+        {
+            return Ok(());
+        }
         let Some(checked) = self.check_proposal_carrier(proposal) else {
             return Ok(());
         };

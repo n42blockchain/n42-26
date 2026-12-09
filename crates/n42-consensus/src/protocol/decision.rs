@@ -141,6 +141,10 @@ impl ConsensusEngine {
         // before the lock, the commit, the durable lock (locked_qc.bin) or
         // the view move. A failed write adopts nothing. Decide(V) in V needs
         // no write: its lock is V, not above the view the node is in.
+        // Second review F4: this write may precede a failing
+        // `commit_pending_changes` below, leaving the record at
+        // `decide.view + 1` while the node stays in its view. That is
+        // harmless: an entry record is a lower bound on the view entered.
         if decide.view > current_view {
             self.journal_view_entry(super::view_entry::EntryCertificate::Qc(
                 decide.commit_qc.clone(),

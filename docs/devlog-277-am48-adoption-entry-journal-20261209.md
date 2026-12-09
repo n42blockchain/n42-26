@@ -250,3 +250,59 @@ through #166's ancestry check.
   in V, and asserts that vote.
 - In production a CommitVote for a block this node never received is held
   by the AM35 durability step (`ensure_block_durable` returns Unavailable).
+
+## 9. Second review (n42-52, APPROVE WITH NOTES)
+
+Review: `/data/n42-build/audit-notes/n42-26-am48-step2-second-review-n42-52-2026-12-09.md`.
+
+- **F1 (= D2-1), fixed.** The ingress refusal checked a future Proposal of
+  epoch E + 1 against the next set staged now, but a later changes-carrying
+  Decide in E re-stages it (`commit_pending_changes`). A lagging node then
+  dropped an honest leader's Proposal it used to buffer and check on
+  replay (native only; no peer penalty, its Round-1 vote was lost). The
+  refusal now applies only when the proposal's view is in the current
+  epoch or the membership is fixed; anything else is buffered as before.
+  Test `next_epoch_proposal_is_buffered_not_refused_at_ingress` (stale set
+  staged, then re-staged, CommitQC entry, replay accepts the proposal);
+  the current-epoch refusal stays covered by
+  `future_proposal_failing_carrier_is_not_buffered`. Mutation (no epoch
+  condition) caught.
+- **M4 gap, closed.** `forged_qc_above_view_is_not_adopted` feeds a QC
+  above V signed by a foreign set to `adopt_qc_if_higher` (either domain
+  check): neither adopted nor jumped. The skip-verification mutation is
+  now caught by this file.
+- **F4, comment only.** The future-Decide entry write may precede a
+  failing `commit_pending_changes`; the record then says `decide.view + 1`
+  while the node stays in its view. Harmless (an entry record is a lower
+  bound); noted at the write in `decision.rs`.
+- **SHOULD row, native AM35, tested.**
+  `no_commit_vote_before_leaving_when_the_block_is_not_durable`: the block
+  of V is not durable here (`ensure_block_durable` reports it missing), so
+  no CommitVote(V) and no R2 record; the node still enters V + 1. Mutation
+  (durability ignored) caught.
+- **SHOULD row, Profile 1, recorded.** An unexecuted block's CommitVote(V)
+  is held by the own-execution rule and dropped by the advance to V + 1
+  (`advance_to_view` clears the held PrepareQC). Not tested here: the AM48
+  test node is native; the existing Profile 1 hold tests cover the hold,
+  the drop-on-advance row is left for the B+ step (4), which changes it.
+- **F2, open (nit).** The q <= V / q > V rule is coded at eight sites
+  (`adopt_qc_if_higher`, `try_qc_view_jump`, `process_timeout`,
+  `adopt_stale_tc_qc`, the piggybacked PrepareQC, `adopt_verified_qc`,
+  `adopt_view_report_qc`, `process_decide`), sharing only
+  `jump_to_verified_qc`. All apply the rule as written; the risk is drift.
+  Fold them into one function in a later step.
+- **F3.** One member's validly signed Timeout(V + k, PrepareQC(V)) or view
+  report reply moves every honest node to V + 1. Allowed by the ruling
+  until B+ (step 4).
+- **F5, open, pre-existing (P2P-OPEN rows 1 and 5).**
+  `enter_view_by_received_tc` (timeout.rs, ~653) and `process_new_view`
+  (~584) use `validator_set_for_view`, which falls back to the current set
+  for an unknown epoch on non-fixed membership, not the exact set; AM48
+  now lets such a TC's HighQC raise the entry view. Future Timeouts and
+  Proposals whose set is not known are still buffered unverified and can
+  evict honest lower-view entries from the bounded buffer.
+- **D2-2, accepted (as for rs).** On a non-fixed chain with no next set
+  scheduled, the first Proposal(V + 1, QC(V)) of a new epoch does not move
+  a node in V (its set is not known exactly, so the carrier is not checked
+  and QC(V) is taken in place); the node moves on its own timeout or
+  another carrier. Liveness only.
