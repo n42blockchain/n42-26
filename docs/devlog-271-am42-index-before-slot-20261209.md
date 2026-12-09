@@ -59,8 +59,19 @@ while all 32 slots are in use, and that it no longer holds a slot or a blocking 
 - `consensus_msg::tests::sender_in_committee_bounds`.
 - `service::view_report_tests::a_views_committee_reaches_the_receiver_through_the_service`: a fourth row
   over libp2p: every slot of the server taken, a committee without the sender: answer 1, nothing handed up.
+- `consensus_msg::tests::another_kind_is_not_judged_by_its_signer_index` (ruling on other kinds: only the
+  committee-independent checks apply before the drop with 0; a signer index is not judged for a kind the
+  transport does not carry): a well-formed Vote naming voter 0xFFFFFFFF is answered 0 with 0 or 32 slots
+  free and against a one-member committee alike, with no signature check and no slot; the same Vote cut
+  short is answered 1. Both passed without a production change (`h2_fields_in_range` bounds views only).
 - Vendored V13 stays 0f4c9af7...87a4 (rs 655566fc5); rs is correcting the newer vector and adds the step
   "bad index, no slot free -> 1". All nine vendored cases pass unchanged.
+
+Local probe, not committed: rs's V13 candidate (branch fix/am42-sender-index-after-committee d375b9842,
+sha256 c4084059...4724, 15 cases, 26 steps, not final) run through `every_v13_case_gives_its_results` in
+place of the vendored file: every step passes with this change, including
+`sender_index_is_a_committee_check` (index 0xFFFFFFFF: committee unknown 2; known 1; known with 32 checks
+in flight 1).
 
 Mutation (throwaway worktree, not committed): with the new check removed from `receive`, both the receiver
 test and the service row fail (see the PR text for the output).

@@ -468,6 +468,59 @@ fn another_kind_is_taken_without_a_signature_check() {
     assert_eq!(slots.available_permits(), MAX_VERIFY_IN_FLIGHT);
 }
 
+/// Another kind than a Timeout is judged by the committee-independent
+/// checks only (rate limit, decode, stateless AM36) and then dropped with
+/// 0: its signer index is not judged, because the transport does not carry
+/// that kind (n42-52, 2026-12-09). A well-formed Vote naming voter
+/// 0xFFFFFFFF is answered 0 with no slot free and with a one-member
+/// committee alike, and takes no signature check; the same Vote cut short
+/// does not decode and is answered 1.
+#[test]
+fn another_kind_is_not_judged_by_its_signer_index() {
+    let v = v13();
+    let envelope = H2V4Envelope {
+        identity: identity(&v),
+        changes_hash: B256::ZERO,
+        message: H2Message::Vote(crate::h2_wire::H2Vote {
+            view: 7,
+            block_hash: B256::repeat_byte(1),
+            voter: u32::MAX,
+            signature: BlsSecretKey::key_gen(&[9; 32]).unwrap().sign(b"x"),
+            high_tc: None,
+        }),
+    };
+    let bytes = crate::h2_v4::encode_envelope(&envelope).unwrap();
+    let truncated = &bytes[..bytes.len() - 2];
+    assert_eq!(peek_kind_and_view(truncated), peek_kind_and_view(&bytes));
+    let keys = keys(&v);
+    let now = Instant::now();
+    for free in [0, MAX_VERIFY_IN_FLIGHT] {
+        for committee in [keys.clone(), keys[..1].to_vec()] {
+            let committees = Committees::Fixed(Arc::new(committee));
+            for (request, expected, answered) in [
+                (&bytes[..], RESULT_TAKEN, [1, 0, 0]),
+                (truncated, RESULT_INVALID, [0, 1, 0]),
+            ] {
+                let slots = Arc::new(tokio::sync::Semaphore::new(free));
+                let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+                let got = answer_with(
+                    &mut receiver,
+                    &slots,
+                    PeerId::random(),
+                    request,
+                    now,
+                    ctx(&v),
+                    &committees,
+                );
+                assert_eq!(got, (expected, false), "{free} slots free");
+                assert_eq!(slots.available_permits(), free, "no slot is taken");
+                assert_eq!(receiver.answered, answered);
+                assert_eq!(receiver.rate_limit_entries(), 1, "the entry is kept");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_delivered_set_lives_half_a_base() {
     let ttl = Duration::from_secs(6);
