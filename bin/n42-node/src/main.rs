@@ -4736,7 +4736,10 @@ fn main() {
                 // (chain, genesis, QMDB base, canonical pivot, anchor block
                 // linked to the head); a bounded read, and any failure logs a
                 // line and the node starts as before (never refuses).
-                let cp1_anchor_qc = if profile1_node
+                // `cp1_anchor_unbound`: the record does not bind to the
+                // snapshot this node holds; the stored next block is then
+                // not imported either.
+                let (cp1_anchor_qc, cp1_anchor_unbound) = if profile1_node
                     && snapshot.is_none()
                     && journal_state == persistence::JournalState::Missing
                 {
@@ -4747,14 +4750,14 @@ fn main() {
                         qmdb_execution_base,
                         |number| full_node.provider.block_hash(number).ok().flatten(),
                     ) {
-                        Ok(qc) => qc,
+                        Ok(qc) => (qc, false),
                         Err(error) => {
                             warn!(target: "n42::cli", %error, "CP1 anchor QC not adopted; starting without it");
-                            None
+                            (None, true)
                         }
                     }
                 } else {
-                    None
+                    (None, false)
                 };
 
                 let tx_chan_size = if low_mem { 256 } else { 4096 };
@@ -5063,6 +5066,39 @@ fn main() {
                     orchestrator = orchestrator.with_h2_v4_participant(identity);
                     if let Some(qc) = cp1_anchor_qc.clone() {
                         orchestrator = orchestrator.with_cp1_anchor_qc(qc);
+                    }
+                    // CP1 next-block amendment: block P+1 stored by the
+                    // init from the bundle's next-block.rlp, checked again
+                    // here against the record; the orchestrator executes
+                    // it at start. A copy that fails the checks, or whose
+                    // record did not bind to this node's snapshot (the
+                    // anchor QC above), is removed and the node starts
+                    // without it (peers supply P+1).
+                    if profile1_node
+                        && let Some(record) = cp1_anchor::Cp1Anchor::read(&data_dir)?
+                    {
+                        let path = cp1_anchor::next_block_path(&data_dir);
+                        let stored = if cp1_anchor_unbound {
+                            Err("the CP1 record does not bind to this node's snapshot (anchor QC not adopted)".to_owned())
+                        } else {
+                            record.read_next_block(&data_dir)
+                        };
+                        match stored {
+                            Ok(Some(block)) => {
+                                info!(target: "n42::cli", hash = %block.block_hash, number = block.header.number, "CP1 next block found; it is imported at start");
+                                orchestrator = orchestrator.with_cp1_next_block(block, path);
+                            }
+                            Ok(None) => {}
+                            Err(error) if !path.exists() => {
+                                debug!(target: "n42::cli", %error, "no CP1 next block stored");
+                            }
+                            Err(error) => {
+                                warn!(target: "n42::cli", %error, "CP1 next block not used; removing it, peers supply block P+1");
+                                if let Err(error) = std::fs::remove_file(&path) {
+                                    warn!(target: "n42::cli", path = %path.display(), %error, "could not remove the CP1 next block");
+                                }
+                            }
+                        }
                     }
                     // V14-1: a Profile-1 validator serves signed view
                     // reports, and an abstaining start (AM43 below) collects

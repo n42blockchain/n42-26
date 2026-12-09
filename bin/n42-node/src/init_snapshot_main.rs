@@ -160,6 +160,7 @@ const NODE_STATE_FILES: &[&str] = &[
     n42_consensus_service::block_journal::BLOCK_JOURNAL_FILE,
     n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE,
     cp1_anchor::CP1_ANCHOR_FILE,
+    cp1_anchor::CP1_NEXT_BLOCK_FILE,
 ];
 
 /// The QMDB branch checkpoint the node opens (`main.rs`); its base, WAL and
@@ -246,6 +247,28 @@ fn cp1_init(
         anchor.q,
         anchor.q + 2
     );
+    match verified.next_block.as_ref() {
+        Some(raw) => println!(
+            "bundle: {} is block {} {}, its body bound to the header (tx root, rewards root, no verifiers), {} bytes",
+            cp1::NEXT_BLOCK,
+            anchor.next.number(),
+            anchor.next.hash,
+            raw.len()
+        ),
+        None => {
+            if bundle.join(cp1::NEXT_BLOCK).exists() {
+                println!(
+                    "warning: the bundle holds {} but its manifest does not list it; the file is not part of the bundle and is ignored",
+                    cp1::NEXT_BLOCK
+                );
+            }
+            println!(
+                "bundle: no {}; block {} comes from a peer",
+                cp1::NEXT_BLOCK,
+                anchor.next.number()
+            );
+        }
+    }
 
     let Environment {
         provider_factory,
@@ -394,6 +417,20 @@ fn cp1_init(
             .chain(std::iter::once(&anchor.pivot))
             .map(|header| (header.number(), header.raw.as_slice())),
     )?;
+
+    // Block P+1 with its verified body (next-block amendment, rule 4): the
+    // node executes it at start through its authorized catch-up import, so
+    // no peer must still hold P+1. Written before the record.
+    if let Some(raw) = verified.next_block.as_deref() {
+        let path = cp1_anchor::write_next_block(&node_dir, raw)?;
+        println!(
+            "next block: block {} {} with its body ({} bytes) -> {}",
+            anchor.next.number(),
+            anchor.next.hash,
+            raw.len(),
+            path.display()
+        );
+    }
 
     let record = cp1_anchor::Cp1Anchor {
         format: cp1_anchor::CP1_ANCHOR_FORMAT.to_owned(),
