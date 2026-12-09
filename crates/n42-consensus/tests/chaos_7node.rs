@@ -22,6 +22,20 @@ use n42_primitives::consensus::{
 };
 use tokio::sync::mpsc;
 
+/// The import a follower reports once reth accepted the proposal's block: the
+/// block with its parent, the justify QC's block (the extends rule needs the
+/// parent before any Round-1 vote).
+#[allow(dead_code)]
+fn imported_with_parent(proposal: &ConsensusMessage) -> ConsensusEvent {
+    match proposal {
+        ConsensusMessage::Proposal(p) => ConsensusEvent::BlockImportedWithParent {
+            block_hash: p.block_hash,
+            parent_hash: p.justify_qc.block_hash,
+        },
+        other => panic!("not a proposal: {other:?}"),
+    }
+}
+
 fn test_bls_key(index: u32) -> BlsSecretKey {
     let mut bytes = [0u8; 32];
     bytes[28..32].copy_from_slice(&((index + 1) as u32).to_be_bytes());
@@ -126,14 +140,10 @@ impl ChaosHarness {
             }
         }
 
-        let proposal_block_hash = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
         for i in 0..n {
             if i != leader {
                 self.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash))
+                    .process_event(imported_with_parent(&proposal))
                     .expect("non-leader should accept BlockImported");
             }
         }
@@ -327,14 +337,9 @@ impl ChaosHarness {
         route_broadcast(self, leader, &proposal);
 
         // Step 2.5: BlockImported for non-leaders
-        let proposal_block_hash = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
         for i in 0..n {
             if i != leader {
-                let _ = self.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash));
+                let _ = self.engines[i].process_event(imported_with_parent(&proposal));
             }
         }
 
@@ -478,11 +483,6 @@ impl ChaosHarness {
             None => return (false, dup_vote_errors, equivocation_events),
         };
 
-        let proposal_block_hash = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
-
         // Step 2: Route Proposal with drop
         for i in 0..n {
             if i != leader {
@@ -492,8 +492,7 @@ impl ChaosHarness {
                     check_result(result, &mut dup_vote_errors);
 
                     // BlockImported immediately after Proposal
-                    let _ = self.engines[i]
-                        .process_event(ConsensusEvent::BlockImported(proposal_block_hash));
+                    let _ = self.engines[i].process_event(imported_with_parent(&proposal));
                 }
             }
         }
@@ -784,7 +783,7 @@ async fn test_malicious_forged_votes() {
                 .process_event(ConsensusEvent::Message(proposal.clone()))
                 .expect("should accept Proposal");
             harness.engines[i]
-                .process_event(ConsensusEvent::BlockImported(block_hash))
+                .process_event(imported_with_parent(&proposal))
                 .expect("should accept BlockImported");
         }
     }
@@ -1336,16 +1335,11 @@ fn run_round_with_active_set(
         None => return false,
     };
 
-    let proposal_hash = match &proposal {
-        ConsensusMessage::Proposal(p) => p.block_hash,
-        _ => unreachable!(),
-    };
-
     // Deliver proposal to active non-leaders.
     for &i in active {
         if i != leader {
             let _ = harness.engines[i].process_event(ConsensusEvent::Message(proposal.clone()));
-            let _ = harness.engines[i].process_event(ConsensusEvent::BlockImported(proposal_hash));
+            let _ = harness.engines[i].process_event(imported_with_parent(&proposal));
         }
     }
 

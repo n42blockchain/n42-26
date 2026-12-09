@@ -137,10 +137,16 @@ fn epoch_transitions(outputs: &[EngineOutput]) -> usize {
         .count()
 }
 
+/// The proposal, then the import reporting its block with the justify block
+/// as parent (the extends rule needs the parent before any Round-1 vote).
 fn deliver(engine: &mut ConsensusEngine, proposal: &Proposal) -> crate::error::ConsensusResult<()> {
     engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
         proposal.clone(),
-    )))
+    )))?;
+    engine.process_event(ConsensusEvent::BlockImportedWithParent {
+        block_hash: proposal.block_hash,
+        parent_hash: proposal.justify_qc.block_hash,
+    })
 }
 
 /// Fills the output channel to capacity so the next reservation fails.

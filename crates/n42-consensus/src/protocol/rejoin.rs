@@ -164,7 +164,12 @@ impl ConsensusEngine {
             return Ok(None);
         }
         let block_hash = pending.block_hash;
-        if !self.round1_vote_evidence(block_hash) {
+        // The import that reports the block's parent may still come: wait
+        // for it rather than give the view up.
+        if !self.round1_vote_evidence(block_hash)
+            || (pending.justify_block != alloy_primitives::B256::ZERO
+                && self.known_parent(block_hash).is_none())
+        {
             tracing::info!(target: "n42::cl::rejoin", view, %block_hash, "AM42: standing proposal still executing; its import releases the vote");
             return Ok(Some(RejoinEntry::AwaitingProposal));
         }

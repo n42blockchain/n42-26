@@ -22,6 +22,20 @@ use n42_primitives::BlsSecretKey;
 use n42_primitives::consensus::{ConsensusMessage, Proposal, QuorumCertificate, ViewNumber, Vote};
 use tokio::sync::mpsc;
 
+/// The import a follower reports once reth accepted the proposal's block: the
+/// block with its parent, the justify QC's block (the extends rule needs the
+/// parent before any Round-1 vote).
+#[allow(dead_code)]
+fn imported_with_parent(proposal: &ConsensusMessage) -> ConsensusEvent {
+    match proposal {
+        ConsensusMessage::Proposal(p) => ConsensusEvent::BlockImportedWithParent {
+            block_hash: p.block_hash,
+            parent_hash: p.justify_qc.block_hash,
+        },
+        other => panic!("not a proposal: {other:?}"),
+    }
+}
+
 fn test_bls_key(index: u32) -> BlsSecretKey {
     let mut bytes = [0u8; 32];
     bytes[28..32].copy_from_slice(&((index + 1) as u32).to_be_bytes());
@@ -154,14 +168,10 @@ impl TestHarness {
             }
         }
 
-        let proposal_block_hash = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
         for i in 0..n {
             if i != leader {
                 self.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash))
+                    .process_event(imported_with_parent(&proposal))
                     .expect("non-leader should accept BlockImported");
             }
         }
@@ -286,10 +296,6 @@ impl TestHarness {
             .expect("leader should broadcast Proposal");
 
         // Step 2: Route Proposal only to participating non-leaders
-        let proposal_block_hash = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
         for &i in participating {
             if i != leader {
                 self.engines[i]
@@ -302,7 +308,7 @@ impl TestHarness {
         for &i in participating {
             if i != leader {
                 self.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash))
+                    .process_event(imported_with_parent(&proposal))
                     .expect("non-leader should accept BlockImported");
             }
         }
@@ -420,8 +426,7 @@ impl TestHarness {
                     let _ =
                         self.engines[i].process_event(ConsensusEvent::Message(proposal.clone()));
                     // Send BlockImported (triggers deferred vote)
-                    let _ = self.engines[i]
-                        .process_event(ConsensusEvent::BlockImported(proposal_block_hash));
+                    let _ = self.engines[i].process_event(imported_with_parent(&proposal));
                     // Send PrepareQC (updates locked_qc to current round's QC)
                     let _ =
                         self.engines[i].process_event(ConsensusEvent::Message(prepare_qc.clone()));
@@ -616,10 +621,6 @@ mod multi_node_consensus {
             .unwrap();
 
         // Step 2: Non-leaders receive Proposal (vote is deferred until block imported)
-        let proposal_block_hash = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
         for i in 0..4 {
             if i != leader {
                 harness.engines[i]
@@ -633,7 +634,7 @@ mod multi_node_consensus {
         for i in 0..4 {
             if i != leader {
                 harness.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash))
+                    .process_event(imported_with_parent(&proposal))
                     .unwrap();
             }
         }
@@ -1032,17 +1033,13 @@ mod fault_tolerance {
             .unwrap();
 
         // Non-leaders accept proposal and simulate block import to trigger votes
-        let proposal_block_hash_1 = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
         for i in 0..4 {
             if i != leader {
                 harness.engines[i]
                     .process_event(ConsensusEvent::Message(proposal.clone()))
                     .unwrap();
                 harness.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash_1))
+                    .process_event(imported_with_parent(&proposal))
                     .unwrap();
             }
         }
@@ -1089,16 +1086,11 @@ mod fault_tolerance {
             .unwrap();
 
         // Only engine 0 votes legitimately (leader has self-vote = 1, + engine 0 = 2)
-        let proposal2_block_hash = match &proposal2 {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
+        let import2 = imported_with_parent(&proposal2);
         harness2.engines[0]
             .process_event(ConsensusEvent::Message(proposal2))
             .unwrap();
-        harness2.engines[0]
-            .process_event(ConsensusEvent::BlockImported(proposal2_block_hash))
-            .unwrap();
+        harness2.engines[0].process_event(import2).unwrap();
         let outputs = harness2.drain_outputs(0);
         for output in outputs {
             if let EngineOutput::SendToValidator(target, msg) = output {
@@ -1797,17 +1789,13 @@ mod byzantine_signature {
             .expect("leader should broadcast Proposal");
 
         // Step 2: Route proposal to non-leaders and simulate block import
-        let proposal_block_hash_byz = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
         for i in 0..7 {
             if i != leader {
                 harness.engines[i]
                     .process_event(ConsensusEvent::Message(proposal.clone()))
                     .expect("non-leader should accept Proposal");
                 harness.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash_byz))
+                    .process_event(imported_with_parent(&proposal))
                     .expect("non-leader should accept BlockImported");
             }
         }
@@ -1918,17 +1906,13 @@ mod byzantine_signature {
             })
             .unwrap();
 
-        let proposal_block_hash_cv = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
         for i in 0..4 {
             if i != leader {
                 harness.engines[i]
                     .process_event(ConsensusEvent::Message(proposal.clone()))
                     .expect("accept proposal");
                 harness.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash_cv))
+                    .process_event(imported_with_parent(&proposal))
                     .expect("accept BlockImported");
             }
         }
@@ -2493,7 +2477,7 @@ mod twenty_one_node {
         for i in 0..n {
             if i != leader {
                 harness.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(block_hash))
+                    .process_event(imported_with_parent(&proposal))
                     .expect("should accept BlockImported");
             }
         }
@@ -2856,7 +2840,7 @@ mod twenty_one_node {
                     .process_event(ConsensusEvent::Message(proposal.clone()))
                     .expect("should accept Proposal");
                 harness.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(correct_hash))
+                    .process_event(imported_with_parent(&proposal))
                     .expect("should accept BlockImported");
             }
         }
@@ -3011,8 +2995,10 @@ mod twenty_one_node {
         }
     }
 
-    /// Verify optimistic voting: non-leader emits vote immediately after Proposal validation,
-    /// without waiting for BlockImported. This eliminates the ~300-500ms vote delay.
+    /// The Round-1 vote waits for the block's import, on every profile: a
+    /// proposal alone gives no vote (the extends rule needs the block's
+    /// parent; the native optimistic vote is gone, n42-52 ruling
+    /// 2026-12-09). The import releases exactly one vote.
     #[test]
     fn test_21v_deferred_voting_behavior() {
         let mut harness = TestHarness::new(21);
@@ -3038,38 +3024,40 @@ mod twenty_one_node {
 
         // Route Proposal to validator 0 (non-leader)
         harness.engines[0]
-            .process_event(ConsensusEvent::Message(proposal))
+            .process_event(ConsensusEvent::Message(proposal.clone()))
             .expect("should accept Proposal");
 
-        // With Optimistic Voting, vote is emitted immediately after Proposal validation.
-        let outputs = harness.drain_outputs(0);
-        let has_vote = outputs.iter().any(|o| {
-            matches!(
-                o,
-                EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
-            )
-        });
-        assert!(
-            has_vote,
-            "non-leader should emit vote immediately after Proposal (optimistic voting)"
+        let votes = |outputs: &[EngineOutput]| {
+            outputs
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
+                    )
+                })
+                .count()
+        };
+        assert_eq!(
+            votes(&harness.drain_outputs(0)),
+            0,
+            "no Round-1 vote on the proposal alone"
         );
 
-        // BlockImported after the fact should NOT produce a duplicate vote.
         harness.engines[0]
-            .process_event(ConsensusEvent::BlockImported(block_hash))
-            .expect("should accept BlockImported");
-
-        let outputs = harness.drain_outputs(0);
-        let has_duplicate_vote = outputs.iter().any(|o| {
-            matches!(
-                o,
-                EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
-            )
-        });
-        assert!(
-            !has_duplicate_vote,
-            "non-leader should NOT emit a second vote after BlockImported (already voted)"
+            .process_event(imported_with_parent(&proposal))
+            .expect("should accept the import");
+        assert_eq!(
+            votes(&harness.drain_outputs(0)),
+            1,
+            "the import releases the vote"
         );
+
+        // A repeated import produces no second vote.
+        harness.engines[0]
+            .process_event(imported_with_parent(&proposal))
+            .expect("should accept the import");
+        assert_eq!(votes(&harness.drain_outputs(0)), 0, "no duplicate vote");
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -3208,14 +3196,9 @@ mod twenty_one_node {
                 }
             }
 
-            let proposal_block_hash = match &proposal {
-                ConsensusMessage::Proposal(p) => p.block_hash,
-                _ => unreachable!(),
-            };
             for i in 0..n {
                 if i != leader {
-                    let _ = self.engines[i]
-                        .process_event(ConsensusEvent::BlockImported(proposal_block_hash));
+                    let _ = self.engines[i].process_event(imported_with_parent(&proposal));
                 }
             }
 

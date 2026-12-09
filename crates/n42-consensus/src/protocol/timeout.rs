@@ -296,12 +296,9 @@ impl ConsensusEngine {
     /// AM42 announce, which differ only in the timer and the back-off count.
     pub(super) fn give_up_view(&mut self, view: ViewNumber) -> ConsensusResult<()> {
         // Clear pending block data: similar to Tendermint's "prevote nil".
+        // Import evidence is kept (see `advance_to_view_reserved`): it states facts
+        // about blocks, not about this view.
         self.pending_proposal = None;
-        if !self.signing_profile.is_gov5() {
-            self.imported_blocks.clear();
-            self.imported_block_fifo.clear();
-            self.imported_parents.clear();
-        }
 
         // Preserve any timeouts already collected from validators who timed out before us.
         // Unconditional replacement would discard those votes, potentially preventing

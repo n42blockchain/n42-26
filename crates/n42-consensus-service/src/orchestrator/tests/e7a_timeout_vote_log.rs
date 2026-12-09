@@ -157,6 +157,12 @@ fn e7a_restart_after_timeout_still_refuses_to_vote_in_that_view() {
             proposal(1, block_hash, 1),
         )))
         .unwrap();
+    unguarded
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash,
+            parent_hash: B256::ZERO,
+        })
+        .unwrap();
     let outputs: Vec<_> = std::iter::from_fn(|| output_rx.try_recv().ok()).collect();
     assert!(outputs.iter().any(is_vote));
 }

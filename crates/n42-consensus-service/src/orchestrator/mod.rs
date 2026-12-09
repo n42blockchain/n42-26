@@ -14778,6 +14778,9 @@ mod tests {
     /// E7a: the journalled timeout view survives a restart.
     mod e7a_timeout_vote_log;
 
+    /// The native Round-1 vote waits for the eager import's parent.
+    mod native_vote_extends_justify;
+
     use super::rejoin::AM42_MIN_CATCHUP_EPISODE;
 
     /// AM42: catch-up exit, start entry, leader behind.

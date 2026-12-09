@@ -134,13 +134,21 @@ impl Fleet {
                 return;
             }
             for (to, message) in queue {
+                // The import reports the block with its parent, the justify
+                // block: the extends rule needs it before any Round-1 vote.
                 let imported = match &message {
-                    ConsensusMessage::Proposal(proposal) => Some(proposal.block_hash),
+                    ConsensusMessage::Proposal(proposal) => {
+                        Some((proposal.block_hash, proposal.justify_qc.block_hash))
+                    }
                     _ => None,
                 };
                 let _ = self.engines[to].process_event(ConsensusEvent::Message(message));
-                if let Some(hash) = imported {
-                    let _ = self.engines[to].process_event(ConsensusEvent::BlockImported(hash));
+                if let Some((block_hash, parent_hash)) = imported {
+                    let _ =
+                        self.engines[to].process_event(ConsensusEvent::BlockImportedWithParent {
+                            block_hash,
+                            parent_hash,
+                        });
                 }
             }
         }
