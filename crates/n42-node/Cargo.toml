@@ -102,6 +102,7 @@ metrics-util = { version = "0.20", default-features = false, features = ["debugg
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
+reth-stages-types.workspace = true
 bitvec.workspace = true
 libp2p.workspace = true
 evm2.workspace = true

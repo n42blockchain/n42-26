@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::cp1::fixture::{Fixture, genesis_text};
-use reth_provider::HeaderProvider;
+use reth_provider::{HeaderProvider, PruneCheckpointReader};
 use reth_storage_api::ChainStateBlockReader;
 
 struct Run {
@@ -152,6 +152,15 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
             .unwrap();
         let provider = provider_factory.database_provider_ro().unwrap();
         assert_eq!(provider.last_block_number().unwrap(), 3);
+        // No state history below P (devlog-262): reads at P and above take
+        // an unchanged key from the state tables.
+        for segment in n42_node::cp1_history::CP1_HISTORY_SEGMENTS {
+            assert_eq!(
+                provider.get_prune_checkpoint(segment).unwrap(),
+                Some(reth_prune_types::PruneCheckpoint::pruned_through(3)),
+                "{segment}"
+            );
+        }
         for number in 0..=3u64 {
             assert_eq!(
                 provider.block_hash(number).unwrap(),
@@ -633,4 +642,103 @@ fn a_cp1_restart_finds_the_pivot_fields_after_pruning() {
         Some(pivot_fields(fixture))
     );
     reset_executed_fields_registry_for_tests();
+}
+
+/// A datadir the native snapshot init (`gov5_init`) wrote before it recorded
+/// the history boundary: reth's dummy chain below the head N, N, and blocks
+/// the node appended after it. The start backfill finds N and writes the
+/// boundary once.
+#[test]
+fn a_native_snapshot_datadir_gets_its_history_boundary_at_start() {
+    use n42_node::cp1_history::{backfill_history_boundary, native_snapshot_head};
+    let run = Run::new(3, 1);
+    let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+    let Environment {
+        provider_factory, ..
+    } = run
+        .args(&[])
+        .env
+        .init::<N42Node>(AccessRights::RW, runner.runtime())
+        .unwrap();
+    let insert = |header: alloy_consensus::Header| {
+        let provider_rw = provider_factory.database_provider_rw().unwrap();
+        let number = header.number;
+        let block = reth_primitives_traits::SealedBlock::<n42_tx_types::Block>::from_sealed_parts(
+            SealedHeader::seal_slow(header),
+            Default::default(),
+        )
+        .try_recover()
+        .unwrap();
+        provider_rw.insert_block(&block).unwrap();
+        provider_rw
+            .static_file_provider()
+            .latest_writer(StaticFileSegment::Receipts)
+            .unwrap()
+            .increment_block(number)
+            .unwrap();
+        provider_factory.static_file_provider().commit().unwrap();
+        provider_rw.commit().unwrap();
+        block.hash()
+    };
+    {
+        // Only block zero: nothing to detect.
+        let provider = provider_factory.database_provider_ro().unwrap();
+        assert_eq!(native_snapshot_head(&provider).unwrap(), None);
+    }
+    let head = alloy_consensus::Header {
+        number: 6,
+        parent_hash: B256::repeat_byte(9),
+        ..Default::default()
+    };
+    let head_hash = head.hash_slow();
+    {
+        let provider_rw = provider_factory.database_provider_rw().unwrap();
+        setup_without_evm(&provider_rw, SealedHeader::seal_slow(head), |n| {
+            alloy_consensus::Header {
+                number: n,
+                ..Default::default()
+            }
+        })
+        .unwrap();
+        provider_factory.static_file_provider().commit().unwrap();
+        provider_rw.commit().unwrap();
+    }
+    for number in 7..=9 {
+        let parent_hash = provider_factory
+            .database_provider_ro()
+            .unwrap()
+            .block_hash(number - 1)
+            .unwrap()
+            .unwrap();
+        insert(alloy_consensus::Header {
+            number,
+            parent_hash,
+            ..Default::default()
+        });
+    }
+
+    let provider_rw = provider_factory.database_provider_rw().unwrap();
+    assert_eq!(provider_rw.block_hash(5).unwrap(), Some(B256::ZERO));
+    assert_eq!(provider_rw.block_hash(6).unwrap(), Some(head_hash));
+    assert_eq!(native_snapshot_head(&provider_rw).unwrap(), Some(6));
+    // A Profile-1 chain without a CP1 record is left alone.
+    assert_eq!(
+        backfill_history_boundary(&provider_rw, None, false).unwrap(),
+        None
+    );
+    assert_eq!(
+        backfill_history_boundary(&provider_rw, None, true).unwrap(),
+        Some(6)
+    );
+    assert_eq!(
+        backfill_history_boundary(&provider_rw, None, true).unwrap(),
+        None
+    );
+    for segment in n42_node::cp1_history::CP1_HISTORY_SEGMENTS {
+        assert_eq!(
+            provider_rw.get_prune_checkpoint(segment).unwrap(),
+            Some(reth_prune_types::PruneCheckpoint::pruned_through(6)),
+            "{segment}"
+        );
+    }
 }
