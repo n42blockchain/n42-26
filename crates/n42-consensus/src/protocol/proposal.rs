@@ -475,12 +475,24 @@ impl ConsensusEngine {
             tracing::debug!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash,
                 justify_view = proposal.justify_qc.view,
                 "repeated proposal: keeping the first justify for the pending vote");
+            // The CommitVote's ancestry check accepts any copy's justify
+            // block (it only refuses a block known not to link).
+            if let Some(pending) = self.pending_proposal.as_mut() {
+                let justify_block = proposal.justify_qc.block_hash;
+                if justify_block != pending.justify_block
+                    && !pending.other_justify_blocks.contains(&justify_block)
+                    && pending.other_justify_blocks.len() < MAX_OTHER_JUSTIFY_BLOCKS
+                {
+                    pending.other_justify_blocks.push(justify_block);
+                }
+            }
         } else {
             self.pending_proposal = Some(super::state_machine::PendingProposal {
                 view,
                 block_hash: proposal.block_hash,
                 justify_block: proposal.justify_qc.block_hash,
                 justify_view: proposal.justify_qc.view,
+                other_justify_blocks: Vec::new(),
             });
         }
         let checked = self.checked_parents.get(&proposal.block_hash).is_some();
@@ -539,25 +551,16 @@ impl ConsensusEngine {
             return Ok(());
         }
 
-        // Defence in depth (n42-52 ruling 2026-12-09): the CommitVote goes
-        // only to a block this node can link: one its Round-1 checks accepted
-        // in this view, or one whose known parent is the justify block of the
-        // proposal held here. With that proposal, a block whose parent is not
-        // known yet is held until an import reports it, and a block that does
-        // not link is refused. With no proposal held (TC entry, catch-up,
-        // restart) nothing is judged: no honest R2 is held back.
-        match self.commit_vote_ancestry(view, pqc.block_hash) {
-            CommitAncestry::Linked => {}
-            CommitAncestry::ParentUnknown => {
-                tracing::info!(target: "n42::cl::proposal", view, block_hash = %pqc.block_hash, "holding the commit vote until the block's parent is known");
-                self.held_prepare_qc = Some(pqc);
-                return Ok(());
-            }
-            CommitAncestry::NotLinked(parent) => {
-                tracing::warn!(target: "n42::cl::proposal", view, block_hash = %pqc.block_hash, %parent,
-                    "commit vote REFUSED: the certified block does not extend a block this node can link");
-                return Ok(());
-            }
+        // Defence in depth (n42-52 ruling 2026-12-09): no CommitVote for a
+        // block this node knows does not extend the proposal it holds: its
+        // known parent is none of the justify blocks the proposal's copies
+        // carried here. Everything else is not judged (no proposal held: TC
+        // entry, catch-up, restart; or the parent not known: an import that
+        // has not completed or never will), so no honest R2 is held back.
+        if let CommitAncestry::NotLinked(parent) = self.commit_vote_ancestry(view, pqc.block_hash) {
+            tracing::warn!(target: "n42::cl::proposal", view, block_hash = %pqc.block_hash, %parent,
+                "commit vote REFUSED: the certified block does not extend the proposal held here");
+            return Ok(());
         }
 
         // Profile 1 (A13, AM19): the commit vote attests this node's own
@@ -616,8 +619,8 @@ impl ConsensusEngine {
         ))
     }
 
-    /// Whether a CommitVote on `block_hash` in `view` links to a block this
-    /// node accepts (see `process_prepare_qc`).
+    /// Whether a CommitVote on `block_hash` in `view` is known not to
+    /// extend the proposal held here (see `process_prepare_qc`).
     pub(super) fn commit_vote_ancestry(
         &self,
         view: ViewNumber,
@@ -631,11 +634,8 @@ impl ConsensusEngine {
         {
             return CommitAncestry::Linked;
         }
-        // The proposal this node holds for the block names the justify
-        // block the parent must be. Without one (restart, catch-up, a
-        // proposal never seen, a TC entry) this node cannot judge the
-        // ancestry and does not refuse: an honest R2 is never held back by
-        // a missing proposal.
+        // Without the proposal for the block (restart, catch-up, a proposal
+        // never seen, a TC entry) this node cannot judge the ancestry.
         let Some(pending) = self
             .pending_proposal
             .as_ref()
@@ -647,21 +647,27 @@ impl ConsensusEngine {
         if pending.justify_block == B256::ZERO {
             return CommitAncestry::Linked;
         }
-        let Some(parent) = self
-            .imported_parents
-            .get(&block_hash)
-            .or_else(|| self.checked_parents.get(&block_hash))
-            .copied()
-            .filter(|parent| *parent != B256::ZERO)
-        else {
-            return CommitAncestry::ParentUnknown;
+        // A parent not known here (the import has not completed, or never
+        // will: Syncing, an EL error, a restart) is not judged.
+        let Some(parent) = self.known_parent(block_hash) else {
+            return CommitAncestry::Linked;
         };
-        let linked = parent == pending.justify_block;
-        if linked {
+        // The proposer's signature does not cover the justify: a relayed
+        // copy may carry another one. A parent any copy's justify names
+        // links.
+        if parent == pending.justify_block || pending.other_justify_blocks.contains(&parent) {
             CommitAncestry::Linked
         } else {
             CommitAncestry::NotLinked(parent)
         }
+    }
+
+    /// The block's parent as an import or the deferred check reported it.
+    pub(super) fn known_parent(&self, block_hash: B256) -> Option<B256> {
+        self.imported_parents
+            .get(&block_hash)
+            .or_else(|| self.checked_parents.get(&block_hash))
+            .copied()
     }
 
     /// Sends a Round 1 vote for the given view and block hash.
@@ -934,12 +940,7 @@ impl ConsensusEngine {
         if pending.justify_block == B256::ZERO {
             return true;
         }
-        let Some(parent) = self
-            .imported_parents
-            .get(&block_hash)
-            .or_else(|| self.checked_parents.get(&block_hash))
-            .copied()
-        else {
+        let Some(parent) = self.known_parent(block_hash) else {
             // The block's parent has to be the justify block, so a parent
             // not known here abstains, on every profile (AM19 for Profile 1;
             // n42-52 ruling 2026-12-09 for the others). The vote is released
@@ -995,13 +996,15 @@ impl ConsensusEngine {
     }
 }
 
+/// Justify blocks kept from relayed copies of one proposal (bounded: each
+/// copy needs a verified QC, but a peer can relay many).
+const MAX_OTHER_JUSTIFY_BLOCKS: usize = 4;
+
 /// The verdict of [`ConsensusEngine::commit_vote_ancestry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CommitAncestry {
-    /// The block links: the CommitVote may go out.
+    /// The block links, or this node cannot judge: the CommitVote may go out.
     Linked,
-    /// The block's parent is not known here yet: hold the CommitVote.
-    ParentUnknown,
     /// The block's known parent does not link: no CommitVote.
     NotLinked(B256),
 }

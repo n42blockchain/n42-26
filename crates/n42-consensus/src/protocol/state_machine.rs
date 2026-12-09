@@ -340,6 +340,10 @@ pub(super) struct PendingProposal {
     /// The view of the proposal's `justify_qc` (AM38 item 6: the header view
     /// has to be above it).
     pub(super) justify_view: ViewNumber,
+    /// The justify blocks of relayed copies of the same signed proposal
+    /// that carried another verified justify (the Round-1 vote stays bound
+    /// to the first, N6; the CommitVote's ancestry check accepts any).
+    pub(super) other_justify_blocks: Vec<B256>,
 }
 
 /// The HotStuff-2 consensus engine.
@@ -6297,6 +6301,7 @@ mod tests {
             block_hash: awaited,
             justify_block: B256::ZERO,
             justify_view: 0,
+            other_justify_blocks: Vec::new(),
         });
 
         for index in 0..128u64 {
@@ -12183,11 +12188,12 @@ mod tests {
         assert_eq!(vej_outputs(&mut rx), (0, 0), "no R1, no R2");
     }
 
-    /// R2 ancestry: a PrepareQC that arrives before the block's parent is
-    /// known is held; the import that reports the justify block as parent
-    /// releases the Round-1 vote and then the CommitVote.
+    /// R2 ancestry: a PrepareQC whose block's parent is not known here (the
+    /// import is late, Syncing, or never completes) is not judged: the
+    /// CommitVote leaves, and the late import then releases no Round-1 vote
+    /// below the CommitVote.
     #[test]
-    fn vej_commit_vote_held_until_the_parent_is_known() {
+    fn vej_commit_vote_with_the_parent_unknown_is_not_held() {
         let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
         let (justify, block) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB6));
         engine
@@ -12204,17 +12210,75 @@ mod tests {
                 },
             )))
             .unwrap();
+        assert_eq!(vej_outputs(&mut rx), (0, 1), "R2 leaves; no R1");
+        vej_import(&mut engine, block, justify);
+        assert_eq!(vej_outputs(&mut rx), (0, 0), "no R1 below the R2");
+    }
+
+    /// R2 ancestry with relayed copies: the proposer's signature does not
+    /// cover the justify, so a copy may carry another verified one. The
+    /// Round-1 vote stays bound to the first justify (N6); the CommitVote
+    /// links through any copy's justify block.
+    #[test]
+    fn vej_commit_vote_links_through_a_relayed_copys_justify() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let (first, second, block) = (
+            B256::repeat_byte(0xA1),
+            B256::repeat_byte(0xA2),
+            B256::repeat_byte(0xB9),
+        );
+        for justify in [first, second] {
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                    vej_native_proposal(&sks, &vs, block, justify),
+                )))
+                .unwrap();
+        }
+        vej_import(&mut engine, block, second);
         assert_eq!(
             vej_outputs(&mut rx),
             (0, 0),
-            "held while the parent is unknown"
+            "R1 bound to the first justify"
         );
-        vej_import(&mut engine, block, justify);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                n42_primitives::consensus::PrepareQC {
+                    view: 2,
+                    block_hash: block,
+                    qc: build_test_prepare_qc(2, block, &sks, &vs, &[1, 2, 3]),
+                },
+            )))
+            .unwrap();
         assert_eq!(
             vej_outputs(&mut rx),
-            (1, 1),
-            "the import releases R1 and R2"
+            (0, 1),
+            "R2 links through the second copy"
         );
+    }
+
+    /// AM42 rejoin on a standing proposal whose block data is here but whose
+    /// parent is not known yet: the node waits for the import instead of
+    /// giving the view up, and the import then votes.
+    #[test]
+    fn vej_rejoin_waits_for_the_parent_instead_of_timing_out() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let (justify, block) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xBA));
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                vej_native_proposal(&sks, &vs, block, justify),
+            )))
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::BlockImported(block))
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            engine.enter_live(false).unwrap(),
+            crate::RejoinEntry::AwaitingProposal
+        );
+        assert_eq!(engine.last_timeout_view(), 0, "no Timeout signed");
+        vej_import(&mut engine, block, justify);
+        assert_eq!(vej_outputs(&mut rx).0, 1);
     }
 
     /// Parentless evidence (the native cached-data path, and the

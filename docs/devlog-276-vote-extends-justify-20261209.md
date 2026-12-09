@@ -88,3 +88,59 @@ comment described, the price of the rule.
 
 Done: engine, orchestrator, tests, docs. Next: independent review, local CI,
 n42-52 approval.
+
+## Review round 1 (independent review of 50b16653)
+
+Findings and what changed:
+
+1. **R2 hold could last the whole view** (medium). A follower eager import that
+   returns Syncing/Accepted or an EL error is never resubmitted, so the
+   parent never arrives; design item 4's "parent unknown: hold" then held an
+   R2 a quorum had certified, and a restart before the data was journalled
+   did the same. Changed: a parent not known here is **not judged**; the
+   CommitVote leaves. The R1 side of that gap stays (abstaining is safe; a
+   lost R1 costs this node's vote, not the view, unless more than f hit it).
+   Considered and not done here: re-driving the follower eager import once
+   its parent turns Valid (a separate liveness change in the import path).
+2. **N6 first-justify binding also refused R2** (medium-low). The proposer's
+   signature does not cover the justify; a relayed copy with another verified
+   justify could bind the pending proposal and turn an honest R2 into a
+   refusal. Changed: `PendingProposal::other_justify_blocks` keeps the justify
+   blocks of later copies (at most 4); the R2 check links through any of
+   them. R1 stays bound to the first justify (N6, unchanged; abstaining is
+   safe).
+3. **Forged envelopes could crowd real evidence out** (low-medium). The
+   native cached-data `BlockImported(hash)` came from an unauthenticated
+   envelope field and, with evidence now kept across views, shared the
+   64-entry FIFO with real imports. Changed: native no longer sends it
+   (`handle_block_data`, `ExecuteBlock` with data). It had become redundant:
+   `BlockImportedWithParent` records the evidence itself. Only
+   `N42_COLOCATED_VOTE=1` still sends it, and it releases nothing.
+4. **Rejoin gave up a view it could still vote in** (low). Changed:
+   `try_vote_standing_proposal` answers `AwaitingProposal` while the
+   standing proposal's parent is not known (non-genesis justify).
+5. **Test gaps**. Added `native_vote_extends_justify` (orchestrator, native:
+   `handle_eager_import_done` with the justify parent votes, another parent
+   does not), `vej_commit_vote_with_the_parent_unknown_is_not_held`
+   (replaces the held test), `vej_commit_vote_links_through_a_relayed_copys_justify`,
+   `vej_rejoin_waits_for_the_parent_instead_of_timing_out`.
+
+R2 check now: R1 cast in the view, or no proposal held, or a genesis
+justify, or the parent not known → sign; the parent known and none of the
+copies' justify blocks → refuse.
+
+Mutations (each alone; all caught):
+- M1 unknown parent passes R1: parentless, rejoin;
+- M2 parent != justify passes: audit (a), (b), P1 control, two H2 tests, R2 refusal;
+- M3 R2 signs a non-linking block: `vej_commit_vote_refused_when_the_parent_is_not_the_justify_block`;
+- M4 R2 refused when the parent is unknown: `vej_commit_vote_with_the_parent_unknown_is_not_held`;
+- M5 R2 refused without a proposal: 6 tests incl. `vej_commit_vote_without_a_proposal_is_not_refused`;
+- M6 native clears evidence on a view change: audit (a);
+- M7 native optimistic vote restored: 7 tests;
+- M8 relayed copies' justify ignored: `vej_commit_vote_links_through_a_relayed_copys_justify`;
+- M9 rejoin gives the view up: `vej_rejoin_waits_for_the_parent_instead_of_timing_out`;
+- M10 orchestrator reports the parent only on H2: `native_vote_waits_for_the_eager_import_and_its_parent`.
+Not covered by a test: the dropped native parentless send (a forged-envelope
+flood); its removal is checked by review.
+
+Status: review fixes done; local CI and n42-52 approval pending.

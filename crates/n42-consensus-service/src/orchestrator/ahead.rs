@@ -151,7 +151,10 @@ impl AheadState {
     }
 
     /// Ends the record of the output build of `context`.
-    pub(super) fn take_output_build(&mut self, context: PayloadBuildContext) -> Option<OutputBuild> {
+    pub(super) fn take_output_build(
+        &mut self,
+        context: PayloadBuildContext,
+    ) -> Option<OutputBuild> {
         let at = self
             .output_builds
             .iter()
@@ -293,16 +296,28 @@ mod tests {
         // Block 11 of view 6 on block 10, block 12 of view 7 on block 11.
         ahead.start_building(context(6, 10));
         ahead.start_building(context(7, 11));
-        assert_eq!(ahead.building_on(B256::repeat_byte(10)), Some(context(6, 10)));
-        assert_eq!(ahead.building_on(B256::repeat_byte(11)), Some(context(7, 11)));
+        assert_eq!(
+            ahead.building_on(B256::repeat_byte(10)),
+            Some(context(6, 10))
+        );
+        assert_eq!(
+            ahead.building_on(B256::repeat_byte(11)),
+            Some(context(7, 11))
+        );
         ahead.end_building(context(6, 10));
         assert_eq!(ahead.building_on(B256::repeat_byte(10)), None);
-        assert_eq!(ahead.building_on(B256::repeat_byte(11)), Some(context(7, 11)));
+        assert_eq!(
+            ahead.building_on(B256::repeat_byte(11)),
+            Some(context(7, 11))
+        );
 
         ahead.start_emitting(context(6, 10));
         ahead.start_emitting(context(7, 11));
         ahead.end_emitting(context(7, 11));
-        assert!(ahead.is_emitting(context(6, 10)), "a later view's end keeps an earlier view's guard");
+        assert!(
+            ahead.is_emitting(context(6, 10)),
+            "a later view's end keeps an earlier view's guard"
+        );
         assert!(!ahead.is_emitting(context(7, 11)));
 
         ahead.hold_payload(payload(6, 10, 11));
@@ -314,8 +329,14 @@ mod tests {
         ahead.start_output_build(context(7, 11));
         ahead.start_output_build(context(8, 12));
         assert!(ahead.output_build(context(7, 11)).is_some());
-        assert_eq!(ahead.take_output_build(context(8, 12)).map(|b| b.context), Some(context(8, 12)));
-        assert!(ahead.output_build(context(7, 11)).is_some(), "another build's end keeps the record");
+        assert_eq!(
+            ahead.take_output_build(context(8, 12)).map(|b| b.context),
+            Some(context(8, 12))
+        );
+        assert!(
+            ahead.output_build(context(7, 11)).is_some(),
+            "another build's end keeps the record"
+        );
 
         ahead.clear();
         assert!(ahead.ready.is_empty() && ahead.building.is_empty() && ahead.emitting.is_empty());
@@ -330,7 +351,11 @@ mod tests {
         let release = ahead.take_release(6, Some(context(6, 10)));
         assert_eq!(release.released, Some(payload(6, 10, 11)));
         assert!(release.discarded.is_empty());
-        assert_eq!(ahead.ready, vec![payload(7, 11, 12)], "the next view's payload waits for its view");
+        assert_eq!(
+            ahead.ready,
+            vec![payload(7, 11, 12)],
+            "the next view's payload waits for its view"
+        );
 
         // View 7 starts under a LockedQC that does not name block 11.
         let release = ahead.take_release(7, Some(context(7, 99)));
@@ -352,8 +377,12 @@ mod tests {
         // Block 11 (view 6) on 10, block 12 (view 7) on 11, an unrelated 21 on 20.
         ahead.hold_payload(payload(7, 11, 12));
         ahead.hold_payload(payload(8, 20, 21));
-        ahead.sealed.push(report(ReadyKind::OwnBlockSealed, 7, 11, 12));
-        ahead.validated.push(report(ReadyKind::OwnBlockValidated, 6, 10, 11));
+        ahead
+            .sealed
+            .push(report(ReadyKind::OwnBlockSealed, 7, 11, 12));
+        ahead
+            .validated
+            .push(report(ReadyKind::OwnBlockValidated, 6, 10, 11));
         ahead.start_output_build(context(8, 12));
         ahead.start_output_build(context(7, 11));
         let removed = ahead.drop_block(B256::repeat_byte(11));
@@ -366,9 +395,15 @@ mod tests {
     #[test]
     fn held_reports_are_taken_once_within_reach() {
         let mut ahead = AheadState::default();
-        ahead.validated.push(report(ReadyKind::OwnBlockValidated, 7, 11, 12));
-        ahead.sealed.push(report(ReadyKind::OwnBlockSealed, 7, 11, 12));
-        ahead.sealed.push(report(ReadyKind::OwnBlockSealed, 5, 9, 10));
+        ahead
+            .validated
+            .push(report(ReadyKind::OwnBlockValidated, 7, 11, 12));
+        ahead
+            .sealed
+            .push(report(ReadyKind::OwnBlockSealed, 7, 11, 12));
+        ahead
+            .sealed
+            .push(report(ReadyKind::OwnBlockSealed, 5, 9, 10));
         // One block ahead: only the view that starts.
         assert!(ahead.take_reachable(6, 1).is_empty());
         assert_eq!(ahead.sealed.len(), 1, "the past view's report is dropped");
@@ -430,7 +465,10 @@ mod tests {
         assert!(ahead.child_covered(child), "on its way to its proposal");
         ahead.end_emitting(child);
         ahead.start_building(child);
-        assert!(ahead.child_covered(child), "built through a forkchoice update");
+        assert!(
+            ahead.child_covered(child),
+            "built through a forkchoice update"
+        );
         assert!(!ahead.child_covered(context(7, 12)));
     }
 }

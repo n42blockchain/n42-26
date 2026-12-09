@@ -177,7 +177,10 @@ pub fn encode_frame_ref_payload(binary_v1: &[u8], store: &FrameStore) -> Option<
 }
 
 /// Rebuilds the binary-v1 payload a frame-referenced payload stands for.
-pub fn expand_frame_ref_payload(payload: &[u8], store: &FrameStore) -> Result<Vec<u8>, FrameRefError> {
+pub fn expand_frame_ref_payload(
+    payload: &[u8],
+    store: &FrameStore,
+) -> Result<Vec<u8>, FrameRefError> {
     if !is_frame_ref_payload(payload) {
         return Err(FrameRefError::Malformed("wrong magic"));
     }
@@ -255,7 +258,9 @@ pub fn expand_frame_ref_payload(payload: &[u8], store: &FrameStore) -> Result<Ve
     // Runs may name the same stored transactions again and again, so a
     // small payload can stand for an arbitrarily large one. Hold the result
     // to the bound a compressed payload expands under.
-    if header.len() + referenced_bytes + reader.0.len() > super::MAX_DECOMPRESSED_BLOCK_COMPONENT_SIZE {
+    if header.len() + referenced_bytes + reader.0.len()
+        > super::MAX_DECOMPRESSED_BLOCK_COMPONENT_SIZE
+    {
         return Err(FrameRefError::Malformed("expanded payload too large"));
     }
 
@@ -330,24 +335,38 @@ mod tests {
         // transaction, frame B out of order, then frame A's first entry.
         let mut body = txs_a[2..].to_vec();
         body.push(loose.clone());
-        body.extend([txs_b[1].clone(), txs_b[0].clone(), txs_b[2].clone(), txs_b[3].clone()]);
+        body.extend([
+            txs_b[1].clone(),
+            txs_b[0].clone(),
+            txs_b[2].clone(),
+            txs_b[3].clone(),
+        ]);
         body.push(txs_a[0].clone());
         let full = binary_v1(br#"{"header":1}"#, &body);
 
         let encoded = encode_frame_ref_payload(&full, &leader).unwrap();
-        assert_eq!((encoded.frames, encoded.loose, encoded.referenced), (2, 1, 8));
+        assert_eq!(
+            (encoded.frames, encoded.loose, encoded.referenced),
+            (2, 1, 8)
+        );
         // A[2..5], loose, B[1], B[0], B[2..4], A[0]
         assert_eq!(encoded.runs, 6);
         assert!(is_frame_ref_payload(&encoded.bytes));
         assert!(encoded.bytes.len() < full.len() + 100);
-        assert_eq!(expand_frame_ref_payload(&encoded.bytes, &follower).unwrap(), full);
+        assert_eq!(
+            expand_frame_ref_payload(&encoded.bytes, &follower).unwrap(),
+            full
+        );
 
         // A follower without one frame reports it and builds nothing.
         let partial = FrameStore::new(8);
         partial.insert(root_a, txs_a, hashes_a);
         assert_eq!(
             expand_frame_ref_payload(&encoded.bytes, &partial),
-            Err(FrameRefError::Missing { missing: 1, frames: 2 })
+            Err(FrameRefError::Missing {
+                missing: 1,
+                frames: 2
+            })
         );
     }
 
@@ -357,7 +376,11 @@ mod tests {
         let store = FrameStore::new(8);
         let transaction = Bytes::from(vec![0x50; 1024 * 1024]);
         let root = B256::repeat_byte(9);
-        store.insert(root, vec![transaction.clone()], vec![alloy_primitives::keccak256(&transaction)]);
+        store.insert(
+            root,
+            vec![transaction.clone()],
+            vec![alloy_primitives::keccak256(&transaction)],
+        );
         let payload = |repeats: u32| {
             let mut bytes = EXECUTION_PAYLOAD_FRAME_REF_MAGIC.to_vec();
             bytes.extend_from_slice(&2u32.to_le_bytes());
@@ -378,7 +401,10 @@ mod tests {
             Err(FrameRefError::Malformed("expanded payload too large"))
         );
         // Under the bound the same shape still expands.
-        assert_eq!(expand_frame_ref_payload(&payload(2), &store).unwrap().len(), 16 + 2 + 2 * (4 + 1024 * 1024));
+        assert_eq!(
+            expand_frame_ref_payload(&payload(2), &store).unwrap().len(),
+            16 + 2 + 2 * (4 + 1024 * 1024)
+        );
 
         // A run count the payload cannot hold is refused before reserving.
         let mut short = payload(600);

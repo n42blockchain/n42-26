@@ -65,7 +65,12 @@ impl V1 {
             .unwrap()
             .iter()
             .filter(|refusal| refusal["check"] == check)
-            .map(|refusal| (refusal["name"].as_str().unwrap().to_owned(), raw(&refusal["rlp"])))
+            .map(|refusal| {
+                (
+                    refusal["name"].as_str().unwrap().to_owned(),
+                    raw(&refusal["rlp"]),
+                )
+            })
             .collect()
     }
 }
@@ -104,25 +109,38 @@ fn block_data(header: &[u8], view: u64) -> (B256, BlockDataBroadcast) {
 /// whose rewards are `devBlockReward` to `coinbase` and to the faucet (A8).
 fn gov5_wire_block(header: &[u8], coinbase: alloy_primitives::Address) -> Vec<u8> {
     use alloy_rlp::Encodable;
-    let faucet: alloy_primitives::Address =
-        "0x42e9819036f61bF665D5f727E8C03121f12f586e".parse().unwrap();
+    let faucet: alloy_primitives::Address = "0x42e9819036f61bF665D5f727E8C03121f12f586e"
+        .parse()
+        .unwrap();
     let reward = U256::from(1_000_000_000_000_000_000_u64);
     let mut rewards_payload = Vec::new();
     for address in [coinbase, faucet] {
         let mut item = Vec::new();
         address.encode(&mut item);
         reward.encode(&mut item);
-        alloy_rlp::Header { list: true, payload_length: item.len() }.encode(&mut rewards_payload);
+        alloy_rlp::Header {
+            list: true,
+            payload_length: item.len(),
+        }
+        .encode(&mut rewards_payload);
         rewards_payload.extend_from_slice(&item);
     }
     let mut rewards = Vec::new();
-    alloy_rlp::Header { list: true, payload_length: rewards_payload.len() }.encode(&mut rewards);
+    alloy_rlp::Header {
+        list: true,
+        payload_length: rewards_payload.len(),
+    }
+    .encode(&mut rewards);
     rewards.extend_from_slice(&rewards_payload);
     let mut payload = header.to_vec();
     payload.extend_from_slice(&[0xc0, 0xc0]);
     payload.extend_from_slice(&rewards);
     let mut out = Vec::new();
-    alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+    alloy_rlp::Header {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut out);
     out.extend_from_slice(&payload);
     out
 }
@@ -134,8 +152,12 @@ async fn follower_import_admits_v1_and_refuses_every_import_refusal() {
 
     for (header, view) in [(&f.block1, 1), (&f.block2, 2)] {
         let (hash, broadcast) = block_data(header, view);
-        orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
-        assert!(orch.pending_block_data.contains_key(&hash), "V1 block {view} is cached");
+        orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+            .await;
+        assert!(
+            orch.pending_block_data.contains_key(&hash),
+            "V1 block {view} is cached"
+        );
         assert!(orch.profile1.as_ref().unwrap().header(&hash).is_some());
     }
 
@@ -143,19 +165,27 @@ async fn follower_import_admits_v1_and_refuses_every_import_refusal() {
     assert_eq!(refusals.len(), 24);
     for (name, header) in refusals {
         let (hash, broadcast) = block_data(&header, 2);
-        orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
+        orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+            .await;
         assert!(
             !orch.pending_block_data.contains_key(&hash),
             "{name}: a refused header must not be cached for import or vote"
         );
-        assert!(orch.profile1.as_ref().unwrap().header(&hash).is_none(), "{name}");
+        assert!(
+            orch.profile1.as_ref().unwrap().header(&hash).is_none(),
+            "{name}"
+        );
     }
 
     // The vote-time refusal is a valid header on import.
     for (name, header) in f.refusals("vote") {
         let (hash, broadcast) = block_data(&header, 2);
-        orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
-        assert!(orch.pending_block_data.contains_key(&hash), "{name} imports");
+        orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+            .await;
+        assert!(
+            orch.pending_block_data.contains_key(&hash),
+            "{name} imports"
+        );
     }
 }
 
@@ -164,8 +194,12 @@ async fn follower_import_without_the_parent_is_held_back() {
     let (f, gate) = v1();
     let mut orch = profile1_orchestrator(gate);
     let (hash, broadcast) = block_data(&f.block2, 2);
-    orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
-    assert!(!orch.pending_block_data.contains_key(&hash), "block 1 was never admitted");
+    orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+        .await;
+    assert!(
+        !orch.pending_block_data.contains_key(&hash),
+        "block 1 was never admitted"
+    );
 }
 
 #[tokio::test]
@@ -182,7 +216,10 @@ async fn sync_import_refuses_before_new_payload() {
     let (hash1, broadcast) = block_data(&f.block1, 1);
     let mut broadcast_json = broadcast.clone();
     broadcast_json.payload_json = compress_payload(&broadcast.payload_json);
-    assert!(orch.import_and_notify(broadcast_json).await, "V1 block 1 imports");
+    assert!(
+        orch.import_and_notify(broadcast_json).await,
+        "V1 block 1 imports"
+    );
     assert_eq!(mock.new_payload_hashes(), vec![hash1]);
 
     for (name, header) in f.import_refusals() {
@@ -190,7 +227,11 @@ async fn sync_import_refuses_before_new_payload() {
         broadcast.payload_json = compress_payload(&broadcast.payload_json);
         assert!(!orch.import_and_notify(broadcast).await, "{name}");
     }
-    assert_eq!(mock.new_payload_hashes(), vec![hash1], "no refused header reached execution");
+    assert_eq!(
+        mock.new_payload_hashes(),
+        vec![hash1],
+        "no refused header reached execution"
+    );
 
     // A sync block without its header is refused on Profile 1.
     let unknown = B256::repeat_byte(0x5a);
@@ -297,24 +338,40 @@ async fn catchup_import_refuses_before_new_payload() {
 #[tokio::test]
 async fn am27_slot_grid_is_checked_on_every_import_path() {
     let variants = crate::profile1_header::am27_block2_variants();
-    assert_eq!(variants.iter().filter(|(_, _, admitted)| !admitted).count(), 4);
+    assert_eq!(
+        variants.iter().filter(|(_, _, admitted)| !admitted).count(),
+        4
+    );
 
     // Follower import.
     let (f, gate) = v1();
     let mut orch = profile1_orchestrator(gate);
     let (_, broadcast) = block_data(&f.block1, 1);
-    orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
+    orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+        .await;
     for (name, header, admitted) in &variants {
         let (hash, broadcast) = block_data(header, 2);
-        orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
-        assert_eq!(orch.pending_block_data.contains_key(&hash), *admitted, "follower: {name}");
-        assert_eq!(orch.profile1.as_ref().unwrap().header(&hash).is_some(), *admitted, "{name}");
+        orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+            .await;
+        assert_eq!(
+            orch.pending_block_data.contains_key(&hash),
+            *admitted,
+            "follower: {name}"
+        );
+        assert_eq!(
+            orch.profile1.as_ref().unwrap().header(&hash).is_some(),
+            *admitted,
+            "{name}"
+        );
     }
 
     // Sync import.
     let (f, gate) = v1();
     let mut orch = profile1_orchestrator(gate);
-    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    let mock = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
     orch.el = Some(mock.clone());
     orch.async_finalize_fcu = false;
     let (hash1, mut broadcast) = block_data(&f.block1, 1);
@@ -324,17 +381,28 @@ async fn am27_slot_grid_is_checked_on_every_import_path() {
     for (name, header, admitted) in &variants {
         let (hash, mut broadcast) = block_data(header, 2);
         broadcast.payload_json = compress_payload(&broadcast.payload_json);
-        assert_eq!(orch.import_and_notify(broadcast).await, *admitted, "sync: {name}");
+        assert_eq!(
+            orch.import_and_notify(broadcast).await,
+            *admitted,
+            "sync: {name}"
+        );
         if *admitted {
             expected.push(hash);
         }
     }
-    assert_eq!(mock.new_payload_hashes(), expected, "only grid-valid blocks reach execution");
+    assert_eq!(
+        mock.new_payload_hashes(),
+        expected,
+        "only grid-valid blocks reach execution"
+    );
 
     // Catch-up import (reverse walk and range client).
     let (f, gate) = v1();
     let mut orch = profile1_orchestrator(gate);
-    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    let mock = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
     orch.el = Some(mock.clone());
     let source = n42_network::PeerId::random();
     let block1 = Profile1Header::decode(&f.block1).unwrap();
@@ -367,15 +435,27 @@ async fn am27_slot_grid_is_checked_on_every_import_path() {
 #[tokio::test]
 async fn am27_leader_waits_for_the_slot_and_stamps_its_start() {
     let (f, gate) = v1();
-    let genesis_time = Profile1Header::decode(&f.vector["genesis"]["rlp"].as_str().map(|s| hex::decode(s).unwrap()).unwrap())
-        .unwrap()
-        .header
-        .timestamp;
+    let genesis_time = Profile1Header::decode(
+        &f.vector["genesis"]["rlp"]
+            .as_str()
+            .map(|s| hex::decode(s).unwrap())
+            .unwrap(),
+    )
+    .unwrap()
+    .header
+    .timestamp;
     let grid = gate.grid();
     assert_eq!(grid.genesis_time, genesis_time);
-    let genesis_hash = f.vector["genesisHash"].as_str().unwrap().parse::<B256>().unwrap();
+    let genesis_hash = f.vector["genesisHash"]
+        .as_str()
+        .unwrap()
+        .parse::<B256>()
+        .unwrap();
     let mut orch = profile1_orchestrator(gate);
-    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    let mock = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
     orch.el = Some(mock.clone());
     orch.head_block_hash = genesis_hash;
 
@@ -407,7 +487,11 @@ async fn am27_leader_waits_for_the_slot_and_stamps_its_start() {
     orch.do_trigger_payload_build(None).await;
     let (planned, _) = orch.profile1_proposal_plan(genesis_hash, None).unwrap();
     if u128::from(crate::now_unix_ms()) < start_ms {
-        assert_eq!(mock.build_parents().len(), built_before, "no build before the slot start");
+        assert_eq!(
+            mock.build_parents().len(),
+            built_before,
+            "no build before the slot start"
+        );
         assert!(orch.next_build_at.is_some());
         assert!(matches!(orch.next_slot_timestamp, Some(t) if t == stamp || t == planned));
     }
@@ -446,7 +530,8 @@ async fn round1_vote_waits_until_the_header_time_is_near() {
     // poisoning it; two seconds before its time it is imported.
     VOTE_CLOCK.store(now, Ordering::SeqCst);
     let (block1_hash, block1_data) = block_data(&f.block1, 1);
-    orch.handle_block_data(bincode::serialize(&block1_data).unwrap()).await;
+    orch.handle_block_data(bincode::serialize(&block1_data).unwrap())
+        .await;
     assert!(orch.pending_block_data.contains_key(&block1_hash));
     let (hash, broadcast) = block_data(&header, 2);
     orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
@@ -473,21 +558,37 @@ async fn round1_vote_waits_until_the_header_time_is_near() {
 
     // The vector's clock: the header is more than 2 s ahead, no vote leaves.
     VOTE_CLOCK.store(now, Ordering::SeqCst);
-    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone())).await;
-    assert!(cmd_rx.try_recv().is_err(), "B4: the Round-1 vote is held back");
+    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone()))
+        .await;
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "B4: the Round-1 vote is held back"
+    );
 
     // Two seconds before the header's time the bound holds. AM38 item 6:
     // the vote also needs the proposal's justify view below the header view
     // (2), so the engine's record of it decides too.
     VOTE_CLOCK.store(time - 2, Ordering::SeqCst);
-    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone())).await;
-    assert!(cmd_rx.try_recv().is_err(), "AM38: no justify view recorded, no vote");
+    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone()))
+        .await;
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "AM38: no justify view recorded, no vote"
+    );
     orch.engine.note_round1_vote_justify_view(2, block_hash, 2);
-    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone())).await;
-    assert!(cmd_rx.try_recv().is_err(), "AM38: header view 2 <= justify view 2");
+    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote.clone()))
+        .await;
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "AM38: header view 2 <= justify view 2"
+    );
     orch.engine.note_round1_vote_justify_view(2, block_hash, 1);
-    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote)).await;
-    assert!(matches!(cmd_rx.try_recv(), Ok(NetworkCommand::BroadcastConsensus(_))));
+    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote))
+        .await;
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(NetworkCommand::BroadcastConsensus(_))
+    ));
 
     // A vote for a block whose header was never admitted does not leave.
     let unknown = ConsensusMessage::Vote(Vote {
@@ -496,7 +597,8 @@ async fn round1_vote_waits_until_the_header_time_is_near() {
         voter: 0,
         signature: test_key(0x13).sign(b"test"),
     });
-    orch.handle_engine_output(EngineOutput::SendToValidator(0, unknown)).await;
+    orch.handle_engine_output(EngineOutput::SendToValidator(0, unknown))
+        .await;
     assert!(cmd_rx.try_recv().is_err());
 }
 
@@ -513,13 +615,21 @@ async fn non_profile_votes_are_not_gated() {
         voter: 0,
         signature: test_key(0x13).sign(b"test"),
     });
-    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote)).await;
-    assert!(matches!(cmd_rx.try_recv(), Ok(NetworkCommand::BroadcastConsensus(_))));
+    orch.handle_engine_output(EngineOutput::SendToValidator(0, vote))
+        .await;
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(NetworkCommand::BroadcastConsensus(_))
+    ));
 }
 
 /// A Profile-1 header remembered in the native header registry: V1's
 /// block 2 moved to `number` under `parent`, with `change` applied.
-fn remembered_header(number: u64, parent: B256, change: impl FnOnce(&mut Profile1Header)) -> Profile1Header {
+fn remembered_header(
+    number: u64,
+    parent: B256,
+    change: impl FnOnce(&mut Profile1Header),
+) -> Profile1Header {
     let (f, _) = v1();
     let mut header = Profile1Header::decode(&f.block2).unwrap();
     header.header.number = number;
@@ -545,7 +655,10 @@ fn halted_orchestrator(
     let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
         .with_profile1_gate(gate)
         .with_halt(halt.clone());
-    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    let mock = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
     orch.el = Some(mock.clone());
     orch.async_finalize_fcu = false;
     (orch, mock, halt, net_event_tx)
@@ -581,9 +694,17 @@ async fn e12_a_committed_block_with_wrong_carried_fields_halts() {
 
     let evidence = halt.evidence().expect("halted");
     assert_eq!(evidence.view, 7);
-    assert!(evidence.commit_qc.is_some(), "the commit QC is kept as evidence");
+    assert!(
+        evidence.commit_qc.is_some(),
+        "the commit QC is kept as evidence"
+    );
     match &evidence.reason {
-        crate::halt::HaltReason::CarriedFields { block, parent: p, field, .. } => {
+        crate::halt::HaltReason::CarriedFields {
+            block,
+            parent: p,
+            field,
+            ..
+        } => {
             assert_eq!((*block, *p, field.as_str()), (hash, parent, "stateRoot"));
         }
         other => panic!("{other:?}"),
@@ -625,7 +746,10 @@ async fn e12_a_committed_block_the_import_refused_halts() {
         gas_used: 21_000,
         requests_hash: n42_chainspec::profile1::PROFILE1_REQUESTS_HASH,
     };
-    let expected = n42_consensus::ExecutedFields { gas_used: 42_000, ..carried };
+    let expected = n42_consensus::ExecutedFields {
+        gas_used: 42_000,
+        ..carried
+    };
     n42_consensus::record_carried_mismatch(
         hash,
         n42_consensus::CarriedMismatch {
@@ -728,7 +852,10 @@ async fn e14_commit_forkchoice_tags() {
                 move || Some((8, p8)),
             ));
         }
-        let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+        let mock = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
         orch.el = Some(mock.clone());
         orch.async_finalize_fcu = false;
         orch.head_block_hash = p9;
@@ -748,11 +875,20 @@ async fn e14_commit_forkchoice_tags() {
             orch.handle_import_done(hash, view, outcome, ts).await;
         }
         let states = mock.fcu_states();
-        let expected = if profile1 { (head, p9, p8) } else { (head, head, head) };
-        assert!(states.contains(&expected), "profile1={profile1}: {states:?}");
+        let expected = if profile1 {
+            (head, p9, p8)
+        } else {
+            (head, head, head)
+        };
+        assert!(
+            states.contains(&expected),
+            "profile1={profile1}: {states:?}"
+        );
         if profile1 {
             assert!(
-                states.iter().all(|(_, safe, finalized)| *safe != head && *finalized != head),
+                states
+                    .iter()
+                    .all(|(_, safe, finalized)| *safe != head && *finalized != head),
                 "the committed head is never safe or finalized on Profile 1: {states:?}"
             );
         }
@@ -766,7 +902,11 @@ fn tagged_orchestrator(
     links: std::collections::HashMap<B256, (u64, B256)>,
     tip: (u64, B256),
     floor: (Option<u64>, Option<u64>),
-) -> (ConsensusService, Arc<MockExecutionLayer>, crate::fcu_tags::ForkchoiceTags) {
+) -> (
+    ConsensusService,
+    Arc<MockExecutionLayer>,
+    crate::fcu_tags::ForkchoiceTags,
+) {
     let (_, gate) = v1();
     let (engine, output_rx) = make_test_engine();
     let (network, _cmd_rx, _prx) = make_test_network();
@@ -777,7 +917,10 @@ fn tagged_orchestrator(
     let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
         .with_profile1_gate(gate)
         .with_fcu_tags(tags.clone());
-    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    let mock = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
     orch.el = Some(mock.clone());
     orch.async_finalize_fcu = false;
     (orch, mock, tags)
@@ -804,7 +947,10 @@ async fn e14_a_bundle_start_never_sends_tags_below_the_pivot() {
     orch.head_block_number = P;
 
     orch.announce_startup_forkchoice_tags().await;
-    assert!(mock.fcu_states().is_empty(), "E14 would name P-1: nothing is sent");
+    assert!(
+        mock.fcu_states().is_empty(),
+        "E14 would name P-1: nothing is sent"
+    );
     assert_eq!(tags.floor(), (P, P));
 
     orch.pending_block_data
@@ -826,7 +972,10 @@ async fn e14_a_bundle_start_never_sends_tags_below_the_pivot() {
     assert_eq!(states.first(), Some(&(next, pivot, pivot)), "{states:?}");
     for (_, safe, finalized) in &states {
         assert!(*safe == B256::ZERO || *safe == pivot, "{states:?}");
-        assert!(*finalized == B256::ZERO || *finalized == pivot, "{states:?}");
+        assert!(
+            *finalized == B256::ZERO || *finalized == pivot,
+            "{states:?}"
+        );
     }
 }
 
@@ -866,7 +1015,10 @@ async fn e14_the_startup_forkchoice_on_a_genesis_start() {
     let (network, _cmd_rx, _prx) = make_test_network();
     let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
     let mut plain = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    let mock = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
     plain.el = Some(mock.clone());
     plain.head_block_hash = genesis;
     plain.announce_startup_forkchoice_tags().await;
@@ -896,12 +1048,22 @@ async fn phase_b_a_decide_before_the_import_is_queued() {
     })
     .await;
     orch.handle_commit_execution_timeout(4, hash);
-    assert!(mock.new_payload_hashes().is_empty(), "no second import beside the running one");
-    assert_ne!(orch.head_block_hash, hash, "not canonical before its import");
+    assert!(
+        mock.new_payload_hashes().is_empty(),
+        "no second import beside the running one"
+    );
+    assert_ne!(
+        orch.head_block_hash, hash,
+        "not canonical before its import"
+    );
 
     drop(in_flight);
-    orch.handle_eager_import_done(hash, 1, parent, 1, false, None).await;
-    assert_eq!(orch.head_block_hash, hash, "finalised on the import's Valid");
+    orch.handle_eager_import_done(hash, 1, parent, 1, false, None)
+        .await;
+    assert_eq!(
+        orch.head_block_hash, hash,
+        "finalised on the import's Valid"
+    );
     assert!(mock.fcu_heads().contains(&hash));
 }
 
@@ -977,7 +1139,10 @@ impl ExecutionLayer for ScriptedCheck {
         &self,
         payload: &ExecutionData,
     ) -> crate::deferred_check::DeferredCheck {
-        self.checked.lock().unwrap().push(payload.payload.block_hash());
+        self.checked
+            .lock()
+            .unwrap()
+            .push(payload.payload.block_hash());
         self.outcomes
             .lock()
             .unwrap()
@@ -1033,7 +1198,10 @@ async fn gap1_a_retried_check_runs_again_once_its_parent_imports() {
     orch.handle_deferred_check_report(retry_report(parent, block, 0));
     orch.rerun_deferred_checks_after(B256::repeat_byte(0x7f));
     tokio::task::yield_now().await;
-    assert!(el.checked().is_empty(), "not re-run before its parent imports");
+    assert!(
+        el.checked().is_empty(),
+        "not re-run before its parent imports"
+    );
     assert_eq!(orch.deferred_check_retries.len(), 1);
     orch.rerun_deferred_checks_after(parent);
     let done = next_check_report(&mut orch).await;
@@ -1121,7 +1289,11 @@ async fn gap1_the_rerun_cap_holds_per_block_across_concurrent_reports() {
     assert_eq!(orch.deferred_check_retries.len(), 1);
     orch.rerun_deferred_checks_after(parent);
     drain_check_reports(&mut orch).await;
-    assert_eq!(el.checked().len() - before, 1, "one re-run left, not a fresh three");
+    assert_eq!(
+        el.checked().len() - before,
+        1,
+        "one re-run left, not a fresh three"
+    );
 
     // A Retry that lands after the block's definite verdict is stale: it
     // is neither kept nor run again.
@@ -1159,7 +1331,10 @@ async fn gap1_the_verdict_wait_follows_the_execution_layer() {
         PayloadStatusEnum::Valid,
     )));
     let orch = orch.with_profile1_gate(gate());
-    assert!(!orch.engine.round1_check_required(), "Unsupported: today's rule");
+    assert!(
+        !orch.engine.round1_check_required(),
+        "Unsupported: today's rule"
+    );
 
     let mut orch = new_orch();
     orch.el = Some(ScriptedCheck::new(Vec::new()));
@@ -1169,7 +1344,10 @@ async fn gap1_the_verdict_wait_follows_the_execution_layer() {
     let mut native = new_orch();
     let (parent, block) = (B256::repeat_byte(0xb0), B256::repeat_byte(0xb1));
     native.handle_deferred_check_report(retry_report(parent, block, 0));
-    assert!(native.deferred_check_retries.is_empty(), "no Profile 1, nothing kept");
+    assert!(
+        native.deferred_check_retries.is_empty(),
+        "no Profile 1, nothing kept"
+    );
 }
 
 /// gov5's V6 messages (every consensus message kind) in the engine's form.
@@ -1187,7 +1365,8 @@ fn v6_messages() -> Vec<ConsensusMessage> {
         .iter()
         .map(|message| {
             let envelope =
-                n42_network::h2_v4::decode_gossip(&raw(&message["gossipSnappy"]), identity).unwrap();
+                n42_network::h2_v4::decode_gossip(&raw(&message["gossipSnappy"]), identity)
+                    .unwrap();
             n42_network::consensus_from_h2_v4(envelope).unwrap()
         })
         .collect()
@@ -1197,26 +1376,47 @@ fn v6_messages() -> Vec<ConsensusMessage> {
 /// and a recording network under its follower wrapper.
 fn follower_orchestrator(
     gate: Profile1ImportGate,
-) -> (ConsensusService, MockConsensusNetwork, Arc<MockExecutionLayer>, Arc<crate::halt::Halt>) {
+) -> (
+    ConsensusService,
+    MockConsensusNetwork,
+    Arc<MockExecutionLayer>,
+    Arc<crate::halt::Halt>,
+) {
     let (engine, output_rx) = make_test_engine();
     let network = MockConsensusNetwork::default();
     let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
     let halt = Arc::new(crate::halt::Halt::in_memory());
-    let mut orch = ConsensusService::new(engine, Arc::new(network.clone()), net_event_rx, output_rx)
-        .with_h2_v4_participant(test_h2_identity())
-        .with_profile1_gate(gate)
-        .with_halt(halt.clone())
-        .with_follower();
-    let mock = Arc::new(MockExecutionLayer::new(PayloadStatusEnum::Valid, PayloadStatusEnum::Valid));
+    let mut orch =
+        ConsensusService::new(engine, Arc::new(network.clone()), net_event_rx, output_rx)
+            .with_h2_v4_participant(test_h2_identity())
+            .with_profile1_gate(gate)
+            .with_halt(halt.clone())
+            .with_follower();
+    let mock = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
     orch.el = Some(mock.clone());
     orch.async_finalize_fcu = false;
     (orch, network, mock, halt)
 }
 
 fn assert_nothing_published(network: &MockConsensusNetwork) {
-    assert!(network.broadcasts().is_empty(), "{:?}", network.broadcasts());
-    assert!(network.h2_v4_broadcasts().is_empty(), "{:?}", network.h2_v4_broadcasts());
-    assert!(network.direct_messages().is_empty(), "{:?}", network.direct_messages());
+    assert!(
+        network.broadcasts().is_empty(),
+        "{:?}",
+        network.broadcasts()
+    );
+    assert!(
+        network.h2_v4_broadcasts().is_empty(),
+        "{:?}",
+        network.h2_v4_broadcasts()
+    );
+    assert!(
+        network.direct_messages().is_empty(),
+        "{:?}",
+        network.direct_messages()
+    );
 }
 
 /// AM6 guard: whatever the engine (or any other caller) asks, a follower
@@ -1233,21 +1433,33 @@ async fn follower_publishes_no_consensus_message() {
         "Profile 1 range catch-up enforces anchors (§3)"
     );
     let messages = v6_messages();
-    let kinds: std::collections::BTreeSet<_> =
-        messages.iter().map(crate::net_port::consensus_message_kind).collect();
+    let kinds: std::collections::BTreeSet<_> = messages
+        .iter()
+        .map(crate::net_port::consensus_message_kind)
+        .collect();
     assert_eq!(kinds.len(), 7, "every message kind: {kinds:?}");
     for message in messages {
-        orch.handle_engine_output(EngineOutput::BroadcastMessage(message.clone())).await;
-        orch.handle_engine_output(EngineOutput::SendToValidator(0, message.clone())).await;
+        orch.handle_engine_output(EngineOutput::BroadcastMessage(message.clone()))
+            .await;
+        orch.handle_engine_output(EngineOutput::SendToValidator(0, message.clone()))
+            .await;
         // The network wrapper refuses the same messages on its own.
         orch.broadcast_engine_consensus(message.clone()).unwrap();
         orch.broadcast_via_rotor(message.clone());
-        orch.network.send_direct(libp2p::PeerId::random(), message.clone()).unwrap();
+        orch.network
+            .send_direct(libp2p::PeerId::random(), message.clone())
+            .unwrap();
         orch.network.broadcast_consensus(message).unwrap();
     }
-    assert!(orch.pending_vote_resend.is_none(), "no vote kept for a resend");
+    assert!(
+        orch.pending_vote_resend.is_none(),
+        "no vote kept for a resend"
+    );
     orch.network.announce_block_reliable(vec![1]).await.unwrap();
-    orch.network.broadcast_gov5_block_reliable(vec![1]).await.unwrap();
+    orch.network
+        .broadcast_gov5_block_reliable(vec![1])
+        .await
+        .unwrap();
     orch.network.broadcast_blob_sidecar(vec![1]).unwrap();
     orch.do_trigger_payload_build(None).await;
     assert!(mock.build_parents().is_empty(), "a follower never builds");
@@ -1255,7 +1467,10 @@ async fn follower_publishes_no_consensus_message() {
 
     let peer = libp2p::PeerId::random();
     orch.network.request_gov5_range(peer, 1, 8).unwrap();
-    assert_eq!(network.range_requests.lock().unwrap().as_slice(), &[(peer, 1, 8)]);
+    assert_eq!(
+        network.range_requests.lock().unwrap().as_slice(),
+        &[(peer, 1, 8)]
+    );
 }
 
 /// AM6 follower on a Profile-1 chain: it imports and makes canonical the
@@ -1286,7 +1501,8 @@ async fn follower_imports_a_profile1_chain_and_halts_on_a_tampered_carried_field
     }
     for (view, hash) in (20u64..).zip(chain.iter().copied()) {
         let parent = orch.head_block_hash;
-        orch.pending_block_data.insert(hash, test_block_data(parent, hash, view).into());
+        orch.pending_block_data
+            .insert(hash, test_block_data(parent, hash, view).into());
         orch.handle_engine_output(EngineOutput::BlockCommitted {
             view,
             block_hash: hash,
@@ -1300,10 +1516,17 @@ async fn follower_imports_a_profile1_chain_and_halts_on_a_tampered_carried_field
         {
             orch.handle_import_done(hash, view, outcome, ts).await;
         }
-        assert_eq!(orch.head_block_hash, hash, "view {view}: committed and canonical");
+        assert_eq!(
+            orch.head_block_hash, hash,
+            "view {view}: committed and canonical"
+        );
     }
     assert!(!halt.is_halted());
-    assert_eq!(mock.new_payload_hashes(), chain, "every block imported, in order");
+    assert_eq!(
+        mock.new_payload_hashes(),
+        chain,
+        "every block imported, in order"
+    );
     for hash in &chain {
         assert!(mock.fcu_heads().contains(hash));
     }
@@ -1317,7 +1540,8 @@ async fn follower_imports_a_profile1_chain_and_halts_on_a_tampered_carried_field
     own.state_root = B256::repeat_byte(0x0d);
     n42_consensus::remember_executed_fields(parent, own).unwrap();
     let hash = tampered.hash();
-    orch.pending_block_data.insert(hash, test_block_data(parent, hash, 30).into());
+    orch.pending_block_data
+        .insert(hash, test_block_data(parent, hash, 30).into());
     orch.handle_engine_output(EngineOutput::BlockCommitted {
         view: 30,
         block_hash: hash,
@@ -1331,7 +1555,11 @@ async fn follower_imports_a_profile1_chain_and_halts_on_a_tampered_carried_field
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(mock.new_payload_hashes(), chain, "the tampered block is not imported");
+    assert_eq!(
+        mock.new_payload_hashes(),
+        chain,
+        "the tampered block is not imported"
+    );
     assert_eq!(orch.head_block_hash, parent, "nor made canonical");
     assert_nothing_published(&network);
 }
@@ -1414,8 +1642,14 @@ async fn journal_replay_admits_a_child_of_a_persisted_block_above_the_seeded_hea
     assert_eq!(replayed, 1);
     assert_eq!(mock_el.new_payload_hashes(), vec![block2]);
     let gate = orch.profile1.as_ref().unwrap();
-    assert!(gate.header(&block1).is_some(), "the persisted block's header is held");
-    assert!(gate.header(&block2).is_some(), "the locked block is admitted");
+    assert!(
+        gate.header(&block1).is_some(),
+        "the persisted block's header is held"
+    );
+    assert!(
+        gate.header(&block2).is_some(),
+        "the locked block is admitted"
+    );
 }
 
 /// VIEW 816 (mx7702b): the live proposal block reached execution through
@@ -1444,10 +1678,16 @@ async fn view816_catchup_import_runs_the_deferred_check_for_the_live_block() {
     let block1 = Profile1Header::decode(&f.block1).unwrap();
     let wire1 = gov5_wire_block(&f.block1, block1.header.beneficiary);
     let decoded1 = orch.decode_wire_block(&wire1).unwrap();
-    assert!(orch.import_h2_v4_catchup_block(source, decoded1, view, true).await);
+    assert!(
+        orch.import_h2_v4_catchup_block(source, decoded1, view, true)
+            .await
+    );
     tokio::task::yield_now().await;
     assert!(orch.deferred_check_rx.try_recv().is_err());
-    assert!(el.checked().is_empty(), "a committed block needs no Round-1 check");
+    assert!(
+        el.checked().is_empty(),
+        "a committed block needs no Round-1 check"
+    );
 
     // The live proposal block of the current view, no CommitQC yet: the
     // check runs beside the import and reports a definite verdict.
@@ -1457,12 +1697,18 @@ async fn view816_catchup_import_runs_the_deferred_check_for_the_live_block() {
     // The live block's view is the engine's current view (VIEW 816).
     let view2 = orch.engine.current_view();
     assert!(view2 >= 1);
-    assert!(orch.import_h2_v4_catchup_block(source, decoded2, view2, false).await);
+    assert!(
+        orch.import_h2_v4_catchup_block(source, decoded2, view2, false)
+            .await
+    );
     let done = tokio::time::timeout(Duration::from_secs(5), orch.deferred_check_rx.recv())
         .await
         .expect("the catch-up import runs the deferred check")
         .unwrap();
-    assert_eq!((done.hash, done.parent, done.reruns), (block2.hash(), block1.hash(), 0));
+    assert_eq!(
+        (done.hash, done.parent, done.reruns),
+        (block2.hash(), block1.hash(), 0)
+    );
     assert!(matches!(done.outcome, DeferredCheck::Checked));
     assert_eq!(el.checked(), vec![block2.hash()]);
     orch.handle_deferred_check_report(done);
@@ -1470,7 +1716,10 @@ async fn view816_catchup_import_runs_the_deferred_check_for_the_live_block() {
     // Its verdict is filed: a second delivery of the same block does not
     // check it again.
     let decoded2 = orch.decode_wire_block(&wire2).unwrap();
-    assert!(orch.import_h2_v4_catchup_block(source, decoded2, view2, false).await);
+    assert!(
+        orch.import_h2_v4_catchup_block(source, decoded2, view2, false)
+            .await
+    );
     tokio::task::yield_now().await;
     assert!(orch.deferred_check_rx.try_recv().is_err());
     assert_eq!(el.checked().len(), 1);
