@@ -468,6 +468,59 @@ fn another_kind_is_taken_without_a_signature_check() {
     assert_eq!(slots.available_permits(), MAX_VERIFY_IN_FLIGHT);
 }
 
+/// Another kind than a Timeout is judged by the committee-independent
+/// checks only (rate limit, decode, stateless AM36) and then dropped with
+/// 0: its signer index is not judged, because the transport does not carry
+/// that kind (n42-52, 2026-12-09). A well-formed Vote naming voter
+/// 0xFFFFFFFF is answered 0 with no slot free and with a one-member
+/// committee alike, and takes no signature check; the same Vote cut short
+/// does not decode and is answered 1.
+#[test]
+fn another_kind_is_not_judged_by_its_signer_index() {
+    let v = v13();
+    let envelope = H2V4Envelope {
+        identity: identity(&v),
+        changes_hash: B256::ZERO,
+        message: H2Message::Vote(crate::h2_wire::H2Vote {
+            view: 7,
+            block_hash: B256::repeat_byte(1),
+            voter: u32::MAX,
+            signature: BlsSecretKey::key_gen(&[9; 32]).unwrap().sign(b"x"),
+            high_tc: None,
+        }),
+    };
+    let bytes = crate::h2_v4::encode_envelope(&envelope).unwrap();
+    let truncated = &bytes[..bytes.len() - 2];
+    assert_eq!(peek_kind_and_view(truncated), peek_kind_and_view(&bytes));
+    let keys = keys(&v);
+    let now = Instant::now();
+    for free in [0, MAX_VERIFY_IN_FLIGHT] {
+        for committee in [keys.clone(), keys[..1].to_vec()] {
+            let committees = Committees::Fixed(Arc::new(committee));
+            for (request, expected, answered) in [
+                (&bytes[..], RESULT_TAKEN, [1, 0, 0]),
+                (truncated, RESULT_INVALID, [0, 1, 0]),
+            ] {
+                let slots = Arc::new(tokio::sync::Semaphore::new(free));
+                let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+                let got = answer_with(
+                    &mut receiver,
+                    &slots,
+                    PeerId::random(),
+                    request,
+                    now,
+                    ctx(&v),
+                    &committees,
+                );
+                assert_eq!(got, (expected, false), "{free} slots free");
+                assert_eq!(slots.available_permits(), free, "no slot is taken");
+                assert_eq!(receiver.answered, answered);
+                assert_eq!(receiver.rate_limit_entries(), 1, "the entry is kept");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_delivered_set_lives_half_a_base() {
     let ttl = Duration::from_secs(6);
@@ -615,6 +668,103 @@ fn a_view_without_a_committee_is_answered_two_never_one() {
             }
         }
     }
+}
+
+/// The ruled order (n42-52, 2026-12-09): the sender's index is judged
+/// against the committee that governs the view before a signature-check
+/// slot is asked for. A Timeout whose sender that committee does not have
+/// is answered 1 whether or not a slot is free, takes no slot and no
+/// signature check, and keeps its rate-limit entry; a member's Timeout that
+/// finds no slot is answered 2; without the committee the answer is 2
+/// whatever the index.
+#[test]
+fn a_sender_outside_the_committee_is_answered_one_before_a_slot() {
+    let v = v13();
+    let ctx = ctx(&v);
+    let keys = keys(&v);
+    let sender = usize::try_from(v["sender"]["index"].as_u64().unwrap()).unwrap();
+    let valid = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+    let (_, view) = peek_kind_and_view(&valid).unwrap();
+    // A committee that ends just below the sender's index: the same bytes
+    // now carry an index it does not have.
+    let short = Arc::new(keys[..sender].to_vec());
+    assert!(!short.is_empty() && short.len() == sender);
+    let full = Arc::new(keys);
+    let now = Instant::now();
+    let run = |committees: &Committees, free: usize| {
+        let slots = Arc::new(tokio::sync::Semaphore::new(free));
+        let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+        let got = answer_with(
+            &mut receiver,
+            &slots,
+            PeerId::random(),
+            &valid,
+            now,
+            ctx,
+            committees,
+        );
+        assert_eq!(slots.available_permits(), free, "no slot is left held");
+        (got, receiver.answered, receiver.rate_limit_entries())
+    };
+
+    // Not a member of the governing committee: 1, with no slot free and
+    // with every slot free alike.
+    for free in [0, MAX_VERIFY_IN_FLIGHT] {
+        let ((code, checked), answered, entries) = run(&Committees::Fixed(short.clone()), free);
+        assert_eq!(code, RESULT_INVALID, "{free} slots free");
+        assert!(!checked, "no signature check");
+        assert_eq!(answered, [0, 1, 0]);
+        assert_eq!(entries, 1, "the entry is kept");
+    }
+    // The slot is not even asked for: a closed semaphore would refuse.
+    {
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_VERIFY_IN_FLIGHT));
+        slots.close();
+        let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+        let committees = Committees::Fixed(short.clone());
+        let got = receiver.receive(PeerId::random(), &valid, now, ctx, &committees, &slots);
+        assert!(matches!(got, Received::Answer(RESULT_INVALID)));
+    }
+
+    // A member: 2 with no slot free, 0 with one.
+    let ((code, checked), answered, entries) = run(&Committees::Fixed(full.clone()), 0);
+    assert_eq!((code, checked), (RESULT_RATE_LIMITED, false));
+    assert_eq!(answered, [0, 0, 1]);
+    assert_eq!(entries, 1);
+    assert_eq!(
+        run(&Committees::Fixed(full), MAX_VERIFY_IN_FLIGHT).0,
+        (RESULT_TAKEN, true)
+    );
+
+    // The committee of the view unknown: 2 whatever the index, slot or not.
+    let absent = Committees::Views {
+        first: view + 1,
+        last: u64::MAX,
+        keys: short,
+    };
+    for free in [0, MAX_VERIFY_IN_FLIGHT] {
+        let ((code, checked), answered, _) = run(&absent, free);
+        assert_eq!((code, checked), (RESULT_RATE_LIMITED, false));
+        assert_eq!(answered, [0, 0, 1]);
+    }
+}
+
+/// [`sender_in_committee`]: the index is below the committee's size; another
+/// kind is never a member's Timeout.
+#[test]
+fn sender_in_committee_bounds() {
+    let v = v13();
+    let keys = keys(&v);
+    let sender = usize::try_from(v["sender"]["index"].as_u64().unwrap()).unwrap();
+    let envelope = decode_envelope(
+        &hex_bytes(&v["messages"]["timeout"]["envelope"]),
+        identity(&v),
+    )
+    .expect("V13 timeout");
+    assert!(sender_in_committee(&envelope, &keys));
+    assert!(sender_in_committee(&envelope, &keys[..=sender]));
+    assert!(!sender_in_committee(&envelope, &keys[..sender]));
+    assert!(!sender_in_committee(&envelope, &[]));
 }
 
 /// The serving state: only a member (a validator that will run the consensus

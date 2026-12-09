@@ -9285,11 +9285,16 @@ mod view_report_tests {
     /// into a fixed set would check the signature and take the Timeout); a
     /// member whose range holds it takes the Timeout.
     ///
+    /// The last row is the ruled order behind it (n42-52, 2026-12-09): a
+    /// committee that does not have the sender's index answers 1 on the
+    /// wire path even while every signature-check slot is taken, because
+    /// the index is judged before a slot is asked for.
+    ///
     /// [`Committees`]: crate::consensus_msg::Committees
     #[tokio::test]
     async fn a_views_committee_reaches_the_receiver_through_the_service() {
         use crate::consensus_msg::{
-            Committees, ConsensusMsgRequest, RESULT_RATE_LIMITED, RESULT_TAKEN,
+            Committees, ConsensusMsgRequest, RESULT_INVALID, RESULT_RATE_LIMITED, RESULT_TAKEN,
         };
         use libp2p::request_response::{Event, Message};
 
@@ -9320,21 +9325,38 @@ mod view_report_tests {
                 .collect(),
         );
 
-        // (first, last) of the range, and whether it holds the view.
-        for (first, last, held) in [
-            (view + 1, view + 100, false),
-            (0, view - 1, false),
-            (view, view, true),
-        ] {
+        let range = |first, last| Committees::Views {
+            first,
+            last,
+            keys: keys.clone(),
+        };
+        // The V13 sender is index 1: a one-member committee does not have it.
+        let without_sender = Committees::Fixed(Arc::new(keys[..1].to_vec()));
+        // The committee, whether every check slot is taken first, and the
+        // answer.
+        for (row, (committees, no_slot, expected)) in [
+            (range(view + 1, view + 100), false, RESULT_RATE_LIMITED),
+            (range(0, view - 1), false, RESULT_RATE_LIMITED),
+            (range(view, view), false, RESULT_TAKEN),
+            (without_sender, true, RESULT_INVALID),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (mut server, server_handle, mut server_rx, _data, server_peer) =
                 chain94_participant(identity, 2);
             server.set_consensus_msg_member(true);
             server_handle.set_consensus_msg_base_eff(Duration::from_secs(12));
-            server_handle.set_consensus_msg_committees(Committees::Views {
-                first,
-                last,
-                keys: keys.clone(),
-            });
+            server_handle.set_consensus_msg_committees(committees);
+            if no_slot {
+                server
+                    .consensus_msg_slots
+                    .clone()
+                    .try_acquire_many_owned(crate::consensus_msg::MAX_VERIFY_IN_FLIGHT as u32)
+                    .expect("every slot")
+                    .forget();
+                assert_eq!(server.consensus_msg_slots.available_permits(), 0);
+            }
             server
                 .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
                 .unwrap();
@@ -9393,8 +9415,8 @@ mod view_report_tests {
             .await
             .expect("an answer or a failure");
 
-            if held {
-                assert_eq!(answer, Some(RESULT_TAKEN), "{first}..={last}");
+            assert_eq!(answer, Some(expected), "row {row}");
+            if expected == RESULT_TAKEN {
                 let handed_up = tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
                         if let Some(NetworkEvent::ConsensusMsgTimeout { verified_key, .. }) =
@@ -9408,7 +9430,6 @@ mod view_report_tests {
                 .expect("handed up");
                 assert_eq!(handed_up, sender_key);
             } else {
-                assert_eq!(answer, Some(RESULT_RATE_LIMITED), "{first}..={last}");
                 assert!(server_rx.try_recv().is_err(), "nothing handed up");
             }
             server_task.abort();
