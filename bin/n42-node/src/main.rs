@@ -1566,6 +1566,36 @@ fn refuse_profile1_epoch_schedule(
     Ok(())
 }
 
+/// AM5: a Profile-1 node restores nothing from a consensus snapshot that
+/// names another validator set than the genesis set, as its current set or
+/// as a staged transition ([`persistence::profile1_snapshot_names_genesis_set`]
+/// says what is compared). The snapshot's current set would otherwise
+/// become the verify set of every view, and a staged one would replace it
+/// at the next epoch boundary, past the engine's refusals. A node the chain
+/// itself wrote the snapshot of always passes: it only ever stores the
+/// genesis set and stages nothing.
+fn refuse_profile1_foreign_snapshot_set(
+    profile1_node: bool,
+    genesis_set: &ValidatorSet,
+    snapshot: Option<&persistence::ConsensusSnapshot>,
+    state_file: &std::path::Path,
+) -> eyre::Result<()> {
+    let (true, Some(snapshot)) = (profile1_node, snapshot) else {
+        return Ok(());
+    };
+    persistence::profile1_snapshot_names_genesis_set(
+        &genesis_set.validator_infos(),
+        genesis_set.fault_tolerance(),
+        snapshot,
+    )
+    .map_err(|reason| {
+        eyre::eyre!(
+            "refusing to start: {} does not belong to this chain: {reason}; a Profile-1 chain runs its genesis set in every epoch (AM5). Restore this node's own consensus_state.json",
+            state_file.display()
+        )
+    })
+}
+
 /// [`build_epoch_manager_for`] with the membership of a Profile-1 chain
 /// declared fixed (AM5, AM40: every epoch's set is the genesis set).
 fn build_epoch_manager(
@@ -2843,6 +2873,12 @@ fn main() {
                 ));
             }
         };
+        refuse_profile1_foreign_snapshot_set(
+            profile1_node,
+            &initial_validator_set,
+            snapshot.as_ref(),
+            &state_file,
+        )?;
 
         // Open the durable vote log. fsync'd before every R1/R2 vote so a crash
         // after signing cannot drop the recorded view (HotStuff-2 paper
@@ -5477,6 +5513,94 @@ mod consensus_msg_member_tests {
             1,
             "the member flag is wired once"
         );
+    }
+}
+
+#[cfg(test)]
+mod profile1_snapshot_set_tests {
+    use super::refuse_profile1_foreign_snapshot_set;
+    use alloy_primitives::Address;
+    use n42_chainspec::ValidatorInfo;
+    use n42_consensus::ValidatorSet;
+    use n42_node::persistence::{self, ConsensusSnapshot};
+    use n42_primitives::BlsSecretKey;
+    use n42_primitives::consensus::QuorumCertificate;
+
+    fn infos(seeds: [u8; 4]) -> Vec<ValidatorInfo> {
+        seeds
+            .into_iter()
+            .enumerate()
+            .map(|(index, seed)| ValidatorInfo {
+                address: Address::with_last_byte(index as u8),
+                bls_public_key: BlsSecretKey::key_gen(&[seed; 32]).unwrap().public_key(),
+                p2p_peer_id: None,
+            })
+            .collect()
+    }
+
+    fn snapshot(current: Option<(u64, Vec<ValidatorInfo>, u32)>) -> ConsensusSnapshot {
+        ConsensusSnapshot {
+            version: 5,
+            current_view: 40,
+            locked_qc: QuorumCertificate::genesis(),
+            last_committed_qc: QuorumCertificate::genesis(),
+            consecutive_timeouts: 0,
+            timeout_count_view: 0,
+            scheduled_epoch_transition: None,
+            authorized_verifiers: Vec::new(),
+            committed_block_count: 0,
+            last_voted_view: 0,
+            last_commit_voted_view: 0,
+            current_epoch_validators: current,
+            execution_validated_head_view: 0,
+            execution_validated_head_hash: Default::default(),
+        }
+    }
+
+    /// The snapshot as `main` gets it: saved, then loaded from the file.
+    fn loaded(snapshot: &ConsensusSnapshot) -> (ConsensusSnapshot, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus_state.json");
+        persistence::save_consensus_state(&path, snapshot).unwrap();
+        (
+            persistence::load_consensus_state(&path).unwrap().unwrap(),
+            dir,
+        )
+    }
+
+    /// A Profile-1 node starts on its own snapshot (the genesis set, or none
+    /// stored) and with no snapshot, and refuses one that names another
+    /// key at an index or stages a transition. Any other line restores the
+    /// same snapshots as before.
+    #[test]
+    fn a_profile1_node_refuses_a_snapshot_of_another_set() {
+        let genesis = infos([1, 2, 3, 4]);
+        let set = ValidatorSet::try_new(&genesis, 1).unwrap();
+        let path = std::path::Path::new("consensus_state.json");
+        let check = |profile1: bool, snapshot: Option<&ConsensusSnapshot>| {
+            refuse_profile1_foreign_snapshot_set(profile1, &set, snapshot, path)
+        };
+
+        check(true, None).expect("no snapshot");
+        let (own, _dir) = loaded(&snapshot(Some((13, set.validator_infos(), 1))));
+        check(true, Some(&own)).expect("the genesis set");
+        let (none_stored, _dir) = loaded(&snapshot(None));
+        check(true, Some(&none_stored)).expect("epochs off");
+
+        let (foreign, _dir) = loaded(&snapshot(Some((13, infos([1, 2, 9, 4]), 1))));
+        let error = check(true, Some(&foreign)).unwrap_err().to_string();
+        assert!(
+            error.contains("AM5") && error.contains("index 2"),
+            "{error}"
+        );
+        check(false, Some(&foreign)).expect("another line restores it");
+
+        let mut staged = snapshot(Some((13, set.validator_infos(), 1)));
+        staged.scheduled_epoch_transition = Some((14, infos([1, 2, 9, 4]), 1));
+        let (staged, _dir) = loaded(&staged);
+        let error = check(true, Some(&staged)).unwrap_err().to_string();
+        assert!(error.contains("scheduled_epoch_transition"), "{error}");
+        check(false, Some(&staged)).expect("another line restores it");
     }
 }
 

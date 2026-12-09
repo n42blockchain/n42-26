@@ -236,9 +236,14 @@ impl request_response::Codec for ConsensusMsgCodec {
 pub enum Received {
     /// Answer now with this result byte.
     Answer(u8),
-    /// Check the sender's signature off the consensus loop, holding the
-    /// slot until the check is done.
-    Verify(Box<H2V4Envelope>, tokio::sync::OwnedSemaphorePermit),
+    /// Check the sender's signature against these keys (the committee that
+    /// governs the Timeout's view) off the consensus loop, holding the slot
+    /// until the check is done.
+    Verify(
+        Box<H2V4Envelope>,
+        std::sync::Arc<Vec<BlsPublicKey>>,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
 }
 
 /// The signature-check slots of the rpc path.
@@ -333,22 +338,31 @@ impl ConsensusMsgReceiver {
     }
 
     /// One request in the ruled order up to the signature check: rate
-    /// limit, decode, AM36, then a signature-check slot. With no slot free
-    /// the answer is 2 and the budget entry stays consumed.
+    /// limit, decode, AM36, the committee that governs the Timeout's view,
+    /// then a signature-check slot. Without that committee the answer is 2
+    /// and no slot is taken ([`Self::no_committee`]); with no slot free the
+    /// answer is 2 as well. Either way the budget entry stays consumed.
     pub fn receive(
         &mut self,
         peer: PeerId,
         bytes: &[u8],
         now: Instant,
         ctx: ReceiveContext,
+        committees: &Committees,
         slots: &std::sync::Arc<tokio::sync::Semaphore>,
     ) -> Received {
         match self.admit_and_decode(peer, bytes, now, ctx) {
             Admitted::Answer(code) => Received::Answer(code),
-            Admitted::Verify(envelope) => match slots.clone().try_acquire_owned() {
-                Ok(permit) => Received::Verify(envelope, permit),
-                Err(_) => Received::Answer(self.busy()),
-            },
+            Admitted::Verify(envelope) => {
+                let Some(keys) = timeout_view(&envelope).and_then(|view| committees.for_view(view))
+                else {
+                    return Received::Answer(self.no_committee());
+                };
+                match slots.clone().try_acquire_owned() {
+                    Ok(permit) => Received::Verify(envelope, keys.clone(), permit),
+                    Err(_) => Received::Answer(self.busy()),
+                }
+            }
         }
     }
 
@@ -360,9 +374,10 @@ impl ConsensusMsgReceiver {
     }
 
     /// A Timeout whose view's committee this receiver does not have
-    /// ([`Committees::for_view`]): answered 2 before any signature check,
-    /// its rate-limit entry kept (n42-52, 2026-12-09, case (ii)).
-    pub fn no_committee(&mut self) -> u8 {
+    /// ([`Committees::for_view`]): answered 2 before any signature check
+    /// and before a slot is taken, its rate-limit entry kept (n42-52,
+    /// 2026-12-09, case (ii)).
+    fn no_committee(&mut self) -> u8 {
         self.count(RESULT_RATE_LIMITED);
         RESULT_RATE_LIMITED
     }

@@ -1369,13 +1369,11 @@ impl ConsensusService {
                 }).await;
             }
 
-            // Apply validator changes from the synced block to the epoch manager.
+            // Apply validator changes from the synced block to the epoch
+            // manager. On Profile 1 the engine refuses them (AM5): the set
+            // is the genesis set, and nothing signed binds these changes.
             if let Some(ref changes) = sync_block.validator_changes {
-                match self
-                    .engine
-                    .epoch_manager_mut()
-                    .apply_committed_changes_from_sync(changes)
-                {
+                match self.engine.apply_validator_changes_from_sync(changes) {
                     Ok(()) => {
                         // Record the view at which the staging occurred so the epoch
                         // boundary check below can tell live-staged state from sync-staged state.

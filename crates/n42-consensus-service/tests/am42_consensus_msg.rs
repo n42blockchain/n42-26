@@ -12,7 +12,7 @@ use n42_chainspec::ValidatorInfo;
 use n42_consensus::{ConsensusEngine, ConsensusEvent, LeaderSchedule, ValidatorSet, VoteRules};
 use n42_network::PeerId;
 use n42_network::consensus_msg::{
-    ConsensusMsgReceiver, RESULT_INVALID, RESULT_TAKEN, ReceiveContext, Received,
+    Committees, ConsensusMsgReceiver, RESULT_INVALID, RESULT_TAKEN, ReceiveContext, Received,
     rate_limit_window, verify_slots, verify_timeout_signature,
 };
 use n42_network::h2_v4::{self, H2V4Envelope};
@@ -114,10 +114,18 @@ impl Setup {
 fn rpc_answer(setup: &Setup, bytes: &[u8]) -> (u8, Option<[u8; 48]>) {
     let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
     let slots = verify_slots();
-    match receiver.receive(PeerId::random(), bytes, Instant::now(), setup.ctx(), &slots) {
+    let committees = Committees::Fixed(std::sync::Arc::new(setup.keys()));
+    match receiver.receive(
+        PeerId::random(),
+        bytes,
+        Instant::now(),
+        setup.ctx(),
+        &committees,
+        &slots,
+    ) {
         Received::Answer(code) => (code, None),
-        Received::Verify(envelope, _permit) => {
-            let key = verify_timeout_signature(setup.identity, &setup.keys(), &envelope);
+        Received::Verify(envelope, keys, _permit) => {
+            let key = verify_timeout_signature(setup.identity, &keys, &envelope);
             (receiver.finish(key.is_some()), key)
         }
     }

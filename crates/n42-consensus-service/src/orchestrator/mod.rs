@@ -14786,6 +14786,9 @@ mod tests {
     /// AM42 transport: the delivered set, live settings and the sender.
     mod am42_consensus_msg;
 
+    /// AM5: the Profile-1 snapshot check against the genesis set.
+    mod p1_fixed_set;
+
     /// AM43 interim: operator floor or abstain.
     mod am43_vote_floor;
 

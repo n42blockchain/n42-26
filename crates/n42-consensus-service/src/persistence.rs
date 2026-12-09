@@ -270,6 +270,70 @@ mod authorized_verifiers_hex {
     }
 }
 
+/// AM5: a Profile-1 chain runs its genesis validator set in every epoch, so
+/// a consensus snapshot of such a chain may not name another set. Checks a
+/// loaded snapshot against the genesis set (`genesis`, in index order, and
+/// its fault tolerance) before anything is restored from it:
+///
+/// - `scheduled_epoch_transition` must be absent. Nothing stages a set on
+///   Profile 1, so a healthy node always writes `null`.
+/// - `current_epoch_validators`, when present with a non-empty list (a node
+///   with epochs enabled writes it on every save; with `epochLength` 0 it
+///   is `null`), must be the genesis set: the same number of validators,
+///   and at every index the same BLS public key (48 bytes) and the same
+///   address, with the same fault tolerance. That is what the writer
+///   stores (`ValidatorSet::validator_infos` of a set built from the
+///   genesis or from an earlier snapshot of it).
+///
+/// Not compared: the epoch number stored with the set (older snapshots
+/// kept it at 0 across boundaries) and `p2p_peer_id` (a transport binding,
+/// not part of the committee).
+pub fn profile1_snapshot_names_genesis_set(
+    genesis: &[ValidatorInfo],
+    genesis_fault_tolerance: u32,
+    snapshot: &ConsensusSnapshot,
+) -> Result<(), String> {
+    if let Some((epoch, validators, _)) = &snapshot.scheduled_epoch_transition {
+        return Err(format!(
+            "scheduled_epoch_transition stages {} validators for epoch {epoch}",
+            validators.len()
+        ));
+    }
+    let Some((_, validators, fault_tolerance)) = &snapshot.current_epoch_validators else {
+        return Ok(());
+    };
+    if validators.is_empty() {
+        // The reader ignores an empty list and uses the genesis set.
+        return Ok(());
+    }
+    if validators.len() != genesis.len() {
+        return Err(format!(
+            "current_epoch_validators has {} validators, the genesis set has {}",
+            validators.len(),
+            genesis.len()
+        ));
+    }
+    for (index, (snap, own)) in validators.iter().zip(genesis).enumerate() {
+        if snap.bls_public_key.to_bytes() != own.bls_public_key.to_bytes() {
+            return Err(format!(
+                "current_epoch_validators has another BLS public key at index {index}"
+            ));
+        }
+        if snap.address != own.address {
+            return Err(format!(
+                "current_epoch_validators has address {} at index {index}, the genesis set has {}",
+                snap.address, own.address
+            ));
+        }
+    }
+    if *fault_tolerance != genesis_fault_tolerance {
+        return Err(format!(
+            "current_epoch_validators has fault tolerance {fault_tolerance}, the genesis set has {genesis_fault_tolerance}"
+        ));
+    }
+    Ok(())
+}
+
 impl ConsensusSnapshot {
     /// Validates internal consistency: `last_committed ≤ locked ≤ current_view`.
     pub fn validate(&self) -> Result<(), String> {
