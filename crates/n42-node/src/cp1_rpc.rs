@@ -437,8 +437,10 @@ fn gate(
         return Gate::Pass;
     };
     let Ok(mut value) = serde_json::from_str::<Value>(params.get()) else {
-        // Malformed parameters are the method's to reject.
-        return Gate::Pass;
+        // The server reads only the parameters the method declares, so it
+        // may accept what does not parse as a whole (a trailing `1e999`, a
+        // lone surrogate). Unread is not forwarded.
+        return Gate::Invalid(format!("{method}: invalid parameters"));
     };
     let mut rewritten = false;
     let result = match &mut value {

@@ -433,6 +433,55 @@ fn the_spellings_the_server_accepts_are_gated() {
     }
 }
 
+/// Review N1: the server reads the declared parameters one by one and never
+/// looks past them, so parameters that do not parse as a whole are refused,
+/// not forwarded.
+#[test]
+fn parameters_that_do_not_parse_as_a_whole_are_refused() {
+    let who = "0x0000000000000000000000000000000000000001";
+    let below = hash(1000);
+    for (method, params) in [
+        ("eth_getLogs", r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned()),
+        (
+            "eth_getLogs",
+            r#"[{"fromBlock":"0x5"}, "\ud800"]"#.to_owned(),
+        ),
+        (
+            "eth_newFilter",
+            r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned(),
+        ),
+        ("trace_filter", r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned()),
+        (
+            "eth_getBlockByNumber",
+            r#"["0x5", false, 1e999]"#.to_owned(),
+        ),
+        ("eth_getBalance", format!(r#"["{who}", "0x5", 1e999]"#)),
+        (
+            "eth_getBlockByHash",
+            format!(r#"["{below:?}", false, 1e999]"#),
+        ),
+        (
+            "eth_getBlockByNumber",
+            r#"["latest", false, 1e999]"#.to_owned(),
+        ),
+    ] {
+        let raw = RawValue::from_string(params.clone()).expect("valid JSON syntax");
+        assert!(
+            matches!(
+                gate(method, Some(&raw), &bounds(), &hashes()),
+                Gate::Invalid(_)
+            ),
+            "{method} {params}"
+        );
+    }
+    // A method the gate does not read keeps such parameters.
+    let raw = RawValue::from_string("[1e999]".to_owned()).unwrap();
+    assert_eq!(
+        gate("eth_chainId", Some(&raw), &bounds(), &hashes()),
+        Gate::Pass
+    );
+}
+
 /// Review M2: named parameters are refused on every gated method; the
 /// methods the gate does not read keep them.
 #[test]
@@ -532,8 +581,12 @@ async fn server(bounds: SnapshotBounds) -> (String, ServerHandle) {
 }
 
 async fn post(url: &str, body: Value) -> Value {
+    post_text(url, &body.to_string()).await
+}
+
+/// Posts `body` as written: for requests `json!` cannot express.
+async fn post_text(url: &str, body: &str) -> Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let body = body.to_string();
     let addr = url.trim_start_matches("http://");
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let request = format!(
@@ -568,6 +621,21 @@ async fn the_layer_answers_refuses_and_rewrites() {
 
     let refused = post(&url, call(2, "eth_getBlockByNumber", json!(["0x5", false]))).await;
     assert_eq!(refused["error"]["code"], BELOW_SNAPSHOT_CODE);
+    // Review N1, single and as a batch entry: answered, never forwarded.
+    let unread =
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x5"}, 1e999]}"#;
+    let answer = post_text(&url, unread).await;
+    assert_eq!(
+        answer["error"]["code"],
+        jsonrpsee::types::error::INVALID_PARAMS_CODE,
+        "{answer}"
+    );
+    let answer = post_text(&url, &format!("[{unread}]")).await;
+    assert_eq!(
+        answer[0]["error"]["code"],
+        jsonrpsee::types::error::INVALID_PARAMS_CODE,
+        "{answer}"
+    );
     assert_eq!(refused["error"]["message"], BELOW_SNAPSHOT_MESSAGE);
     assert_eq!(
         refused["error"]["data"],

@@ -95,13 +95,16 @@ passed the `eth_getLogs` gate before this PR.
 - Decision: the gate no longer has a parser of its own. It deserialises with the server's types:
   `alloy_rpc_types_eth::Filter` for `eth_getLogs` / `eth_newFilter`, `alloy_rpc_types_trace::filter::TraceFilter`
   for `trace_filter`, `BlockNumberOrTag` and `BlockId` for single block parameters, `B256` for by-hash methods.
-  Whatever spelling the server reads, the gate reads the same number.
+  Whatever spelling the server reads, the CP1 gate reads the same number. (At ac3dec99 this did not hold for the
+  committed-head layer in front of it, which kept its own parser; see section 4, N2.)
 - Considered and dropped: normalising the string (lower-case, strip `_`) before the old parser. It would be a
   second copy of alloy's and ruint's rules and would drift with them.
 - The gate does not know whether a method takes a `BlockNumberOrTag` or a `BlockId`, and a zero-padded 66-character
   string is a number for the first and a hash for the second. It is checked both ways (`readings()`).
-- A gated request the gate cannot read is answered `-32602` (invalid params) and not forwarded: a block or filter
-  the server's types reject, a block of the wrong JSON type. Before, these passed for the method to reject. An
+- A gated request whose block or filter the gate cannot read is answered `-32602` (invalid params) and not
+  forwarded: a block or filter the server's types reject, a block of the wrong JSON type. Before, these passed
+  for the method to reject. (At ac3dec99 one path still forwarded unread requests: parameters that do not parse
+  as a whole; see section 4, N1.) An
   explicit `null` block and an omitted trailing block are still `latest` and pass.
 - `trace_filter` with `"fromBlock": "earliest"` was passed for reth to reject; it is now `-32602` from the gate.
 
@@ -142,6 +145,57 @@ Profile-1 node with the value in the error. Unset is still 9443; the other produ
 - Not covered by a test: the `main()` wiring of the hub switch (review L2); the node check below is its evidence
   and was made on 231d8bc0, not repeated after these fixes.
 
+## 4. Second review (ac3dec99): the remaining unread paths
+
+Review: `/data/n42-build/audit-notes/n42-26-pr155-review-ac3dec99.md`. M1 to M3, L1 and L5 confirmed; two medium
+findings on paths older than this PR, fixed in the same PR.
+
+### N1: parameters that do not parse as a whole
+Both layers parsed the whole params array into `serde_json::Value` and forwarded the request when that failed.
+The server reads the declared parameters one at a time and never looks past them, and the request envelope
+checks syntax only. So `eth_getLogs [{"fromBlock":"0x5"}, 1e999]` (a number no `f64` holds) or a trailing lone
+surrogate `"\ud800"` turned both gates off and was served.
+
+- Fix: the CP1 gate answers `-32602` on a gated method whose params do not parse; the committed-head layer does
+  the same on every method it resolves (`reads_latest`), with a head and in the start-up window. Methods neither
+  layer reads are forwarded as before.
+
+### N2: the committed-head layer read tags case-sensitively
+`block_ref` compared `text == "latest"` and parsed numbers with `from_str_radix`; `Tags::capped` and the
+`pending` check were exact matches too. `Latest`, `LATEST`, `Safe`, `0XB` reached reth as its own tags: at the
+pivot the placeholder block, past it possibly the uncommitted head N + 1.
+
+- Fix: `block_ref`, `Tags::capped`, the `pending` check and `names_a_held_tag` read with
+  `alloy_eips::BlockNumberOrTag` (case-insensitive tags, `0X`, zero-padded quantities).
+- `trace_filter` reads its range with ruint, which `BlockNumberOrTag` does not cover (`0o13`, `11_`, a JSON
+  number). The layer parses the filter as `TraceFilter`, rewrites both ends as canonical quantities, then clamps;
+  a filter that type rejects is `-32602`.
+- A 66-character zero-padded quantity is read as a number here as in the CP1 gate; for a `BlockId` method it is a
+  hash no block has, so answering it as a number above the head changes nothing real (review N4, no action).
+
+### N3, N5, N6
+- N3: `named_and_unreadable_parameters_are_refused_by_this_layer_alone` runs the committed layer without the CP1
+  gate under it, on a genesis-synced validator and in the start-up window. In the window a named request is now
+  answered `-32602` before the retryable `-32002`.
+- N5: `N42_STARHUB_PORT` is read before the node is launched (next to the epoch-schedule check), so a bad value
+  stops a Profile-1 node with nothing bound. It is read with `var_os`; a value that is not Unicode fails too.
+- N6: a filter with `fromBlock: "latest"` (any case) installed at the pivot starts like one with no `fromBlock`:
+  empty at H, then H + 1.
+
+### Tests added
+- `parameters_that_do_not_parse_as_a_whole_are_refused` (`cp1_rpc/tests.rs`, raw text); the layer test sends one
+  row alone and as a batch.
+- Every N1 row, alone and as a batch entry, through the node's middleware order on a CP1 node with a committed
+  head and on a CP1 observer (`assert_unreadable_requests_are_refused`).
+- `tags_and_numbers_are_read_in_every_spelling_the_server_accepts`: the N2 rows at the resolver and through the
+  stack past the pivot; the pivot rows are in `a_cp1_start_answers_latest_at_the_pivot_without_its_body`.
+- `an_unreadable_port_stops_a_profile1_node` gained the non-Unicode row.
+
+### What is true after these fixes
+- A request to a gated method is checked by the CP1 gate or answered `-32602`; the paths found by two reviews
+  are closed and tested. This is a claim about the listed methods over HTTP and WS, not a proof that no other
+  encoding exists. The "Not gated" list above still applies.
+
 ## Node check
 A debug build of this branch, started twice as a Profile-1 follower (`N42_FOLLOWER_MODE=1`, no validator key) on
 a 7-validator test genesis (chain 4361), all ports on 127.0.0.1, 25 s each, listening sockets read with `ss`:
@@ -158,6 +212,7 @@ a validator signing blocks with the hub off; the packet loop's path there is the
 - [x] Hub off switch, tests.
 - [x] `eth_newFilter` and `trace_filter` gated, tests.
 - [x] Review fixes M1, M2, M3, L1; module doc, tests and this log for L3, L4, L5.
+- [x] Second review: N1, N2, N3, N5, N6.
 - [ ] `trace_filter` with only `blockHash` while `latest` = H; IPC.
 - [ ] `eth_feeHistory` below the first real header.
 - [ ] Cutover manual: replace "firewall P_HUB" by `P_HUB=0` once a pin contains this change (the launcher is
