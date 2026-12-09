@@ -62,6 +62,7 @@ reth-engine-tree.workspace = true
 reth-chain-state.workspace = true
 reth-storage-overlay.workspace = true
 reth-storage-api.workspace = true
+reth-prune-types.workspace = true
 reth-trie-common.workspace = true
 reth-trie.workspace = true
 reth-rpc-builder.workspace = true

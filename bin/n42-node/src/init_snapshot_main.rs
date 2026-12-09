@@ -335,6 +335,9 @@ fn cp1_init(
         // reth reads the finalized number as the first ChainState entry.
         provider_rw.save_safe_block_number(pivot.0)?;
         provider_rw.save_finalized_block_number(pivot.0)?;
+        // No state history below P: historical reads at P and above must
+        // take an unchanged key from plain state, not as never written.
+        n42_node::cp1_history::mark_history_from_snapshot(&provider_rw, pivot.0)?;
         provider_factory.static_file_provider().commit()?;
         provider_rw.commit()?;
     }
@@ -694,6 +697,8 @@ fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
                     ..Default::default()
                 },
             )?;
+            // No state history below the snapshot head (see cp1_history).
+            n42_node::cp1_history::mark_history_from_snapshot(&provider_rw, number)?;
             provider_factory.static_file_provider().commit()?;
         } else if last != number {
             return Err(eyre::eyre!(
