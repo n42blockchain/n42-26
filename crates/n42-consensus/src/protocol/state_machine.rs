@@ -482,6 +482,12 @@ pub struct ConsensusEngine {
     /// AM46: the slot grid the view timer anchors on (Profile 1); `None`
     /// arms every timer from now.
     pub(super) view_timer_anchor: Option<super::view_timer_anchor::ViewTimerAnchor>,
+    /// AM46: the view this engine is entering through f+1 future Timeouts,
+    /// set for the length of that entry and its join.
+    pub(super) f1_join_view: Option<ViewNumber>,
+    /// AM46: the entry's arm of [`Self::f1_join_view`], held while the join
+    /// signs its Timeout; put back if nothing gets signed.
+    pub(super) f1_join_entry_arm: Option<super::pacemaker::ArmSnapshot>,
     pub(super) view_entry: super::view_entry::ViewEntryState,
 }
 
@@ -586,6 +592,8 @@ impl ConsensusEngine {
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
+            f1_join_view: None,
+            f1_join_entry_arm: None,
         };
         engine.sync_backoff_group();
         engine
@@ -715,6 +723,8 @@ impl ConsensusEngine {
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
+            f1_join_view: None,
+            f1_join_entry_arm: None,
         };
         // The restored view's first timer: the base on Profile 1, timeout(c)
         // with the recovered count on the other lines.
@@ -8415,6 +8425,115 @@ mod tests {
             std::time::Duration::ZERO
         );
         assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
+        assert_eq!(am46_deadline(&engine, now), now + 6000);
+    }
+
+    /// A vote log whose Timeout watermark write fails while `fail` is set.
+    #[derive(Debug, Default)]
+    struct FailingTimeoutLog {
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl VoteLogWriter for FailingTimeoutLog {
+        fn record_vote(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+
+        fn record_commit_vote(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+
+        fn record_timeout(&self, _view: u64) -> ConsensusResult<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ConsensusError::VoteLogFsync("injected".into()));
+            }
+            Ok(())
+        }
+
+        fn record_vote_floor(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A 7-member AM46 engine (I = 8 s, P = 1700000800) on a vote log whose
+    /// Timeout write can fail.
+    fn am46_failing_log_engine(
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (
+        ConsensusEngine,
+        Vec<n42_primitives::BlsSecretKey>,
+        mpsc::Receiver<EngineOutput>,
+        Arc<FailingTimeoutLog>,
+    ) {
+        let (mut engine, sks, _vs, rx) = am33_engine(7, 0, (6000, 30000), 0, 1, true);
+        engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(
+            1_700_000_000,
+            8000,
+            Arc::new(|_: &B256| Some(1_700_000_800)),
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+        ));
+        let log = Arc::new(FailingTimeoutLog::default());
+        engine.set_vote_log(log.clone());
+        (engine, sks, rx, log)
+    }
+
+    /// n42-52 ruling on AM46: a failed Timeout journal write in the f+1 join
+    /// counts as "no Timeout signed", so the entry stays anchored. The next
+    /// expiry retries, and its signed Timeout arms the base, unanchored.
+    #[test]
+    fn am46_f1_join_whose_journal_write_fails_stays_anchored() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
+        log.fail.store(true, Ordering::SeqCst);
+        let mut results = Vec::new();
+        for sender in [1u32, 2, 3] {
+            let event = am33_timeout_message(&engine, 3, sender, &sks);
+            results.push(engine.process_event(event));
+        }
+        assert!(results[2].is_err(), "the join's journal write failed");
+        assert_eq!(engine.current_view(), 3, "f+1 entry");
+        assert_eq!(am33_timeouts_sent(&mut rx, 3), 0, "nothing signed");
+        // The entry's arm: the next slot start (1700000808000) + 6 s.
+        assert_eq!(
+            am33_ms(engine.pacemaker().armed_anchor_delay()),
+            6500,
+            "anchored"
+        );
+        assert_eq!(am46_deadline(&engine, now), 1_700_000_814_000);
+        assert!(engine.f1_join_view.is_none() && engine.f1_join_entry_arm.is_none());
+
+        // The expiry retries; signed, it arms now + base_eff.
+        log.fail.store(false, Ordering::SeqCst);
+        engine.on_timeout().expect("retry");
+        assert_eq!(am33_timeouts_sent(&mut rx, 3), 1);
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am46_deadline(&engine, now), now + 6000);
+    }
+
+    /// The ordinary timer expiry is unchanged: when its journal write fails
+    /// the timer is still re-armed at the base from now, so the next expiry
+    /// retries.
+    #[test]
+    fn am46_timer_expiry_whose_journal_write_fails_still_rearms_the_base() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let (mut engine, _sks, mut rx, log) = am46_failing_log_engine(clock);
+        // The start's anchored arm.
+        engine.restore_timeout_count(None, None);
+        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
+        log.fail.store(true, Ordering::SeqCst);
+        assert!(engine.on_timeout().is_err());
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0);
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
         assert_eq!(am46_deadline(&engine, now), now + 6000);
     }
 

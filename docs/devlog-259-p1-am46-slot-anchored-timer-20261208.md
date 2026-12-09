@@ -165,3 +165,28 @@ This follow-up is on branch `fix/am46-view1-and-f1-join`, off `ca59e51f`. #150 i
     view 8 with `rotateOnTimeoutView` ≤ 1 and tenure 8.
   - `N42_STARTUP_DELAY_MS` plays no part on Profile 1: it is not on the V14-4 env allowlist, so the node refuses to
     start with it set, and the warmup is always the 500 ms default.
+
+## 8. Ruling: a join whose Timeout is not signed stays anchored (n42-52, 2026-12-09)
+
+- **The rule.** In the f+1 join, a failed Timeout journal write counts as "no Timeout signed", so the entry stays
+  anchored.
+- **Before.** `on_timeout` re-arms `now + base_eff` before it journals and signs. A journal failure in the join
+  therefore left the unanchored arm with nothing sent (review nit N4).
+- **Now.**
+  - `collect_future_timeout` marks the view it enters by f+1 (`f1_join_view`) for the length of the entry and join.
+  - On Profile 1, `on_timeout` for that view takes a snapshot of the entry's arm before the base re-arm.
+  - If `sign_and_emit_timeout` fails (journal write, or a full output channel), `give_up_view` puts the snapshot back:
+    the same absolute deadline, `anchor + timeout(c)`.
+  - The re-arm still comes before the signing, so the order that keeps the event loop from spinning is unchanged.
+- **Not changed.** An ordinary timer expiry holds no snapshot. When its journal write fails, the base re-arm stays and
+  the next expiry retries. Other product lines are unchanged.
+- **After the failure.** The member is in the view with phase TimedOut and `c` counted, as before. When the anchored
+  timer expires, the repeat path signs the Timeout and arms `now + base_eff`.
+- **Precedence, confirmed by the same ruling.** Entering a view this member already sent a Timeout in is unanchored
+  (section 6), and that wins over the f+1 rule. This was already the case: `arm_entry_timer` arms the base for such a
+  view, and `may_join_timeouts` keeps it out of the join, so no snapshot is taken.
+- **Tests.**
+  - `am46_f1_join_whose_journal_write_fails_stays_anchored`: a vote log whose Timeout write fails; the entry keeps
+    anchor delay 6500 ms and deadline 1700000814000, nothing is sent, and the retry arms `now + 6000`. It fails
+    without the restore.
+  - `am46_timer_expiry_whose_journal_write_fails_still_rearms_the_base`: the ordinary expiry still arms `now + 6000`.
