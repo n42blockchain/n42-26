@@ -34,7 +34,8 @@ class N42Verifier private constructor(private val nativePtr: Long) {
          *   and kept in app-private, Keystore-protected storage.
          * @param recordDir App-private directory excluded from backup
          *   (e.g. `context.noBackupFilesDir.absolutePath`).
-         * @return A new N42Verifier, or null on an invalid argument or if the record is in use.
+         * @return A new N42Verifier, or null on an invalid argument, if the record is in use, or
+         *   if the record file is present but cannot be read (device still locked: retry later).
          */
         fun createWithKey(
             chainId: Long,
@@ -103,9 +104,12 @@ class N42Verifier private constructor(private val nativePtr: Long) {
     }
 
     /**
-     * Restored key only (record missing, unreadable or corrupt): set signed_floor once,
-     * to the highest final height known; afterwards only heights above it are signed.
-     * @return 0 on success, -6 if already set or not a restored key, -7 on I/O failure.
+     * Restored key only (record missing or corrupt): set signed_floor once; afterwards only
+     * heights above it are signed. Pass a height that is at least the highest height this key
+     * has ever seen or signed, NOT the highest final height (the phone signs before finality).
+     * If unknown, pass the current chain tip or higher.
+     * @return 0 on success, -1 if floor is negative, -6 if already set or not a restored key,
+     *   -7 on I/O failure.
      */
     fun setSignedFloor(floor: Long): Int = nativeSetSignedFloor(nativePtr, floor)
 

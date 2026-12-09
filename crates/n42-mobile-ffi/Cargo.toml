@@ -18,6 +18,8 @@ n42-execution.workspace = true
 
 # Primitives
 alloy-primitives.workspace = true
+alloy-consensus.workspace = true
+alloy-rlp.workspace = true
 
 # reth EVM
 reth-chainspec.workspace = true

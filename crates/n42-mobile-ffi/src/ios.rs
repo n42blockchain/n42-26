@@ -52,7 +52,8 @@
 //!         if ctx == nil { return nil }
 //!     }
 //!
-//!     /// Restored key only: set signed_floor once (highest known final height).
+//!     /// Restored key only: set signed_floor once, to at least the highest height this
+//!     /// key has ever seen or signed (NOT the highest final height).
 //!     func setSignedFloor(_ floor: UInt64) -> Int32 {
 //!         return n42_set_signed_floor(ctx, floor)
 //!     }
@@ -131,8 +132,10 @@
 //!
 //! See the SDK doc `crates/n42-mobile-ffi/README.md` and `n42_verifier_init_with_key`
 //! in the header: a receipt for (height, hash) is signed only after the record is
-//! durable; a restored key (record missing, unreadable or corrupt) signs nothing until
-//! its `signed_floor` is set once, and then only above it.
+//! durable; a restored key (record missing or corrupt) signs nothing until its
+//! `signed_floor` is set once, and then only above it. A record file that is present
+//! but unreadable (device locked before first unlock) makes the init return nil and is
+//! left untouched: retry after unlock. `n42_verifier_init_with_key_ex` returns the reason.
 //!
 //! ## Memory Management
 //!
@@ -171,6 +174,8 @@ mod tests {
         assert!(N42_C_HEADER.contains("n42_disconnect"));
         assert!(N42_C_HEADER.contains("n42_verifier_free"));
         assert!(N42_C_HEADER.contains("n42_verifier_init_with_key"));
+        assert!(N42_C_HEADER.contains("n42_verifier_init_with_key_ex"));
+        assert!(N42_C_HEADER.contains("N42_ERR_INVALID_KEY"));
         assert!(N42_C_HEADER.contains("n42_generate_secret_key"));
         assert!(N42_C_HEADER.contains("n42_set_signed_floor"));
         assert!(N42_C_HEADER.contains("n42_signed_record_info"));

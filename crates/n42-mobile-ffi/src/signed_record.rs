@@ -1,22 +1,36 @@
 //! Durable signed-height record (Light client proof v1, §5 rule 3 "No equivocation").
 //!
-//! The phone keeps, per `(device key, chain_id, genesis G)`, the block hash it
-//! signed at each height above `signed_floor`. Before a receipt signature is
-//! released the record is written durably (temp file, `fsync`, rename, `fsync`
-//! of the directory). The policy is:
+//! The phone keeps, per `(device key, chain_id, genesis G)`, the block hash and
+//! the digest of the full signed message it released at each height above
+//! `signed_floor`. Before a receipt signature is released the record is written
+//! durably (temp file, `fsync`, rename, `fsync` of the directory). The policy is:
 //!
 //! - a height `<= signed_floor` is refused;
-//! - a height that is already recorded is re-signed only for the same hash
-//!   (idempotent re-send); a different hash there is refused;
+//! - a height that is already recorded is re-signed only for the identical
+//!   message (same block hash and same message digest: an idempotent re-send);
+//!   anything else there is refused;
 //! - otherwise the height must be above the highest recorded height (the
 //!   record is monotonic: an unsigned gap below the top is refused, never
 //!   filled).
 //!
-//! A persistent record that is missing, unreadable or corrupt while the key
-//! is present is the "restored key" case: the record never starts empty. The
-//! floor is set once, either explicitly ([`SignedHeightRecord::set_restore_floor`])
-//! or, failing that, to the height of the first verified block offered for
-//! signing (that block is refused, and only later heights are signed).
+//! A persistent record that is missing or corrupt (bad checksum, wrong length,
+//! wrong key) while the key is present is the "restored key" case: the record
+//! never starts empty. The floor is set once, either explicitly
+//! ([`SignedHeightRecord::set_restore_floor`]) or, failing that, to the height
+//! of the first verified block offered for signing (that block is refused, and
+//! only later heights are signed).
+//!
+//! A record file that is present but cannot be read (any read error other than
+//! "not found": a locked device, `EACCES`, `EIO`) is NOT the restored-key case.
+//! The open fails and the file is left untouched, so a record that is intact
+//! but temporarily out of reach is never replaced.
+//!
+//! One context per record: the open is refused while the same record id is
+//! open in this process (whatever directory it was opened through), and an
+//! exclusive lock on `<record>.lock` is held for the life of the record, so a
+//! second process on the same directory is refused too. Two processes using
+//! two different directories for one key cannot be detected here; the app must
+//! use one record directory per key.
 //!
 //! An ephemeral record (the legacy `n42_verifier_init`, which generates a new
 //! random key on every start) lives only in memory: that key has never signed
@@ -32,8 +46,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use tracing::{info, warn};
 
-/// File magic: "N42SHR" + format version 1 (2 bytes, big-endian).
-pub(crate) const RECORD_MAGIC: [u8; 8] = *b"N42SHR\x00\x01";
+/// Record format version. Version 2 added the signed-message digest to each
+/// entry. Version 1 (entries of `height ‖ block_hash` only) was never released;
+/// a file with that version fails the magic check and is handled as corrupt.
+pub(crate) const RECORD_FORMAT_VERSION: u16 = 2;
+
+/// File magic: "N42SHR" + format version (2 bytes, big-endian).
+pub(crate) const RECORD_MAGIC: [u8; 8] = *b"N42SHR\x00\x02";
 
 /// Domain separator for the record id.
 pub(crate) const RECORD_ID_DOMAIN: &[u8] = b"N42/phone-signed-height-record/v1";
@@ -43,12 +62,13 @@ pub(crate) const RECORD_ID_DOMAIN: &[u8] = b"N42/phone-signed-height-record/v1";
 pub(crate) const MAX_ENTRIES: usize = 1024;
 
 const HEADER_LEN: usize = 8 + 48 + 8 + 32 + 8 + 4;
-const ENTRY_LEN: usize = 8 + 32;
+const ENTRY_LEN: usize = 8 + 32 + 32;
 const CHECKSUM_LEN: usize = 32;
 
-/// Record files currently open in this process; a second context on the same
-/// file would race on it, so it is refused.
-static OPEN_RECORDS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+/// Record ids currently open in this process. Keyed by record id, not by
+/// path: a second context for the same `(key, chain, genesis)` is refused even
+/// when it names another directory, where it would start a second record.
+static OPEN_RECORDS: LazyLock<Mutex<HashSet<B256>>> = LazyLock::new(Default::default);
 
 /// What a record is bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +95,14 @@ impl RecordKey {
     }
 }
 
+/// What was signed at one height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SignedEntry {
+    pub block_hash: B256,
+    /// `sha256` of the exact message the signature covers.
+    pub message_digest: B256,
+}
+
 /// The lower bound below which nothing is signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Floor {
@@ -93,7 +121,6 @@ pub(crate) enum LoadOutcome {
     Ephemeral,
     Loaded,
     Missing,
-    Unreadable,
     Corrupt,
 }
 
@@ -102,7 +129,7 @@ pub(crate) enum LoadOutcome {
 pub(crate) enum Authorization {
     /// New height recorded durably.
     Recorded,
-    /// Same `(height, hash)` was recorded before: idempotent re-send.
+    /// The identical message was recorded before: idempotent re-send.
     AlreadyRecorded,
 }
 
@@ -116,14 +143,20 @@ pub(crate) enum RecordError {
         signed: B256,
         offered: B256,
     },
+    #[error(
+        "height {height} already signed for {block_hash} with another message, refusing a second one"
+    )]
+    MessageMismatch { height: u64, block_hash: B256 },
     #[error("height {height} is below the last signed height {last} and was not signed")]
     NotMonotonic { height: u64, last: u64 },
     #[error("restored key: signed_floor set to {floor}; signing only above it")]
     FloorSetOnRestore { floor: u64 },
     #[error("signed_floor can only be set once, for a restored key")]
     FloorAlreadySet,
-    #[error("record {0} is already open in this process")]
+    #[error("record {0} is already open (in this process or another one)")]
     InUse(String),
+    #[error("record {path} is present but cannot be read; left untouched: {source}")]
+    Unreadable { path: String, source: io::Error },
     #[error("record write failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -131,18 +164,38 @@ pub(crate) enum RecordError {
 impl RecordError {
     /// Whether this is a policy refusal (as opposed to an I/O failure).
     pub(crate) fn is_refusal(&self) -> bool {
-        !matches!(self, Self::Io(_) | Self::InUse(_) | Self::FloorAlreadySet)
+        !matches!(
+            self,
+            Self::Io(_) | Self::InUse(_) | Self::Unreadable { .. } | Self::FloorAlreadySet
+        )
     }
 }
 
 /// Removes the record id from [`OPEN_RECORDS`] on drop.
 #[derive(Debug)]
-struct OpenGuard(PathBuf);
+struct OpenGuard(B256);
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
         let mut open = OPEN_RECORDS.lock().unwrap_or_else(|p| p.into_inner());
         open.remove(&self.0);
+    }
+}
+
+/// The exclusive lock on `<record>.lock`, released on drop.
+///
+/// The lock is released explicitly instead of by closing the file: a child
+/// process forked at that moment holds a copy of the descriptor until its
+/// `exec`, and the lock would stay held through that copy, refusing an
+/// immediate reopen.
+#[derive(Debug)]
+struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            warn!(error = %e, "could not release the signed-height record lock");
+        }
     }
 }
 
@@ -153,6 +206,8 @@ enum Backing {
         dir: PathBuf,
         path: PathBuf,
         tmp: PathBuf,
+        /// Holds the exclusive lock on `<record>.lock` until the record is dropped.
+        _lock: LockFile,
         _guard: OpenGuard,
     },
 }
@@ -163,7 +218,7 @@ pub(crate) struct SignedHeightRecord {
     key: RecordKey,
     record_id: B256,
     floor: Floor,
-    entries: BTreeMap<u64, B256>,
+    entries: BTreeMap<u64, SignedEntry>,
     backing: Backing,
     load: LoadOutcome,
     /// Test-only fault: fail after the temp file is synced, before the rename.
@@ -188,21 +243,45 @@ impl SignedHeightRecord {
 
     /// Opens (or prepares) the persistent record of `key` under `dir`.
     ///
-    /// A missing, unreadable or corrupt record yields [`Floor::Pending`]; a
-    /// corrupt file is moved aside (`*.corrupt-<unix_ms>`) for inspection.
+    /// A missing or corrupt record yields [`Floor::Pending`]; a corrupt file is
+    /// moved aside (`*.corrupt-<unix_ms>`) for inspection. A record that is
+    /// present but cannot be read fails the open with
+    /// [`RecordError::Unreadable`] and is left untouched. A record that is
+    /// already open, in this process (by record id) or in another one (lock
+    /// file), fails with [`RecordError::InUse`].
     pub(crate) fn open(dir: &Path, key: RecordKey) -> Result<Self, RecordError> {
         let record_id = key.record_id();
         fs::create_dir_all(dir)?;
+        // Canonicalize once: every path below is derived from this, so a
+        // relative `dir` keeps working after a later change of directory.
+        let dir = dir.canonicalize()?;
         let name = key.file_name();
-        let path = dir.canonicalize()?.join(&name);
+        let path = dir.join(&name);
+        let tmp = dir.join(format!("{name}.tmp"));
         {
             let mut open = OPEN_RECORDS.lock().unwrap_or_else(|p| p.into_inner());
-            if !open.insert(path.clone()) {
+            if !open.insert(record_id) {
                 return Err(RecordError::InUse(path.display().to_string()));
             }
         }
-        let guard = OpenGuard(path.clone());
-        let tmp = dir.join(format!("{name}.tmp"));
+        let guard = OpenGuard(record_id);
+
+        // Exclusive advisory lock against a second process on this directory.
+        // A filesystem without lock support fails the open (fail closed).
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{name}.lock")))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(RecordError::InUse(path.display().to_string()));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(RecordError::Io(e)),
+        }
+        let lock = LockFile(lock);
 
         let (floor, entries, load) = match fs::read(&path) {
             Ok(bytes) => match decode(&bytes, &key) {
@@ -225,8 +304,14 @@ impl SignedHeightRecord {
                 (Floor::Pending, BTreeMap::new(), LoadOutcome::Missing)
             }
             Err(e) => {
-                warn!(%record_id, error = %e, "signed-height record unreadable; restored-key case");
-                (Floor::Pending, BTreeMap::new(), LoadOutcome::Unreadable)
+                // Present but out of reach (locked device, EACCES, EIO): the
+                // record may be intact. Never treat it as lost; never write
+                // over it. The caller retries the open later.
+                warn!(%record_id, error = %e, "signed-height record unreadable; open refused");
+                return Err(RecordError::Unreadable {
+                    path: path.display().to_string(),
+                    source: e,
+                });
             }
         };
         // A stale temp file is a write that never got renamed: never signed.
@@ -238,9 +323,10 @@ impl SignedHeightRecord {
             floor,
             entries,
             backing: Backing::File {
-                dir: dir.to_path_buf(),
+                dir,
                 path,
                 tmp,
+                _lock: lock,
                 _guard: guard,
             },
             load,
@@ -255,7 +341,9 @@ impl SignedHeightRecord {
     }
 
     pub(crate) fn last_signed(&self) -> Option<(u64, B256)> {
-        self.entries.last_key_value().map(|(h, b)| (*h, *b))
+        self.entries
+            .last_key_value()
+            .map(|(h, e)| (*h, e.block_hash))
     }
 
     /// Sets `signed_floor` of a restored key, once, durably.
@@ -272,12 +360,15 @@ impl SignedHeightRecord {
         Ok(())
     }
 
-    /// Decides whether `(height, hash)` may be signed and, if it is new,
-    /// records it durably before returning. The caller signs only on `Ok`.
+    /// Decides whether the message with digest `message_digest`, for block
+    /// `hash` at `height`, may be signed and, if the height is new, records it
+    /// durably before returning. The caller signs only on `Ok`, and only the
+    /// message whose digest it passed.
     pub(crate) fn authorize(
         &mut self,
         height: u64,
         hash: B256,
+        message_digest: B256,
     ) -> Result<Authorization, RecordError> {
         match self.floor {
             Floor::Pending => {
@@ -292,14 +383,21 @@ impl SignedHeightRecord {
             _ => {}
         }
         if let Some(signed) = self.entries.get(&height) {
-            return if *signed == hash {
-                Ok(Authorization::AlreadyRecorded)
-            } else {
+            return if signed.block_hash != hash {
                 Err(RecordError::Equivocation {
                     height,
-                    signed: *signed,
+                    signed: signed.block_hash,
                     offered: hash,
                 })
+            } else if signed.message_digest != message_digest {
+                // Same block hash, but another message (for example another
+                // receipts root): a second signature at this height.
+                Err(RecordError::MessageMismatch {
+                    height,
+                    block_hash: hash,
+                })
+            } else {
+                Ok(Authorization::AlreadyRecorded)
             };
         }
         if let Some((last, _)) = self.last_signed()
@@ -309,7 +407,13 @@ impl SignedHeightRecord {
         }
 
         let prev_floor = self.floor;
-        self.entries.insert(height, hash);
+        self.entries.insert(
+            height,
+            SignedEntry {
+                block_hash: hash,
+                message_digest,
+            },
+        );
         let mut pruned = Vec::new();
         while self.entries.len() > MAX_ENTRIES {
             if let Some((h, b)) = self.entries.pop_first() {
@@ -336,6 +440,7 @@ impl SignedHeightRecord {
         serde_json::json!({
             "record_id": format!("{:#x}", self.record_id),
             "persistent": matches!(self.backing, Backing::File { .. }),
+            "format_version": RECORD_FORMAT_VERSION,
             "load": self.load,
             "chain_id": self.key.chain_id,
             "genesis": format!("{:#x}", self.key.genesis),
@@ -399,11 +504,15 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// Serializes a record.
 ///
 /// ```text
-/// magic 8 ‖ pubkey 48 ‖ chain_id u64 LE ‖ genesis 32 ‖ signed_floor u64 LE ‖ count u32 LE
-/// ‖ count × (height u64 LE ‖ block_hash 32), heights strictly ascending, all > signed_floor
+/// magic 8 ("N42SHR" ‖ version u16 BE = 2) ‖ pubkey 48 ‖ chain_id u64 LE ‖ genesis 32
+/// ‖ signed_floor u64 LE ‖ count u32 LE
+/// ‖ count × (height u64 LE ‖ block_hash 32 ‖ message_digest 32),
+///   heights strictly ascending, all > signed_floor
 /// ‖ sha256(all preceding bytes) 32
 /// ```
-pub(crate) fn encode(key: &RecordKey, floor: u64, entries: &BTreeMap<u64, B256>) -> Vec<u8> {
+///
+/// `message_digest` is `sha256` of the exact bytes the receipt signature covers.
+pub(crate) fn encode(key: &RecordKey, floor: u64, entries: &BTreeMap<u64, SignedEntry>) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + entries.len() * ENTRY_LEN + CHECKSUM_LEN);
     out.extend_from_slice(&RECORD_MAGIC);
     out.extend_from_slice(&key.pubkey);
@@ -411,9 +520,10 @@ pub(crate) fn encode(key: &RecordKey, floor: u64, entries: &BTreeMap<u64, B256>)
     out.extend_from_slice(key.genesis.as_slice());
     out.extend_from_slice(&floor.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (h, b) in entries {
+    for (h, e) in entries {
         out.extend_from_slice(&h.to_le_bytes());
-        out.extend_from_slice(b.as_slice());
+        out.extend_from_slice(e.block_hash.as_slice());
+        out.extend_from_slice(e.message_digest.as_slice());
     }
     let sum = Sha256::digest(&out);
     out.extend_from_slice(&sum);
@@ -424,7 +534,7 @@ pub(crate) fn encode(key: &RecordKey, floor: u64, entries: &BTreeMap<u64, B256>)
 pub(crate) fn decode(
     bytes: &[u8],
     key: &RecordKey,
-) -> Result<(u64, BTreeMap<u64, B256>), &'static str> {
+) -> Result<(u64, BTreeMap<u64, SignedEntry>), &'static str> {
     if bytes.len() < HEADER_LEN + CHECKSUM_LEN {
         return Err("short record");
     }
@@ -462,7 +572,13 @@ pub(crate) fn decode(
             return Err("heights not ascending above floor");
         }
         prev = h;
-        entries.insert(h, B256::from_slice(&body[o + 8..o + ENTRY_LEN]));
+        entries.insert(
+            h,
+            SignedEntry {
+                block_hash: B256::from_slice(&body[o + 8..o + 40]),
+                message_digest: B256::from_slice(&body[o + 40..o + ENTRY_LEN]),
+            },
+        );
     }
     Ok((floor, entries))
 }
@@ -483,6 +599,21 @@ mod tests {
         B256::repeat_byte(b)
     }
 
+    impl SignedHeightRecord {
+        /// `authorize` with a message digest derived from the hash, for tests
+        /// that only vary the block hash.
+        fn auth(&mut self, height: u64, hash: B256) -> Result<Authorization, RecordError> {
+            self.authorize(height, hash, hash)
+        }
+    }
+
+    fn entry(b: u8) -> SignedEntry {
+        SignedEntry {
+            block_hash: h(b),
+            message_digest: h(b),
+        }
+    }
+
     /// Opens a record and sets its floor (the normal state after first use).
     fn open_with_floor(dir: &Path, k: RecordKey, floor: u64) -> SignedHeightRecord {
         let mut r = SignedHeightRecord::open(dir, k).unwrap();
@@ -495,47 +626,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut r = open_with_floor(dir.path(), key(1, 7, 9), 10);
         assert!(matches!(
-            r.authorize(10, h(1)),
+            r.auth(10, h(1)),
             Err(RecordError::BelowFloor { .. })
         ));
-        assert_eq!(r.authorize(11, h(1)).unwrap(), Authorization::Recorded);
-        assert_eq!(r.authorize(13, h(3)).unwrap(), Authorization::Recorded);
-        assert_eq!(
-            r.authorize(11, h(1)).unwrap(),
-            Authorization::AlreadyRecorded
-        );
+        assert_eq!(r.auth(11, h(1)).unwrap(), Authorization::Recorded);
+        assert_eq!(r.auth(13, h(3)).unwrap(), Authorization::Recorded);
+        assert_eq!(r.auth(11, h(1)).unwrap(), Authorization::AlreadyRecorded);
         assert!(matches!(
-            r.authorize(13, h(4)),
+            r.auth(13, h(4)),
             Err(RecordError::Equivocation { .. })
         ));
         // Unsigned gap below the top is refused (monotonic).
         assert!(matches!(
-            r.authorize(12, h(2)),
+            r.auth(12, h(2)),
             Err(RecordError::NotMonotonic { .. })
         ));
-        assert_eq!(r.authorize(14, h(4)).unwrap(), Authorization::Recorded);
+        assert_eq!(r.auth(14, h(4)).unwrap(), Authorization::Recorded);
     }
 
     #[test]
     fn record_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let k = key(1, 7, 9);
+        let k = key(21, 7, 9);
         {
             let mut r = open_with_floor(dir.path(), k, 0);
-            r.authorize(5, h(5)).unwrap();
+            r.auth(5, h(5)).unwrap();
         }
         let mut r = SignedHeightRecord::open(dir.path(), k).unwrap();
         assert_eq!(r.load, LoadOutcome::Loaded);
         assert_eq!(r.floor(), Floor::At(0));
         assert_eq!(r.last_signed(), Some((5, h(5))));
-        assert!(r.authorize(5, h(6)).is_err());
-        assert!(r.authorize(4, h(4)).is_err());
+        assert!(r.auth(5, h(6)).is_err());
+        assert!(r.auth(4, h(4)).is_err());
     }
 
     /// Child half of the crash test: record, then die before any send.
     fn crash_child(dir: &Path) -> ! {
-        let mut r = open_with_floor(dir, key(2, 7, 9), 100);
-        assert_eq!(r.authorize(101, h(0xaa)).unwrap(), Authorization::Recorded);
+        let mut r = open_with_floor(dir, key(22, 7, 9), 100);
+        assert_eq!(r.auth(101, h(0xaa)).unwrap(), Authorization::Recorded);
         // The signature would be built and sent here; the process dies first.
         std::process::abort();
     }
@@ -561,29 +689,29 @@ mod tests {
             .unwrap();
         assert!(!status.success(), "child must die by abort");
 
-        let mut r = SignedHeightRecord::open(dir.path(), key(2, 7, 9)).unwrap();
+        let mut r = SignedHeightRecord::open(dir.path(), key(22, 7, 9)).unwrap();
         assert_eq!(r.load, LoadOutcome::Loaded);
         assert_eq!(r.last_signed(), Some((101, h(0xaa))));
         // Idempotent re-send of the same (height, hash).
         assert_eq!(
-            r.authorize(101, h(0xaa)).unwrap(),
+            r.auth(101, h(0xaa)).unwrap(),
             Authorization::AlreadyRecorded
         );
         // A different hash at that height is refused.
         assert!(matches!(
-            r.authorize(101, h(0xbb)),
+            r.auth(101, h(0xbb)),
             Err(RecordError::Equivocation { .. })
         ));
-        assert_eq!(r.authorize(102, h(0xbb)).unwrap(), Authorization::Recorded);
+        assert_eq!(r.auth(102, h(0xbb)).unwrap(), Authorization::Recorded);
     }
 
     #[test]
     fn second_key_and_second_chain_are_independent() {
         let dir = tempfile::tempdir().unwrap();
-        let a = key(1, 7, 9);
-        let b_key = key(2, 7, 9);
-        let b_chain = key(1, 8, 9);
-        let b_genesis = key(1, 7, 10);
+        let a = key(23, 7, 9);
+        let b_key = key(24, 7, 9);
+        let b_chain = key(23, 8, 9);
+        let b_genesis = key(23, 7, 10);
         let ids: HashSet<_> = [a, b_key, b_chain, b_genesis]
             .iter()
             .map(RecordKey::record_id)
@@ -591,7 +719,7 @@ mod tests {
         assert_eq!(ids.len(), 4);
 
         let mut ra = open_with_floor(dir.path(), a, 0);
-        ra.authorize(50, h(1)).unwrap();
+        ra.auth(50, h(1)).unwrap();
         for other in [b_key, b_chain, b_genesis] {
             // The other record starts in the restored-key state: it neither
             // shares nor resets record a.
@@ -599,13 +727,13 @@ mod tests {
             assert_eq!(ro.load, LoadOutcome::Missing);
             assert_eq!(ro.floor(), Floor::Pending);
             ro.set_restore_floor(0).unwrap();
-            assert_eq!(ro.authorize(50, h(2)).unwrap(), Authorization::Recorded);
-            ro.authorize(60, h(2)).unwrap();
+            assert_eq!(ro.auth(50, h(2)).unwrap(), Authorization::Recorded);
+            ro.auth(60, h(2)).unwrap();
         }
         drop(ra);
         let mut ra = SignedHeightRecord::open(dir.path(), a).unwrap();
         assert_eq!(ra.last_signed(), Some((50, h(1))));
-        assert!(ra.authorize(50, h(2)).is_err());
+        assert!(ra.auth(50, h(2)).is_err());
         // A record file copied under another key's name is rejected as corrupt.
         drop(ra);
         fs::copy(
@@ -640,17 +768,17 @@ mod tests {
         // Nothing is written while the floor is pending.
         assert!(!dir.path().join(k.file_name()).exists());
         assert!(matches!(
-            r.authorize(200, h(1)),
+            r.auth(200, h(1)),
             Err(RecordError::FloorSetOnRestore { floor: 200 })
         ));
         assert_eq!(r.floor(), Floor::At(200));
-        assert!(r.authorize(200, h(1)).is_err());
-        assert!(r.authorize(150, h(1)).is_err());
+        assert!(r.auth(200, h(1)).is_err());
+        assert!(r.auth(150, h(1)).is_err());
         assert!(matches!(
             r.set_restore_floor(10),
             Err(RecordError::FloorAlreadySet)
         ));
-        assert_eq!(r.authorize(201, h(1)).unwrap(), Authorization::Recorded);
+        assert_eq!(r.auth(201, h(1)).unwrap(), Authorization::Recorded);
         drop(r);
         // The floor is durable: reopening is not a restore again.
         let r = SignedHeightRecord::open(dir.path(), k).unwrap();
@@ -664,8 +792,8 @@ mod tests {
         let k = key(5, 7, 9);
         let mut r = SignedHeightRecord::open(dir.path(), k).unwrap();
         r.set_restore_floor(300).unwrap();
-        assert!(r.authorize(300, h(1)).is_err());
-        assert_eq!(r.authorize(301, h(1)).unwrap(), Authorization::Recorded);
+        assert!(r.auth(300, h(1)).is_err());
+        assert_eq!(r.auth(301, h(1)).unwrap(), Authorization::Recorded);
     }
 
     #[test]
@@ -682,7 +810,7 @@ mod tests {
             let k = key(6, 7, 9);
             {
                 let mut r = open_with_floor(dir.path(), k, 0);
-                r.authorize(400, h(1)).unwrap();
+                r.auth(400, h(1)).unwrap();
             }
             let path = dir.path().join(k.file_name());
             let mut bytes = fs::read(&path).unwrap();
@@ -700,20 +828,211 @@ mod tests {
                 .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
             assert!(aside, "{name}");
             // Never starts empty: the first block sets the floor and is refused.
-            assert!(r.authorize(401, h(2)).is_err(), "{name}");
-            assert!(r.authorize(400, h(2)).is_err(), "{name}");
-            assert_eq!(r.authorize(402, h(2)).unwrap(), Authorization::Recorded);
+            assert!(r.auth(401, h(2)).is_err(), "{name}");
+            assert!(r.auth(400, h(2)).is_err(), "{name}");
+            assert_eq!(r.auth(402, h(2)).unwrap(), Authorization::Recorded);
         }
     }
 
+    /// H1: a record that exists but cannot be read is not a lost record. The
+    /// open fails, so there is no context to sign with, and the file survives.
+    #[cfg(unix)]
     #[test]
-    fn unreadable_record_is_restored_key_case() {
+    fn unreadable_record_fails_open_and_keeps_every_entry() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let k = key(7, 7, 9);
-        // A directory where the record file should be: read fails, not NotFound.
-        fs::create_dir(dir.path().join(k.file_name())).unwrap();
+        {
+            let mut r = open_with_floor(dir.path(), k, 999);
+            for i in 1000..=1010 {
+                r.auth(i, h(0xaa)).unwrap();
+            }
+        }
+        let path = dir.path().join(k.file_name());
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_ok() {
+            // Running as root: mode bits do not make the file unreadable.
+            return;
+        }
+        // Every attempt fails; none of them leaves a context that could sign
+        // (before the fix the first packet at 1005 set the floor and 1006 was
+        // then signed with a second hash).
+        for _ in 0..2 {
+            assert!(matches!(
+                SignedHeightRecord::open(dir.path(), k),
+                Err(RecordError::Unreadable { .. })
+            ));
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before, "record left untouched");
+        let moved_aside = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(!moved_aside);
+
+        // Readable again: the whole record is back and still binds.
+        let mut r = SignedHeightRecord::open(dir.path(), k).unwrap();
+        assert_eq!(r.load, LoadOutcome::Loaded);
+        assert_eq!(r.floor(), Floor::At(999));
+        assert_eq!(r.entries.len(), 11);
+        assert!(matches!(
+            r.auth(1005, h(0xbb)),
+            Err(RecordError::Equivocation { .. })
+        ));
+        assert!(matches!(
+            r.auth(1006, h(0xbb)),
+            Err(RecordError::Equivocation { .. })
+        ));
+        assert_eq!(
+            r.auth(1006, h(0xaa)).unwrap(),
+            Authorization::AlreadyRecorded
+        );
+        assert_eq!(r.auth(1011, h(0xbb)).unwrap(), Authorization::Recorded);
+    }
+
+    /// A read error that is not "not found" (here: a directory in the record's
+    /// place) fails the open as well, and the failed open releases the record.
+    #[test]
+    fn non_notfound_read_error_fails_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key(12, 7, 9);
+        let blocker = dir.path().join(k.file_name());
+        fs::create_dir(&blocker).unwrap();
+        assert!(matches!(
+            SignedHeightRecord::open(dir.path(), k),
+            Err(RecordError::Unreadable { .. })
+        ));
+        assert!(blocker.is_dir());
+        fs::remove_dir(&blocker).unwrap();
         let r = SignedHeightRecord::open(dir.path(), k).unwrap();
-        assert_eq!(r.load, LoadOutcome::Unreadable);
+        assert_eq!(r.load, LoadOutcome::Missing);
+        assert_eq!(r.floor(), Floor::Pending);
+    }
+
+    /// M2: a re-send is signed only for the identical message.
+    #[test]
+    fn same_hash_with_another_message_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key(13, 7, 9);
+        let mut r = open_with_floor(dir.path(), k, 0);
+        assert_eq!(
+            r.authorize(5, h(1), h(0x10)).unwrap(),
+            Authorization::Recorded
+        );
+        assert_eq!(
+            r.authorize(5, h(1), h(0x10)).unwrap(),
+            Authorization::AlreadyRecorded
+        );
+        assert!(matches!(
+            r.authorize(5, h(1), h(0x11)),
+            Err(RecordError::MessageMismatch { height: 5, .. })
+        ));
+        assert!(
+            RecordError::MessageMismatch {
+                height: 5,
+                block_hash: h(1)
+            }
+            .is_refusal()
+        );
+        drop(r);
+        // The digest is durable.
+        let mut r = SignedHeightRecord::open(dir.path(), k).unwrap();
+        assert!(matches!(
+            r.authorize(5, h(1), h(0x11)),
+            Err(RecordError::MessageMismatch { .. })
+        ));
+        assert_eq!(
+            r.authorize(5, h(1), h(0x10)).unwrap(),
+            Authorization::AlreadyRecorded
+        );
+    }
+
+    /// M3: one key cannot be opened through two directories in one process.
+    #[test]
+    fn same_key_through_two_directories_is_refused() {
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let k = key(14, 7, 9);
+        let mut ra = open_with_floor(dir_a.path(), k, 0);
+        ra.auth(10, h(0xaa)).unwrap();
+        assert!(matches!(
+            SignedHeightRecord::open(dir_b.path(), k),
+            Err(RecordError::InUse(_))
+        ));
+        // The refused open wrote no record in the second directory.
+        assert!(!dir_b.path().join(k.file_name()).exists());
+        drop(ra);
+        SignedHeightRecord::open(dir_b.path(), k).unwrap();
+    }
+
+    /// M3: the lock file refuses a second holder. Another process is stood in
+    /// for by a second open file description, which `flock` treats the same.
+    #[test]
+    fn lock_file_held_elsewhere_refuses_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key(15, 7, 9);
+        let lock_path = dir.path().join(format!("{}.lock", k.file_name()));
+        let other = File::create(&lock_path).unwrap();
+        other.try_lock().unwrap();
+        assert!(matches!(
+            SignedHeightRecord::open(dir.path(), k),
+            Err(RecordError::InUse(_))
+        ));
+        // Unlock, not just close: see `LockFile`.
+        other.unlock().unwrap();
+        drop(other);
+        let r = SignedHeightRecord::open(dir.path(), k).unwrap();
+        // The record holds the lock for as long as it lives.
+        let probe = File::open(&lock_path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(r);
+        probe.try_lock().unwrap();
+    }
+
+    /// L2: a relative directory is resolved once at open.
+    #[test]
+    fn paths_are_derived_from_the_canonical_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key(16, 7, 9);
+        let dotted = dir.path().join("a").join("..").join("rec");
+        fs::create_dir_all(dir.path().join("a")).unwrap();
+        let r = SignedHeightRecord::open(&dotted, k).unwrap();
+        let Backing::File {
+            dir: d, path, tmp, ..
+        } = &r.backing
+        else {
+            panic!("persistent record expected");
+        };
+        let canon = dir.path().join("rec").canonicalize().unwrap();
+        assert_eq!(d, &canon);
+        assert_eq!(path.parent(), Some(canon.as_path()));
+        assert_eq!(tmp.parent(), Some(canon.as_path()));
+    }
+
+    /// A file in the unreleased version 1 layout is not read as version 2.
+    #[test]
+    fn version_1_file_is_handled_as_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = key(17, 7, 9);
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"N42SHR\x00\x01");
+        v1.extend_from_slice(&k.pubkey);
+        v1.extend_from_slice(&k.chain_id.to_le_bytes());
+        v1.extend_from_slice(k.genesis.as_slice());
+        v1.extend_from_slice(&0u64.to_le_bytes());
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&5u64.to_le_bytes());
+        v1.extend_from_slice(h(5).as_slice());
+        let sum = Sha256::digest(&v1);
+        v1.extend_from_slice(&sum);
+        assert_eq!(decode(&v1, &k), Err("bad magic or version"));
+        fs::write(dir.path().join(k.file_name()), &v1).unwrap();
+        let r = SignedHeightRecord::open(dir.path(), k).unwrap();
+        assert_eq!(r.load, LoadOutcome::Corrupt);
         assert_eq!(r.floor(), Floor::Pending);
     }
 
@@ -721,8 +1040,11 @@ mod tests {
     fn decode_rejects_unordered_or_floor_entries() {
         let k = key(8, 7, 9);
         let mut entries = BTreeMap::new();
-        entries.insert(5, h(5));
+        entries.insert(5, entry(5));
         let ok = encode(&k, 4, &entries);
+        assert_eq!(ok.len(), HEADER_LEN + ENTRY_LEN + CHECKSUM_LEN);
+        assert_eq!(ENTRY_LEN, 72);
+        assert_eq!(decode(&ok, &k).unwrap().1.get(&5), Some(&entry(5)));
         assert!(decode(&ok, &k).is_ok());
         // Entry at the floor.
         let bad = encode(&k, 5, &entries);
@@ -731,6 +1053,7 @@ mod tests {
         let mut body = ok[..ok.len() - CHECKSUM_LEN].to_vec();
         body[104..108].copy_from_slice(&2u32.to_le_bytes());
         body.extend_from_slice(&3u64.to_le_bytes());
+        body.extend_from_slice(h(3).as_slice());
         body.extend_from_slice(h(3).as_slice());
         let sum = Sha256::digest(&body);
         body.extend_from_slice(&sum);
@@ -744,14 +1067,14 @@ mod tests {
         let path = dir.path().join(k.file_name());
         let tmp = dir.path().join(format!("{}.tmp", k.file_name()));
         let mut r = open_with_floor(dir.path(), k, 0);
-        r.authorize(10, h(1)).unwrap();
+        r.auth(10, h(1)).unwrap();
         assert!(!tmp.exists(), "temp file renamed away");
         let before = fs::read(&path).unwrap();
 
         // Fault after the temp file is written and synced, before the rename:
         // the committed record is untouched and nothing is authorized.
         r.fail_before_rename = true;
-        assert!(matches!(r.authorize(11, h(2)), Err(RecordError::Io(_))));
+        assert!(matches!(r.auth(11, h(2)), Err(RecordError::Io(_))));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(tmp.exists());
         // In-memory state rolled back too.
@@ -763,13 +1086,14 @@ mod tests {
         assert!(!tmp.exists());
         assert_eq!(r.last_signed(), Some((10, h(1))));
         // 11 was never released, so it may still be signed (once).
-        assert_eq!(r.authorize(11, h(3)).unwrap(), Authorization::Recorded);
+        assert_eq!(r.auth(11, h(3)).unwrap(), Authorization::Recorded);
         let only_record: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name())
             .collect();
-        assert_eq!(only_record.len(), 1);
+        // The record and its lock file; no temp file is left behind.
+        assert_eq!(only_record.len(), 2);
     }
 
     #[test]
@@ -778,12 +1102,12 @@ mod tests {
         let k = key(10, 7, 9);
         let mut r = open_with_floor(dir.path(), k, 0);
         for i in 1..=(MAX_ENTRIES as u64 + 3) {
-            r.authorize(i, B256::with_last_byte(i as u8)).unwrap();
+            r.auth(i, B256::with_last_byte(i as u8)).unwrap();
         }
         assert_eq!(r.entries.len(), MAX_ENTRIES);
         assert_eq!(r.floor(), Floor::At(3));
         assert!(matches!(
-            r.authorize(3, B256::with_last_byte(3)),
+            r.auth(3, B256::with_last_byte(3)),
             Err(RecordError::BelowFloor { .. })
         ));
         drop(r);
@@ -795,12 +1119,9 @@ mod tests {
     #[test]
     fn ephemeral_record_starts_unbounded_but_refuses_equivocation() {
         let mut r = SignedHeightRecord::ephemeral(key(11, 7, 9));
-        assert_eq!(r.authorize(0, h(1)).unwrap(), Authorization::Recorded);
-        assert_eq!(
-            r.authorize(0, h(1)).unwrap(),
-            Authorization::AlreadyRecorded
-        );
-        assert!(r.authorize(0, h(2)).is_err());
+        assert_eq!(r.auth(0, h(1)).unwrap(), Authorization::Recorded);
+        assert_eq!(r.auth(0, h(1)).unwrap(), Authorization::AlreadyRecorded);
+        assert!(r.auth(0, h(2)).is_err());
         assert!(r.set_restore_floor(5).is_err());
     }
 }

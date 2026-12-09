@@ -110,6 +110,9 @@ pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeGenerateSecretKey
 }
 
 /// `N42Verifier.nativeSetSignedFloor(ptr: Long, floor: Long): Int`
+///
+/// A negative `floor` is refused with -1: cast to `u64` it would set the floor
+/// near 2^64, once and for good, and the key would never sign again.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeSetSignedFloor<'caller>(
     _env: EnvUnowned<'caller>,
@@ -117,6 +120,10 @@ pub extern "system" fn Java_com_n42_verifier_N42Verifier_nativeSetSignedFloor<'c
     ptr: jlong,
     floor: jlong,
 ) -> jint {
+    if floor < 0 {
+        tracing::warn!(target: "n42::ffi::android", floor, "negative floor refused in nativeSetSignedFloor");
+        return -1;
+    }
     unsafe { crate::n42_set_signed_floor(ptr as *mut VerifierContext, floor as u64) }
 }
 
