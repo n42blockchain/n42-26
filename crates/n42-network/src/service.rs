@@ -4358,6 +4358,27 @@ impl NetworkService {
                     return;
                 }
                 match decode_gov5_gossip_message(&request.data) {
+                    // AM36 rule 1 / item 5 on Profile 1, as on the gossip
+                    // topics: a message with a field out of range (a
+                    // proposal whose justify QC is not for an earlier view
+                    // among them) is not handed to the node. Like any other
+                    // malformed direct message it is dropped and logged; the
+                    // direct stream has no peer score to lower.
+                    Ok(message)
+                        if self.profile1.is_some()
+                            && crate::gossipsub::profile1::h2_fields_in_range(&message)
+                                .is_err() =>
+                    {
+                        metrics::counter!("n42_profile1_h2_out_of_range_total").increment(1);
+                        metrics::counter!("n42_gov5_h2_direct_rejected_total", "reason" => "out_of_range")
+                            .increment(1);
+                        tracing::warn!(
+                            target: "n42::interop::h2v4",
+                            %peer,
+                            kind = message.kind().as_str(),
+                            "rejected Gov5 direct consensus message with a field out of range"
+                        );
+                    }
                     Ok(message) => {
                         metrics::counter!(
                             "n42_gov5_h2_direct_received_total",
@@ -7569,6 +7590,264 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bound_validator_refuses_direct_h2_v4_from_an_unbound_peer() {
         assert_eq!(unbound_direct_exchange(false).await, (false, false));
+    }
+
+    /// The AM36 test messages for the direct stream: a QC of `view`.
+    fn direct_test_qc(view: u64) -> crate::h2_wire::H2QuorumCertificate {
+        crate::h2_wire::H2QuorumCertificate {
+            view,
+            block_hash: B256::repeat_byte(0x44),
+            aggregate_signature: vec![0xaa; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+        }
+    }
+
+    fn direct_test_proposal(view: u64, justify_view: u64) -> H2Message {
+        H2Message::Proposal(crate::h2_wire::H2Proposal {
+            view,
+            block_hash: B256::repeat_byte(0x45),
+            justify_qc: direct_test_qc(justify_view),
+            proposer: 0,
+            signature: n42_primitives::BlsSecretKey::random()
+                .unwrap()
+                .sign(b"am36"),
+            prepare_qc: None,
+            tx_root_hash: B256::ZERO,
+        })
+    }
+
+    /// What a member is handed from the `hotstuff_direct` stream of an
+    /// authorized peer that sends `messages` one after another: the views of
+    /// the messages handed up, in arrival order.
+    async fn direct_stream_views_handed_up(profile1: bool, messages: Vec<H2Message>) -> Vec<u64> {
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+
+        let (identity, _) = h2_v4_fixture_envelope();
+        let genesis = identity.genesis_hash;
+        let transport = || {
+            if profile1 {
+                profile1_transport()
+            } else {
+                crate::transport::TransportConfig::for_network_size(4)
+            }
+        };
+        let swarm = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            transport(),
+            3,
+            genesis,
+        )
+        .unwrap();
+        let (mut service, _handle, mut consensus_rx, _data_rx) = if profile1 {
+            NetworkService::new_profile1_participant(
+                swarm,
+                HashMap::new(),
+                false,
+                identity.chain_id,
+                genesis,
+                64 << 20,
+            )
+            .unwrap()
+        } else {
+            NetworkService::new_gov5_h2_participant(
+                swarm,
+                HashMap::new(),
+                false,
+                identity.chain_id,
+                genesis,
+            )
+            .unwrap()
+        };
+        // The sender counts as a validator's peer, as the leader's does.
+        service
+            .trust_signed_messages_without_peer_bindings()
+            .unwrap();
+        let service_peer = *service.swarm.local_peer_id();
+        service
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let listen_addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    service.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        let service_task = tokio::spawn(service.run());
+
+        let mut to_send = messages
+            .iter()
+            .map(|message| encode_gov5_gossip_message(message).unwrap())
+            .collect::<std::collections::VecDeque<_>>();
+
+        let mut sender = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            transport(),
+            0,
+            genesis,
+        )
+        .unwrap();
+        sender.dial(listen_addr).unwrap();
+
+        let mut handed_up = Vec::new();
+        let mut identified = false;
+        let mut answered = 0usize;
+        let mut settle_until = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            tokio::select! {
+                event = sender.select_next_some() => match event {
+                    SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Identify(
+                        libp2p::identify::Event::Received { peer_id, .. },
+                    )) if peer_id == service_peer && !identified => {
+                        identified = true;
+                        let data = to_send.pop_front().unwrap();
+                        sender
+                            .behaviour_mut()
+                            .gov5_hotstuff_direct
+                            .send_request(&service_peer, Gov5HotstuffDirectRequest { data });
+                    }
+                    // One message at a time: the next goes out when the
+                    // member has finished with the one before.
+                    SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                        libp2p::request_response::Event::Message {
+                            message: libp2p::request_response::Message::Response { .. },
+                            ..
+                        }
+                        | libp2p::request_response::Event::OutboundFailure { .. },
+                    )) => {
+                        answered += 1;
+                        match to_send.pop_front() {
+                            Some(data) => {
+                                sender.behaviour_mut().gov5_hotstuff_direct.send_request(
+                                    &service_peer,
+                                    Gov5HotstuffDirectRequest { data },
+                                );
+                            }
+                            None => {
+                                settle_until = Some(
+                                    tokio::time::Instant::now() + Duration::from_millis(500),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Some(event) = consensus_rx.recv() => {
+                    if let NetworkEvent::Gov5H2Message { source, message } = event {
+                        assert_eq!(source, *sender.local_peer_id());
+                        assert!(messages.contains(&message));
+                        handed_up.push(crate::gossipsub::profile1::h2_message_view(&message));
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            let now = tokio::time::Instant::now();
+            if settle_until.is_some_and(|at| now >= at) || now > deadline {
+                break;
+            }
+        }
+        service_task.abort();
+        assert_eq!(
+            answered,
+            messages.len(),
+            "every direct message was answered"
+        );
+        handed_up
+    }
+
+    /// A proposal whose justify QC is for its own view, one whose justify QC
+    /// is for a later view, a Decide whose commit QC is for another view,
+    /// and a proposal whose justify QC is for the view before.
+    fn direct_test_am36_messages() -> Vec<H2Message> {
+        vec![
+            direct_test_proposal(200, 200),
+            direct_test_proposal(201, 204),
+            H2Message::Decide(crate::h2_wire::H2Decide {
+                view: 202,
+                block_hash: B256::repeat_byte(0x44),
+                commit_qc: direct_test_qc(201),
+            }),
+            direct_test_proposal(203, 202),
+        ]
+    }
+
+    /// AM36 item 5 on the direct stream (Profile 1): of the four messages
+    /// only the proposal whose justify QC is for an earlier view reaches the
+    /// node; the gossip topics refuse the same three.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile1_direct_stream_drops_h2_messages_with_a_field_out_of_range() {
+        assert_eq!(
+            direct_stream_views_handed_up(true, direct_test_am36_messages()).await,
+            vec![203]
+        );
+    }
+
+    /// Off Profile 1 the direct stream applies no AM36 rule, as the gossip
+    /// topics do not: all four are handed up (the engine refuses the
+    /// proposals itself).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_direct_stream_range_check_is_profile1_only() {
+        assert_eq!(
+            direct_stream_views_handed_up(false, direct_test_am36_messages()).await,
+            vec![200, 201, 202, 203]
+        );
+    }
+
+    /// Ruled 2026-12-09: a Timeout's or a TC's HighQC view is not bounded by
+    /// the message's view. On the Profile-1 direct stream a Timeout, a Vote
+    /// carrying a TC and a NewView whose HighQC is at or above their view
+    /// are all handed up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile1_direct_stream_hands_up_a_high_qc_at_or_above_the_view() {
+        use crate::h2_wire::{H2NewView, H2Timeout, H2TimeoutCertificate, H2Vote};
+        let signature = n42_primitives::BlsSecretKey::random()
+            .unwrap()
+            .sign(b"am36");
+        let tc = |view, high| H2TimeoutCertificate {
+            view,
+            aggregate_signature: vec![0xaa; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+            high_qc: direct_test_qc(high),
+        };
+        let messages = vec![
+            H2Message::Timeout(H2Timeout {
+                view: 300,
+                high_qc: direct_test_qc(300),
+                sender: 0,
+                signature: signature.clone(),
+                high_tc: None,
+            }),
+            H2Message::Timeout(H2Timeout {
+                view: 301,
+                high_qc: direct_test_qc(304),
+                sender: 0,
+                signature: signature.clone(),
+                high_tc: Some(tc(300, 303)),
+            }),
+            H2Message::Vote(H2Vote {
+                view: 302,
+                block_hash: B256::repeat_byte(0x45),
+                voter: 0,
+                signature: signature.clone(),
+                high_tc: Some(tc(301, 305)),
+            }),
+            H2Message::NewView(H2NewView {
+                view: 303,
+                timeout_certificate: tc(302, 306),
+                leader: 0,
+                signature,
+            }),
+        ];
+        assert_eq!(
+            direct_stream_views_handed_up(true, messages).await,
+            vec![300, 301, 302, 303]
+        );
     }
 
     fn served_block_fixture(number: u64) -> Vec<u8> {
