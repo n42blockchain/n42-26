@@ -10,7 +10,8 @@
 //!   against the v4 decoder's bound (G5) before anything is decompressed. A
 //!   reader takes either chunk type (0x00 compressed, 0x01 uncompressed).
 //! - Response: one result byte, then the stream closes: [`RESULT_TAKEN`],
-//!   [`RESULT_INVALID`] or [`RESULT_RATE_LIMITED`].
+//!   [`RESULT_INVALID`] or [`RESULT_RATE_LIMITED`] (not accepted now:
+//!   rate limit, no check slot, or a receiver that is not ready).
 //!
 //! Receiver order (fixed by the standard): rate limit by transport peer id,
 //! decode with the AM36 verdict gossip gives the same bytes, BLS check of the
@@ -60,8 +61,39 @@ pub const CONSENSUS_MSG_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const RESULT_TAKEN: u8 = 0;
 /// Invalid: decode, AM36 validation or the signature check failed.
 pub const RESULT_INVALID: u8 = 1;
-/// Rate-limited, or no signature-check slot free: dropped.
+/// Not accepted now; the sender backs off and may retry (n42-52,
+/// 2026-12-09): rate-limited, no signature-check slot free, or a receiver
+/// that is not ready ([`Serving::NotReady`]). Dropped without validation.
 pub const RESULT_RATE_LIMITED: u8 = 2;
+
+/// How this node answers `/rpc/consensus_msg/1` requests right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Serving {
+    /// Not a node that takes consensus messages over rpc (no Profile-1
+    /// participant service, or a keyless follower): no reply, as a peer
+    /// without the protocol.
+    Unsupported,
+    /// A member whose node layer has not handed over the live settings yet
+    /// (the consensus loop has not started): answer
+    /// [`RESULT_RATE_LIMITED`] before any decode or signature check, with
+    /// no rate-limit entry.
+    NotReady,
+    /// The ruled receiver order.
+    Ready,
+}
+
+/// The serving state from the service's gate (`serving`: a Profile-1
+/// participant service with its chain identity), the node's role (`member`:
+/// it holds a validator key and will run the consensus loop) and whether the
+/// node layer has set the window and the keys (`settings`).
+pub const fn serving_state(serving: bool, member: bool, settings: bool) -> Serving {
+    match (serving, settings, member) {
+        (false, _, _) => Serving::Unsupported,
+        (true, true, _) => Serving::Ready,
+        (true, false, true) => Serving::NotReady,
+        (true, false, false) => Serving::Unsupported,
+    }
+}
 /// Live rate-limit keys one transport peer may hold within a window. An
 /// honest member needs two or three (its Timeout of the view, perhaps the
 /// next view's).

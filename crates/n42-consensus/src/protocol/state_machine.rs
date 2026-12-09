@@ -8905,6 +8905,113 @@ mod tests {
         assert_ne!(engine.current_view(), 1, "the retry's Timeout forms the TC");
     }
 
+    /// The AM42 announce in a view already timed out signs through the same
+    /// retry: a Timeout it is the first to sign in the view (the timer
+    /// expiry's signing failed) is counted in this member's own collector,
+    /// once, so the TC forms here with 2f others without waiting for the
+    /// next timer repeat (review of da3d0d16, L1).
+    #[test]
+    fn timeout_first_signed_by_an_announce_counts_toward_the_tc() {
+        use std::sync::atomic::Ordering;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_801_500));
+        let own_held = |engine: &ConsensusEngine| {
+            engine
+                .timeout_collector
+                .as_ref()
+                .is_some_and(|collector| collector.holds(engine.my_index))
+        };
+        let count = |engine: &ConsensusEngine| {
+            engine
+                .timeout_collector
+                .as_ref()
+                .map_or(0, |collector| collector.timeout_count())
+        };
+
+        // The timer expiry's write fails, the announce signs, then the others.
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock.clone());
+        log.fail.store(true, Ordering::SeqCst);
+        assert!(engine.on_timeout().is_err());
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0, "nothing signed");
+        assert!(engine.announce_timeout().is_err(), "the write still fails");
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0, "nothing signed");
+        assert!(!own_held(&engine), "an unsigned Timeout is not counted");
+        log.fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            engine.announce_timeout().expect("announce"),
+            crate::RejoinEntry::TimedOut
+        );
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 1, "the announce signs");
+        assert!(own_held(&engine), "the announce's Timeout is counted");
+        assert_eq!(count(&engine), 1);
+        // A further announce re-sends and does not count again.
+        engine.announce_timeout().expect("announce again");
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 1, "re-sent");
+        assert_eq!(count(&engine), 1, "counted once");
+        for sender in [1u32, 2, 3] {
+            let event = am33_timeout_message(&engine, 1, sender, &sks);
+            engine.process_event(event).expect("timeout");
+        }
+        assert_eq!(engine.current_view(), 1, "own + 3 < quorum 5");
+        let event = am33_timeout_message(&engine, 1, 4, &sks);
+        engine.process_event(event).expect("timeout");
+        assert_ne!(engine.current_view(), 1, "own + 2f others form the TC");
+
+        // The others' Timeouts come first (the f+1 join's write fails): the
+        // announce's own Timeout is the one that completes the quorum.
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
+        log.fail.store(true, Ordering::SeqCst);
+        for sender in [1u32, 2, 3, 4] {
+            let event = am33_timeout_message(&engine, 1, sender, &sks);
+            let _ = engine.process_event(event);
+        }
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0, "nothing signed");
+        assert_eq!((engine.current_view(), count(&engine)), (1, 4));
+        log.fail.store(false, Ordering::SeqCst);
+        engine.announce_timeout().expect("announce");
+        assert_ne!(
+            engine.current_view(),
+            1,
+            "the announce's Timeout forms the TC"
+        );
+    }
+
+    /// A timed-out view with no collector at all (the first signing never
+    /// created one, or it was dropped): the repeat and the announce each
+    /// create it and count the own Timeout (review of da3d0d16, N3).
+    #[test]
+    fn timeout_resent_with_no_collector_is_counted() {
+        // Every signing line, not only Profile 1.
+        for (announce, profile1) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (mut engine, _sks, _vs, mut rx) = am33_engine(7, 0, (6000, 30000), 0, 1, profile1);
+            engine.on_timeout().expect("own timeout");
+            assert_eq!(am33_timeouts_sent(&mut rx, 1), 1);
+            assert_eq!(engine.round_state.phase(), Phase::TimedOut);
+            engine.timeout_collector = None;
+            if announce {
+                engine.announce_timeout().expect("announce");
+            } else {
+                engine.on_timeout().expect("repeat");
+            }
+            assert_eq!(am33_timeouts_sent(&mut rx, 1), 1, "re-sent");
+            let collector = engine.timeout_collector.as_ref().expect("collector");
+            assert_eq!(
+                collector.view(),
+                1,
+                "announce {announce}, profile1 {profile1}"
+            );
+            assert!(
+                collector.holds(engine.my_index),
+                "announce {announce}, profile1 {profile1}"
+            );
+            assert_eq!(
+                collector.timeout_count(),
+                1,
+                "announce {announce}, profile1 {profile1}"
+            );
+            assert_eq!(engine.current_view(), 1);
+        }
+    }
+
     /// The Timeout repeat re-arms the timer itself (the deadline, read back
     /// with `remaining()`), not only the armed fields: without the re-arm the
     /// event loop would spin on a deadline in the past.

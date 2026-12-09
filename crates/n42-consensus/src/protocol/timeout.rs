@@ -245,28 +245,29 @@ impl ConsensusEngine {
             let timeout_msg = self.sign_and_emit_timeout(view)?;
 
             // The view's first signing counts this node's own Timeout
-            // (`give_up_view`). When that signing failed (the journal write),
-            // this repeat is the first Timeout the node signs in the view and
-            // nothing has counted it: count it now, once, so a TC can form
-            // here from it and 2f others. `process_timeout` forms the TC on a
-            // quorum; the phase is already TimedOut, so it joins nothing.
-            let own_counted = self.timeout_collector.as_ref().is_some_and(|collector| {
-                collector.view() == view && collector.holds(self.my_index)
-            });
-            if !own_counted {
-                return self.process_timeout(timeout_msg);
-            }
+            // (`give_up_view`). When that signing failed (the journal write
+            // or the broadcast), this repeat is the first Timeout the node
+            // signs in the view and nothing has counted it: count it now,
+            // once, so a TC can form here from it and 2f others.
+            let counted = match self.count_own_timeout(view, timeout_msg) {
+                Some(Ok(())) => return Ok(()),
+                // The count failed: the quorum check below still runs (it
+                // is the retry of a TC whose formation failed earlier).
+                Some(Err(error)) => Err(error),
+                None => Ok(()),
+            };
 
             // Check if quorum was reached while we were waiting (messages may have
             // arrived between repeats). A quorum can advance even without the next leader.
             let quorum_size = self.validator_set_for_view(view).quorum_size();
             let next_view = self.view_after_tc(view);
             if let Some(ref collector) = self.timeout_collector
+                && collector.view() == view
                 && collector.has_quorum(quorum_size)
             {
                 self.try_form_tc_and_advance(view, next_view)?;
             }
-            return Ok(());
+            return counted;
         }
 
         tracing::warn!(target: "n42::cl::timeout", view, "view timed out");
@@ -310,6 +311,26 @@ impl ConsensusEngine {
         // here; a TC it completes moves the view, and the message (naming
         // `view`) still leaves the node.
         self.process_timeout(timeout_msg)
+    }
+
+    /// Counts this node's own Timeout of `view`, just signed and sent again,
+    /// unless the view's collector already holds it (`None`: held, nothing
+    /// done). The view's first signing counts it in `give_up_view`; every
+    /// later signing (the timer repeat, the AM42 announce) calls this, so a
+    /// Timeout whose first signing failed still counts toward this node's
+    /// own TC.
+    /// `process_timeout` forms the TC on a quorum; the phase is already
+    /// TimedOut, so it joins nothing.
+    pub(super) fn count_own_timeout(
+        &mut self,
+        view: ViewNumber,
+        timeout_msg: TimeoutMessage,
+    ) -> Option<ConsensusResult<()>> {
+        let held = self
+            .timeout_collector
+            .as_ref()
+            .is_some_and(|collector| collector.view() == view && collector.holds(self.my_index));
+        (!held).then(|| self.process_timeout(timeout_msg))
     }
 
     /// Journals (E7a), signs and broadcasts this node's Timeout for `view`.

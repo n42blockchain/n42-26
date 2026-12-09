@@ -174,7 +174,8 @@ impl ConsensusEngine {
     /// AM42 item 1 (c) and item 4: gives up the current view now, without
     /// waiting for the timer. Neither re-arms the timer nor counts toward the
     /// back-off `c` (the timer did not expire). Already timed out: the last
-    /// Timeout is sent again.
+    /// Timeout is sent again, and counted here if this node's collector does
+    /// not hold it yet (its first signing failed).
     pub fn announce_timeout(&mut self) -> ConsensusResult<RejoinEntry> {
         self.check_signing_profile()?;
         let view = self.round_state.current_view();
@@ -187,7 +188,10 @@ impl ConsensusEngine {
             return Ok(RejoinEntry::Silent);
         }
         if self.round_state.phase() == Phase::TimedOut {
-            self.sign_and_emit_timeout(view)?;
+            let timeout_msg = self.sign_and_emit_timeout(view)?;
+            if let Some(counted) = self.count_own_timeout(view, timeout_msg) {
+                counted?;
+            }
             return Ok(RejoinEntry::TimedOut);
         }
         tracing::warn!(target: "n42::cl::rejoin", view, "AM42: announcing Timeout without waiting for the view timer");

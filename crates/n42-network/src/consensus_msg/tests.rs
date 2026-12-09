@@ -456,6 +456,50 @@ fn the_sender_marks_support_only_on_zero() {
     assert_eq!(sender.targets([d], now), vec![d]);
 }
 
+/// Ruled 2026-12-09 (n42-52): a receiver that is not ready answers 2, and
+/// the sender treats it as any 2. The peer stays a target for the next
+/// Timeout (the retry), is not counted as taking the protocol until it
+/// answers 0, and an answer clears the unanswered-send count, so a peer that
+/// is starting is never set aside for `retry_after` as a silent one is.
+#[test]
+fn the_sender_keeps_a_peer_that_answers_not_ready() {
+    let mut sender = ConsensusMsgSender::default();
+    let now = Instant::now();
+    let retry = Duration::from_secs(48);
+    let peer = PeerId::random();
+    for _ in 0..MAX_SEND_FAILURES - 1 {
+        sender.on_sent(peer, None, false, now, retry);
+    }
+    for _ in 0..10 * MAX_SEND_FAILURES {
+        sender.on_sent(peer, Some(RESULT_RATE_LIMITED), false, now, retry);
+        assert_eq!(sender.targets([peer], now), vec![peer]);
+        assert!(!sender.supports(&peer));
+    }
+    // The count restarted: two more unanswered sends do not set it aside.
+    for _ in 0..MAX_SEND_FAILURES - 1 {
+        sender.on_sent(peer, None, false, now, retry);
+    }
+    assert_eq!(sender.targets([peer], now), vec![peer]);
+    // Ready: the first 0 marks it.
+    sender.on_sent(peer, Some(RESULT_TAKEN), false, now, retry);
+    assert!(sender.supports(&peer));
+}
+
+/// The serving state: only a member (a validator that will run the consensus
+/// loop) answers "not ready"; with the settings in place the member flag
+/// plays no part; a service that does not serve never answers.
+#[test]
+fn the_serving_state_table() {
+    for member in [false, true] {
+        for settings in [false, true] {
+            assert_eq!(serving_state(false, member, settings), Serving::Unsupported);
+        }
+        assert_eq!(serving_state(true, member, true), Serving::Ready);
+    }
+    assert_eq!(serving_state(true, true, false), Serving::NotReady);
+    assert_eq!(serving_state(true, false, false), Serving::Unsupported);
+}
+
 /// A departed peer that reconnects and is refused for a full budget is a
 /// connected peer again: its entries are not evicted for another peer.
 #[test]

@@ -4260,6 +4260,10 @@ fn main() {
                     }
                         .map_err(|e| eyre::eyre!("failed to create consensus network service: {e}"))?;
                 net_service.set_consensus_msg_peer_limit(max_established_total);
+                // AM42: a validator answers 2 ("not accepted now") until its
+                // consensus loop is up; a follower or observer never serves.
+                net_service
+                    .set_consensus_msg_member(profile1_node && !observer_mode && !follower_mode);
                 #[cfg(feature = "test-hooks")]
                 if let Some(hook) = gossip_oversize {
                     net_service.arm_gossip_oversize(hook.at);
