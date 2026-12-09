@@ -106,3 +106,33 @@ alternative, so only equal-view QCs — an equivocating quorum — differ).
 - A future proposal of another epoch under non-fixed membership is still
   buffered unverified (F5 of the #167 second review, P2P-OPEN rows 1 and
   5): its justify view ranks in the per-proposal cap unverified.
+
+## Review fixes (independent review of d491d78d, fix first, no safety finding)
+
+- L1 (forged piggybacked QC in a first buffered copy hid the genuine one's):
+  a checked copy keeps its piggybacked QC only if it verifies
+  (`piggybacked_qc_verifies`, the check `process_proposal` makes), and the
+  duplicate upgrade also replaces a kept QC that does not verify (a kept
+  copy may have been buffered unchecked). Test
+  `swapj_a_forged_piggybacked_qc_first_does_not_hide_the_genuine_one`;
+  removing both layers fails it (each layer alone suffices).
+- L2 (lock genesis, a genesis-justify copy first, never R1): the
+  `justify_block == ZERO` guard on the current justify is gone; the swap
+  target is still the known non-zero parent, and N4 and the extends rule run
+  on it. #168's rule (a genesis justify needs a known parent before R1) is in
+  `extends_justify` and unchanged; its start tests still pass. Test
+  `swapj_a_genesis_justify_copy_first_is_swapped_out`.
+- L3 (introduced by d491d78d, F5 scope): a copy whose carrier could not be
+  checked (another epoch under non-fixed membership, or an unknown set) is
+  no longer deduplicated or ranked; it goes to the global cap as before
+  this PR (the below-lock drop still applies). A checked copy whose
+  duplicate was buffered unchecked replaces it when that one does not hold
+  now. `refuse_failing_future_proposal` returns whether the copy was
+  checked. Test (am48_adoption_tests)
+  `unchecked_bad_signature_copy_first_does_not_shadow_the_genuine_one`.
+- T1: `swapj_stale_copy_import_then_the_genuine_copy_votes` (realistic order:
+  the genuine copy's own arrival path swaps and votes) and
+  `swapj_rejoin_on_the_standing_proposal_swaps_and_votes` (AM42 rejoin);
+  removing the swap from either path fails its test.
+- Still open (F5): the per-proposal cap counts unchecked copies buffered
+  earlier, before their epoch became current.

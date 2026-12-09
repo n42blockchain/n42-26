@@ -1012,7 +1012,10 @@ impl ConsensusEngine {
     /// the pending proposal's view, makes the justify the vote is cast with
     /// the one the block's parent matches, when the current one does not
     /// and a kept alternative does (the highest view among those that
-    /// match). Every alternative passed the full proposal rule when it
+    /// match). A genesis justify is swapped like any other (#169 review
+    /// L2: kept, N4 would refuse it once a relayed genuine copy raised the
+    /// lock); the target is never genesis, since its block must be the
+    /// known non-zero parent. Every alternative passed the full proposal rule when it
     /// arrived; the extends rule, N4 ([`Self::deferred_vote_is_safe`]), the
     /// vote order, the floor and has-voted are all run again by the caller
     /// and by `send_vote` after this. The vote signs (view, block) only and
@@ -1030,7 +1033,6 @@ impl ConsensusEngine {
             || voted_view >= pending.view
             || parent == B256::ZERO
             || pending.justify_block == parent
-            || pending.justify_block == B256::ZERO
         {
             return;
         }

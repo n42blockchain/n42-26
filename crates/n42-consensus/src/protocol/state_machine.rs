@@ -1970,7 +1970,22 @@ impl ConsensusEngine {
         msg: ConsensusMessage,
         evict_when_full: bool,
     ) -> ConsensusResult<()> {
-        self.refuse_failing_future_proposal(&msg)?;
+        let checked = self.refuse_failing_future_proposal(&msg)?;
+        let mut msg = msg;
+        // #169 review L1: a checked copy keeps its piggybacked QC only if it
+        // verifies, so a forged one in a first copy cannot stand in for the
+        // genuine copy's QC (the duplicate upgrade below compares against it).
+        if checked
+            && let ConsensusMessage::Proposal(ref mut proposal) = msg
+            && let Some(piggybacked) = proposal.prepare_qc.as_ref()
+            && !self.piggybacked_qc_verifies(piggybacked)
+        {
+            tracing::debug!(target: "n42::cl::engine",
+                view, qc_view = piggybacked.view,
+                "buffering a future proposal without its piggybacked QC, which does not verify"
+            );
+            proposal.prepare_qc = None;
+        }
         if let ConsensusMessage::Proposal(ref proposal) = msg {
             let lock_view = self.round_state.locked_qc().view;
             self.future_msg_buffer.retain(|(_, buffered)| {
@@ -1982,6 +1997,14 @@ impl ConsensusEngine {
                     "not buffering a future proposal whose justify is below the lock"
                 );
                 return Ok(());
+            }
+            // #169 review L3: a copy that could not be checked (another
+            // epoch under non-fixed membership, or a set not known yet) is
+            // neither deduplicated nor ranked: a bad-signature copy with the
+            // genuine justify must not make the genuine copy a "duplicate".
+            // Such copies are bounded by the global cap only, as before.
+            if !checked {
+                return self.push_future_message(view, msg, evict_when_full);
             }
             let justify = (proposal.justify_qc.block_hash, proposal.justify_qc.view);
             let mut duplicate = None;
@@ -2010,22 +2033,32 @@ impl ConsensusEngine {
             // without the piggybacked QC must not cost the genuine one its
             // QC: a verified higher piggybacked QC replaces the kept one.
             if let Some(index) = duplicate {
+                // The kept copy may have been buffered unchecked (its epoch
+                // was not current then, L3): one that does not hold now is
+                // replaced by this checked copy.
+                let kept_holds = match &self.future_msg_buffer[index].1 {
+                    ConsensusMessage::Proposal(p) => {
+                        matches!(self.check_proposal_carrier(p), Some(Ok(())))
+                    }
+                    _ => false,
+                };
+                if !kept_holds {
+                    self.future_msg_buffer[index] = (view, msg);
+                    return Ok(());
+                }
+                // This copy's piggybacked QC verified (it was stripped
+                // above otherwise). The kept one is compared only if it
+                // verifies too (#169 review L1: a forged one in a first copy
+                // must not stand in for the genuine QC; it may have been
+                // buffered unchecked).
                 let upgrade = proposal.prepare_qc.as_ref().filter(|incoming| {
                     let kept = match &self.future_msg_buffer[index].1 {
-                        ConsensusMessage::Proposal(p) => p.prepare_qc.as_ref().map(|qc| qc.view),
+                        ConsensusMessage::Proposal(p) => p.prepare_qc.clone(),
                         _ => None,
                     };
-                    kept.is_none_or(|kept| kept < incoming.view)
-                        && self
-                            .resolve_qc_validator_set(incoming)
-                            .and_then(|set| {
-                                super::quorum::verify_qc_with_profile(
-                                    incoming,
-                                    set,
-                                    self.signing_profile,
-                                )
-                            })
-                            .is_ok()
+                    kept.is_none_or(|kept| {
+                        kept.view < incoming.view || !self.piggybacked_qc_verifies(&kept)
+                    })
                 });
                 if let Some(qc) = upgrade.cloned()
                     && let ConsensusMessage::Proposal(p) = &mut self.future_msg_buffer[index].1
@@ -2051,6 +2084,18 @@ impl ConsensusEngine {
                 return Ok(());
             }
         }
+        self.push_future_message(view, msg, evict_when_full)
+    }
+
+    /// Pushes onto the future buffer under its global cap (when full,
+    /// `evict_when_full` evicts the lowest-view entry, else the message is
+    /// dropped).
+    fn push_future_message(
+        &mut self,
+        view: ViewNumber,
+        msg: ConsensusMessage,
+        evict_when_full: bool,
+    ) -> ConsensusResult<()> {
         if self.future_msg_buffer.len() >= MAX_FUTURE_MESSAGES {
             if !evict_when_full {
                 return Ok(());
@@ -2076,15 +2121,27 @@ impl ConsensusEngine {
         Ok(())
     }
 
+    /// Whether a piggybacked PrepareQC verifies against its view's set
+    /// (the check `process_proposal` makes before adopting it).
+    fn piggybacked_qc_verifies(&self, qc: &QuorumCertificate) -> bool {
+        self.resolve_qc_validator_set(qc)
+            .and_then(|set| super::quorum::verify_qc_with_profile(qc, set, self.signing_profile))
+            .is_ok()
+    }
+
     /// P2P-OPEN row 2: a future Proposal of the current epoch (or of any
     /// epoch under fixed membership) is checked before it is buffered. A wrong proposer or a bad
     /// signature is refused here, so it never takes a buffer slot (nor
     /// evicts an honest message) to be refused only on replay. A proposal
     /// whose set is not known yet is buffered as before and checked on
     /// replay.
-    fn refuse_failing_future_proposal(&self, msg: &ConsensusMessage) -> ConsensusResult<()> {
+    ///
+    /// Returns whether the proposal was checked (its proposer, signature
+    /// and justify hold): only a checked copy may be deduplicated or ranked
+    /// in the buffer (#169 review L3).
+    fn refuse_failing_future_proposal(&self, msg: &ConsensusMessage) -> ConsensusResult<bool> {
         let ConsensusMessage::Proposal(proposal) = msg else {
-            return Ok(());
+            return Ok(false);
         };
         // Second review F1 (D2-1): a later changes-carrying Decide in the
         // current epoch re-stages the next set (`commit_pending_changes`),
@@ -2096,10 +2153,10 @@ impl ConsensusEngine {
         if !epochs.is_fixed_membership()
             && epochs.epoch_for_view(proposal.view) != epochs.current_epoch()
         {
-            return Ok(());
+            return Ok(false);
         }
         let Some(checked) = self.check_proposal_carrier(proposal) else {
-            return Ok(());
+            return Ok(false);
         };
         if let Err(error) = &checked {
             tracing::debug!(target: "n42::cl::engine",
@@ -2108,7 +2165,7 @@ impl ConsensusEngine {
                 %error,
                 "refusing a future proposal whose proposer or signature fails (not buffered)"
             );
-            return checked;
+            return checked.map(|()| false);
         }
         // P2P-OPEN row 3: copies are ranked by their justify view in the
         // buffer, so the justify is verified before it can rank (a forged
@@ -2124,7 +2181,7 @@ impl ConsensusEngine {
             );
             return Err(error);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The proposer and signature checks of `process_proposal`, for a
@@ -11000,6 +11057,119 @@ mod tests {
                 kept[0].as_ref().map(|qc| qc.view),
                 Some(6),
                 "p1={p1}: the genuine copy's piggybacked QC is kept"
+            );
+        }
+    }
+
+    /// #169 review L1: a first copy with a FORGED piggybacked QC does not
+    /// stand in for the genuine copy's valid one: a checked copy keeps its
+    /// piggybacked QC only if it verifies, and the genuine copy's QC is kept.
+    #[test]
+    fn swapj_a_forged_piggybacked_qc_first_does_not_hide_the_genuine_one() {
+        for p1 in [true, false] {
+            let (mut engine, sks, vs, _rx) = swapj_engine(p1);
+            let block = B256::repeat_byte(0x77);
+            let justify = am33_qc(&engine, 3, B256::repeat_byte(0x44), false, &sks, &vs);
+            let piggy = am33_qc(&engine, 6, B256::repeat_byte(0x66), false, &sks, &vs);
+            let mut forged_piggy = piggy.clone();
+            forged_piggy.block_hash = B256::repeat_byte(0x67);
+            let mut forged = v131_proposal(&engine, 7, block, justify.clone(), &sks);
+            forged.prepare_qc = Some(forged_piggy);
+            let mut genuine = v131_proposal(&engine, 7, block, justify, &sks);
+            genuine.prepare_qc = Some(piggy.clone());
+            for proposal in [forged, genuine] {
+                let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                    proposal,
+                )));
+            }
+            let kept: Vec<_> = engine
+                .future_msg_buffer
+                .iter()
+                .filter_map(|(view, msg)| match msg {
+                    ConsensusMessage::Proposal(p) if *view == 7 => Some(p.prepare_qc.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(kept.len(), 1, "p1={p1}: one copy per justify");
+            assert_eq!(kept[0], Some(piggy), "p1={p1}: the genuine QC is kept");
+        }
+    }
+
+    /// #169 review L2: while the lock is genesis, a copy with the genesis
+    /// justify sent first is swapped out for the genuine copy's justify the
+    /// block's parent matches (N4 would refuse the genesis justify once the
+    /// genuine copy raised the lock). #168's rule (a genesis justify needs
+    /// a known parent) is untouched: the genesis-justify start tests keep
+    /// voting.
+    #[test]
+    fn swapj_a_genesis_justify_copy_first_is_swapped_out() {
+        for p1 in [true, false] {
+            let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+            assert_eq!(engine.locked_qc().view, 0, "p1={p1}: lock is genesis");
+            let block = B256::repeat_byte(0x55);
+            let genuine = am33_qc(&engine, 4, B256::repeat_byte(0x44), false, &sks, &vs);
+            swapj_send(&mut engine, 5, block, QuorumCertificate::genesis(), &sks);
+            swapj_send(&mut engine, 5, block, genuine.clone(), &sks);
+            while rx.try_recv().is_ok() {}
+            vej_import(&mut engine, block, genuine.block_hash);
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 1, "p1={p1}");
+            assert_eq!(
+                engine.round1_vote_justify_view(5, &block),
+                Some(4),
+                "p1={p1}"
+            );
+        }
+    }
+
+    /// #169 review T1, realistic order: the stale copy, then the import
+    /// (no vote: the stale justify is not the parent), then the genuine
+    /// copy. No later import event comes, so the genuine copy's own arrival
+    /// path has to swap and vote.
+    #[test]
+    fn swapj_stale_copy_import_then_the_genuine_copy_votes() {
+        for p1 in [true, false] {
+            let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+            let block = B256::repeat_byte(0x55);
+            let genuine = am33_qc(&engine, 4, B256::repeat_byte(0x44), false, &sks, &vs);
+            let stale = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+            swapj_send(&mut engine, 5, block, stale, &sks);
+            vej_import(&mut engine, block, genuine.block_hash);
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 0, "p1={p1}: not yet");
+            swapj_send(&mut engine, 5, block, genuine, &sks);
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 1, "p1={p1}");
+            assert_eq!(
+                engine.round1_vote_justify_view(5, &block),
+                Some(4),
+                "p1={p1}"
+            );
+        }
+    }
+
+    /// #169 review T1, rejoin: in catch-up (no votes), the stale copy, the
+    /// genuine copy and the import arrive; leaving catch-up (AM42 rejoin on
+    /// the standing proposal) swaps and votes.
+    #[test]
+    fn swapj_rejoin_on_the_standing_proposal_swaps_and_votes() {
+        for p1 in [true, false] {
+            let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+            engine.set_catching_up(true);
+            let block = B256::repeat_byte(0x55);
+            let genuine = am33_qc(&engine, 4, B256::repeat_byte(0x44), false, &sks, &vs);
+            let stale = am33_qc(&engine, 3, B256::repeat_byte(0x33), false, &sks, &vs);
+            swapj_send(&mut engine, 5, block, stale, &sks);
+            swapj_send(&mut engine, 5, block, genuine.clone(), &sks);
+            vej_import(&mut engine, block, genuine.block_hash);
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 0, "p1={p1}: in catch-up");
+            assert_eq!(
+                engine.enter_live(false).unwrap(),
+                crate::RejoinEntry::Voted,
+                "p1={p1}"
+            );
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 1, "p1={p1}");
+            assert_eq!(
+                engine.round1_vote_justify_view(5, &block),
+                Some(4),
+                "p1={p1}"
             );
         }
     }
