@@ -1149,17 +1149,16 @@ impl ConsensusService {
             return;
         }
 
-        // Native mode preserves optimistic voting on cached data. Gov5 H2
-        // participant mode releases its vote only from eager_import_done after
-        // reth returns Valid for this exact payload.
-        //
-        // N42_COLOCATED_VOTE=1 (measurement route, default off) releases the
-        // H2 vote on cached data as well: the validators of one operator on
-        // one machine vote on the check the block's builder made on its own
-        // block, and import behind the vote. A follower then no longer
-        // executes before it votes, so the setting is wrong for validators
-        // that do not trust each other.
-        if self.h2_v4_identity.is_none() || colocated_vote_enabled() {
+        // Cached data is no vote evidence on the native profile: the
+        // engine's extends rule waits for the block's parent, which only
+        // eager_import_done reports after reth returns Valid for this exact
+        // payload (n42-52 ruling 2026-12-09). The hash is a self-declared
+        // envelope field here, so a parentless report would also let forged
+        // envelopes crowd real evidence out of the engine's bounded cache.
+        // N42_COLOCATED_VOTE=1 still marks the evidence early, but no vote
+        // leaves before the import reports the parent. Profile 1 ignores
+        // parentless evidence entirely.
+        if colocated_vote_enabled() {
             debug!(target: "n42::cl::exec_bridge", %hash, "block data cached, notifying consensus (deferred execution)");
             if let Err(e) = self
                 .engine
