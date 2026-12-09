@@ -4,7 +4,8 @@
 # next-block.rlp, then a keyless follower start with no peers. Block P+1 must
 # execute from the bundle and become the head, and its execution result must
 # equal what header P+2 carries (`expected_p1_execution`: state root,
-# receipts root, logs bloom, gas used, requests hash).
+# receipts root, logs bloom, gas used, requests hash). A restart then removes
+# the stored copy (if reth had not persisted P+1 yet) and still serves P+1.
 #
 # usage: scripts/cp1-next-block-e2e.sh <bin-dir> <run-dir> [cpus] [base-port]
 #   <bin-dir>  holds n42-node and n42-init-snapshot (a release build)
@@ -45,15 +46,18 @@ taskset -c "$CPUS" "$BIN/n42-init-snapshot" --chain "$RUN/genesis.json" \
 echo "--- node (keyless follower, no peers)"
 mkdir -m 700 -p "$RUN/keys"
 (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$RUN/keys/p2p.hex"; echo >> "$RUN/keys/p2p.hex")
-env -i PATH="$PATH" HOME="$HOME" RUST_LOG=info,libp2p_mdns=off \
-  N42_FOLLOWER_MODE=1 N42_P2P_KEY=@"$RUN/keys/p2p.hex" \
-  N42_DATA_DIR="$RUN/node/consensus" N42_CONSENSUS_PORT=$PORT N42_STARHUB_PORT=$((PORT + 1)) \
-  N42_LISTEN_IP=127.0.0.1 N42_ENABLE_MDNS=0 N42_ENABLE_DHT=0 N42_NO_AUTO_CONNECT=1 \
-  setsid taskset -c "$CPUS" "$BIN/n42-node" node --chain "$RUN/genesis.json" --datadir "$RUN/node/reth" \
-    --disable-discovery --addr 127.0.0.1 --port $((PORT + 2)) --max-inbound-peers 0 --max-outbound-peers 0 \
-    --http --http.addr 127.0.0.1 --http.port $((PORT + 3)) --authrpc.addr 127.0.0.1 --authrpc.port $((PORT + 4)) \
-    --ipcdisable --engine.persistence-threshold 0 --color never > "$RUN/node.log" 2>&1 < /dev/null &
-NODE=$!
+start_node() {
+  env -i PATH="$PATH" HOME="$HOME" RUST_LOG=info,libp2p_mdns=off \
+    N42_FOLLOWER_MODE=1 N42_P2P_KEY=@"$RUN/keys/p2p.hex" \
+    N42_DATA_DIR="$RUN/node/consensus" N42_CONSENSUS_PORT=$PORT N42_STARHUB_PORT=$((PORT + 1)) \
+    N42_LISTEN_IP=127.0.0.1 N42_ENABLE_MDNS=0 N42_ENABLE_DHT=0 N42_NO_AUTO_CONNECT=1 \
+    setsid taskset -c "$CPUS" "$BIN/n42-node" node --chain "$RUN/genesis.json" --datadir "$RUN/node/reth" \
+      --disable-discovery --addr 127.0.0.1 --port $((PORT + 2)) --max-inbound-peers 0 --max-outbound-peers 0 \
+      --http --http.addr 127.0.0.1 --http.port $((PORT + 3)) --authrpc.addr 127.0.0.1 --authrpc.port $((PORT + 4)) \
+      --ipcdisable --engine.persistence-threshold 0 --color never > "$RUN/node.log" 2>&1 < /dev/null &
+  NODE=$!
+}
+start_node
 echo "node pid $NODE"
 stop() { kill -TERM "$NODE" 2>/dev/null || true; for _ in $(seq 1 100); do kill -0 "$NODE" 2>/dev/null || break; sleep 0.2; done; }
 trap stop EXIT
@@ -106,8 +110,37 @@ else:
     check("P+1 logs bloom", "0x" + rec[96:352].hex(), want["logs_bloom"])
     check("P+1 gas used", int.from_bytes(rec[352:360], "big"), want["gas_used"])
     check("P+1 requests hash", "0x" + rec[360:392].hex(), want["requests_hash"])
-stored = run / "node" / "consensus" / "cp1-next-block.rlp"
-check("stored next block removed after the import", stored.exists(), False)
-print("RESULT", "PASS" if not fails else f"FAIL ({', '.join(fails)})")
+print("RESULT (first start)", "PASS" if not fails else f"FAIL ({', '.join(fails)})")
 sys.exit(1 if fails else 0)
+PY
+
+# The stored copy is kept until reth persists P+1, then removed; a restart
+# (head past P) removes it in any case and still serves P+1.
+STORED=$RUN/node/consensus/cp1-next-block.rlp
+echo "stored copy after the first start: $([ -e "$STORED" ] && echo kept || echo removed)"
+grep -E "CP1 next block (persisted|copy kept)" "$RUN/node.log" | sed 's/^/node: /' || true
+stop
+echo "--- restart"
+mv "$RUN/node.log" "$RUN/node-1.log"
+start_node
+echo "node pid $NODE"
+for _ in $(seq 1 300); do
+  grep -q "N42 consensus layer initialized" "$RUN/node.log" && break
+  kill -0 "$NODE" 2>/dev/null || { echo "FAIL: node exited on restart"; exit 1; }
+  sleep 0.2
+done
+sleep 2
+grep -E "CP1 next block" "$RUN/node.log" | sed 's/^/node: /' || true
+[ -e "$STORED" ] && { echo "FAIL: stored copy left after the restart"; exit 1; }
+python3 -I - "$VECTOR" $((PORT + 3)) <<'PY'
+import json, sys, urllib.request
+vector, port = json.load(open(sys.argv[1])), int(sys.argv[2])
+body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber",
+                   "params": [hex(int(vector["pivot_number"]) + 1), False]}).encode()
+req = urllib.request.Request(f"http://127.0.0.1:{port}", body, {"Content-Type": "application/json"})
+block = json.load(urllib.request.urlopen(req, timeout=10)).get("result")
+ok = block is not None and block["hash"].lower() == vector["block_hash"].lower()
+print(f"{'ok  ' if ok else 'FAIL'} block P+1 after the restart: {block and block['hash']}")
+print("RESULT", "PASS" if ok else "FAIL")
+sys.exit(0 if ok else 1)
 PY

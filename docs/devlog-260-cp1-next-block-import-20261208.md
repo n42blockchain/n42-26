@@ -1,4 +1,4 @@
-# devlog-259: CP1 bundle `next-block.rlp` importer (2026-12-08)
+# devlog-260: CP1 bundle `next-block.rlp` importer (2026-12-08)
 
 The CP1 next-block amendment (gov5 draft 4, ruled by n42-52 on 2026-12-08,
 `/data/n42-build/proposals/cp1-next-block-draft4.md`): a `n42-cp1-bundle/1`
@@ -21,11 +21,23 @@ still holds P+1 (the "tail holder").
 - **Execution is checked later (rule 3).** P+1's own result is checked by
   header(P+2) when P+2 imports, as in any deferred import; nothing new is
   added for it.
-- **The stored copy is removed after the attempt, imported or not.** On
-  failure the peer paths supply P+1 (reth holds no stored, unexecuted P+1).
-  A restart already past P skips and removes it.
-- **Unlisted file is ignored.** A `next-block.rlp` the manifest does not list
-  is not part of the bundle, like any unlisted file; a listed one must exist
+- **When the stored copy is removed** (review of #148):
+  - imported: kept until reth holds P+1 persisted (`BlockJournal::is_persisted`,
+    hash compared, checked at most once a second from the loop), then
+    removed. reth persists asynchronously after the FCU; a crash before
+    that restarts at P and must find the copy again. Without a
+    persisted-chain view the copy waits for the next start;
+  - the head is not P (a restart already past P, or another head): skipped
+    and removed;
+  - refused (new_payload not Valid, or the FCU fails): removed, the peer
+    paths supply P+1 (reth holds no stored, unexecuted P+1);
+  - **halted node: kept (the one exception).** A halted node changes
+    nothing; its next start that is not halted imports the copy. Removing
+    it would only force that start back onto a tail holder;
+  - the record does not bind to the node's snapshot (the anchor QC was not
+    adopted for an error): not imported, removed, with a warning.
+- **Unlisted file is ignored, with a warning line.** A `next-block.rlp` the
+  manifest does not list is not part of the bundle, like any unlisted file; a listed one must exist
   and match its sha256 (`check_manifest`, unchanged) and then pass rule 2, or
   the whole bundle is refused. No fallback.
 - **The record format is unchanged.** `cp1-anchor.json` already carries
@@ -69,16 +81,19 @@ still holds P+1 (the "tail holder").
   86692c45…33df, byte-exact copy): verify, an altered transaction refused,
   and `cp1_init` stores the block and `read_next_block` returns it.
 - Orchestrator (`tests/cp1_next_block.rs`): executed and made the head,
-  once; a block not on the head skipped; a refused payload leaves the head at
-  P; the stored copy is removed in every case.
+  once, the copy kept until the persisted chain holds P+1 and then removed;
+  without a persisted-chain view the copy waits; a restart with the head at
+  P+1 and a head that is not P skip and remove; a refused payload and a
+  Valid payload whose FCU fails leave the head at P and remove the copy; a
+  halted node imports nothing and keeps the copy.
 - **End to end on the release binaries** (`scripts/cp1-next-block-e2e.sh`):
   init from the vector's bundle, then a keyless follower with no peers.
   Block 5 executes from the bundle at start and becomes the head; its 3 tx
   hashes and receipts (status 1) are served; the execution result the node
   filed for P+1 equals header P+2's `expected_p1_execution` (QMDB state root
   0x569a73c5…5194, receipts root 0xacb05c96…22d4, bloom, gas 281520,
-  requests hash e3b0c442…); the stored copy is gone. RESULT PASS
-  (`/data/n42-build/cp1nb-e2e-26/run1`).
+  requests hash e3b0c442…). A restart then finds the head past P, leaves no
+  stored copy and still serves P+1. RESULT PASS (run dir in the PR).
 
 ## Status and next
 

@@ -255,11 +255,19 @@ fn cp1_init(
             anchor.next.hash,
             raw.len()
         ),
-        None => println!(
-            "bundle: no {}; block {} comes from a peer",
-            cp1::NEXT_BLOCK,
-            anchor.next.number()
-        ),
+        None => {
+            if bundle.join(cp1::NEXT_BLOCK).exists() {
+                println!(
+                    "warning: the bundle holds {} but its manifest does not list it; the file is not part of the bundle and is ignored",
+                    cp1::NEXT_BLOCK
+                );
+            }
+            println!(
+                "bundle: no {}; block {} comes from a peer",
+                cp1::NEXT_BLOCK,
+                anchor.next.number()
+            );
+        }
     }
 
     let Environment {
