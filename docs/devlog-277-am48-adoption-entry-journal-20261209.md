@@ -154,3 +154,74 @@ Review: `audit-notes/n42-26-pr167-review-f0afe0c0.md` (independent, FIX FIRST).
   reported TC's own entry rule `max(VAT, hqc + 1)` is V14-1 step N.
 - **L-3 (pre-existing, note only).** A future Proposal's piggybacked PrepareQC is not a jump
   source (`extract_qc_from_message` returns the justify only); it is adopted at replay.
+
+## 7. Carrier rule (n42-52, after rs's second review of its step 2)
+
+n42-52 asked all three clients whether a real PrepareQC(V) inside a carrier
+whose own signature is invalid moves the node from V to V + 1, and ruled
+that step 2 must not: on `q == V` the node moves only after the carrier's
+own signature verifies, and a PrepareQC must have `qc.view == view`;
+otherwise the QC is taken in place. A verified QC above V still jumps,
+whatever carried it. This is P2P-OPEN row 1 ("nothing is taken from a
+carrier that is itself rejected"). Liveness only; the cutover pins are
+unchanged (the fleet firewall covers them).
+
+Probe (throwaway tests, follower in V = 10, lock 5, Native and Profile 1
+H2-v4 alike):
+
+| carrier with QC(V) | pin 675a9448 | main 70da40d5 | step 2 f0afe0c0..5f3d418c | this commit |
+|---|---|---|---|---|
+| (a) Proposal(V+1), garbage proposer signature | moves to V+1 | moves | moves | in place |
+| (b) Timeout beyond the window, bad signature | moves | moves | moves | in place |
+| Timeout inside the window, bad signature | in place | in place | moves (N7 branch, `AboveView`) | in place |
+| Timeout(V), bad signature | in place | in place | in place | in place |
+| (c) PrepareQC{view V+1, qc QC(V)} | moves | moves | moves | in place |
+
+On the pin and main the move is `try_qc_view_jump` → `jump_to_verified_qc`
+(`qc.view + 1 > V`), reached from the future-message branch of
+`process_message_inner` before the carrier is checked; the carrier's
+signature only fails afterwards in `process_proposal` (or never, for the
+far Timeout and the PrepareQC).
+
+Changes:
+
+- `try_qc_view_jump` takes the vote proof and, for `qc.view == V`, asks
+  `carrier_holds`: a Proposal needs the view's leader as proposer and its
+  signature under the exactly known set of its view; a Timeout its
+  sender's signature under that set; a PrepareQC a QC of its own view and
+  block (kept explicit as defence in depth, review M7, although a future
+  PrepareQC with QC(V) can never satisfy it); a Decide holds. Otherwise the
+  QC raises the lock in place and the message is buffered or dropped as
+  before.
+- `adopt_qc_if_higher` loses its carrier parameter: every caller is a
+  carrier the node does not otherwise process (late, stale, refused, bad
+  signature), so a QC of V is always taken in place there and only a QC
+  above V jumps. The N7 branch of `collect_future_timeout` therefore no
+  longer moves on QC(V). `QcCarrier` is removed.
+- `adopt_verified_qc` (`commit_qc/1` answers, the CP1 anchor; no signature
+  of their own): a prepare-domain QC of V is taken in place, a CommitQC(V)
+  still moves the node.
+- The view report reply (`adopt_view_report_qc`) still moves on QC(V): its
+  reporter's signature over the round nonce is checked in `check_report`
+  before the engine sees the QC. The view_cert reply moves by ruling 2.
+- P2P-OPEN row 2: a future Proposal whose set is known and whose proposer
+  or signature fails was buffered with no error and refused only on
+  replay; it could also evict an honest buffered message. It is now
+  refused at ingress with the error `process_proposal` would return
+  (`refuse_failing_future_proposal`, the same checks via
+  `check_proposal_carrier`), before it takes a buffer slot. A proposal
+  whose set is not known exactly is buffered as before. Cost: one BLS
+  verification per buffered future proposal, which replay paid anyway.
+- An honest Proposal or Timeout for a view whose set is not known exactly
+  (an unstaged epoch boundary) does not move the node on QC(V): it is
+  taken in place until the set is staged or another carrier arrives
+  (`carrier_rule_unknown_set_does_not_move`).
+
+Tests: `future_timeout_bad_signature_qc_of_view` now expects in place for
+QC(V) (and q + 1 above V); new `carrier_rule_future_proposal`,
+`carrier_rule_timeout_beyond_window`, `carrier_rule_mismatched_prepare_qc`,
+`carrier_rule_fetched_qc_of_view`, `carrier_rule_unknown_set_does_not_move`,
+`future_proposal_failing_carrier_is_not_buffered`. Mutations, each caught:
+no carrier check (3 tests), Proposal arm always true, Timeout arm always
+true, PrepareQC arm always true, fetched prepare-domain QC(V) jumps, no
+ingress refusal, set guessed instead of known.

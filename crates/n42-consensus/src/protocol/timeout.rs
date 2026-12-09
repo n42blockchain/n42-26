@@ -2,7 +2,7 @@ use n42_primitives::consensus::{
     ConsensusMessage, NewView, TimeoutCertificate, TimeoutMessage, ViewNumber,
 };
 
-use super::qc_adopt::{QcCarrier, QcDomain};
+use super::qc_adopt::QcDomain;
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
 use super::state_machine::{AuthenticatedVoteProof, ConsensusEngine, EngineOutput};
@@ -69,9 +69,11 @@ impl ConsensusEngine {
         let pk = view_set.get_public_key(timeout.sender)?;
         if !self.timeout_signature_holds(pk, &timeout, proof) {
             // N7: the high QC is self-authenticating; adopt it even though
-            // the sender's signature fails. The carrier is a future view, so
-            // a QC of the current view enters the next one (AM48 1.2).
-            self.adopt_qc_if_higher(&timeout.high_qc, false, QcCarrier::AboveView);
+            // the sender's signature fails. The carrier itself does not
+            // hold, so a QC of the current view is taken in place; only a
+            // QC above the view enters `qc.view + 1` (AM48 1.2, n42-52's
+            // carrier rule).
+            self.adopt_qc_if_higher(&timeout.high_qc, false);
             return Err(ConsensusError::InvalidSignature {
                 view: timeout.view,
                 validator_index: timeout.sender,
@@ -415,7 +417,7 @@ impl ConsensusEngine {
 
         if timeout.view < view {
             // AM38 item 1 (N3): a late Timeout's high QC may be above the lock.
-            self.adopt_qc_if_higher(&timeout.high_qc, false, QcCarrier::AtOrBelowView);
+            self.adopt_qc_if_higher(&timeout.high_qc, false);
             return Ok(());
         }
 
@@ -435,7 +437,7 @@ impl ConsensusEngine {
         if !self.timeout_signature_holds(pk, &timeout, proof) {
             // N7: the high QC is self-authenticating; adopt it even though
             // the sender's signature fails.
-            self.adopt_qc_if_higher(&timeout.high_qc, false, QcCarrier::AtOrBelowView);
+            self.adopt_qc_if_higher(&timeout.high_qc, false);
             return Err(ConsensusError::InvalidSignature {
                 view,
                 validator_index: timeout.sender,

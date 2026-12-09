@@ -20,7 +20,7 @@ use alloy_primitives::{Address, B256};
 use n42_chainspec::ValidatorInfo;
 use n42_primitives::BlsSecretKey;
 use n42_primitives::consensus::{
-    ConsensusMessage, Decide, NewView, Proposal, QuorumCertificate, TimeoutCertificate,
+    ConsensusMessage, Decide, NewView, PrepareQC, Proposal, QuorumCertificate, TimeoutCertificate,
     TimeoutMessage, ViewNumber,
 };
 use tokio::sync::mpsc;
@@ -369,13 +369,207 @@ fn future_timeout_high_qc() {
     }
 }
 
-/// N7 on a future Timeout: a bad sender signature, a QC of V: V + 1.
+/// N7 on a future Timeout with a bad sender signature (n42-52's carrier
+/// rule): a QC of V is taken in place, a QC above V still enters q + 1.
 #[test]
 fn future_timeout_bad_signature_qc_of_view() {
+    for (q, expected) in [(V, (V, V, KEPT)), (12, (13, 12, RESET))] {
+        let mut node = Node::follower(5);
+        let mut msg = timeout(V + 1, node.other(), node.qc(q), &node.sks);
+        msg.signature = node.sks[0].sign(b"not a timeout");
+        assert!(node.deliver(ConsensusMessage::Timeout(msg)).is_err());
+        assert_eq!(node.state(), expected, "q = {q}");
+    }
+}
+
+// ── n42-52's carrier rule: a real QC(V) in a carrier that is itself
+// rejected does not move the node; a verified QC above V still does ──
+
+/// (a) A future Proposal(V + 1, justify QC(V)) with a garbage proposer
+/// signature: in place. The same proposal correctly signed by V + 1's
+/// leader moves the node to V + 1; a garbage-signed one whose justify is
+/// above V still enters q + 1.
+#[test]
+fn carrier_rule_future_proposal() {
     let mut node = Node::follower(5);
-    let mut msg = timeout(V + 1, node.other(), node.qc(V), &node.sks);
-    msg.signature = node.sks[0].sign(b"not a timeout");
-    assert!(node.deliver(ConsensusMessage::Timeout(msg)).is_err());
+    let leader = node.engine.leader_index_of_view(V + 1);
+    let mut p = proposal(V + 1, node.qc(V), None, leader, &node.sks);
+    p.signature = node.sks[(leader as usize + 1) % 4].sign(b"not a proposal");
+    let _ = node.deliver(ConsensusMessage::Proposal(p));
+    assert_eq!(node.state(), (V, V, KEPT), "garbage signature, q == V");
+
+    let mut node = Node::follower(5);
+    let p = proposal(V + 1, node.qc(V), None, leader, &node.sks);
+    let _ = node.deliver(ConsensusMessage::Proposal(p));
+    assert_eq!(
+        node.state(),
+        (V + 1, V, RESET),
+        "leader's signature, q == V"
+    );
+
+    let mut node = Node::follower(5);
+    let leader = node.engine.leader_index_of_view(13);
+    let mut p = proposal(13, node.qc(12), None, leader, &node.sks);
+    p.signature = node.sks[(leader as usize + 1) % 4].sign(b"not a proposal");
+    let _ = node.deliver(ConsensusMessage::Proposal(p));
+    assert_eq!(node.state(), (13, 12, RESET), "garbage signature, q > V");
+}
+
+/// (b) A Timeout beyond the buffering window carrying QC(V) with a bad
+/// signature: in place; with a valid signature it moves to V + 1; a bad
+/// signature over a QC above V still enters q + 1.
+#[test]
+fn carrier_rule_timeout_beyond_window() {
+    let far = V + super::state_machine::FUTURE_VIEW_WINDOW + 10;
+    for (q, bad, expected) in [
+        (V, true, (V, V, KEPT)),
+        (V, false, (V + 1, V, RESET)),
+        (12, true, (13, 12, RESET)),
+    ] {
+        let mut node = Node::follower(5);
+        let mut msg = timeout(far, node.other(), node.qc(q), &node.sks);
+        if bad {
+            msg.signature = node.sks[0].sign(b"not a timeout");
+        }
+        let _ = node.deliver(ConsensusMessage::Timeout(msg));
+        assert_eq!(node.state(), expected, "q = {q}, bad signature = {bad}");
+    }
+}
+
+/// (c) A PrepareQC whose view is not its QC's (view V + 1, QC(V)), with
+/// either block hash: in place. A mismatched one whose QC is above V still
+/// enters q + 1.
+#[test]
+fn carrier_rule_mismatched_prepare_qc() {
+    for block in [hash(V + 1), hash(V)] {
+        let mut node = Node::follower(5);
+        let pqc = PrepareQC {
+            view: V + 1,
+            block_hash: block,
+            qc: node.qc(V),
+        };
+        let _ = node.deliver(ConsensusMessage::PrepareQC(pqc));
+        assert_eq!(node.state(), (V, V, KEPT), "block {block}");
+    }
+    let mut node = Node::follower(5);
+    let pqc = PrepareQC {
+        view: 13,
+        block_hash: hash(13),
+        qc: node.qc(12),
+    };
+    let _ = node.deliver(ConsensusMessage::PrepareQC(pqc));
+    assert_eq!(node.state(), (13, 12, RESET));
+}
+
+/// n42-52 (P2P-OPEN): an honest Proposal(V + 1, justify QC(V)) whose view's
+/// validator set is not known exactly (an unstaged epoch boundary: V is
+/// the last view of epoch 0) does not move the node on QC(V); it is taken
+/// in place and the proposal is buffered. Once the next set is staged the
+/// same proposal moves the node to V + 1.
+#[test]
+fn carrier_rule_unknown_set_does_not_move() {
+    let sks = keys();
+    let vs = set(&sks);
+    let infos: Vec<_> = sks
+        .iter()
+        .enumerate()
+        .map(|(i, sk)| ValidatorInfo {
+            address: Address::with_last_byte(i as u8),
+            bls_public_key: sk.public_key(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel(1024);
+    let probe = ConsensusEngine::new(0, sks[0].clone(), vs.clone(), 60_000, 120_000, tx.clone());
+    let busy = [probe.leader_in_set(V, &vs), probe.leader_in_set(V + 1, &vs)];
+    let index = (0..4).find(|i| !busy.contains(i)).unwrap();
+    let mut engine = ConsensusEngine::with_epoch_manager(
+        index,
+        sks[index as usize].clone(),
+        crate::validator::EpochManager::with_epoch_length(vs.clone(), V),
+        60_000,
+        120_000,
+        tx,
+    );
+    let journal = Arc::new(Journal::default());
+    engine.set_vote_log(journal.clone());
+    engine.advance_to_view(V).unwrap();
+    engine
+        .round_state
+        .update_locked_qc(&prepare_qc(5, &sks, &vs));
+    engine.round_state.restore_timeout_count(V, 2);
+    assert!(
+        engine
+            .epoch_manager()
+            .known_validator_set_for_view(V + 1)
+            .is_none()
+    );
+    let mut node = Node {
+        engine,
+        journal,
+        rx,
+        sks,
+        vs,
+    };
+    node.drain();
+    let leader = busy[1];
+    let p = proposal(V + 1, node.qc(V), None, leader, &node.sks);
+
+    let _ = node.deliver(ConsensusMessage::Proposal(p.clone()));
+    assert_eq!(node.state(), (V, V, KEPT), "set of V + 1 unknown");
+
+    node.engine
+        .epoch_manager_mut()
+        .stage_next_epoch(&infos, 1)
+        .unwrap();
+    let _ = node.deliver(ConsensusMessage::Proposal(p));
+    assert_eq!(node.state(), (V + 1, V, RESET), "set of V + 1 staged");
+}
+
+/// P2P-OPEN row 2: a future Proposal with a wrong proposer or a bad
+/// signature, whose set is known, is refused at ingress with an error and
+/// is not buffered (it would otherwise be refused only on replay).
+#[test]
+fn future_proposal_failing_carrier_is_not_buffered() {
+    let mut node = Node::follower(5);
+    let leader = node.engine.leader_index_of_view(V + 2);
+    let mut bad_sig = proposal(V + 2, node.qc(9), None, leader, &node.sks);
+    bad_sig.signature = node.sks[(leader as usize + 1) % 4].sign(b"not a proposal");
+    let wrong = (leader + 1) % 4;
+    let wrong_proposer = proposal(V + 2, node.qc(9), None, wrong, &node.sks);
+    for p in [bad_sig, wrong_proposer] {
+        assert!(node.deliver(ConsensusMessage::Proposal(p)).is_err());
+        assert!(node.engine.future_msg_buffer.is_empty());
+    }
+    let honest = proposal(V + 2, node.qc(9), None, leader, &node.sks);
+    node.deliver(ConsensusMessage::Proposal(honest)).unwrap();
+    assert_eq!(
+        node.engine.future_msg_buffer.len(),
+        1,
+        "honest one buffered"
+    );
+    assert_eq!(node.state(), (V, 9, KEPT));
+}
+
+/// A fetched answer (`commit_qc/1`, the CP1 anchor) has no signature of
+/// its own: a prepare-domain QC of V is taken in place, a CommitQC(V)
+/// decides V and moves the node to V + 1.
+#[test]
+fn carrier_rule_fetched_qc_of_view() {
+    let mut node = Node::follower(5);
+    let qc = node.qc(V);
+    assert_eq!(
+        node.engine.adopt_verified_qc(&qc).unwrap(),
+        QcAdoption::NotAbove
+    );
+    assert_eq!(node.state(), (V, V, KEPT));
+
+    let mut node = Node::follower(5);
+    let cqc = commit_qc(V, &node.sks, &node.vs);
+    assert_eq!(
+        node.engine.adopt_verified_qc(&cqc).unwrap(),
+        QcAdoption::Jumped
+    );
     assert_eq!(node.state(), (V + 1, V, RESET));
 }
 

@@ -32,24 +32,12 @@ use crate::error::ConsensusResult;
 pub enum QcAdoption {
     /// At or above the view, verified: the engine jumped to `qc.view + 1`.
     Jumped,
-    /// Below the view (or the genesis QC): no jump; the QC raised the lock
-    /// if it was above it and verified.
+    /// Below the view (or the genesis QC), or a prepare-domain QC of the
+    /// view: no jump; the QC raised the lock if it was above it and
+    /// verified.
     NotAbove,
     /// At or above the view but it does not verify: ignored.
     Unverified,
-}
-
-/// AM48 1.2: what carried a QC whose view equals the current view V.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QcCarrier {
-    /// A message for a view at or below V (a current-view or late Timeout,
-    /// a TC/NewView, a piggybacked high TC or PrepareQC, a stale TC): a QC
-    /// of V is taken in place.
-    AtOrBelowView,
-    /// A message for a view above V, or a reply 1.2 lists as moving the node
-    /// (a view_cert reply; a single view report reply, which is a
-    /// single-sender carrier that B+ will hold): a QC of V enters V + 1.
-    AboveView,
 }
 
 /// The signing domain of a QC that enters a view, as far as the path knows
@@ -75,7 +63,19 @@ impl ConsensusEngine {
         if qc.view == 0 {
             return Ok(QcAdoption::NotAbove);
         }
-        if qc.view >= self.round_state.current_view() {
+        let view = self.round_state.current_view();
+        // n42-52's carrier rule: these answers carry no signature of their
+        // own, so a prepare-domain QC of the current view is taken in place
+        // (only a CommitQC decides V and moves the node to V + 1).
+        if qc.view == view
+            && self.resolve_qc_validator_set(qc).is_ok_and(|set| {
+                super::quorum::verify_qc_with_profile(qc, set, self.signing_profile).is_ok()
+            })
+        {
+            self.adopt_qc_if_higher(qc, true);
+            return Ok(QcAdoption::NotAbove);
+        }
+        if qc.view >= view {
             return match self.verify_qc_any_domain_or_known(qc) {
                 Ok(()) => {
                     self.note_verified_qc(qc);
@@ -88,7 +88,7 @@ impl ConsensusEngine {
                 }
             };
         }
-        self.adopt_qc_if_higher(qc, false, QcCarrier::AtOrBelowView);
+        self.adopt_qc_if_higher(qc, false);
         Ok(QcAdoption::NotAbove)
     }
 

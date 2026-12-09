@@ -3,7 +3,7 @@ use n42_primitives::consensus::{
     ConsensusMessage, PrepareQC, Proposal, QuorumCertificate, ViewNumber,
 };
 
-use super::qc_adopt::{QcCarrier, QcDomain};
+use super::qc_adopt::QcDomain;
 use super::state_machine::{ConsensusEngine, EngineOutput, EquivocationKind, SignedMessage};
 use crate::error::{ConsensusError, ConsensusResult};
 
@@ -323,7 +323,7 @@ impl ConsensusEngine {
     /// verify changes nothing, and its error is only logged: the proposal's
     /// refusal is what the caller gets.
     fn embedded_qc_of_rejected_proposal(&mut self, qc: &QuorumCertificate) {
-        self.adopt_qc_if_higher(qc, false, QcCarrier::AtOrBelowView);
+        self.adopt_qc_if_higher(qc, false);
     }
 
     /// Processes a proposal from the leader.

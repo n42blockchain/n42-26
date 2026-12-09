@@ -17,7 +17,7 @@ use alloy_primitives::B256;
 use n42_primitives::BlsSignature;
 use n42_primitives::consensus::{QuorumCertificate, TimeoutCertificate, ViewNumber};
 
-use super::qc_adopt::{QcCarrier, QcDomain};
+use super::qc_adopt::QcDomain;
 use super::quorum::ConsensusSigningProfile;
 use crate::error::ConsensusResult;
 
@@ -100,7 +100,7 @@ impl ConsensusEngine {
             }
             return Ok(());
         }
-        self.adopt_qc_if_higher(qc, false, QcCarrier::AtOrBelowView);
+        self.adopt_qc_if_higher(qc, false);
         Ok(())
     }
 
