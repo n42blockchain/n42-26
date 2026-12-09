@@ -39,17 +39,19 @@ fn keys(seed: u8) -> Vec<BlsSecretKey> {
         .collect()
 }
 
-fn set(sks: &[BlsSecretKey]) -> ValidatorSet {
-    let infos: Vec<_> = sks
-        .iter()
+fn infos(sks: &[BlsSecretKey]) -> Vec<ValidatorInfo> {
+    sks.iter()
         .enumerate()
         .map(|(i, sk)| ValidatorInfo {
             address: Address::with_last_byte(i as u8),
             bls_public_key: sk.public_key(),
             p2p_peer_id: None,
         })
-        .collect();
-    ValidatorSet::new(&infos, 1)
+        .collect()
+}
+
+fn set(sks: &[BlsSecretKey]) -> ValidatorSet {
+    ValidatorSet::new(&infos(sks), 1)
 }
 
 fn hash(view: ViewNumber) -> B256 {
@@ -311,13 +313,12 @@ impl Node {
         );
         if let Ok(restart) = result {
             assert_eq!(self.engine.current_view(), restart.view);
-            // The lock is not above the view, unless it did not count
-            // (missing data: the journals set the view).
-            assert!(
-                self.engine.locked_qc().view <= restart.view
-                    || restart.missing_data == Some(self.engine.locked_qc().view)
-            );
-            if restart.source == RestartViewSource::Certificate {
+            // AM48's invariant, also for a lock kept unverified (AM50 item 2).
+            assert!(self.engine.locked_qc().view <= restart.view);
+            if matches!(
+                restart.source,
+                RestartViewSource::Certificate | RestartViewSource::UnverifiedLock
+            ) {
                 assert!(self.engine.durable_entry_enter() >= restart.view, "F8");
             }
         }
@@ -569,13 +570,25 @@ fn a_fresh_start_stays_in_its_view() {
     );
 }
 
-// ── Missing data (#170 review HIGH-1, MEDIUM-2; n42-52) ──
+// ── AM50 (FINAL sha256 a5fa0323…7f816): a lock that cannot be checked ──
 
-/// The table on the native profile: a signature that fails in both domains
-/// with a well-formed bitmap cannot be told from a commit QC over validator
-/// changes (whose changes hash is not restored), so the unverifiable rows
-/// start at the journals' view with the term skipped, c kept, nothing
-/// journalled. Every other row is as under H2-v4.
+/// The view a node restored from `r` enters per AM50 item 2 when L cannot
+/// be checked.
+fn am50_view(r: &Restored) -> ViewNumber {
+    r.persisted
+        .max(r.lvv)
+        .max(r.lcvv)
+        .max(r.tv)
+        .max(r.entry.unwrap_or(0))
+        .max(r.lock + 1)
+}
+
+/// The shared table on the native profile: a signature that fails in both
+/// domains with a well-formed bitmap cannot be told from a commit QC over
+/// validator changes (AM50 item 1, case 2). The unverifiable lock row
+/// enters L.view + 1 with L kept and marked (journalled, c reset); the
+/// unverifiable C row does not move the view (item 7a), C marked, c kept.
+/// Every other row is as under H2-v4.
 #[test]
 fn shared_table_restart_rows_native() {
     for row in TABLE {
@@ -583,166 +596,398 @@ fn shared_table_restart_rows_native() {
         let restart = node
             .restart()
             .unwrap_or_else(|e| panic!("{}: native starts: {e}", row.name));
+        let name = row.name;
         match row.restart_view {
             Some(view) => {
-                assert_eq!(restart.view, view, "{}", row.name);
-                assert_eq!(restart.missing_data, None, "{}", row.name);
+                assert_eq!(restart.view, view, "{name}");
+                assert_eq!(restart.unverified_lock, None, "{name}");
+                assert_eq!(restart.unverified_committed, None, "{name}");
+            }
+            None if !row.r.lock_verifies => {
+                assert_eq!(
+                    (restart.view, restart.source, restart.unverified_lock),
+                    (
+                        am50_view(&row.r),
+                        RestartViewSource::UnverifiedLock,
+                        Some(row.r.lock)
+                    ),
+                    "{name}"
+                );
+                assert_eq!(node.engine.consecutive_timeouts(), 0, "{name}: c reset");
+                assert!(
+                    node.journal
+                        .calls()
+                        .contains(&format!("entry:qc:{}", row.r.lock)),
+                    "{name}: entry journalled"
+                );
             }
             None => {
-                let journals = row
-                    .r
-                    .persisted
-                    .max(row.r.lvv)
-                    .max(row.r.lcvv)
-                    .max(row.r.tv)
-                    .max(row.r.entry.unwrap_or(0));
-                assert_eq!(restart.view, journals, "{}", row.name);
-                assert_ne!(
-                    restart.source,
-                    RestartViewSource::Certificate,
-                    "{}",
-                    row.name
-                );
-                let skipped = if row.r.lock_verifies {
-                    row.r.committed
-                } else {
-                    row.r.lock
-                };
-                assert_eq!(restart.missing_data, Some(skipped), "{}", row.name);
+                let journals = row.r.persisted.max(row.r.lvv).max(row.r.lcvv).max(row.r.tv);
                 assert_eq!(
-                    node.engine.consecutive_timeouts(),
-                    C,
-                    "{}: c kept",
-                    row.name
+                    restart.view,
+                    journals.max(row.r.entry.unwrap_or(0)),
+                    "{name}"
                 );
+                assert_eq!(
+                    restart.unverified_committed,
+                    Some(row.r.committed),
+                    "{name}"
+                );
+                assert_eq!(node.engine.consecutive_timeouts(), C, "{name}: c kept");
                 assert!(
                     node.journal
                         .calls()
                         .iter()
                         .all(|c| !c.starts_with("entry:")),
-                    "{}",
-                    row.name
+                    "{name}"
                 );
             }
         }
     }
 }
 
-/// HIGH-1 (the reviewer's probe): a native chain with epochs (length 30,
-/// membership not fixed; epoch 0 = views 1..=30), restored in 30 with
-/// locked_qc.bin QC(31), the first view of epoch 1, nothing staged: the set
-/// governing 31 is not known at restart. The node starts at the journals'
-/// view (lvv 31 >= lcvv), not refused.
-#[test]
-fn native_lock_in_the_next_unstaged_epoch_starts_at_the_journals() {
-    let r = Restored {
-        lock: 31,
-        committed: 29,
-        lvv: 31,
-        lcvv: 30,
-        ..Restored::at(30)
-    };
-    let mut node = Node::restored_with(0, r, ConsensusSigningProfile::Native, |vs| {
+/// A native node with epochs (length 30, membership not fixed; epoch 0 =
+/// views 1..=30), restored in 30 with locked_qc.bin QC(31).
+fn native_epoch_boundary(r: Restored, index: u32) -> Node {
+    let node = Node::restored_with(index, r, ConsensusSigningProfile::Native, |vs| {
         EpochManager::with_epoch_length(vs, 30)
     });
     assert!(
         node.engine
             .epoch_manager
-            .known_validator_set_for_view(31)
+            .known_validator_set_for_view(r.lock.max(r.committed))
             .is_none(),
-        "the row needs the next epoch unstaged"
+        "the row needs the epoch above V unstaged"
     );
-    let restart = node.restart().unwrap();
-    assert_eq!(
-        (restart.view, restart.source, restart.missing_data),
-        (31, RestartViewSource::Watermark, Some(31))
-    );
-    assert!(restart.view >= r.lcvv);
-    assert_eq!(node.engine.locked_qc().view, 31, "the lock is kept");
-    assert_eq!(node.engine.consecutive_timeouts(), C);
-    assert!(node.journal.calls().is_empty());
+    node
 }
 
-/// The write order does not give lcvv >= L.view: `persist_before_commit_vote`
-/// writes the lock before lcvv, and `advance_durable_lock_on_commit` writes a
-/// CommitQC lock with no commit vote. With the set unknown the node then
-/// starts one view below its lock (the pin's behaviour for that term): the
-/// lock is kept and still enforced, and the next certificate moves the view.
+const BOUNDARY: Restored = Restored {
+    lock: 31,
+    committed: 29,
+    lvv: 30,
+    lcvv: 30,
+    ..Restored::at(30)
+};
+
+/// AM50 item 1, case 1 (the #170 reviewer's probe): the set governing 31 is
+/// not known at restart. Not refused: the node enters 32 = L.view + 1 (item
+/// 2; lvv and lcvv are below L, as the write order allows), journals QC(31)
+/// as the entry first, resets c, signs nothing, keeps QC(31) as its lock
+/// marked unverified (item 3).
 #[test]
-fn native_unstaged_epoch_lock_above_every_journal_starts_below_it() {
-    let r = Restored {
-        lock: 31,
-        committed: 29,
-        lvv: 30,
-        lcvv: 30,
-        ..Restored::at(30)
-    };
-    let mut node = Node::restored_with(0, r, ConsensusSigningProfile::Native, |vs| {
-        EpochManager::with_epoch_length(vs, 30)
-    });
-    let restart = node.restart().unwrap();
-    assert_eq!(
-        (restart.view, restart.source, restart.missing_data),
-        (30, RestartViewSource::Persisted, Some(31))
-    );
-    assert_eq!(node.engine.locked_qc().view, 31);
+fn am50_case1_lock_in_the_next_unstaged_epoch_enters_l_plus_one() {
+    for (lvv, lcvv) in [(30, 30), (31, 30), (31, 31)] {
+        let r = Restored {
+            lvv,
+            lcvv,
+            ..BOUNDARY
+        };
+        let mut node = native_epoch_boundary(r, 0);
+        let restart = node.restart().unwrap();
+        assert_eq!(
+            (restart.view, restart.source, restart.unverified_lock),
+            (32, RestartViewSource::UnverifiedLock, Some(31)),
+            "lvv={lvv} lcvv={lcvv}"
+        );
+        assert_eq!(node.engine.locked_qc().view, 31, "the lock is kept");
+        assert_eq!(node.engine.unverified_lock_view(), Some(31));
+        assert_eq!(node.engine.consecutive_timeouts(), 0);
+        assert_eq!(node.journal.calls(), vec!["entry:qc:31".to_string()]);
+    }
 }
 
-/// The same lock inside the known epoch is re-verified and repaired.
+/// AM50 item 1, case 2: a native commit-domain lock over validator changes
+/// (a follower that committed on Decide(8) without its CommitVote writes the
+/// CommitQC as the lock): its changes hash is not restored. The node enters
+/// 9 with QC(8) kept and marked.
 #[test]
-fn native_lock_in_the_current_epoch_is_repaired() {
-    let r = Restored {
-        lock: 28,
-        lvv: 27,
-        lcvv: 27,
-        ..Restored::at(25)
-    };
-    let mut node = Node::restored_with(0, r, ConsensusSigningProfile::Native, |vs| {
-        EpochManager::with_epoch_length(vs, 30)
-    });
+fn am50_case2_native_commit_domain_lock_over_changes_enters_l_plus_one() {
+    let mut node = native_changes_lock(0);
     let restart = node.restart().unwrap();
     assert_eq!(
-        (restart.view, restart.source, restart.missing_data),
-        (29, RestartViewSource::Certificate, None)
+        (restart.view, restart.source, restart.unverified_lock),
+        (9, RestartViewSource::UnverifiedLock, Some(8))
     );
+    assert_eq!(node.journal.calls(), vec!["entry:qc:8".to_string()]);
 }
 
-/// MEDIUM-2: a native commit-domain lock over validator changes (a follower
-/// that committed on Decide(8) without its CommitVote writes the CommitQC as
-/// the lock): its changes hash is not restored, so it does not count; the
-/// node starts at the journals' view.
-#[test]
-fn native_commit_domain_lock_over_changes_starts_at_the_journals() {
+fn native_changes_lock(index: u32) -> Node {
     let r = Restored {
         lvv: 8,
         lcvv: 7,
         ..Restored::at(5)
     };
     let sks = keys(0x48);
-    let lock = commit_qc_p(
-        8,
-        &sks,
-        ConsensusSigningProfile::Native,
-        B256::repeat_byte(7),
-    );
-    let committed = commit_qc_p(4, &sks, ConsensusSigningProfile::Native, B256::ZERO);
-    let mut node = Node::with_records(
-        0,
+    Node::with_records(
+        index,
         r,
         ConsensusSigningProfile::Native,
         EpochManager::new(set(&sks)),
-        lock,
-        committed,
+        commit_qc_p(8, &sks, ConsensusSigningProfile::Native, CHANGES),
+        commit_qc_p(4, &sks, ConsensusSigningProfile::Native, B256::ZERO),
+    )
+}
+
+const CHANGES: B256 = B256::repeat_byte(7);
+
+/// AM50 items 3 and 4: while marked, the lock is no held certificate (the
+/// "already verified" shortcut does not apply, it is not offered as an
+/// entry certificate), the node does not propose on it, and its own Timeout
+/// carries it as high_qc (receivers verify).
+#[test]
+fn am50_an_unverified_lock_is_not_held_and_justifies_no_proposal() {
+    // The leader of 32 (the restart view), so only the AM50 rule refuses.
+    let probe = native_epoch_boundary(BOUNDARY, 0);
+    let leader = probe.engine.leader_index_for_view(32);
+    let mut node = native_epoch_boundary(BOUNDARY, leader);
+    node.restart().unwrap();
+    let lock = node.engine.locked_qc().clone();
+    assert!(node.engine.unverified_at_restore(&lock));
+    assert_eq!(
+        node.engine.may_propose(32),
+        Err(super::propose_gate::ProposeRefusal::UnverifiedLock { lock_view: 31 })
     );
+    // The entry record written at restore is QC(31): the view-report and
+    // view-cert servers offer the best entry certificate, and the mark is
+    // what keeps it out (the orchestrator filters on it).
+    match node.engine.best_entry_certificate() {
+        Some(EntryCertificate::Qc(qc)) => assert!(node.engine.unverified_at_restore(qc)),
+        other => panic!("entry record {other:?}"),
+    }
+    node.engine.on_timeout().unwrap();
+    let timeout = node
+        .drain()
+        .into_iter()
+        .find_map(|o| match o {
+            EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) => Some(t),
+            _ => None,
+        })
+        .expect("a Timeout");
+    assert_eq!(timeout.high_qc, lock, "the own Timeout carries L");
+
+    // Case 2: the set is known, so the shortcut alone would have passed it.
+    let mut node = native_changes_lock(0);
+    node.restart().unwrap();
+    let lock = node.engine.locked_qc().clone();
+    assert!(node.engine.verify_qc_any_domain_or_known(&lock).is_err());
+}
+
+/// AM50 item 3a, case 1: entering L.view + 1 enters L's epoch; the engine
+/// carries the set forward by its live rule (nothing staged), so the set
+/// lookup for 31 is known after the restore, and the first event re-checks
+/// QC(31) with the restore lookup: verified, the mark is cleared, the node
+/// may propose on it.
+#[test]
+fn am50_set_becomes_known_then_verified_and_the_mark_is_cleared() {
+    let mut node = native_epoch_boundary(BOUNDARY, 0);
+    node.restart().unwrap();
+    assert_eq!(node.engine.unverified_lock_view(), Some(31));
+    assert!(
+        node.engine
+            .epoch_manager
+            .known_validator_set_for_view(31)
+            .is_some(),
+        "epoch 1 entered"
+    );
+    let _ = node
+        .engine
+        .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)));
+    assert_eq!(node.engine.unverified_lock_view(), None, "mark cleared");
+    assert!(node.engine.restore_corruption().is_none());
+    let lock = node.engine.locked_qc().clone();
+    assert!(!node.engine.unverified_at_restore(&lock));
+    assert!(node.engine.verify_qc_any_domain_or_known(&lock).is_ok());
+}
+
+/// AM50 item 3a, case 1: the set becomes known and QC(31) FAILS under it →
+/// the node stops: the corruption is latched, every event and the timer are
+/// refused, nothing is signed. Native: a lock over a committee of another
+/// size (the bitmap does not fit the known set); H2-v4 without fixed
+/// membership: a lock signed by another committee of the same size.
+#[test]
+fn am50_set_becomes_known_then_fails_and_the_node_stops() {
+    let five: Vec<_> = (0..5u8)
+        .map(|i| BlsSecretKey::key_gen(&[0xa0 + i; 32]).unwrap())
+        .collect();
+    let native = Node::with_records(
+        0,
+        BOUNDARY,
+        ConsensusSigningProfile::Native,
+        EpochManager::with_epoch_length(set(&keys(0x48)), 30),
+        {
+            // QC(31) of a five-member committee (quorum 4).
+            let message = ConsensusSigningProfile::Native.vote_message(31, hash(31));
+            let mut collector = VoteCollector::new(31, hash(31), 5);
+            for i in 0..4u32 {
+                collector
+                    .add_vote(i, five[i as usize].sign(&message))
+                    .unwrap();
+            }
+            collector.build_qc(&set(&five)).unwrap()
+        },
+        commit_qc_p(29, &keys(0x48), ConsensusSigningProfile::Native, B256::ZERO),
+    );
+    let h2 = Node::restored_with(
+        0,
+        Restored {
+            lock_verifies: false,
+            ..BOUNDARY
+        },
+        h2_v4(),
+        |vs| EpochManager::with_epoch_length(vs, 30),
+    );
+    for (tag, mut node) in [("native", native), ("h2-v4", h2)] {
+        let restart = node.restart().unwrap();
+        assert_eq!(restart.unverified_lock, Some(31), "{tag}");
+        let first = node
+            .engine
+            .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)));
+        assert!(first.is_err(), "{tag}");
+        assert!(node.engine.restore_corruption().is_some(), "{tag}");
+        assert!(
+            node.engine.on_timeout().is_err(),
+            "{tag}: no Timeout either"
+        );
+        let pqc = PrepareQC {
+            view: 32,
+            block_hash: hash(32),
+            qc: prepare_qc(32, &node.sks),
+        };
+        assert!(
+            node.engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(pqc)))
+                .is_err(),
+            "{tag}: every later event is refused"
+        );
+        assert!(node.journal.signed().is_empty(), "{tag}: nothing signed");
+    }
+}
+
+/// AM50 item 3a, case 2: the changes-hash cache fills for L's block (an
+/// imported proposal) → verified, mark cleared; a different cached hash →
+/// fails → stop.
+#[test]
+fn am50_native_changes_cache_fills_then_verified_or_stops() {
+    let mut node = native_changes_lock(0);
+    node.restart().unwrap();
+    node.engine.pending_changes_hashes.insert(hash(8), CHANGES);
+    let _ = node
+        .engine
+        .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)));
+    assert_eq!(node.engine.unverified_lock_view(), None);
+
+    let mut node = native_changes_lock(0);
+    node.restart().unwrap();
+    node.engine
+        .pending_changes_hashes
+        .insert(hash(8), B256::repeat_byte(9));
+    assert!(
+        node.engine
+            .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)))
+            .is_err()
+    );
+    assert!(node.engine.restore_corruption().is_some());
+}
+
+/// AM50 item 7a: an uncheckable C (engine only: n42-26's snapshot guard
+/// keeps C <= L <= V at load) does not set the view; it is marked and not
+/// held.
+#[test]
+fn am50_uncheckable_committed_does_not_set_the_view_and_is_not_held() {
+    let r = Restored {
+        lock: 29,
+        committed: 31,
+        lvv: 30,
+        lcvv: 30,
+        ..Restored::at(30)
+    };
+    let mut node = native_epoch_boundary(r, 0);
     let restart = node.restart().unwrap();
     assert_eq!(
-        (restart.view, restart.source, restart.missing_data),
-        (8, RestartViewSource::Watermark, Some(8))
+        (
+            restart.view,
+            restart.unverified_lock,
+            restart.unverified_committed
+        ),
+        (30, None, Some(31))
+    );
+    let committed = node.engine.last_committed_qc().clone();
+    assert!(node.engine.unverified_at_restore(&committed));
+    assert!(
+        node.engine
+            .verify_qc_any_domain_or_known(&committed)
+            .is_err()
+    );
+    assert_eq!(node.engine.consecutive_timeouts(), C);
+    assert!(node.journal.calls().is_empty());
+    // Epoch 1 is not entered (the node is in 30): still uncheckable, still
+    // marked after an event.
+    let _ = node
+        .engine
+        .process_event(ConsensusEvent::BlockRefused(B256::repeat_byte(1)));
+    assert_eq!(node.engine.unverified_committed_view(), Some(31));
+}
+
+/// AM50 item 3a, re-checked after the event too: a Decide(30) moves the node
+/// from 30 into 31, epoch 1 (entered, carried forward), so C(31) is checked
+/// at the end of that same event and its mark cleared.
+#[test]
+fn am50_the_event_that_enters_the_epoch_clears_the_mark() {
+    let r = Restored {
+        lock: 29,
+        committed: 31,
+        lvv: 30,
+        lcvv: 30,
+        ..Restored::at(30)
+    };
+    let mut node = native_epoch_boundary(r, 0);
+    node.restart().unwrap();
+    assert_eq!(node.engine.unverified_committed_view(), Some(31));
+    let decide = ConsensusMessage::Decide(n42_primitives::consensus::Decide {
+        view: 30,
+        block_hash: hash(30),
+        commit_qc: commit_qc_p(30, &node.sks, ConsensusSigningProfile::Native, B256::ZERO),
+        validator_changes_hash: B256::ZERO,
+    });
+    let _ = node.engine.process_event(ConsensusEvent::Message(decide));
+    assert!(node.engine.current_view() >= 31, "entered epoch 1");
+    assert_eq!(node.engine.unverified_committed_view(), None);
+}
+
+/// AM50 item 7: under fixed membership (Profile 1) the set lookup never
+/// returns unknown, so a lock in a later epoch is checked: verified → the
+/// repair, never the unverified path.
+#[test]
+fn am50_fixed_membership_never_takes_the_unverified_path() {
+    let r = Restored {
+        lock: 22,
+        lvv: 21,
+        lcvv: 21,
+        ..Restored::at(21)
+    };
+    let mut node = Node::restored_with(0, r, h2_v4(), |vs| {
+        let mut epochs = EpochManager::with_epoch_length(vs, 21);
+        epochs.set_fixed_membership(true);
+        epochs
+    });
+    for view in [22, 43, 1_000, 1_000_000] {
+        assert!(
+            node.engine
+                .epoch_manager
+                .known_validator_set_for_view(view)
+                .is_some()
+        );
+    }
+    let restart = node.restart().unwrap();
+    assert_eq!(
+        (restart.view, restart.source, restart.unverified_lock),
+        (23, RestartViewSource::Certificate, None)
     );
 }
 
-/// The tripwire stays where the restored state decides: a bitmap that does
-/// not fit the known set refuses on the native profile too.
+/// The tripwire stays where the restored state decides (AM50 item 6): a
+/// bitmap that does not fit the known set refuses on the native profile too.
 #[test]
 fn native_lock_with_a_malformed_bitmap_refuses() {
     let r = Restored {
@@ -762,6 +1007,25 @@ fn native_lock_with_a_malformed_bitmap_refuses() {
     );
     assert!(node.restart().is_err());
     assert_eq!(node.engine.current_view(), 5);
+}
+
+/// The same lock inside the known epoch is re-verified and repaired.
+#[test]
+fn native_lock_in_the_current_epoch_is_repaired() {
+    let r = Restored {
+        lock: 28,
+        lvv: 27,
+        lcvv: 27,
+        ..Restored::at(25)
+    };
+    let mut node = Node::restored_with(0, r, ConsensusSigningProfile::Native, |vs| {
+        EpochManager::with_epoch_length(vs, 30)
+    });
+    let restart = node.restart().unwrap();
+    assert_eq!(
+        (restart.view, restart.source, restart.unverified_lock),
+        (29, RestartViewSource::Certificate, None)
+    );
 }
 
 // ── Section 8: the F1 tests through the restore path ──

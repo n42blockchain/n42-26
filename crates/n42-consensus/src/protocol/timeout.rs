@@ -195,6 +195,8 @@ impl ConsensusEngine {
 
     /// Handles a view timeout triggered by the pacemaker.
     pub fn on_timeout(&mut self) -> ConsensusResult<()> {
+        // AM50 item 3: after a failed re-check nothing is signed.
+        self.recheck_unverified_at_restore()?;
         self.check_signing_profile()?;
         let view = self.round_state.current_view();
 

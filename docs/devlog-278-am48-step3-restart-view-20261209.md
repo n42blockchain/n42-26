@@ -212,3 +212,81 @@ restart 53 (Certificate, `missing_data=None`), two proposals, no signature at or
    start).
 
 Not refused (start, logged): set unknown; native signature failure with a well-formed bitmap.
+
+## 8. AM50: a lock that cannot be checked (supersedes the fallback of section 7)
+
+Ruling: `AM50-FINAL-unverifiable-lock-restore.md`, sha256
+a5fa0323db1efdea87fd799b790a24cd6ed31f412794aa85ad6b494b12a7f816 (n42-52, option B; amends AM48 FINAL
+1.5b). The section-7 fallback (skip the term, start at the journals' max, possibly one view below the
+lock) is replaced: it broke AM48's invariant lock.view <= view (AM50 item 8, option A).
+
+n42-52's four points (2026-12-09), as relayed:
+1. View: enter max(V, lvv, lcvv, tv, entry view, L.view + 1), entry journalled before anything else,
+   signing nothing.
+2. Lock: KEEP L as the node's lock for the vote rule. Mark it "unverified at restore": NOT treated as
+   a held/verified certificate by any adoption or gossip path (no "already verified" shortcut, no
+   jump for others on it); re-verified the first time its set becomes known; if that later check
+   FAILS, the node stops with an ERROR (corruption).
+3. Own Timeout high_qc may carry it (receivers verify); own proposals must not use it as justify
+   until verified.
+4. WARN with the reason, a counter (metric), and tests for each of the two cases plus "set becomes
+   known later → verified → mark cleared" and "→ fails → stop".
+On C: an uncheckable C keeps AM48 1.5b as adopted (it does not set the view), WARN, and is kept out
+of every adoption and gossip path until verified, with the same marking as L.
+
+### Implementation (`protocol/restart_view.rs`)
+
+- One check (`check_restored_qc`), shared by the restore and the re-check (item 3a: "keyed on the
+  same lookup"): the set of the QC's view from `known_validator_set_for_view` (None: uncheckable,
+  case 1); the bitmap against it (misfit: FAILED); the signature in the prepare domain, then the
+  commit domain with the zero hash (H2-v4 / gov5 legacy: a failure is FAILED, item 6); on native
+  then the changes hash cached for the QC's block (`pending_changes_hashes`): present → checked
+  with it (verified or FAILED), absent → uncheckable (case 2).
+- Restore: L uncheckable → view L.view + 1 (`RestartViewSource::UnverifiedLock`), QC journalled as the
+  entry record first, c reset (as the repair, 1.6), L kept and marked. C uncheckable → no view
+  change, C marked (item 7a). WARN with the reason; counter
+  `n42_am50_unverified_at_restore_total{term}`. `RestartView` carries `unverified_lock` /
+  `unverified_committed`; the node logs both.
+- The mark (`unverified_at_restore`): the "already verified" shortcut of
+  `verify_qc_any_domain_or_known` does not apply; `offer_held_certificates` skips it; the
+  orchestrator's view-report / view-cert candidates drop it (the best entry certificate, L's own
+  record, included); `may_propose` refuses (`ProposeRefusal::UnverifiedLock`, item 4). The own Timeout
+  still carries L as high_qc (unchanged).
+- Re-check (item 3a) before and after every `process_event` and at `on_timeout`: verified → mark
+  cleared, INFO, `n42_am50_reverified_total`; superseded (the lock or C replaced by a certificate
+  this node verified) → mark dropped; FAILED → ERROR, `n42_am50_restore_corruption_total`, the
+  corruption is latched: every later event and the timer return `Err`, nothing is signed, and the
+  orchestrator's run loop logs an ERROR and panics (a critical-task panic stops the node).
+- Trigger in practice: entering L.view + 1 enters L's epoch, and the engine carries the current set
+  forward by its live rule (`advance_to_epoch`, nothing staged). The set lookup is then known, and the
+  first event re-checks L ("an epoch entered"). A C above the view stays marked until the node
+  enters its epoch (re-checked at the end of that event). On native, a signature that fails under
+  the now-known set with a fitting bitmap stays uncheckable (case 2) until the changes cache fills.
+- C > V does not reach the engine from the node (the snapshot LOAD guard keeps C <= L <= V); 7a is
+  covered on the engine.
+
+### Tests (`am48_restart_tests`, `am48_pin_fixture`)
+
+Case 1 (native, epoch length 30, QC(31) in the unstaged epoch 1, with lvv/lcvv 30/30, 31/30, 31/31) →
+32, L kept and marked, entry journalled, c reset; case 2 (native commit-domain lock over changes) → 9;
+the shared table under H2-v4 as written and on native (unverifiable lock row → L + 1 marked;
+unverifiable C row → no move, C marked); not held / no proposal / own Timeout carries L; set known →
+verified → mark cleared; set known → FAILED → stop (native: bitmap of another committee size; H2-v4
+without fixed membership: another committee) with every event and the timer refused and nothing
+signed; changes cache fills → verified, or a different cached hash → stop; uncheckable C does not set
+the view, not held, still marked until its epoch; the event that enters C's epoch clears the mark;
+fixed membership (Profile 1, H2-v4, epoch length 21): the lookup is known for views up to 10^6 and a
+lock in a later epoch takes the verified repair; a malformed bitmap still refuses. Fixture 4 on native:
+49 with QC(48) marked; under another genesis: refused.
+
+Mutations (each caught): held shortcut kept for a marked QC; propose gate removed; re-check before
+the event removed; re-check after the event removed; timer latch removed; L not setting the view; C
+setting the view; changes cache ignored; lock not marked. Equivalent: the explicit latch check (a
+FAILED mark stays set and fails again on the next event, before any processing).
+
+### Mini-cell with the AM50 build (not the replay gate)
+
+`/data/n42-build/matrix-n42-26/am48s3cell/run-20261209T220602Z/REPORT.txt` (NEW_BIN sha256
+ae9b80af…d80d): term, kill, r2, ahead PASS with the extended checker. ahead: snapshot 48, lvv/lcvv 52,
+tv 49, lock QC(52) → 53 (Certificate: Profile 1, the set is known, AM50 not taken;
+`unverified_lock=None`), two proposals, no signature at or below 52.

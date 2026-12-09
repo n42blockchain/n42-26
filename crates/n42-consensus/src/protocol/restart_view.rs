@@ -1,5 +1,7 @@
 //! AM48 1.5b: the view a restarted node enters (`AM48-FINAL-lock-below-view.md`
-//! sections 1.5b, 1.6 and 4; n42-52, 2026-12-09).
+//! sections 1.5b, 1.6 and 4; n42-52, 2026-12-09), amended by AM50
+//! (`AM50-FINAL-unverifiable-lock-restore.md`, sha256
+//! a5fa0323db1efdea87fd799b790a24cd6ed31f412794aa85ad6b494b12a7f816).
 //!
 //! ```text
 //! restart view = max(persisted V, L.view + 1 if L.view > V, C.view + 1 if C.view > V,
@@ -9,28 +11,41 @@
 //! - The watermarks and the entry record count as read: a node that signed in
 //!   a view, or journalled its entry into it, does not restart below it.
 //! - L (the lock, the higher of the snapshot's and `locked_qc.bin`) and C (the
-//!   last committed QC) count only after re-verification against the
-//!   validator set governing their view, and only when they would move the
-//!   view (gov5's point 3): a record that does not verify refuses the start
-//!   (corruption tripwire, fail closed); one at or below the view is never
-//!   re-verified. n42-26 refuses a snapshot with `C.view > L.view` at load,
-//!   so C is covered by L in practice; the C term is applied anyway.
-//! - Missing data is not a failed check (n42-52, #170 review HIGH-1 and
-//!   MEDIUM-2; the precedent is gov5's unverifiable C in FINAL 1.5b): when
-//!   the governing set of the QC's view is not known at restart (a native
-//!   chain's next epoch, unstaged), or on the native profile when the
-//!   signature fails in both domains with a well-formed bitmap (a native
-//!   commit QC over validator changes signs a changes hash that is not
-//!   restored), the term does not count. The view falls back to the
-//!   journals' max and the reason is logged at WARN. The start is still
-//!   refused for a bitmap that does not fit the known set, and for a failed
-//!   signature under H2-v4 or gov5 legacy (their commit domain is always the
-//!   zero changes hash, so the check is complete).
-//! - The repair journals its QC as the entry record before the view moves
-//!   (F8, section 4), takes the view to `max(L.view, C.view) + 1` and resets
-//!   the back-off count `c` (1.6). An entry set by a watermark or by the entry
-//!   record keeps `c`; at a tie the watermark or the record wins, so `c` is
-//!   kept and nothing is re-verified.
+//!   last committed QC) are checked only when they would move the view
+//!   (gov5's point 3), against the validator set governing their view under
+//!   this node's signing profile, in either domain. One at or below the view
+//!   is never checked. n42-26 refuses a snapshot with `C.view > L.view` or a
+//!   snapshot lock above its view at load, so C > V does not reach the
+//!   engine from the node (C is in the snapshot only); the engine applies the
+//!   rule anyway.
+//! - Checked and verified: the repair. The QC is journalled as the entry
+//!   record before the view moves (F8, section 4), the view is its view + 1
+//!   and the back-off count `c` resets (1.6).
+//! - Checked and FAILED (AM50 item 6): the start is refused (corruption
+//!   tripwire, fail closed): a bitmap that does not fit the KNOWN set, or a
+//!   failed signature under H2-v4 or gov5 legacy (a zero-hash commit domain
+//!   and a known set: the check is complete).
+//! - Cannot be CHECKED from restored state (AM50 item 1): the set of the
+//!   QC's view is not known or staged (a native chain's next epoch), or, on
+//!   native, the signature verifies in neither the prepare nor the
+//!   zero-hash commit domain with a well-formed bitmap (a commit QC over
+//!   validator changes signs a changes hash that is not restored).
+//!   - L (items 2-4): the node enters L.view + 1 like the repair (entry
+//!     journalled first, `c` reset, nothing signed) and KEEPS L as its lock,
+//!     marked "unverified at restore": never trusted as held or verified,
+//!     never offered, never a proposal's justify; the own Timeout may carry
+//!     it (receivers verify).
+//!   - C (item 7a): does not set the view; marked the same way.
+//!   - A WARN with the reason and a counter (item 5). The mark is re-checked
+//!     before and after every event (item 3a) with the same lookup: once the
+//!     set is known (an epoch staged or entered), or on native once the
+//!     changes-hash cache holds an entry for the QC's block. Verified: the
+//!     mark is cleared. FAILED: the engine latches the corruption, refuses
+//!     every later event, and the orchestrator stops the node with an ERROR.
+//!   - Not reachable under fixed membership (item 7, Profile 1): the set
+//!     lookup never returns unknown and the H2-v4 commit domain is zero.
+//! - An entry set by a watermark or by the entry record keeps `c`; at a tie
+//!   the watermark or the record wins, so `c` is kept and nothing is checked.
 //! - Entering signs nothing. The restart view's timer is the AM46a restart
 //!   arm.
 //!
@@ -40,6 +55,7 @@
 use alloy_primitives::B256;
 use n42_primitives::consensus::{QuorumCertificate, ViewNumber};
 
+use super::quorum::ConsensusSigningProfile;
 use super::state_machine::ConsensusEngine;
 use super::view_entry::EntryCertificate;
 use crate::error::{ConsensusError, ConsensusResult};
@@ -55,6 +71,9 @@ pub enum RestartViewSource {
     EntryRecord,
     /// The re-verified lock or last committed QC (the 1.5b repair); `c` reset.
     Certificate,
+    /// AM50 item 2: the lock, which cannot be checked from restored state,
+    /// kept and marked unverified; `c` reset.
+    UnverifiedLock,
 }
 
 /// The outcome of [`ConsensusEngine::restore_restart_view`].
@@ -65,17 +84,46 @@ pub struct RestartView {
     /// The view it entered.
     pub view: ViewNumber,
     pub source: RestartViewSource,
-    /// The highest L or C view above the persisted view that did not count
-    /// for missing data (see the module docs); `None` when nothing was
-    /// skipped.
-    pub missing_data: Option<ViewNumber>,
+    /// AM50: the lock's view when it is marked unverified at restore.
+    pub unverified_lock: Option<ViewNumber>,
+    /// AM50 item 7a: the last committed QC's view when it is marked
+    /// unverified at restore.
+    pub unverified_committed: Option<ViewNumber>,
 }
 
-/// The result of re-verifying a restored QC.
-enum Reverified {
+/// AM50: the restored certificates not checked yet, and the corruption
+/// latch of a re-check that failed.
+#[derive(Debug, Default)]
+pub(crate) struct UnverifiedAtRestore {
+    lock: Option<QuorumCertificate>,
+    committed: Option<QuorumCertificate>,
+    /// `(qc view, reason)` of the failed re-check.
+    corruption: Option<(ViewNumber, String)>,
+}
+
+/// The result of checking a restored QC from the state at hand.
+enum Checked {
     Verified,
-    /// The data to check it is not in the restored state.
-    MissingData(String),
+    /// AM50 item 1: the data to check it is not there.
+    Uncheckable(String),
+    /// Checked and failed.
+    Failed(ConsensusError),
+}
+
+/// Restored terms in the order 1.5b takes them.
+#[derive(Clone, Copy, Debug)]
+enum Term {
+    Lock,
+    Committed,
+}
+
+impl Term {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lock => "lock",
+            Self::Committed => "committed",
+        }
+    }
 }
 
 impl ConsensusEngine {
@@ -83,13 +131,13 @@ impl ConsensusEngine {
     ///
     /// Call once, after the engine holds its recovered lock, committed QC,
     /// vote watermarks (with the E7a timeout floor), timeout count and entry
-    /// record, and after the signing profile is set (the repair re-verifies a
-    /// QC under it), before the engine processes its first event.
+    /// record, and after the signing profile is set (the check uses it),
+    /// before the engine processes its first event.
     ///
     /// `Err` refuses the start: a lock or committed QC above the view that
-    /// does not verify where the restored state decides (the tripwire), or a
-    /// failed entry write or a full output channel (the view does not move;
-    /// nothing is adopted). Missing data does not refuse (module docs).
+    /// is checked and FAILS (AM50 item 6), or a failed entry write or a full
+    /// output channel (the view does not move; nothing is adopted). A QC
+    /// that cannot be checked does not refuse (AM50, module docs).
     pub fn restore_restart_view(&mut self) -> ConsensusResult<RestartView> {
         let persisted = self.round_state.current_view();
         let watermark = self
@@ -107,39 +155,55 @@ impl ConsensusEngine {
             (view, source) = (entry, RestartViewSource::EntryRecord);
         }
 
-        // The repair: L or C above the persisted view, and only when it
-        // moves the view past what the journals already give.
+        // L or C above the persisted view, checked only when it moves the
+        // view past what the journals already give.
         let lock = self.round_state.locked_qc().clone();
         let committed = self.round_state.last_committed_qc().clone();
-        let mut repair: Option<QuorumCertificate> = None;
-        let mut missing_data: Option<ViewNumber> = None;
-        for (term, qc) in [("lock", &lock), ("committed", &committed)] {
-            if qc.view > persisted && qc.view.saturating_add(1) > view {
-                match self.reverify_restored_qc(qc)? {
-                    Reverified::Verified => {
-                        view = qc.view.saturating_add(1);
-                        source = RestartViewSource::Certificate;
-                        repair = Some(qc.clone());
-                    }
-                    Reverified::MissingData(reason) => {
-                        tracing::warn!(
-                            target: "n42::cl::engine",
-                            term,
-                            qc_view = qc.view,
-                            persisted,
-                            journal_view = view,
-                            %reason,
-                            "AM48 1.5b: a restored QC above the persisted view cannot be re-verified from the restored state (missing data); it does not count, the journals set the restart view"
-                        );
-                        missing_data = Some(missing_data.unwrap_or(0).max(qc.view));
+        let mut entry_qc: Option<QuorumCertificate> = None;
+        let mut unverified_lock = None;
+        let mut unverified_committed = None;
+        for (term, qc) in [(Term::Lock, &lock), (Term::Committed, &committed)] {
+            if qc.view <= persisted || qc.view.saturating_add(1) <= view {
+                continue;
+            }
+            match self.check_restored_qc(qc) {
+                Checked::Verified => {
+                    view = qc.view.saturating_add(1);
+                    source = RestartViewSource::Certificate;
+                    entry_qc = Some(qc.clone());
+                }
+                Checked::Uncheckable(reason) => {
+                    tracing::warn!(
+                        target: "n42::cl::engine",
+                        term = term.name(),
+                        qc_view = qc.view,
+                        block_hash = %qc.block_hash,
+                        persisted,
+                        journal_view = view,
+                        %reason,
+                        "AM50: a restored QC above the persisted view cannot be checked from restored state; kept and marked unverified at restore"
+                    );
+                    metrics::counter!("n42_am50_unverified_at_restore_total", "term" => term.name())
+                        .increment(1);
+                    match term {
+                        // Items 2-3: the lock sets the view and stays the lock.
+                        Term::Lock => {
+                            view = qc.view.saturating_add(1);
+                            source = RestartViewSource::UnverifiedLock;
+                            entry_qc = Some(qc.clone());
+                            unverified_lock = Some(qc.clone());
+                        }
+                        // Item 7a: C does not set the view.
+                        Term::Committed => unverified_committed = Some(qc.clone()),
                     }
                 }
+                Checked::Failed(error) => return Err(Self::refuse_restored_qc(qc, error)),
             }
         }
 
         if view > persisted {
             let advance = self.reserve_view_advance(view, false)?;
-            if let Some(qc) = repair.as_ref() {
+            if let Some(qc) = entry_qc.as_ref() {
                 // F8: the QC that sets the view is the durable entry record
                 // before the view moves; a failed write moves nothing.
                 self.journal_view_entry(EntryCertificate::Qc(qc.clone()))?;
@@ -161,61 +225,184 @@ impl ConsensusEngine {
                 timeout_view = self.round_state.last_timeout_view(),
                 entry_enter = entry,
                 consecutive_timeouts = self.round_state.consecutive_timeouts(),
+                unverified_lock = unverified_lock.as_ref().map(|qc| qc.view),
+                unverified_committed = unverified_committed.as_ref().map(|qc| qc.view),
                 "AM48 1.5b: restarting above the persisted view"
             );
         }
-        Ok(RestartView {
+        let result = RestartView {
             persisted,
             view,
             source,
-            missing_data,
-        })
+            unverified_lock: unverified_lock.as_ref().map(|qc| qc.view),
+            unverified_committed: unverified_committed.as_ref().map(|qc| qc.view),
+        };
+        self.unverified_at_restore.lock = unverified_lock;
+        self.unverified_at_restore.committed = unverified_committed;
+        Ok(result)
     }
 
-    /// Re-verifies a restored QC that would move the restart view: its
-    /// signature against the validator set governing its view, under this
-    /// node's signing profile, in either domain (commit domain: zero changes
-    /// hash). `Err` refuses the start; [`Reverified::MissingData`] when the
-    /// restored state cannot decide (the set unknown, or a native signature
-    /// failure with a well-formed bitmap).
-    fn reverify_restored_qc(&self, qc: &QuorumCertificate) -> ConsensusResult<Reverified> {
-        let Some(set) = self.epoch_manager.known_validator_set_for_view(qc.view) else {
-            return Ok(Reverified::MissingData(
-                "the validator set of the certificate's view is not known at restart (an epoch not staged)"
-                    .into(),
-            ));
-        };
-        let refuse = |error: ConsensusError| {
-            tracing::error!(
-                target: "n42::cl::engine",
-                qc_view = qc.view,
-                block_hash = %qc.block_hash,
-                %error,
-                "AM48 1.5b: a restored QC above the persisted view does not verify; refusing to start"
-            );
-            ConsensusError::InvalidQC {
-                view: qc.view,
-                reason: format!(
-                    "AM48 1.5b: restored QC above the persisted view does not re-verify: {error}"
+    /// AM50 items 3 and 7a: whether `qc` is the lock or the last committed
+    /// QC this node restored and has not verified since. Such a QC is never
+    /// treated as held or verified, and never offered to other nodes.
+    pub fn unverified_at_restore(&self, qc: &QuorumCertificate) -> bool {
+        let marks = &self.unverified_at_restore;
+        marks.lock.as_ref() == Some(qc) || marks.committed.as_ref() == Some(qc)
+    }
+
+    /// AM50 item 4: the view of the lock while it is unverified at restore
+    /// (no proposal is made until it is verified).
+    pub fn unverified_lock_view(&self) -> Option<ViewNumber> {
+        self.unverified_at_restore.lock.as_ref().map(|qc| qc.view)
+    }
+
+    /// AM50 item 7a: the view of the last committed QC while it is
+    /// unverified at restore.
+    pub fn unverified_committed_view(&self) -> Option<ViewNumber> {
+        self.unverified_at_restore
+            .committed
+            .as_ref()
+            .map(|qc| qc.view)
+    }
+
+    /// AM50 item 3: the error that stops the node, once a restored QC
+    /// failed its later check (corruption). Every event is refused from then
+    /// on.
+    pub fn restore_corruption(&self) -> Option<ConsensusError> {
+        self.unverified_at_restore
+            .corruption
+            .as_ref()
+            .map(|(view, reason)| ConsensusError::InvalidQC {
+                view: *view,
+                reason: reason.clone(),
+            })
+    }
+
+    /// AM50 item 3a: re-checks a QC unverified at restore with the same
+    /// lookup as the restore path. Verified: the mark is cleared. Still
+    /// uncheckable: kept. FAILED: the corruption latch is set and `Err` is
+    /// returned (now and for every later call). A mark whose QC is no longer
+    /// the lock (or the last committed QC) is dropped: it was superseded by
+    /// a certificate this node verified.
+    pub(super) fn recheck_unverified_at_restore(&mut self) -> ConsensusResult<()> {
+        if let Some(error) = self.restore_corruption() {
+            return Err(error);
+        }
+        for term in [Term::Lock, Term::Committed] {
+            let (held, marked) = match term {
+                Term::Lock => (
+                    self.round_state.locked_qc(),
+                    self.unverified_at_restore.lock.as_ref(),
                 ),
+                Term::Committed => (
+                    self.round_state.last_committed_qc(),
+                    self.unverified_at_restore.committed.as_ref(),
+                ),
+            };
+            let Some(qc) = marked else { continue };
+            let qc = qc.clone();
+            let outcome = if held != &qc {
+                tracing::info!(target: "n42::cl::engine", term = term.name(), qc_view = qc.view,
+                    "AM50: superseded by a verified certificate; the unverified-at-restore mark is dropped");
+                Some(true)
+            } else {
+                match self.check_restored_qc(&qc) {
+                    Checked::Verified => {
+                        tracing::info!(target: "n42::cl::engine", term = term.name(), qc_view = qc.view,
+                            block_hash = %qc.block_hash,
+                            "AM50: a QC unverified at restore verifies now; the mark is cleared");
+                        metrics::counter!("n42_am50_reverified_total", "term" => term.name())
+                            .increment(1);
+                        Some(true)
+                    }
+                    Checked::Uncheckable(_) => None,
+                    Checked::Failed(error) => {
+                        tracing::error!(target: "n42::cl::engine", term = term.name(), qc_view = qc.view,
+                            block_hash = %qc.block_hash, %error,
+                            "AM50: a QC kept unverified at restore FAILS its check now (corruption); the node stops");
+                        metrics::counter!("n42_am50_restore_corruption_total", "term" => term.name())
+                            .increment(1);
+                        let reason = format!(
+                            "AM50: the {} QC kept unverified at restore fails its check (corruption): {error}",
+                            term.name()
+                        );
+                        self.unverified_at_restore.corruption = Some((qc.view, reason));
+                        return Err(self.restore_corruption().expect("latched"));
+                    }
+                }
+            };
+            if outcome == Some(true) {
+                match term {
+                    Term::Lock => self.unverified_at_restore.lock = None,
+                    Term::Committed => self.unverified_at_restore.committed = None,
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Checks a restored QC from the state at hand: its signature against
+    /// the validator set governing its view, under this node's signing
+    /// profile, in the prepare domain, then in the commit domain with the
+    /// zero changes hash, then (native only) with the changes hash cached
+    /// for its block, if any. The lookup is shared by the restore path and
+    /// the re-check (AM50 item 3a).
+    fn check_restored_qc(&self, qc: &QuorumCertificate) -> Checked {
+        let Some(set) = self.epoch_manager.known_validator_set_for_view(qc.view) else {
+            return Checked::Uncheckable(
+                "the validator set of the certificate's view is not known or staged".into(),
+            );
         };
-        // The bitmap against the known set: a misfit refuses on every profile.
-        super::quorum::qc_signers_well_formed(qc, set).map_err(refuse)?;
-        match super::quorum::verify_qc_any_domain_with_profile(
+        if let Err(error) = super::quorum::qc_signers_well_formed(qc, set) {
+            return Checked::Failed(error);
+        }
+        let zero = super::quorum::verify_qc_any_domain_with_profile(
             qc,
             set,
             &B256::ZERO,
             self.signing_profile,
-        ) {
-            Ok(()) => Ok(Reverified::Verified),
-            Err(_) if self.signing_profile == super::quorum::ConsensusSigningProfile::Native => {
-                Ok(Reverified::MissingData(
+        );
+        match zero {
+            Ok(()) => Checked::Verified,
+            Err(error) if self.signing_profile != ConsensusSigningProfile::Native => {
+                Checked::Failed(error)
+            }
+            Err(error) => match self.pending_changes_hashes.get(&qc.block_hash).copied() {
+                // AM50 item 3a, native: the changes-hash cache holds this
+                // block's hash (an imported proposal): the check is complete.
+                Some(changes) if changes != B256::ZERO => {
+                    match super::quorum::verify_commit_qc_with_profile(
+                        qc,
+                        set,
+                        &changes,
+                        self.signing_profile,
+                    ) {
+                        Ok(()) => Checked::Verified,
+                        Err(error) => Checked::Failed(error),
+                    }
+                }
+                Some(_) => Checked::Failed(error),
+                None => Checked::Uncheckable(
                     "native: the signature verifies in neither the prepare domain nor the zero-changes commit domain; a commit QC over validator changes signs a changes hash that is not restored"
                         .into(),
-                ))
-            }
-            Err(error) => Err(refuse(error)),
+                ),
+            },
+        }
+    }
+
+    fn refuse_restored_qc(qc: &QuorumCertificate, error: ConsensusError) -> ConsensusError {
+        tracing::error!(
+            target: "n42::cl::engine",
+            qc_view = qc.view,
+            block_hash = %qc.block_hash,
+            %error,
+            "AM48 1.5b: a restored QC above the persisted view does not verify; refusing to start"
+        );
+        ConsensusError::InvalidQC {
+            view: qc.view,
+            reason: format!(
+                "AM48 1.5b: restored QC above the persisted view does not re-verify: {error}"
+            ),
         }
     }
 }

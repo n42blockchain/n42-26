@@ -441,6 +441,10 @@ pub struct ConsensusEngine {
     /// time so the same `changes_hash` enters the BLS message that
     /// `verify_commit_qc` will check on the receiving side.
     pub(super) pending_changes_hashes: BoundedFifoMap<B256, B256>,
+    /// AM50 (FINAL sha256 a5fa0323…7f816): the restored lock and last
+    /// committed QC that could not be checked at restart, and a re-check
+    /// that later failed (the corruption latch). See `restart_view`.
+    pub(super) unverified_at_restore: super::restart_view::UnverifiedAtRestore,
     /// Durable last-voted-view sink, fsync'd before every R1 vote (HotStuff-2
     /// safety invariant — see `crate::vote_log`). Defaults to `NoopVoteLog`
     /// for tests / single-validator dev mode; production builds inject a
@@ -600,6 +604,7 @@ impl ConsensusEngine {
             last_committed_timing: None,
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
+            unverified_at_restore: Default::default(),
             vote_log,
             leader_schedule: crate::validator::leader_schedule(),
             vote_rules: crate::VoteRules::installed(),
@@ -729,6 +734,7 @@ impl ConsensusEngine {
             last_committed_timing: None,
             pending_tx_roots: BoundedFifoMap::new(64),
             pending_changes_hashes: BoundedFifoMap::new(64),
+            unverified_at_restore: Default::default(),
             vote_log,
             leader_schedule: crate::validator::leader_schedule(),
             vote_rules: crate::VoteRules::installed(),
@@ -1567,7 +1573,11 @@ impl ConsensusEngine {
         )
         .entered();
         self.check_signing_profile()?;
-        match event {
+        // AM50 item 3a: re-check a lock or CommitQC unverified at restore
+        // before and after every event (an epoch staged or entered, or the
+        // changes-hash cache filled); a failed check stops the node.
+        self.recheck_unverified_at_restore()?;
+        let result = match event {
             ConsensusEvent::Message(msg) => self.process_message(msg),
             ConsensusEvent::BlockReady(block_hash, tx_root_hash) => {
                 self.on_block_ready(block_hash, tx_root_hash)
@@ -1586,7 +1596,9 @@ impl ConsensusEngine {
                 Ok(())
             }
             ConsensusEvent::BlockDataStaged(block_hash) => self.on_block_data_staged(block_hash),
-        }
+        };
+        self.recheck_unverified_at_restore()?;
+        result
     }
 
     /// A Timeout whose sender signature the caller checked off the consensus
@@ -2872,7 +2884,11 @@ impl ConsensusEngine {
         &self,
         qc: &QuorumCertificate,
     ) -> ConsensusResult<()> {
-        if qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc() {
+        // AM50 items 3 and 7a: a lock or CommitQC unverified at restore is
+        // never trusted as held.
+        if (qc == self.round_state.locked_qc() || qc == self.round_state.last_committed_qc())
+            && !self.unverified_at_restore(qc)
+        {
             return Ok(());
         }
 

@@ -51,6 +51,9 @@ pub enum ProposeRefusal {
     /// Seal permit: another block was already sealed in the view by this
     /// process (one seal per key per view).
     AlreadySealed { block: B256 },
+    /// AM50 item 4: the lock this node would justify with was restored
+    /// unverified and has not been verified since.
+    UnverifiedLock { lock_view: ViewNumber },
     /// Seal permit: a build task holds the view's seal permit for `block`
     /// and has not sealed or released it yet (the permit is exclusive).
     SealInFlight { block: B256 },
@@ -72,6 +75,7 @@ impl ProposeRefusal {
             Self::NotWaitingForProposal { .. } => "not_waiting_for_proposal",
             Self::NotReserved => "not_reserved",
             Self::AlreadySealed { .. } => "already_sealed",
+            Self::UnverifiedLock { .. } => "unverified_lock_am50",
             Self::SealInFlight { .. } => "seal_in_flight",
         }
     }
@@ -105,6 +109,12 @@ impl std::fmt::Display for ProposeRefusal {
             }
             Self::SealInFlight { block } => {
                 write!(f, "the seal permit is held for block {block} in this view")
+            }
+            Self::UnverifiedLock { lock_view } => {
+                write!(
+                    f,
+                    "the lock QC({lock_view}) is unverified at restore (AM50)"
+                )
             }
         }
     }
@@ -157,6 +167,9 @@ impl ConsensusEngine {
         let phase = self.round_state.phase();
         if phase != Phase::WaitingForProposal {
             return Err(ProposeRefusal::NotWaitingForProposal { phase });
+        }
+        if let Some(lock_view) = self.unverified_lock_view() {
+            return Err(ProposeRefusal::UnverifiedLock { lock_view });
         }
         Ok(())
     }
@@ -308,6 +321,10 @@ impl ConsensusEngine {
             }
             ProposeRefusal::NotWaitingForProposal { phase } => {
                 tracing::debug!(target: "n42::cl::proposal", view, ?phase, kind, "not in proposal phase");
+            }
+            ProposeRefusal::UnverifiedLock { lock_view } => {
+                tracing::warn!(target: "n42::cl::proposal", view, lock_view, %block_hash, kind,
+                    "not proposing: the lock is unverified at restore and cannot justify a proposal until verified (AM50 item 4)");
             }
         }
     }

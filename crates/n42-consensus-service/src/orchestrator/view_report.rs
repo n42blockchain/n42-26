@@ -212,6 +212,9 @@ impl ConsensusService {
             }
             Some(EntryCertificate::Jc(_)) | None => {}
         }
+        // AM50 items 3 and 7a: a lock or CommitQC unverified at restore is
+        // not held: never offered to another node.
+        qcs.retain(|qc| !self.engine.unverified_at_restore(qc));
         for qc in qcs {
             let Some(commit_domain) = self.qc_domain(&qc) else {
                 continue;

@@ -5438,6 +5438,15 @@ impl ConsensusService {
                 self.idle_halted().await;
                 break;
             }
+            // AM50 item 3: a lock or CommitQC kept unverified at restore
+            // failed its check once its set became known: corruption. The
+            // engine refuses every event from then on; the node stops (a
+            // critical-task panic shuts it down).
+            if let Some(error) = self.engine.restore_corruption() {
+                error!(target: "n42::cl::orchestrator", %error,
+                    "AM50: a restored certificate failed its check (corruption); stopping the node");
+                panic!("AM50: a restored certificate failed its check (corruption): {error}");
+            }
             // An anchor adoption the engine refused for a full output channel
             // is retried once the loop has drained it (bounded).
             if self.cp1_anchor_qc.is_some() {

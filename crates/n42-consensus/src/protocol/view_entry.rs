@@ -205,6 +205,10 @@ impl ConsensusEngine {
             self.round_state.last_committed_qc().clone(),
         ];
         for qc in qcs {
+            // AM50 items 3 and 7a: not held while unverified at restore.
+            if self.unverified_at_restore(&qc) {
+                continue;
+            }
             self.offer_entry_certificate(EntryCertificate::Qc(qc));
         }
         if let Some(tc) = self.highest_verified_tc.clone() {

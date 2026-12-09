@@ -298,12 +298,12 @@ fn ahead_fixture_pin_and_1_5b_differ_and_1_5b_is_correct() {
 
 /// The corruption tripwire on pin data: QC(48) above the persisted view does
 /// not verify under H2-v4 of another genesis, a complete check (H2-v4's
-/// commit domain is the zero hash), so the start is refused. Under the native
-/// domain the failure cannot be told from a commit QC over validator changes
-/// (missing data): the term does not count and the node starts at the
-/// journals' view, 48.
+/// commit domain is the zero hash), so the start is refused (AM50 item 6).
+/// Under the native domain the failure cannot be told from a commit QC over
+/// validator changes (AM50 item 1, case 2): the node enters 49 = L.view + 1
+/// and keeps QC(48) as its lock, marked unverified at restore (items 2-3).
 #[test]
-fn ahead_fixture_refuses_under_another_genesis_and_falls_back_on_native() {
+fn ahead_fixture_refuses_under_another_genesis_and_keeps_l_unverified_on_native() {
     let tmp = checked_copy("ahead");
     let other = n42_primitives::consensus::H2V4ChainIdentity {
         chain_id: 4386,
@@ -315,6 +315,10 @@ fn ahead_fixture_refuses_under_another_genesis_and_falls_back_on_native() {
     );
     let tmp = checked_copy("ahead");
     let (native, _) = restore_engine(tmp.path(), None).expect("native starts");
-    assert_eq!(native.view, 48);
-    assert_eq!(native.missing_data, Some(48));
+    assert_eq!(native.view, 49);
+    assert_eq!(
+        native.source,
+        n42_consensus::RestartViewSource::UnverifiedLock
+    );
+    assert_eq!(native.unverified_lock, Some(48));
 }
