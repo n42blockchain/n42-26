@@ -8365,14 +8365,19 @@ mod tests {
         engine.restore_timeout_count(None, None);
         assert_eq!(am46_deadline(&engine, entry), g * 1000 + 14_000);
 
-        // Off Profile 1 the re-check restarts the base from now.
+        // Off Profile 1 the re-check restarts the base from now (after a
+        // back-off arm it is the base again) and the warmup extends it.
         let (mut engine, _sks, _vs, _rx) = am33_engine(4, 0, (6000, 30000), 0, 1, false);
+        engine.pacemaker_mut().reset_for_view(1, 2);
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 24_000);
         engine.rearm_startup_recheck_timer(1);
         assert_eq!(
             engine.pacemaker().armed_anchor_delay(),
             std::time::Duration::ZERO
         );
         assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
+        engine.extend_startup_warmup(std::time::Duration::from_millis(3_000));
+        assert!(engine.pacemaker().remaining() > std::time::Duration::from_millis(8_000));
     }
 
     /// n42-52 ruling (gap 2) on AM46: entering view v through f+1 future
@@ -8384,7 +8389,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         let now = 1_700_000_801_500u64;
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        // n = 7 (f = 2): the join's own Timeout makes 3 of 5, no TC.
+        // n = 7 (f = 2, quorum 5): with the join's own Timeout the view
+        // holds 4 Timeouts, no TC.
         let (mut engine, sks, _vs, mut rx) = am33_engine(7, 0, (6000, 30000), 0, 1, true);
         let c = clock.clone();
         engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(

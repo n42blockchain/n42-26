@@ -139,7 +139,7 @@ This follow-up is on branch `fix/am46-view1-and-f1-join`, off `ca59e51f`. #150 i
     - the re-check 2 s later and a 3 s warmup leave the arm and deadline unchanged;
     - the control: off Profile 1 the re-check arms `now + 6000`.
   - `am46_f1_join_that_signs_a_timeout_arms_the_base_unanchored`:
-    - n = 7 and three Timeouts for view 3, so the join's own Timeout makes 3 of 5 and no TC forms;
+    - n = 7 (quorum 5) and three Timeouts for view 3, so with the join's own Timeout the view holds 4 and no TC forms;
     - the anchored arm would be `+6500 + 6000`;
     - the test asserts anchor delay 0 and `now + 6000`.
 - **Vectors.** The copy moves to n42-rs 7326895c9 (sha256 dce13f65…8aa3), which adds a row for each ruling:
@@ -151,3 +151,8 @@ This follow-up is on branch `fix/am46-view1-and-f1-join`, off `ca59e51f`. #150 i
     - with the vector's n = 4, the join's own Timeout would complete a TC, and the member would enter the view after
       it instead.
   - Row counts are now 17 and 6, both in `tests/profile1_am46.rs` and in the engine tests.
+- **Review (independent, approve).** Follow-ups taken: the off-Profile-1 control now starts from a back-off arm and
+  also checks the warmup extension; two comments corrected.
+  - Not covered by a test: the two orchestrator call sites themselves (`pacemaker_mut()` is still public).
+  - Consequence of M1, as ruled: a leader still waiting for quorum peers past `anchor + base_eff` times view 1 out,
+    and the first block lands in view 2 after the TC. `N42_STARTUP_DELAY_MS` above that deadline does the same.
