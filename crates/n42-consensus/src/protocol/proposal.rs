@@ -300,31 +300,34 @@ impl ConsensusEngine {
         Err(refusal)
     }
 
-    /// Rule A (n42-52, 2026-12-09): the justify QC of a proposal refused by
-    /// [`Self::refuse_justify_not_below_view`] goes the way a QC received on
-    /// its own goes, after the same verification and through the same
-    /// state changes:
+    /// Rule A (n42-52, 2026-12-09; strict, coordinator ruling): the justify
+    /// QC of a proposal refused by [`Self::refuse_justify_not_below_view`]
+    /// goes the way a QC received on its own goes, after the same
+    /// verification and through the same state changes:
     ///
     /// - The genesis QC (view 0) is skipped: it moves nothing.
-    /// - QC view below the current view: the late-QC adoption of a late
-    ///   Timeout's high QC (AM38 item 1, [`Self::adopt_qc_if_higher`]),
-    ///   which verifies the QC and adopts it as the lock when above it.
-    /// - QC view at or above the current view: verified first (either
-    ///   domain, as the QC jump of a Timeout or a NewView verifies it), then
-    ///   [`Self::jump_to_verified_qc`]: lock and view move together to
-    ///   `qc.view + 1` through the normal view advance (entry record,
-    ///   timers, buffered replay). This also takes a node out of a restart
-    ///   whose durable lock is above its snapshot view, where an honest
-    ///   leader proposes with a justify QC at or above its view.
+    /// - QC view at or below the current view V: in place, the adoption of
+    ///   a late or current Timeout's high QC (AM38 item 1,
+    ///   [`Self::adopt_qc_if_higher`]), which verifies the QC and adopts it
+    ///   as the lock when above it. The view and the timeout count stay. A
+    ///   QC of V itself does not move the node: PrepareQC(V) is public, and
+    ///   moving on it would let anyone push a node out of V's commit round
+    ///   before its CommitVote or the CommitQC.
+    /// - QC view above V: verified first (either domain, as the QC jump of a
+    ///   Timeout or a NewView verifies it), then [`Self::jump_to_verified_qc`]:
+    ///   lock and view move together to `qc.view + 1` through the normal
+    ///   view advance (entry record, timers, buffered replay). This also
+    ///   takes a node out of a restart whose durable lock is above its
+    ///   snapshot view, where an honest leader proposes with that lock.
     ///
-    /// Neither leaves a lock at or above the current view. A QC that does
-    /// not verify changes nothing, and its error is only logged: the
-    /// proposal's refusal is what the caller gets.
+    /// Neither leaves a lock above the current view. A QC that does not
+    /// verify changes nothing, and its error is only logged: the proposal's
+    /// refusal is what the caller gets.
     fn embedded_qc_of_rejected_proposal(&mut self, qc: &QuorumCertificate, proposal_view: u64) {
         if qc.view == 0 {
             return;
         }
-        if qc.view < self.round_state.current_view() {
+        if qc.view <= self.round_state.current_view() {
             self.adopt_qc_if_higher(qc, false);
             return;
         }

@@ -28,6 +28,10 @@ lines, which have no header-view check behind the engine.
   vote journal, no lock-only update). Its VERIFIED justify QC is then handed to the same path as a standalone QC
   (as from a Timeout/NewView), which moves the node to qc.view + 1 when qc.view >= its current view (AM38 item 1).
   Stateless ingress rejection (AM36-5) drops the whole message, QC included."
+- Rule A made STRICT (coordinator ruling, after the second commit): the QC moves the view only when
+  qc.view > current view V. At qc.view == V there is no view move and no timeout-count reset: the QC is handled in
+  place (verified, adopted as the lock if above it), as below V. Reason: PrepareQC(V) is public, and ">=" would let
+  anyone push a node out of V's commit round before its CommitVote or the CommitQC.
 - No check relating a Timeout's or a TC's HighQC view to its view is added anywhere; those stay accepted.
 - The stateless AM36 item 5 rule applies on every ingress: gossip, rpc, direct streams, and the replay of the
   future-view buffer.
@@ -60,15 +64,18 @@ Rule A, the QC inside the refused proposal: `embedded_qc_of_rejected_proposal(qc
 way a QC received on its own goes, through existing code and with its verification:
 
 - view 0 (the genesis QC): skipped;
-- view below the current view: `adopt_qc_if_higher(qc, false)`, the late-QC adoption a late Timeout's high QC
-  gets (AM38 item 1): verified, adopted as the lock when above it;
-- view at or above the current view: verified first with `verify_qc_any_domain_or_known` (either domain, as the
-  QC jump of a Timeout or NewView verifies it), then `jump_to_verified_qc`: lock and view move together to
-  `qc.view + 1` through the normal view advance (entry record, timers, buffered replay).
+- view at or below the current view V: in place, `adopt_qc_if_higher(qc, false)`, the adoption a late Timeout's
+  high QC gets (AM38 item 1) and the same as a current-view Timeout's high QC (`process_timeout_with` adopts it
+  when `high_qc.view <= view`). It verifies the QC itself (either domain; the function refuses only a QC above V,
+  at or below the lock, or of view 0, so a QC of V is verified) and adopts it as the lock when above it. The view
+  and the timeout count `c` are not touched on this path;
+- view above V: verified first with `verify_qc_any_domain_or_known` (either domain, as the QC jump of a Timeout or
+  NewView verifies it), then `jump_to_verified_qc`: lock and view move together to `qc.view + 1` through the
+  normal view advance (entry record, timers, buffered replay; the jump resets `c`, as every QC jump does).
 
 A QC that does not verify changes nothing; its error is only logged, so the caller always sees the AM36 refusal.
-No path leaves a lock at or above the current view. The jump also takes a node out of the one state where an
-honest leader proposes with `justify.view >= view` (review L1, section 4).
+No path leaves a lock above the current view; a lock for V itself is allowed. The jump also takes a node out of
+the restart state in which an honest leader proposes with a justify QC above its view (review L1, section 4).
 
 The difference from `try_qc_view_jump`: that function returns the verification error of a forged QC on
 Profile 1 (the message is refused for it). Here the message is already refused for AM36, so the error is logged
@@ -115,9 +122,13 @@ Its lock is never for the view it proposes in or a later one:
 One exception, found by the review of e601f8c4 (L1): after a restart the lock is the higher of the snapshot's
 and `locked_qc.bin` (`higher_lock`, `bin/n42-node` main.rs), which can be above the snapshot view when the
 snapshot of the lock's view failed to persist. If a TC at the lower view then forms, the leader of the next view
-proposes with its own lock, at or above that view, and every engine refuses it. Rule A's jump takes each node
-holding the QC to `lock.view + 1`, out of that state (test below). On Profile 1 gossip and AM38 item 6 already
-refused such a proposal or its vote before this change.
+proposes with its own lock, at or above that view, and every engine refuses it. With the lock above the view
+(restored at 6 with a lock of 8, or 7 with 9), rule A's jump takes each node holding the QC to `lock.view + 1`,
+out of that state. With the lock for the view itself (restored at 6 with a lock of 6), the strict rule does not
+move the node: it stays in 6 locked on QC(6), refuses the proposal, votes nothing, and leaves 6 the ordinary
+way, by a TC for 6 (its own timer) or a QC/Decide for 6 from the others; the next leader's proposal over QC(6)
+is then below its view and is voted. Under the earlier ">=" form this case jumped to 7 at once. Tests below. On
+Profile 1 gossip and AM38 item 6 already refused such a proposal or its vote before this change.
 
 On Profile 1 there is also an independent argument: AM38 item 6 has required `justify.view < header.view <=
 proposal.view` for every vote, so no proposal with `justify.view >= proposal.view` could ever gather a vote, on
@@ -130,30 +141,34 @@ check relating them is added anywhere (tests in section 5 pin the acceptance).
 
 Engine (`protocol/state_machine.rs`, Profile-1 engine: H2-v4 signing, `VoteRules::PROFILE1`, real BLS QCs):
 
-Every rule-A test checks the invariant lock.view < current view first, right after the refusal.
+Every rule-A test checks the invariant lock.view <= current view first, right after the refusal.
 
 - `a_proposal_whose_justify_is_not_below_its_view_is_refused`: 384 cases = 2 set sizes (4, 7) x 12 standings of
   the engine (proposal view 1, 5, 500; engine at the view with and without a vote already recorded there, two
   views above, two views below inside the buffering window, at view 3 beyond the window) x justify view v, v+1,
   v+3, 2^64-2 x prepare and commit domain x block imported before or after. Each: `Err(InvalidQC)` for AM36;
-  view after = qc.view + 1 when qc.view >= the view, else unchanged, i.e. max(current, qc.view + 1) for a QC that
-  verifies; lock = the QC; voted view, durable lock, buffer, equivocation tracker and vote log unchanged; no Vote,
+  view after = qc.view + 1 only when qc.view > the view, else unchanged; lock = max(lock, QC) for a QC that
+  verifies (the QC here, the engine starting from the genesis lock); voted view, durable lock, buffer, equivocation tracker and vote log unchanged; no Vote,
   CommitVote or ExecuteBlock; import and the Checked verdict afterwards release no vote; the same bytes again are
   refused again and move nothing further. The engine is driven directly, so nothing depends on the orchestrator's
   AM38 item 6 check.
-- `rule_a_a_qc_of_the_proposal_view_moves_the_node_to_the_next_view`: QC(v) at view v: node at v + 1, lock = QC,
-  ViewChanged emitted, no vote for v.
-- `rule_a_b_a_qc_above_the_proposal_view_moves_the_node_past_it`: QC(v + 3): node at v + 4.
+- `rule_a_a_a_qc_of_the_current_view_is_adopted_in_place`: QC(V) at view V with c = 3: no view move, no
+  ViewChanged, lock = QC, c still 3, no vote.
+- `rule_a_b_a_qc_above_the_proposal_view_moves_the_node_past_it`: QC(v + 3) above the view: node at v + 4.
 - `rule_a_c_a_forged_qc_changes_nothing`: at, above and below the view: refused for AM36, view, lock, vote log
   and outputs unchanged.
-- `rule_a_d_the_qc_goes_the_way_of_a_timeouts_high_qc`: six standings, each against a twin engine that gets the
-  same QC as the high QC of a Timeout (late when below the view, beyond the window when at or above it): same
-  view, lock and durable lock.
-- `rule_a_takes_a_restarted_node_with_a_lock_above_its_view_past_the_lock`: review L1. Engine restored at view s
-  with a lock at or above s, honest proposal with justify = that lock: refused, node at lock.view + 1, no vote.
+- `rule_a_d_the_qc_goes_the_way_of_a_timeouts_high_qc`: seven standings (QC below, at and above the view), each
+  against a twin engine that gets the same QC as the high QC of a Timeout (a late Timeout below the view, a
+  Timeout for the current view at it, one beyond the window above it); both start with c = 2: same view, lock,
+  durable lock and c; at equality also view and c unchanged.
+- `rule_a_and_a_restarted_node_whose_lock_is_not_below_its_view`: review L1. Engine restored at view s with a
+  lock at or above s, honest proposal with justify = that lock: refused, no vote. (6, 8) and (7, 9): node at
+  lock.view + 1. (6, 6): node stays in 6 locked on QC(6); after a TC moves it to 7, the next leader's proposal
+  over QC(6) is accepted and voted.
 - `process_proposal_itself_refuses_a_justify_not_below_the_view`: the second call site.
 - `a_buffered_proposal_is_checked_again_when_it_is_replayed`: a proposal placed in the future-view buffer is
-  refused on replay when its view is entered; no vote, its QC moves the node on.
+  refused on replay when its view is entered; no vote; its QC is adopted in place (QC of the entered view) or
+  moves the node on (a later QC).
 - `a_justify_below_the_view_is_accepted_and_voted`: justify view v-1, v-2 and 1 are accepted and voted, with no
   equivocation report.
 
@@ -188,19 +203,25 @@ three clients and in the stateless rule?
 
 - Production: `n42-consensus` (`proposal.rs`, `state_machine.rs`, one constant in `quorum.rs`) and `n42-network`
   (`service.rs`, the direct-stream arm). No wire, signing or persistence change.
-- First commit e601f8c4 (QC handling held, dropped). Second commit: rule A as ruled, the review's L1 and L5
-  tests, and the review's other points (helper verifies first and skips view 0; the 384-case expectations
-  rewritten to the rule, not loosened).
+- First commit e601f8c4 (QC handling held, dropped). Second commit 0a8eb751: rule A as first ruled (">="), the
+  review's L1 and L5 tests, and the review's other points (helper verifies first and skips view 0; the 384-case
+  expectations rewritten to the rule, not loosened). Third commit: rule A strict (">"), equality in place.
 - `cargo test -p n42-consensus -p n42-network -p n42-consensus-service`: 1535 passed, 0 failed, 15 ignored.
   `cargo clippy --all-targets -- -D warnings` on the three: clean. rustfmt adds no diff on the touched files.
-- Mutations on the second commit (throwaway worktree, never committed; whole `n42-consensus` lib suite, 449
+- Mutations on the third commit (throwaway worktree, never committed; whole `n42-consensus` lib suite, 449
   tests):
 
 | Mutation | Failing tests |
 | --- | --- |
-| helper does nothing | 7: `rule_a_a_...`, `rule_a_b_...`, `rule_a_d_...`, the L1 restart test, `..._is_refused`, `process_proposal_itself_...`, `a_buffered_proposal_...` |
-| helper raises the lock without the jump | the same 7, each at the invariant: "lock X not below view Y" |
+| jump at equality again (`<` for `<=` in the helper's in-place condition) | 6: `rule_a_a_...`, `rule_a_d_...`, the L1 restart test, `..._is_refused`, `process_proposal_itself_...`, `a_buffered_proposal_...` |
+| helper does nothing | 7: the same 6 and `rule_a_b_...` |
+| helper raises the lock without the jump above the view | 6: `rule_a_b_...`, `rule_a_d_...`, the L1 restart test, `..._is_refused`, `process_proposal_itself_...`, `a_buffered_proposal_...` |
 | helper jumps without verifying the QC | `rule_a_c_a_forged_qc_changes_nothing` only |
+
+  The rows below were run on the second commit; the code they mutate is unchanged since.
+
+| Mutation | Failing tests |
+| --- | --- |
 | no check in `process_message_inner` | `..._is_refused`, `rule_a_c_...`, `rule_a_d_...`, `test_engine_proposal_wrong_view` |
 | no check in `process_proposal` | `process_proposal_itself_...`, `a_buffered_proposal_...` |
 | `<=` for `<` in the check | 8: the refusal, replay, rule A a/c/d, L1 restart, `process_proposal_itself_...` and the view-0 test |
@@ -212,5 +233,5 @@ three clients and in the stateless rule?
   table said four).
 - Not done: an orchestrator-level test with the AM38 item 6 check off (needs a production test switch); the live
   multi-node path; the shared vector row rs will publish (not available yet).
-- Next: the answer on section 6 (a separate amendment covers "a node never holds a lock at or above its current
-  view"); vendor rs's vector row; the first post-cutover pin set carries this fix.
+- Next: the answer on section 6 (a separate amendment covers the lock-versus-view invariant); vendor rs's vector
+  row; the first post-cutover pin set carries this fix.
