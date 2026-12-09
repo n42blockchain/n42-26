@@ -12,6 +12,11 @@ use n42_network::h2_wire::{
 };
 use n42_primitives::BlsSignature;
 use n42_primitives::bls::AggregateSignature;
+use n42_primitives::consensus::h2_qc::{
+    H2V4QcError, h2_signer_indices, h2_v4_sync_anchor_verdict, verify_h2_v4_commit_qc,
+};
+/// Moved to `n42-primitives` with the sync-anchor core; the path is unchanged.
+pub use n42_primitives::consensus::h2_qc::H2V4AnchorVerdict;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct H2V4FinalityProof {
@@ -110,53 +115,28 @@ pub fn verify_h2_v4_decide(
         return Err(H2V4FinalityError::NonZeroChangesHash);
     }
 
-    let signer_indices = signer_indices(&decide.commit_qc, validator_set.len() as usize)?;
-    let required = validator_set.quorum_size();
-    if signer_indices.len() < required {
-        return Err(H2V4FinalityError::InsufficientQuorum {
-            actual: signer_indices.len(),
-            required,
-        });
-    }
-    let public_keys = validator_set
-        .public_keys_for_signers(&signer_indices)
-        .map_err(|_| H2V4FinalityError::InvalidBitmap {
-            expected: validator_set.len() as usize,
-        })?;
-    let signature_bytes: [u8; 96] = decide
-        .commit_qc
-        .aggregate_signature
-        .as_slice()
-        .try_into()
-        .map_err(|_| H2V4FinalityError::InvalidSignature)?;
-    let signature = BlsSignature::from_bytes(&signature_bytes)
-        .map_err(|_| H2V4FinalityError::InvalidSignature)?;
-    let message = commit_signing_message(
+    // The bitmap, quorum and Commit-domain aggregate checks are the shared
+    // core in n42-primitives (also used by the light-client verifier).
+    verify_h2_v4_commit_qc(
+        &decide.commit_qc,
         envelope.identity,
-        decide.view,
-        decide.block_hash,
         envelope.changes_hash,
-    );
-    AggregateSignature::verify_h2_v4_aggregate(&message, &signature, &public_keys)
-        .map_err(|_| H2V4FinalityError::InvalidSignature)?;
+        &validator_set.all_public_keys(),
+        validator_set.quorum_size(),
+    )
+    .map_err(|error| match error {
+        H2V4QcError::InvalidBitmap { expected } => H2V4FinalityError::InvalidBitmap { expected },
+        H2V4QcError::InsufficientQuorum { actual, required } => {
+            H2V4FinalityError::InsufficientQuorum { actual, required }
+        }
+        H2V4QcError::InvalidSignature => H2V4FinalityError::InvalidSignature,
+    })?;
 
     Ok(H2V4FinalityProof {
         view: decide.view,
         block_hash: decide.block_hash,
         changes_hash: envelope.changes_hash,
     })
-}
-
-/// Verdict of [`verify_h2_v4_sync_anchor`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum H2V4AnchorVerdict {
-    /// A commit-domain QC with a quorum of the given set: a sync anchor.
-    Verified,
-    /// A valid quorum, but in the vote/prepare domain: not an anchor.
-    PrepareDomain,
-    /// Wrong bitmap shape, too few signers, or a signature that verifies in
-    /// no domain. A provable fault of whoever served it.
-    Invalid,
 }
 
 /// Strict sync-anchor check of the N42 sync standard section 3.3: `qc` is an
@@ -170,38 +150,13 @@ pub fn verify_h2_v4_sync_anchor(
     identity: n42_network::h2_v4::H2V4ChainIdentity,
     validator_set: &ValidatorSet,
 ) -> H2V4AnchorVerdict {
-    // AM34: no certificate names view 2^64-1.
-    if qc.view == 0 || !certifiable_view(qc.view) || qc.block_hash == B256::ZERO {
-        return H2V4AnchorVerdict::Invalid;
-    }
-    let n = validator_set.len() as usize;
-    let Some(signers) = canonical_signer_indices(qc, n) else {
-        return H2V4AnchorVerdict::Invalid;
-    };
-    let required = validator_set
-        .quorum_size()
-        .max(2 * (n.saturating_sub(1) / 3) + 1);
-    if signers.len() < required {
-        return H2V4AnchorVerdict::Invalid;
-    }
-    let Ok(public_keys) = validator_set.public_keys_for_signers(&signers) else {
-        return H2V4AnchorVerdict::Invalid;
-    };
-    let Ok(signature_bytes) = <[u8; 96]>::try_from(qc.aggregate_signature.as_slice()) else {
-        return H2V4AnchorVerdict::Invalid;
-    };
-    let Ok(signature) = BlsSignature::from_bytes(&signature_bytes) else {
-        return H2V4AnchorVerdict::Invalid;
-    };
-    let commit = commit_signing_message(identity, qc.view, qc.block_hash, B256::ZERO);
-    if AggregateSignature::verify_h2_v4_aggregate(&commit, &signature, &public_keys).is_ok() {
-        return H2V4AnchorVerdict::Verified;
-    }
-    let vote = vote_signing_message(identity, qc.view, qc.block_hash);
-    if AggregateSignature::verify_h2_v4_aggregate(&vote, &signature, &public_keys).is_ok() {
-        return H2V4AnchorVerdict::PrepareDomain;
-    }
-    H2V4AnchorVerdict::Invalid
+    // The core in n42-primitives (shared with the light-client verifier).
+    h2_v4_sync_anchor_verdict(
+        qc,
+        identity,
+        &validator_set.all_public_keys(),
+        validator_set.quorum_size(),
+    )
 }
 
 fn verify_decide_fields(decide: &H2Decide) -> Result<(), H2V4FinalityError> {
@@ -568,38 +523,8 @@ fn is_canonical_genesis_qc(qc: &H2QuorumCertificate) -> bool {
         && qc.signers_bitmap == [0, 0]
 }
 
-fn signer_indices(
-    qc: &H2QuorumCertificate,
-    expected_count: usize,
-) -> Result<Vec<u32>, H2V4FinalityError> {
-    canonical_signer_indices(qc, expected_count).ok_or(H2V4FinalityError::InvalidBitmap {
-        expected: expected_count,
-    })
-}
-
 fn canonical_signer_indices(qc: &H2QuorumCertificate, expected_count: usize) -> Option<Vec<u32>> {
-    let bitmap = &qc.signers_bitmap;
-    let encoded_count = bitmap
-        .get(..2)
-        .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
-        .map(u16::from_le_bytes)
-        .map(usize::from);
-    let byte_count = expected_count.div_ceil(8);
-    if encoded_count != Some(expected_count) || bitmap.len() != 2 + byte_count {
-        return None;
-    }
-    if !expected_count.is_multiple_of(8) {
-        let used_mask = (1u16 << (expected_count % 8)) as u8 - 1;
-        if bitmap.last().is_some_and(|last| last & !used_mask != 0) {
-            return None;
-        }
-    }
-    Some(
-        (0..expected_count)
-            .filter(|index| bitmap[2 + index / 8] & (1 << (index % 8)) != 0)
-            .map(|index| index as u32)
-            .collect(),
-    )
+    h2_signer_indices(&qc.signers_bitmap, expected_count)
 }
 
 #[cfg(test)]
