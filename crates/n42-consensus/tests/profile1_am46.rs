@@ -3,10 +3,10 @@
 //! 6c1926c70 `crates/n42/h2-consensus/testdata/profile1/AM46/`) against this
 //! node's anchor, derivation and pacemaker. Every section runs:
 //!
-//! - `anchorRows` (16): `δ`, the anchor and `deadline = anchor + timeout(c)`.
+//! - `anchorRows` (17): `δ`, the anchor and `deadline = anchor + timeout(c)`.
 //! - `derivation` (7): `profile1_effective_timeouts` gives the AM46 pair.
 //! - `restart` (4): `deadline = anchor + base_eff` for every `c`.
-//! - `unanchoredArms` (5): `now + base_eff`, never the anchored deadline
+//! - `unanchoredArms` (6): `now + base_eff`, never the anchored deadline
 //!   (`anchor + timeout(c)` for the row with `c`: the entry into a view
 //!   this member already sent a Timeout in).
 //!
@@ -21,9 +21,10 @@ use n42_consensus::protocol::Pacemaker;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of `vectors.json` as n42-rs published it (6c1926c70; it replaced
-/// 62a56f961 with one more `unanchoredArms` row).
-const AM46_SHA256: &str = "dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba";
+/// SHA-256 of `vectors.json` as n42-rs published it (7326895c9; it replaced
+/// 6c1926c70 with anchor row 17, view 1 on a fresh genesis, and a sixth
+/// `unanchoredArms` row, the f+1 join that signs its own Timeout).
+const AM46_SHA256: &str = "dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3";
 
 fn vector() -> Value {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/rs/AM46");
@@ -85,7 +86,7 @@ fn am46_anchor_rows() {
     let (g, n, base, max) = constants(&v);
     let pm = pacemaker(n, base, max);
     let rows = v["anchorRows"].as_array().expect("anchorRows");
-    assert_eq!(rows.len(), 16);
+    assert_eq!(rows.len(), 17);
     let mut failed = Vec::new();
     for row in rows {
         let label = format!("row {} {}", row["row"], row["name"].as_str().expect("name"));
@@ -183,7 +184,7 @@ fn am46_unanchored_arm_rows() {
     let (g, n, base, max) = constants(&v);
     let pm = pacemaker(n, base, max);
     let rows = v["unanchoredArms"].as_array().expect("unanchoredArms");
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     let mut failed = Vec::new();
     for row in rows {
         let label = format!("unanchored {}", row["arm"].as_str().expect("arm"));

@@ -108,3 +108,46 @@ f469f712…94c0).
 - **Vector.** rs added the matching `unanchoredArms` row "entry-into-timed-out-view" (c = 4, deadline `now + 6000`,
   anchored would be `anchor + 24000`) at 6c1926c70. The copy is updated, and the row runs in `tests/profile1_am46.rs`
   and through the engine (`am46_vector_unanchored_arms`).
+
+## 7. Rulings M1 and gap 2 (n42-52, 2026-12-09)
+
+This follow-up is on branch `fix/am46-view1-and-f1-join`, off `ca59e51f`. #150 itself is not changed.
+
+- **M1: view 1 on a fresh genesis is anchored.** It follows the same rule as every other view, with P = G (sP = 0) and
+  no special case.
+  - The start already armed view 1 as `anchor + base_eff`: `restore_timeout_count` calls `arm_restart_timer`, and with
+    c = 0 that equals the entry arm. P = G and an unknown header (P = 0) both give sP = 0.
+  - The orchestrator then overwrote that arm, which was the defect:
+    - the leader's start-up quorum re-check at view ≤ 1 called `pacemaker_mut().reset_for_view(view, 0)`, giving
+      `now + base_eff`;
+    - the warmup floor called `extend_deadline(warmup)`.
+  - Both calls now go through the engine:
+    - `rearm_startup_recheck_timer(view)`;
+    - `extend_startup_warmup(warmup)`.
+  - On Profile 1 both are no-ops, so the anchored deadline stands. Other product lines keep the old restart and
+    extension.
+- **Gap 2: an f+1 entry that signs a Timeout is unanchored.** This covers entering v through f+1 verified future
+  Timeouts where this member signs its own Timeout(v) on joining.
+  - The arm is `now + base_eff`, unanchored, the same as for a member that already sent Timeout(v).
+  - In code, `advance_to_view` arms `anchor + timeout(c)`. The join's `on_timeout` follows in the same call and re-arms
+    with `arm_timeout_repeat_timer`, which gives `now + base_eff`. So the timer the member is left with is already the
+    ruled one.
+  - The comment at the join in `timeout.rs` now states this. An entry that signs nothing keeps the anchored arm.
+- **Tests.**
+  - `am46_view1_on_a_fresh_genesis_is_anchored`:
+    - entry G + 3.5 s gives deadline G + 14 s, with P = G and with P unknown;
+    - the re-check 2 s later and a 3 s warmup leave the arm and deadline unchanged;
+    - the control: off Profile 1 the re-check arms `now + 6000`.
+  - `am46_f1_join_that_signs_a_timeout_arms_the_base_unanchored`:
+    - n = 7 and three Timeouts for view 3, so the join's own Timeout makes 3 of 5 and no TC forms;
+    - the anchored arm would be `+6500 + 6000`;
+    - the test asserts anchor delay 0 and `now + 6000`.
+- **Vectors.** The copy moves to n42-rs 7326895c9 (sha256 dce13f65…8aa3), which adds a row for each ruling:
+  - Anchor row 17, "view-1-fresh-genesis-parent-is-genesis" (entry G + 2.5 s, deadline G + 14 s):
+    - the engine driver runs it as the fresh start's arm (`restore_timeout_count(None, None)` at `entryMs`);
+    - a start-up re-check 1 s later must leave that arm unchanged.
+  - The sixth `unanchoredArms` row, "entry-by-f+1-timeouts-own-timeout-signed" (c = 4, `now + 6000`):
+    - the engine driver runs it on a 7-member engine: c TCs, then three Timeouts for `current + 2`;
+    - with the vector's n = 4, the join's own Timeout would complete a TC, and the member would enter the view after
+      it instead.
+  - Row counts are now 17 and 6, both in `tests/profile1_am46.rs` and in the engine tests.

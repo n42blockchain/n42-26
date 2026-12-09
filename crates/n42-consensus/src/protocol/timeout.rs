@@ -125,6 +125,11 @@ impl ConsensusEngine {
                         "f+1 join without a join certificate");
                 }
             }
+            // The entry arms `anchor + timeout(c)`; when this member then
+            // signs its own Timeout(recovery_view) below (the join), that
+            // Timeout's arm replaces it with `now + base_eff`, unanchored
+            // (n42-52 ruling, gap 2 on AM46). An entry that signs nothing
+            // keeps the anchored arm.
             self.advance_to_view(recovery_view)?;
             // Buffered certificates may already have advanced beyond the
             // target. Do not time out that newer view on this older report.

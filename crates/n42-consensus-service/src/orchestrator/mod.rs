@@ -5648,9 +5648,10 @@ impl ConsensusService {
                         self.arm_leader_build_timer_as_direct_wait(None);
                         // Check if this is a startup recheck or a regular re-check:
                         // on initial view, we still gate strictly on quorum peers before
-                        // attempting first proposal.
+                        // attempting first proposal. Profile 1 keeps view 1's anchored
+                        // timer (AM46 ruling M1); the other lines restart it.
                         if view <= 1 {
-                            self.engine.pacemaker_mut().reset_for_view(view, 0);
+                            self.engine.rearm_startup_recheck_timer(view);
                         }
                         if view <= 1 {
                             info!(
@@ -5771,7 +5772,8 @@ impl ConsensusService {
         self.leader_build_not_before =
             Some((self.engine.current_view(), Instant::now() + warmup_delay));
         self.schedule_leader_build_recheck(warmup_delay);
-        self.engine.pacemaker_mut().extend_deadline(warmup_delay);
+        // Profile 1: view 1 keeps its anchored deadline (AM46 ruling M1).
+        self.engine.extend_startup_warmup(warmup_delay);
     }
 
     /// Records a pipeline timing entry for a block, with bounded map size.
