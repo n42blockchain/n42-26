@@ -81,11 +81,19 @@ fn votes(rx: &mut mpsc::Receiver<EngineOutput>) -> usize {
         .count()
 }
 
+/// The proposal, then its import (the Round-1 vote needs the block's
+/// parent; a genesis justify has no block to compare with).
 fn offer(engine: &mut ConsensusEngine, view: u64, byte: u8) {
     engine
         .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
             proposal(view, B256::repeat_byte(byte), 1),
         )))
+        .unwrap();
+    engine
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash: B256::repeat_byte(byte),
+            parent_hash: B256::ZERO,
+        })
         .unwrap();
 }
 

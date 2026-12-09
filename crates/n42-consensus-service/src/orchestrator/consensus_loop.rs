@@ -526,9 +526,10 @@ impl ConsensusService {
 
         if has_data {
             if self.h2_v4_identity.is_none() {
-                // Native mode preserves its established optimistic/deferred
-                // execution behavior. H2 participant mode waits for the eager
-                // new_payload result before emitting BlockImported.
+                // Native mode reports the cached data as evidence; its vote
+                // still waits for the eager new_payload result, which reports
+                // the parent (the extends rule). H2 participant mode emits
+                // nothing until then.
                 info!(target: "n42::cl::consensus_loop", %block_hash, "block data available, sending BlockImported to consensus");
                 if let Err(e) = self
                     .engine
@@ -2226,19 +2227,21 @@ impl ConsensusService {
             // Same reasoning retires the Gov5 fetch here rather than on arrival
             // of the block-data envelope: reth accepting this payload is what
             // proves the hash, so a forged envelope can no longer cancel an
-            // in-flight ancestry fetch. Native mode never fetches from Gov5, so
-            // it stays out of this path entirely.
+            // in-flight ancestry fetch. Native mode never fetches from Gov5.
             self.retire_h2_v4_fetch_satisfied_elsewhere(hash).await;
-
-            if let Err(error) =
-                self.engine
-                    .process_event(n42_consensus::ConsensusEvent::BlockImportedWithParent {
-                        block_hash: hash,
-                        parent_hash,
-                    })
-            {
-                error!(target: "n42::interop::h2v4", %hash, %error, "failed to release execution-gated H2 vote");
-            }
+        }
+        // Every profile: reth accepted this exact payload, so its parent is
+        // proven. The engine's extends rule needs it before any Round-1 vote
+        // (n42-52 ruling 2026-12-09; the native profile used to vote on the
+        // proposal alone).
+        if let Err(error) =
+            self.engine
+                .process_event(n42_consensus::ConsensusEvent::BlockImportedWithParent {
+                    block_hash: hash,
+                    parent_hash,
+                })
+        {
+            error!(target: "n42::interop::h2v4", %hash, %error, "failed to release the execution-gated vote");
         }
         self.rerun_deferred_checks_after(hash);
 

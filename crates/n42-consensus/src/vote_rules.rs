@@ -10,7 +10,8 @@
 //! | Rule | Today | Profile 1 |
 //! |---|---|---|
 //! | Signing profile | native, H2-v4 or gov5 legacy | H2-v4 (chain-bound) only; any other refuses every event |
-//! | Round 1 | import-gated on the gov5 profiles, a block with no known parent passes the extends rule; optimistic on the native profile | only after this node executed the block (`BlockImportedWithParent`) and its parent is the justify QC's block; block data without its execution (`BlockImported`) is not evidence |
+//! | Round 1 | import-gated: block data or its import, and the block's parent (reported by `BlockImportedWithParent`) is the justify QC's block; an unknown parent abstains (n42-52 ruling 2026-12-09; the native optimistic vote is gone) | only after this node executed the block (`BlockImportedWithParent`) and its parent is the justify QC's block; block data without its execution (`BlockImported`) is not evidence |
+//! | CommitVote ancestry | a PrepareQC for the proposal held here waits for the block's parent and is refused unless it is the justify block; with no proposal held, not judged | the same |
 //! | CommitVote | on the PrepareQC | only after this node's own execution of the block |
 //!
 //! The rules are a chain constant: [`VoteRules::installed`] reads the profile
@@ -42,12 +43,6 @@ impl VoteRules {
     /// Round 1 waits for this node's execution of the block, whatever the
     /// signing profile.
     pub const fn round1_needs_execution(self) -> bool {
-        self.profile1
-    }
-
-    /// The extends rule abstains on a block whose parent is not known here
-    /// instead of passing it (AM19: the block's parent is the justify block).
-    pub const fn unknown_parent_abstains(self) -> bool {
         self.profile1
     }
 
@@ -86,14 +81,12 @@ mod tests {
         assert_eq!(VoteRules::default(), VoteRules::TODAY);
         let today = VoteRules::TODAY;
         assert!(!today.round1_needs_execution());
-        assert!(!today.unknown_parent_abstains());
         assert!(!today.commit_vote_needs_own_execution());
         assert_eq!(today.deferred_depth(), None);
         assert!(today.signing_profile_allowed(ConsensusSigningProfile::Native));
         assert!(today.signing_profile_allowed(ConsensusSigningProfile::Gov5Legacy));
         let p1 = VoteRules::PROFILE1;
         assert!(p1.round1_needs_execution());
-        assert!(p1.unknown_parent_abstains());
         assert!(p1.commit_vote_needs_own_execution());
         assert_eq!(p1.deferred_depth(), Some(1));
         assert!(p1.deferred_depth().unwrap() <= crate::deferred_depth::MAX_DEPTH);

@@ -454,62 +454,47 @@ impl ConsensusEngine {
         // Trigger eager import in background (needed for finalization).
         self.emit(EngineOutput::ExecuteBlock(proposal.block_hash))?;
 
-        // Gov5's H2 profile is import-gated: an R1 vote attests that this node
-        // has executed and validated the proposed payload, not merely seen its
-        // hash. Keep the native profile's established optimistic path intact.
-        // Profile 1 (A13, AM19, AM23) is always execution-gated.
-        if self.signing_profile.is_gov5() || self.vote_rules.round1_needs_execution() {
-            // N6: the proposer's signature covers (view, block, changes), not
-            // the justify. A relayed copy of the same signed proposal may
-            // carry another valid justify; the vote waiting for the import
-            // stays bound to the first one, or the copy could make the
-            // deferred vote fail its extends-justify check.
-            let same_commitment = self.pending_proposal.as_ref().is_some_and(|pending| {
-                pending.view == view && pending.block_hash == proposal.block_hash
+        // Every profile is import-gated: no Round-1 vote is signed before
+        // the block's parent is known to be the justify QC's block (the
+        // extends rule, HotStuff-2 Lemma 4.1). Gov5's H2 profile and Profile 1
+        // (A13, AM19, AM23) also wait for this node's execution; the native
+        // profile votes once an import reports the block with its parent.
+        // The native optimistic vote (on the proposal alone, before the
+        // block's parent was known) is gone: it signed for a block that did
+        // not extend its justify (n42-52 ruling, 2026-12-09).
+        //
+        // N6: the proposer's signature covers (view, block, changes), not
+        // the justify. A relayed copy of the same signed proposal may
+        // carry another valid justify; the vote waiting for the import
+        // stays bound to the first one, or the copy could make the
+        // deferred vote fail its extends-justify check.
+        let same_commitment = self.pending_proposal.as_ref().is_some_and(|pending| {
+            pending.view == view && pending.block_hash == proposal.block_hash
+        });
+        if same_commitment {
+            tracing::debug!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash,
+                justify_view = proposal.justify_qc.view,
+                "repeated proposal: keeping the first justify for the pending vote");
+        } else {
+            self.pending_proposal = Some(super::state_machine::PendingProposal {
+                view,
+                block_hash: proposal.block_hash,
+                justify_block: proposal.justify_qc.block_hash,
+                justify_view: proposal.justify_qc.view,
             });
-            if same_commitment {
-                tracing::debug!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash,
-                    justify_view = proposal.justify_qc.view,
-                    "repeated proposal: keeping the first justify for the pending vote");
-            } else {
-                self.pending_proposal = Some(super::state_machine::PendingProposal {
-                    view,
-                    block_hash: proposal.block_hash,
-                    justify_block: proposal.justify_qc.block_hash,
-                    justify_view: proposal.justify_qc.view,
-                });
-            }
-            let checked = self.checked_parents.get(&proposal.block_hash).is_some();
-            if self.refused_blocks.get(&proposal.block_hash).is_some() {
-                tracing::warn!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, "Round-1 vote withheld: the deferred check refused the block");
-            } else if self.round1_vote_evidence(proposal.block_hash) {
-                if !self.extends_justify(proposal.block_hash) {
-                    return Ok(());
-                }
-                tracing::info!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, checked, "import-gated vote: block already execution-validated (and checked where required)");
-                self.send_vote(view, proposal.block_hash)?;
-            } else {
-                tracing::info!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, "import-gated vote: waiting for execution validation");
-            }
-            return Ok(());
         }
-
-        // Optimistic Voting: vote immediately after Proposal validation.
-        //
-        // R1 vote signs (view, block_hash) — it does NOT commit to block validity.
-        // The Proposal has already been fully verified: leader identity, BLS signature,
-        // justify_qc aggregate signature, and HotStuff-2 safety rules.
-        //
-        // Block validity (EVM execution) is verified during finalization:
-        //   - new_payload validates the block in reth's engine tree
-        //   - FCU commits it to the canonical chain
-        //   - If invalid: FCU fails → view change recovers
-        //
-        // This eliminates the ~300-500ms vote_delay caused by waiting for BlockData
-        // arrival and new_payload completion before voting.
-        tracing::info!(target: "n42::cl::proposal", view, block_hash = %proposal.block_hash, "optimistic vote: voting immediately after proposal validation");
-        self.send_vote(view, proposal.block_hash)?;
-
+        let checked = self.checked_parents.get(&proposal.block_hash).is_some();
+        if self.refused_blocks.get(&proposal.block_hash).is_some() {
+            tracing::warn!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, "Round-1 vote withheld: the deferred check refused the block");
+        } else if self.round1_vote_evidence(proposal.block_hash) {
+            if !self.extends_justify(proposal.block_hash) {
+                return Ok(());
+            }
+            tracing::info!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, checked, "import-gated vote: block evidence present and its parent is the justify block");
+            self.send_vote(view, proposal.block_hash)?;
+        } else {
+            tracing::info!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash, "import-gated vote: waiting for the block and its parent");
+        }
         Ok(())
     }
 
@@ -552,6 +537,27 @@ impl ConsensusEngine {
                 "observer (or stale my_index): skipping commit vote"
             );
             return Ok(());
+        }
+
+        // Defence in depth (n42-52 ruling 2026-12-09): the CommitVote goes
+        // only to a block this node can link: one its Round-1 checks accepted
+        // in this view, or one whose known parent is the justify block of the
+        // proposal held here. With that proposal, a block whose parent is not
+        // known yet is held until an import reports it, and a block that does
+        // not link is refused. With no proposal held (TC entry, catch-up,
+        // restart) nothing is judged: no honest R2 is held back.
+        match self.commit_vote_ancestry(view, pqc.block_hash) {
+            CommitAncestry::Linked => {}
+            CommitAncestry::ParentUnknown => {
+                tracing::info!(target: "n42::cl::proposal", view, block_hash = %pqc.block_hash, "holding the commit vote until the block's parent is known");
+                self.held_prepare_qc = Some(pqc);
+                return Ok(());
+            }
+            CommitAncestry::NotLinked(parent) => {
+                tracing::warn!(target: "n42::cl::proposal", view, block_hash = %pqc.block_hash, %parent,
+                    "commit vote REFUSED: the certified block does not extend a block this node can link");
+                return Ok(());
+            }
         }
 
         // Profile 1 (A13, AM19): the commit vote attests this node's own
@@ -608,6 +614,54 @@ impl ConsensusEngine {
             leader,
             ConsensusMessage::CommitVote(commit_vote),
         ))
+    }
+
+    /// Whether a CommitVote on `block_hash` in `view` links to a block this
+    /// node accepts (see `process_prepare_qc`).
+    pub(super) fn commit_vote_ancestry(
+        &self,
+        view: ViewNumber,
+        block_hash: B256,
+    ) -> CommitAncestry {
+        // A Round-1 vote this node cast for the block passed the extends rule.
+        if self
+            .round1_vote_justify_views
+            .get(&view)
+            .is_some_and(|(voted, _)| *voted == block_hash)
+        {
+            return CommitAncestry::Linked;
+        }
+        // The proposal this node holds for the block names the justify
+        // block the parent must be. Without one (restart, catch-up, a
+        // proposal never seen, a TC entry) this node cannot judge the
+        // ancestry and does not refuse: an honest R2 is never held back by
+        // a missing proposal.
+        let Some(pending) = self
+            .pending_proposal
+            .as_ref()
+            .filter(|pending| pending.view == view && pending.block_hash == block_hash)
+        else {
+            return CommitAncestry::Linked;
+        };
+        // A genesis justify has no block to compare with.
+        if pending.justify_block == B256::ZERO {
+            return CommitAncestry::Linked;
+        }
+        let Some(parent) = self
+            .imported_parents
+            .get(&block_hash)
+            .or_else(|| self.checked_parents.get(&block_hash))
+            .copied()
+            .filter(|parent| *parent != B256::ZERO)
+        else {
+            return CommitAncestry::ParentUnknown;
+        };
+        let linked = parent == pending.justify_block;
+        if linked {
+            CommitAncestry::Linked
+        } else {
+            CommitAncestry::NotLinked(parent)
+        }
     }
 
     /// Sends a Round 1 vote for the given view and block hash.
@@ -682,8 +736,8 @@ impl ConsensusEngine {
 
     /// Handles the BlockImported event from the orchestrator.
     ///
-    /// Native optimistic voting uses this as execution diagnostics. Gov5 H2
-    /// participant mode also releases the matching deferred R1 vote here.
+    /// Releases the matching deferred Round-1 vote (every profile) and a
+    /// commit vote held for this block.
     pub(super) fn on_block_imported(
         &mut self,
         block_hash: B256,
@@ -762,9 +816,7 @@ impl ConsensusEngine {
     /// gated profiles: gov5 H2 and Profile 1). The one place this vote is
     /// released after the proposal arrived.
     fn release_import_gated_vote(&mut self, block_hash: B256) -> ConsensusResult<()> {
-        let gated = self.signing_profile.is_gov5() || self.vote_rules.round1_needs_execution();
-        if gated
-            && self.refused_blocks.get(&block_hash).is_none()
+        if self.refused_blocks.get(&block_hash).is_none()
             && self.round1_vote_evidence(block_hash)
             && let Some(pending) = self.pending_proposal.as_ref()
             && pending.view == self.round_state.current_view()
@@ -871,8 +923,10 @@ impl ConsensusEngine {
     /// refuses exactly this (`extendsJustify`); it wedges instead when a
     /// Rust quorum does not.
     ///
-    /// A genesis justify (no block) and an unknown parent pass, as they do in
-    /// gov5: the rule refuses what it can see, and never a vote it cannot judge.
+    /// A genesis justify (no block) passes. An unknown parent abstains on
+    /// every profile: the vote waits until an import reports the parent
+    /// (n42-52 ruling 2026-12-09; before, only Profile 1 abstained and the
+    /// native profile voted on the proposal alone).
     pub(super) fn extends_justify(&self, block_hash: B256) -> bool {
         let Some(pending) = self.pending_proposal.as_ref() else {
             return true;
@@ -886,22 +940,19 @@ impl ConsensusEngine {
             .or_else(|| self.checked_parents.get(&block_hash))
             .copied()
         else {
-            // Profile 1 (AM19): the block's parent has to be the justify
-            // block, so a parent not known here abstains (n42-rs, audit
-            // 2026-10 A-2).
-            if self.vote_rules.unknown_parent_abstains() {
-                tracing::debug!(target: "n42::interop::h2v4",
-                    view = pending.view, %block_hash,
-                    "import-gated vote withheld: the block's parent is not known here"
-                );
-                return false;
-            }
-            return true;
+            // The block's parent has to be the justify block, so a parent
+            // not known here abstains, on every profile (AM19 for Profile 1;
+            // n42-52 ruling 2026-12-09 for the others). The vote is released
+            // when an import reports the parent.
+            tracing::debug!(target: "n42::interop::h2v4",
+                view = pending.view, %block_hash,
+                "import-gated vote withheld: the block's parent is not known here"
+            );
+            return false;
         };
-        // A zero parent is no parent: gov5 reads it as unknown, and so do
-        // the harness's mock blocks.
+        // A zero parent is no parent: it cannot be the justify block.
         if parent == B256::ZERO {
-            return !self.vote_rules.unknown_parent_abstains();
+            return false;
         }
         if parent != pending.justify_block {
             tracing::warn!(target: "n42::interop::h2v4",
@@ -942,4 +993,15 @@ impl ConsensusEngine {
             return;
         }
     }
+}
+
+/// The verdict of [`ConsensusEngine::commit_vote_ancestry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitAncestry {
+    /// The block links: the CommitVote may go out.
+    Linked,
+    /// The block's parent is not known here yet: hold the CommitVote.
+    ParentUnknown,
+    /// The block's known parent does not link: no CommitVote.
+    NotLinked(B256),
 }

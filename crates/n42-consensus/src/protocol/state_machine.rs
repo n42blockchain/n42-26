@@ -155,7 +155,9 @@ pub enum ConsensusEvent {
     /// Tuple: (block_hash, tx_root_hash).
     BlockReady(B256, Option<B256>),
     /// Block data has been imported without authenticated parent metadata.
-    /// Native optimistic voting uses this after caching a payload.
+    /// The native profile reports cached payloads this way; it is vote
+    /// evidence, but the Round-1 vote still waits for the parent
+    /// (`BlockImportedWithParent`).
     BlockImported(B256),
     /// Block data and its parent have been authenticated by execution. Keeping
     /// both in one event prevents H2's extends-justify check from racing a
@@ -2160,15 +2162,12 @@ impl ConsensusEngine {
         });
         self.prepare_qc = None;
         self.pending_proposal = None;
-        // Gov5 keeps successful import evidence across view changes: a new
-        // leader commonly reproposes the same uncommitted block, and reth will
-        // not emit a second import completion for it. Native optimistic voting
-        // does not need this cache beyond the view.
-        if !self.signing_profile.is_gov5() {
-            self.imported_blocks.clear();
-            self.imported_block_fifo.clear();
-            self.imported_parents.clear();
-        }
+        // Import evidence (a block and its parent) is kept across view
+        // changes on every profile, bounded by its FIFO: a new leader
+        // commonly reproposes the same uncommitted block, an import can
+        // complete before the proposal that enters its view, and reth will
+        // not emit a second import completion for either. Every Round-1 vote
+        // needs it (the extends rule, n42-52 ruling 2026-12-09).
         // The closing view's trackers stay checkable for a few views: a
         // commit vote that arrives after the CommitQC is otherwise never
         // compared with the one already counted.
@@ -2602,6 +2601,24 @@ impl std::fmt::Debug for ConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A follower's proposal delivery: the proposal, then the import that
+    /// reports its block with the parent, the justify QC's block (the extends
+    /// rule needs it before any Round-1 vote, on every profile).
+    pub(super) fn deliver_proposal(
+        engine: &mut ConsensusEngine,
+        proposal: Proposal,
+    ) -> ConsensusResult<()> {
+        let (block_hash, parent_hash) = (proposal.block_hash, proposal.justify_qc.block_hash);
+        engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+            proposal,
+        )))?;
+        engine.process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash,
+            parent_hash,
+        })
+    }
+
     use alloy_primitives::Address;
     use n42_chainspec::ValidatorInfo;
     use n42_primitives::consensus::{
@@ -3136,6 +3153,14 @@ mod tests {
                 engines[i]
                     .process_event(ConsensusEvent::Message(proposal.clone()))
                     .expect("should accept Proposal");
+                if let ConsensusMessage::Proposal(p) = &proposal {
+                    engines[i]
+                        .process_event(ConsensusEvent::BlockImportedWithParent {
+                            block_hash: p.block_hash,
+                            parent_hash: p.justify_qc.block_hash,
+                        })
+                        .expect("should accept the import");
+                }
             }
         }
 
@@ -3566,11 +3591,7 @@ mod tests {
             validator_changes: None,
         };
 
-        engine
-            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                proposal,
-            )))
-            .expect("valid proposal should be accepted");
+        deliver_proposal(&mut engine, proposal).expect("valid proposal should be accepted");
 
         assert_eq!(engine.current_phase(), Phase::Voting);
 
@@ -3599,10 +3620,7 @@ mod tests {
         for (first_hash, second_hash) in [(hash_a, hash_b), (hash_b, hash_a)] {
             let (mut engine, sks, _, mut rx) = make_engine(4, 0);
 
-            engine
-                .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                    signed_test_proposal(1, first_hash, 1, &sks[1]),
-                )))
+            deliver_proposal(&mut engine, signed_test_proposal(1, first_hash, 1, &sks[1]))
                 .expect("first signed proposal should be accepted");
 
             let mut first_outputs = Vec::new();
@@ -3626,11 +3644,11 @@ mod tests {
                     .any(|output| matches!(output, EngineOutput::EquivocationDetected { .. }))
             );
 
-            engine
-                .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                    signed_test_proposal(1, second_hash, 1, &sks[1]),
-                )))
-                .expect("second signed proposal should be recorded as equivocation");
+            deliver_proposal(
+                &mut engine,
+                signed_test_proposal(1, second_hash, 1, &sks[1]),
+            )
+            .expect("second signed proposal should be recorded as equivocation");
 
             let mut second_outputs = Vec::new();
             while let Ok(output) = rx.try_recv() {
@@ -3725,7 +3743,7 @@ mod tests {
 
         let forged = signed_test_proposal(1, forged_hash, 1, &sks[2]);
         assert!(matches!(
-            engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(forged))),
+            deliver_proposal(&mut engine, forged),
             Err(crate::error::ConsensusError::InvalidSignature {
                 view: 1,
                 validator_index: 1,
@@ -3736,10 +3754,7 @@ mod tests {
             "a forged proposal must emit nothing"
         );
 
-        engine
-            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                signed_test_proposal(1, valid_hash, 1, &sks[1]),
-            )))
+        deliver_proposal(&mut engine, signed_test_proposal(1, valid_hash, 1, &sks[1]))
             .expect("a valid proposal after a forgery should still be accepted");
 
         let mut outputs = Vec::new();
@@ -3991,10 +4006,9 @@ mod tests {
             .expect("proposal should succeed");
         while rx.try_recv().is_ok() {}
 
-        // With optimistic voting, vote was already sent. Timeout still clears state.
+        // The timeout clears the proposal; import evidence is kept.
         engine.on_timeout().expect("timeout should succeed");
         assert!(engine.pending_proposal.is_none());
-        assert!(engine.imported_blocks.is_empty());
     }
 
     #[test]
@@ -6190,7 +6204,7 @@ mod tests {
             .process_event(ConsensusEvent::BlockImported(hash))
             .expect("BlockImported should succeed");
 
-        // With optimistic voting, on_block_imported simply tracks the hash.
+        // Block data without its parent is tracked as evidence only.
         assert!(engine.imported_blocks.contains(&hash));
     }
 
@@ -6239,7 +6253,7 @@ mod tests {
     }
 
     #[test]
-    fn native_timeout_clears_parent_metadata_with_import_evidence() {
+    fn native_timeout_keeps_parent_metadata_with_import_evidence() {
         let (mut engine, _sks, _, _rx) = make_engine(4, 0);
         assert!(!engine.signing_profile.is_gov5());
         for i in 0..8u8 {
@@ -6253,10 +6267,17 @@ mod tests {
         assert_eq!(engine.imported_parents.len(), 8);
 
         engine.on_timeout().expect("timeout should succeed");
-        assert!(engine.imported_blocks.is_empty());
-        // Native profiles drop import evidence every view; parent edges left
-        // behind would accumulate one per block for good.
-        assert!(engine.imported_parents.is_empty());
+        // Every profile keeps import evidence across views (the next view's
+        // Round-1 vote may need it); parent edges stay bound to it and
+        // leave with it under the FIFO bound.
+        assert_eq!(engine.imported_blocks.len(), 8);
+        assert_eq!(engine.imported_parents.len(), 8);
+        assert!(
+            engine
+                .imported_parents
+                .keys()
+                .all(|hash| engine.imported_blocks.contains(hash))
+        );
     }
 
     /// A deferred H2 vote waits on one specific hash, and catching up imports
@@ -9685,6 +9706,7 @@ mod tests {
         // A member at view 1 refuses a NewView whose TC is for the last view
         // (a quorum signed it; the collector would not have formed it).
         let (mut member, _, _, _rx) = make_engine(4, 2);
+
         member.set_leader_schedule(rotation(false));
         let msg = timeout_signing_message(LAST);
         let sigs: Vec<_> = (0..3).map(|i| sks[i].sign(&msg)).collect();
@@ -9828,9 +9850,7 @@ mod tests {
         proposal.justify_qc =
             build_test_prepare_qc(3, B256::repeat_byte(0x33), &sks, &vs, &[0, 1, 2]);
         assert!(matches!(
-            engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                proposal
-            ))),
+            deliver_proposal(&mut engine, proposal),
             Err(ConsensusError::SafetyViolation {
                 qc_view: 3,
                 locked_view: 4
@@ -10457,11 +10477,7 @@ mod tests {
         let block_hash = B256::repeat_byte(0x7A);
 
         let (mut control, sks, _, mut control_rx) = make_engine(4, 0);
-        control
-            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                e7a_native_proposal(1, block_hash, 1, &sks),
-            )))
-            .unwrap();
+        deliver_proposal(&mut control, e7a_native_proposal(1, block_hash, 1, &sks)).unwrap();
         let outputs: Vec<_> = std::iter::from_fn(|| control_rx.try_recv().ok()).collect();
         assert_eq!(e7a_votes(&outputs), vec![(1, block_hash)], "control votes");
 
@@ -10469,11 +10485,7 @@ mod tests {
         engine.on_timeout().unwrap();
         assert_eq!(engine.last_timeout_view(), 1);
         while rx.try_recv().is_ok() {}
-        engine
-            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                e7a_native_proposal(1, block_hash, 1, &sks),
-            )))
-            .unwrap();
+        deliver_proposal(&mut engine, e7a_native_proposal(1, block_hash, 1, &sks)).unwrap();
         let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(e7a_votes(&outputs).is_empty(), "no vote after Timeout(1)");
         assert_eq!(engine.last_voted_view(), 0);
@@ -10887,11 +10899,11 @@ mod tests {
 
         let leader = engine.current_leader_index();
         let block_hash = B256::repeat_byte(0x7E);
-        engine
-            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                e7a_native_proposal(2, block_hash, leader, &sks),
-            )))
-            .unwrap();
+        deliver_proposal(
+            &mut engine,
+            e7a_native_proposal(2, block_hash, leader, &sks),
+        )
+        .unwrap();
         let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(e7a_votes(&outputs), vec![(2, block_hash)]);
         assert_eq!(engine.last_voted_view(), 2);
@@ -11416,20 +11428,12 @@ mod tests {
         // K = 1: no vote in view 1.
         let (mut engine, sks, _, mut rx) = make_engine(4, 0);
         engine.set_vote_floor(1);
-        engine
-            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                e7a_native_proposal(1, block_hash, 1, &sks),
-            )))
-            .unwrap();
+        deliver_proposal(&mut engine, e7a_native_proposal(1, block_hash, 1, &sks)).unwrap();
         assert!(e7a_votes(&drain(&mut rx)).is_empty(), "no vote at K");
         // K = 0: votes in view 1.
         let (mut engine, sks, _, mut rx) = make_engine(4, 0);
         engine.set_vote_floor(0);
-        engine
-            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                e7a_native_proposal(1, block_hash, 1, &sks),
-            )))
-            .unwrap();
+        deliver_proposal(&mut engine, e7a_native_proposal(1, block_hash, 1, &sks)).unwrap();
         assert_eq!(
             e7a_votes(&drain(&mut rx)),
             vec![(1, block_hash)],
@@ -11974,5 +11978,281 @@ mod tests {
         let block = B256::repeat_byte(0x55);
         engine.imported_blocks.insert(block);
         assert!(engine.round1_vote_evidence(block));
+    }
+
+    // ── Round-1 extends-justify on every profile (n42-52 ruling
+    // 2026-12-09). Permanent forms of the audit cases: the native
+    // optimistic vote signed a block whose parent was not the justify
+    // block. No profile may vote there. ──
+
+    fn vej_outputs(rx: &mut mpsc::Receiver<EngineOutput>) -> (usize, usize) {
+        let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let votes = outputs
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
+                )
+            })
+            .count();
+        let commit_votes = outputs
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(_))
+                )
+            })
+            .count();
+        (votes, commit_votes)
+    }
+
+    fn vej_import(engine: &mut ConsensusEngine, block_hash: B256, parent_hash: B256) {
+        engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash,
+                parent_hash,
+            })
+            .expect("import is reported");
+    }
+
+    /// A native view-2 proposal for `block` justified by QC(1) on
+    /// `justify_block`.
+    fn vej_native_proposal(
+        sks: &[n42_primitives::BlsSecretKey],
+        vs: &ValidatorSet,
+        block: B256,
+        justify_block: B256,
+    ) -> Proposal {
+        let mut proposal = signed_test_proposal(2, block, 2, &sks[2]);
+        proposal.justify_qc = build_test_prepare_qc(1, justify_block, sks, vs, &[0, 1, 2]);
+        proposal
+    }
+
+    /// Native: whether a Round-1 vote for `block` leaves, with the import
+    /// reporting `header_parent` before (`import_first`) or after the
+    /// proposal.
+    fn vej_native_vote_cast(
+        block: B256,
+        header_parent: B256,
+        justify_block: B256,
+        import_first: bool,
+    ) -> bool {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        assert!(!engine.signing_profile.is_gov5(), "native signing profile");
+        assert!(
+            !engine.vote_rules.round1_needs_execution(),
+            "native vote rules"
+        );
+        if import_first {
+            vej_import(&mut engine, block, header_parent);
+            while rx.try_recv().is_ok() {}
+        }
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                vej_native_proposal(&sks, &vs, block, justify_block),
+            )))
+            .expect("proposal accepted");
+        assert_eq!(engine.current_view(), 2);
+        if !import_first {
+            assert_eq!(vej_outputs(&mut rx).0, 0, "no vote on the proposal alone");
+            vej_import(&mut engine, block, header_parent);
+        }
+        vej_outputs(&mut rx).0 > 0
+    }
+
+    /// Profile 1: the same question under H2-v4 signing and PROFILE1 rules.
+    fn vej_p1_vote_cast(block: B256, header_parent: B256, justify_block: B256) -> bool {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        enable_test_h2(&mut engine);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        let mut proposal = signed_h2_test_proposal(&engine, 2, block, 2, &sks[2]);
+        let mut collector = crate::protocol::quorum::VoteCollector::new(1, justify_block, vs.len());
+        let message = engine.signing_profile.vote_message(1, justify_block);
+        for i in [0u32, 1, 2] {
+            collector
+                .add_vote(i, engine.signing_profile.sign(&sks[i as usize], &message))
+                .unwrap();
+        }
+        proposal.justify_qc = collector
+            .build_qc_with_profile_message(&vs, &message, engine.signing_profile)
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .expect("proposal accepted");
+        assert_eq!(engine.current_view(), 2);
+        assert_eq!(vej_outputs(&mut rx).0, 0, "no vote before the import");
+        vej_import(&mut engine, block, header_parent);
+        vej_outputs(&mut rx).0 > 0
+    }
+
+    /// Audit case (a): the header's parent is not the justify block. No
+    /// vote in either arrival order; the control (parent == justify) votes.
+    #[test]
+    fn audit_optvote_a_parent_not_justify_block() {
+        let (justify, unrelated, block) = (
+            B256::repeat_byte(0xA1),
+            B256::repeat_byte(0x77),
+            B256::repeat_byte(0xB2),
+        );
+        assert!(!vej_native_vote_cast(block, unrelated, justify, false));
+        assert!(!vej_native_vote_cast(block, unrelated, justify, true));
+        assert!(
+            vej_native_vote_cast(block, justify, justify, false),
+            "control"
+        );
+        assert!(
+            vej_native_vote_cast(block, justify, justify, true),
+            "control"
+        );
+    }
+
+    /// Audit case (b): the justify QC certifies another block of the
+    /// parent's view. No vote.
+    #[test]
+    fn audit_optvote_b_justify_certifies_other_block_same_view() {
+        let (header_parent, justify_other, block) = (
+            B256::repeat_byte(0xD1),
+            B256::repeat_byte(0xE1),
+            B256::repeat_byte(0xB3),
+        );
+        assert!(!vej_native_vote_cast(
+            block,
+            header_parent,
+            justify_other,
+            false
+        ));
+        assert!(!vej_native_vote_cast(
+            block,
+            header_parent,
+            justify_other,
+            true
+        ));
+    }
+
+    /// Profile 1 under the same cases: no vote in (a) or (b); the control
+    /// votes, and only once the import has reported the parent (the
+    /// parent arrives after the proposal, in the same view).
+    #[test]
+    fn audit_optvote_p1_control() {
+        let a = vej_p1_vote_cast(
+            B256::repeat_byte(0xB2),
+            B256::repeat_byte(0x77),
+            B256::repeat_byte(0xA1),
+        );
+        let b = vej_p1_vote_cast(
+            B256::repeat_byte(0xB3),
+            B256::repeat_byte(0xD1),
+            B256::repeat_byte(0xE1),
+        );
+        let control = vej_p1_vote_cast(
+            B256::repeat_byte(0xB4),
+            B256::repeat_byte(0xA1),
+            B256::repeat_byte(0xA1),
+        );
+        assert!(!a, "P1 case (a) votes");
+        assert!(!b, "P1 case (b) votes");
+        assert!(control, "P1 control abstains");
+    }
+
+    /// R2 ancestry: a PrepareQC for a block this node abstained on (its
+    /// parent is not the justify block of the held proposal) gets no
+    /// CommitVote.
+    #[test]
+    fn vej_commit_vote_refused_when_the_parent_is_not_the_justify_block() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let (justify, block) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB5));
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                vej_native_proposal(&sks, &vs, block, justify),
+            )))
+            .unwrap();
+        vej_import(&mut engine, block, B256::repeat_byte(0x77));
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                n42_primitives::consensus::PrepareQC {
+                    view: 2,
+                    block_hash: block,
+                    qc: build_test_prepare_qc(2, block, &sks, &vs, &[1, 2, 3]),
+                },
+            )))
+            .unwrap();
+        assert_eq!(vej_outputs(&mut rx), (0, 0), "no R1, no R2");
+    }
+
+    /// R2 ancestry: a PrepareQC that arrives before the block's parent is
+    /// known is held; the import that reports the justify block as parent
+    /// releases the Round-1 vote and then the CommitVote.
+    #[test]
+    fn vej_commit_vote_held_until_the_parent_is_known() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let (justify, block) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB6));
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                vej_native_proposal(&sks, &vs, block, justify),
+            )))
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                n42_primitives::consensus::PrepareQC {
+                    view: 2,
+                    block_hash: block,
+                    qc: build_test_prepare_qc(2, block, &sks, &vs, &[1, 2, 3]),
+                },
+            )))
+            .unwrap();
+        assert_eq!(
+            vej_outputs(&mut rx),
+            (0, 0),
+            "held while the parent is unknown"
+        );
+        vej_import(&mut engine, block, justify);
+        assert_eq!(
+            vej_outputs(&mut rx),
+            (1, 1),
+            "the import releases R1 and R2"
+        );
+    }
+
+    /// Parentless evidence (the native cached-data path, and the
+    /// `N42_COLOCATED_VOTE` route) releases no Round-1 vote; the import that
+    /// reports the justify block as parent does.
+    #[test]
+    fn vej_parentless_evidence_releases_no_vote() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let (justify, block) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB8));
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                vej_native_proposal(&sks, &vs, block, justify),
+            )))
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::BlockImported(block))
+            .unwrap();
+        assert_eq!(vej_outputs(&mut rx), (0, 0), "no vote on block data alone");
+        vej_import(&mut engine, block, justify);
+        assert_eq!(vej_outputs(&mut rx), (1, 0));
+    }
+
+    /// Honest R2 without a Round-1 vote (a TC entry or catch-up: the
+    /// proposal was never seen here): the CommitVote leaves; the ancestry
+    /// check holds back no R2 it cannot judge.
+    #[test]
+    fn vej_commit_vote_without_a_proposal_is_not_refused() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        let block = B256::repeat_byte(0xB7);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                n42_primitives::consensus::PrepareQC {
+                    view: 1,
+                    block_hash: block,
+                    qc: build_test_prepare_qc(1, block, &sks, &vs, &[1, 2, 3]),
+                },
+            )))
+            .unwrap();
+        assert_eq!(vej_outputs(&mut rx), (0, 1));
     }
 }

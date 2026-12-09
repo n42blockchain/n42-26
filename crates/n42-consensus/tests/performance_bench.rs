@@ -17,6 +17,20 @@ use n42_primitives::consensus::{ConsensusMessage, ViewNumber};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+/// The import a follower reports once reth accepted the proposal's block: the
+/// block with its parent, the justify QC's block (the extends rule needs the
+/// parent before any Round-1 vote).
+#[allow(dead_code)]
+fn imported_with_parent(proposal: &ConsensusMessage) -> ConsensusEvent {
+    match proposal {
+        ConsensusMessage::Proposal(p) => ConsensusEvent::BlockImportedWithParent {
+            block_hash: p.block_hash,
+            parent_hash: p.justify_qc.block_hash,
+        },
+        other => panic!("not a proposal: {other:?}"),
+    }
+}
+
 fn test_bls_key(index: u32) -> BlsSecretKey {
     let mut bytes = [0u8; 32];
     bytes[28..32].copy_from_slice(&((index + 1) as u32).to_be_bytes());
@@ -120,11 +134,6 @@ impl BenchHarness {
             })
             .unwrap();
 
-        let proposal_block_hash = match &proposal {
-            ConsensusMessage::Proposal(p) => p.block_hash,
-            _ => unreachable!(),
-        };
-
         for i in 0..n {
             if i != leader {
                 self.engines[i]
@@ -136,7 +145,7 @@ impl BenchHarness {
         for i in 0..n {
             if i != leader {
                 self.engines[i]
-                    .process_event(ConsensusEvent::BlockImported(proposal_block_hash))
+                    .process_event(imported_with_parent(&proposal))
                     .unwrap();
             }
         }

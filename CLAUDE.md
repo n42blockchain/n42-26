@@ -129,7 +129,7 @@ E2E_SCENARIO_FILTER=5,8,12 target/release/e2e-test --binary target/release/n42-n
 
 ### 关键设计
 
-- **共识**：HotStuff-2，乐观投票（follower 在 import 前投票），2 轮提交，3 轮超时恢复
+- **共识**：HotStuff-2，import 门控投票（follower 在 import 报告区块父块且父块为 justify 区块后才投 R1，所有 profile；见 devlog-276），2 轮提交，3 轮超时恢复
 - **共识引擎**：事件驱动状态机（`ConsensusEngine::process_event`），无内部事件循环，完全确定性
 - **签名**：BLS12-381 聚合签名，紧凑 QC
 - **网络**：libp2p GossipSub + QUIC；StarHub 管理手机 QUIC 连接；TX 转发给 leader（O(n) 而非 O(n²) gossip）
