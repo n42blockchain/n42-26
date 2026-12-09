@@ -5772,7 +5772,8 @@ impl ConsensusService {
         self.leader_build_not_before =
             Some((self.engine.current_view(), Instant::now() + warmup_delay));
         self.schedule_leader_build_recheck(warmup_delay);
-        // Profile 1: view 1 keeps its anchored deadline (AM46 ruling M1).
+        // Profile 1: the start view (view 1, or a restart's view) keeps its
+        // anchored deadline (AM46 ruling M1).
         self.engine.extend_startup_warmup(warmup_delay);
     }
 

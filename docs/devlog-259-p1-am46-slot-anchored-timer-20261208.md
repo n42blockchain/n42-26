@@ -126,6 +126,12 @@ This follow-up is on branch `fix/am46-view1-and-f1-join`, off `ca59e51f`. #150 i
     - `extend_startup_warmup(warmup)`.
   - On Profile 1 both are no-ops, so the anchored deadline stands. Other product lines keep the old restart and
     extension.
+  - The warmup no-op covers every start view, not only view 1: `initialize_startup_schedule` runs whenever the node
+    leads the view it starts in. A Profile-1 leader restarting at view 500 used to arm `anchor + base_eff + warmup`
+    and now arms `anchor + base_eff`, the ruled restart arm.
+  - `ConsensusEngine::pacemaker_mut()` is removed. Its only other production use, the commit-latency sample, is now
+    the narrow `observe_commit_latency`. The orchestrator can no longer arm the view timer directly, so the compiler
+    enforces M1 at the two call sites, which no test covers.
 - **Gap 2: an f+1 entry that signs a Timeout is unanchored.** This covers entering v through f+1 verified future
   Timeouts where this member signs its own Timeout(v) on joining.
   - The arm is `now + base_eff`, unanchored, the same as for a member that already sent Timeout(v).
@@ -151,8 +157,11 @@ This follow-up is on branch `fix/am46-view1-and-f1-join`, off `ca59e51f`. #150 i
     - with the vector's n = 4, the join's own Timeout would complete a TC, and the member would enter the view after
       it instead.
   - Row counts are now 17 and 6, both in `tests/profile1_am46.rs` and in the engine tests.
-- **Review (independent, approve).** Follow-ups taken: the off-Profile-1 control now starts from a back-off arm and
-  also checks the warmup extension; two comments corrected.
-  - Not covered by a test: the two orchestrator call sites themselves (`pacemaker_mut()` is still public).
-  - Consequence of M1, as ruled: a leader still waiting for quorum peers past `anchor + base_eff` times view 1 out,
-    and the first block lands in view 2 after the TC. `N42_STARTUP_DELAY_MS` above that deadline does the same.
+- **Review.** n42-52's independent review of e5d2346d: `/data/n42-build/audit-notes/am46/n42-26-pr153-review-e5d2346d.md`
+  (approve with nits). Taken from it: `pacemaker_mut()` removed, the warmup scope stated, stale vector commit names
+  and a stale doc comment fixed, and the sixth row's engine test asserts c + 1 after the join.
+- **Consequence of M1, as ruled.** A leader still waiting for quorum peers past `anchor + base_eff` times view 1 out.
+  - The chain then leaves view 1 by a TC. The next view is `view_after_tc(1)`: view 2 without rotate-on-timeout, and
+    view 8 with `rotateOnTimeoutView` ≤ 1 and tenure 8.
+  - `N42_STARTUP_DELAY_MS` plays no part on Profile 1: it is not on the V14-4 env allowlist, so the node refuses to
+    start with it set, and the warmup is always the 500 ms default.

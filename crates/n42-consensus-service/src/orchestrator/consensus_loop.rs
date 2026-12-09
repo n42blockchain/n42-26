@@ -685,7 +685,7 @@ impl ConsensusService {
         }
         // Adaptive timeout: feed observed consensus latency to pacemaker.
         if let Some(d) = elapsed {
-            self.engine.pacemaker_mut().observe_commit_latency(d);
+            self.engine.observe_commit_latency(d);
         }
 
         // Pipeline: record commit time and emit summary.

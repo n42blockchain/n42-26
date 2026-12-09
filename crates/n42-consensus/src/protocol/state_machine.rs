@@ -824,12 +824,13 @@ impl ConsensusEngine {
         &self.pacemaker
     }
 
-    /// Returns a mutable reference to the pacemaker.
-    ///
-    /// Used by the orchestrator to extend the deadline at startup,
-    /// allowing time for GossipSub mesh formation before the first proposal.
-    pub fn pacemaker_mut(&mut self) -> &mut Pacemaker {
-        &mut self.pacemaker
+    /// Feeds one commit latency sample to the pacemaker's adaptive base
+    /// (ignored while the base is pinned, as on Profile 1). The engine hands
+    /// out no mutable pacemaker: every arm of the view timer goes through
+    /// an engine method, so the AM46 arms cannot be overwritten from
+    /// outside.
+    pub fn observe_commit_latency(&mut self, latency: std::time::Duration) {
+        self.pacemaker.observe_commit_latency(latency);
     }
 
     /// Returns this node's validator index.
@@ -2150,9 +2151,11 @@ impl ConsensusEngine {
         self.pacemaker.reset_for_view(view, 0);
     }
 
-    /// The leader's start-up warmup floor before the first proposal. Off
-    /// Profile 1 it pushes the view timer out by `warmup`. Profile 1
-    /// (ruling M1 on AM46): view 1 keeps its anchored deadline.
+    /// The leader's start-up warmup floor before the first proposal, in
+    /// whatever view the node starts as leader. Off Profile 1 it pushes the
+    /// view timer out by `warmup`. Profile 1 (ruling M1 on AM46): the start
+    /// view keeps its anchored deadline, view 1 on a fresh genesis and a
+    /// restart's view alike (`anchor + base_eff`, not `+ warmup`).
     pub fn extend_startup_warmup(&mut self, warmup: std::time::Duration) {
         if self.vote_rules.profile1 {
             return;
@@ -7810,9 +7813,7 @@ mod tests {
             assert_eq!(engine.pacemaker().base_pinned(), profile1);
             // Twenty commits at an 8 s slot: the adaptive base would be 16 s.
             for _ in 0..20 {
-                engine
-                    .pacemaker_mut()
-                    .observe_commit_latency(std::time::Duration::from_millis(8000));
+                engine.observe_commit_latency(std::time::Duration::from_millis(8000));
             }
             let first = if profile1 { base } else { 16_000 };
             engine.arm_view_timer(engine.current_view());
@@ -8368,7 +8369,7 @@ mod tests {
         // Off Profile 1 the re-check restarts the base from now (after a
         // back-off arm it is the base again) and the warmup extends it.
         let (mut engine, _sks, _vs, _rx) = am33_engine(4, 0, (6000, 30000), 0, 1, false);
-        engine.pacemaker_mut().reset_for_view(1, 2);
+        engine.pacemaker.reset_for_view(1, 2);
         assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 24_000);
         engine.rearm_startup_recheck_timer(1);
         assert_eq!(
@@ -8493,6 +8494,8 @@ mod tests {
                     }
                     assert_eq!(engine.current_view(), target, "{arm}");
                     assert!(engine.round_state.timed_out_in(target), "{arm}: signed");
+                    // The join counts as an expiry; the arm ignores c.
+                    assert_eq!(engine.consecutive_timeouts(), c + 1, "{arm}");
                 }
                 other => panic!("unknown arm {other}"),
             }
@@ -10105,7 +10108,7 @@ mod tests {
             0,
         );
         enable_test_h2(&mut engine);
-        engine.pacemaker_mut().reset_for_view(1, 4);
+        engine.pacemaker.reset_for_view(1, 4);
         let base = engine.pacemaker().timeout_duration(0);
         assert!(engine.pacemaker().armed_timeout() > base, "backed off");
 

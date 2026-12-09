@@ -1,6 +1,6 @@
 //! n42-rs's AM46 vector (Profile 1 slot-anchored view timer;
 //! `testdata/profile1/rs/AM46/vectors.json`, a byte-exact copy of n42-rs
-//! 6c1926c70 `crates/n42/h2-consensus/testdata/profile1/AM46/`) against this
+//! 7326895c9 `crates/n42/h2-consensus/testdata/profile1/AM46/`) against this
 //! node's anchor, derivation and pacemaker. Every section runs:
 //!
 //! - `anchorRows` (17): `δ`, the anchor and `deadline = anchor + timeout(c)`.
