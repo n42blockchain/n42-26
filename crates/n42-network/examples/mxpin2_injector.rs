@@ -73,8 +73,20 @@ async fn main() -> eyre::Result<()> {
         _ => return Err(usage()),
     };
 
-    // Throwaway identity: nothing about it is persisted.
-    let keypair = libp2p::identity::Keypair::generate_ed25519();
+    // Throwaway identity, or a fixed test seed (MXPIN2_INJ_KEY = file with 32-byte hex) so
+    // the cell's peers file can name the injector; listen port MXPIN2_INJ_PORT (default any).
+    let keypair = match std::env::var("MXPIN2_INJ_KEY") {
+        Ok(file) => {
+            let hex_seed = std::fs::read_to_string(file)?;
+            let mut seed = hex::decode(hex_seed.trim().trim_start_matches("0x"))?;
+            libp2p::identity::Keypair::ed25519_from_bytes(&mut seed)?
+        }
+        Err(_) => libp2p::identity::Keypair::generate_ed25519(),
+    };
+    let listen_port: u16 = match std::env::var("MXPIN2_INJ_PORT") {
+        Ok(port) => port.parse()?,
+        Err(_) => 0,
+    };
     println!("injector peer id {}", keypair.public().to_peer_id());
     let mut transport = TransportConfig::for_network_size(8);
     transport.profile1_max_block_bytes = Some(max_block_bytes);
@@ -92,7 +104,8 @@ async fn main() -> eyre::Result<()> {
             genesis_hash,
             max_block_bytes,
         )?;
-    service.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
+    service.listen_on(format!("/ip4/127.0.0.1/tcp/{listen_port}").parse()?)?;
+    service.listen_on(format!("/ip4/127.0.0.1/udp/{listen_port}/quic-v1").parse()?)?;
     for addr in &dials {
         service.dial(addr.clone())?;
     }
