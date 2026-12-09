@@ -495,12 +495,6 @@ pub struct ConsensusEngine {
     /// AM46: the slot grid the view timer anchors on (Profile 1); `None`
     /// arms every timer from now.
     pub(super) view_timer_anchor: Option<super::view_timer_anchor::ViewTimerAnchor>,
-    /// AM46: the view this engine is entering through f+1 future Timeouts,
-    /// set for the length of that entry and its join.
-    pub(super) f1_join_view: Option<ViewNumber>,
-    /// AM46: the entry's arm of [`Self::f1_join_view`], held while the join
-    /// signs its Timeout; put back if nothing gets signed.
-    pub(super) f1_join_entry_arm: Option<super::pacemaker::ArmSnapshot>,
     pub(super) view_entry: super::view_entry::ViewEntryState,
 }
 
@@ -605,8 +599,6 @@ impl ConsensusEngine {
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
-            f1_join_view: None,
-            f1_join_entry_arm: None,
         };
         engine.sync_backoff_group();
         engine
@@ -736,8 +728,6 @@ impl ConsensusEngine {
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
-            f1_join_view: None,
-            f1_join_entry_arm: None,
         };
         // The restored view's first timer: the base on Profile 1, timeout(c)
         // with the recovered count on the other lines.
@@ -8705,11 +8695,13 @@ mod tests {
         (engine, sks, rx, log)
     }
 
-    /// n42-52 ruling on AM46: a failed Timeout journal write in the f+1 join
-    /// counts as "no Timeout signed", so the entry stays anchored. The next
-    /// expiry retries, and its signed Timeout arms the base, unanchored.
+    /// n42-52's refined ruling on AM46: the arm after a failed Timeout
+    /// journal write is implementation-defined; n42-26 keeps `now +
+    /// base_eff` and retries. Here the f+1 entry's join: nothing is signed,
+    /// the base arm (not the entry's anchored one) stands, and the next
+    /// expiry signs.
     #[test]
-    fn am46_f1_join_whose_journal_write_fails_stays_anchored() {
+    fn am46_f1_entry_join_whose_journal_write_fails_arms_the_base_and_retries() {
         use std::sync::atomic::Ordering;
         let now = 1_700_000_801_500u64;
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
@@ -8723,24 +8715,55 @@ mod tests {
         assert!(results[2].is_err(), "the join's journal write failed");
         assert_eq!(engine.current_view(), 3, "f+1 entry");
         assert_eq!(am33_timeouts_sent(&mut rx, 3), 0, "nothing signed");
-        // The entry's arm: the next slot start (1700000808000) + 6 s.
-        assert_eq!(
-            am33_ms(engine.pacemaker().armed_anchor_delay()),
-            6500,
-            "anchored"
-        );
-        assert_eq!(am46_deadline(&engine, now), 1_700_000_814_000);
-        assert!(engine.f1_join_view.is_none() && engine.f1_join_entry_arm.is_none());
+        am46_assert_base_arm_then_retry(&mut engine, &mut rx, &log, 3, now);
+    }
 
-        // The expiry retries; signed, it arms now + base_eff.
-        log.fail.store(false, Ordering::SeqCst);
+    /// The same for a join in a view already entered (AM33(b)): f+1
+    /// Timeouts for the current view, whose timer is anchored.
+    #[test]
+    fn am46_current_view_join_whose_journal_write_fails_arms_the_base_and_retries() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
+        engine.restore_timeout_count(None, None);
+        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
+        log.fail.store(true, Ordering::SeqCst);
+        let mut results = Vec::new();
+        for sender in [1u32, 2, 3] {
+            let event = am33_timeout_message(&engine, 1, sender, &sks);
+            results.push(engine.process_event(event));
+        }
+        assert!(results[2].is_err(), "the join's journal write failed");
+        assert_eq!(engine.current_view(), 1);
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0, "nothing signed");
+        am46_assert_base_arm_then_retry(&mut engine, &mut rx, &log, 1, now);
+    }
+
+    /// After a join whose Timeout write failed: the arm is `now + base_eff`,
+    /// unanchored; with the log working again, the next expiry signs
+    /// Timeout(`view`) and arms the base again.
+    fn am46_assert_base_arm_then_retry(
+        engine: &mut ConsensusEngine,
+        rx: &mut mpsc::Receiver<EngineOutput>,
+        log: &FailingTimeoutLog,
+        view: ViewNumber,
+        now: u64,
+    ) {
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO,
+            "unanchored after the failed write"
+        );
+        assert_eq!(am46_deadline(engine, now), now + 6000);
+        log.fail.store(false, std::sync::atomic::Ordering::SeqCst);
         engine.on_timeout().expect("retry");
-        assert_eq!(am33_timeouts_sent(&mut rx, 3), 1);
+        assert_eq!(am33_timeouts_sent(rx, view), 1, "the retry signs");
         assert_eq!(
             engine.pacemaker().armed_anchor_delay(),
             std::time::Duration::ZERO
         );
-        assert_eq!(am46_deadline(&engine, now), now + 6000);
+        assert_eq!(am46_deadline(engine, now), now + 6000);
     }
 
     /// The ordinary timer expiry is unchanged: when its journal write fails

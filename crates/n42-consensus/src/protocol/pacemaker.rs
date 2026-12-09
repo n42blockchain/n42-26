@@ -247,23 +247,6 @@ impl Pacemaker {
         );
     }
 
-    /// The current arm (absolute deadline and what it was armed with), to
-    /// put back with [`Self::restore_arm`].
-    pub(crate) fn arm_snapshot(&self) -> ArmSnapshot {
-        ArmSnapshot {
-            deadline: self.deadline,
-            armed_timeout: self.armed_timeout,
-            armed_anchor_delay: self.armed_anchor_delay,
-        }
-    }
-
-    /// Puts an earlier arm back unchanged: the same absolute deadline.
-    pub(crate) fn restore_arm(&mut self, arm: ArmSnapshot) {
-        self.deadline = arm.deadline;
-        self.armed_timeout = arm.armed_timeout;
-        self.armed_anchor_delay = arm.armed_anchor_delay;
-    }
-
     /// The duration the current view timer was armed with (deterministic,
     /// unlike [`Self::remaining`]).
     pub fn armed_timeout(&self) -> Duration {
@@ -299,14 +282,6 @@ impl Pacemaker {
     pub fn extend_deadline(&mut self, extra: Duration) {
         self.deadline += extra;
     }
-}
-
-/// One arm of the view timer, as [`Pacemaker::arm_snapshot`] took it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ArmSnapshot {
-    deadline: Instant,
-    armed_timeout: Duration,
-    armed_anchor_delay: Duration,
 }
 
 #[cfg(test)]

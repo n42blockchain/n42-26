@@ -1,8 +1,8 @@
 # devlog-259: Profile 1 slot-anchored view timer (AM46)
 
 Date: 2026-12-08. Base: main 104df49c. Ruled text: AM46 draft 3 (`am46-slot-anchored-timer-draft3.md`,
-sha256 96410c09…4275). Shared vector: n42-rs 6c1926c70 `testdata/profile1/AM46/vectors.json` (sha256 dc8b2125…44ba; it replaced 62a56f961,
-f469f712…94c0).
+sha256 96410c09…4275). Shared vector: n42-rs 7326895c9 `testdata/profile1/AM46/vectors.json` (sha256 dce13f65…8aa3; it replaced 6c1926c70,
+dc8b2125…44ba, which replaced 62a56f961, f469f712…94c0).
 
 ## 1. Design decisions
 
@@ -83,7 +83,7 @@ f469f712…94c0).
 
 ## 5. Status and next
 
-- [x] Anchor, derivation, restart arm, unanchored arms, start record, vectors (rs 6c1926c70).
+- [x] Anchor, derivation, restart arm, unanchored arms, start record, vectors (rs 7326895c9).
 - [x] n42-52 ruling: entry into a view already timed out in arms `now + base_eff` (section 6).
 - [ ] Follow-up: n42-26's AM27 whole-second "stampable" leader skip in `plan_proposal`; outside this PR.
 - [ ] Chain 94 keeps its pin under the FREEZE.
@@ -166,27 +166,31 @@ This follow-up is on branch `fix/am46-view1-and-f1-join`, off `ca59e51f`. #150 i
   - `N42_STARTUP_DELAY_MS` plays no part on Profile 1: it is not on the V14-4 env allowlist, so the node refuses to
     start with it set, and the warmup is always the 500 ms default.
 
-## 8. Ruling: a join whose Timeout is not signed stays anchored (n42-52, 2026-12-09)
+## 8. A join whose Timeout journal write fails (n42-52, two rulings, 2026-12-09)
 
-- **The rule.** In the f+1 join, a failed Timeout journal write counts as "no Timeout signed", so the entry stays
+- **First ruling.** In the f+1 join, a failed Timeout journal write counts as "no Timeout signed", so the entry stays
   anchored.
-- **Before.** `on_timeout` re-arms `now + base_eff` before it journals and signs. A journal failure in the join
-  therefore left the unanchored arm with nothing sent (review nit N4).
-- **Now.**
-  - `collect_future_timeout` marks the view it enters by f+1 (`f1_join_view`) for the length of the entry and join.
-  - On Profile 1, `on_timeout` for that view takes a snapshot of the entry's arm before the base re-arm.
-  - If `sign_and_emit_timeout` fails (journal write, or a full output channel), `give_up_view` puts the snapshot back:
-    the same absolute deadline, `anchor + timeout(c)`.
-  - The re-arm still comes before the signing, so the order that keeps the event loop from spinning is unchanged.
-- **Not changed.** An ordinary timer expiry holds no snapshot. When its journal write fails, the base re-arm stays and
-  the next expiry retries. Other product lines are unchanged.
-- **After the failure.** The member is in the view with phase TimedOut and `c` counted, as before. When the anchored
-  timer expires, the repeat path signs the Timeout and arms `now + base_eff`.
-- **Precedence, confirmed by the same ruling.** Entering a view this member already sent a Timeout in is unanchored
-  (section 6), and that wins over the f+1 rule. This was already the case: `arm_entry_timer` arms the base for such a
-  view, and `may_join_timeouts` keeps it out of the join, so no snapshot is taken.
-- **Tests.**
-  - `am46_f1_join_whose_journal_write_fails_stays_anchored`: a vote log whose Timeout write fails; the entry keeps
-    anchor delay 6500 ms and deadline 1700000814000, nothing is sent, and the retry arms `now + 6000`. It fails
-    without the restore.
-  - `am46_timer_expiry_whose_journal_write_fails_still_rearms_the_base`: the ordinary expiry still arms `now + 6000`.
+  - `on_timeout` re-arms `now + base_eff` before it journals and signs, so a failure left the unanchored arm.
+  - Commit 82caed06 implemented the ruling: it took a snapshot of the entry's arm before the re-arm and put it back
+    when signing failed.
+- **Cost, found in review.** Report: `/data/n42-build/audit-notes/am46/n42-26-pr153-review-9a1d11c6.md`.
+  - With the anchored arm restored, the member waits up to `I + timeout(c)` before it retries, and sends nothing
+    meanwhile.
+  - The wait buys nothing. The in-memory E7a floor is already raised, so the member cannot vote in the view anyway.
+- **Refined ruling.** The arm after a failed Timeout journal write is implementation-defined, bounded by `max_eff`,
+  with no vectors.
+  - n42-26 uses `now + base_eff` and retries. This holds for the f+1-entry join and for a join in a view already
+    entered.
+  - The snapshot and restore are removed again (`ArmSnapshot`, `arm_snapshot`, `restore_arm`, `f1_join_entry_arm`,
+    `f1_join_view`). The code is back to the plain re-arm before signing, the same as an ordinary timer expiry.
+- **Precedence, confirmed by the ruling.** Entering a view this member already sent a Timeout in is unanchored
+  (section 6), and that wins over the f+1 rule. `arm_entry_timer` arms the base for such a view, and
+  `may_join_timeouts` keeps it out of the join.
+- **Tests.** All three use a vote log whose Timeout write fails.
+  - `am46_f1_entry_join_whose_journal_write_fails_arms_the_base_and_retries`: f+1 entry into view 3.
+  - `am46_current_view_join_whose_journal_write_fails_arms_the_base_and_retries`: f+1 Timeouts for the current view,
+    whose timer was anchored (delay 6500 ms).
+  - Both assert that nothing is sent, the arm is `now + 6000` with anchor delay 0, and the next expiry signs.
+  - `am46_timer_expiry_whose_journal_write_fails_still_rearms_the_base`: the ordinary expiry, unchanged.
+- **Header and status lines.** The same review's N2: the header and the section 5 status line named 6c1926c70 as the
+  current vector. Both now name 7326895c9.

@@ -123,16 +123,28 @@ impl ConsensusEngine {
                 }
             }
             // The entry arms `anchor + timeout(c)`; when this member then
-            // signs its own Timeout(recovery_view) (the join), that
-            // Timeout's arm replaces it with `now + base_eff`, unanchored
-            // (n42-52 ruling, gap 2 on AM46). An entry that signs nothing,
-            // a failed journal write included, keeps the arm the entry made
-            // (anchored, unless this member already sent a Timeout at or
-            // above the view: that arm is unanchored and wins).
-            self.f1_join_view = Some(recovery_view);
-            let joined = self.enter_and_join_f1_view(recovery_view, recovery_timeout);
-            self.f1_join_view = None;
-            return joined.map(|()| true);
+            // joins below, `on_timeout` replaces that arm with `now +
+            // base_eff`, unanchored, before it journals and signs
+            // Timeout(recovery_view) (n42-52 ruling, gap 2 on AM46). If the
+            // journal write fails, nothing is signed and that base arm
+            // stays, so the next expiry retries (the refined ruling leaves
+            // this arm to the implementation). An entry that does not join
+            // keeps the arm the entry made (unanchored when this member
+            // already sent a Timeout at or above the view).
+            self.advance_to_view(recovery_view)?;
+            // Buffered certificates may already have advanced beyond the
+            // target. Do not time out that newer view on this older report.
+            if self.current_view() != recovery_view {
+                return Ok(true);
+            }
+            // Counting this report may already complete f+1 current-view
+            // Timeouts and join (AM33(b), `process_timeout`); otherwise join
+            // here on the future collector's f+1 verified reports.
+            self.process_timeout(recovery_timeout)?;
+            if self.current_view() == recovery_view && self.may_join_timeouts(recovery_view) {
+                self.on_timeout()?;
+            }
+            return Ok(true);
         }
 
         let tc = collector.build_tc_with_profile(&view_set, self.signing_profile)?;
@@ -145,29 +157,6 @@ impl ConsensusEngine {
         );
         self.advance_with_tc(tc, next_view)?;
         Ok(true)
-    }
-
-    /// The f+1 entry into `recovery_view` and the join that follows it;
-    /// the caller holds [`Self::f1_join_view`] for its length.
-    fn enter_and_join_f1_view(
-        &mut self,
-        recovery_view: ViewNumber,
-        recovery_timeout: TimeoutMessage,
-    ) -> ConsensusResult<()> {
-        self.advance_to_view(recovery_view)?;
-        // Buffered certificates may already have advanced beyond the
-        // target. Do not time out that newer view on this older report.
-        if self.current_view() != recovery_view {
-            return Ok(());
-        }
-        // Counting this report may already complete f+1 current-view
-        // Timeouts and join (AM33(b), `process_timeout`); otherwise join
-        // here on the future collector's f+1 verified reports.
-        self.process_timeout(recovery_timeout)?;
-        if self.current_view() == recovery_view && self.may_join_timeouts(recovery_view) {
-            self.on_timeout()?;
-        }
-        Ok(())
     }
 
     /// Verifies a QC embedded in a timeout or NewView message.
@@ -275,21 +264,12 @@ impl ConsensusEngine {
         // on a deadline that stays in the past. If process_timeout forms a TC and calls
         // advance_to_view, the pacemaker will be reset again — a harmless double reset.
         // The re-armed timer is the first repeat's (base on Profile 1).
-        //
-        // AM46 (n42-52 ruling): in the f+1 join on Profile 1 a Timeout that
-        // does not get journalled and signed counts as not signed, and the
-        // entry stays anchored: the entry's arm is held here and
-        // `give_up_view` puts it back on that failure. A timer expiry holds
-        // nothing, so its failed Timeout keeps the base re-arm and the next
-        // expiry retries.
-        let entry_arm = (self.vote_rules.profile1 && self.f1_join_view == Some(view))
-            .then(|| self.pacemaker.arm_snapshot());
+        // It stands when the Timeout below fails to be journalled and
+        // signed, on a timer expiry and in a join alike: the next expiry
+        // retries.
         self.arm_timeout_repeat_timer(view);
 
-        self.f1_join_entry_arm = entry_arm;
-        let gave_up = self.give_up_view(view);
-        self.f1_join_entry_arm = None;
-        gave_up
+        self.give_up_view(view)
     }
 
     /// Leaves `view` with this node's Timeout: clears the view's pending block
@@ -312,17 +292,7 @@ impl ConsensusEngine {
         self.timeout_collector
             .get_or_insert_with(|| TimeoutCollector::new(view, n_validators));
 
-        let timeout_msg = match self.sign_and_emit_timeout(view) {
-            Ok(timeout_msg) => timeout_msg,
-            Err(error) => {
-                // AM46: no Timeout left the node, so an f+1 join keeps the
-                // entry's (anchored) arm; see `on_timeout`.
-                if let Some(entry_arm) = self.f1_join_entry_arm.take() {
-                    self.pacemaker.restore_arm(entry_arm);
-                }
-                return Err(error);
-            }
-        };
+        let timeout_msg = self.sign_and_emit_timeout(view)?;
         // AM42 item 5: the Timeout was emitted above, before it is counted
         // here; a TC it completes moves the view, and the message (naming
         // `view`) still leaves the node.
