@@ -611,7 +611,10 @@ impl CertKind {
 
 /// The bitmap and signer indices of `qc` against `set` (AM34 view bound,
 /// length, quorum, every index in the set), without the signature.
-pub(crate) fn qc_signers_well_formed(qc: &QuorumCertificate, set: &ValidatorSet) -> ConsensusResult<()> {
+pub(crate) fn qc_signers_well_formed(
+    qc: &QuorumCertificate,
+    set: &ValidatorSet,
+) -> ConsensusResult<()> {
     collect_signer_keys(&qc.signers, set, set.quorum_size(), qc.view, CertKind::QC).map(|_| ())
 }
 
