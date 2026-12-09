@@ -876,3 +876,223 @@ fn a_request_after_disconnect_keeps_the_departed_mark() {
     );
     assert_eq!(receiver.rate_limit_entries(), PER_PEER_KEYS + 1);
 }
+
+/// A canonical H2 signer bitmap `width` wide with every signer set.
+fn full_bitmap(width: usize) -> Vec<u8> {
+    let mut bitmap = u16::try_from(width).unwrap().to_le_bytes().to_vec();
+    bitmap.resize(2 + width.div_ceil(8), 0);
+    for index in 0..width {
+        bitmap[2 + index / 8] |= 1 << (index % 8);
+    }
+    bitmap
+}
+
+/// The V13 Timeout with its certificates replaced. The sender signs the
+/// view alone, so the signature stays valid whatever the certificates.
+fn timeout_with(
+    v: &Value,
+    high_qc_width: Option<usize>,
+    high_tc: Option<(usize, Option<usize>)>,
+) -> Vec<u8> {
+    let mut envelope = decode_envelope(
+        &hex_bytes(&v["messages"]["timeout"]["envelope"]),
+        identity(v),
+    )
+    .unwrap();
+    let H2Message::Timeout(timeout) = &mut envelope.message else {
+        panic!("the V13 timeout");
+    };
+    let signature = timeout.signature.to_bytes().to_vec();
+    let qc = |width: Option<usize>, view: u64| match width {
+        // `None`: the genesis QC (view 0, no signature, no signers).
+        None => crate::h2_wire::H2QuorumCertificate {
+            view: 0,
+            block_hash: B256::ZERO,
+            aggregate_signature: Vec::new(),
+            signers_bitmap: Vec::new(),
+        },
+        Some(width) => crate::h2_wire::H2QuorumCertificate {
+            view,
+            block_hash: B256::repeat_byte(7),
+            aggregate_signature: signature.clone(),
+            signers_bitmap: full_bitmap(width),
+        },
+    };
+    timeout.high_qc = qc(high_qc_width, timeout.view - 2);
+    timeout.high_tc = high_tc.map(|(width, qc_width)| crate::h2_wire::H2TimeoutCertificate {
+        view: timeout.view - 1,
+        aggregate_signature: signature.clone(),
+        signers_bitmap: full_bitmap(width),
+        high_qc: qc(qc_width, timeout.view - 3),
+    });
+    crate::h2_v4::encode_envelope(&envelope).unwrap()
+}
+
+/// A NewView at the V13 Timeout's view whose TC signer bitmap is `width`
+/// wide.
+fn new_view_with_tc_width(v: &Value, width: usize) -> Vec<u8> {
+    let envelope = decode_envelope(
+        &hex_bytes(&v["messages"]["timeout"]["envelope"]),
+        identity(v),
+    )
+    .unwrap();
+    let H2Message::Timeout(timeout) = &envelope.message else {
+        panic!("the V13 timeout");
+    };
+    let new_view = H2V4Envelope {
+        identity: envelope.identity,
+        changes_hash: B256::ZERO,
+        message: H2Message::NewView(crate::h2_wire::H2NewView {
+            view: timeout.view,
+            timeout_certificate: crate::h2_wire::H2TimeoutCertificate {
+                view: timeout.view - 1,
+                aggregate_signature: timeout.signature.to_bytes().to_vec(),
+                signers_bitmap: full_bitmap(width),
+                high_qc: timeout.high_qc.clone(),
+            },
+            leader: timeout.sender,
+            signature: timeout.signature.clone(),
+        }),
+    };
+    crate::h2_v4::encode_envelope(&new_view).unwrap()
+}
+
+/// n42-52, 2026-12-09: a Timeout's certificate bitmap widths are judged
+/// against the committee that governs its view, after the committee lookup
+/// and the sender-index check and before a slot: a width other than the
+/// committee's size is 1 with the committee known and 2 without; a genesis
+/// HighQC is not judged (the engine takes it); another kind is not judged.
+#[test]
+fn a_certificate_not_the_committees_width_is_answered_one_before_a_slot() {
+    let v = v13();
+    let ctx = ctx(&v);
+    let keys = keys(&v);
+    let n = keys.len();
+    let view = v["messages"]["timeout"]["view"].as_u64().unwrap();
+    let known = Committees::Fixed(Arc::new(keys.clone()));
+    let unknown = Committees::Views {
+        first: view + 1,
+        last: u64::MAX,
+        keys: Arc::new(keys),
+    };
+    let now = Instant::now();
+    let run = |bytes: &[u8], committees: &Committees, free: usize| {
+        let slots = Arc::new(tokio::sync::Semaphore::new(free));
+        let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+        let got = answer_with(
+            &mut receiver,
+            &slots,
+            PeerId::random(),
+            bytes,
+            now,
+            ctx,
+            committees,
+        );
+        assert_eq!(slots.available_permits(), free, "no slot is left held");
+        (got, receiver.answered, receiver.rate_limit_entries())
+    };
+
+    // The committee's width, or a genesis HighQC: the path is unchanged
+    // (0 after the signature check).
+    for fits in [
+        timeout_with(&v, None, None),
+        timeout_with(&v, Some(n), None),
+        timeout_with(&v, Some(n), Some((n, Some(n)))),
+        timeout_with(&v, None, Some((n, None))),
+    ] {
+        assert_eq!(
+            run(&fits, &known, MAX_VERIFY_IN_FLIGHT).0,
+            (RESULT_TAKEN, true)
+        );
+    }
+
+    // Any certificate another width: 1 with the committee known, with no
+    // slot free and with every slot free alike, no signature check, the
+    // entry kept; 2 without the committee.
+    for wrong in [
+        timeout_with(&v, Some(n - 1), None),
+        timeout_with(&v, Some(n + 1), None),
+        timeout_with(&v, Some(n), Some((n - 1, Some(n)))),
+        timeout_with(&v, Some(n), Some((n, Some(n + 1)))),
+        timeout_with(&v, None, Some((n + 8, None))),
+    ] {
+        for free in [0, MAX_VERIFY_IN_FLIGHT] {
+            let ((code, checked), answered, entries) = run(&wrong, &known, free);
+            assert_eq!(
+                (code, checked),
+                (RESULT_INVALID, false),
+                "{free} slots free"
+            );
+            assert_eq!(answered, [0, 1, 0]);
+            assert_eq!(entries, 1, "the entry is kept");
+            let ((code, checked), answered, _) = run(&wrong, &unknown, free);
+            assert_eq!((code, checked), (RESULT_RATE_LIMITED, false));
+            assert_eq!(answered, [0, 0, 1]);
+        }
+    }
+
+    // Another kind is not judged by its certificate widths: a NewView
+    // whose TC bitmap is three signers wide is dropped with 0.
+    let new_view = new_view_with_tc_width(&v, 3);
+    assert_eq!(
+        run(&new_view, &known, MAX_VERIFY_IN_FLIGHT).0,
+        (RESULT_TAKEN, false)
+    );
+}
+
+/// A 1 for a certificate width holds nothing more against the peer than
+/// the request's own rate-limit entry: once the window has passed, the
+/// same peer's Timeout for the same view with fitting certificates is
+/// taken. (The service only counts and logs the answer, see devlog-273.)
+#[test]
+fn a_width_refusal_costs_the_peer_one_request_only() {
+    let v = v13();
+    let ctx = ctx(&v);
+    let keys = keys(&v);
+    let n = keys.len();
+    let committees = Committees::Fixed(Arc::new(keys));
+    let slots = verify_slots();
+    let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+    let peer = PeerId::random();
+    let now = Instant::now();
+    let wrong = timeout_with(&v, Some(n - 1), None);
+    let fits = timeout_with(&v, Some(n), None);
+    let ask = |receiver: &mut ConsensusMsgReceiver, bytes: &[u8], at: Instant| {
+        answer_with(receiver, &slots, peer, bytes, at, ctx, &committees)
+    };
+    assert_eq!(ask(&mut receiver, &wrong, now), (RESULT_INVALID, false));
+    assert_eq!(receiver.rate_limit_entries(), 1);
+    // Inside the window: the one request's entry, as for any request.
+    assert_eq!(
+        ask(&mut receiver, &fits, now + ctx.window / 2),
+        (RESULT_RATE_LIMITED, false)
+    );
+    assert_eq!(
+        ask(
+            &mut receiver,
+            &fits,
+            now + ctx.window + Duration::from_millis(1)
+        ),
+        (RESULT_TAKEN, true)
+    );
+    assert_eq!(receiver.answered, [1, 1, 1]);
+}
+
+#[test]
+fn certificates_fit_committee_widths() {
+    let v = v13();
+    let keys = keys(&v);
+    let n = keys.len();
+    let fits = |bytes: &[u8]| {
+        certificates_fit_committee(&decode_envelope(bytes, identity(&v)).unwrap(), &keys)
+    };
+    assert!(fits(&timeout_with(&v, None, None)));
+    assert!(fits(&timeout_with(&v, Some(n), Some((n, Some(n))))));
+    assert!(!fits(&timeout_with(&v, Some(n - 1), None)));
+    assert!(!fits(&timeout_with(&v, Some(n), Some((n + 1, Some(n))))));
+    assert!(!fits(&timeout_with(&v, Some(n), Some((n, Some(n - 1))))));
+    assert_eq!(signer_bitmap_width(&[]), 0);
+    assert_eq!(signer_bitmap_width(&full_bitmap(7)), 7);
+    let new_view = new_view_with_tc_width(&v, 3);
+    assert!(fits(&new_view), "another kind is not judged");
+}
