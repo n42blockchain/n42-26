@@ -8925,6 +8925,135 @@ mod view_report_tests {
         }
     }
 
+    /// AM42 runs on Profile 1 only (n42-52, 2026-12-08). A Profile-1
+    /// participant sends its Timeout over `/rpc/consensus_msg/1` to a
+    /// connected node that is not a Profile-1 validator: a gov5 H2
+    /// participant built without `profile1_max_block_bytes`, a Profile-1
+    /// follower (observer), and a swarm that lists the protocol under a
+    /// service that is not a Profile-1 participant. None of them serves it
+    /// (`consensus_msg_serving` is off: no reply, nothing handed up). The
+    /// control, a Profile-1 participant with its keys set, hands the same
+    /// Timeout up.
+    #[tokio::test]
+    async fn consensus_msg_is_served_on_profile1_participants_only() {
+        let v13: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/am42/consensus_msg.json")).unwrap();
+        let hex_of = |v: &serde_json::Value| {
+            hex::decode(v.as_str().unwrap().trim_start_matches("0x")).unwrap()
+        };
+        let identity = H2V4ChainIdentity {
+            chain_id: v13["chainId"].as_u64().unwrap(),
+            genesis_hash: B256::from_slice(&hex_of(&v13["genesisHash"])),
+        };
+        let timeout = crate::h2_v4::decode_envelope(
+            &hex_of(&v13["messages"]["timeout"]["envelope"]),
+            identity,
+        )
+        .unwrap();
+        let sender_key: [u8; 48] = hex_of(&v13["sender"]["blsPublicKey"]).try_into().unwrap();
+        let keys: Vec<n42_primitives::BlsPublicKey> = (0..4u8)
+            .map(|i| {
+                if i == 1 {
+                    n42_primitives::BlsPublicKey::from_bytes(&sender_key).unwrap()
+                } else {
+                    n42_primitives::BlsSecretKey::key_gen(&[0x40 + i; 32])
+                        .unwrap()
+                        .public_key()
+                }
+            })
+            .collect();
+
+        // (service, handle, consensus lane): case 0 gov5 H2 participant
+        // without the Profile-1 bound, 1 Profile-1 follower, 2 the protocol
+        // listed but a non-Profile-1 service, 3 the Profile-1 control.
+        let build = |case: u8| {
+            let mut config = crate::transport::TransportConfig::for_network_size(4);
+            if case != 0 {
+                config.profile1_max_block_bytes = Some(64 << 20);
+            }
+            let keypair = libp2p::identity::Keypair::generate_ed25519();
+            let genesis = identity.genesis_hash;
+            let (service, handle, consensus_rx, _data) = match case {
+                1 => NetworkService::new_profile1_observer(
+                    crate::transport::build_interop_observer_swarm(keypair, config, genesis)
+                        .unwrap(),
+                    identity.chain_id,
+                    genesis,
+                    64 << 20,
+                ),
+                3 => NetworkService::new_profile1_participant(
+                    crate::transport::build_interop_participant_swarm(keypair, config, 2, genesis)
+                        .unwrap(),
+                    HashMap::new(),
+                    false,
+                    identity.chain_id,
+                    genesis,
+                    64 << 20,
+                ),
+                _ => NetworkService::new_gov5_h2_participant(
+                    crate::transport::build_interop_participant_swarm(keypair, config, 2, genesis)
+                        .unwrap(),
+                    HashMap::new(),
+                    false,
+                    identity.chain_id,
+                    genesis,
+                ),
+            }
+            .unwrap();
+            (service, handle, consensus_rx)
+        };
+
+        for case in 0..4u8 {
+            let (mut server, server_handle, mut server_rx) = build(case);
+            assert_eq!(server.consensus_msg_serving, case == 3, "case {case}");
+            // Keys and base as a validator's node layer would set them: only
+            // the serving gate differs.
+            server_handle.set_consensus_msg_base_eff(Duration::from_secs(12));
+            server_handle.set_consensus_msg_keys(keys.clone());
+            let server_peer = *server.swarm.local_peer_id();
+            server
+                .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+                .unwrap();
+            let addr = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let SwarmEvent::NewListenAddr { address, .. } =
+                        server.swarm.select_next_some().await
+                    {
+                        break address.with(libp2p::multiaddr::Protocol::P2p(server_peer));
+                    }
+                }
+            })
+            .await
+            .expect("listener ready");
+            let (client, client_handle, _c_rx, _c_data, _) = chain94_participant(identity, 1);
+            let tasks = [tokio::spawn(server.run()), tokio::spawn(client.run())];
+            client_handle.dial(addr).unwrap();
+
+            // The client sends every 500 ms for 6 s (or until handed up).
+            let handed_up = tokio::time::timeout(Duration::from_secs(6), async {
+                let mut resend = tokio::time::interval(Duration::from_millis(500));
+                loop {
+                    tokio::select! {
+                        _ = resend.tick() => {
+                            client_handle.send_consensus_msg(timeout.clone()).unwrap();
+                        }
+                        event = server_rx.recv() => {
+                            if let Some(NetworkEvent::ConsensusMsgTimeout { .. }) = event {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            assert_eq!(handed_up, case == 3, "case {case}: handed up");
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn view_report_request_and_reply_over_libp2p_with_rate_limit() {
         let genesis = B256::repeat_byte(0x42);

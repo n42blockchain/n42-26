@@ -18,13 +18,27 @@ fn gate() -> Profile1ImportGate {
 
 /// Member 0 of a four-member Profile-1 set, on H2-v4.
 fn orchestrator() -> (ConsensusService, MockConsensusNetwork) {
+    orchestrator_as(true, false)
+}
+
+/// Member 0 of a four-member set on H2-v4: Profile 1 or not, follower or
+/// not.
+fn orchestrator_as(profile1: bool, follower: bool) -> (ConsensusService, MockConsensusNetwork) {
     let (mut engine, output_rx) = make_test_engine_with_validator_count(4, 0);
-    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    if profile1 {
+        engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    }
     let network = MockConsensusNetwork::default();
     let (_net_event_tx, net_event_rx) = mpsc::channel(64);
-    let orch = ConsensusService::new(engine, Arc::new(network.clone()), net_event_rx, output_rx)
-        .with_h2_v4_participant(test_h2_identity())
-        .with_profile1_gate(gate());
+    let mut orch =
+        ConsensusService::new(engine, Arc::new(network.clone()), net_event_rx, output_rx)
+            .with_h2_v4_participant(test_h2_identity());
+    if profile1 {
+        orch = orch.with_profile1_gate(gate());
+    }
+    if follower {
+        orch = orch.with_follower();
+    }
     (orch, network)
 }
 
@@ -251,4 +265,56 @@ async fn copies_in_one_batch_reach_the_engine_once() {
     assert_eq!(orch.engine.timeouts_held(view), 1);
     assert_eq!(orch.consensus_msg.rpc_delivered, 1);
     assert_eq!(orch.consensus_msg.gossip_not_redelivered, 2);
+}
+
+/// AM42 runs on Profile 1 only (n42-52, 2026-12-08): off Profile 1, and on
+/// a Profile-1 follower, this node's own Timeout goes out on gossip only,
+/// the receiver is given no settings, and the delivered set stays empty
+/// (Timeouts from either path go to the engine as before).
+#[tokio::test]
+async fn off_profile1_and_on_followers_the_transport_is_off() {
+    for (profile1, follower) in [(false, false), (true, true)] {
+        let case = format!("profile1 {profile1}, follower {follower}");
+        let (mut orch, network) = orchestrator_as(profile1, follower);
+        assert!(!orch.consensus_msg_enabled(), "{case}");
+        let view = orch.engine.current_view();
+
+        // This node's own Timeout: through the engine output path, and
+        // directly into the sender hook.
+        let _ = orch.engine.on_timeout();
+        let outputs: Vec<_> = std::iter::from_fn(|| orch.output_rx.try_recv().ok()).collect();
+        for output in outputs {
+            orch.handle_engine_output(output).await;
+        }
+        let identity = test_h2_identity();
+        let own = ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: 0,
+            signature: test_key(0).sign_h2_v4(&h2_v4_timeout_signing_message(identity, view)),
+        });
+        orch.consensus_msg_send_own_timeout(&own);
+        assert!(
+            network.consensus_msgs.lock().unwrap().is_empty(),
+            "{case}: nothing sent over rpc"
+        );
+
+        // No receiver settings pushed.
+        orch.consensus_msg_sync();
+        assert_eq!(
+            *network.consensus_msg_base_eff.lock().unwrap(),
+            None,
+            "{case}"
+        );
+        assert_eq!(*network.consensus_msg_keys.lock().unwrap(), 0, "{case}");
+
+        // Gossip and rpc Timeouts leave the delivered set untouched.
+        let envelope = timeout_envelope(&orch, 2);
+        orch.handle_consensus_event_batch(vec![gossip_event(&envelope), rpc_event(&envelope, 2)])
+            .await;
+        assert!(orch.consensus_msg.delivered.is_empty(), "{case}");
+        assert_eq!(orch.consensus_msg.rpc_delivered, 0, "{case}");
+        assert_eq!(orch.consensus_msg.rpc_not_redelivered, 0, "{case}");
+        assert_eq!(orch.consensus_msg.gossip_not_redelivered, 0, "{case}");
+    }
 }

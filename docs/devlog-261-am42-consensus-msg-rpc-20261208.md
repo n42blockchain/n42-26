@@ -200,3 +200,37 @@ forgery bug). The coordinator's list, done in one commit:
 - **Low 2.** `the_engine_skips_the_second_check_only_for_the_senders_key`
   now shows that case too: a bad signature, with a proof built from that
   same Timeout and the sender's key, is collected.
+
+## Approval and rulings (n42-52, 2026-12-08)
+
+#149 was approved at ad4edba7 on condition that the transport runs on
+Profile 1 only. The code already gated both sides: the orchestrator's
+`consensus_msg_enabled()` needs Profile 1, an H2-v4 identity and a
+non-follower, and the network's `consensus_msg_serving` needs a Profile-1
+H2-v4 participant. Tests now assert each gate:
+
+- `off_profile1_and_on_followers_the_transport_is_off`: off Profile 1, and
+  on a Profile-1 follower, the node sends no rpc request for its own
+  Timeout, pushes no receiver settings, and does not touch the delivered
+  set.
+- `consensus_msg_is_served_on_profile1_participants_only`: a running
+  Profile-1 participant sends its Timeout every 500 ms for 6 s to three
+  connected nodes in turn: a gov5 H2 participant without
+  `profile1_max_block_bytes`, a Profile-1 follower, and a swarm that lists
+  the protocol under a service that is not a Profile-1 participant. Each
+  has `consensus_msg_serving` off and hands nothing up, even with keys and
+  base set. A Profile-1 participant control hands the Timeout up. A
+  first version drove the client swarm by hand to see the failure kind
+  (`UnsupportedProtocols` versus no reply), but those servers closed the
+  hand-driven connection before negotiation (QUIC application close), so
+  the test observes the served or not-served outcome instead.
+
+Rulings:
+
+- (a) A sender MAY send any of its own Timeouts over rpc, the first send
+  included. This is sender-local policy.
+- (b) Checking against the current epoch's key set is acceptable while the
+  Profile-1 set is static (AM5). It is an open issue, next to rs F3, and must
+  be fixed before any epoch change exists.
+- (c) Gossip topic validation does field checks only. The engine rejects a
+  bad signature, and rpc answers 1.
