@@ -1,6 +1,7 @@
 mod ahead;
 pub(crate) mod bad_block_cache;
 mod consensus_loop;
+mod consensus_msg;
 mod execution_bridge;
 mod journal_replay;
 mod publish_gate;
@@ -1486,6 +1487,8 @@ pub struct ConsensusService {
     view_report: Option<view_report::ViewReportNode>,
     /// TC gap `/rpc/view_cert/1` (Profile-1 validators): `None` disables it.
     view_cert: Option<view_cert::ViewCertNode>,
+    /// AM42 transport: the delivered set and the receiver's live settings.
+    consensus_msg: consensus_msg::ConsensusMsgNode,
     /// The domain of each held QC (`(view, block, aggregate)` -> `Some(true)`
     /// Commit, `Some(false)` Vote, `None` neither), checked once; read by
     /// the view-report and view-cert servers.
@@ -4086,6 +4089,7 @@ impl ConsensusService {
             connected_peers: HashSet::new(),
             view_report: None,
             view_cert: None,
+            consensus_msg: consensus_msg::ConsensusMsgNode::default(),
             held_qc_domains: Vec::new(),
             leader_build_waiting_view: None,
             leader_build_not_before: None,
@@ -4394,6 +4398,7 @@ impl ConsensusService {
             connected_peers: HashSet::new(),
             view_report: None,
             view_cert: None,
+            consensus_msg: consensus_msg::ConsensusMsgNode::default(),
             held_qc_domains: Vec::new(),
             leader_build_waiting_view: None,
             leader_build_not_before: None,
@@ -5537,6 +5542,8 @@ impl ConsensusService {
 
             // TC gap R3(b): the next ask after this node's own Timeout.
             self.view_cert_sync_view();
+            // AM42 transport: the receiver's window follows the live base.
+            self.consensus_msg_sync();
             let view_cert_deadline = self.view_cert_deadline();
             let view_cert_timer = async {
                 match view_cert_deadline {
@@ -6518,9 +6525,21 @@ impl ConsensusService {
     ) {
         match event {
             NetworkEvent::ConsensusMessage { source, message } => {
-                let _ = self
+                // AM42: checked against the delivered set when this event is
+                // handled (not when the batch is prefiltered), so an earlier
+                // copy in the same batch, from either gossip topic or rpc,
+                // holds this one back; a Timeout the engine keeps fills it.
+                let timeout_key = self.consensus_msg_timeout_key(&message);
+                if self.consensus_msg_gossip_redelivery(timeout_key) {
+                    return;
+                }
+                let result = self
                     .process_consensus_message(source, message, preauthenticated)
                     .await;
+                self.consensus_msg_note_kept(timeout_key, &result);
+            }
+            event @ NetworkEvent::ConsensusMsgTimeout { .. } => {
+                self.handle_consensus_msg_timeout(event).await;
             }
             NetworkEvent::PeerConnected(peer_id) => {
                 info!(target: "n42::cl::orchestrator", %peer_id, "consensus peer connected");
@@ -6899,6 +6918,10 @@ mod tests {
         view_cert_penalties: Arc<Mutex<Vec<(n42_network::PeerId, &'static str)>>>,
         /// TC gap: the committee size last given for the global limit.
         view_cert_committee: Arc<Mutex<usize>>,
+        /// AM42 transport: envelopes sent, the base and key count last set.
+        consensus_msgs: Arc<Mutex<Vec<n42_network::h2_v4::H2V4Envelope>>>,
+        consensus_msg_base_eff: Arc<Mutex<Option<Duration>>>,
+        consensus_msg_keys: Arc<Mutex<usize>>,
     }
 
     impl MockConsensusNetwork {
@@ -7507,6 +7530,22 @@ mod tests {
 
         fn set_view_cert_committee_size(&self, n: usize) {
             *self.view_cert_committee.lock().expect("mock committee lock") = n;
+        }
+
+        fn set_consensus_msg_base_eff(&self, base_eff: Duration) {
+            *self.consensus_msg_base_eff.lock().unwrap() = Some(base_eff);
+        }
+
+        fn set_consensus_msg_keys(&self, keys: Vec<n42_primitives::BlsPublicKey>) {
+            *self.consensus_msg_keys.lock().unwrap() = keys.len();
+        }
+
+        fn send_consensus_msg(
+            &self,
+            envelope: n42_network::h2_v4::H2V4Envelope,
+        ) -> Result<(), n42_network::NetworkError> {
+            self.consensus_msgs.lock().unwrap().push(envelope);
+            Ok(())
         }
 
         fn all_validator_peers(&self) -> Vec<(u32, n42_network::PeerId)> {
@@ -14738,6 +14777,9 @@ mod tests {
 
     /// AM42: catch-up exit, start entry, leader behind.
     mod am42_rejoin;
+
+    /// AM42 transport: the delivered set, live settings and the sender.
+    mod am42_consensus_msg;
 
     /// AM43 interim: operator floor or abstain.
     mod am43_vote_floor;

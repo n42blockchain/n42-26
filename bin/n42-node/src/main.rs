@@ -4185,6 +4185,8 @@ fn main() {
                     genesis_hash,
                     std::env::var("N42_INTEROP_GENESIS_HASH").ok().as_deref(),
                 )?;
+                // AM42: the receiver's backstop follows the swarm's own limit.
+                let max_established_total = transport_config.max_established_total;
                 let swarm = if follower_mode {
                     // No validator index in Identify: the follower is not in the set.
                     build_interop_observer_swarm(keypair, transport_config, interop_genesis_hash)
@@ -4231,6 +4233,7 @@ fn main() {
                         )
                     }
                         .map_err(|e| eyre::eyre!("failed to create consensus network service: {e}"))?;
+                net_service.set_consensus_msg_peer_limit(max_established_total);
                 #[cfg(feature = "test-hooks")]
                 if let Some(hook) = gossip_oversize {
                     net_service.arm_gossip_oversize(hook.at);

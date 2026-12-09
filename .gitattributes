@@ -4,4 +4,5 @@
 # tests report drift that does not exist. gov5 pins the same attribute for the
 # same reason; keep the two in step.
 crates/n42-network/testdata/*.json -text
+crates/n42-network/testdata/am42/*.json -text
 crates/n42-consensus-service/testdata/*.json -text
