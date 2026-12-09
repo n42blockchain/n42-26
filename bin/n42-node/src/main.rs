@@ -3281,12 +3281,36 @@ fn main() {
         let stored_genesis_check = profile1
             .clone()
             .map(|config| (builder.config().chain.genesis.clone(), config));
+        // A datadir started from a snapshot (CP1 bundle or native snapshot)
+        // before the inits recorded the history boundary gets it here,
+        // before the engine and RPC start, so state reads at a block number
+        // above the snapshot never serve an unchanged key as never written
+        // (n42_node::cp1_history). A no-op on a datadir synced from genesis.
+        let cp1_history_pivot = cp1_start.map(|(pivot, _)| pivot);
+        let native_chain = !profile1_node;
         let handle = builder
             .node(n42_node)
             .on_component_initialized(move |node| {
                 if let Some((genesis, config)) = &stored_genesis_check {
                     check_profile1_stored_genesis(&node.provider, genesis, config)?;
                     info!(target: "n42::profile1", "stored header 0 carries the AM39 configDigest");
+                }
+                {
+                    use reth_provider::{DBProvider, DatabaseProviderFactory};
+                    let provider_rw = node.provider.database_provider_rw()?;
+                    if let Some(start) = n42_node::cp1_history::backfill_history_boundary(
+                        &provider_rw,
+                        cp1_history_pivot,
+                        native_chain,
+                    )? {
+                        provider_rw.commit()?;
+                        info!(
+                            target: "n42::node",
+                            start,
+                            cp1 = cp1_history_pivot.is_some(),
+                            "snapshot datadir: state history recorded as starting at the snapshot"
+                        );
+                    }
                 }
                 Ok(())
             })
