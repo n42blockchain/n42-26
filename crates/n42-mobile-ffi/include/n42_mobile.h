@@ -111,6 +111,22 @@ int n42_generate_secret_key(uint8_t* out_buf);
  * in the damaged file). This state survives a restart for as long as the
  * *.corrupt-* file is there and no floor has been set.
  *
+ * Do not delete a *.corrupt-* file before a floor is set: without it and
+ * without a record the state is "record missing" again and the first
+ * verified block sets the floor. Deleting it is an explicit decision to fall
+ * back to that rule.
+ *
+ * Read salvaged_min_floor (n42_signed_record_info) before calling
+ * n42_set_signed_floor. It is read from the damaged file without a checksum;
+ * a damaged height can be far too large, and the floor is never set below
+ * it. If the value is implausible, do NOT call n42_set_signed_floor: the
+ * call would still return N42_OK, the floor could not be set again, and the
+ * key would sign nothing more. The remedy comes before the call: a new key,
+ * or removing the corrupt copies as the deliberate act above. Removing them
+ * takes effect at the next open, and every *.corrupt-* copy counts (the
+ * salvaged height is the highest over all of them). After the call the
+ * record exists with that floor and removing the copies changes nothing.
+ *
  * Newer format. A record with an unknown format version fails the open
  * (N42_ERR_RECORD_VERSION) and is left untouched.
  *
@@ -161,6 +177,10 @@ VerifierContext* n42_verifier_init_with_key_ex(uint64_t chain_id,
  * that height, pass the current chain tip or higher. (Until the phone
  * verifies finality itself, phone steps 3 and 4, the library cannot check
  * this value.)
+ *
+ * After a corrupt record the floor becomes max(floor, salvaged_min_floor);
+ * read salvaged_min_floor first (see "Corrupt record" above): if it is
+ * implausibly high, this call disables the key for good.
  *
  * @return  N42_OK, or N42_ERR_INVALID_INPUT (-1) if ctx is NULL,
  *          N42_ERR_RECORD_STATE (-6) if the floor is already set (or the

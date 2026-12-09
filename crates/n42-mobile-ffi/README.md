@@ -91,6 +91,24 @@ leading well-formed entries; a damaged height can only raise the floor). The req
 restart: while a `*.corrupt-*` file exists and there is no record, the open reports `load: "corrupt"`.
 The `*.corrupt-*` files are not removed by the library.
 
+**Do not delete a `*.corrupt-*` file before a floor is set.** That file is what keeps the requirement
+across restarts. Removing it while there is no record turns the state back into "record missing"
+(`load: "missing"`), where the first verified block sets the floor, at a height that comes from the hub
+and may be below heights this key already signed. Deleting it is therefore an explicit decision to fall
+back to the missing-record rule, not a clean-up step. Once `n42_set_signed_floor` has returned 0 the
+record exists and the copy is only kept for inspection.
+
+**Read `salvaged_min_floor` before setting the floor.** The salvaged height is read from the damaged
+file without a checksum, so a flipped bit can make it far too large. The floor is never set below it:
+with an implausible `salvaged_min_floor` (for example near 2^63), `n42_set_signed_floor` returns 0, the
+floor becomes that value, it cannot be set again (-6), and the key never signs another height. The app
+reads `n42_signed_record_info` first and compares `salvaged_min_floor` with the chain tip. If it is
+implausible, it does not call `n42_set_signed_floor`; the remedy is a new key (a new registration), or
+removing the corrupt copies as the deliberate act described above. Removing them takes effect at the next
+open, and every `*.corrupt-*` copy counts (the salvaged height is the highest over all of them). After the
+call the record exists with that floor, and removing the copies no longer helps. A damaged height can raise the floor, up to disabling the key, and never lower it;
+that direction is intended.
+
 **Newer format.** An intact record with an unknown format version (for example after an app downgrade)
 fails the init with `N42_ERR_RECORD_VERSION` (-10) and is left untouched.
 

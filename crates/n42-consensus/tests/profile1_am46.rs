@@ -1,17 +1,17 @@
 //! n42-rs's AM46 vector with the AM46a values (Profile 1 slot-anchored view
 //! timer; `testdata/profile1/rs/AM46/vectors.json`, a byte-exact copy of
-//! n42-rs 2b1301613 `crates/n42/h2-consensus/testdata/profile1/AM46/`)
+//! n42-rs 8e6616f2e `crates/n42/h2-consensus/testdata/profile1/AM46/`)
 //! against this node's anchor, margin, derivation and pacemaker. This build
 //! runs AM46a: `deadline = max(entry + timeout(c), anchor + m(c))`. The
-//! vector keeps AM46's `deadlineMs` beside AM46a's fields; both are checked
-//! (AM46's as `anchor + timeout(c)`, the value this build no longer arms).
+//! vector carries AM46a's values only: AM46's own deadlines (`anchor +
+//! timeout(c)`, `anchor + base_eff` on restart) left it once all three
+//! clients had merged AM46a.
 //!
 //! - `anchorRows` (17): `δ`, the anchor, `am46aMarginMs`, `am46aDeadlineMs`
 //!   and `am46aTerm`.
 //! - `derivation` (7): `profile1_effective_timeouts` gives the AM46 pair.
-//! - `restart` (4): AM46's `anchor + base_eff`; the AM46a restart arm is in
-//!   `am46a.restart`.
-//! - `unanchoredArms` (6): `now + base_eff`, never an anchored deadline.
+//! - `unanchoredArms` (6): `now + base_eff`, never the anchored deadline
+//!   (`anchoredWouldBeMs`, AM46a's at the same instant and `c`).
 //! - `am46a.rows` (75) and `am46a.restart` (15): AM46a's deadline, margin
 //!   and the winning side of the `max`, on five shapes.
 //!
@@ -27,10 +27,9 @@ use n42_consensus::protocol::Pacemaker;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// SHA-256 of `vectors.json` as n42-rs published it (2b1301613: AM46a's
-/// fields on the 17 anchor rows and the section `am46a`; AM46's values are
-/// unchanged from 7326895c9).
-const AM46_SHA256: &str = "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad";
+/// SHA-256 of `vectors.json` as n42-rs published it (8e6616f2e: the values
+/// of 2b1301613 with AM46's own deadlines removed).
+const AM46_SHA256: &str = "fd01b8b19d32e3330998273a36e96b36b25285fbc71899c49641c5da58fe1958";
 
 fn vector() -> Value {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/rs/AM46");
@@ -114,8 +113,6 @@ fn am46_anchor_rows() {
         let deadline = profile1_view_timer_deadline_ms(entry, anchor, timeout, interval, base);
         let mut pass = anchor == number(&row["anchorMs"])
             && timeout == number(&row["timeoutMs"])
-            // AM46's column: the whole timeout after the anchor.
-            && anchor + timeout == number(&row["deadlineMs"])
             && margin == number(&row["am46aMarginMs"])
             && deadline == number(&row["am46aDeadlineMs"])
             && term(entry, anchor, timeout, margin) == row["am46aTerm"].as_str().expect("term");
@@ -170,36 +167,6 @@ fn am46_derivation_rows() {
 }
 
 #[test]
-fn am46_restart_rows() {
-    let v = vector();
-    let (g, n, base, max) = constants(&v);
-    let pm = pacemaker(n, base, max);
-    let rows = v["restart"].as_array().expect("restart");
-    assert_eq!(rows.len(), 4);
-    let mut failed = Vec::new();
-    for row in rows {
-        let c = number(&row["c"]);
-        let label = format!("restart c = {c}");
-        let restart = number(&row["restartMs"]);
-        let anchor =
-            profile1_view_timer_anchor_ms(g, number(&row["blockIntervalMs"]), parent(row), restart);
-        // AM46's column: restart arms anchor + base_eff, not timeout(c).
-        // (AM46a's restart arm: `am46a_restart_rows`.)
-        let deadline = anchor + ms(pm.timeout_duration(0));
-        let pass = anchor == number(&row["anchorMs"]) && deadline == number(&row["deadlineMs"]);
-        println!(
-            "{} {label}: anchor {anchor}, deadline {deadline}, vector {}",
-            if pass { "PASS" } else { "FAIL" },
-            row["deadlineMs"]
-        );
-        if !pass {
-            failed.push(label);
-        }
-    }
-    assert!(failed.is_empty(), "failed: {failed:?}");
-}
-
-#[test]
 fn am46_unanchored_arm_rows() {
     let v = vector();
     let (g, n, base, max) = constants(&v);
@@ -211,11 +178,18 @@ fn am46_unanchored_arm_rows() {
         let label = format!("unanchored {}", row["arm"].as_str().expect("arm"));
         let now = number(&row["nowMs"]);
         let deadline = now + ms(pm.timeout_duration(0));
-        // A row with `c` (a view entry) would have armed anchor + timeout(c).
+        // An anchored entry at the same instant would have armed AM46a's
+        // deadline; a row with `c` is a view entry at that back-off count.
         let c = row["c"].as_u64().unwrap_or(0) as u32;
-        let anchored =
-            profile1_view_timer_anchor_ms(g, number(&row["blockIntervalMs"]), parent(row), now)
-                + ms(pm.timeout_duration(c));
+        let interval = number(&row["blockIntervalMs"]);
+        let anchor = profile1_view_timer_anchor_ms(g, interval, parent(row), now);
+        let anchored = profile1_view_timer_deadline_ms(
+            now,
+            anchor,
+            ms(pm.timeout_duration(c)),
+            interval,
+            base,
+        );
         let pass =
             deadline == number(&row["deadlineMs"]) && anchored == number(&row["anchoredWouldBeMs"]);
         println!(
@@ -267,7 +241,6 @@ fn am46a_rows() {
             && margin == number(&row["marginMs"])
             && deadline == number(&row["deadlineMs"])
             && term(entry, anchor, timeout, margin) == row["term"].as_str().expect("term")
-            && anchor + timeout == number(&row["am46DeadlineMs"])
             && entry + timeout <= deadline
             && deadline <= anchor + timeout;
         println!(
@@ -305,7 +278,7 @@ fn am46a_restart_rows() {
             && anchor == number(&row["anchorMs"])
             && margin == number(&row["marginMs"])
             && deadline == number(&row["deadlineMs"])
-            && anchor + timeout == number(&row["am46DeadlineMs"]);
+            && deadline <= anchor + timeout;
         println!(
             "{} {label}: deadline {deadline}, vector {}",
             if pass { "PASS" } else { "FAIL" },

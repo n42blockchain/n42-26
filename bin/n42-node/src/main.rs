@@ -5687,6 +5687,76 @@ mod profile1_snapshot_set_tests {
         assert!(error.contains("scheduled_epoch_transition"), "{error}");
         check(false, Some(&staged)).expect("another line restores it");
     }
+
+    /// #159 review N4: the genesis set built as `main` builds it
+    /// (`Profile1Config::consensus_config()`, then `ValidatorSet::try_new`
+    /// on its `initial_validators` and `fault_tolerance`) passes the check
+    /// against a snapshot of that chain. The snapshot's set is read from
+    /// the genesis JSON here, not from the config, so the order, the keys
+    /// and f that `main` derives are what is compared.
+    #[test]
+    fn the_genesis_set_main_builds_passes_the_snapshot_check() {
+        let raw: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../crates/n42-chainspec/testdata/profile1/V1/genesis_8s.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let config = n42_chainspec::profile1::Profile1Config::from_raw_genesis(&raw).unwrap();
+        let consensus_config = config.consensus_config();
+        let set = ValidatorSet::try_new(
+            &consensus_config.initial_validators,
+            consensus_config.fault_tolerance,
+        )
+        .unwrap();
+
+        let from_json: Vec<ValidatorInfo> = raw["config"]["hotstuff"]["validators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|validator| {
+                let key: [u8; 48] = hex::decode(
+                    validator["blsKey"]
+                        .as_str()
+                        .unwrap()
+                        .trim_start_matches("0x"),
+                )
+                .unwrap()
+                .try_into()
+                .unwrap();
+                ValidatorInfo {
+                    address: validator["address"].as_str().unwrap().parse().unwrap(),
+                    bls_public_key: n42_primitives::BlsPublicKey::from_bytes(&key).unwrap(),
+                    p2p_peer_id: None,
+                }
+            })
+            .collect();
+        assert_eq!(from_json.len(), 4);
+        let path = std::path::Path::new("consensus_state.json");
+        let check = |snapshot: &ConsensusSnapshot| {
+            let (snapshot, _dir) = loaded(snapshot);
+            refuse_profile1_foreign_snapshot_set(true, &set, Some(&snapshot), path)
+        };
+
+        check(&snapshot(Some((13, from_json.clone(), 1)))).expect("the chain's own snapshot");
+
+        // The same members in another order, another f, and another key at
+        // one index are not this chain's set.
+        let mut swapped = from_json.clone();
+        swapped.swap(0, 3);
+        let error = check(&snapshot(Some((13, swapped, 1)))).unwrap_err();
+        assert!(error.to_string().contains("AM5"), "{error}");
+        let error = check(&snapshot(Some((13, from_json.clone(), 0)))).unwrap_err();
+        assert!(error.to_string().contains("AM5"), "{error}");
+        let mut foreign = from_json;
+        foreign[1].bls_public_key = BlsSecretKey::key_gen(&[9; 32]).unwrap().public_key();
+        let error = check(&snapshot(Some((13, foreign, 1))))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("index 1"), "{error}");
+    }
 }
 
 #[cfg(test)]
