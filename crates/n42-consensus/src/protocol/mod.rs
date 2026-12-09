@@ -12,6 +12,9 @@ mod qc_adopt;
 mod qc_jump_epochs_tests;
 pub mod quorum;
 mod rejoin;
+mod restart_view;
+#[cfg(test)]
+mod am48_restart_tests;
 mod round;
 pub mod state_machine;
 mod timeout;
@@ -25,6 +28,7 @@ pub use propose_gate::ProposeRefusal;
 pub use qc_adopt::QcAdoption;
 pub use quorum::{TimeoutCollector, VoteCollector};
 pub use rejoin::RejoinEntry;
+pub use restart_view::{RestartView, RestartViewSource};
 pub use view_entry::{EntryCertificate, JoinCertificate, ViewEntryStart};
 pub use view_timer_anchor::{AnchorPoint, ViewTimerAnchor};
 pub use round::{Phase, RoundState};

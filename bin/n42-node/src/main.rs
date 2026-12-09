@@ -502,16 +502,6 @@ fn authenticated_native_producer_head(
     ))
 }
 
-fn restart_entry_view(
-    snapshot_view: u64,
-    _last_voted_view: u64,
-    _last_commit_voted_view: u64,
-) -> u64 {
-    // Vote-log views are signature watermarks, not certificates proving a
-    // view transition. Only the snapshot carries the recovered QC/TC state.
-    snapshot_view
-}
-
 fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
     std::env::var(name).ok().and_then(|s| s.parse().ok())
 }
@@ -4702,22 +4692,15 @@ fn main() {
                     let lcvv = snapshot
                         .last_commit_voted_view
                         .max(last_commit_voted_view_from_disk);
-                    // The fsync'd vote log is the crash-safety authority and
-                    // can be newer than the replace-in-place JSON snapshot.
-                    // Keep those values only as signature floors. Entering a
-                    // newer view requires the QC/TC that proves the transition;
-                    // a vote-log watermark alone cannot authorize a restarted
-                    // leader to propose there.
-                    let recovered_view = restart_entry_view(snapshot.current_view, lvv, lcvv);
-                    if lvv > recovered_view || lcvv > recovered_view {
-                        warn!(
-                            target: "n42::cli",
-                            snapshot_view = snapshot.current_view,
-                            last_voted_view = lvv,
-                            last_commit_voted_view = lcvv,
-                            "durable vote log is ahead of the snapshot; retaining vote floors while waiting for a QC/TC view transition"
-                        );
-                    }
+                    // The engine is restored in the snapshot view. AM48 1.5b
+                    // (`restore_restart_view`, applied once the signing profile
+                    // is set, before the orchestrator runs) then enters the
+                    // max of that view, the vote-log watermarks (including the
+                    // E7a timeout view), the journalled entry and a
+                    // re-verified lock above the view. A restarted leader
+                    // still proposes only above its Round-1 watermark and
+                    // outside a timed-out view (`may_propose`).
+                    let recovered_view = snapshot.current_view;
                     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
                         my_index,
                         secret_key,
@@ -5430,6 +5413,14 @@ fn main() {
                     orchestrator = orchestrator.with_halt(Arc::new(halt));
                 }
 
+                // AM48 1.5b: the restart view, after every builder above (the
+                // re-verification of a lock above the view needs the signing
+                // profile). A lock or committed QC above the view that does
+                // not verify refuses the start (corruption tripwire).
+                let restart = orchestrator.restore_restart_view().map_err(|e| {
+                    eyre::eyre!("refusing to start: AM48 1.5b restart view: {e}")
+                })?;
+                info!(target: "n42::cli", persisted_view = restart.persisted, restart_view = restart.view, source = ?restart.source, "AM48 1.5b restart view");
                 let orchestrator = orchestrator;
 
                 task_executor.spawn_critical_task(
@@ -5897,11 +5888,6 @@ mod observer_identity_tests {
             !error.contains("001122aabb"),
             "the error must not echo the key: {error}"
         );
-    }
-
-    #[test]
-    fn vote_log_watermarks_do_not_manufacture_a_restart_view_transition() {
-        assert_eq!(restart_entry_view(1000, 1001, 1002), 1000);
     }
 
     #[test]

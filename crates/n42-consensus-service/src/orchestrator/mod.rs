@@ -4501,6 +4501,19 @@ impl ConsensusService {
         self.view_cert_on_start_view();
     }
 
+    /// AM48 1.5b: moves the restored engine to its restart view, the max of
+    /// the persisted view, the vote-log watermarks, the journalled entry and
+    /// a re-verified lock or committed QC above the view (see
+    /// [`n42_consensus::ConsensusEngine::restore_restart_view`]). The node
+    /// calls it once, after every builder (the signing profile is set, which
+    /// the re-verification uses) and before [`Self::run`]. `Err` refuses the
+    /// start.
+    pub fn restore_restart_view(
+        &mut self,
+    ) -> Result<n42_consensus::RestartView, n42_consensus::N42ConsensusError> {
+        self.engine.restore_restart_view()
+    }
+
     /// Cross-client rule: the CP1 anchor Commit QC of a start without a
     /// consensus snapshot. [`Self::run`] hands it to the engine, which
     /// verifies it and jumps to `qc.view + 1` before anything else runs.
