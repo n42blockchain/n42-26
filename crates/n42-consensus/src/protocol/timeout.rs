@@ -122,8 +122,8 @@ impl ConsensusEngine {
                         "f+1 join without a join certificate");
                 }
             }
-            // The entry arms `anchor + timeout(c)`; when this member then
-            // joins below, `on_timeout` replaces that arm with `now +
+            // The entry arms the anchored deadline (AM46a); when this member
+            // then joins below, `on_timeout` replaces that arm with `now +
             // base_eff`, unanchored, before it journals and signs
             // Timeout(recovery_view) (n42-52 ruling, gap 2 on AM46). If the
             // journal write fails, nothing is signed and that base arm

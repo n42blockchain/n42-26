@@ -66,8 +66,9 @@ impl ConsensusEngine {
     /// view timer is item 1 (a)'s `now + base_eff`, not anchored (AM46 item
     /// 2: the entry announces the view at once, so the timer only paces
     /// re-sends), whatever the restored count `c`; the restart's own
-    /// anchored arm (`anchor + base_eff`) is the one the constructor and
-    /// [`Self::restore_timeout_count`] set before the entry. The other lines
+    /// anchored arm (AM46a: `max(now + base_eff, anchor + m(0))`) is the one
+    /// the constructor and [`Self::restore_timeout_count`] set before the
+    /// entry. The other lines
     /// arm timeout(c). `c` is kept and sizes the timers of later views; no
     /// safety rule reads it.
     pub fn enter_live_at_start(&mut self, leader_builds: bool) -> ConsensusResult<RejoinEntry> {

@@ -2233,16 +2233,17 @@ impl ConsensusEngine {
     }
 
     /// Arms the first timer of the view a restart resumes in. Profile 1
-    /// (AM46 item 2): `anchor + base_eff` with `entry` = now, whatever the
-    /// restored count `c`, in all three clients; `c` is kept and sizes the
-    /// timers of later views. Without an installed anchor, `now + base_eff`.
+    /// (AM46a item 1): `max(now + base_eff, anchor + m(0))` with `entry` =
+    /// now, whatever the restored count `c`, in all three clients; `c` is
+    /// kept and sizes the timers of later views. Without an installed
+    /// anchor, `now + base_eff`.
     /// Liveness only: no vote, lock, floor or TC rule reads the timer or
     /// `c`. The other lines keep `timeout(c)` from now.
     pub(super) fn arm_restart_timer(&mut self, view: ViewNumber) {
         if self.vote_rules.profile1 {
             self.sync_backoff_group();
-            let delay = self.view_timer_anchor_delay(view, "restart");
-            self.pacemaker.reset_for_restart_anchored(view, delay);
+            let anchor = self.view_timer_slot_anchor(view, "restart");
+            self.pacemaker.reset_for_restart_anchored(view, anchor);
         } else {
             self.arm_view_timer(view);
         }
@@ -2265,7 +2266,7 @@ impl ConsensusEngine {
     /// whatever view the node starts as leader. Off Profile 1 it pushes the
     /// view timer out by `warmup`. Profile 1 (ruling M1 on AM46): the start
     /// view keeps its anchored deadline, view 1 on a fresh genesis and a
-    /// restart's view alike (`anchor + base_eff`, not `+ warmup`).
+    /// restart's view alike (AM46a's restart arm, not `+ warmup`).
     pub fn extend_startup_warmup(&mut self, warmup: std::time::Duration) {
         if self.vote_rules.profile1 {
             return;
@@ -2273,9 +2274,9 @@ impl ConsensusEngine {
         self.pacemaker.extend_deadline(warmup);
     }
 
-    /// Arms the timer of a view entered by a QC or TC. Profile 1 (AM46 item
-    /// 2): `anchor + timeout(c)` for a view this member has not timed out
-    /// in. A view it already sent Timeout(v) in (a stale restart catching up
+    /// Arms the timer of a view entered by a QC or TC. Profile 1 (AM46a
+    /// item 1): `max(entry + timeout(c), anchor + m(c))` for a view this
+    /// member has not timed out in. A view it already sent Timeout(v) in (a stale restart catching up
     /// to its journal) arms `now + base_eff`, unanchored, as the Timeout
     /// repeat does (n42-52 ruling on AM46): the timer only paces re-sends
     /// there; `c` is unchanged. The other lines: `now + timeout(c)`.
@@ -2284,11 +2285,11 @@ impl ConsensusEngine {
             self.arm_view_timer(view);
         } else if self.round_state.last_timeout_view() < view {
             self.sync_backoff_group();
-            let delay = self.view_timer_anchor_delay(view, "view entry");
+            let anchor = self.view_timer_slot_anchor(view, "view entry");
             self.pacemaker.reset_for_view_anchored(
                 view,
                 self.round_state.consecutive_timeouts(),
-                delay,
+                anchor,
             );
         } else {
             self.sync_backoff_group();
@@ -2296,12 +2297,16 @@ impl ConsensusEngine {
         }
     }
 
-    /// AM46: `anchor − now` for an arm in `view` now, from the highQC (the
-    /// lock this engine holds, which a leader of the view builds on); zero
-    /// without an installed anchor.
-    fn view_timer_anchor_delay(&self, view: ViewNumber, arm: &'static str) -> std::time::Duration {
+    /// AM46: the slot anchor (`anchor − now` and `I`) for an arm in `view`
+    /// now, from the highQC (the lock this engine holds, which a leader of
+    /// the view builds on); none without an installed anchor.
+    fn view_timer_slot_anchor(
+        &self,
+        view: ViewNumber,
+        arm: &'static str,
+    ) -> super::pacemaker::SlotAnchor {
         let Some(anchor) = self.view_timer_anchor.as_ref() else {
-            return std::time::Duration::ZERO;
+            return super::pacemaker::SlotAnchor::NONE;
         };
         let high_qc = self.round_state.locked_qc();
         let point = anchor.anchor_now(&high_qc.block_hash);
@@ -2314,7 +2319,10 @@ impl ConsensusEngine {
             anchor_ms = point.anchor_ms,
             "AM46: view timer anchored"
         );
-        point.delay()
+        super::pacemaker::SlotAnchor {
+            delay: point.delay(),
+            block_interval_ms: anchor.block_interval_ms(),
+        }
     }
 
     /// AM46: installs the slot grid the view timer anchors on (Profile 1
@@ -8201,8 +8209,8 @@ mod tests {
     /// I = 8000), driven on a virtual clock: each view's block is proposed
     /// at its 8 s slot and commits `d` ms later (up to 3 s of jitter); the
     /// next view is entered at that commit, and the view times out if its
-    /// commit lands at or after its deadline: `entry + anchor delay + armed
-    /// timer`. With `anchored` the engine runs the AM46 anchor (the block of
+    /// commit lands at or after its deadline: `entry + max(armed timer,
+    /// anchor delay + margin)`. With `anchored` the engine runs the AM46a anchor (the block of
     /// view `v` is stamped at its slot start); without it every view timer
     /// counts from entry (AM45).
     ///
@@ -8254,9 +8262,7 @@ mod tests {
                 "view {view}: same tenure"
             );
             assert_eq!(engine.consecutive_timeouts(), 0);
-            let deadline = entered_at
-                + am33_ms(engine.pacemaker().armed_anchor_delay())
-                + am33_ms(engine.pacemaker().armed_timeout());
+            let deadline = entered_at + am33_ms(engine.pacemaker().armed_deadline_delay());
             // The proposal waits for the view's slot (A17), then commits.
             let slot_start = first_slot + interval * k as u64;
             let commit_at = slot_start + delay;
@@ -8273,9 +8279,9 @@ mod tests {
         (committed, None)
     }
 
-    /// AM46: the anchored timers (6000/30000 at I = 8000, counted from the
-    /// view's slot) commit all 8 views of a slot-paced tenure with no
-    /// timeout. Mutation checks: the same base counted from entry (no
+    /// AM46a: the anchored timers (6000/30000 at I = 8000, a margin of 4 s
+    /// after the view's slot) commit all 8 views of a slot-paced tenure with
+    /// no timeout. Mutation checks: the same base counted from entry (no
     /// anchor) times out the second view of the tenure, which waits about
     /// 8 s − d for its slot; AM45's lifted base (12000/60000) from entry
     /// covered it.
@@ -8302,8 +8308,9 @@ mod tests {
         assert_eq!((committed.len(), timed_out), (8, None), "AM45 from entry");
     }
 
-    /// n42-rs's AM46 vector (`testdata/profile1/rs/AM46/vectors.json`, a
-    /// byte-exact copy of n42-rs 7326895c9), checked by SHA-256.
+    /// n42-rs's AM46 vector with the AM46a values
+    /// (`testdata/profile1/rs/AM46/vectors.json`, a byte-exact copy of
+    /// n42-rs 2b1301613), checked by SHA-256.
     fn am46_vector() -> serde_json::Value {
         use sha2::Digest;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -8311,7 +8318,7 @@ mod tests {
         let raw = std::fs::read(path).expect("AM46 vector");
         assert_eq!(
             hex::encode(sha2::Sha256::digest(&raw)),
-            "dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3",
+            "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad",
             "AM46 is not n42-rs's byte-exact copy"
         );
         serde_json::from_slice(&raw).expect("json")
@@ -8371,15 +8378,62 @@ mod tests {
 
     /// The absolute deadline of the last arm made at `armed_at` (unix ms).
     fn am46_deadline(engine: &ConsensusEngine, armed_at: u64) -> u64 {
-        armed_at
-            + am33_ms(engine.pacemaker().armed_anchor_delay())
-            + am33_ms(engine.pacemaker().armed_timeout())
+        armed_at + am33_ms(engine.pacemaker().armed_deadline_delay())
+    }
+
+    /// [`am33_time_out_view`] after a commit: the other members' Timeouts
+    /// carry the highQC this engine holds (a genesis highQC is refused once
+    /// the lock has advanced).
+    fn am46a_time_out_view(
+        engine: &mut ConsensusEngine,
+        sks: &[n42_primitives::BlsSecretKey],
+        rx: &mut mpsc::Receiver<EngineOutput>,
+    ) {
+        let view = engine.current_view();
+        engine.on_timeout().expect("own timeout");
+        let me = engine.my_index;
+        for sender in (0..sks.len() as u32).filter(|s| *s != me) {
+            if engine.current_view() != view {
+                break;
+            }
+            let ConsensusEvent::Message(ConsensusMessage::Timeout(mut timeout)) =
+                am33_timeout_message(engine, view, sender, sks)
+            else {
+                unreachable!("a Timeout");
+            };
+            timeout.high_qc = engine.round_state.locked_qc().clone();
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(timeout)))
+                .expect("timeout");
+            while rx.try_recv().is_ok() {}
+        }
+        while rx.try_recv().is_ok() {}
+        assert_ne!(
+            engine.current_view(),
+            view,
+            "a TC must form for view {view}"
+        );
+    }
+
+    /// Which side of AM46a's `max` gives the last arm's deadline, as the
+    /// vector's `term` names it.
+    fn am46a_term(engine: &ConsensusEngine) -> &'static str {
+        let pm = engine.pacemaker();
+        match pm
+            .armed_timeout()
+            .cmp(&(pm.armed_anchor_delay() + pm.armed_margin()))
+        {
+            std::cmp::Ordering::Greater => "entry+timeout",
+            std::cmp::Ordering::Less => "anchor+margin",
+            std::cmp::Ordering::Equal => "tie",
+        }
     }
 
     /// AM46 `anchorRows` through the engine: the view is entered at
     /// `entryMs` by a QC (c = 0, a Decide on a block stamped P) or by a TC
-    /// (c > 0, after c - 1 earlier TCs), and the armed deadline is
-    /// `deadlineMs`. P = 0 means the header is not held. Row 17 (view 1 on
+    /// (c > 0, after c - 1 earlier TCs), and the armed deadline is AM46a's
+    /// `am46aDeadlineMs` (margin `am46aMarginMs`, winning side `am46aTerm`;
+    /// `deadlineMs` is AM46's and no longer this build's). P = 0 means the header is not held. Row 17 (view 1 on
     /// a fresh genesis, P = G; ruling M1) is the start's arm at `entryMs`,
     /// kept through the leader's start-up re-check.
     #[test]
@@ -8416,9 +8470,14 @@ mod tests {
             }
             assert_eq!(engine.consecutive_timeouts(), c, "{name}");
             let got = am46_deadline(&engine, entry);
-            let want = am46_u64(&row["deadlineMs"]);
+            let want = am46_u64(&row["am46aDeadlineMs"]);
             let pass = got == want
-                && am33_ms(engine.pacemaker().armed_timeout()) == am46_u64(&row["timeoutMs"]);
+                && am33_ms(engine.pacemaker().armed_timeout()) == am46_u64(&row["timeoutMs"])
+                && am33_ms(engine.pacemaker().armed_margin()) == am46_u64(&row["am46aMarginMs"])
+                && entry + am33_ms(engine.pacemaker().armed_anchor_delay())
+                    == am46_u64(&row["anchorMs"])
+                && am46a_term(&engine) == row["am46aTerm"].as_str().expect("term")
+                && got <= am46_u64(&row["deadlineMs"]);
             println!(
                 "{} anchorRows {name}: deadline {got}, vector {want}",
                 if pass { "PASS" } else { "FAIL" }
@@ -8430,9 +8489,12 @@ mod tests {
         assert!(failed.is_empty(), "failed: {failed:?}");
     }
 
-    /// AM46 `restart`: a restart at `restartMs` with the persisted count `c`
-    /// arms `anchor + base_eff` (the constructor and the journal restore),
-    /// and `c` is kept.
+    /// AM46 `restart` rows under AM46a: a restart at `restartMs` with the
+    /// persisted count `c` arms `max(now + base_eff, anchor + m(0))` (the
+    /// constructor and the journal restore), and `c` is kept. The rows'
+    /// `deadlineMs` is AM46's (`anchor + base_eff`); the AM46a value is
+    /// computed from the row's anchor, and `am46a_vector_restart_rows` runs
+    /// the rows that carry it.
     #[test]
     fn am46_vector_restart_rows() {
         let v = am46_vector();
@@ -8474,11 +8536,15 @@ mod tests {
             ));
             engine.restore_timeout_count(Some(4), None);
             assert_eq!(engine.consecutive_timeouts(), c, "c = {c}: kept");
-            assert_eq!(
-                am46_deadline(&engine, restart),
-                am46_u64(&row["deadlineMs"]),
-                "restart c = {c}"
+            let want = n42_chainspec::profile1::profile1_view_timer_deadline_ms(
+                restart,
+                am46_u64(&row["anchorMs"]),
+                base,
+                interval,
+                base,
             );
+            assert_eq!(am46_deadline(&engine, restart), want, "restart c = {c}");
+            assert!(want < am46_u64(&row["deadlineMs"]), "earlier than AM46");
             assert_eq!(
                 restart + am33_ms(engine.pacemaker().armed_anchor_delay()),
                 am46_u64(&row["anchorMs"]),
@@ -8510,10 +8576,11 @@ mod tests {
         assert_eq!(am46_deadline(&engine, now), now + 6000);
 
         // Control: the view above the journalled Timeout is anchored, at the
-        // next slot start (1700000808000) + 6 s.
+        // next slot start (1700000808000) + m(0) = 4 s (AM46a; entry + 6 s
+        // is earlier).
         am33_decide_view(&mut engine, &sks, &vs, &mut rx);
         assert_eq!(engine.current_view(), 3);
-        assert_eq!(am46_deadline(&engine, now), 1_700_000_814_000);
+        assert_eq!(am46_deadline(&engine, now), 1_700_000_812_000);
     }
 
     /// The same by a TC with c > 0: entering a view this member already
@@ -8556,23 +8623,25 @@ mod tests {
 
     /// n42-52 ruling M1 on AM46: view 1 on a fresh genesis is anchored by
     /// the same rule as every view, with P = G (sP = 0). The start arms
-    /// `anchor + base_eff`; the leader's start-up re-check and warmup leave
+    /// `max(now + base_eff, anchor + m(0))` (AM46a); the leader's start-up re-check and warmup leave
     /// that deadline alone (off Profile 1 they restart and extend it).
     #[test]
     fn am46_view1_on_a_fresh_genesis_is_anchored() {
         use std::sync::atomic::Ordering;
         let g = am46_u64(&am46_vector()["constants"]["genesisTime"]);
         // Entry 3.5 s after genesis: s = max(0 + 1, ceil((3500 + 1000) /
-        // 8000)) = 1, anchor = G + 8 s, deadline = G + 14 s.
+        // 8000)) = 1, anchor = G + 8 s, deadline = max(G + 9.5 s, G + 8 s +
+        // 4 s) = G + 12 s (AM46: G + 14 s).
         let entry = g * 1000 + 3_500;
         let clock = Arc::new(std::sync::atomic::AtomicU64::new(entry));
         let (mut engine, _sks, _vs, _rx) = am46_engine(8000, Some(g), clock.clone());
         assert_eq!(engine.current_view(), 1);
         assert!(!engine.restore_timeout_count(None, None), "fresh start");
-        assert_eq!(am46_deadline(&engine, entry), g * 1000 + 14_000);
+        assert_eq!(am46_deadline(&engine, entry), g * 1000 + 12_000);
         let armed = (
             engine.pacemaker().armed_anchor_delay(),
             engine.pacemaker().armed_timeout(),
+            engine.pacemaker().armed_deadline_delay(),
         );
         let remaining = engine.pacemaker().remaining();
         // The leader's quorum re-check 2 s later and its warmup keep it.
@@ -8583,6 +8652,7 @@ mod tests {
             (
                 engine.pacemaker().armed_anchor_delay(),
                 engine.pacemaker().armed_timeout(),
+                engine.pacemaker().armed_deadline_delay(),
             ),
             armed
         );
@@ -8592,7 +8662,7 @@ mod tests {
         let (mut engine, _sks, _vs, _rx) = am46_engine(8000, None, clock.clone());
         clock.store(entry, Ordering::SeqCst);
         engine.restore_timeout_count(None, None);
-        assert_eq!(am46_deadline(&engine, entry), g * 1000 + 14_000);
+        assert_eq!(am46_deadline(&engine, entry), g * 1000 + 12_000);
 
         // Off Profile 1 the re-check restarts the base from now (after a
         // back-off arm it is the base again) and the warmup extends it.
@@ -8612,7 +8682,7 @@ mod tests {
     /// n42-52 ruling (gap 2) on AM46: entering view v through f+1 future
     /// Timeouts, where this member signs its own Timeout(v) on joining, arms
     /// `now + base_eff`, unanchored (the arm of a member that already sent
-    /// Timeout(v)), not `anchor + timeout(c)`.
+    /// Timeout(v)), not the anchored deadline.
     #[test]
     fn am46_f1_join_that_signs_a_timeout_arms_the_base_unanchored() {
         use std::sync::atomic::Ordering;
@@ -8886,6 +8956,169 @@ mod tests {
                 am46_u64(&row["anchoredWouldBeMs"]),
                 "{arm}"
             );
+            // Nor AM46a's anchored deadline for the same entry.
+            let k = &v["constants"];
+            let base = am46_u64(&k["baseTimeoutMs"]);
+            let timeout = am33_ms(
+                engine
+                    .pacemaker()
+                    .timeout_duration(row["c"].as_u64().unwrap_or(0) as u32),
+            );
+            let anchor = n42_chainspec::profile1::profile1_view_timer_anchor_ms(
+                am46_u64(&k["genesisTime"]),
+                interval,
+                parent,
+                now,
+            );
+            assert_ne!(
+                am46_deadline(&engine, now),
+                n42_chainspec::profile1::profile1_view_timer_deadline_ms(
+                    now, anchor, timeout, interval, base
+                ),
+                "{arm}: AM46a anchored"
+            );
+            assert_eq!(
+                engine.pacemaker().armed_margin(),
+                std::time::Duration::ZERO,
+                "{arm}"
+            );
+        }
+    }
+
+    /// AM46a `am46a.rows` (75) through the engine's view entry: five shapes
+    /// (G12, G6, a non-integral ceil, `base < I / 2`, `I = 0`), three
+    /// entries (after a commit at a slot start, by TC in mid-slot, inside δ
+    /// before a boundary) and every back-off step. The view is entered at
+    /// `entryMs` by a QC (c = 0) or by the c-th TC; the armed deadline,
+    /// margin, anchor and winning side of the `max` are the row's.
+    #[test]
+    fn am46a_vector_rows_through_view_entry() {
+        use std::sync::atomic::Ordering;
+        let v = am46_vector();
+        let g = am46_u64(&v["constants"]["genesisTime"]);
+        let rows = v["am46a"]["rows"].as_array().expect("am46a rows");
+        assert_eq!(rows.len(), 75);
+        let mut failed = Vec::new();
+        let mut terms = std::collections::BTreeMap::<String, usize>::new();
+        for row in rows {
+            let label = format!(
+                "{} {} c={}",
+                row["shape"].as_str().expect("shape"),
+                row["entry"].as_str().expect("entry"),
+                row["c"]
+            );
+            let interval = am46_u64(&row["blockIntervalMs"]);
+            let parent = am46_u64(&row["parentTime"]);
+            let entry = am46_u64(&row["entryMs"]);
+            let c = am46_u64(&row["c"]) as u32;
+            let n = am46_u64(&row["n"]) as usize;
+            assert_eq!(
+                Pacemaker::backoff_group_size(n),
+                am46_u64(&row["g"]) as u32,
+                "{label}"
+            );
+            let timers = (
+                g,
+                am46_u64(&row["baseTimeoutMs"]),
+                am46_u64(&row["maxTimeoutMs"]),
+            );
+            let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (mut engine, sks, vs, mut rx) =
+                am46_engine_n(n, timers, interval, Some(parent), clock.clone());
+            if c == 0 {
+                clock.store(entry, Ordering::SeqCst);
+                am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+            } else {
+                // A commit first, so the highQC certifies a block (stamped
+                // P); with the genesis QC the anchor takes P = 0.
+                am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+                for _ in 1..c {
+                    am46a_time_out_view(&mut engine, &sks, &mut rx);
+                }
+                clock.store(entry, Ordering::SeqCst);
+                am46a_time_out_view(&mut engine, &sks, &mut rx);
+            }
+            assert_eq!(engine.consecutive_timeouts(), c, "{label}");
+            let pm = engine.pacemaker();
+            let got = am46_deadline(&engine, entry);
+            let term = am46a_term(&engine);
+            let pass = got == am46_u64(&row["deadlineMs"])
+                && am33_ms(pm.armed_timeout()) == am46_u64(&row["timeoutMs"])
+                && am33_ms(pm.armed_margin()) == am46_u64(&row["marginMs"])
+                && entry + am33_ms(pm.armed_anchor_delay()) == am46_u64(&row["anchorMs"])
+                && term == row["term"].as_str().expect("term")
+                // Item 2: never earlier than the unanchored timer, never
+                // later than AM46.
+                && got >= entry + am46_u64(&row["timeoutMs"])
+                && got <= am46_u64(&row["am46DeadlineMs"]);
+            println!(
+                "{} am46a {label}: deadline {got} ({term}), vector {} ({})",
+                if pass { "PASS" } else { "FAIL" },
+                row["deadlineMs"],
+                row["term"]
+            );
+            *terms.entry(term.to_owned()).or_default() += 1;
+            if !pass {
+                failed.push(label);
+            }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
+        // Each side of the max wins somewhere, and so does the tie.
+        assert_eq!(terms.len(), 3, "{terms:?}");
+    }
+
+    /// AM46a `am46a.restart` (15): the restart arm at `restartMs` is
+    /// `max(now + base_eff, anchor + m(0))` whatever the count `c`, which is
+    /// kept. (`am46_vector_restart_rows` drives the arm through the
+    /// constructor and the journal restore.)
+    #[test]
+    fn am46a_vector_restart_rows() {
+        let v = am46_vector();
+        let g = am46_u64(&v["constants"]["genesisTime"]);
+        let rows = v["am46a"]["restart"].as_array().expect("am46a restart");
+        assert_eq!(rows.len(), 15);
+        for row in rows {
+            let interval = am46_u64(&row["blockIntervalMs"]);
+            let parent = am46_u64(&row["parentTime"]);
+            let restart = am46_u64(&row["restartMs"]);
+            let base = am46_u64(&row["baseTimeoutMs"]);
+            let max = base * 5;
+            for c in [0u32, 1, 4, 9] {
+                let label = format!("{} {} c={c}", row["shape"], row["entry"]);
+                // A commit (the highQC certifies a block stamped P), then c
+                // TCs, then the restart arm at `restartMs` in the view held.
+                let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let (mut engine, sks, vs, mut rx) =
+                    am46_engine_n(7, (g, base, max), interval, Some(parent), clock.clone());
+                am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+                for _ in 0..c {
+                    am46a_time_out_view(&mut engine, &sks, &mut rx);
+                }
+                clock.store(restart, std::sync::atomic::Ordering::SeqCst);
+                engine.arm_restart_timer(engine.current_view());
+                assert_eq!(engine.consecutive_timeouts(), c, "{label}: c kept");
+                let pm = engine.pacemaker();
+                assert_eq!(
+                    am46_deadline(&engine, restart),
+                    am46_u64(&row["deadlineMs"]),
+                    "{label}"
+                );
+                assert_eq!(
+                    am33_ms(pm.armed_margin()),
+                    am46_u64(&row["marginMs"]),
+                    "{label}: m(0)"
+                );
+                assert_eq!(
+                    restart + am33_ms(pm.armed_anchor_delay()),
+                    am46_u64(&row["anchorMs"]),
+                    "{label}: anchor"
+                );
+                assert_eq!(am33_ms(pm.armed_timeout()), base, "{label}: base_eff");
+                assert!(
+                    am46_deadline(&engine, restart) <= am46_u64(&row["am46DeadlineMs"]),
+                    "{label}: not later than AM46"
+                );
+            }
         }
     }
 
