@@ -1126,6 +1126,23 @@ impl ConsensusEngine {
         self.epoch_manager.propose_remove_validator(addr)
     }
 
+    /// Applies the validator changes a synced block carries, staging the
+    /// next epoch's set as a live commit would. Refused on Profile 1 (AM5):
+    /// the H2-v4 commit and proposal signatures do not bind the changes, so
+    /// a peer could attach any list to a block with a valid commit QC. An
+    /// empty list changes nothing on any line.
+    pub fn apply_validator_changes_from_sync(
+        &mut self,
+        changes: &[n42_primitives::consensus::ValidatorChange],
+    ) -> crate::error::ConsensusResult<()> {
+        if changes.is_empty() && self.vote_rules.profile1 {
+            return Ok(());
+        }
+        self.refuse_set_change_on_profile1()?;
+        self.epoch_manager
+            .apply_committed_changes_from_sync(changes)
+    }
+
     /// AM5: a Profile-1 chain runs the genesis validator set for good; a
     /// staged change would only wedge this node's leader views (the H2-v4
     /// proposal cannot carry it), so it is refused where it enters.
@@ -11210,6 +11227,46 @@ mod tests {
 
         engine.on_timeout().unwrap();
         assert_eq!(am42_timeouts(&drain(&mut rx)), vec![1]);
+    }
+
+    /// AM5: validator changes attached to a synced block are refused on
+    /// Profile 1 (nothing signed on H2-v4 binds them); nothing is staged or
+    /// left pending. An empty list is not an error. Off Profile 1 the same
+    /// changes stage the next epoch's set as before.
+    #[test]
+    fn profile1_refuses_validator_changes_from_sync() {
+        let changes = vec![n42_primitives::consensus::ValidatorChange::Add {
+            address: Address::with_last_byte(0x40),
+            bls_public_key: n42_primitives::BlsSecretKey::key_gen(&[0x93; 32])
+                .unwrap()
+                .public_key(),
+            p2p_peer_id: None,
+        }];
+        for profile1 in [true, false] {
+            let (mut engine, _sks, vs, _rx) = make_engine(5, 0);
+            *engine.epoch_manager_mut() = EpochManager::with_epoch_length(vs, 10);
+            if profile1 {
+                engine.set_vote_rules(crate::VoteRules::PROFILE1);
+                engine.epoch_manager_mut().set_fixed_membership(true);
+            }
+            engine
+                .apply_validator_changes_from_sync(&[])
+                .expect("an empty list");
+            let result = engine.apply_validator_changes_from_sync(&changes);
+            if profile1 {
+                assert!(matches!(
+                    result,
+                    Err(ConsensusError::H2V4ValidatorChangesUnsupported)
+                ));
+                assert!(!engine.epoch_manager().has_staged_next());
+                assert!(!engine.epoch_manager().has_pending_changes());
+                assert_eq!(engine.epoch_manager().validator_set_for_view(11).len(), 5);
+            } else {
+                result.expect("staged off Profile 1");
+                assert!(engine.epoch_manager().has_staged_next());
+                assert_eq!(engine.epoch_manager().validator_set_for_view(11).len(), 6);
+            }
+        }
     }
 
     /// AM42 item 4: a leader that cannot build at its own view times out at

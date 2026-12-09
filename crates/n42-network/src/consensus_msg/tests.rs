@@ -63,9 +63,9 @@ fn answer(
     answer_with(receiver, slots, peer, bytes, now, ctx, &committees).0
 }
 
-/// As the service's handler: the keys are chosen by the Timeout's view, and
-/// a view without a committee is answered before any signature check. Also
-/// returns whether a signature was checked.
+/// The receiver's own `receive`, as the service's handler calls it, with
+/// the signature checked inline against the keys it hands back. Also returns
+/// whether a signature was checked.
 fn answer_with(
     receiver: &mut ConsensusMsgReceiver,
     slots: &Arc<tokio::sync::Semaphore>,
@@ -75,16 +75,11 @@ fn answer_with(
     ctx: ReceiveContext,
     committees: &Committees,
 ) -> (u8, bool) {
-    match receiver.receive(peer, bytes, now, ctx, slots) {
+    match receiver.receive(peer, bytes, now, ctx, committees, slots) {
         Received::Answer(code) => (code, false),
-        Received::Verify(envelope, _permit) => {
-            match timeout_view(&envelope).and_then(|view| committees.for_view(view)) {
-                Some(keys) => {
-                    let valid = verify_timeout_signature(ctx.identity, keys, &envelope).is_some();
-                    (receiver.finish(valid), true)
-                }
-                None => (receiver.no_committee(), false),
-            }
+        Received::Verify(envelope, keys, _permit) => {
+            let valid = verify_timeout_signature(ctx.identity, &keys, &envelope).is_some();
+            (receiver.finish(valid), true)
         }
     }
 }
@@ -460,7 +455,14 @@ fn another_kind_is_taken_without_a_signature_check() {
     let slots = verify_slots();
     let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
     assert!(matches!(
-        receiver.receive(PeerId::random(), &bytes, Instant::now(), ctx(&v), &slots),
+        receiver.receive(
+            PeerId::random(),
+            &bytes,
+            Instant::now(),
+            ctx(&v),
+            &Committees::Fixed(Arc::new(keys(&v))),
+            &slots
+        ),
         Received::Answer(RESULT_TAKEN)
     ));
     assert_eq!(slots.available_permits(), MAX_VERIFY_IN_FLIGHT);
@@ -587,6 +589,11 @@ fn a_view_without_a_committee_is_answered_two_never_one() {
             let ((code, checked), answered, entries) = run(&committees, bytes);
             assert_eq!(code, RESULT_RATE_LIMITED, "{first}..={last}");
             assert!(!checked, "no signature check");
+            assert_eq!(
+                slots.available_permits(),
+                MAX_VERIFY_IN_FLIGHT,
+                "no check slot is held"
+            );
             assert_eq!(answered, [0, 0, 1]);
             assert_eq!(entries, 1, "the entry is kept");
         }

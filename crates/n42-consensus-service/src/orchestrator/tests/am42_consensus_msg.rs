@@ -330,7 +330,7 @@ async fn off_profile1_and_on_followers_the_transport_is_off() {
 async fn on_profile1_one_set_is_the_committee_of_every_view() {
     use n42_network::consensus_msg::{
         Committees, ConsensusMsgReceiver, RESULT_INVALID, RESULT_TAKEN, ReceiveContext, Received,
-        rate_limit_window, timeout_view, verify_slots, verify_timeout_signature,
+        rate_limit_window, verify_slots, verify_timeout_signature,
     };
 
     let (mut orch, network) = orchestrator();
@@ -398,14 +398,12 @@ async fn on_profile1_one_set_is_the_committee_of_every_view() {
                 &bytes,
                 std::time::Instant::now(),
                 ctx,
+                &committees,
                 &slots,
             ) {
                 Received::Answer(code) => panic!("view {view}: answered {code} before the check"),
-                Received::Verify(envelope, _permit) => {
-                    let keys = timeout_view(&envelope)
-                        .and_then(|view| committees.for_view(view))
-                        .expect("a fixed set has every view's committee");
-                    receiver.finish(verify_timeout_signature(identity, keys, &envelope).is_some())
+                Received::Verify(envelope, keys, _permit) => {
+                    receiver.finish(verify_timeout_signature(identity, &keys, &envelope).is_some())
                 }
             };
             assert_eq!(got, expected, "view {view}, signer {signer}");

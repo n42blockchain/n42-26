@@ -5371,12 +5371,12 @@ impl NetworkService {
                     self.consensus_msg_member,
                     settings.is_some(),
                 );
-                let (identity, window, keys) = match (state, self.h2_v4_identity, settings) {
+                let (identity, window, committees) = match (state, self.h2_v4_identity, settings) {
                     (
                         crate::consensus_msg::Serving::Ready,
                         Some(identity),
-                        Some((window, keys)),
-                    ) => (identity, window, keys),
+                        Some((window, committees)),
+                    ) => (identity, window, committees),
                     (crate::consensus_msg::Serving::NotReady, ..) => {
                         // A member whose consensus loop has not set the
                         // window and the keys yet: "not accepted now" (2),
@@ -5409,29 +5409,20 @@ impl NetworkService {
                     }
                 };
                 let ctx = ReceiveContext { identity, window };
+                // The receiver picks the keys by the Timeout's view: on
+                // Profile 1 (every serving node) one set for every view.
                 match self.consensus_msg_receiver.receive(
                     peer,
                     &request.0,
                     Instant::now(),
                     ctx,
+                    &committees,
                     &self.consensus_msg_slots,
                 ) {
                     Received::Answer(code) => {
                         self.answer_consensus_msg(peer, channel, code, "admit");
                     }
-                    Received::Verify(envelope, permit) => {
-                        // The committee that governs the Timeout's view. On
-                        // Profile 1 (every serving node) it is always there;
-                        // a receiver without it answers 2, never 1.
-                        let Some(keys) = crate::consensus_msg::timeout_view(&envelope)
-                            .and_then(|view| keys.for_view(view))
-                            .cloned()
-                        else {
-                            drop(permit);
-                            let code = self.consensus_msg_receiver.no_committee();
-                            self.answer_consensus_msg(peer, channel, code, "no_committee");
-                            return;
-                        };
+                    Received::Verify(envelope, keys, permit) => {
                         let done = self.consensus_msg_checked_tx.clone();
                         tokio::task::spawn_blocking(move || {
                             let verified_key = crate::consensus_msg::verify_timeout_signature(
