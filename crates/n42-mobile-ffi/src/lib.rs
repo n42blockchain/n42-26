@@ -1,11 +1,12 @@
 use alloy_primitives::B256;
 use n42_mobile::code_cache::CodeCache;
 use n42_mobile::packet::{decode_packet, decode_stream_packet};
-use n42_mobile::receipt::sign_receipt;
+use n42_mobile::receipt::{VerificationReceipt, build_signing_message, sign_receipt};
 use n42_mobile::verifier::{
     update_cache_after_stream_verify, update_cache_after_verify, verify_block, verify_block_stream,
 };
 use n42_primitives::BlsSecretKey;
+use sha2::{Digest, Sha256};
 use std::ffi::{CStr, c_char, c_int};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,11 @@ use std::time::Instant;
 use tracing::{error, info, warn};
 
 mod context;
+mod file_lock;
+mod signed_record;
 mod transport;
+
+use signed_record::{Authorization, RecordError, RecordKey, SignedHeightRecord};
 
 use context::{
     DEFAULT_CODE_CACHE_CAPACITY, LastVerifyInfo, QuicConnection, VerifyStats, lock_or_recover,
@@ -70,6 +75,46 @@ enum FfiError {
     SerializeFailed(String),
     #[error("null or zero-length data")]
     InvalidData,
+    #[error("signing refused by the signed-height record: {0}")]
+    RecordRefused(String),
+    #[error("signed-height record write failed; nothing signed: {0}")]
+    RecordIo(String),
+    #[error("signed-height record state: {0}")]
+    RecordState(String),
+    #[error("signed-height record I/O: {0}")]
+    RecordSetupIo(String),
+    #[error("signed-height record needs an explicit floor; nothing signed: {0}")]
+    RecordFloorRequired(String),
+    #[error("signed-height record format: {0}")]
+    RecordVersion(String),
+    #[error("invalid BLS secret key: {0}")]
+    InvalidKey(String),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl FfiError {
+    /// Maps a record error raised while authorizing a receipt.
+    fn from_record_authorize(e: RecordError) -> Self {
+        if matches!(e, RecordError::FloorRequired { .. }) {
+            Self::RecordFloorRequired(e.to_string())
+        } else if e.is_refusal() {
+            Self::RecordRefused(e.to_string())
+        } else {
+            Self::RecordIo(e.to_string())
+        }
+    }
+
+    /// Maps a record error raised by a record management call.
+    fn from_record_manage(e: RecordError) -> Self {
+        match e {
+            RecordError::Io(_) | RecordError::Unreadable { .. } => {
+                Self::RecordSetupIo(e.to_string())
+            }
+            RecordError::UnsupportedVersion { .. } => Self::RecordVersion(e.to_string()),
+            other => Self::RecordState(other.to_string()),
+        }
+    }
 }
 
 impl FfiError {
@@ -84,6 +129,14 @@ impl FfiError {
             Self::PacketDecode(_) => 1,
             Self::VerifyFailed(_) => 2,
             Self::SerializeFailed(_) => 3,
+            Self::RecordRefused(_) => 4,
+            Self::RecordIo(_) => 5,
+            Self::RecordFloorRequired(_) => 6,
+            Self::RecordVersion(_) => -10,
+            Self::RecordState(_) => -6,
+            Self::RecordSetupIo(_) => -7,
+            Self::InvalidKey(_) => -8,
+            Self::Internal(_) => -9,
         };
         let msg = format!("FFI error (code={}): {}", code, self);
         warn!(code, error = %self, "FFI error");
@@ -118,15 +171,7 @@ impl FfiError {
 
 // ── C FFI API ──
 
-/// Initializes a new verifier context.
-///
-/// Creates a BLS12-381 keypair, a `CodeCache`, and a tokio runtime.
-/// Returns a pointer to the context, or null on failure.
-///
-/// # Safety
-/// The returned pointer must be freed with `n42_verifier_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn n42_verifier_init(chain_id: u64) -> *mut VerifierContext {
+fn init_tracing() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let _ = tracing_subscriber::fmt()
@@ -136,16 +181,15 @@ pub unsafe extern "C" fn n42_verifier_init(chain_id: u64) -> *mut VerifierContex
             )
             .try_init();
     });
+}
 
-    let signing_key = match BlsSecretKey::random() {
-        Ok(key) => key,
-        Err(e) => {
-            error!("failed to generate BLS key: {}", e);
-            return std::ptr::null_mut();
-        }
-    };
+/// Builds a context around a signing key and its signed-height record.
+fn new_context(
+    chain_id: u64,
+    signing_key: BlsSecretKey,
+    record: SignedHeightRecord,
+) -> Option<Box<VerifierContext>> {
     let pubkey_bytes = signing_key.public_key().to_bytes();
-
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -155,12 +199,12 @@ pub unsafe extern "C" fn n42_verifier_init(chain_id: u64) -> *mut VerifierContex
         Ok(rt) => rt,
         Err(e) => {
             error!("failed to create tokio runtime: {}", e);
-            return std::ptr::null_mut();
+            return None;
         }
     };
-
-    let ctx = Box::new(VerifierContext {
+    Some(Box::new(VerifierContext {
         chain_id,
+        record: Mutex::new(record),
         chain_spec: n42_chainspec::n42_dev_chainspec(),
         signing_key,
         pubkey_bytes,
@@ -169,10 +213,302 @@ pub unsafe extern "C" fn n42_verifier_init(chain_id: u64) -> *mut VerifierContex
         connection: Mutex::new(None),
         stats: Mutex::new(VerifyStats::default()),
         last_info: Mutex::new(None),
-    });
+    }))
+}
 
-    info!(chain_id, "verifier context initialized");
-    Box::into_raw(ctx)
+/// Initializes a new verifier context with a fresh random key.
+///
+/// Creates a BLS12-381 keypair, a `CodeCache`, and a tokio runtime.
+/// The key exists only in this context, so its signed-height record is kept
+/// in memory (it starts empty: the key has never signed before and cannot
+/// outlive the process). For a key that persists across restarts use
+/// `n42_verifier_init_with_key`.
+/// Returns a pointer to the context, or null on failure.
+///
+/// # Safety
+/// The returned pointer must be freed with `n42_verifier_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn n42_verifier_init(chain_id: u64) -> *mut VerifierContext {
+    init_tracing();
+
+    let signing_key = match BlsSecretKey::random() {
+        Ok(key) => key,
+        Err(e) => {
+            error!("failed to generate BLS key: {}", e);
+            return std::ptr::null_mut();
+        }
+    };
+    let record = SignedHeightRecord::ephemeral(RecordKey {
+        pubkey: signing_key.public_key().to_bytes(),
+        chain_id,
+        genesis: n42_chainspec::n42_dev_chainspec().genesis_hash(),
+    });
+    match new_context(chain_id, signing_key, record) {
+        Some(ctx) => {
+            info!(chain_id, "verifier context initialized (ephemeral key)");
+            Box::into_raw(ctx)
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Generates a random BLS12-381 secret key (32 bytes, big-endian scalar) for
+/// the app to store in its secure storage and pass to
+/// `n42_verifier_init_with_key`.
+///
+/// # Safety
+/// `out_buf` must point to at least 32 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn n42_generate_secret_key(out_buf: *mut u8) -> c_int {
+    if out_buf.is_null() {
+        return FfiError::NullBuffer.into_code();
+    }
+    match BlsSecretKey::random() {
+        Ok(key) => {
+            let bytes = key.to_bytes();
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, 32) };
+            0
+        }
+        Err(e) => {
+            error!("failed to generate BLS key: {}", e);
+            FfiError::InvalidData.into_code()
+        }
+    }
+}
+
+/// Initializes a verifier context with a persistent key and a durable
+/// signed-height record (Light client proof v1, §5 rule 3).
+///
+/// The record is the file `signed-height-<record_id>.rec` in `record_dir`,
+/// where `record_id = sha256("N42/phone-signed-height-record/v1" ‖ pubkey 48 ‖
+/// chain_id u64 BE ‖ genesis_hash 32)`: a second key, chain or genesis uses a
+/// different record and can neither share nor reset this one.
+///
+/// If the record is missing, the key is treated as restored: nothing is
+/// signed until `signed_floor` is set once, either by `n42_set_signed_floor`
+/// or, failing that, to the height of the first verified block (that block
+/// is not signed).
+///
+/// If the record is corrupt, the key certainly signed before: nothing is
+/// signed until the app calls `n42_set_signed_floor` (`n42_verify_and_send`
+/// returns 6 until then; the first block does not set the floor). The floor
+/// is never set below the highest height still readable in the damaged file.
+///
+/// A record written in a newer format version fails the open (-10) and is
+/// left untouched.
+///
+/// If the record file is present but cannot be read (for example on a device
+/// that is still locked after a reboot), the open fails and the file is left
+/// untouched: retry later. It is never treated as a lost record.
+///
+/// Returns null on a null/invalid argument, an invalid secret key, an
+/// uncreatable `record_dir`, an unreadable record, or when this record is
+/// already open (in this process through any directory, or in another process
+/// on the same directory). `n42_verifier_init_with_key_ex` also reports why.
+///
+/// # Safety
+/// `genesis_hash` and `secret_key` must point to 32 readable bytes each.
+/// `record_dir` must be a valid null-terminated UTF-8 path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn n42_verifier_init_with_key(
+    chain_id: u64,
+    genesis_hash: *const u8,
+    secret_key: *const u8,
+    record_dir: *const c_char,
+) -> *mut VerifierContext {
+    unsafe {
+        n42_verifier_init_with_key_ex(
+            chain_id,
+            genesis_hash,
+            secret_key,
+            record_dir,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+/// `n42_verifier_init_with_key` with an error code: when `out_err` is not
+/// null it receives 0 on success, or on failure (null return) one of
+/// -1 (null or invalid argument), -8 (`N42_ERR_INVALID_KEY`),
+/// -6 (`N42_ERR_RECORD_STATE`: the record is already open),
+/// -7 (`N42_ERR_RECORD_IO`: the directory cannot be created or locked, or the
+/// record is present but unreadable; nothing was changed, retry later),
+/// -10 (`N42_ERR_RECORD_VERSION`: the record has a newer format version),
+/// -9 (`N42_ERR_INTERNAL`).
+///
+/// # Safety
+/// As `n42_verifier_init_with_key`; `out_err` must be null or point to a
+/// writable `int`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn n42_verifier_init_with_key_ex(
+    chain_id: u64,
+    genesis_hash: *const u8,
+    secret_key: *const u8,
+    record_dir: *const c_char,
+    out_err: *mut c_int,
+) -> *mut VerifierContext {
+    init_tracing();
+
+    let (ptr, code) = match unsafe { init_with_key(chain_id, genesis_hash, secret_key, record_dir) }
+    {
+        Ok(ctx) => (Box::into_raw(ctx), 0),
+        Err(e) => (std::ptr::null_mut(), e.into_code()),
+    };
+    if !out_err.is_null() {
+        unsafe { *out_err = code };
+    }
+    ptr
+}
+
+/// # Safety
+/// As `n42_verifier_init_with_key`.
+unsafe fn init_with_key(
+    chain_id: u64,
+    genesis_hash: *const u8,
+    secret_key: *const u8,
+    record_dir: *const c_char,
+) -> Result<Box<VerifierContext>, FfiError> {
+    if genesis_hash.is_null() || secret_key.is_null() || record_dir.is_null() {
+        return Err(FfiError::InvalidData);
+    }
+    let mut sk = [0u8; 32];
+    unsafe { std::ptr::copy_nonoverlapping(secret_key, sk.as_mut_ptr(), 32) };
+    let signing_key = BlsSecretKey::from_bytes(&sk);
+    sk.fill(0);
+    let signing_key = signing_key.map_err(|e| FfiError::InvalidKey(e.to_string()))?;
+    let genesis = B256::from_slice(unsafe { std::slice::from_raw_parts(genesis_hash, 32) });
+    let dir = match unsafe { CStr::from_ptr(record_dir) }.to_str() {
+        Ok(s) if !s.is_empty() => std::path::PathBuf::from(s),
+        // Empty or not UTF-8.
+        _ => return Err(FfiError::InvalidData),
+    };
+    let key = RecordKey {
+        pubkey: signing_key.public_key().to_bytes(),
+        chain_id,
+        genesis,
+    };
+    let record = SignedHeightRecord::open(&dir, key).map_err(FfiError::from_record_manage)?;
+    let ctx = new_context(chain_id, signing_key, record)
+        .ok_or_else(|| FfiError::Internal("tokio runtime".into()))?;
+    info!(chain_id, record_id = %key.record_id(), "verifier context initialized (persistent key)");
+    Ok(ctx)
+}
+
+/// Sets `signed_floor` of a restored key (missing or corrupt record), once,
+/// durably: afterwards only heights above `floor` are signed.
+///
+/// Pass a height that is at least the highest height this key has ever seen
+/// or signed a receipt for, NOT the highest final height: the phone signs
+/// before finality, so it may have signed heights above the last final one,
+/// and a floor below them would allow a second hash there. If the app cannot
+/// know that height, pass the current chain tip (or higher).
+///
+/// After a corrupt record this call is required before anything is signed,
+/// and the floor becomes `max(floor, salvaged_min_floor)` (see
+/// `n42_signed_record_info`).
+///
+/// Returns 0, -1 (null ctx), -6 (`N42_ERR_RECORD_STATE`: the floor is already
+/// set or the record is not a restored one), or -7 (`N42_ERR_RECORD_IO`).
+///
+/// # Safety
+/// `ctx` must be a valid pointer from `n42_verifier_init*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn n42_set_signed_floor(ctx: *mut VerifierContext, floor: u64) -> c_int {
+    let ctx = match unsafe { ctx.as_ref() } {
+        Some(c) => c,
+        None => return FfiError::NullContext.into_code(),
+    };
+    match lock_or_recover(&ctx.record).set_restore_floor(floor) {
+        Ok(()) => 0,
+        Err(e) => FfiError::from_record_manage(e).into_code(),
+    }
+}
+
+/// Writes the signed-height record summary as a null-terminated JSON string.
+///
+/// Fields: record_id, persistent, format_version, load (ephemeral|loaded|missing|corrupt),
+/// chain_id, genesis, signed_floor (null if none), floor_pending, floor_required
+/// (corrupt record: `n42_set_signed_floor` must be called), salvaged_min_floor,
+/// last_signed_height (null if none), entries.
+/// Returns bytes written (excluding the null), -1, or -3 (buffer too small).
+///
+/// # Safety
+/// `ctx` must be valid. `out_buf` must have at least `buf_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn n42_signed_record_info(
+    ctx: *mut VerifierContext,
+    out_buf: *mut c_char,
+    buf_len: usize,
+) -> c_int {
+    let ctx = match unsafe { ctx.as_ref() } {
+        Some(c) => c,
+        None => return FfiError::NullContext.into_code(),
+    };
+    if out_buf.is_null() {
+        return FfiError::NullBuffer.into_code();
+    }
+    let json = lock_or_recover(&ctx.record).info_json().to_string();
+    let bytes = json.as_bytes();
+    if bytes.len() + 1 > buf_len {
+        return FfiError::BufferTooSmall {
+            need: bytes.len() + 1,
+            have: buf_len,
+        }
+        .into_code();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+    }
+    safe_cint(bytes.len())
+}
+
+/// Consults the signed-height record and, only once `(block_number,
+/// block_hash, digest of the message to sign)` is durably recorded, signs the
+/// receipt. A recorded height is re-signed only for the identical message.
+fn authorize_and_sign(
+    ctx: &VerifierContext,
+    block_hash: B256,
+    block_number: u64,
+    computed_receipts_root: B256,
+    timestamp_ms: u64,
+) -> Result<VerificationReceipt, FfiError> {
+    // The digest of exactly what `sign_receipt` signs below.
+    let message = build_signing_message(&block_hash, block_number, &computed_receipts_root);
+    let message_digest = B256::from_slice(&Sha256::digest(&message));
+    match lock_or_recover(&ctx.record).authorize(block_number, block_hash, message_digest) {
+        Ok(Authorization::Recorded) => {}
+        Ok(Authorization::AlreadyRecorded) => {
+            info!(block_number, %block_hash, "re-signing a recorded message");
+        }
+        Err(e) => return Err(FfiError::from_record_authorize(e)),
+    }
+    Ok(sign_receipt(
+        block_hash,
+        block_number,
+        computed_receipts_root,
+        timestamp_ms,
+        &ctx.signing_key,
+    ))
+}
+
+/// Returns the block number of a V1 packet, taken from its header.
+///
+/// `verify_block` binds the header to `block_hash` only, so the packet's own
+/// `block_number` field is not authenticated by it. The number that goes into
+/// the signed-height record and into the signature must be the header's, and
+/// a packet whose label differs from its header is refused.
+fn v1_block_number(packet_number: u64, header_rlp: &[u8]) -> Result<u64, FfiError> {
+    use alloy_rlp::Decodable;
+    let header = alloy_consensus::Header::decode(&mut &header_rlp[..])
+        .map_err(|e| FfiError::VerifyFailed(format!("header decode: {e}")))?;
+    if header.number != packet_number {
+        return Err(FfiError::VerifyFailed(format!(
+            "packet block_number {packet_number} does not match header number {}",
+            header.number
+        )));
+    }
+    Ok(header.number)
 }
 
 /// Connects to a StarHub QUIC server.
@@ -372,7 +708,15 @@ pub unsafe extern "C" fn n42_verify_and_send(
                 Err(e) => return FfiError::PacketDecode(e.to_string()).into_code(),
             };
             let block_hash = packet.block_hash;
-            let block_number = packet.block_number;
+            let block_number = match v1_block_number(packet.block_number, &packet.header_rlp) {
+                Ok(n) => n,
+                Err(e) => {
+                    let mut stats = lock_or_recover(&ctx.stats);
+                    stats.blocks_verified += 1;
+                    stats.failure_count += 1;
+                    return e.into_code();
+                }
+            };
             let tx_count = packet.transactions.len();
             let witness_count = packet.witness_accounts.len();
             let uncached_count = packet.uncached_bytecodes.len();
@@ -410,13 +754,22 @@ pub unsafe extern "C" fn n42_verify_and_send(
         .unwrap_or_default()
         .as_millis() as u64;
 
-    let receipt = sign_receipt(
+    // §5 rule 3: the record is durable before the signature exists.
+    let receipt = match authorize_and_sign(
+        ctx,
         block_hash,
         block_number,
         result.computed_receipts_root,
         timestamp_ms,
-        &ctx.signing_key,
-    );
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut stats = lock_or_recover(&ctx.stats);
+            stats.blocks_verified += 1;
+            stats.failure_count += 1;
+            return e.into_code();
+        }
+    };
 
     {
         let mut stats = lock_or_recover(&ctx.stats);
@@ -1691,5 +2044,563 @@ mod tests {
         assert_eq!(FfiError::PacketDecode("test".into()).into_code(), 1);
         assert_eq!(FfiError::VerifyFailed("test".into()).into_code(), 2);
         assert_eq!(FfiError::SerializeFailed("test".into()).into_code(), 3);
+        assert_eq!(FfiError::RecordRefused("test".into()).into_code(), 4);
+        assert_eq!(FfiError::RecordIo("test".into()).into_code(), 5);
+        assert_eq!(FfiError::RecordState("test".into()).into_code(), -6);
+        assert_eq!(FfiError::RecordSetupIo("test".into()).into_code(), -7);
+        assert_eq!(FfiError::RecordFloorRequired("test".into()).into_code(), 6);
+        assert_eq!(FfiError::RecordVersion("test".into()).into_code(), -10);
+        assert_eq!(FfiError::InvalidKey("test".into()).into_code(), -8);
+        assert_eq!(FfiError::Internal("test".into()).into_code(), -9);
+    }
+
+    // ── signed-height record through the FFI ──
+
+    fn gen_key() -> [u8; 32] {
+        let mut sk = [0u8; 32];
+        assert_eq!(unsafe { n42_generate_secret_key(sk.as_mut_ptr()) }, 0);
+        sk
+    }
+
+    fn init_with_key(
+        chain_id: u64,
+        genesis: [u8; 32],
+        sk: &[u8; 32],
+        dir: &std::path::Path,
+    ) -> *mut VerifierContext {
+        let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        unsafe {
+            n42_verifier_init_with_key(chain_id, genesis.as_ptr(), sk.as_ptr(), cdir.as_ptr())
+        }
+    }
+
+    fn record_info(ctx: *mut VerifierContext) -> serde_json::Value {
+        let mut buf = vec![0 as c_char; 1024];
+        let len = unsafe { n42_signed_record_info(ctx, buf.as_mut_ptr(), buf.len()) };
+        assert!(len > 0);
+        let bytes: Vec<u8> = buf[..len as usize].iter().map(|c| *c as u8).collect();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn sign(
+        ctx: *mut VerifierContext,
+        height: u64,
+        hash: u8,
+    ) -> Result<VerificationReceipt, c_int> {
+        sign_with_root(ctx, height, hash, 0xee)
+    }
+
+    fn sign_with_root(
+        ctx: *mut VerifierContext,
+        height: u64,
+        hash: u8,
+        receipts_root: u8,
+    ) -> Result<VerificationReceipt, c_int> {
+        let ctx = unsafe { ctx.as_ref() }.unwrap();
+        authorize_and_sign(
+            ctx,
+            B256::repeat_byte(hash),
+            height,
+            B256::repeat_byte(receipts_root),
+            1,
+        )
+        .map_err(FfiError::into_code)
+    }
+
+    fn init_with_key_ex(
+        chain_id: u64,
+        genesis: [u8; 32],
+        sk: &[u8; 32],
+        dir: &std::path::Path,
+    ) -> (*mut VerifierContext, c_int) {
+        let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        let mut err: c_int = 99;
+        let ctx = unsafe {
+            n42_verifier_init_with_key_ex(
+                chain_id,
+                genesis.as_ptr(),
+                sk.as_ptr(),
+                cdir.as_ptr(),
+                &mut err,
+            )
+        };
+        (ctx, err)
+    }
+
+    #[test]
+    fn test_init_with_key_rejects_bad_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let g = [9u8; 32];
+        let cdir = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+        unsafe {
+            assert!(
+                n42_verifier_init_with_key(1, std::ptr::null(), sk.as_ptr(), cdir.as_ptr())
+                    .is_null()
+            );
+            assert!(
+                n42_verifier_init_with_key(1, g.as_ptr(), std::ptr::null(), cdir.as_ptr())
+                    .is_null()
+            );
+            assert!(
+                n42_verifier_init_with_key(1, g.as_ptr(), sk.as_ptr(), std::ptr::null()).is_null()
+            );
+            // Scalar above the curve order is not a valid secret key.
+            let bad = [0xffu8; 32];
+            assert!(
+                n42_verifier_init_with_key(1, g.as_ptr(), bad.as_ptr(), cdir.as_ptr()).is_null()
+            );
+            assert_eq!(n42_generate_secret_key(std::ptr::null_mut()), -1);
+            assert_eq!(n42_set_signed_floor(std::ptr::null_mut(), 1), -1);
+            let mut b = [0 as c_char; 8];
+            assert_eq!(
+                n42_signed_record_info(std::ptr::null_mut(), b.as_mut_ptr(), 8),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn test_ffi_restored_key_then_sign_above_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert!(!ctx.is_null());
+        let info = record_info(ctx);
+        assert_eq!(info["load"], "missing");
+        assert_eq!(info["floor_pending"], true);
+        assert_eq!(info["persistent"], true);
+        // Restored key: the first verified block sets the floor and is refused.
+        assert_eq!(sign(ctx, 1000, 1).unwrap_err(), 4);
+        assert_eq!(record_info(ctx)["signed_floor"], 1000);
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 5) }, -6);
+        let receipt = sign(ctx, 1001, 1).unwrap();
+        receipt.verify_signature().unwrap();
+        // Idempotent re-send; different hash refused; lower height refused.
+        sign(ctx, 1001, 1).unwrap();
+        assert_eq!(sign(ctx, 1001, 2).unwrap_err(), 4);
+        assert_eq!(sign(ctx, 999, 3).unwrap_err(), 4);
+        unsafe { n42_verifier_free(ctx) };
+
+        // Same key, chain and genesis: the record is loaded, not restored.
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        let info = record_info(ctx);
+        assert_eq!(info["load"], "loaded");
+        assert_eq!(info["last_signed_height"], 1001);
+        assert_eq!(sign(ctx, 1001, 2).unwrap_err(), 4);
+        sign(ctx, 1001, 1).unwrap();
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    #[test]
+    fn test_ffi_explicit_restore_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = init_with_key(4242, [9u8; 32], &gen_key(), dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 50) }, 0);
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 60) }, -6);
+        assert_eq!(sign(ctx, 50, 1).unwrap_err(), 4);
+        sign(ctx, 51, 1).unwrap();
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    #[test]
+    fn test_ffi_second_key_and_chain_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sk_a, sk_b) = (gen_key(), gen_key());
+        let a = init_with_key(4242, [9u8; 32], &sk_a, dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(a, 0) }, 0);
+        sign(a, 10, 1).unwrap();
+        // The same record cannot be opened twice in one process.
+        assert!(init_with_key(4242, [9u8; 32], &sk_a, dir.path()).is_null());
+
+        for (chain, g, sk) in [
+            (4242, [9u8; 32], &sk_b),
+            (4243, [9u8; 32], &sk_a),
+            (4242, [8u8; 32], &sk_a),
+        ] {
+            let other = init_with_key(chain, g, sk, dir.path());
+            assert!(!other.is_null());
+            let info = record_info(other);
+            assert_eq!(info["load"], "missing");
+            assert_ne!(info["record_id"], record_info(a)["record_id"]);
+            assert_eq!(unsafe { n42_set_signed_floor(other, 0) }, 0);
+            sign(other, 10, 2).unwrap();
+            unsafe { n42_verifier_free(other) };
+        }
+        // Record a is untouched.
+        assert_eq!(sign(a, 10, 2).unwrap_err(), 4);
+        sign(a, 10, 1).unwrap();
+        unsafe { n42_verifier_free(a) };
+    }
+
+    #[test]
+    fn test_ffi_record_write_failure_releases_no_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = init_with_key(4242, [9u8; 32], &gen_key(), dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 0) }, 0);
+        lock_or_recover(&unsafe { ctx.as_ref() }.unwrap().record).fail_before_rename = true;
+        assert_eq!(sign(ctx, 1, 1).unwrap_err(), 5);
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    #[test]
+    fn test_legacy_init_has_ephemeral_record() {
+        let ctx = unsafe { n42_verifier_init(4242) };
+        let info = record_info(ctx);
+        assert_eq!(info["load"], "ephemeral");
+        assert_eq!(info["persistent"], false);
+        assert_eq!(info["floor_pending"], false);
+        sign(ctx, 7, 1).unwrap();
+        assert_eq!(sign(ctx, 7, 2).unwrap_err(), 4);
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 1) }, -6);
+        let mut small = [0 as c_char; 4];
+        assert_eq!(
+            unsafe { n42_signed_record_info(ctx, small.as_mut_ptr(), 4) },
+            -3
+        );
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    /// L3: the `_ex` init reports why it failed.
+    #[test]
+    fn test_init_with_key_ex_error_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let g = [9u8; 32];
+        let cdir = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+        let mut err: c_int = 99;
+        unsafe {
+            assert!(
+                n42_verifier_init_with_key_ex(
+                    1,
+                    std::ptr::null(),
+                    sk.as_ptr(),
+                    cdir.as_ptr(),
+                    &mut err
+                )
+                .is_null()
+            );
+            assert_eq!(err, -1);
+            let bad = [0xffu8; 32];
+            assert!(
+                n42_verifier_init_with_key_ex(1, g.as_ptr(), bad.as_ptr(), cdir.as_ptr(), &mut err)
+                    .is_null()
+            );
+            assert_eq!(err, -8);
+            let empty = std::ffi::CString::new("").unwrap();
+            assert!(
+                n42_verifier_init_with_key_ex(1, g.as_ptr(), sk.as_ptr(), empty.as_ptr(), &mut err)
+                    .is_null()
+            );
+            assert_eq!(err, -1);
+        }
+        let (ctx, err) = init_with_key_ex(1, g, &sk, dir.path());
+        assert!(!ctx.is_null());
+        assert_eq!(err, 0);
+        // Already open: record state, through the same or another directory.
+        let (second, err) = init_with_key_ex(1, g, &sk, dir.path());
+        assert!(second.is_null());
+        assert_eq!(err, -6);
+        let other_dir = tempfile::tempdir().unwrap();
+        let (second, err) = init_with_key_ex(1, g, &sk, other_dir.path());
+        assert!(second.is_null());
+        assert_eq!(err, -6);
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    /// M3: two contexts for one key through two directories would each sign
+    /// their own hash at a height; the second open is refused.
+    #[test]
+    fn test_ffi_same_key_two_directories_refused() {
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let sk = gen_key();
+        let a = init_with_key(4242, [9u8; 32], &sk, dir_a.path());
+        assert_eq!(unsafe { n42_set_signed_floor(a, 0) }, 0);
+        sign(a, 10, 0xaa).unwrap();
+        assert!(init_with_key(4242, [9u8; 32], &sk, dir_b.path()).is_null());
+        unsafe { n42_verifier_free(a) };
+    }
+
+    /// M2: the same header with another receipts root is a second message.
+    #[test]
+    fn test_ffi_same_hash_other_receipts_root_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 0) }, 0);
+        let first = sign_with_root(ctx, 10, 1, 0xe1).unwrap();
+        assert_eq!(sign_with_root(ctx, 10, 1, 0xe2).unwrap_err(), 4);
+        // The identical message is re-signed, to the same signature.
+        let again = sign_with_root(ctx, 10, 1, 0xe1).unwrap();
+        assert_eq!(first.signature.to_bytes(), again.signature.to_bytes());
+        unsafe { n42_verifier_free(ctx) };
+        // Still refused after a restart.
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert_eq!(record_info(ctx)["format_version"], 2);
+        assert_eq!(sign_with_root(ctx, 10, 1, 0xe2).unwrap_err(), 4);
+        sign_with_root(ctx, 10, 1, 0xe1).unwrap();
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    /// Two threads sign through one context: no height gets two messages.
+    #[test]
+    fn test_ffi_two_threads_one_context_never_sign_two_hashes() {
+        const HEIGHTS: u64 = 48;
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 0) }, 0);
+        let addr = ctx as usize;
+        let start = std::sync::Barrier::new(2);
+        // Each thread offers its own hash at every height.
+        let signed: Vec<Vec<u64>> = std::thread::scope(|s| {
+            let handles: Vec<_> = [1u8, 2u8]
+                .into_iter()
+                .map(|hash| {
+                    let start = &start;
+                    s.spawn(move || {
+                        let ctx = addr as *mut VerifierContext;
+                        start.wait();
+                        (1..=HEIGHTS)
+                            .filter(|h| match sign(ctx, *h, hash) {
+                                Ok(receipt) => {
+                                    assert_eq!(receipt.block_hash, B256::repeat_byte(hash));
+                                    receipt.verify_signature().unwrap();
+                                    true
+                                }
+                                Err(code) => {
+                                    assert_eq!(code, 4);
+                                    false
+                                }
+                            })
+                            .collect::<Vec<u64>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let (by_1, by_2) = (&signed[0], &signed[1]);
+        assert!(
+            by_1.iter().all(|h| !by_2.contains(h)),
+            "a height was signed with two hashes: {by_1:?} / {by_2:?}"
+        );
+        assert!(by_1.len() + by_2.len() >= 1);
+        assert_eq!(
+            record_info(ctx)["entries"],
+            (by_1.len() + by_2.len()) as u64
+        );
+        unsafe { n42_verifier_free(ctx) };
+
+        // The durable record agrees with what each thread was given.
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        for (winner, loser, heights) in [(1u8, 2u8, by_1), (2u8, 1u8, by_2)] {
+            for h in heights {
+                assert_eq!(sign(ctx, *h, loser).unwrap_err(), 4);
+                sign(ctx, *h, winner).unwrap();
+            }
+        }
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    /// H1 through the FFI: an unreadable record yields no context at all, so
+    /// nothing can be signed, and the record is intact once it is readable.
+    #[cfg(unix)]
+    #[test]
+    fn test_ffi_unreadable_record_fails_init_then_sign_is_still_bound() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 999) }, 0);
+        for h in 1000..=1010 {
+            sign(ctx, h, 0xaa).unwrap();
+        }
+        unsafe { n42_verifier_free(ctx) };
+        let rec = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "rec"))
+            .unwrap();
+        std::fs::set_permissions(&rec, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&rec).is_ok() {
+            // Running as root: mode bits do not make the file unreadable.
+            return;
+        }
+        let (ctx, err) = init_with_key_ex(4242, [9u8; 32], &sk, dir.path());
+        assert!(ctx.is_null());
+        assert_eq!(err, -7);
+        assert!(init_with_key(4242, [9u8; 32], &sk, dir.path()).is_null());
+
+        std::fs::set_permissions(&rec, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        let info = record_info(ctx);
+        assert_eq!(info["load"], "loaded");
+        assert_eq!(info["signed_floor"], 999);
+        assert_eq!(info["entries"], 11);
+        // The probe from the review: 1005, then 1006 with another hash.
+        assert_eq!(sign(ctx, 1005, 0xbb).unwrap_err(), 4);
+        assert_eq!(sign(ctx, 1006, 0xbb).unwrap_err(), 4);
+        sign(ctx, 1011, 0xbb).unwrap();
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    // ── M1: the V1 packet's block number must be the header's ──
+
+    fn v1_packet(header_number: u64, labelled: u64) -> Vec<u8> {
+        use alloy_rlp::Encodable;
+        // An empty post-Cancun block that the dev chain spec executes.
+        let header = alloy_consensus::Header {
+            number: header_number,
+            timestamp: 1,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(7),
+            withdrawals_root: Some(alloy_consensus::constants::EMPTY_WITHDRAWALS),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            // EIP-7685: sha256 of no requests.
+            requests_hash: Some(B256::from_slice(&Sha256::digest([]))),
+            ..Default::default()
+        };
+        let mut rlp = Vec::new();
+        header.encode(&mut rlp);
+        let packet = n42_mobile::packet::VerificationPacket {
+            block_hash: header.hash_slow(),
+            block_number: labelled,
+            parent_hash: header.parent_hash,
+            state_root: header.state_root,
+            transactions_root: header.transactions_root,
+            timestamp: header.timestamp,
+            gas_limit: header.gas_limit,
+            beneficiary: header.beneficiary,
+            header_rlp: rlp.into(),
+            transactions: vec![],
+            witness_accounts: vec![],
+            uncached_bytecodes: vec![],
+            lowest_block_number: None,
+            block_hashes: vec![],
+        };
+        n42_mobile::packet::encode_packet(&packet).unwrap()
+    }
+
+    #[test]
+    fn test_v1_block_number_must_match_header() {
+        use alloy_rlp::Encodable;
+        let header = alloy_consensus::Header {
+            number: 7,
+            ..Default::default()
+        };
+        let mut rlp = Vec::new();
+        header.encode(&mut rlp);
+        assert_eq!(v1_block_number(7, &rlp).unwrap(), 7);
+        for label in [0, 6, 8, u64::MAX] {
+            let err = v1_block_number(label, &rlp).unwrap_err();
+            assert!(matches!(err, FfiError::VerifyFailed(_)));
+            assert!(err.to_string().contains("does not match header number 7"));
+        }
+        assert!(matches!(
+            v1_block_number(7, &[0xff, 0xfe]),
+            Err(FfiError::VerifyFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_verify_and_send_refuses_v1_number_mismatch() {
+        let ctx = unsafe { n42_verifier_init(4242) };
+        // A valid header at height 7, labelled 2^64-1 (the review's probe) and 8.
+        for label in [u64::MAX, 8] {
+            let bytes = v1_packet(7, label);
+            assert!(!is_v2_wire_format(&bytes));
+            assert_eq!(
+                unsafe { n42_verify_and_send(ctx, bytes.as_ptr(), bytes.len()) },
+                2
+            );
+        }
+        // Nothing was recorded or signed.
+        let info = record_info(ctx);
+        assert_eq!(info["entries"], 0);
+        assert!(info["last_signed_height"].is_null());
+        // The correctly labelled packet is not stopped by the number check:
+        // it is verified, recorded at the header's height and signed.
+        let bytes = v1_packet(7, 7);
+        let code = unsafe { n42_verify_and_send(ctx, bytes.as_ptr(), bytes.len()) };
+        assert_eq!(code, 0);
+        assert_eq!(record_info(ctx)["last_signed_height"], 7);
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    /// N2 through the FFI: after a corrupt record the first block does not
+    /// set the floor; code 6 until the app sets it, also after a restart.
+    #[test]
+    fn test_ffi_corrupt_record_requires_explicit_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 999) }, 0);
+        for h in 1000..=1010 {
+            sign(ctx, h, 0xaa).unwrap();
+        }
+        unsafe { n42_verifier_free(ctx) };
+        let rec = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "rec"))
+            .unwrap();
+        // The review's probe: the file shortened by one byte.
+        let bytes = std::fs::read(&rec).unwrap();
+        std::fs::write(&rec, &bytes[..bytes.len() - 1]).unwrap();
+
+        for _restart in 0..2 {
+            let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+            let info = record_info(ctx);
+            assert_eq!(info["load"], "corrupt");
+            assert_eq!(info["floor_required"], true);
+            assert_eq!(info["floor_pending"], true);
+            assert_eq!(info["salvaged_min_floor"], 1010);
+            assert_eq!(sign(ctx, 1000, 0xbb).unwrap_err(), 6);
+            assert_eq!(sign(ctx, 1005, 0xbb).unwrap_err(), 6);
+            assert_eq!(sign(ctx, 2000, 0xbb).unwrap_err(), 6);
+            assert!(record_info(ctx)["signed_floor"].is_null());
+            unsafe { n42_verifier_free(ctx) };
+        }
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        // A floor below the salvaged height is raised to it.
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 1003) }, 0);
+        let info = record_info(ctx);
+        assert_eq!(info["signed_floor"], 1010);
+        assert_eq!(info["floor_required"], false);
+        assert_eq!(sign(ctx, 1005, 0xbb).unwrap_err(), 4);
+        assert_eq!(sign(ctx, 1010, 0xbb).unwrap_err(), 4);
+        sign(ctx, 1011, 0xbb).unwrap();
+        unsafe { n42_verifier_free(ctx) };
+    }
+
+    /// N4 through the FFI: a newer record format has its own code.
+    #[test]
+    fn test_ffi_newer_record_version_fails_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = gen_key();
+        let ctx = init_with_key(4242, [9u8; 32], &sk, dir.path());
+        assert_eq!(unsafe { n42_set_signed_floor(ctx, 0) }, 0);
+        sign(ctx, 1, 1).unwrap();
+        unsafe { n42_verifier_free(ctx) };
+        let rec = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "rec"))
+            .unwrap();
+        let mut bytes = std::fs::read(&rec).unwrap();
+        bytes.truncate(bytes.len() - 32);
+        bytes[7] = 3;
+        let sum = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&sum);
+        std::fs::write(&rec, &bytes).unwrap();
+        let (ctx, err) = init_with_key_ex(4242, [9u8; 32], &sk, dir.path());
+        assert!(ctx.is_null());
+        assert_eq!(err, -10);
+        assert_eq!(std::fs::read(&rec).unwrap(), bytes);
     }
 }

@@ -7222,11 +7222,14 @@ dependencies = [
 name = "n42-mobile-ffi"
 version = "0.5.1"
 dependencies = [
+ "alloy-consensus",
  "alloy-primitives",
+ "alloy-rlp",
  "bincode",
  "blst",
  "hex",
  "jni 0.22.4",
+ "libc",
  "n42-bmt-core",
  "n42-chainspec",
  "n42-execution",
@@ -7240,6 +7243,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
