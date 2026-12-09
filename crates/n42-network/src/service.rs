@@ -7592,14 +7592,34 @@ mod tests {
         assert_eq!(unbound_direct_exchange(false).await, (false, false));
     }
 
+    /// The AM36 test messages for the direct stream: a QC of `view`.
+    fn direct_test_qc(view: u64) -> crate::h2_wire::H2QuorumCertificate {
+        crate::h2_wire::H2QuorumCertificate {
+            view,
+            block_hash: B256::repeat_byte(0x44),
+            aggregate_signature: vec![0xaa; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+        }
+    }
+
+    fn direct_test_proposal(view: u64, justify_view: u64) -> H2Message {
+        H2Message::Proposal(crate::h2_wire::H2Proposal {
+            view,
+            block_hash: B256::repeat_byte(0x45),
+            justify_qc: direct_test_qc(justify_view),
+            proposer: 0,
+            signature: n42_primitives::BlsSecretKey::random()
+                .unwrap()
+                .sign(b"am36"),
+            prepare_qc: None,
+            tx_root_hash: B256::ZERO,
+        })
+    }
+
     /// What a member is handed from the `hotstuff_direct` stream of an
-    /// authorized peer that sends, in order, a proposal whose justify QC is
-    /// for the proposal's own view, one whose justify QC is for a later
-    /// view, a Decide whose commit QC is for another view, and a proposal
-    /// whose justify QC is for the view before: the views of the proposals
-    /// and Decides handed up, in arrival order.
-    async fn direct_stream_views_handed_up(profile1: bool) -> Vec<u64> {
-        use crate::h2_wire::{H2Decide, H2Proposal, H2QuorumCertificate};
+    /// authorized peer that sends `messages` one after another: the views of
+    /// the messages handed up, in arrival order.
+    async fn direct_stream_views_handed_up(profile1: bool, messages: Vec<H2Message>) -> Vec<u64> {
         use futures::StreamExt;
         use libp2p::swarm::SwarmEvent;
 
@@ -7660,35 +7680,6 @@ mod tests {
         .expect("listener ready");
         let service_task = tokio::spawn(service.run());
 
-        let qc = |view| H2QuorumCertificate {
-            view,
-            block_hash: B256::repeat_byte(0x44),
-            aggregate_signature: vec![0xaa; 96],
-            signers_bitmap: vec![4, 0, 0x0f],
-        };
-        let proposal = |view, justify_view| {
-            H2Message::Proposal(H2Proposal {
-                view,
-                block_hash: B256::repeat_byte(0x45),
-                justify_qc: qc(justify_view),
-                proposer: 0,
-                signature: n42_primitives::BlsSecretKey::random()
-                    .unwrap()
-                    .sign(b"am36"),
-                prepare_qc: None,
-                tx_root_hash: B256::ZERO,
-            })
-        };
-        let messages = [
-            proposal(200, 200),
-            proposal(201, 204),
-            H2Message::Decide(H2Decide {
-                view: 202,
-                block_hash: B256::repeat_byte(0x44),
-                commit_qc: qc(201),
-            }),
-            proposal(203, 202),
-        ];
         let mut to_send = messages
             .iter()
             .map(|message| encode_gov5_gossip_message(message).unwrap())
@@ -7770,12 +7761,31 @@ mod tests {
         handed_up
     }
 
+    /// A proposal whose justify QC is for its own view, one whose justify QC
+    /// is for a later view, a Decide whose commit QC is for another view,
+    /// and a proposal whose justify QC is for the view before.
+    fn direct_test_am36_messages() -> Vec<H2Message> {
+        vec![
+            direct_test_proposal(200, 200),
+            direct_test_proposal(201, 204),
+            H2Message::Decide(crate::h2_wire::H2Decide {
+                view: 202,
+                block_hash: B256::repeat_byte(0x44),
+                commit_qc: direct_test_qc(201),
+            }),
+            direct_test_proposal(203, 202),
+        ]
+    }
+
     /// AM36 item 5 on the direct stream (Profile 1): of the four messages
     /// only the proposal whose justify QC is for an earlier view reaches the
     /// node; the gossip topics refuse the same three.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn profile1_direct_stream_drops_h2_messages_with_a_field_out_of_range() {
-        assert_eq!(direct_stream_views_handed_up(true).await, vec![203]);
+        assert_eq!(
+            direct_stream_views_handed_up(true, direct_test_am36_messages()).await,
+            vec![203]
+        );
     }
 
     /// Off Profile 1 the direct stream applies no AM36 rule, as the gossip
@@ -7784,8 +7794,59 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_direct_stream_range_check_is_profile1_only() {
         assert_eq!(
-            direct_stream_views_handed_up(false).await,
+            direct_stream_views_handed_up(false, direct_test_am36_messages()).await,
             vec![200, 201, 202, 203]
+        );
+    }
+
+    /// Ruled 2026-12-09: a Timeout's or a TC's HighQC view is not bounded by
+    /// the message's view. On the Profile-1 direct stream a Timeout, a Vote
+    /// carrying a TC and a NewView whose HighQC is at or above their view
+    /// are all handed up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile1_direct_stream_hands_up_a_high_qc_at_or_above_the_view() {
+        use crate::h2_wire::{H2NewView, H2Timeout, H2TimeoutCertificate, H2Vote};
+        let signature = n42_primitives::BlsSecretKey::random()
+            .unwrap()
+            .sign(b"am36");
+        let tc = |view, high| H2TimeoutCertificate {
+            view,
+            aggregate_signature: vec![0xaa; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+            high_qc: direct_test_qc(high),
+        };
+        let messages = vec![
+            H2Message::Timeout(H2Timeout {
+                view: 300,
+                high_qc: direct_test_qc(300),
+                sender: 0,
+                signature: signature.clone(),
+                high_tc: None,
+            }),
+            H2Message::Timeout(H2Timeout {
+                view: 301,
+                high_qc: direct_test_qc(304),
+                sender: 0,
+                signature: signature.clone(),
+                high_tc: Some(tc(300, 303)),
+            }),
+            H2Message::Vote(H2Vote {
+                view: 302,
+                block_hash: B256::repeat_byte(0x45),
+                voter: 0,
+                signature: signature.clone(),
+                high_tc: Some(tc(301, 305)),
+            }),
+            H2Message::NewView(H2NewView {
+                view: 303,
+                timeout_certificate: tc(302, 306),
+                leader: 0,
+                signature,
+            }),
+        ];
+        assert_eq!(
+            direct_stream_views_handed_up(true, messages).await,
+            vec![300, 301, 302, 303]
         );
     }
 

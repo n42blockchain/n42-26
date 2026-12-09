@@ -1,5 +1,7 @@
 use alloy_primitives::B256;
-use n42_primitives::consensus::{ConsensusMessage, PrepareQC, Proposal, ViewNumber};
+use n42_primitives::consensus::{
+    ConsensusMessage, PrepareQC, Proposal, QuorumCertificate, ViewNumber,
+};
 
 use super::state_machine::{ConsensusEngine, EngineOutput, EquivocationKind, SignedMessage};
 use crate::error::{ConsensusError, ConsensusResult};
@@ -271,14 +273,14 @@ impl ConsensusEngine {
     }
 
     /// AM36 item 5: a proposal's justify QC is for an earlier view than the
-    /// proposal. One that is not is malformed and refused here, before
-    /// anything in it is used and before any state changes for it: no vote,
-    /// no vote journal entry, no view change, no buffering. This is the one
-    /// place such a proposal is refused; every path a proposal takes calls
-    /// it (the message dispatch, and `process_proposal` for the replay of
-    /// the future-view buffer). Without it such a proposal from the leader
-    /// of its view moved the lock to the QC, possibly above the current
-    /// view, and had the Round-1 vote recorded.
+    /// proposal. One that is not is malformed and refused here, the one
+    /// place such a proposal is refused: no vote, no vote journal entry, no
+    /// lock update from the proposal, no buffering. Every path a proposal
+    /// takes calls it (the message dispatch, and `process_proposal` for the
+    /// replay of the future-view buffer). The refusal is decided first; the
+    /// verified justify QC is then handed on as a QC received on its own
+    /// ([`Self::embedded_qc_of_rejected_proposal`]), and the refusal is
+    /// returned whatever that does.
     pub(super) fn refuse_justify_not_below_view(
         &mut self,
         proposal: &Proposal,
@@ -286,26 +288,65 @@ impl ConsensusEngine {
         if proposal.justify_qc.view < proposal.view {
             return Ok(());
         }
-        self.embedded_qc_of_rejected_proposal(&proposal.justify_qc);
-        Err(ConsensusError::InvalidQC {
+        let refusal = ConsensusError::InvalidQC {
             view: proposal.view,
             reason: format!(
                 "{} (justify QC view {})",
                 super::quorum::AM36_JUSTIFY_NOT_BELOW_VIEW,
                 proposal.justify_qc.view
             ),
-        })
+        };
+        self.embedded_qc_of_rejected_proposal(&proposal.justify_qc, proposal.view);
+        Err(refusal)
     }
 
-    /// What happens to the justify QC of a proposal refused by
-    /// [`Self::refuse_justify_not_below_view`].
+    /// Rule A (n42-52, 2026-12-09): the justify QC of a proposal refused by
+    /// [`Self::refuse_justify_not_below_view`] goes the way a QC received on
+    /// its own goes, after the same verification and through the same
+    /// state changes:
     ///
-    /// HELD pending the coordinator's ruling (2026-12-09). The body does
-    /// nothing: the QC is dropped with the proposal. The alternative under
-    /// consideration is to treat it as a QC received on its own (verify it,
-    /// then the late-QC adoption or the QC jump, as for any other message's
-    /// QC); that would be done here and nowhere else.
-    fn embedded_qc_of_rejected_proposal(&mut self, _qc: &n42_primitives::QuorumCertificate) {}
+    /// - The genesis QC (view 0) is skipped: it moves nothing.
+    /// - QC view below the current view: the late-QC adoption of a late
+    ///   Timeout's high QC (AM38 item 1, [`Self::adopt_qc_if_higher`]),
+    ///   which verifies the QC and adopts it as the lock when above it.
+    /// - QC view at or above the current view: verified first (either
+    ///   domain, as the QC jump of a Timeout or a NewView verifies it), then
+    ///   [`Self::jump_to_verified_qc`]: lock and view move together to
+    ///   `qc.view + 1` through the normal view advance (entry record,
+    ///   timers, buffered replay). This also takes a node out of a restart
+    ///   whose durable lock is above its snapshot view, where an honest
+    ///   leader proposes with a justify QC at or above its view.
+    ///
+    /// Neither leaves a lock at or above the current view. A QC that does
+    /// not verify changes nothing, and its error is only logged: the
+    /// proposal's refusal is what the caller gets.
+    fn embedded_qc_of_rejected_proposal(&mut self, qc: &QuorumCertificate, proposal_view: u64) {
+        if qc.view == 0 {
+            return;
+        }
+        if qc.view < self.round_state.current_view() {
+            self.adopt_qc_if_higher(qc, false);
+            return;
+        }
+        if let Err(error) = self.verify_qc_any_domain_or_known(qc) {
+            tracing::debug!(target: "n42::cl::proposal",
+                view = proposal_view,
+                qc_view = qc.view,
+                %error,
+                "the justify QC of a refused proposal does not verify; nothing moves"
+            );
+            return;
+        }
+        self.note_verified_qc(qc);
+        if let Err(error) = self.jump_to_verified_qc(qc, proposal_view) {
+            tracing::debug!(target: "n42::cl::proposal",
+                view = proposal_view,
+                qc_view = qc.view,
+                %error,
+                "the QC jump for a refused proposal's justify QC did not happen"
+            );
+        }
+    }
 
     /// Processes a proposal from the leader.
     pub(super) fn process_proposal(&mut self, proposal: Proposal) -> ConsensusResult<()> {

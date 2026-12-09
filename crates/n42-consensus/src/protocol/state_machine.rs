@@ -11987,7 +11987,8 @@ mod tests {
     }
 
     // ── AM36 item 5 in the engine: a proposal whose justify QC is not for an
-    // earlier view is refused before anything changes ──
+    // earlier view is refused; its verified QC goes the way of a QC received
+    // on its own (rule A) ──
 
     type JqcParts = (
         ConsensusEngine,
@@ -12033,25 +12034,39 @@ mod tests {
         (engine, sks, vs, output_rx, log)
     }
 
-    /// What a refused proposal must leave as it was: the view, the phase,
-    /// the voted view, the buffer, the equivocation tracker and the vote
-    /// log. The lock is not part of it: what becomes of the proposal's QC is
-    /// [`ConsensusEngine::embedded_qc_of_rejected_proposal`]'s decision
-    /// (see `the_qc_of_a_refused_proposal_is_currently_dropped`).
-    fn jqc_state(engine: &ConsensusEngine, log: &RecordingVoteLog) -> String {
-        format!(
-            "view={} phase={:?} last_voted={} buffered={} tracker={} log={:?}",
-            engine.current_view(),
-            engine.round_state.phase(),
-            engine.last_voted_view(),
-            engine.future_msg_buffer.len(),
-            engine.proposal_equivocation_tracker.len(),
-            log.0.lock().unwrap(),
-        )
-    }
-
     fn jqc_outputs(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<EngineOutput> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn jqc_has_vote(outputs: &[EngineOutput]) -> bool {
+        outputs.iter().any(|o| {
+            matches!(
+                o,
+                EngineOutput::SendToValidator(
+                    _,
+                    ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)
+                ) | EngineOutput::BroadcastMessage(
+                    ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)
+                ) | EngineOutput::ExecuteBlock(_)
+            )
+        })
+    }
+
+    /// Rule A's invariant: no lock at or above the current view.
+    fn jqc_assert_lock_below_view(engine: &ConsensusEngine, tag: &str) {
+        assert!(
+            engine.locked_qc().view < engine.current_view(),
+            "{tag}: lock {} not below view {}",
+            engine.locked_qc().view,
+            engine.current_view()
+        );
+    }
+
+    fn jqc_refused(result: &ConsensusResult<()>, view: ViewNumber) -> bool {
+        matches!(
+            result,
+            Err(ConsensusError::InvalidQC { view: v, reason }) if *v == view && reason.contains("AM36")
+        )
     }
 
     const JQC_B: B256 = B256::repeat_byte(0x55); // the proposal's block
@@ -12062,9 +12077,11 @@ mod tests {
     /// correctly signed proposal from the leader of its view whose valid
     /// justify QC is for the same or a later view is refused wherever the
     /// engine stands (at the view, below it inside and beyond the buffering
-    /// window, above it): no vote, no vote journal entry, no view move, no
-    /// buffering, no output. Importing and checking the block afterwards
-    /// gives no vote.
+    /// window, above it): no vote, no vote journal entry, no buffering, no
+    /// equivocation-tracker entry, no block execution; importing and
+    /// checking the block afterwards gives no vote. The QC goes the way of a
+    /// standalone QC: a jump to `qc.view + 1` when it is at or above the
+    /// view, else adopted as the lock. The lock is below the view after it.
     #[test]
     fn a_proposal_whose_justify_is_not_below_its_view_is_refused() {
         let mut cases = 0u32;
@@ -12085,7 +12102,7 @@ mod tests {
                                 let (mut engine, sks, vs, mut rx, log) =
                                     jqc_engine(n, current, last_voted, v);
                                 let qc = am33_qc(&engine, justify_view, JQC_BP, commit, &sks, &vs);
-                                let proposal = v131_proposal(&engine, v, JQC_B, qc, &sks);
+                                let proposal = v131_proposal(&engine, v, JQC_B, qc.clone(), &sks);
                                 let import = || ConsensusEvent::BlockImportedWithParent {
                                     block_hash: JQC_B,
                                     parent_hash: JQC_BP,
@@ -12093,7 +12110,6 @@ mod tests {
                                 if import_first {
                                     engine.process_event(import()).unwrap();
                                 }
-                                let before = jqc_state(&engine, &log);
                                 let _ = jqc_outputs(&mut rx);
                                 let tag = format!(
                                     "n={n} v={v} current={current} last_voted={last_voted} justify={justify_view} commit={commit} import_first={import_first}"
@@ -12102,16 +12118,24 @@ mod tests {
                                 let result = engine.process_event(ConsensusEvent::Message(
                                     ConsensusMessage::Proposal(proposal.clone()),
                                 ));
-                                assert!(
-                                    matches!(
-                                        &result,
-                                        Err(ConsensusError::InvalidQC { view, reason })
-                                            if *view == v && reason.contains("AM36")
-                                    ),
-                                    "{tag}: {result:?}"
-                                );
-                                assert_eq!(jqc_state(&engine, &log), before, "{tag}");
-                                assert!(jqc_outputs(&mut rx).is_empty(), "{tag}");
+                                assert!(jqc_refused(&result, v), "{tag}: {result:?}");
+                                jqc_assert_lock_below_view(&engine, &tag);
+                                // Rule A: the standalone-QC outcome.
+                                let (view, lock) = if justify_view >= current {
+                                    (justify_view + 1, justify_view)
+                                } else {
+                                    (current, justify_view)
+                                };
+                                assert_eq!(engine.current_view(), view, "{tag}");
+                                assert_eq!(engine.locked_qc().view, lock, "{tag}");
+                                assert_eq!(engine.locked_qc().block_hash, JQC_BP, "{tag}");
+                                // Nothing for the proposal itself.
+                                assert_eq!(engine.last_voted_view(), last_voted, "{tag}");
+                                assert_eq!(engine.durable_locked_qc().view, 0, "{tag}");
+                                assert!(engine.future_msg_buffer.is_empty(), "{tag}");
+                                assert!(engine.proposal_equivocation_tracker.is_empty(), "{tag}");
+                                assert!(log.0.lock().unwrap().is_empty(), "{tag}");
+                                assert!(!jqc_has_vote(&jqc_outputs(&mut rx)), "{tag}");
 
                                 // The block arriving and being checked later
                                 // releases no vote for the refused proposal.
@@ -12124,31 +12148,18 @@ mod tests {
                                         parent_hash: JQC_BP,
                                     })
                                     .unwrap();
-                                assert_eq!(jqc_state(&engine, &log), before, "{tag}");
-                                assert!(
-                                    !jqc_outputs(&mut rx).iter().any(|o| matches!(
-                                        o,
-                                        EngineOutput::SendToValidator(
-                                            _,
-                                            ConsensusMessage::Vote(_)
-                                                | ConsensusMessage::CommitVote(_)
-                                        ) | EngineOutput::BroadcastMessage(
-                                            ConsensusMessage::Vote(_)
-                                                | ConsensusMessage::CommitVote(_)
-                                        )
-                                    )),
-                                    "{tag}"
-                                );
-                                // The same bytes again are refused again.
-                                assert!(
-                                    engine
-                                        .process_event(ConsensusEvent::Message(
-                                            ConsensusMessage::Proposal(proposal)
-                                        ))
-                                        .is_err(),
-                                    "{tag}"
-                                );
-                                assert_eq!(jqc_state(&engine, &log), before, "{tag}");
+                                assert!(!jqc_has_vote(&jqc_outputs(&mut rx)), "{tag}");
+                                // The same bytes again are refused again and
+                                // move nothing further.
+                                let again = engine.process_event(ConsensusEvent::Message(
+                                    ConsensusMessage::Proposal(proposal),
+                                ));
+                                assert!(jqc_refused(&again, v), "{tag}: {again:?}");
+                                assert_eq!(engine.current_view(), view, "{tag}");
+                                assert_eq!(engine.locked_qc().view, lock, "{tag}");
+                                assert_eq!(engine.last_voted_view(), last_voted, "{tag}");
+                                assert!(log.0.lock().unwrap().is_empty(), "{tag}");
+                                assert!(!jqc_has_vote(&jqc_outputs(&mut rx)), "{tag}");
                                 cases += 1;
                             }
                         }
@@ -12160,52 +12171,207 @@ mod tests {
         assert_eq!(cases, 2 * 12 * 4 * 2 * 2);
     }
 
+    /// Rule A (a): a justify QC for the proposal's own view v, at view v:
+    /// the node enters v + 1 locked on the QC, and nothing is voted in v.
+    #[test]
+    fn rule_a_a_qc_of_the_proposal_view_moves_the_node_to_the_next_view() {
+        let (mut engine, sks, vs, mut rx, log) = jqc_engine(7, 5, 0, 5);
+        let qc = am33_qc(&engine, 5, JQC_BP, false, &sks, &vs);
+        let proposal = v131_proposal(&engine, 5, JQC_B, qc.clone(), &sks);
+        let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+            proposal,
+        )));
+        assert!(jqc_refused(&result, 5), "{result:?}");
+        jqc_assert_lock_below_view(&engine, "a");
+        assert_eq!(engine.current_view(), 6);
+        assert_eq!(engine.locked_qc(), &qc);
+        assert_eq!(engine.last_voted_view(), 0);
+        assert!(log.0.lock().unwrap().is_empty());
+        let outputs = jqc_outputs(&mut rx);
+        assert!(!jqc_has_vote(&outputs));
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, EngineOutput::ViewChanged { new_view: 6 }))
+        );
+    }
+
+    /// Rule A (b): a justify QC three views above the proposal moves the
+    /// node to that QC's successor.
+    #[test]
+    fn rule_a_b_a_qc_above_the_proposal_view_moves_the_node_past_it() {
+        let (mut engine, sks, vs, mut rx, log) = jqc_engine(7, 5, 0, 5);
+        let qc = am33_qc(&engine, 8, JQC_BP, true, &sks, &vs);
+        let proposal = v131_proposal(&engine, 5, JQC_B, qc.clone(), &sks);
+        let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+            proposal,
+        )));
+        assert!(jqc_refused(&result, 5), "{result:?}");
+        jqc_assert_lock_below_view(&engine, "b");
+        assert_eq!(engine.current_view(), 9);
+        assert_eq!(engine.locked_qc(), &qc);
+        assert_eq!(engine.last_voted_view(), 0);
+        assert!(log.0.lock().unwrap().is_empty());
+        assert!(!jqc_has_vote(&jqc_outputs(&mut rx)));
+    }
+
+    /// Rule A (c): a justify QC that does not verify changes nothing, and
+    /// the proposal is still refused for AM36, not for the QC.
+    #[test]
+    fn rule_a_c_a_forged_qc_changes_nothing() {
+        for (current, justify_view) in [(5u64, 5u64), (5, 8), (7, 5), (7, 6)] {
+            let (mut engine, sks, vs, mut rx, log) = jqc_engine(7, current, 0, 5);
+            let mut qc = am33_qc(&engine, justify_view, JQC_BP, false, &sks, &vs);
+            qc.block_hash = B256::repeat_byte(0x52);
+            let proposal = v131_proposal(&engine, 5, JQC_B, qc, &sks);
+            let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )));
+            let tag = format!("current={current} justify={justify_view}");
+            assert!(jqc_refused(&result, 5), "{tag}: {result:?}");
+            assert_eq!(engine.current_view(), current, "{tag}");
+            assert_eq!(engine.locked_qc().view, 0, "{tag}");
+            jqc_assert_lock_below_view(&engine, &tag);
+            assert!(log.0.lock().unwrap().is_empty(), "{tag}");
+            assert!(jqc_outputs(&mut rx).is_empty(), "{tag}");
+        }
+    }
+
+    /// Rule A (d): whatever the QC's view relative to the node, the outcome
+    /// is the one of the same QC arriving as the high QC of a Timeout: below
+    /// the view, a late Timeout (AM38 item 1); at or above it, a Timeout
+    /// beyond the buffering window (the QC jump). Compared engine against
+    /// engine, not against fixed values.
+    #[test]
+    fn rule_a_d_the_qc_goes_the_way_of_a_timeouts_high_qc() {
+        use n42_primitives::consensus::TimeoutMessage;
+        for (current, v, justify_view) in [
+            (7u64, 5u64, 5u64),
+            (7, 5, 6),
+            (9, 6, 8),
+            (5, 5, 5),
+            (5, 5, 8),
+            (3, 5, 9),
+        ] {
+            let tag = format!("current={current} v={v} justify={justify_view}");
+            let (mut refused, sks, vs, _rx_a, _log_a) = jqc_engine(7, current, 0, v);
+            let (mut timed_out, _, _, _rx_b, _log_b) = jqc_engine(7, current, 0, v);
+            let qc = am33_qc(&refused, justify_view, JQC_BP, false, &sks, &vs);
+
+            let proposal = v131_proposal(&refused, v, JQC_B, qc.clone(), &sks);
+            let result = refused.process_event(ConsensusEvent::Message(
+                ConsensusMessage::Proposal(proposal),
+            ));
+            assert!(jqc_refused(&result, v), "{tag}: {result:?}");
+            jqc_assert_lock_below_view(&refused, &tag);
+
+            let timeout_view = if justify_view < current {
+                justify_view
+            } else {
+                current + FUTURE_VIEW_WINDOW + 1
+            };
+            let sender = 0u32;
+            let timeout = TimeoutMessage {
+                view: timeout_view,
+                high_qc: qc,
+                sender,
+                signature: timed_out.signing_profile.sign(
+                    &sks[sender as usize],
+                    &timed_out.signing_profile.timeout_message(timeout_view),
+                ),
+            };
+            timed_out
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(timeout)))
+                .unwrap();
+
+            assert_eq!(refused.current_view(), timed_out.current_view(), "{tag}");
+            assert_eq!(refused.locked_qc(), timed_out.locked_qc(), "{tag}");
+            assert_eq!(
+                refused.durable_locked_qc(),
+                timed_out.durable_locked_qc(),
+                "{tag}"
+            );
+        }
+    }
+
+    /// Review L1: after a restart the lock is the higher of the snapshot's
+    /// and `locked_qc.bin`, which can be above the snapshot view (the snapshot
+    /// of the lock's view failed to persist). After a TC at the lower view
+    /// the honest leader proposes with its own lock as justify, at or above
+    /// the view. The proposal is refused, nothing is voted, and rule A takes
+    /// the node to `lock.view + 1`, out of that state.
+    #[test]
+    fn rule_a_takes_a_restarted_node_with_a_lock_above_its_view_past_the_lock() {
+        for (view, lock_view) in [(6u64, 8u64), (6, 6), (7, 9)] {
+            let tag = format!("view={view} lock={lock_view}");
+            let (probe, sks, vs, _rx, _log) = jqc_engine(7, view, 0, view);
+            let lock = am33_qc(&probe, lock_view, JQC_BP, true, &sks, &vs);
+            let me = probe.my_index;
+            let (output_tx, mut rx) = mpsc::channel(256);
+            let log = Arc::new(RecordingVoteLog::default());
+            let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+                me,
+                sks[me as usize].clone(),
+                EpochManager::new(vs.clone()),
+                60_000,
+                120_000,
+                output_tx,
+                view,
+                lock.clone(),
+                QuorumCertificate::genesis(),
+                0,
+                0,
+                0,
+                log.clone(),
+            );
+            enable_test_h2(&mut engine);
+            engine.set_vote_rules(crate::VoteRules::PROFILE1);
+            assert!(engine.locked_qc().view >= engine.current_view(), "{tag}");
+
+            let proposal = v131_proposal(&engine, view, JQC_B, lock.clone(), &sks);
+            let result = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )));
+            assert!(jqc_refused(&result, view), "{tag}: {result:?}");
+            jqc_assert_lock_below_view(&engine, &tag);
+            assert_eq!(engine.current_view(), lock_view + 1, "{tag}");
+            assert_eq!(engine.locked_qc(), &lock, "{tag}");
+            engine
+                .process_event(ConsensusEvent::BlockImportedWithParent {
+                    block_hash: JQC_B,
+                    parent_hash: JQC_BP,
+                })
+                .unwrap();
+            assert_eq!(engine.last_voted_view(), 0, "{tag}");
+            assert!(log.0.lock().unwrap().is_empty(), "{tag}");
+            assert!(!jqc_has_vote(&jqc_outputs(&mut rx)), "{tag}");
+        }
+    }
+
     /// The check inside `process_proposal` itself, for a caller that does
-    /// not come through the message dispatch.
+    /// not come through the message dispatch: refused, nothing voted, and
+    /// the QC goes the standalone way.
     #[test]
     fn process_proposal_itself_refuses_a_justify_not_below_the_view() {
         for justify_view in [5u64, 6, 8] {
             let (mut engine, sks, vs, mut rx, log) = jqc_engine(7, 5, 0, 5);
             let qc = am33_qc(&engine, justify_view, JQC_BP, false, &sks, &vs);
             let proposal = v131_proposal(&engine, 5, JQC_B, qc, &sks);
-            let before = jqc_state(&engine, &log);
-            assert!(matches!(
-                engine.process_proposal(proposal),
-                Err(ConsensusError::InvalidQC { view: 5, .. })
-            ));
-            assert_eq!(jqc_state(&engine, &log), before);
-            assert!(jqc_outputs(&mut rx).is_empty());
-        }
-    }
-
-    /// The current body of `embedded_qc_of_rejected_proposal`: the QC of a
-    /// refused proposal is dropped, so the lock and the durable lock stay.
-    /// HELD pending the coordinator's ruling; this is the one test to change
-    /// if the helper is switched to treat the QC as one received on its own.
-    #[test]
-    fn the_qc_of_a_refused_proposal_is_currently_dropped() {
-        for (current, v) in [(5u64, 5u64), (3, 5), (7, 5)] {
-            for justify_view in [v, v + 1, v + 3] {
-                let (mut engine, sks, vs, _rx, _log) = jqc_engine(7, current, 0, v);
-                let qc = am33_qc(&engine, justify_view, JQC_BP, false, &sks, &vs);
-                let proposal = v131_proposal(&engine, v, JQC_B, qc, &sks);
-                assert!(
-                    engine
-                        .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                            proposal
-                        )))
-                        .is_err()
-                );
-                assert_eq!(engine.locked_qc().view, 0);
-                assert_eq!(engine.durable_locked_qc().view, 0);
-            }
+            let result = engine.process_proposal(proposal);
+            assert!(jqc_refused(&result, 5), "{result:?}");
+            jqc_assert_lock_below_view(&engine, "process_proposal");
+            assert_eq!(engine.current_view(), justify_view + 1);
+            assert_eq!(engine.locked_qc().view, justify_view);
+            assert_eq!(engine.last_voted_view(), 0);
+            assert!(log.0.lock().unwrap().is_empty());
+            assert!(!jqc_has_vote(&jqc_outputs(&mut rx)));
         }
     }
 
     /// The replay of the future-view buffer applies the same check: a
     /// proposal of this kind found in the buffer when its view is entered
     /// (it cannot get there through the dispatch, which refuses it first)
-    /// is refused on replay and changes nothing.
+    /// is refused on replay; nothing is voted and its QC moves the node on.
     #[test]
     fn a_buffered_proposal_is_checked_again_when_it_is_replayed() {
         for justify_view in [6u64, 7, 9] {
@@ -12225,24 +12391,14 @@ mod tests {
 
             engine.advance_to_view(6).unwrap();
 
-            assert_eq!(engine.current_view(), 6);
-            assert_eq!(engine.round_state.phase(), Phase::WaitingForProposal);
+            jqc_assert_lock_below_view(&engine, "replay");
+            assert_eq!(engine.current_view(), justify_view + 1);
+            assert_eq!(engine.locked_qc().view, justify_view);
             assert_eq!(engine.last_voted_view(), 0);
             assert!(engine.future_msg_buffer.is_empty());
             assert!(engine.proposal_equivocation_tracker.is_empty());
-            assert!(
-                log.0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .all(|line| !line.starts_with("vote:"))
-            );
-            assert!(!jqc_outputs(&mut rx).iter().any(|o| matches!(
-                o,
-                EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
-                    | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(_))
-                    | EngineOutput::ExecuteBlock(..)
-            )));
+            assert!(log.0.lock().unwrap().is_empty());
+            assert!(!jqc_has_vote(&jqc_outputs(&mut rx)));
         }
     }
 
