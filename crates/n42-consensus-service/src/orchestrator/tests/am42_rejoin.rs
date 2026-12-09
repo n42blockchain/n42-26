@@ -160,10 +160,24 @@ async fn time_out_view(orch: &mut ConsensusService) {
         .await;
 }
 
+/// Profile 1: a restart arms its first view timer at the base (`base_eff`),
+/// whatever the restored count; the count is kept, and `backoff` (the
+/// back-off timeout before the stop) is still `timeout(c)`, which sizes the
+/// timers of later views.
+fn assert_restart_timer(engine: &ConsensusEngine, backoff: Duration) {
+    let c = engine.consecutive_timeouts();
+    assert_eq!(
+        engine.pacemaker().armed_timeout(),
+        engine.pacemaker().timeout_duration(0),
+        "the first timer after a restart is the base"
+    );
+    assert_eq!(engine.pacemaker().timeout_duration(c), backoff, "c is kept");
+}
+
 /// A node killed in the middle of a back-off (no shutdown snapshot) and
-/// restarted from its persisted state arms its first view with the same
-/// consecutive-timeout count and the same timeout as before the crash,
-/// instead of the base timeout.
+/// restarted from its persisted state keeps its consecutive-timeout count,
+/// and (Profile 1) arms its first view at the base timeout, not at the
+/// back-off it had before the crash.
 #[tokio::test]
 async fn restart_mid_backoff_restores_consecutive_timeouts_and_armed_timeout() {
     let (base, max) = (12_000, 60_000);
@@ -214,7 +228,7 @@ async fn restart_mid_backoff_restores_consecutive_timeouts_and_armed_timeout() {
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
 
     // AM42 start entry once a quorum is connected: the view timer is armed
-    // with the restored `c`, not at the base timeout.
+    // at the base timeout; the restored `c` is kept.
     restarted.unbound_validator_peers = true;
     for _ in 0..restarted.quorum_peers_needed() {
         restarted.connected_peers.insert(PeerId::random());
@@ -223,7 +237,7 @@ async fn restart_mid_backoff_restores_consecutive_timeouts_and_armed_timeout() {
     assert_eq!(timeouts(&mut restarted), vec![view], "the start entry ran");
     assert_eq!(restarted.engine.current_view(), view);
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
-    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+    assert_restart_timer(&restarted.engine, armed);
 }
 
 /// How the node stops after the live part of a timeout-count test.
@@ -238,7 +252,8 @@ enum Stop {
 /// Live part of a timeout-count test: two timer timeouts each closed by a
 /// TC (view 3, c = 2, each view change persisted), then `in_view_3` runs in
 /// view 3 without a TC, then the node stops. Returns the view, `c` and the
-/// back-off timeout `timeout(c)` at the stop, which a restart arms. The live
+/// back-off timeout `timeout(c)` at the stop, which a restart keeps for
+/// later views (its own first timer is the base). The live
 /// view 3 timer itself is the Timeout repeat, armed at the base on Profile 1.
 async fn live_until_stop(
     dir: &std::path::Path,
@@ -325,7 +340,7 @@ async fn run_start_entry(restarted: &mut ConsensusService) -> Vec<u64> {
 
 /// A node killed after its timer Timeout(v) is durable but before a TC moves
 /// the view restarts with the `c` that Timeout belonged to (the snapshot,
-/// written on entering v, is one lower) and arms the same timeout. A repeat
+/// written on entering v, is one lower) and arms the base timeout. A repeat
 /// Timeout before the crash is not counted twice.
 #[tokio::test]
 async fn crash_after_timer_timeout_restores_the_count_it_raised() {
@@ -367,10 +382,10 @@ async fn crash_after_timer_timeout_restores_the_count_it_raised() {
 
     let mut restarted = restart_from_disk(dir.path());
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
-    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+    assert_restart_timer(&restarted.engine, armed);
     assert_eq!(run_start_entry(&mut restarted).await, vec![view]);
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
-    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+    assert_restart_timer(&restarted.engine, armed);
     assert_eq!(
         crate::persistence::load_timeout_count(&dir.path().join("vote_log.bin")),
         Some((3, 3)),
@@ -400,7 +415,7 @@ async fn graceful_stop_after_timer_timeout_restores_the_same_count() {
     );
     let restarted = restart_from_disk(dir.path());
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
-    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+    assert_restart_timer(&restarted.engine, armed);
 }
 
 /// An AM42 announce writes the same Timeout watermark but does not count:
@@ -433,7 +448,7 @@ async fn crash_after_am42_announce_keeps_the_uncounted_count() {
     );
     let restarted = restart_from_disk(dir.path());
     assert_eq!(restarted.engine.consecutive_timeouts(), c);
-    assert_eq!(restarted.engine.pacemaker().armed_timeout(), armed);
+    assert_restart_timer(&restarted.engine, armed);
 }
 
 /// S1: the snapshot is stale (its write failed after view 3), but the vote

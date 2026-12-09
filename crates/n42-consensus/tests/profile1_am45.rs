@@ -3,12 +3,15 @@
 //! d834ac440 `crates/n42/h2-consensus/testdata/profile1/AM45/`) against this
 //! node's derivation and pacemaker:
 //!
-//! - `gov5Cases` (8) and `cases` (15): `profile1_effective_timeouts(I, base,
-//!   max)` gives `(effectiveBaseMs, effectiveMaxMs)`.
-//! - `backoff`: the pacemaker built from the case's effective pair with a
-//!   committee of `n` has group `g` and `timeout(c)` for `c = 0..10`. Rows
-//!   with a timer above one day are derivation-only (AM45): only their
-//!   effective pair is checked.
+//! - `gov5Cases` (8) and `cases` (15): AM46 item 3 replaced AM45 item 1's
+//!   base lift (`base_eff = base`), so `profile1_effective_timeouts(I, base,
+//!   max)` gives the vector's pair only where AM45 lifted nothing; where it
+//!   lifted the base, the AM46 pair `(base, max(max, 5·base))` is checked
+//!   instead (AM46's own vector is `tests/profile1_am46.rs`).
+//! - `backoff`: the pacemaker built from the vector's effective pair with a
+//!   committee of `n` has group `g` and `timeout(c)` for `c = 0..10` (AM45
+//!   items 2 and 3, unchanged by AM46). Rows with a timer above one day are
+//!   derivation-only (AM45): only their effective pair is read.
 //!
 //! Each case prints PASS/FAIL (`--nocapture`); the test fails if any fails.
 
@@ -79,11 +82,17 @@ fn am45_cases_match_the_derivation() {
         }));
     let mut failed = Vec::new();
     for (label, case) in labelled {
-        let ((interval, base, max), expected) = case_rows(case);
+        let ((interval, base, max), am45) = case_rows(case);
         let got = profile1_effective_timeouts(interval, base, max);
+        // AM46: the vector's pair where AM45 did not lift the base.
+        let expected = if am45.0 == base {
+            am45
+        } else {
+            (base, max.max(base.saturating_mul(5)))
+        };
         let pass = got == expected;
         println!(
-            "{} {label}: (I {interval}, base {base}, max {max}) -> {got:?}, vector {expected:?}",
+            "{} {label}: (I {interval}, base {base}, max {max}) -> {got:?}, expected {expected:?} (AM45 vector {am45:?})",
             if pass { "PASS" } else { "FAIL" }
         );
         if !pass {
@@ -109,8 +118,9 @@ fn am45_backoff_matches_the_pacemaker() {
             .iter()
             .find(|case| case["name"] == name)
             .expect("the row's case");
-        let ((interval, base, max), _) = case_rows(case);
-        let (base_eff, max_eff) = profile1_effective_timeouts(interval, base, max);
+        // The back-off rule on the vector's own effective pair (AM46 keeps
+        // AM45 items 2 and 3; only the derivation of the pair changed).
+        let (_, (base_eff, max_eff)) = case_rows(case);
         let mut pass = (base_eff, max_eff)
             == (
                 number(&row["effectiveBaseMs"]),

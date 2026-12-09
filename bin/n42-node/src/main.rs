@@ -2272,13 +2272,15 @@ fn main() {
                 let (effective_base_ms, effective_max_ms) = config.effective_timeouts();
                 // The one start-up line with the genesis and effective view
                 // timers (consensus config from the Profile 1 genesis): the
-                // message and field names are the shared normative text.
+                // message and field names are the shared normative text
+                // (AM45 item 5; AM46 adds `viewTimerAnchor`).
                 info!(target: "n42::cli",
                     genesisBaseTimeoutMs = config.base_timeout_ms,
                     genesisMaxTimeoutMs = config.max_timeout_ms,
                     blockIntervalMs = config.block_interval_ms,
                     baseTimeoutMs = effective_base_ms,
                     maxTimeoutMs = effective_max_ms,
+                    viewTimerAnchor = "slot",
                     "HotStuff Profile-1 view timer"
                 );
                 config.consensus_config()
@@ -4683,6 +4685,16 @@ fn main() {
                 };
                 // E7a: the journalled timeout view holds on every start path.
                 consensus_engine.set_timeout_floor(last_timeout_view_from_disk);
+                // AM46: on Profile 1 the view timer counts from the slot grid
+                // (view entry: anchor + timeout(c); restart: anchor +
+                // base_eff). Installed before the count restore below, which
+                // arms the restart timer.
+                if let Some(config) = profile1.as_ref() {
+                    consensus_engine.set_view_timer_anchor(n42_consensus::ViewTimerAnchor::system(
+                        full_node.provider.chain_spec().genesis.timestamp,
+                        config.block_interval_ms,
+                    ));
+                }
                 // Liveness: the back-off count journalled with the last timer
                 // Timeout wins over the snapshot's when newer (a stop after
                 // Timeout(v) and before a TC left the snapshot one lower).
