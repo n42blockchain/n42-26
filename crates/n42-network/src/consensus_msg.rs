@@ -359,6 +359,9 @@ impl ConsensusMsgReceiver {
     /// peer cannot cycle views to buy more decodes and signature checks.
     fn admit(&mut self, peer: PeerId, key: (u8, u64), now: Instant, window: Duration) -> bool {
         let live = |at: &Instant| now.saturating_duration_since(*at) < window;
+        // A request means the peer is connected again: its entries are its
+        // own budget from here on, never evicted, even when it is refused.
+        self.departed.remove(&peer);
         if let Some(keys) = self.limits.get_mut(&peer) {
             if keys.get(&key).is_some_and(live) {
                 return false;
@@ -370,9 +373,6 @@ impl ConsensusMsgReceiver {
                 return false;
             }
         }
-        // A request means the peer is connected again: its entries are its
-        // own budget, never evicted.
-        self.departed.remove(&peer);
         if self.entries >= self.rate_limit_cap {
             self.prune(now, window);
             self.evict_departed();

@@ -452,3 +452,48 @@ fn the_sender_marks_support_only_on_zero() {
     sender.forget_peer(&d);
     assert_eq!(sender.targets([d], now), vec![d]);
 }
+
+/// A departed peer that comes back and is refused for a full budget is a
+/// connected peer again: its entries are not evicted for another peer.
+#[test]
+fn a_returning_full_peer_is_not_evictable() {
+    let v = v13();
+    let ctx = ctx(&v);
+    let keys = keys(&v);
+    let slots = verify_slots();
+    let mut receiver = ConsensusMsgReceiver::with_peer_limit(1);
+    let good = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+    let at_view = |view: u64| {
+        let mut bytes = good.clone();
+        let at = ENVELOPE_HEADER_LEN + 5;
+        bytes[at..at + 8].copy_from_slice(&view.to_le_bytes());
+        bytes
+    };
+    let now = Instant::now();
+    let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+    for (peer, base) in [(a, 1_000u64), (b, 2_000)] {
+        for i in 0..PER_PEER_KEYS as u64 {
+            answer(
+                &mut receiver,
+                &slots,
+                peer,
+                &at_view(base + i),
+                now,
+                ctx,
+                &keys,
+            );
+        }
+    }
+    receiver.forget_peer_at(&a, now);
+    // `a` reconnects and is refused (its budget is full): connected again.
+    assert_eq!(
+        answer(&mut receiver, &slots, a, &good, now, ctx, &keys),
+        RESULT_RATE_LIMITED
+    );
+    assert_eq!(
+        answer(&mut receiver, &slots, c, &good, now, ctx, &keys),
+        RESULT_RATE_LIMITED,
+        "no departed peer left to evict"
+    );
+    assert_eq!(receiver.rate_limit_entries(), 2 * PER_PEER_KEYS);
+}
