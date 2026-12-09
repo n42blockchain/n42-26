@@ -13,9 +13,13 @@
 //!   [`RESULT_INVALID`] or [`RESULT_RATE_LIMITED`] (not accepted now:
 //!   rate limit, no check slot, or a receiver that is not ready).
 //!
-//! Receiver order (fixed by the standard): rate limit by transport peer id,
-//! decode with the AM36 verdict gossip gives the same bytes, BLS check of the
-//! sender's signature, the delivered-to-engine set, engine.
+//! Receiver order (fixed by the standard; n42-52, 2026-12-09): rate limit by
+//! transport peer id, decode with the AM36 verdict gossip gives the same
+//! bytes (fail: 1), the committee that governs the Timeout's view (absent:
+//! 2), the sender's index against that committee (out of range: 1), a
+//! signature-check slot (none free: 2), BLS check of the sender's signature,
+//! the delivered-to-engine set, engine. Another kind than a Timeout is
+//! answered 0 after the decode and takes none of the later steps.
 //! - The rate-limit key is `(peer, message kind, view)`, read from the
 //!   envelope header alone; the window is `base_eff / 2` from the live timer.
 //!   The entry is recorded before decoding, so a request that fails decode or
@@ -102,6 +106,17 @@ pub const fn timeout_view(envelope: &H2V4Envelope) -> Option<u64> {
     match &envelope.message {
         H2Message::Timeout(timeout) => Some(timeout.view),
         _ => None,
+    }
+}
+
+/// Whether a Timeout envelope's sender index names a member of `keys`, the
+/// committee that governs its view. `false` for another kind.
+pub fn sender_in_committee(envelope: &H2V4Envelope, keys: &[BlsPublicKey]) -> bool {
+    match &envelope.message {
+        H2Message::Timeout(timeout) => {
+            usize::try_from(timeout.sender).is_ok_and(|index| index < keys.len())
+        }
+        _ => false,
     }
 }
 
@@ -339,9 +354,12 @@ impl ConsensusMsgReceiver {
 
     /// One request in the ruled order up to the signature check: rate
     /// limit, decode, AM36, the committee that governs the Timeout's view,
-    /// then a signature-check slot. Without that committee the answer is 2
-    /// and no slot is taken ([`Self::no_committee`]); with no slot free the
-    /// answer is 2 as well. Either way the budget entry stays consumed.
+    /// the sender's index against that committee, then a signature-check
+    /// slot. Without that committee the answer is 2 and no slot is taken
+    /// ([`Self::no_committee`]); a sender index that committee does not
+    /// have is answered 1, before a slot is asked for
+    /// ([`Self::not_a_member`]); with no slot free the answer is 2. In
+    /// every case the budget entry stays consumed.
     pub fn receive(
         &mut self,
         peer: PeerId,
@@ -358,6 +376,9 @@ impl ConsensusMsgReceiver {
                 else {
                     return Received::Answer(self.no_committee());
                 };
+                if !sender_in_committee(&envelope, keys) {
+                    return Received::Answer(self.not_a_member());
+                }
                 match slots.clone().try_acquire_owned() {
                     Ok(permit) => Received::Verify(envelope, keys.clone(), permit),
                     Err(_) => Received::Answer(self.busy()),
@@ -380,6 +401,16 @@ impl ConsensusMsgReceiver {
     fn no_committee(&mut self) -> u8 {
         self.count(RESULT_RATE_LIMITED);
         RESULT_RATE_LIMITED
+    }
+
+    /// A Timeout whose sender index the committee that governs its view
+    /// does not have: answered 1 once that committee is known, before a
+    /// slot is asked for and with no signature check, its rate-limit entry
+    /// kept (n42-52, 2026-12-09). The check needs only the committee, so a
+    /// full set of slots does not turn this 1 into a 2.
+    fn not_a_member(&mut self) -> u8 {
+        self.count(RESULT_INVALID);
+        RESULT_INVALID
     }
 
     /// The answer once the signature was checked: 0 when valid (whether or
