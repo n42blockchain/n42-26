@@ -35,11 +35,23 @@ On Profile 1 every view's committee is the genesis set:
 | Changes carried by a proposal | The H2-v4 proposal cannot carry them; an envelope with a non-zero `changes_hash` is invalid | `state_machine.rs:1129-1131` (AM5), `crates/n42-network/src/consensus_msg.rs` (the AM36 check in `judge`) |
 | Epoch boundaries | `carry_epoch_forward`: the epoch number advances, the set stays | `crates/n42-consensus/src/validator/epoch.rs:407-425`; test `a_chain_across_epoch_boundaries_passes_both_gates` in `profile1_reth_gate.rs` |
 
-Two paths are not guarded by a Profile-1 check of their own, and neither has anything to carry on Profile 1:
-a staged transition restored from a consensus snapshot (`bin/n42-node/src/main.rs:4573-4593`) and validator
-changes of a synced block (`crates/n42-consensus-service/src/orchestrator/state_mgmt.rs:1374-1378`). Both only
-replay what one of the refused paths above would have produced. I did not add guards there; a refusal at those two
-points would make the table complete without relying on that argument (follow-up, not AM42).
+**Correction (independent review of f4526043, `/data/n42-build/audit-notes/n42-26-pr157-review-f4526043.md`, L1
+and N3).** As first written, this paragraph named two unguarded paths and said neither "has anything to carry".
+That was wrong in two ways:
+
+- There were three unguarded paths, not two, and the widest was missing: a non-empty
+  `current_epoch_validators` in `consensus_state.json` becomes the node's current set at start
+  (`build_epoch_manager_for` in `bin/n42-node/src/main.rs`) and is then declared fixed. The second file path is
+  `scheduled_epoch_transition`, staged at start with no Profile-1 check. The file is plain JSON; the statement
+  "they only replay what a refused path would have produced" holds for a file the node wrote itself and not for a
+  file somebody else wrote (a snapshot restored from another chain, or from before a re-genesis).
+- The sync path (`validator_changes` of a synced block, `orchestrator/state_mgmt.rs`) is closed today for another
+  reason than the one given: an H2-v4 node never opens an N42 sync request, so every response is dropped as
+  unsolicited. Were a response accepted, a peer could attach changes to a block with a valid commit QC, because
+  the H2-v4 commit and proposal signatures do not bind them.
+
+So the claim of this section holds against peers and against configuration, and did not hold against a written
+snapshot file. Devlog-269 adds the three refusals; with them the set is the genesis set at every entry by check.
 
 Consequences for the three situations the coordinator listed:
 
@@ -94,6 +106,10 @@ installs `Committees::Views` ending one view below the Timeout's and asserts 2 w
 
 ## 4. Tests
 
+Note (same review, L2): at f4526043 the lookup lived in the service's handler and these tests ran a copy of it
+written in the test file, so the handler's own branch was untested. Devlog-269 moves the lookup into
+`ConsensusMsgReceiver::receive`, which the service and the tests both call.
+
 - `n42-network`, `consensus_msg/tests.rs`:
   - `the_vendored_v13_is_rs_655566fc5` (sha pin), `every_v13_case_gives_its_results` (nine cases, both new ones
     required by name);
@@ -113,7 +129,8 @@ installs `Committees::Views` ending one view below the Timeout's and asserts 2 w
 - Done: the question of section 1 answered (fixed set; (ii) not reachable), the vector repinned with both ruled
   cases, the switch, the nits N1, N3, N5 and the devlog-266 corrections. N2 (no test drives a count error in the
   repeat path) and N4 (the not-ready answer is not in the receiver's internal `answered` counters) are unchanged.
-- Open: explicit Profile-1 refusals on the snapshot-restore and sync paths of section 2; the empty-frame mismatch
+- Open: explicit Profile-1 refusals at three places (the snapshot's current set, its staged transition, and the
+  sync path; done in devlog-269); the empty-frame mismatch
   between the snappy encoder and reader (devlog-266 section 3).
 - Verification: clippy and the tests of `n42-consensus`, `n42-network`, `n42-consensus-service` and `n42-node-bin`;
   numbers in the PR. Local CI is sequenced by the coordinator.

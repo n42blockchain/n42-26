@@ -110,6 +110,7 @@ stream identifier does reach the handler (2 when not ready, 1 when ready). Not c
 - Open when this was written: the rs vector case; whether catch-up should also answer 2 (section 1); and a case
   this devlog did not name, "no committee for the view" (the review's L1, scenario B): the receiver checks a
   Timeout against the one set it holds, whatever the Timeout's view. All three are closed in devlog-267: the vector
-  is vendored, catch-up with a running loop stays 0 by ruling, and the missing committee cannot arise on Profile 1.
+  is vendored, catch-up with a running loop stays 0 by ruling, and the missing committee cannot arise on Profile 1 from peers or
+  configuration (a written snapshot file could still name another set until the refusals of devlog-269).
 - Verification: clippy and the tests of `n42-consensus`, `n42-network` and `n42-consensus-service`; the numbers
   are in the PR. Local CI is sequenced by the coordinator.
