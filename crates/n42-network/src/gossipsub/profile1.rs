@@ -381,6 +381,50 @@ mod tests {
         assert!(h2_fields_in_range(&decide(u64::MAX, u64::MAX)).is_err());
     }
 
+    /// Ruled 2026-12-09 (n42-52): a Timeout's or a TC's HighQC view is not
+    /// bounded by the message's view; receivers must not reject on that
+    /// ground. A Timeout, a Vote carrying a TC and a NewView whose HighQC
+    /// is for the message's own view or a later one stay in range.
+    #[test]
+    fn am36_a_high_qc_at_or_above_the_view_stays_in_range() {
+        use crate::h2_wire::{H2NewView, H2Timeout, H2TimeoutCertificate, H2Vote};
+        let signature = n42_primitives::BlsSecretKey::random().unwrap().sign(b"x");
+        let tc = |view, high| H2TimeoutCertificate {
+            view,
+            aggregate_signature: vec![0; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+            high_qc: qc(high),
+        };
+        for high in [10u64, 11, 13] {
+            let timeout = H2Message::Timeout(H2Timeout {
+                view: 10,
+                high_qc: qc(high),
+                sender: 0,
+                signature: signature.clone(),
+                high_tc: Some(tc(10, high)),
+            });
+            let vote = H2Message::Vote(H2Vote {
+                view: 11,
+                block_hash: B256::ZERO,
+                voter: 0,
+                signature: signature.clone(),
+                high_tc: Some(tc(10, high)),
+            });
+            let new_view = H2Message::NewView(H2NewView {
+                view: 11,
+                timeout_certificate: tc(10, high),
+                leader: 0,
+                signature: signature.clone(),
+            });
+            for message in [timeout, vote, new_view] {
+                assert!(
+                    h2_fields_in_range(&message).is_ok(),
+                    "high QC {high}: {message:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn am36_stale_is_strictly_below_the_committed_view() {
         assert!(!h2_message_is_stale(5, None));
