@@ -443,7 +443,17 @@ fn canonical_trace_range(filter: &mut Map<String, Value>) -> Result<(), ErrorObj
             None => filter.remove(field),
         };
     }
+    // reth 2.11 ignores `blockHash` here and traces its range, by default
+    // its own `latest`. The hash is dropped so that it cannot keep the
+    // range from being ended at the committed head.
+    filter.remove("blockHash");
     Ok(())
+}
+
+/// Whether a log filter names one block by its hash. The key alone does
+/// not say so: the server reads `"blockHash": null` as no hash.
+fn names_a_block_hash(filter: &Map<String, Value>) -> bool {
+    filter.get("blockHash").is_some_and(|hash| !hash.is_null())
 }
 
 fn unreadable_params_error(method: &str) -> ErrorObjectOwned {
@@ -736,9 +746,12 @@ fn clamp_range(filter: &mut Map<String, Value>, head: u64) -> Range {
 /// says.
 fn clamp_range_at(filter: &mut Map<String, Value>, tags: &Tags) -> Range {
     let head = tags.latest;
-    if filter.contains_key("blockHash") {
+    if names_a_block_hash(filter) {
         return Range::Unchanged;
     }
+    // The server reads a null hash as no hash: an open range, clamped like
+    // any other.
+    let mut changed = filter.remove("blockHash").is_some();
     let tag = |filter: &Map<String, Value>, field: &str| {
         filter.get(field).map_or(BlockRef::Latest, block_ref)
     };
@@ -746,7 +759,6 @@ fn clamp_range_at(filter: &mut Map<String, Value>, tags: &Tags) -> Range {
     if filter.get("fromBlock").is_some_and(is_pending) {
         return Range::Unchanged;
     }
-    let mut changed = false;
     for field in ["fromBlock", "toBlock"] {
         if let Some(n) = filter.get(field).and_then(|slot| tags.capped(slot)) {
             filter.insert(field.into(), quantity(n));
@@ -1149,7 +1161,7 @@ where
                 // refused and the blocks committed meanwhile skipped. A
                 // filter with a range of its own is read at that range.
                 // `fromBlock: "latest"` is the default spelled out.
-                let ranged = filter.contains_key("blockHash")
+                let ranged = names_a_block_hash(&filter)
                     || filter
                         .get("fromBlock")
                         .is_some_and(|from| block_ref(from) != BlockRef::Latest);
@@ -1229,7 +1241,7 @@ where
                     }
                     FilterKind::Logs(mut criteria) => {
                         // As reth: an explicit range bound overrides the poll's.
-                        if !criteria.contains_key("blockHash") {
+                        if !names_a_block_hash(&criteria) {
                             criteria
                                 .entry("fromBlock")
                                 .or_insert_with(|| quantity(from));

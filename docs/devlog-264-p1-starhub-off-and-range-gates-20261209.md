@@ -69,9 +69,10 @@ read; reth would serve its new blocks.
 - Native-snapshot (non-CP1) nodes have no such gate at all (devlog 262).
 - IPC: reth applies `rpc_middleware` to HTTP and WS only, so no layer of this stack (pin, committed head, CP1
   gate) sees an IPC request. Local access only; pre-existing.
-- `trace_filter` with only `blockHash`: reth 2.11 ignores the hash and traces `latest`. The gate refuses a hash
-  of a block below the first body, but while `latest` is still the pivot H the answer is an empty list from H's
-  placeholder body, not `-32010`. The window closes when H + 1 commits.
+- `trace_filter` with only `blockHash`, on a CP1 node without a committed head (an observer): reth 2.11 ignores
+  the hash and traces `latest`. The gate refuses a hash of a block below the first body, but while reth's
+  `latest` is still the pivot H the answer is an empty list from H's placeholder body, not `-32010`. The window
+  closes when H + 1 arrives. With a committed head this is closed (section 5).
 - Methods outside the `gated()` table (for example `eth_getTransactionByHash`, `eth_getTransactionReceipt`,
   `debug_traceTransaction`, `trace_transaction`, `eth_callMany`, `eth_simulateV1`) are forwarded as before.
 
@@ -196,6 +197,38 @@ pivot the placeholder block, past it possibly the uncommitted head N + 1.
   are closed and tested. This is a claim about the listed methods over HTTP and WS, not a proof that no other
   encoding exists. The "Not gated" list above still applies.
 
+## 5. Third review (37ff5f1e): a null or ignored `blockHash`
+
+Review: `/data/n42-build/audit-notes/n42-26-pr155-review-37ff5f1e.md`. N1 and N2 confirmed closed, verdict merge;
+one more read difference in the committed-head layer, older than this PR, fixed here.
+
+### R1
+The layer took the presence of the key `blockHash` as "this filter names one block" and left the filter alone
+(`clamp_range_at`, the filter install, the poll). The server does not: alloy reads `"blockHash": null` as no
+hash, and reth 2.11's `trace_filter` ignores the hash whatever its value. So `eth_getLogs [{"blockHash":null}]`
+on a validator returned the logs of the uncommitted block N + 1, and at a CP1 pivot `[]` instead of `-32010`.
+
+- Fix: `names_a_block_hash()` counts the hash only when it is not null, in the three places. `clamp_range_at`
+  removes a null `blockHash` and clamps the range as for `[{}]`.
+- `trace_filter`: `canonical_trace_range` drops `blockHash` (reth ignores it), so the range is always ended at
+  the committed head. At a pivot with a committed head a hash-only `trace_filter` is now `10..10` and refused
+  with `-32010`, which closes the pivot case listed under "Not gated" for such nodes. If a later reth honours
+  `blockHash` in `trace_filter`, this drop has to go with it.
+- A filter installed with a null hash is kept by the layer and polled from the committed head (at a pivot, from
+  the first block with a body).
+
+### R2, R3
+- R2: the "does not parse" answer in `resolve_at` is not reached from `action()`, which checks first; it is what
+  `resolve()` answers on its own and now has a direct test.
+- R3, not changed: in the start-up window a `trace_filter` with an explicit range in a non-canonical spelling
+  (`"0XB"`, `11`) is rewritten, so it gets the retryable `-32002`, while the same range spelled `0xb` passes. The
+  client retries and succeeds.
+
+### Tests added
+- `a_null_or_ignored_block_hash_does_not_hide_a_range`: every R1 row at the resolver and on a validator through
+  the stack (block 11 is never read), the installed filter, `trace_filter [{"blockHash":..,"toBlock":"0xb"}]`.
+- The pivot rows in `a_cp1_start_answers_latest_at_the_pivot_without_its_body`.
+
 ## Node check
 A debug build of this branch, started twice as a Profile-1 follower (`N42_FOLLOWER_MODE=1`, no validator key) on
 a 7-validator test genesis (chain 4361), all ports on 127.0.0.1, 25 s each, listening sockets read with `ss`:
@@ -213,7 +246,8 @@ a validator signing blocks with the hub off; the packet loop's path there is the
 - [x] `eth_newFilter` and `trace_filter` gated, tests.
 - [x] Review fixes M1, M2, M3, L1; module doc, tests and this log for L3, L4, L5.
 - [x] Second review: N1, N2, N3, N5, N6.
-- [ ] `trace_filter` with only `blockHash` while `latest` = H; IPC.
+- [x] Third review: R1, R2; R3 noted.
+- [ ] `trace_filter` with only `blockHash` while `latest` = H on an observer; IPC.
 - [ ] `eth_feeHistory` below the first real header.
 - [ ] Cutover manual: replace "firewall P_HUB" by `P_HUB=0` once a pin contains this change (the launcher is
       frozen for pin 104df49c and its port check would need a look at port 0).

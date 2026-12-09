@@ -1131,6 +1131,35 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
     }
     // Parameters that do not parse as a whole (review N1).
     assert_unreadable_requests_are_refused(&url).await;
+    // A null hash is an open range, and `trace_filter` ignores its hash:
+    // both read the pivot and are refused like `[{}]` (review R1).
+    for (method, params) in [
+        ("eth_getLogs", json!([{"blockHash": null}])),
+        (
+            "eth_getLogs",
+            json!([{"blockHash": null, "fromBlock": "latest"}]),
+        ),
+        ("trace_filter", json!([{"blockHash": null}])),
+        ("trace_filter", json!([{"blockHash": h(P + 1)}])),
+        (
+            "trace_filter",
+            json!([{"blockHash": h(P + 1), "toBlock": "0xb"}]),
+        ),
+    ] {
+        below(
+            &post(&url, call(1, method, params.clone())).await,
+            &format!("{method} {params}"),
+        );
+    }
+    let null_hash = result(&url, "eth_newFilter", json!([{"blockHash": null}])).await;
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([null_hash])).await,
+        json!([])
+    );
+    below(
+        &post(&url, call(1, "eth_getFilterLogs", json!([null_hash]))).await,
+        "filter logs of a null-hash filter",
+    );
     // Tags in any case are the committed head, here the pivot, whose body
     // is a placeholder (review N2).
     for (method, params) in [
@@ -1370,6 +1399,101 @@ async fn tags_and_numbers_are_read_in_every_spelling_the_server_accepts() {
         )
         .await,
         json!([{"blockNumber": "0xa", "blockHash": h(10)}])
+    );
+}
+
+/// Review R1 (third review): the key `blockHash` alone does not make a
+/// filter name one block. A null hash is no hash, and `trace_filter`
+/// ignores the hash whatever it is: both are ended at the committed head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_null_or_ignored_block_hash_does_not_hide_a_range() {
+    assert_eq!(
+        decide("eth_getLogs", json!([{"blockHash": null}])),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "eth_getLogs",
+            json!([{"blockHash": null, "fromBlock": "latest"}])
+        ),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "eth_getLogs",
+            json!([{"blockHash": null, "toBlock": "0xb"}])
+        ),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    // A real hash still names one block and is left alone.
+    assert_eq!(
+        decide("eth_getLogs", json!([{"blockHash": h(11)}])),
+        Resolution::Pass
+    );
+    assert_eq!(
+        decide("trace_filter", json!([{"blockHash": null}])),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide("trace_filter", json!([{"blockHash": h(11)}])),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "trace_filter",
+            json!([{"blockHash": h(3), "toBlock": "0xb"}])
+        ),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "trace_filter",
+            json!([{"blockHash": h(3), "fromBlock": "0xb"}])
+        ),
+        Resolution::Answer(Ok(json!([])))
+    );
+    // The resolver's own answer to parameters that do not parse (it is
+    // also what refuses them while `latest` is unknown).
+    let raw = RawValue::from_string(r#"[{"blockHash":null}, 1e999]"#.to_owned()).unwrap();
+    assert!(matches!(
+        resolve("eth_getLogs", Some(&raw), 10),
+        Resolution::Answer(Err(_))
+    ));
+
+    // A validator: N = 10, reth's head B = 11. Block 11 is never read.
+    let d1 = D1::new();
+    let (url, _server) = d1.server().await;
+    let at_n = json!([{"blockNumber": "0xa", "blockHash": h(10)}]);
+    for filter in [
+        json!({"blockHash": null}),
+        json!({"blockHash": null, "fromBlock": "latest"}),
+        json!({"blockHash": null, "toBlock": "0xb"}),
+    ] {
+        assert_eq!(
+            result(&url, "eth_getLogs", json!([filter])).await,
+            at_n,
+            "{filter}"
+        );
+    }
+    // A filter installed with a null hash is kept by this layer and polled
+    // from the committed head, once.
+    let filter = result(&url, "eth_newFilter", json!([{"blockHash": null}])).await;
+    assert_eq!(
+        result(&url, "eth_getFilterLogs", json!([filter])).await,
+        at_n
+    );
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        at_n
+    );
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        json!([])
+    );
+    d1.commit(11);
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        json!([{"blockNumber": "0xb", "blockHash": h(11)}])
     );
 }
 
