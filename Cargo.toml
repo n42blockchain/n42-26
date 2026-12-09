@@ -67,6 +67,7 @@ reth-cli = { path = "../reth/crates/cli/cli" }
 reth-cli-commands = { path = "../reth/crates/cli/commands" }
 reth-cli-runner = { path = "../reth/crates/cli/runner" }
 reth-stages-types = { path = "../reth/crates/stages/types" }
+reth-prune-types = { path = "../reth/crates/prune/types" }
 reth-static-file-types = { path = "../reth/crates/static-file/types" }
 reth-db-api = { path = "../reth/crates/storage/db-api" }
 reth-ethereum-consensus = { path = "../reth/crates/ethereum/consensus" }

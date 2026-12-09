@@ -59,6 +59,7 @@ reth-cli.workspace = true
 reth-cli-commands.workspace = true
 reth-cli-runner.workspace = true
 reth-stages-types.workspace = true
+reth-prune-types.workspace = true
 reth-static-file-types.workspace = true
 reth-ethereum-primitives.workspace = true
 n42-tx-types.workspace = true

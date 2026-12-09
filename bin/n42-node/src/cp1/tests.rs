@@ -439,3 +439,268 @@ fn a_genesis_without_profile_1_is_refused() {
             .contains("Profile-1 chain only")
     );
 }
+
+/// One RLP list item holding `items` (already encoded).
+fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let payload_length = items.iter().map(Vec::len).sum();
+    let mut out = Vec::new();
+    alloy_rlp::Header {
+        list: true,
+        payload_length,
+    }
+    .encode(&mut out);
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+/// A signed EIP-1559 transfer in its EIP-2718 bytes, as an RLP string.
+fn tx_item() -> Vec<u8> {
+    use alloy_consensus::SignableTransaction as _;
+    use alloy_eips::eip2718::Encodable2718 as _;
+    let tx = alloy_consensus::TxEip1559 {
+        chain_id: 1144,
+        nonce: 0,
+        gas_limit: 21_000,
+        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: 1,
+        to: alloy_primitives::TxKind::Call(Address::with_last_byte(7)),
+        value: alloy_primitives::U256::from(1),
+        ..Default::default()
+    };
+    let signed = tx.into_signed(alloy_primitives::Signature::test_signature());
+    let bytes = alloy_consensus::TxEnvelope::from(signed).encoded_2718();
+    alloy_rlp::encode(alloy_primitives::Bytes::from(bytes))
+}
+
+/// CP1 next-block amendment, rule 1: a bundle without the file imports as
+/// today; with it, block P+1 is verified and handed to the init.
+#[test]
+fn a_bundle_with_or_without_next_block_is_accepted() {
+    let fixture = Fixture::new(3, 1);
+    assert!(fixture.verify().unwrap().next_block.is_none(), "no file");
+
+    let raw = fixture.block_rlp(4, &Fixture::next_block_body());
+    fixture.write_next_block(&raw);
+    let verified = fixture.verify().unwrap();
+    assert_eq!(verified.next_block.as_deref(), Some(raw.as_slice()));
+    let block = check_next_block_bytes(&raw, &verified.anchor.next).unwrap();
+    assert_eq!(block.block_hash, fixture.headers[4].hash());
+
+    // Not listed in the manifest: not part of the bundle, ignored.
+    fixture.write_manifest(|_| {});
+    assert!(fixture.path(NEXT_BLOCK).exists());
+    assert!(fixture.verify().unwrap().next_block.is_none());
+}
+
+/// Rule 1: a manifest that lists the file without the file is broken.
+#[test]
+fn a_listed_next_block_that_is_missing_or_altered_is_refused() {
+    let fixture = Fixture::new(3, 1);
+    fixture.write_next_block(&fixture.block_rlp(4, &Fixture::next_block_body()));
+    std::fs::remove_file(fixture.path(NEXT_BLOCK)).unwrap();
+    assert_refused(&fixture, NEXT_BLOCK);
+
+    let fixture = Fixture::new(3, 1);
+    fixture.write_next_block(&fixture.block_rlp(4, &Fixture::next_block_body()));
+    let mut bytes = std::fs::read(fixture.path(NEXT_BLOCK)).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    std::fs::write(fixture.path(NEXT_BLOCK), bytes).unwrap();
+    let message = refusal(&fixture);
+    assert!(
+        message.contains("sha256") && message.contains(NEXT_BLOCK),
+        "{message}"
+    );
+}
+
+/// A next-block file built from the fixture.
+type BlockOf = Box<dyn Fn(&Fixture) -> Vec<u8>>;
+
+/// Rule 2: every binding of the body to header P+1, each a refusal of the
+/// whole bundle.
+#[test]
+fn a_next_block_not_bound_to_header_p_plus_1_is_refused() {
+    let empty = vec![0xc0];
+    let reward = rlp_list(&[
+        alloy_rlp::encode(Address::with_last_byte(1)),
+        alloy_rlp::encode(alloy_primitives::U256::from(5)),
+    ]);
+    let cases: Vec<(&str, BlockOf, &str)> = vec![
+        (
+            "(a) the block is another header than next-header.rlp",
+            Box::new(|f: &Fixture| f.block_rlp(5, &Fixture::next_block_body())),
+            "next-header.rlp is block 4",
+        ),
+        (
+            "(a) the block is the pivot",
+            Box::new(|f: &Fixture| f.block_rlp(3, &Fixture::next_block_body())),
+            "next-header.rlp is block 4",
+        ),
+        (
+            "(b) a transaction the header's tx root does not hold",
+            Box::new(|f: &Fixture| {
+                f.block_rlp(4, &[rlp_list(&[tx_item()]), vec![0xc0], vec![0xc0]])
+            }),
+            "transaction root mismatch",
+        ),
+        (
+            "(d) a reward the header's withdrawals root does not hold",
+            Box::new(move |f: &Fixture| {
+                f.block_rlp(
+                    4,
+                    &[
+                        vec![0xc0],
+                        vec![0xc0],
+                        rlp_list(std::slice::from_ref(&reward)),
+                    ],
+                )
+            }),
+            "rewards do not match",
+        ),
+        (
+            "(e) a verifier",
+            Box::new(|f: &Fixture| {
+                f.block_rlp(4, &[vec![0xc0], rlp_list(&[vec![0x01]]), vec![0xc0]])
+            }),
+            "body_verifiers",
+        ),
+        (
+            "(e) a fifth element, even empty",
+            Box::new(move |f: &Fixture| {
+                f.block_rlp(4, &[vec![0xc0], vec![0xc0], vec![0xc0], empty.clone()])
+            }),
+            "body_zkproof",
+        ),
+        (
+            "a missing body element",
+            Box::new(|f: &Fixture| f.block_rlp(4, &[vec![0xc0], vec![0xc0]])),
+            "not block P+1 with a bound body",
+        ),
+    ];
+    for (case, raw, needle) in cases {
+        let fixture = Fixture::new(3, 2);
+        fixture.write_next_block(&raw(&fixture));
+        let message = refusal(&fixture);
+        assert!(
+            message.contains(NEXT_BLOCK) && message.contains(needle),
+            "{case}: {message:?} does not mention {needle:?}"
+        );
+    }
+}
+
+/// gov5's shared vector v2 (n42-gov5 a5021717,
+/// `internal/snapshotjoin/testdata/cp1_next_block_vector_v2.json`): a full
+/// bundle with `next-block.rlp` (an EIP-155 legacy tx and two EIP-1559 txs,
+/// two rewards) on an AM39 genesis.
+pub(crate) struct Gov5Vector {
+    pub(crate) json: serde_json::Value,
+    pub(crate) dir: tempfile::TempDir,
+}
+
+impl Gov5Vector {
+    pub(crate) const SHA256: &'static str =
+        "86692c45ef570fc781303d2f0063f2f7f2a8eb91f88deae96864ff28a61d33df";
+
+    /// The vector's bundle files and `genesis.json` in a fresh directory
+    /// (bundle under `bundle/`).
+    pub(crate) fn load() -> Self {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cp1_next_block_vector_v2.json");
+        assert_eq!(
+            sha256_file(&path).unwrap(),
+            Self::SHA256,
+            "the vector as gov5 shipped it"
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        for (name, hex) in json["bundle_files_hex"].as_object().unwrap() {
+            let bytes = alloy_primitives::hex::decode(hex.as_str().unwrap()).unwrap();
+            std::fs::write(bundle.join(name), bytes).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("genesis.json"),
+            serde_json::to_vec_pretty(&json["genesis"]).unwrap(),
+        )
+        .unwrap();
+        Self { json, dir }
+    }
+
+    pub(crate) fn bundle(&self) -> std::path::PathBuf {
+        self.dir.path().join("bundle")
+    }
+
+    pub(crate) fn genesis_path(&self) -> std::path::PathBuf {
+        self.dir.path().join("genesis.json")
+    }
+
+    pub(crate) fn chain(&self) -> Cp1Chain {
+        let genesis: Genesis = serde_json::from_value(self.json["genesis"].clone()).unwrap();
+        Cp1Chain::from_genesis(&genesis).unwrap()
+    }
+
+    pub(crate) fn hash(&self, key: &str) -> B256 {
+        self.json[key].as_str().unwrap().parse().unwrap()
+    }
+}
+
+#[test]
+fn gov5_vector_v2_bundle_and_next_block_are_accepted() {
+    let vector = Gov5Vector::load();
+    let chain = vector.chain();
+    assert_eq!(chain.genesis_hash, vector.hash("genesis_hash"));
+    let verified = verify_bundle(&vector.bundle(), &chain).unwrap();
+    assert_eq!(verified.anchor.pivot.hash, vector.hash("header_p_hash"));
+    assert_eq!(verified.anchor.next.hash, vector.hash("block_hash"));
+    let raw = verified
+        .next_block
+        .expect("the vector carries next-block.rlp");
+    let want = vector.json["next_block_file_hex"].as_str().unwrap();
+    assert_eq!(raw, alloy_primitives::hex::decode(want).unwrap());
+    assert_eq!(
+        alloy_primitives::hex::encode(sha2::Sha256::digest(&raw)),
+        vector.json["next_block_file_sha256"].as_str().unwrap()
+    );
+    let block = check_next_block_bytes(&raw, &verified.anchor.next).unwrap();
+    assert_eq!(block.header.transactions_root, vector.hash("tx_root"));
+    assert_eq!(
+        block.header.withdrawals_root,
+        Some(vector.hash("rewards_root"))
+    );
+    assert_eq!(block.transactions.len(), 3);
+    assert_eq!(block.rewards.len(), 2);
+}
+
+/// The vector's next block with one transaction byte changed (its manifest
+/// sha256 updated): the tx root no longer matches and the bundle is
+/// refused, not imported without the file.
+#[test]
+fn gov5_vector_v2_with_an_altered_transaction_is_refused() {
+    let vector = Gov5Vector::load();
+    let chain = vector.chain();
+    let path = vector.bundle().join(NEXT_BLOCK);
+    let mut raw = std::fs::read(&path).unwrap();
+    // The last transaction's last byte (an s-value byte of its signature).
+    let block = n42_network::decode_profile1_block_rlp(&raw).unwrap();
+    use alloy_eips::eip2718::Encodable2718 as _;
+    let last = block.transactions.last().unwrap().encoded_2718();
+    let at = raw
+        .windows(last.len())
+        .position(|window| window == last.as_slice())
+        .unwrap()
+        + last.len()
+        - 1;
+    raw[at] ^= 0x01;
+    std::fs::write(&path, &raw).unwrap();
+    let manifest_path = vector.bundle().join(MANIFEST);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["files_sha256"][NEXT_BLOCK] = serde_json::json!(sha256_file(&path).unwrap());
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let message = format!("{:#}", verify_bundle(&vector.bundle(), &chain).unwrap_err());
+    assert!(message.contains(NEXT_BLOCK), "{message}");
+}

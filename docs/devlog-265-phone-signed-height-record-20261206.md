@@ -1,4 +1,4 @@
-# devlog-257: phone step 2, durable signed-height record (n42-mobile-ffi)
+# devlog-265: phone step 2, durable signed-height record (n42-mobile-ffi)
 
 Date: 2026-12-06. Branch `feat/phone-signed-height-record`, base origin/main 35b99e77.
 Plan: `/data/n42-build/lc-phone/plan.md` step 2 (approved by n42-b2). Spec: n42-rs

@@ -25,9 +25,16 @@ use tokio::time::{Instant, Sleep};
 /// fast timeouts on local/regional deployments.
 ///
 /// Profile 1 pins the base ([`Self::set_base_pinned`]): its genesis config
-/// digest commits to `baseTimeoutMs`/`maxTimeoutMs`, so every member arms
-/// exactly the configured base (backed off per the rule above) and the
-/// observed latencies are ignored.
+/// digest commits to `baseTimeoutMs`/`maxTimeoutMs`/`blockIntervalMs`, so
+/// every member arms exactly the base derived from them
+/// (`n42_chainspec::profile1::profile1_effective_timeouts`, backed off per the
+/// rule above) and the observed latencies are ignored.
+///
+/// AM46 (Profile 1): a view entered by a QC or TC counts its timer from the
+/// slot anchor, not from entry ([`Self::reset_for_view_anchored`]), and a
+/// restart arms `anchor + base_eff` ([`Self::reset_for_restart_anchored`]);
+/// the engine computes the anchor (`protocol::view_timer_anchor`). Re-send
+/// pacing stays `now + base_eff`.
 ///
 /// Ensures liveness: if the current leader is faulty or the network is slow,
 /// validators will eventually time out and trigger a view change.
@@ -42,8 +49,13 @@ pub struct Pacemaker {
     /// Cursor for circular buffer insertion.
     latency_cursor: usize,
     /// Duration the current deadline was armed with by the last
-    /// [`Self::reset_for_view`] (the base timeout before the first one).
+    /// [`Self::reset_for_view`] or [`Self::reset_for_timeout_repeat`] (the
+    /// base timeout before the first one).
     armed_timeout: Duration,
+    /// AM46: how far after the arming instant the last armed duration
+    /// started counting (`anchor − entry`, zero for an unanchored arm), so
+    /// the deadline is `armed at + armed_anchor_delay + armed_timeout`.
+    armed_anchor_delay: Duration,
     /// Validator-set size the AM33 backoff group is derived from; 0 = none
     /// (group 1, the pre-AM33 rule).
     committee_size: usize,
@@ -68,6 +80,7 @@ impl Pacemaker {
             recent_latencies: Vec::with_capacity(Self::LATENCY_WINDOW),
             latency_cursor: 0,
             armed_timeout: base_timeout,
+            armed_anchor_delay: Duration::ZERO,
             committee_size: 0,
             base_pinned: false,
         }
@@ -176,15 +189,61 @@ impl Pacemaker {
 
     /// Resets the timer for a new view with the appropriate backoff duration.
     pub fn reset_for_view(&mut self, view: ViewNumber, consecutive_timeouts: u32) {
+        self.reset_for_view_anchored(view, consecutive_timeouts, Duration::ZERO);
+    }
+
+    /// AM46: arms the view timer at an absolute deadline, `anchor +
+    /// timeout(c)`, given as the delay from now to the anchor
+    /// (`anchor_delay`, zero for an unanchored arm) and the back-off count.
+    pub fn reset_for_view_anchored(
+        &mut self,
+        view: ViewNumber,
+        consecutive_timeouts: u32,
+        anchor_delay: Duration,
+    ) {
         let duration = self.timeout_duration(consecutive_timeouts);
-        self.deadline = Instant::now() + duration;
-        self.armed_timeout = duration;
+        self.arm_at(anchor_delay, duration);
         tracing::debug!(
             view,
             timeout_ms = duration.as_millis() as u64,
+            anchor_delay_ms = anchor_delay.as_millis() as u64,
             consecutive_timeouts,
             backoff_group = self.backoff_group(),
             "pacemaker timer reset"
+        );
+    }
+
+    /// AM46 restart arm: `anchor + base_eff` (`timeout(0)`), whatever the
+    /// back-off count.
+    pub fn reset_for_restart_anchored(&mut self, view: ViewNumber, anchor_delay: Duration) {
+        let duration = self.timeout_duration(0);
+        self.arm_at(anchor_delay, duration);
+        tracing::debug!(
+            view,
+            timeout_ms = duration.as_millis() as u64,
+            anchor_delay_ms = anchor_delay.as_millis() as u64,
+            "pacemaker timer armed for the restarted view"
+        );
+    }
+
+    /// The absolute-deadline arm: `now + anchor_delay + duration`.
+    fn arm_at(&mut self, anchor_delay: Duration, duration: Duration) {
+        self.deadline = Instant::now() + anchor_delay + duration;
+        self.armed_timeout = duration;
+        self.armed_anchor_delay = anchor_delay;
+    }
+
+    /// Re-arms the timer of a view this node already timed out in for
+    /// exactly the effective base (`timeout(0)`), whatever the back-off
+    /// count: while the view has no TC, its Timeout is re-sent every base
+    /// (Profile 1). The back-off still sizes the timers of later views.
+    pub fn reset_for_timeout_repeat(&mut self, view: ViewNumber) {
+        let duration = self.timeout_duration(0);
+        self.arm_at(Duration::ZERO, duration);
+        tracing::debug!(
+            view,
+            timeout_ms = duration.as_millis() as u64,
+            "pacemaker timer reset for the Timeout repeat"
         );
     }
 
@@ -192,6 +251,13 @@ impl Pacemaker {
     /// unlike [`Self::remaining`]).
     pub fn armed_timeout(&self) -> Duration {
         self.armed_timeout
+    }
+
+    /// The anchor delay of the last arm (AM46; zero when unanchored): the
+    /// deadline is that much later than `armed_timeout` from the arming
+    /// instant. Deterministic, unlike [`Self::remaining`].
+    pub fn armed_anchor_delay(&self) -> Duration {
+        self.armed_anchor_delay
     }
 
     /// Returns a `Sleep` future that completes when the current view times out.

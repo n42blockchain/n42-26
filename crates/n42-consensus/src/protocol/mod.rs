@@ -14,6 +14,7 @@ mod round;
 pub mod state_machine;
 mod timeout;
 pub mod view_entry;
+pub mod view_timer_anchor;
 mod vote_floor;
 mod voting;
 
@@ -23,6 +24,7 @@ pub use qc_adopt::QcAdoption;
 pub use quorum::{TimeoutCollector, VoteCollector};
 pub use rejoin::RejoinEntry;
 pub use view_entry::{EntryCertificate, JoinCertificate, ViewEntryStart};
+pub use view_timer_anchor::{AnchorPoint, ViewTimerAnchor};
 pub use round::{Phase, RoundState};
 pub use state_machine::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EquivocationKind, EquivocationProof,

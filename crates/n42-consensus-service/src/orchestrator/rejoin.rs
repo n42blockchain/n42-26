@@ -112,9 +112,9 @@ impl ConsensusService {
         }
     }
 
-    /// AM42 item 1 (a)-(c). A start entry (`at_start`) arms the view timer
-    /// with the restored back-off count; a return from catch-up arms the
-    /// base timeout.
+    /// AM42 item 1 (a)-(c). A start entry (`at_start`) arms the restart
+    /// timer (the base on Profile 1, timeout(c) with the restored count on
+    /// the other lines); a return from catch-up arms the base timeout.
     async fn run_am42_entry(&mut self, at_start: bool) {
         let leader_builds = self.leader_will_build();
         let start_view = self.engine.current_view();
@@ -132,9 +132,10 @@ impl ConsensusService {
                     self.schedule_build_retry();
                 }
             }
-            // TC gap R3(a): the start entry announced Timeout(v); while
-            // still in v, ask each member as its connection comes up.
-            Ok(RejoinEntry::TimedOut) if at_start => {
+            // TC gap R3(a): the start entry announced Timeout(v), or the
+            // start view is below the journalled Timeout; while still in v,
+            // ask each member as its connection comes up.
+            Ok(RejoinEntry::TimedOut | RejoinEntry::BelowJournalledTimeout) if at_start => {
                 self.view_cert_on_start_timeout(start_view);
             }
             Ok(_) => {}

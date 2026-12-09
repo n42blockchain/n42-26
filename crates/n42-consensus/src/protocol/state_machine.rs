@@ -211,12 +211,25 @@ pub(super) enum AuthenticatedVoteProof {
         signer: u32,
         validator_changes_hash: B256,
     },
+    /// A Timeout whose sender signature was checked off the consensus loop
+    /// (AM42 transport): `signature` over `view`'s H2-v4 timeout domain
+    /// verified under `public_key`. Honoured only for the exact Timeout it
+    /// names (same sender, view and signature bytes) and only while that
+    /// key is still the sender's in the Timeout's view.
+    Timeout {
+        signer: u32,
+        view: u64,
+        public_key: [u8; 48],
+        signature: [u8; 96],
+    },
 }
 
 impl AuthenticatedVoteProof {
     fn signer(self) -> u32 {
         match self {
-            Self::Vote { signer } | Self::CommitVote { signer, .. } => signer,
+            Self::Vote { signer }
+            | Self::CommitVote { signer, .. }
+            | Self::Timeout { signer, .. } => signer,
         }
     }
 }
@@ -479,6 +492,9 @@ pub struct ConsensusEngine {
     pub(super) highest_verified_tc: Option<n42_primitives::consensus::TimeoutCertificate>,
     /// v1.4 entry record: the certificate this node entered its view by and
     /// what the entry journal holds (`protocol::view_entry`).
+    /// AM46: the slot grid the view timer anchors on (Profile 1); `None`
+    /// arms every timer from now.
+    pub(super) view_timer_anchor: Option<super::view_timer_anchor::ViewTimerAnchor>,
     pub(super) view_entry: super::view_entry::ViewEntryState,
 }
 
@@ -582,6 +598,7 @@ impl ConsensusEngine {
             last_abstain_log: None,
             highest_verified_tc: None,
             view_entry: Default::default(),
+            view_timer_anchor: None,
         };
         engine.sync_backoff_group();
         engine
@@ -710,10 +727,11 @@ impl ConsensusEngine {
             last_abstain_log: None,
             highest_verified_tc: None,
             view_entry: Default::default(),
+            view_timer_anchor: None,
         };
-        // The restored view's first timer runs at timeout(c) with the
-        // recovered count, not at the base the pacemaker starts with.
-        engine.arm_view_timer(recovered_view);
+        // The restored view's first timer: the base on Profile 1, timeout(c)
+        // with the recovered count on the other lines.
+        engine.arm_restart_timer(recovered_view);
         engine
     }
 
@@ -819,12 +837,13 @@ impl ConsensusEngine {
         &self.pacemaker
     }
 
-    /// Returns a mutable reference to the pacemaker.
-    ///
-    /// Used by the orchestrator to extend the deadline at startup,
-    /// allowing time for GossipSub mesh formation before the first proposal.
-    pub fn pacemaker_mut(&mut self) -> &mut Pacemaker {
-        &mut self.pacemaker
+    /// Feeds one commit latency sample to the pacemaker's adaptive base
+    /// (ignored while the base is pinned, as on Profile 1). The engine hands
+    /// out no mutable pacemaker: every arm of the view timer goes through
+    /// an engine method, so the AM46 arms cannot be overwritten from
+    /// outside.
+    pub fn observe_commit_latency(&mut self, latency: std::time::Duration) {
+        self.pacemaker.observe_commit_latency(latency);
     }
 
     /// Returns this node's validator index.
@@ -1393,9 +1412,9 @@ impl ConsensusEngine {
                 "restored the back-off count journalled with the last Timeout"
             );
         }
-        // Re-armed either way: the vote rules (back-off group) may have been
-        // set after the constructor armed the view.
-        self.arm_view_timer(current);
+        // Re-armed either way: the vote rules (back-off group, Profile 1)
+        // may have been set after the constructor armed the view.
+        self.arm_restart_timer(current);
         used
     }
 
@@ -1512,6 +1531,103 @@ impl ConsensusEngine {
         }
     }
 
+    /// A Timeout whose sender signature the caller checked off the consensus
+    /// loop (the AM42 transport's receiver).
+    ///
+    /// Contract: the caller must have verified `timeout.signature` over the
+    /// H2-v4 timeout signing message of `timeout.view` under `public_key`,
+    /// and must pass the same `timeout` it verified. The proof binds the
+    /// sender index, the view and the signature bytes of that Timeout, so
+    /// the engine skips its own signature check only for exactly that
+    /// message, only on H2-v4 signing, and only while `public_key` is the
+    /// sender's key in the Timeout's view; in every other case it checks as
+    /// for any Timeout. The embedded certificates are verified as always.
+    pub fn timeout_checked_off_loop(
+        &self,
+        timeout: n42_primitives::consensus::TimeoutMessage,
+        public_key: [u8; 48],
+    ) -> AuthenticatedConsensusMessage {
+        AuthenticatedConsensusMessage {
+            proof: AuthenticatedVoteProof::Timeout {
+                signer: timeout.sender,
+                view: timeout.view,
+                public_key,
+                signature: timeout.signature.to_bytes(),
+            },
+            message: ConsensusMessage::Timeout(timeout),
+        }
+    }
+
+    /// Whether `timeout`'s sender signature holds under `pk`: by the
+    /// caller's off-loop check when `proof` names exactly this Timeout
+    /// (sender, view, signature bytes) and key, otherwise checked here.
+    pub(super) fn timeout_signature_holds(
+        &self,
+        pk: &n42_primitives::BlsPublicKey,
+        timeout: &n42_primitives::consensus::TimeoutMessage,
+        proof: Option<AuthenticatedVoteProof>,
+    ) -> bool {
+        // The off-loop check is the H2-v4 timeout domain's; another signing
+        // profile always checks here.
+        if let Some(AuthenticatedVoteProof::Timeout {
+            signer,
+            view,
+            public_key,
+            signature,
+        }) = proof
+            && matches!(self.signing_profile, ConsensusSigningProfile::H2V4(_))
+            && signer == timeout.sender
+            && view == timeout.view
+            && signature == timeout.signature.to_bytes()
+            && public_key == pk.to_bytes()
+        {
+            return true;
+        }
+        let msg = self.signing_profile.timeout_message(timeout.view);
+        self.signing_profile
+            .verify_single(pk, &msg, &timeout.signature)
+    }
+
+    /// Timeouts of `view` held in the current view's collector or a future
+    /// view's collector.
+    pub fn timeouts_held(&self, view: u64) -> usize {
+        match &self.timeout_collector {
+            Some(collector) if collector.view() == view => collector.timeout_count(),
+            _ => self
+                .future_timeout_collectors
+                .get(&view)
+                .map_or(0, TimeoutCollector::timeout_count),
+        }
+    }
+
+    /// Whether the engine keeps a Timeout of `view` from `sender`: in the
+    /// current view's collector, a future view's collector or the future
+    /// buffer, or the view is already behind the engine (the Timeout was
+    /// used or is stale). The AM42 delivered set is filled only then.
+    pub fn keeps_timeout(&self, view: u64, sender: u32) -> bool {
+        if view < self.round_state.current_view() {
+            return true;
+        }
+        if self
+            .timeout_collector
+            .as_ref()
+            .is_some_and(|collector| collector.view() == view && collector.holds(sender))
+        {
+            return true;
+        }
+        if self
+            .future_timeout_collectors
+            .get(&view)
+            .is_some_and(|collector| collector.holds(sender))
+        {
+            return true;
+        }
+        self.future_msg_buffer.iter().any(|(buffered_view, message)| {
+            *buffered_view == view
+                && matches!(message, ConsensusMessage::Timeout(t) if t.sender == sender)
+        })
+    }
+
     /// Processes an exact Vote/CommitVote message authenticated by
     /// [`Self::authenticate_vote_batch`] without repeating its pairing.
     pub fn process_authenticated_message(
@@ -1549,7 +1665,7 @@ impl ConsensusEngine {
             if view > current_view && !is_exempt {
                 if view <= current_view.saturating_add(FUTURE_VIEW_WINDOW) {
                     if let ConsensusMessage::Timeout(ref timeout) = msg
-                        && self.collect_future_timeout(timeout.clone())?
+                        && self.collect_future_timeout(timeout.clone(), authenticated_proof)?
                     {
                         return Ok(());
                     }
@@ -1668,7 +1784,7 @@ impl ConsensusEngine {
                 }
             }
             ConsensusMessage::PrepareQC(pqc) => self.process_prepare_qc(pqc),
-            ConsensusMessage::Timeout(t) => self.process_timeout(t),
+            ConsensusMessage::Timeout(t) => self.process_timeout_with(t, authenticated_proof),
             ConsensusMessage::NewView(nv) => self.process_new_view(nv),
             ConsensusMessage::Decide(d) => self.process_decide(d),
         }
@@ -2018,7 +2134,7 @@ impl ConsensusEngine {
         let epoch_transition = self.advance_epochs_through_view(new_view);
 
         self.round_state.advance_view(new_view);
-        self.arm_view_timer(new_view);
+        self.arm_entry_timer(new_view);
         self.vote_collector = None;
         self.commit_collector = None;
         self.timeout_collector = None;
@@ -2114,6 +2230,113 @@ impl ConsensusEngine {
         self.sync_backoff_group();
         self.pacemaker
             .reset_for_view(view, self.round_state.consecutive_timeouts());
+    }
+
+    /// Arms the first timer of the view a restart resumes in. Profile 1
+    /// (AM46 item 2): `anchor + base_eff` with `entry` = now, whatever the
+    /// restored count `c`, in all three clients; `c` is kept and sizes the
+    /// timers of later views. Without an installed anchor, `now + base_eff`.
+    /// Liveness only: no vote, lock, floor or TC rule reads the timer or
+    /// `c`. The other lines keep `timeout(c)` from now.
+    pub(super) fn arm_restart_timer(&mut self, view: ViewNumber) {
+        if self.vote_rules.profile1 {
+            self.sync_backoff_group();
+            let delay = self.view_timer_anchor_delay(view, "restart");
+            self.pacemaker.reset_for_restart_anchored(view, delay);
+        } else {
+            self.arm_view_timer(view);
+        }
+    }
+
+    /// The leader's start-up quorum re-check in `view` (at most 1: it waits
+    /// for its validator peers before the first proposal). Off Profile 1 the
+    /// view timer restarts at the base from now, so the wait does not time
+    /// view 1 out. Profile 1 (n42-52 ruling M1 on AM46): view 1 on a fresh
+    /// genesis is anchored by the same rule as every other view, with P = G
+    /// (sP = 0) and no special case; the arm the start made stands.
+    pub fn rearm_startup_recheck_timer(&mut self, view: ViewNumber) {
+        if self.vote_rules.profile1 {
+            return;
+        }
+        self.pacemaker.reset_for_view(view, 0);
+    }
+
+    /// The leader's start-up warmup floor before the first proposal, in
+    /// whatever view the node starts as leader. Off Profile 1 it pushes the
+    /// view timer out by `warmup`. Profile 1 (ruling M1 on AM46): the start
+    /// view keeps its anchored deadline, view 1 on a fresh genesis and a
+    /// restart's view alike (`anchor + base_eff`, not `+ warmup`).
+    pub fn extend_startup_warmup(&mut self, warmup: std::time::Duration) {
+        if self.vote_rules.profile1 {
+            return;
+        }
+        self.pacemaker.extend_deadline(warmup);
+    }
+
+    /// Arms the timer of a view entered by a QC or TC. Profile 1 (AM46 item
+    /// 2): `anchor + timeout(c)` for a view this member has not timed out
+    /// in. A view it already sent Timeout(v) in (a stale restart catching up
+    /// to its journal) arms `now + base_eff`, unanchored, as the Timeout
+    /// repeat does (n42-52 ruling on AM46): the timer only paces re-sends
+    /// there; `c` is unchanged. The other lines: `now + timeout(c)`.
+    pub(super) fn arm_entry_timer(&mut self, view: ViewNumber) {
+        if !self.vote_rules.profile1 {
+            self.arm_view_timer(view);
+        } else if self.round_state.last_timeout_view() < view {
+            self.sync_backoff_group();
+            let delay = self.view_timer_anchor_delay(view, "view entry");
+            self.pacemaker.reset_for_view_anchored(
+                view,
+                self.round_state.consecutive_timeouts(),
+                delay,
+            );
+        } else {
+            self.sync_backoff_group();
+            self.pacemaker.reset_for_timeout_repeat(view);
+        }
+    }
+
+    /// AM46: `anchor − now` for an arm in `view` now, from the highQC (the
+    /// lock this engine holds, which a leader of the view builds on); zero
+    /// without an installed anchor.
+    fn view_timer_anchor_delay(&self, view: ViewNumber, arm: &'static str) -> std::time::Duration {
+        let Some(anchor) = self.view_timer_anchor.as_ref() else {
+            return std::time::Duration::ZERO;
+        };
+        let high_qc = self.round_state.locked_qc();
+        let point = anchor.anchor_now(&high_qc.block_hash);
+        tracing::debug!(target: "n42::cl::pacemaker",
+            view,
+            arm,
+            high_qc_view = high_qc.view,
+            entry_ms = point.entry_ms,
+            parent_time = ?point.parent_time,
+            anchor_ms = point.anchor_ms,
+            "AM46: view timer anchored"
+        );
+        point.delay()
+    }
+
+    /// AM46: installs the slot grid the view timer anchors on (Profile 1
+    /// with `I > 0`). Call before the engine processes its first event, and
+    /// before [`Self::restore_timeout_count`] so the restart arm is
+    /// anchored.
+    pub fn set_view_timer_anchor(&mut self, anchor: super::view_timer_anchor::ViewTimerAnchor) {
+        self.view_timer_anchor = Some(anchor);
+    }
+
+    /// Re-arms `view`'s timer after this node's Timeout for it: on Profile 1
+    /// the Timeout is re-sent every base (`base_eff`) until the view has a
+    /// TC, independent of the back-off; `c` is not touched, so the next
+    /// view's timer still follows `timeout(c)`. The other lines keep
+    /// `timeout(c)`.
+    pub(super) fn arm_timeout_repeat_timer(&mut self, view: ViewNumber) {
+        if self.vote_rules.profile1 {
+            self.sync_backoff_group();
+            self.pacemaker.reset_for_timeout_repeat(view);
+        } else {
+            self.arm_view_timer(view);
+        }
     }
 
     pub(super) fn validator_set_for_view(&self, view: ViewNumber) -> &ValidatorSet {
@@ -5250,6 +5473,124 @@ mod tests {
         }
     }
 
+    /// AM42 transport: a Timeout checked off the consensus loop skips the
+    /// engine's own check of the sender signature only while the key that
+    /// verified it is the sender's key in the view; any other key falls back
+    /// to the engine's check.
+    #[test]
+    fn timeout_checked_off_loop_is_trusted_only_for_the_senders_key() {
+        use crate::protocol::quorum::timeout_signing_message;
+        use n42_primitives::consensus::TimeoutMessage;
+
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        let view = 1u64;
+        engine.on_timeout().expect("timeout should succeed");
+        while rx.try_recv().is_ok() {}
+
+        // A signature over the wrong view, claimed checked against another
+        // member's key: the engine checks it and refuses it.
+        let bad = TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: 2,
+            signature: sks[2].sign(&timeout_signing_message(999)),
+        };
+        let wrong_key = sks[3].public_key().to_bytes();
+        let result =
+            engine.process_authenticated_message(engine.timeout_checked_off_loop(bad, wrong_key));
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::ConsensusError::InvalidSignature {
+                    validator_index: 2,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+
+        // A valid Timeout checked against the sender's own key is collected.
+        let good = TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: 2,
+            signature: sks[2].sign(&timeout_signing_message(view)),
+        };
+        let own_key = sks[2].public_key().to_bytes();
+        let before = engine
+            .timeout_collector
+            .as_ref()
+            .map_or(0, |collector| collector.timeout_count());
+        engine
+            .process_authenticated_message(engine.timeout_checked_off_loop(good, own_key))
+            .expect("collected");
+        let after = engine
+            .timeout_collector
+            .as_ref()
+            .map_or(0, |collector| collector.timeout_count());
+        assert_eq!(after, before + 1);
+    }
+
+    /// The off-loop proof names exactly the Timeout that was verified: the
+    /// same proof on a Timeout with another signature or view is not
+    /// trusted, and the engine's own check refuses it.
+    #[test]
+    fn timeout_checked_off_loop_is_bound_to_the_verified_message() {
+        use n42_primitives::consensus::TimeoutMessage;
+
+        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+        engine.enable_h2_v4_signing(n42_primitives::consensus::H2V4ChainIdentity {
+            chain_id: 94,
+            genesis_hash: B256::repeat_byte(0x94),
+        });
+        let view = engine.current_view();
+        while rx.try_recv().is_ok() {}
+        let identity = n42_primitives::consensus::H2V4ChainIdentity {
+            chain_id: 94,
+            genesis_hash: B256::repeat_byte(0x94),
+        };
+        let signed = |signed_view: u64| {
+            sks[2].sign_h2_v4(&n42_primitives::consensus::h2_v4_timeout_signing_message(
+                identity,
+                signed_view,
+            ))
+        };
+        let verified = TimeoutMessage {
+            view,
+            high_qc: QuorumCertificate::genesis(),
+            sender: 2,
+            signature: signed(view),
+        };
+        let own_key = sks[2].public_key().to_bytes();
+
+        // The proof of the verified Timeout, on a Timeout whose signature was
+        // swapped for a bad one: checked here and refused.
+        let mut swapped = engine.timeout_checked_off_loop(verified.clone(), own_key);
+        if let ConsensusMessage::Timeout(t) = &mut swapped.message {
+            t.signature = signed(view + 7);
+        }
+        let result = engine.process_authenticated_message(swapped);
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::ConsensusError::InvalidSignature {
+                    validator_index: 2,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(engine.timeouts_held(view), 0);
+
+        // The exact Timeout it was made for is collected.
+        engine
+            .process_authenticated_message(engine.timeout_checked_off_loop(verified, own_key))
+            .expect("collected");
+        assert_eq!(engine.timeouts_held(view), 1);
+        assert!(engine.keeps_timeout(view, 2));
+        assert!(!engine.keeps_timeout(view, 3));
+    }
+
     #[test]
     fn test_consensus_succeeds_despite_invalid_votes() {
         use crate::protocol::quorum::{commit_signing_message, signing_message};
@@ -7700,9 +8041,7 @@ mod tests {
             assert_eq!(engine.pacemaker().base_pinned(), profile1);
             // Twenty commits at an 8 s slot: the adaptive base would be 16 s.
             for _ in 0..20 {
-                engine
-                    .pacemaker_mut()
-                    .observe_commit_latency(std::time::Duration::from_millis(8000));
+                engine.observe_commit_latency(std::time::Duration::from_millis(8000));
             }
             let first = if profile1 { base } else { 16_000 };
             engine.arm_view_timer(engine.current_view());
@@ -7714,6 +8053,924 @@ mod tests {
             am33_time_out_view(&mut engine, &sks, &mut rx);
             let backed_off = if profile1 { 2 * base } else { max };
             assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), backed_off);
+        }
+    }
+
+    /// Chain 94's genesis timers: I = 8000, base 6000, max 30000.
+    const CHAIN94_TIMERS: (u64, u64, u64) = (8000, 6000, 30_000);
+
+    /// The pacemaker `(base, max)` a Profile-1 node runs for chain 94: the
+    /// derivation the node applies to the genesis values.
+    fn chain94_effective_timers() -> (u64, u64) {
+        let (interval, base, max) = CHAIN94_TIMERS;
+        n42_chainspec::profile1::profile1_effective_timeouts(interval, base, max)
+    }
+
+    /// Chain 94 (n = 4, g = 2) under the AM46 timers 6000/30000:
+    /// timeout(c) for c = 0..8 is 6, 6, 12, 12, 24, 24, 30, 30, 30 s when a
+    /// view is entered with `c`. The first timer after a restart that
+    /// recovered `c` is the base (6 s) for every `c`; `c` is kept.
+    #[test]
+    fn profile1_derived_timers_by_c_and_after_restart() {
+        let (base, max) = chain94_effective_timers();
+        assert_eq!((base, max), (6_000, 30_000));
+        let expected_s = [6u64, 6, 12, 12, 24, 24, 30, 30, 30];
+
+        let (mut live, _, _, _rx) = am33_engine(4, 0, (base, max), 0, 8, true);
+        live.arm_view_timer(live.current_view());
+        assert_eq!(live.pacemaker().backoff_group(), 2);
+        for (c, want) in expected_s.iter().enumerate() {
+            assert_eq!(
+                am33_ms(live.pacemaker().timeout_duration(c as u32)),
+                want * 1000,
+                "timeout({c})"
+            );
+        }
+
+        for (c, want) in expected_s.iter().enumerate() {
+            let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 8, true);
+            let (output_tx, _rx) = mpsc::channel(64);
+            let mut restarted = ConsensusEngine::with_recovered_state(
+                0,
+                sks[0].clone(),
+                EpochManager::new(vs),
+                base,
+                max,
+                output_tx,
+                5,
+                QuorumCertificate::genesis(),
+                QuorumCertificate::genesis(),
+                c as u32,
+                0,
+            );
+            enable_test_h2(&mut restarted);
+            restarted.set_vote_rules(crate::VoteRules::PROFILE1);
+            assert_eq!(restarted.consecutive_timeouts(), c as u32);
+            restarted.enter_live_at_start(false).expect("start entry");
+            assert_eq!(restarted.pacemaker().backoff_group(), 2);
+            assert_eq!(
+                am33_ms(restarted.pacemaker().armed_timeout()),
+                base,
+                "first timer after a restart with c = {c}"
+            );
+            assert_eq!(
+                am33_ms(restarted.pacemaker().timeout_duration(c as u32)),
+                want * 1000,
+                "c still sizes later views"
+            );
+        }
+    }
+
+    /// Profile 1: the first timer after a restart is `base_eff` whatever
+    /// the persisted `c` (0, 2, 5, 128 after the cap), on every arming the
+    /// start goes through: the constructor, the journal restore and the
+    /// AM42 start entry. `c` is kept, so the first expiry counts on top of
+    /// it and the next view's timer is timeout(c + 1). The other lines keep
+    /// timeout(c).
+    #[test]
+    fn restart_arms_the_base_timer_whatever_the_persisted_count() {
+        let (base, max) = chain94_effective_timers();
+        let base_d = std::time::Duration::from_millis(base);
+        for c in [0u32, 2, 5, 1_000] {
+            let kept = c.min(MAX_RECOVERED_CONSECUTIVE_TIMEOUTS);
+            for profile1 in [true, false] {
+                let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 8, profile1);
+                let (output_tx, _rx) = mpsc::channel(64);
+                let view = 5;
+                let mut engine = ConsensusEngine::with_recovered_state(
+                    0,
+                    sks[0].clone(),
+                    EpochManager::new(vs),
+                    base,
+                    max,
+                    output_tx,
+                    view,
+                    QuorumCertificate::genesis(),
+                    QuorumCertificate::genesis(),
+                    c,
+                    0,
+                );
+                enable_test_h2(&mut engine);
+                engine.set_vote_rules(if profile1 {
+                    crate::VoteRules::PROFILE1
+                } else {
+                    crate::VoteRules::TODAY
+                });
+                let want = if profile1 {
+                    base_d
+                } else {
+                    engine.pacemaker().timeout_duration(kept)
+                };
+
+                assert!(!engine.restore_timeout_count(Some(view - 1), None));
+                assert_eq!(engine.consecutive_timeouts(), kept);
+                assert_eq!(
+                    engine.pacemaker().armed_timeout(),
+                    want,
+                    "restore, c = {c}, p1 = {profile1}"
+                );
+
+                engine.enter_live_at_start(false).expect("start entry");
+                assert_eq!(engine.consecutive_timeouts(), kept, "c is kept");
+                assert_eq!(
+                    engine.pacemaker().armed_timeout(),
+                    want,
+                    "start entry, c = {c}, p1 = {profile1}"
+                );
+
+                if profile1 {
+                    // The start entry announced Timeout(v) without counting
+                    // an expiry; the base timer's expiry re-sends it every
+                    // base, and the next view backs off from c + 1.
+                    engine.on_timeout().expect("first expiry");
+                    assert_eq!(engine.pacemaker().armed_timeout(), base_d);
+                    engine.arm_view_timer(view + 1);
+                    assert_eq!(
+                        engine.pacemaker().armed_timeout(),
+                        engine
+                            .pacemaker()
+                            .timeout_duration(engine.consecutive_timeouts()),
+                    );
+                    assert!(engine.consecutive_timeouts() >= kept);
+                }
+            }
+        }
+    }
+
+    /// One leader tenure (T = 8, n = 4) on chain 94's slot grid (G = 0,
+    /// I = 8000), driven on a virtual clock: each view's block is proposed
+    /// at its 8 s slot and commits `d` ms later (up to 3 s of jitter); the
+    /// next view is entered at that commit, and the view times out if its
+    /// commit lands at or after its deadline: `entry + anchor delay + armed
+    /// timer`. With `anchored` the engine runs the AM46 anchor (the block of
+    /// view `v` is stamped at its slot start); without it every view timer
+    /// counts from entry (AM45).
+    ///
+    /// Returns the views that committed and the view whose timer fired first
+    /// (if any). The tenure starts on a TC 2 s before its first slot.
+    fn run_slot_paced_tenure(
+        base: u64,
+        max: u64,
+        anchored: bool,
+    ) -> (Vec<ViewNumber>, Option<ViewNumber>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (interval, _, _) = CHAIN94_TIMERS;
+        let tenure = 8u64;
+        let first_slot: u64 = 96_000;
+        let (mut engine, sks, vs, mut rx) = am33_engine(4, 0, (base, max), 0, tenure, true);
+        let clock = Arc::new(AtomicU64::new(first_slot - 2000));
+        if anchored {
+            let now = clock.clone();
+            engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(
+                0,
+                interval,
+                // `am33_decide_view` certifies the block `B256(view)`, proposed
+                // at the view's slot start.
+                Arc::new(move |hash: &B256| {
+                    let view = u64::try_from(alloy_primitives::U256::from_be_bytes(hash.0)).ok()?;
+                    let slot_ms = first_slot + interval * view.checked_sub(tenure)?;
+                    Some(slot_ms / 1000)
+                }),
+                Arc::new(move || now.load(Ordering::SeqCst)),
+            ));
+        }
+        // Views 8..15: leader 1's tenure; this node (0) follows.
+        engine.advance_to_view(tenure).expect("tenure start");
+        while rx.try_recv().is_ok() {}
+        let leader = engine.current_leader_index();
+        assert_eq!(leader, 1);
+
+        // The commit delay of each view's block after its slot start (build
+        // + two rounds + execution, jittered by up to 3 s).
+        let delays: [u64; 8] = [500, 3000, 200, 2900, 1000, 3000, 100, 2500];
+        let mut entered_at = first_slot - 2000;
+        let mut committed = Vec::new();
+        for (k, delay) in delays.iter().enumerate() {
+            let view = engine.current_view();
+            assert_eq!(view, tenure + k as u64);
+            assert_eq!(
+                engine.current_leader_index(),
+                leader,
+                "view {view}: same tenure"
+            );
+            assert_eq!(engine.consecutive_timeouts(), 0);
+            let deadline = entered_at
+                + am33_ms(engine.pacemaker().armed_anchor_delay())
+                + am33_ms(engine.pacemaker().armed_timeout());
+            // The proposal waits for the view's slot (A17), then commits.
+            let slot_start = first_slot + interval * k as u64;
+            let commit_at = slot_start + delay;
+            assert!(slot_start >= entered_at, "view {view}: a slot per view");
+            if commit_at >= deadline {
+                return (committed, Some(view));
+            }
+            clock.store(commit_at, Ordering::SeqCst);
+            am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+            committed.push(view);
+            entered_at = commit_at;
+        }
+        assert_eq!(engine.current_view(), 2 * tenure, "the next tenure");
+        (committed, None)
+    }
+
+    /// AM46: the anchored timers (6000/30000 at I = 8000, counted from the
+    /// view's slot) commit all 8 views of a slot-paced tenure with no
+    /// timeout. Mutation checks: the same base counted from entry (no
+    /// anchor) times out the second view of the tenure, which waits about
+    /// 8 s − d for its slot; AM45's lifted base (12000/60000) from entry
+    /// covered it.
+    #[test]
+    fn profile1_slot_paced_tenure_commits_every_view_under_the_anchored_timers() {
+        let (base, max) = chain94_effective_timers();
+        let (committed, timed_out) = run_slot_paced_tenure(base, max, true);
+        assert_eq!(timed_out, None, "no view times out");
+        assert_eq!(committed, (8..16).collect::<Vec<_>>());
+
+        let (committed, timed_out) = run_slot_paced_tenure(base, max, false);
+        assert_eq!(
+            committed,
+            vec![8],
+            "only the view entered by the TC commits"
+        );
+        assert_eq!(
+            timed_out,
+            Some(9),
+            "the second view of the tenure times out"
+        );
+
+        let (committed, timed_out) = run_slot_paced_tenure(12_000, 60_000, false);
+        assert_eq!((committed.len(), timed_out), (8, None), "AM45 from entry");
+    }
+
+    /// n42-rs's AM46 vector (`testdata/profile1/rs/AM46/vectors.json`, a
+    /// byte-exact copy of n42-rs 7326895c9), checked by SHA-256.
+    fn am46_vector() -> serde_json::Value {
+        use sha2::Digest;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/profile1/rs/AM46/vectors.json");
+        let raw = std::fs::read(path).expect("AM46 vector");
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(&raw)),
+            "dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3",
+            "AM46 is not n42-rs's byte-exact copy"
+        );
+        serde_json::from_slice(&raw).expect("json")
+    }
+
+    fn am46_u64(value: &serde_json::Value) -> u64 {
+        value.as_u64().expect("a u64")
+    }
+
+    /// An AM46 engine on the vector's constants (n = 4, base 6000, max
+    /// 30000), the grid `(G, I)`, a wall clock the test sets, and every
+    /// non-zero block hash stamped `parent_time` (`None`: no header held).
+    fn am46_engine(
+        interval: u64,
+        parent_time: Option<u64>,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (
+        ConsensusEngine,
+        Vec<n42_primitives::BlsSecretKey>,
+        ValidatorSet,
+        mpsc::Receiver<EngineOutput>,
+    ) {
+        let v = am46_vector();
+        let k = &v["constants"];
+        let (g, base, max) = (
+            am46_u64(&k["genesisTime"]),
+            am46_u64(&k["baseTimeoutMs"]),
+            am46_u64(&k["maxTimeoutMs"]),
+        );
+        let n = am46_u64(&k["n"]) as usize;
+        am46_engine_n(n, (g, base, max), interval, parent_time, clock)
+    }
+
+    /// [`am46_engine`] with `n` members (the vector's constants otherwise).
+    fn am46_engine_n(
+        n: usize,
+        (g, base, max): (u64, u64, u64),
+        interval: u64,
+        parent_time: Option<u64>,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (
+        ConsensusEngine,
+        Vec<n42_primitives::BlsSecretKey>,
+        ValidatorSet,
+        mpsc::Receiver<EngineOutput>,
+    ) {
+        let (base, max) = n42_chainspec::profile1::profile1_effective_timeouts(interval, base, max);
+        let (mut engine, sks, vs, rx) = am33_engine(n, 0, (base, max), 0, 1, true);
+        engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(
+            g,
+            interval,
+            Arc::new(move |_: &B256| parent_time),
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+        ));
+        (engine, sks, vs, rx)
+    }
+
+    /// The absolute deadline of the last arm made at `armed_at` (unix ms).
+    fn am46_deadline(engine: &ConsensusEngine, armed_at: u64) -> u64 {
+        armed_at
+            + am33_ms(engine.pacemaker().armed_anchor_delay())
+            + am33_ms(engine.pacemaker().armed_timeout())
+    }
+
+    /// AM46 `anchorRows` through the engine: the view is entered at
+    /// `entryMs` by a QC (c = 0, a Decide on a block stamped P) or by a TC
+    /// (c > 0, after c - 1 earlier TCs), and the armed deadline is
+    /// `deadlineMs`. P = 0 means the header is not held. Row 17 (view 1 on
+    /// a fresh genesis, P = G; ruling M1) is the start's arm at `entryMs`,
+    /// kept through the leader's start-up re-check.
+    #[test]
+    fn am46_vector_anchor_rows_through_view_entry() {
+        use std::sync::atomic::Ordering;
+        let v = am46_vector();
+        let rows = v["anchorRows"].as_array().expect("anchorRows");
+        assert_eq!(rows.len(), 17);
+        let mut failed = Vec::new();
+        for row in rows {
+            let name = row["name"].as_str().expect("name");
+            let interval = am46_u64(&row["blockIntervalMs"]);
+            let parent = am46_u64(&row["parentTime"]);
+            let entry = am46_u64(&row["entryMs"]);
+            let c = am46_u64(&row["c"]) as u32;
+            let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (mut engine, sks, vs, mut rx) =
+                am46_engine(interval, (parent != 0).then_some(parent), clock.clone());
+            if name.starts_with("view-1-fresh-genesis") {
+                assert_eq!(engine.current_view(), 1, "{name}");
+                clock.store(entry, Ordering::SeqCst);
+                engine.restore_timeout_count(None, None);
+                clock.store(entry + 1_000, Ordering::SeqCst);
+                engine.rearm_startup_recheck_timer(1);
+            } else if c == 0 {
+                clock.store(entry, Ordering::SeqCst);
+                am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+            } else {
+                for _ in 1..c {
+                    am33_time_out_view(&mut engine, &sks, &mut rx);
+                }
+                clock.store(entry, Ordering::SeqCst);
+                am33_time_out_view(&mut engine, &sks, &mut rx);
+            }
+            assert_eq!(engine.consecutive_timeouts(), c, "{name}");
+            let got = am46_deadline(&engine, entry);
+            let want = am46_u64(&row["deadlineMs"]);
+            let pass = got == want
+                && am33_ms(engine.pacemaker().armed_timeout()) == am46_u64(&row["timeoutMs"]);
+            println!(
+                "{} anchorRows {name}: deadline {got}, vector {want}",
+                if pass { "PASS" } else { "FAIL" }
+            );
+            if !pass {
+                failed.push(name.to_owned());
+            }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
+    }
+
+    /// AM46 `restart`: a restart at `restartMs` with the persisted count `c`
+    /// arms `anchor + base_eff` (the constructor and the journal restore),
+    /// and `c` is kept.
+    #[test]
+    fn am46_vector_restart_rows() {
+        let v = am46_vector();
+        let rows = v["restart"].as_array().expect("restart");
+        assert_eq!(rows.len(), 4);
+        let k = &v["constants"];
+        for row in rows {
+            let interval = am46_u64(&row["blockIntervalMs"]);
+            let parent = am46_u64(&row["parentTime"]);
+            let restart = am46_u64(&row["restartMs"]);
+            let c = am46_u64(&row["c"]) as u32;
+            let (base, max) = n42_chainspec::profile1::profile1_effective_timeouts(
+                interval,
+                am46_u64(&k["baseTimeoutMs"]),
+                am46_u64(&k["maxTimeoutMs"]),
+            );
+            let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 1, true);
+            let (output_tx, _rx) = mpsc::channel(64);
+            let mut engine = ConsensusEngine::with_recovered_state(
+                0,
+                sks[0].clone(),
+                EpochManager::new(vs),
+                base,
+                max,
+                output_tx,
+                5,
+                QuorumCertificate::genesis(),
+                QuorumCertificate::genesis(),
+                c,
+                0,
+            );
+            enable_test_h2(&mut engine);
+            engine.set_vote_rules(crate::VoteRules::PROFILE1);
+            engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(
+                am46_u64(&k["genesisTime"]),
+                interval,
+                Arc::new(move |_: &B256| Some(parent)),
+                Arc::new(move || restart),
+            ));
+            engine.restore_timeout_count(Some(4), None);
+            assert_eq!(engine.consecutive_timeouts(), c, "c = {c}: kept");
+            assert_eq!(
+                am46_deadline(&engine, restart),
+                am46_u64(&row["deadlineMs"]),
+                "restart c = {c}"
+            );
+            assert_eq!(
+                restart + am33_ms(engine.pacemaker().armed_anchor_delay()),
+                am46_u64(&row["anchorMs"]),
+                "restart c = {c}: anchor"
+            );
+        }
+    }
+
+    /// n42-52 ruling on AM46: entering view v by a QC after this member
+    /// already sent Timeout(v) (its journalled Timeout view is at or above
+    /// v) arms `now + base_eff`, unanchored, whatever `c`, and leaves `c`
+    /// unchanged; the view above the journalled one is anchored again.
+    #[test]
+    fn am46_qc_entry_into_a_view_already_timed_out_in_arms_the_base_unanchored() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (mut engine, sks, vs, mut rx) = am46_engine(8000, Some(1_700_000_800), clock.clone());
+        // The journal holds Timeout(2) (a stale restart below it).
+        assert_eq!(engine.current_view(), 1);
+        engine.set_timeout_floor(2);
+        clock.store(now, Ordering::SeqCst);
+        am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+        assert_eq!(engine.current_view(), 2);
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am46_deadline(&engine, now), now + 6000);
+
+        // Control: the view above the journalled Timeout is anchored, at the
+        // next slot start (1700000808000) + 6 s.
+        am33_decide_view(&mut engine, &sks, &vs, &mut rx);
+        assert_eq!(engine.current_view(), 3);
+        assert_eq!(am46_deadline(&engine, now), 1_700_000_814_000);
+    }
+
+    /// The same by a TC with c > 0: entering a view this member already
+    /// sent a Timeout in arms `now + base_eff` (not timeout(c), not the
+    /// anchor), and the entry leaves `c` unchanged.
+    #[test]
+    fn am46_tc_entry_into_a_view_already_timed_out_in_keeps_c() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (mut engine, sks, _vs, mut rx) = am46_engine(8000, Some(1_700_000_800), clock.clone());
+        am33_time_out_view(&mut engine, &sks, &mut rx);
+        am33_time_out_view(&mut engine, &sks, &mut rx);
+        assert_eq!(engine.consecutive_timeouts(), 2);
+        let view = engine.current_view();
+        let after_tc = engine.view_after_tc(view);
+        // This member's own expiry in `view` counts (c = 3), and its
+        // journal already holds Timeout(after_tc).
+        engine.on_timeout().expect("own timeout");
+        assert_eq!(engine.consecutive_timeouts(), 3);
+        engine.set_timeout_floor(after_tc);
+        clock.store(now, Ordering::SeqCst);
+        for sender in 1..4u32 {
+            if engine.current_view() != view {
+                break;
+            }
+            let event = am33_timeout_message(&engine, view, sender, &sks);
+            engine.process_event(event).expect("timeout");
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(engine.current_view(), after_tc);
+        assert_eq!(engine.consecutive_timeouts(), 3, "c unchanged by the entry");
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
+        assert_eq!(am46_deadline(&engine, now), now + 6000);
+    }
+
+    /// n42-52 ruling M1 on AM46: view 1 on a fresh genesis is anchored by
+    /// the same rule as every view, with P = G (sP = 0). The start arms
+    /// `anchor + base_eff`; the leader's start-up re-check and warmup leave
+    /// that deadline alone (off Profile 1 they restart and extend it).
+    #[test]
+    fn am46_view1_on_a_fresh_genesis_is_anchored() {
+        use std::sync::atomic::Ordering;
+        let g = am46_u64(&am46_vector()["constants"]["genesisTime"]);
+        // Entry 3.5 s after genesis: s = max(0 + 1, ceil((3500 + 1000) /
+        // 8000)) = 1, anchor = G + 8 s, deadline = G + 14 s.
+        let entry = g * 1000 + 3_500;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(entry));
+        let (mut engine, _sks, _vs, _rx) = am46_engine(8000, Some(g), clock.clone());
+        assert_eq!(engine.current_view(), 1);
+        assert!(!engine.restore_timeout_count(None, None), "fresh start");
+        assert_eq!(am46_deadline(&engine, entry), g * 1000 + 14_000);
+        let armed = (
+            engine.pacemaker().armed_anchor_delay(),
+            engine.pacemaker().armed_timeout(),
+        );
+        let remaining = engine.pacemaker().remaining();
+        // The leader's quorum re-check 2 s later and its warmup keep it.
+        clock.store(entry + 2_000, Ordering::SeqCst);
+        engine.rearm_startup_recheck_timer(1);
+        engine.extend_startup_warmup(std::time::Duration::from_millis(3_000));
+        assert_eq!(
+            (
+                engine.pacemaker().armed_anchor_delay(),
+                engine.pacemaker().armed_timeout(),
+            ),
+            armed
+        );
+        assert!(engine.pacemaker().remaining() <= remaining, "warmup not added");
+
+        // Without the header (P = 0) the anchor is the same.
+        let (mut engine, _sks, _vs, _rx) = am46_engine(8000, None, clock.clone());
+        clock.store(entry, Ordering::SeqCst);
+        engine.restore_timeout_count(None, None);
+        assert_eq!(am46_deadline(&engine, entry), g * 1000 + 14_000);
+
+        // Off Profile 1 the re-check restarts the base from now (after a
+        // back-off arm it is the base again) and the warmup extends it.
+        let (mut engine, _sks, _vs, _rx) = am33_engine(4, 0, (6000, 30000), 0, 1, false);
+        engine.pacemaker.reset_for_view(1, 2);
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 24_000);
+        engine.rearm_startup_recheck_timer(1);
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
+        engine.extend_startup_warmup(std::time::Duration::from_millis(3_000));
+        assert!(engine.pacemaker().remaining() > std::time::Duration::from_millis(8_000));
+    }
+
+    /// n42-52 ruling (gap 2) on AM46: entering view v through f+1 future
+    /// Timeouts, where this member signs its own Timeout(v) on joining, arms
+    /// `now + base_eff`, unanchored (the arm of a member that already sent
+    /// Timeout(v)), not `anchor + timeout(c)`.
+    #[test]
+    fn am46_f1_join_that_signs_a_timeout_arms_the_base_unanchored() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // n = 7 (f = 2, quorum 5): with the join's own Timeout the view
+        // holds 4 Timeouts, no TC.
+        let (mut engine, sks, _vs, mut rx) = am33_engine(7, 0, (6000, 30000), 0, 1, true);
+        let c = clock.clone();
+        engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(
+            1_700_000_000,
+            8000,
+            Arc::new(|_: &B256| Some(1_700_000_800)),
+            Arc::new(move || c.load(Ordering::SeqCst)),
+        ));
+        clock.store(now, Ordering::SeqCst);
+        assert_eq!(engine.current_view(), 1);
+        // f + 1 = 3 verified Timeouts for view 3 from the others.
+        for sender in [1u32, 2, 3] {
+            let event = am33_timeout_message(&engine, 3, sender, &sks);
+            engine.process_event(event).expect("timeout");
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(engine.current_view(), 3, "f+1 join");
+        assert!(engine.round_state.timed_out_in(3), "signed Timeout(3)");
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 6000);
+        assert_eq!(am46_deadline(&engine, now), now + 6000);
+    }
+
+    /// A vote log whose Timeout watermark write fails while `fail` is set.
+    #[derive(Debug, Default)]
+    struct FailingTimeoutLog {
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl VoteLogWriter for FailingTimeoutLog {
+        fn record_vote(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+
+        fn record_commit_vote(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+
+        fn record_timeout(&self, _view: u64) -> ConsensusResult<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ConsensusError::VoteLogFsync("injected".into()));
+            }
+            Ok(())
+        }
+
+        fn record_vote_floor(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A 7-member AM46 engine (I = 8 s, P = 1700000800) on a vote log whose
+    /// Timeout write can fail.
+    fn am46_failing_log_engine(
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (
+        ConsensusEngine,
+        Vec<n42_primitives::BlsSecretKey>,
+        mpsc::Receiver<EngineOutput>,
+        Arc<FailingTimeoutLog>,
+    ) {
+        let (mut engine, sks, _vs, rx) = am33_engine(7, 0, (6000, 30000), 0, 1, true);
+        engine.set_view_timer_anchor(super::super::view_timer_anchor::ViewTimerAnchor::new(
+            1_700_000_000,
+            8000,
+            Arc::new(|_: &B256| Some(1_700_000_800)),
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)),
+        ));
+        let log = Arc::new(FailingTimeoutLog::default());
+        engine.set_vote_log(log.clone());
+        (engine, sks, rx, log)
+    }
+
+    /// n42-52's refined ruling on AM46: the arm after a failed Timeout
+    /// journal write is implementation-defined; n42-26 keeps `now +
+    /// base_eff` and retries. Here the f+1 entry's join: nothing is signed,
+    /// the base arm (not the entry's anchored one) stands, and the next
+    /// expiry signs.
+    #[test]
+    fn am46_f1_entry_join_whose_journal_write_fails_arms_the_base_and_retries() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
+        log.fail.store(true, Ordering::SeqCst);
+        let mut results = Vec::new();
+        for sender in [1u32, 2, 3] {
+            let event = am33_timeout_message(&engine, 3, sender, &sks);
+            results.push(engine.process_event(event));
+        }
+        assert!(results[2].is_err(), "the join's journal write failed");
+        assert_eq!(engine.current_view(), 3, "f+1 entry");
+        assert_eq!(am33_timeouts_sent(&mut rx, 3), 0, "nothing signed");
+        am46_assert_base_arm_then_retry(&mut engine, &mut rx, &log, 3, now);
+    }
+
+    /// The same for a join in a view already entered (AM33(b)): f+1
+    /// Timeouts for the current view, whose timer is anchored.
+    #[test]
+    fn am46_current_view_join_whose_journal_write_fails_arms_the_base_and_retries() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let (mut engine, sks, mut rx, log) = am46_failing_log_engine(clock);
+        engine.restore_timeout_count(None, None);
+        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
+        log.fail.store(true, Ordering::SeqCst);
+        let mut results = Vec::new();
+        for sender in [1u32, 2, 3] {
+            let event = am33_timeout_message(&engine, 1, sender, &sks);
+            results.push(engine.process_event(event));
+        }
+        assert!(results[2].is_err(), "the join's journal write failed");
+        assert_eq!(engine.current_view(), 1);
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0, "nothing signed");
+        am46_assert_base_arm_then_retry(&mut engine, &mut rx, &log, 1, now);
+    }
+
+    /// After a join whose Timeout write failed: the arm is `now + base_eff`,
+    /// unanchored; with the log working again, the next expiry signs
+    /// Timeout(`view`) and arms the base again.
+    fn am46_assert_base_arm_then_retry(
+        engine: &mut ConsensusEngine,
+        rx: &mut mpsc::Receiver<EngineOutput>,
+        log: &FailingTimeoutLog,
+        view: ViewNumber,
+        now: u64,
+    ) {
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO,
+            "unanchored after the failed write"
+        );
+        assert_eq!(am46_deadline(engine, now), now + 6000);
+        log.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        engine.on_timeout().expect("retry");
+        assert_eq!(am33_timeouts_sent(rx, view), 1, "the retry signs");
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am46_deadline(engine, now), now + 6000);
+    }
+
+    /// The ordinary timer expiry is unchanged: when its journal write fails
+    /// the timer is still re-armed at the base from now, so the next expiry
+    /// retries.
+    #[test]
+    fn am46_timer_expiry_whose_journal_write_fails_still_rearms_the_base() {
+        use std::sync::atomic::Ordering;
+        let now = 1_700_000_801_500u64;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let (mut engine, _sks, mut rx, log) = am46_failing_log_engine(clock);
+        // The start's anchored arm.
+        engine.restore_timeout_count(None, None);
+        assert_eq!(am33_ms(engine.pacemaker().armed_anchor_delay()), 6500);
+        log.fail.store(true, Ordering::SeqCst);
+        assert!(engine.on_timeout().is_err());
+        assert_eq!(am33_timeouts_sent(&mut rx, 1), 0);
+        assert_eq!(
+            engine.pacemaker().armed_anchor_delay(),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(am46_deadline(&engine, now), now + 6000);
+    }
+
+    /// AM46 `unanchoredArms`: with the anchor installed, the re-broadcast
+    /// arms (the Timeout repeat after an expiry, the catch-up arm after the
+    /// first expiry, the AM42 announce re-arm), the return from catch-up and
+    /// the entry by a TC into a view this member already sent a Timeout in
+    /// (`c` kept) and the entry through f+1 Timeouts on which this member
+    /// signs its own Timeout(v) (gap 2) arm `now + base_eff`, never
+    /// `anchoredWouldBeMs`.
+    #[test]
+    fn am46_vector_unanchored_arms() {
+        use std::sync::atomic::Ordering;
+        let v = am46_vector();
+        let rows = v["unanchoredArms"].as_array().expect("unanchoredArms");
+        assert_eq!(rows.len(), 6);
+        for row in rows {
+            let arm = row["arm"].as_str().expect("arm");
+            let interval = am46_u64(&row["blockIntervalMs"]);
+            let now = am46_u64(&row["nowMs"]);
+            let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+            let parent = Some(am46_u64(&row["parentTime"]));
+            // The f+1 join needs n = 7: with n = 4 its own Timeout completes
+            // a TC and the member enters the view after.
+            let (mut engine, sks, _vs, mut rx) = if arm == "entry-by-f+1-timeouts-own-timeout-signed" {
+                let k = &v["constants"];
+                let constants = (
+                    am46_u64(&k["genesisTime"]),
+                    am46_u64(&k["baseTimeoutMs"]),
+                    am46_u64(&k["maxTimeoutMs"]),
+                );
+                am46_engine_n(7, constants, interval, parent, clock.clone())
+            } else {
+                am46_engine(interval, parent, clock.clone())
+            };
+            match arm {
+                // The first expiry's re-arm paces the repeat (the catch-up
+                // arm after `roundState.Timeout()` in gov5).
+                "catch-up-arm-after-timeout" => engine.on_timeout().expect("expiry"),
+                "rebroadcast-rearmBase" => {
+                    engine.on_timeout().expect("expiry");
+                    engine.on_timeout().expect("repeat");
+                }
+                "announce-a-rearm" => {
+                    engine.announce_timeout().expect("announce");
+                    engine.on_timeout().expect("repeat");
+                }
+                "return-from-catch-up" => {
+                    engine.set_catching_up(true);
+                    engine.enter_live(false).expect("entry");
+                }
+                // c TCs, then a TC into the next view, whose Timeout this
+                // member's journal already holds (a stale restart below it):
+                // its own expiry there signs and counts nothing, so c stays.
+                "entry-into-timed-out-view" => {
+                    let c = am46_u64(&row["c"]) as u32;
+                    for _ in 0..c {
+                        am33_time_out_view(&mut engine, &sks, &mut rx);
+                    }
+                    let next = engine.view_after_tc(engine.current_view());
+                    engine.set_timeout_floor(next);
+                    am33_time_out_view(&mut engine, &sks, &mut rx);
+                    assert_eq!(engine.current_view(), next, "{arm}");
+                    assert_eq!(engine.consecutive_timeouts(), c, "{arm}: c kept");
+                }
+                // c TCs, then f+1 verified Timeouts for a later view: the
+                // member joins it and signs its own Timeout there.
+                "entry-by-f+1-timeouts-own-timeout-signed" => {
+                    let c = am46_u64(&row["c"]) as u32;
+                    for _ in 0..c {
+                        am33_time_out_view(&mut engine, &sks, &mut rx);
+                    }
+                    let target = engine.current_view() + 2;
+                    for sender in [1u32, 2, 3] {
+                        let event = am33_timeout_message(&engine, target, sender, &sks);
+                        engine.process_event(event).expect("timeout");
+                    }
+                    assert_eq!(engine.current_view(), target, "{arm}");
+                    assert!(engine.round_state.timed_out_in(target), "{arm}: signed");
+                    // The join counts as an expiry; the arm ignores c.
+                    assert_eq!(engine.consecutive_timeouts(), c + 1, "{arm}");
+                }
+                other => panic!("unknown arm {other}"),
+            }
+            while rx.try_recv().is_ok() {}
+            clock.store(0, Ordering::SeqCst);
+            assert_eq!(
+                engine.pacemaker().armed_anchor_delay(),
+                std::time::Duration::ZERO,
+                "{arm}"
+            );
+            assert_eq!(
+                am46_deadline(&engine, now),
+                am46_u64(&row["deadlineMs"]),
+                "{arm}"
+            );
+            assert_ne!(
+                am46_deadline(&engine, now),
+                am46_u64(&row["anchoredWouldBeMs"]),
+                "{arm}"
+            );
+        }
+    }
+
+    /// The Timeouts for `view` the engine broadcast since the last drain.
+    fn am33_timeouts_sent(rx: &mut mpsc::Receiver<EngineOutput>, view: ViewNumber) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|output| {
+                matches!(
+                    output,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) if t.view == view
+                )
+            })
+            .count()
+    }
+
+    /// Profile 1: while a view has no TC, the member re-sends its Timeout
+    /// every base (6 s on chain 94), whatever the back-off. With c = 4 the
+    /// view's first expiry is timeout(4) = 24 s; every repeat after it comes
+    /// 6 s later and leaves c alone; the view after the TC is armed at
+    /// timeout(c) as before. The other lines keep re-arming at timeout(c).
+    #[test]
+    fn profile1_timeout_repeats_every_base_regardless_of_backoff() {
+        let (base, max) = chain94_effective_timers();
+        for profile1 in [true, false] {
+            let rule = if profile1 { "profile 1" } else { "other lines" };
+            let (mut engine, sks, _, mut rx) = am33_engine(4, 0, (base, max), 0, 1, profile1);
+            // Four views end in TCs: c = 4.
+            for _ in 0..4 {
+                am33_time_out_view(&mut engine, &sks, &mut rx);
+            }
+            assert_eq!(engine.consecutive_timeouts(), 4, "{rule}");
+            let view = engine.current_view();
+            let first = engine.pacemaker().timeout_duration(4);
+            assert_eq!(
+                engine.pacemaker().armed_timeout(),
+                first,
+                "{rule}: first expiry"
+            );
+            if profile1 {
+                assert_eq!(am33_ms(first), 24_000);
+            }
+
+            // The first expiry: c + 1, one Timeout, the next repeat armed.
+            engine.on_timeout().expect("own timeout");
+            assert_eq!(am33_timeouts_sent(&mut rx, view), 1, "{rule}");
+            assert_eq!(engine.consecutive_timeouts(), 5, "{rule}");
+            let repeat = if profile1 {
+                std::time::Duration::from_millis(base)
+            } else {
+                engine.pacemaker().timeout_duration(5)
+            };
+            assert_eq!(engine.pacemaker().armed_timeout(), repeat, "{rule}: repeat");
+
+            // Repeats: one Timeout each, every base on Profile 1, c unchanged.
+            for _ in 0..3 {
+                engine.on_timeout().expect("repeat");
+                assert_eq!(engine.current_view(), view, "{rule}: no TC yet");
+                assert_eq!(am33_timeouts_sent(&mut rx, view), 1, "{rule}: re-sent");
+                assert_eq!(
+                    engine.consecutive_timeouts(),
+                    5,
+                    "{rule}: a repeat is not counted"
+                );
+                assert_eq!(engine.pacemaker().armed_timeout(), repeat, "{rule}: repeat");
+            }
+
+            // The TC: the next view's timer is timeout(c) (24 s at c = 5, g = 2).
+            for sender in 1..4u32 {
+                if engine.current_view() != view {
+                    break;
+                }
+                let event = am33_timeout_message(&engine, view, sender, &sks);
+                engine.process_event(event).expect("timeout");
+            }
+            while rx.try_recv().is_ok() {}
+            assert!(engine.current_view() > view, "{rule}: a TC for view {view}");
+            assert_eq!(engine.consecutive_timeouts(), 5, "{rule}");
+            assert_eq!(
+                engine.pacemaker().armed_timeout(),
+                engine.pacemaker().timeout_duration(5),
+                "{rule}: the next view follows the back-off"
+            );
+            if profile1 {
+                assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), 24_000);
+            }
         }
     }
 
@@ -9065,6 +10322,141 @@ mod tests {
         assert_eq!(engine.consecutive_timeouts(), 128, "c is kept");
     }
 
+    /// Restart announce at once: a node that signed Timeout(v) before a
+    /// restart into v (vote-log watermark = v) re-sends Timeout(v) at the
+    /// start entry, even when it had voted in v before timing out; the
+    /// count `c` is unchanged and the timer is the base (Profile 1). Without the
+    /// watermark the vote stands and nothing is sent.
+    #[test]
+    fn start_entry_resends_a_journalled_timeout_at_once() {
+        let (base, max) = chain94_effective_timers();
+        for journalled in [true, false] {
+            let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 1, true);
+            let (output_tx, mut rx) = mpsc::channel(64);
+            let view = 3;
+            let mut engine = ConsensusEngine::with_recovered_state(
+                0,
+                sks[0].clone(),
+                EpochManager::new(vs),
+                base,
+                max,
+                output_tx,
+                view,
+                QuorumCertificate::genesis(),
+                QuorumCertificate::genesis(),
+                2,
+                view, // voted in v before the restart
+            );
+            enable_test_h2(&mut engine);
+            engine.set_vote_rules(crate::VoteRules::PROFILE1);
+            if journalled {
+                engine.set_timeout_floor(view);
+            }
+            let entry = engine.enter_live_at_start(false).expect("start entry");
+            let sent = am33_timeouts_sent(&mut rx, view);
+            if journalled {
+                assert_eq!(entry, crate::RejoinEntry::TimedOut);
+                assert_eq!(sent, 1, "Timeout(v) re-sent at once");
+            } else {
+                assert_eq!(entry, crate::RejoinEntry::Voted);
+                assert_eq!(sent, 0);
+            }
+            assert_eq!(engine.current_view(), view);
+            assert_eq!(engine.consecutive_timeouts(), 2, "c unchanged");
+            assert_eq!(
+                engine.pacemaker().armed_timeout(),
+                engine.pacemaker().timeout_duration(0),
+                "the base, not timeout(c)"
+            );
+        }
+    }
+
+    /// S1: a restart into view V below the journalled Timeout view S (a
+    /// stale snapshot) signs no Timeout(V), neither at the start entry nor
+    /// through the AM42 announce, and the watermark stays S.
+    #[test]
+    fn start_entry_below_a_journalled_timeout_signs_nothing() {
+        let (base, max) = chain94_effective_timers();
+        let (_, sks, vs, _rx0) = am33_engine(4, 0, (base, max), 0, 1, true);
+        let (output_tx, mut rx) = mpsc::channel(64);
+        let (view, signed) = (3, 5);
+        let mut engine = ConsensusEngine::with_recovered_state(
+            0,
+            sks[0].clone(),
+            EpochManager::new(vs),
+            base,
+            max,
+            output_tx,
+            view,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            2,
+            0,
+        );
+        enable_test_h2(&mut engine);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        engine.set_timeout_floor(signed);
+        assert_eq!(
+            engine.enter_live_at_start(false).expect("start entry"),
+            crate::RejoinEntry::BelowJournalledTimeout
+        );
+        assert_eq!(
+            engine.announce_timeout().expect("announce"),
+            crate::RejoinEntry::Silent
+        );
+        let sent = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|output| {
+                matches!(
+                    output,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(_))
+                )
+            })
+            .count();
+        assert_eq!(sent, 0, "no Timeout signed below view {signed}");
+        assert_eq!(engine.round_state.last_timeout_view(), signed);
+        assert_eq!(engine.current_view(), view);
+        assert_eq!(engine.consecutive_timeouts(), 2);
+
+        // SF1(a): timer expiries in the view sign nothing either, keep c and
+        // re-arm the timer (the repeat interval, base on Profile 1).
+        for _ in 0..3 {
+            engine.on_timeout().expect("timer expiry");
+            assert_eq!(am33_timeouts_sent(&mut rx, view), 0);
+            assert_eq!(engine.consecutive_timeouts(), 2, "c unchanged");
+            assert_eq!(am33_ms(engine.pacemaker().armed_timeout()), base);
+        }
+        assert_eq!(engine.round_state.last_timeout_view(), signed);
+        assert_eq!(engine.current_view(), view);
+    }
+
+    /// The guard is Profile 1's: a native engine (no view-cert pull) below
+    /// its journalled Timeout still signs Timeout(V) when its timer expires,
+    /// so a whole-set restart below the journal can still form a TC.
+    #[test]
+    fn native_timer_below_a_journalled_timeout_still_signs() {
+        let (_, sks, vs, _rx0) = am33_engine(4, 0, (6000, 30_000), 0, 1, false);
+        let (output_tx, mut rx) = mpsc::channel(64);
+        let (view, signed) = (3, 5);
+        let mut engine = ConsensusEngine::with_recovered_state(
+            0,
+            sks[0].clone(),
+            EpochManager::new(vs),
+            6000,
+            30_000,
+            output_tx,
+            view,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            0,
+        );
+        engine.set_vote_rules(crate::VoteRules::TODAY);
+        engine.set_timeout_floor(signed);
+        engine.on_timeout().expect("timer expiry");
+        assert_eq!(am33_timeouts_sent(&mut rx, view), 1, "Timeout(V) signed");
+        assert_eq!(engine.consecutive_timeouts(), 1);
+    }
+
     /// AM42 item 1, order (a)-(c): the timer restarts at base, the standing
     /// proposal whose block finished importing during catch-up is voted, and
     /// no Timeout follows because a vote was cast.
@@ -9086,7 +10478,7 @@ mod tests {
             0,
         );
         enable_test_h2(&mut engine);
-        engine.pacemaker_mut().reset_for_view(1, 4);
+        engine.pacemaker.reset_for_view(1, 4);
         let base = engine.pacemaker().timeout_duration(0);
         assert!(engine.pacemaker().armed_timeout() > base, "backed off");
 

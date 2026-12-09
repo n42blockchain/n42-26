@@ -1,5 +1,6 @@
 pub mod attestation;
 pub mod code_cache;
+pub mod lc_proof;
 pub mod packet;
 pub mod quic_client;
 pub mod receipt;
@@ -13,6 +14,11 @@ pub use attestation::{
     AggregatedAttestation, AttestationBuilder, AttestationError, VerifierRegistry,
 };
 pub use code_cache::{CacheSyncMessage, CodeCache, HotContractTracker};
+pub use lc_proof::{
+    FinalHeader, LcPinsError, LcProofError, LcProofPins, PrepareError, PreparedReceipt,
+    ProvenState, ProvenValue, ReceiptAuthorization, ReceiptPacket, SigningFloor,
+    SigningRecordView, VerifiedLcProof, prepare_receipt, verify_lc_proof_v1,
+};
 pub use packet::{PacketError, StreamPacket, VerificationPacket, WitnessAccount};
 pub use receipt::{ReceiptError, VerificationReceipt, sign_receipt};
 pub use verification::{BlockVerificationStatus, ReceiptAggregator};

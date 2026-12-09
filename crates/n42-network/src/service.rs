@@ -653,6 +653,11 @@ pub enum NetworkCommand {
         number: u64,
         hash: B256,
     },
+    /// AM42 transport: send this node's own Timeout envelope to every
+    /// connected peer over `/rpc/consensus_msg/1/ssz_snappy`, besides gossip.
+    SendConsensusMsg {
+        envelope: H2V4Envelope,
+    },
     /// V14-1: ask a peer for a view report signed over `nonce`. The answer
     /// arrives as [`NetworkEvent::ViewReportResponse`].
     RequestViewReport {
@@ -785,6 +790,15 @@ pub enum NetworkEvent {
         request: CommitQcRequest,
         outcome: Gov5CommitQcOutcome,
     },
+    /// AM42 transport: a Timeout that came over `/rpc/consensus_msg/1`,
+    /// already through the rate limit, decode, AM36 and the sender's
+    /// signature check (against `verified_key`, off the consensus loop). The
+    /// node checks and fills its delivered set before the engine.
+    ConsensusMsgTimeout {
+        source: PeerId,
+        envelope: Box<H2V4Envelope>,
+        verified_key: [u8; 48],
+    },
     /// V14-1: a peer asks for this node's view report over `nonce`. Answer
     /// with [`NetworkHandle::respond_view_report`]. Already rate limited.
     ViewReportRequest {
@@ -873,6 +887,32 @@ pub enum NetworkEvent {
     },
 }
 
+/// Peers the AM42 receiver's backstop is sized for until the node sets the
+/// swarm's own limit ([`NetworkService::set_consensus_msg_peer_limit`]): the
+/// default transport's `max_established_total`, so connected peers alone
+/// cannot fill it.
+fn consensus_msg_backstop_peers() -> usize {
+    usize::try_from(crate::transport::TransportConfig::default().max_established_total)
+        .unwrap_or(usize::MAX)
+}
+
+/// One finished signature check of the AM42 receiver.
+struct ConsensusMsgChecked {
+    peer: PeerId,
+    channel: libp2p::request_response::ResponseChannel<u8>,
+    envelope: Box<H2V4Envelope>,
+    verified_key: Option<[u8; 48]>,
+}
+
+const fn consensus_msg_result_label(code: u8) -> &'static str {
+    match code {
+        crate::consensus_msg::RESULT_TAKEN => "taken",
+        crate::consensus_msg::RESULT_INVALID => "invalid",
+        crate::consensus_msg::RESULT_RATE_LIMITED => "rate_limited",
+        _ => "other",
+    }
+}
+
 fn event_uses_consensus_lane(event: &NetworkEvent, h2_v4_participant: bool) -> bool {
     matches!(
         event,
@@ -882,6 +922,7 @@ fn event_uses_consensus_lane(event: &NetworkEvent, h2_v4_participant: bool) -> b
             event,
             NetworkEvent::Gov5H2Message { .. }
                 | NetworkEvent::H2V4Message { .. }
+                | NetworkEvent::ConsensusMsgTimeout { .. }
                 | NetworkEvent::Gov5Block { .. }
                 | NetworkEvent::Gov5BlockFetched { .. }
                 | NetworkEvent::Gov5BlockFetchFailed { .. }
@@ -901,6 +942,7 @@ fn event_uses_data_backlog(event: &NetworkEvent) -> bool {
             | NetworkEvent::Gov5BlockFetched { .. }
             | NetworkEvent::Gov5BlockFetchFailed { .. }
             | NetworkEvent::H2V4Message { .. }
+            | NetworkEvent::ConsensusMsgTimeout { .. }
             | NetworkEvent::Gov5RangeResponse { .. }
             | NetworkEvent::Gov5CommitQcResponse { .. }
             | NetworkEvent::Gov5PeerStatus { .. }
@@ -938,6 +980,33 @@ pub struct NetworkHandle {
     /// view, set by the node layer; the view_cert server's global limit is
     /// `view_cert_global_limit(n)`. 0 until set.
     view_cert_committee: Arc<std::sync::atomic::AtomicUsize>,
+    /// AM42 transport: what the receiver needs of the node layer.
+    consensus_msg_config: ConsensusMsgShared,
+}
+
+/// AM42 transport settings the node layer keeps current: the rate-limit
+/// window (`base_eff / 2` of the live timer, 0 until set) and the members'
+/// keys the sender's signature is checked against (unset: not serving).
+#[derive(Clone, Debug, Default)]
+pub struct ConsensusMsgShared {
+    window_ms: Arc<std::sync::atomic::AtomicU64>,
+    keys: Arc<RwLock<Option<Arc<Vec<n42_primitives::BlsPublicKey>>>>>,
+}
+
+impl ConsensusMsgShared {
+    fn window(&self) -> Option<Duration> {
+        match self.window_ms.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
+    }
+
+    fn keys(&self) -> Option<Arc<Vec<n42_primitives::BlsPublicKey>>> {
+        self.keys
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 impl NetworkHandle {
@@ -950,7 +1019,33 @@ impl NetworkHandle {
             priority_tx,
             validator_peer_map: Arc::new(RwLock::new(HashMap::new())),
             view_cert_committee: Arc::default(),
+            consensus_msg_config: ConsensusMsgShared::default(),
         }
+    }
+
+    /// AM42 transport: the live effective base timeout; the receiver's rate
+    /// limit window and delivered-set lifetime are half of it.
+    pub fn set_consensus_msg_base_eff(&self, base_eff: Duration) {
+        let window = crate::consensus_msg::rate_limit_window(base_eff);
+        self.consensus_msg_config.window_ms.store(
+            u64::try_from(window.as_millis()).unwrap_or(u64::MAX).max(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// AM42 transport: the members' BLS keys by validator index, against
+    /// which a Timeout's sender signature is checked.
+    pub fn set_consensus_msg_keys(&self, keys: Vec<n42_primitives::BlsPublicKey>) {
+        *self
+            .consensus_msg_config
+            .keys
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(keys));
+    }
+
+    /// AM42 transport: send this node's own Timeout to every connected peer.
+    pub fn send_consensus_msg(&self, envelope: H2V4Envelope) -> Result<(), NetworkError> {
+        self.send_priority(NetworkCommand::SendConsensusMsg { envelope })
     }
 
     /// TC gap R2: the validator count of the set of the current view, which
@@ -1464,6 +1559,17 @@ pub struct NetworkService {
     pending_view_cert_requests: HashMap<libp2p::request_response::OutboundRequestId, (PeerId, u64)>,
     /// TC gap: penalties per peer (certificates that failed verification).
     view_cert_penalties: HashMap<PeerId, u64>,
+    /// AM42 transport: served on the swarms that serve view reports.
+    consensus_msg_serving: bool,
+    consensus_msg_config: ConsensusMsgShared,
+    consensus_msg_receiver: crate::consensus_msg::ConsensusMsgReceiver,
+    consensus_msg_sender: crate::consensus_msg::ConsensusMsgSender,
+    consensus_msg_slots: Arc<tokio::sync::Semaphore>,
+    /// Signature checks finished on the blocking pool, back to this task.
+    consensus_msg_checked_tx: mpsc::UnboundedSender<ConsensusMsgChecked>,
+    consensus_msg_checked_rx: mpsc::UnboundedReceiver<ConsensusMsgChecked>,
+    /// Outbound requests and the peer each went to.
+    pending_consensus_msg_sends: HashMap<libp2p::request_response::OutboundRequestId, PeerId>,
     block_announce_topic_hash: gossipsub::TopicHash,
     mempool_topic_hash: gossipsub::TopicHash,
     blob_sidecar_topic_hash: gossipsub::TopicHash,
@@ -1989,11 +2095,14 @@ impl NetworkService {
 
         let validator_peer_map = Arc::new(RwLock::new(HashMap::new()));
         let view_cert_committee = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let consensus_msg_config = ConsensusMsgShared::default();
+        let (consensus_msg_checked_tx, consensus_msg_checked_rx) = mpsc::unbounded_channel();
         let handle = NetworkHandle {
             command_tx,
             priority_tx,
             validator_peer_map: validator_peer_map.clone(),
             view_cert_committee: view_cert_committee.clone(),
+            consensus_msg_config: consensus_msg_config.clone(),
         };
 
         let service = Self {
@@ -2040,6 +2149,16 @@ impl NetworkService {
             view_cert_refusal_log: HashMap::new(),
             pending_view_cert_requests: HashMap::new(),
             view_cert_penalties: HashMap::new(),
+            consensus_msg_serving: h2_v4_participant && profile1_max_block_bytes.is_some(),
+            consensus_msg_config,
+            consensus_msg_receiver: crate::consensus_msg::ConsensusMsgReceiver::with_peer_limit(
+                consensus_msg_backstop_peers(),
+            ),
+            consensus_msg_sender: crate::consensus_msg::ConsensusMsgSender::default(),
+            consensus_msg_slots: crate::consensus_msg::verify_slots(),
+            consensus_msg_checked_tx,
+            consensus_msg_checked_rx,
+            pending_consensus_msg_sends: HashMap::new(),
             block_announce_topic_hash,
             mempool_topic_hash,
             blob_sidecar_topic_hash,
@@ -2299,6 +2418,9 @@ impl NetworkService {
                         }
                     }
                 }
+                Some(checked) = self.consensus_msg_checked_rx.recv() => {
+                    self.finish_consensus_msg(checked);
+                }
                 _ = reconnect_interval.tick() => {
                     #[cfg(feature = "test-hooks")]
                     self.maybe_publish_gossip_oversize();
@@ -2436,6 +2558,9 @@ impl NetworkService {
             SwarmEvent::Behaviour(N42BehaviourEvent::ViewReport(event)) => {
                 self.handle_view_report_event(event);
             }
+            SwarmEvent::Behaviour(N42BehaviourEvent::ConsensusMsg(event)) => {
+                self.handle_consensus_msg_event(event);
+            }
             SwarmEvent::Behaviour(N42BehaviourEvent::ViewCert(event)) => {
                 self.handle_view_cert_event(event);
             }
@@ -2461,6 +2586,9 @@ impl NetworkService {
                 tracing::info!(%peer_id, "peer connected");
                 metrics::gauge!("n42_active_peer_connections").increment(1.0);
                 self.reconnection.on_connected(&peer_id);
+                // AM42: a reconnected peer's entries are a connected peer's
+                // budget again (never evicted for another peer).
+                self.consensus_msg_receiver.peer_connected(&peer_id);
                 if let Some(validator_index) = self.route_expected_validator_peer(peer_id) {
                     tracing::info!(
                         %peer_id,
@@ -2486,6 +2614,11 @@ impl NetworkService {
                 }
                 self.pending_gov5_status_peers.remove(&peer_id);
                 self.gov5_block_by_hash_peers.remove(&peer_id);
+                if num_established == 0 {
+                    self.consensus_msg_receiver
+                        .forget_peer_at(&peer_id, Instant::now());
+                    self.consensus_msg_sender.forget_peer(&peer_id);
+                }
                 // Identify runs once per connection: keep the direct fan-out
                 // capability while another connection to the peer remains.
                 if num_established == 0 {
@@ -5196,6 +5329,228 @@ impl NetworkService {
                 .any(|expected| expected == peer)
     }
 
+    /// AM42 transport `/rpc/consensus_msg/1/ssz_snappy`. Inbound: the ruled
+    /// order up to the signature check here, the check on the blocking
+    /// pool, the answer and the event in [`Self::finish_consensus_msg`].
+    /// Outbound: the result byte or the failure goes to the sender's peer
+    /// bookkeeping.
+    fn handle_consensus_msg_event(
+        &mut self,
+        event: libp2p::request_response::Event<crate::consensus_msg::ConsensusMsgRequest, u8>,
+    ) {
+        use crate::consensus_msg::{ReceiveContext, Received};
+        use libp2p::request_response::{Event, Message, OutboundFailure};
+        match event {
+            Event::Message {
+                peer,
+                message:
+                    Message::Request {
+                        request, channel, ..
+                    },
+                ..
+            } => {
+                let (Some(identity), true) = (self.h2_v4_identity, self.consensus_msg_serving)
+                else {
+                    // No reply: the channel drops and the stream closes.
+                    return;
+                };
+                let (Some(window), Some(keys)) = (
+                    self.consensus_msg_config.window(),
+                    self.consensus_msg_config.keys(),
+                ) else {
+                    // No keys: a follower (the node layer never sets them)
+                    // or an engine not started yet. Not served, as a peer
+                    // without the protocol: no reply, the channel drops and
+                    // the sender never counts this node as supporting it.
+                    metrics::counter!(
+                        "n42_consensus_msg_requests_total",
+                        "result" => "unsupported",
+                        "stage" => "not_ready"
+                    )
+                    .increment(1);
+                    return;
+                };
+                let ctx = ReceiveContext { identity, window };
+                match self.consensus_msg_receiver.receive(
+                    peer,
+                    &request.0,
+                    Instant::now(),
+                    ctx,
+                    &self.consensus_msg_slots,
+                ) {
+                    Received::Answer(code) => {
+                        self.answer_consensus_msg(peer, channel, code, "admit");
+                    }
+                    Received::Verify(envelope, permit) => {
+                        let done = self.consensus_msg_checked_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let verified_key = crate::consensus_msg::verify_timeout_signature(
+                                identity, &keys, &envelope,
+                            );
+                            drop(permit);
+                            let _ = done.send(ConsensusMsgChecked {
+                                peer,
+                                channel,
+                                envelope,
+                                verified_key,
+                            });
+                        });
+                    }
+                }
+            }
+            Event::Message {
+                peer,
+                message:
+                    Message::Response {
+                        request_id,
+                        response,
+                    },
+                ..
+            } => {
+                if self
+                    .pending_consensus_msg_sends
+                    .remove(&request_id)
+                    .is_some()
+                {
+                    metrics::counter!(
+                        "n42_consensus_msg_send_results_total",
+                        "result" => consensus_msg_result_label(response)
+                    )
+                    .increment(1);
+                    let retry = self.consensus_msg_retry_after();
+                    self.consensus_msg_sender.on_sent(
+                        peer,
+                        Some(response),
+                        false,
+                        Instant::now(),
+                        retry,
+                    );
+                }
+            }
+            Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                if self
+                    .pending_consensus_msg_sends
+                    .remove(&request_id)
+                    .is_some()
+                {
+                    let unsupported = matches!(error, OutboundFailure::UnsupportedProtocols);
+                    metrics::counter!(
+                        "n42_consensus_msg_send_results_total",
+                        "result" => if unsupported { "unsupported" } else { "no_reply" }
+                    )
+                    .increment(1);
+                    tracing::debug!(target: "n42::net", %peer, %error, "consensus_msg: no reply");
+                    let retry = self.consensus_msg_retry_after();
+                    self.consensus_msg_sender.on_sent(
+                        peer,
+                        None,
+                        unsupported,
+                        Instant::now(),
+                        retry,
+                    );
+                }
+            }
+            Event::InboundFailure { .. } | Event::ResponseSent { .. } => {}
+        }
+        metrics::gauge!("n42_consensus_msg_supported_peers")
+            .set(self.consensus_msg_sender.supported_peers() as f64);
+    }
+
+    /// A signature check finished: answer the request, and hand a valid
+    /// Timeout to the node. Nothing is republished on gossip.
+    fn finish_consensus_msg(&mut self, checked: ConsensusMsgChecked) {
+        let ConsensusMsgChecked {
+            peer,
+            channel,
+            envelope,
+            verified_key,
+        } = checked;
+        let code = self.consensus_msg_receiver.finish(verified_key.is_some());
+        self.answer_consensus_msg(peer, channel, code, "checked");
+        if let Some(verified_key) = verified_key {
+            self.emit_event(NetworkEvent::ConsensusMsgTimeout {
+                source: peer,
+                envelope,
+                verified_key,
+            });
+        }
+    }
+
+    fn answer_consensus_msg(
+        &mut self,
+        peer: PeerId,
+        channel: libp2p::request_response::ResponseChannel<u8>,
+        code: u8,
+        stage: &'static str,
+    ) {
+        metrics::counter!(
+            "n42_consensus_msg_requests_total",
+            "result" => consensus_msg_result_label(code),
+            "stage" => stage
+        )
+        .increment(1);
+        tracing::debug!(target: "n42::net", %peer, code, stage, "consensus_msg answered");
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .consensus_msg
+            .send_response(channel, code);
+    }
+
+    /// A peer that left three sends unanswered is tried again after four
+    /// base timeouts (eight windows).
+    fn consensus_msg_retry_after(&self) -> Duration {
+        self.consensus_msg_config
+            .window()
+            .map_or(Duration::from_secs(48), |window| window * 8)
+    }
+
+    /// AM42: sizes the receiver's backstop after the swarm's
+    /// `max_established_total`, twice [`crate::consensus_msg::PER_PEER_KEYS`]
+    /// per connection the swarm can hold. Call before running the service;
+    /// held entries are dropped.
+    pub fn set_consensus_msg_peer_limit(&mut self, max_established_total: u32) {
+        self.consensus_msg_receiver = crate::consensus_msg::ConsensusMsgReceiver::with_peer_limit(
+            usize::try_from(max_established_total).unwrap_or(usize::MAX),
+        );
+    }
+
+    /// The sender: this node's own Timeout to every connected peer not known
+    /// to refuse the protocol or backed off for not replying.
+    fn send_consensus_msg(&mut self, envelope: H2V4Envelope) {
+        if !self.consensus_msg_serving {
+            return;
+        }
+        let bytes = match crate::h2_v4::encode_envelope(&envelope) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(target: "n42::net", %error, "consensus_msg: envelope does not encode");
+                return;
+            }
+        };
+        // Every connected peer. In unbound Profile-1 mode (no
+        // `p2p_peer_id` bindings, the normal mode for mixed gov5/rs
+        // geneses) no peer is known as a validator, so a validator filter
+        // would send nothing. A follower gives no reply and the sender's
+        // back-off skips it after three sends.
+        let connected: Vec<PeerId> = self.swarm.connected_peers().copied().collect();
+        let targets = self.consensus_msg_sender.targets(connected, Instant::now());
+        for peer in &targets {
+            let request_id = self.swarm.behaviour_mut().consensus_msg.send_request(
+                peer,
+                crate::consensus_msg::ConsensusMsgRequest(bytes.clone()),
+            );
+            self.pending_consensus_msg_sends.insert(request_id, *peer);
+        }
+        self.consensus_msg_sender.sent += targets.len() as u64;
+        metrics::counter!("n42_consensus_msg_sent_total").increment(targets.len() as u64);
+    }
+
     /// V14-1 `/rpc/view_report/1/ssz_snappy`: inbound requests go to the
     /// node layer (it signs), at most one per peer and second; replies go
     /// back with the nonce of the request they answer.
@@ -6043,6 +6398,9 @@ impl NetworkService {
                     .send_request(&peer, request);
                 self.pending_gov5_commit_qc_requests
                     .insert(request_id, (peer, request));
+            }
+            NetworkCommand::SendConsensusMsg { envelope } => {
+                self.send_consensus_msg(envelope);
             }
             NetworkCommand::RequestViewReport { peer, nonce } => {
                 let request_id = self
@@ -8393,6 +8751,306 @@ mod view_report_tests {
         );
         for task in tasks {
             task.abort();
+        }
+    }
+
+    /// A profile-1 participant of chain 94 at the V13 genesis, with both
+    /// event lanes.
+    fn chain94_participant(
+        identity: H2V4ChainIdentity,
+        index: u32,
+    ) -> (
+        NetworkService,
+        NetworkHandle,
+        mpsc::Receiver<NetworkEvent>,
+        mpsc::Receiver<NetworkEvent>,
+        PeerId,
+    ) {
+        let mut config = crate::transport::TransportConfig::for_network_size(4);
+        config.profile1_max_block_bytes = Some(64 << 20);
+        let swarm = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            config,
+            index,
+            identity.genesis_hash,
+        )
+        .unwrap();
+        let peer = *swarm.local_peer_id();
+        let (service, handle, consensus_rx, data_rx) = NetworkService::new_profile1_participant(
+            swarm,
+            HashMap::new(),
+            false,
+            identity.chain_id,
+            identity.genesis_hash,
+            64 << 20,
+        )
+        .unwrap();
+        (service, handle, consensus_rx, data_rx, peer)
+    }
+
+    /// AM42 transport, amended 2026-12-08 (n42-52): delivery over rpc never
+    /// suppresses gossip forwarding. Three nodes in a line A - B - C: A sends
+    /// its Timeout to B over `/rpc/consensus_msg/1`, B hands it up, then A
+    /// publishes the same Timeout on gossip. B still validates and forwards
+    /// the gossip copy, and C, connected to B only, receives it.
+    #[tokio::test]
+    async fn rpc_delivery_does_not_suppress_gossip_forwarding_in_a_line() {
+        let v13: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/am42/consensus_msg.json")).unwrap();
+        let hex_of = |v: &serde_json::Value| {
+            hex::decode(v.as_str().unwrap().trim_start_matches("0x")).unwrap()
+        };
+        let identity = H2V4ChainIdentity {
+            chain_id: v13["chainId"].as_u64().unwrap(),
+            genesis_hash: B256::from_slice(&hex_of(&v13["genesisHash"])),
+        };
+        let timeout_bytes = hex_of(&v13["messages"]["timeout"]["envelope"]);
+        let timeout = crate::h2_v4::decode_envelope(&timeout_bytes, identity).unwrap();
+        let sender_key: [u8; 48] = hex_of(&v13["sender"]["blsPublicKey"]).try_into().unwrap();
+        let keys: Vec<n42_primitives::BlsPublicKey> = (0..4u8)
+            .map(|i| {
+                if i == 1 {
+                    n42_primitives::BlsPublicKey::from_bytes(&sender_key).unwrap()
+                } else {
+                    n42_primitives::BlsSecretKey::key_gen(&[0x40 + i; 32])
+                        .unwrap()
+                        .public_key()
+                }
+            })
+            .collect();
+
+        let (a, a_handle, _a_rx, _a_data, _) = chain94_participant(identity, 1);
+        let (mut b, b_handle, mut b_rx, _b_data, b_peer) = chain94_participant(identity, 2);
+        let (c, c_handle, mut c_rx, _c_data, _) = chain94_participant(identity, 3);
+        b_handle.set_consensus_msg_base_eff(Duration::from_secs(12));
+        b_handle.set_consensus_msg_keys(keys);
+        b.listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let b_addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } = b.swarm.select_next_some().await
+                {
+                    break address.with(libp2p::multiaddr::Protocol::P2p(b_peer));
+                }
+            }
+        })
+        .await
+        .expect("B listens");
+        let tasks = [
+            tokio::spawn(a.run()),
+            tokio::spawn(b.run()),
+            tokio::spawn(c.run()),
+        ];
+        a_handle.dial(b_addr.clone()).unwrap();
+        c_handle.dial(b_addr).unwrap();
+
+        // Warm-up: distinct Timeouts from A until one reaches C through B,
+        // so the A - B - C gossip path is up.
+        let warm_up = |view: u64| {
+            let mut envelope = timeout.clone();
+            if let crate::h2_wire::H2Message::Timeout(t) = &mut envelope.message {
+                t.view = view;
+            }
+            envelope
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut view = 1_000u64;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    assert!(tokio::time::Instant::now() < deadline, "no gossip path A - B - C");
+                    view += 1;
+                    let _ = a_handle.broadcast_h2_v4(warm_up(view));
+                }
+                Some(event) = c_rx.recv() => {
+                    if matches!(event, NetworkEvent::Gov5H2Message { .. } | NetworkEvent::H2V4Message { .. }) {
+                        break;
+                    }
+                }
+            }
+        }
+        while c_rx.try_recv().is_ok() {}
+
+        // 1. Over rpc to B (A is connected to B only); B hands it up. The
+        // swarms are unbound (no `p2p_peer_id` bindings, no peer
+        // authenticated as a validator), as in mixed gov5/rs Profile-1
+        // runs: the sender must still reach B. Repeated until B has it.
+        let delivered = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut resend = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    _ = resend.tick() => {
+                        a_handle.send_consensus_msg(timeout.clone()).unwrap();
+                    }
+                    event = b_rx.recv() => {
+                        if let NetworkEvent::ConsensusMsgTimeout {
+                            envelope,
+                            verified_key,
+                            ..
+                        } = event.expect("B's event lane stays open")
+                        {
+                            break (envelope, verified_key);
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("B takes the Timeout over rpc");
+        assert_eq!(*delivered.0, timeout);
+        assert_eq!(delivered.1, sender_key);
+
+        // 2. The same Timeout on gossip: B forwards it, C receives it.
+        a_handle.broadcast_h2_v4(timeout.clone()).unwrap();
+        let target_view = 14_701_401u64;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let event = c_rx.recv().await.expect("C's event lane stays open");
+                let message = match event {
+                    NetworkEvent::Gov5H2Message { message, .. } => *message,
+                    NetworkEvent::H2V4Message { envelope, .. } => envelope.message,
+                    _ => continue,
+                };
+                if crate::gossipsub::profile1::h2_message_view(&message) == target_view {
+                    assert_eq!(message, timeout.message);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("C receives the rpc-delivered Timeout over gossip through B");
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    /// AM42 runs on Profile 1 only (n42-52, 2026-12-08). A Profile-1
+    /// participant sends its Timeout over `/rpc/consensus_msg/1` to a
+    /// connected node that is not a Profile-1 validator: a gov5 H2
+    /// participant built without `profile1_max_block_bytes`, a Profile-1
+    /// follower (observer), and a swarm that lists the protocol under a
+    /// service that is not a Profile-1 participant. None of them serves it
+    /// (`consensus_msg_serving` is off: no reply, nothing handed up). The
+    /// control, a Profile-1 participant with its keys set, hands the same
+    /// Timeout up.
+    #[tokio::test]
+    async fn consensus_msg_is_served_on_profile1_participants_only() {
+        let v13: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/am42/consensus_msg.json")).unwrap();
+        let hex_of = |v: &serde_json::Value| {
+            hex::decode(v.as_str().unwrap().trim_start_matches("0x")).unwrap()
+        };
+        let identity = H2V4ChainIdentity {
+            chain_id: v13["chainId"].as_u64().unwrap(),
+            genesis_hash: B256::from_slice(&hex_of(&v13["genesisHash"])),
+        };
+        let timeout = crate::h2_v4::decode_envelope(
+            &hex_of(&v13["messages"]["timeout"]["envelope"]),
+            identity,
+        )
+        .unwrap();
+        let sender_key: [u8; 48] = hex_of(&v13["sender"]["blsPublicKey"]).try_into().unwrap();
+        let keys: Vec<n42_primitives::BlsPublicKey> = (0..4u8)
+            .map(|i| {
+                if i == 1 {
+                    n42_primitives::BlsPublicKey::from_bytes(&sender_key).unwrap()
+                } else {
+                    n42_primitives::BlsSecretKey::key_gen(&[0x40 + i; 32])
+                        .unwrap()
+                        .public_key()
+                }
+            })
+            .collect();
+
+        // (service, handle, consensus lane): case 0 gov5 H2 participant
+        // without the Profile-1 bound, 1 Profile-1 follower, 2 the protocol
+        // listed but a non-Profile-1 service, 3 the Profile-1 control.
+        let build = |case: u8| {
+            let mut config = crate::transport::TransportConfig::for_network_size(4);
+            if case != 0 {
+                config.profile1_max_block_bytes = Some(64 << 20);
+            }
+            let keypair = libp2p::identity::Keypair::generate_ed25519();
+            let genesis = identity.genesis_hash;
+            let (service, handle, consensus_rx, _data) = match case {
+                1 => NetworkService::new_profile1_observer(
+                    crate::transport::build_interop_observer_swarm(keypair, config, genesis)
+                        .unwrap(),
+                    identity.chain_id,
+                    genesis,
+                    64 << 20,
+                ),
+                3 => NetworkService::new_profile1_participant(
+                    crate::transport::build_interop_participant_swarm(keypair, config, 2, genesis)
+                        .unwrap(),
+                    HashMap::new(),
+                    false,
+                    identity.chain_id,
+                    genesis,
+                    64 << 20,
+                ),
+                _ => NetworkService::new_gov5_h2_participant(
+                    crate::transport::build_interop_participant_swarm(keypair, config, 2, genesis)
+                        .unwrap(),
+                    HashMap::new(),
+                    false,
+                    identity.chain_id,
+                    genesis,
+                ),
+            }
+            .unwrap();
+            (service, handle, consensus_rx)
+        };
+
+        for case in 0..4u8 {
+            let (mut server, server_handle, mut server_rx) = build(case);
+            assert_eq!(server.consensus_msg_serving, case == 3, "case {case}");
+            // Keys and base as a validator's node layer would set them: only
+            // the serving gate differs.
+            server_handle.set_consensus_msg_base_eff(Duration::from_secs(12));
+            server_handle.set_consensus_msg_keys(keys.clone());
+            let server_peer = *server.swarm.local_peer_id();
+            server
+                .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+                .unwrap();
+            let addr = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let SwarmEvent::NewListenAddr { address, .. } =
+                        server.swarm.select_next_some().await
+                    {
+                        break address.with(libp2p::multiaddr::Protocol::P2p(server_peer));
+                    }
+                }
+            })
+            .await
+            .expect("listener ready");
+            let (client, client_handle, _c_rx, _c_data, _) = chain94_participant(identity, 1);
+            let tasks = [tokio::spawn(server.run()), tokio::spawn(client.run())];
+            client_handle.dial(addr).unwrap();
+
+            // The client sends every 500 ms for 6 s (or until handed up).
+            let handed_up = tokio::time::timeout(Duration::from_secs(6), async {
+                let mut resend = tokio::time::interval(Duration::from_millis(500));
+                loop {
+                    tokio::select! {
+                        _ = resend.tick() => {
+                            client_handle.send_consensus_msg(timeout.clone()).unwrap();
+                        }
+                        event = server_rx.recv() => {
+                            if let Some(NetworkEvent::ConsensusMsgTimeout { .. }) = event {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            assert_eq!(handed_up, case == 3, "case {case}: handed up");
+            for task in tasks {
+                task.abort();
+            }
         }
     }
 

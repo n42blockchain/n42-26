@@ -106,6 +106,9 @@ pub struct N42Behaviour {
     pub gov5_status: libp2p::request_response::Behaviour<Gov5StatusCodec>,
     /// V14-1 signed view report, on Profile-1 validator swarms only.
     pub view_report: libp2p::request_response::Behaviour<crate::view_report::ViewReportCodec>,
+    /// AM42 transport (`/rpc/consensus_msg/1`), on Profile-1 validator
+    /// swarms only.
+    pub consensus_msg: libp2p::request_response::Behaviour<crate::consensus_msg::ConsensusMsgCodec>,
     /// TC gap: the unsigned view certificate, on Profile-1 validator swarms
     /// only.
     pub view_cert: libp2p::request_response::Behaviour<crate::view_cert::ViewCertCodec>,
@@ -743,6 +746,22 @@ fn build_swarm_with_transports(
                 .with_request_timeout(crate::view_report::VIEW_REPORT_REPLY_TIMEOUT),
         );
 
+        // AM42 transport: the same swarms as V14-1; a peer without the
+        // protocol answers UnsupportedProtocols and is skipped by the sender.
+        let consensus_msg = libp2p::request_response::Behaviour::new(
+            (enable_gov5_tcp
+                && validator_index.is_some()
+                && config.profile1_max_block_bytes.is_some())
+            .then(|| {
+                (
+                    libp2p::StreamProtocol::new(crate::consensus_msg::CONSENSUS_MSG_PROTOCOL),
+                    libp2p::request_response::ProtocolSupport::Full,
+                )
+            }),
+            libp2p::request_response::Config::default()
+                .with_request_timeout(crate::consensus_msg::CONSENSUS_MSG_REPLY_TIMEOUT),
+        );
+
         // TC gap (`/rpc/view_cert/1`): the same swarms as V14-1; a peer
         // without the protocol (v1.3 binaries) is a no-reply.
         let view_cert = libp2p::request_response::Behaviour::new(
@@ -829,6 +848,7 @@ fn build_swarm_with_transports(
             gov5_commit_qc,
             gov5_status,
             view_report,
+            consensus_msg,
             view_cert,
             gov5_hotstuff_direct,
             tx_forward,

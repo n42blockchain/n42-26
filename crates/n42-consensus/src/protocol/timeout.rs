@@ -4,7 +4,7 @@ use n42_primitives::consensus::{
 
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
-use super::state_machine::{ConsensusEngine, EngineOutput};
+use super::state_machine::{AuthenticatedVoteProof, ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
 
 /// AM34 item 3: the refusal of a timeout or TC for view 2^64-1.
@@ -25,6 +25,7 @@ impl ConsensusEngine {
     pub(super) fn collect_future_timeout(
         &mut self,
         timeout: TimeoutMessage,
+        proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<bool> {
         let current_view = self.round_state.current_view();
         if !crate::validator::certifiable_view(timeout.view) {
@@ -65,11 +66,7 @@ impl ConsensusEngine {
         };
 
         let pk = view_set.get_public_key(timeout.sender)?;
-        let msg = self.signing_profile.timeout_message(timeout.view);
-        if !self
-            .signing_profile
-            .verify_single(pk, &msg, &timeout.signature)
-        {
+        if !self.timeout_signature_holds(pk, &timeout, proof) {
             // N7: the high QC is self-authenticating; adopt it even though
             // the sender's signature fails.
             self.adopt_qc_if_higher(&timeout.high_qc, false);
@@ -125,6 +122,15 @@ impl ConsensusEngine {
                         "f+1 join without a join certificate");
                 }
             }
+            // The entry arms `anchor + timeout(c)`; when this member then
+            // joins below, `on_timeout` replaces that arm with `now +
+            // base_eff`, unanchored, before it journals and signs
+            // Timeout(recovery_view) (n42-52 ruling, gap 2 on AM46). If the
+            // journal write fails, nothing is signed and that base arm
+            // stays, so the next expiry retries (the refined ruling leaves
+            // this arm to the implementation). An entry that does not join
+            // keeps the arm the entry made (unanchored when this member
+            // already sent a Timeout at or above the view).
             self.advance_to_view(recovery_view)?;
             // Buffered certificates may already have advanced beyond the
             // target. Do not time out that newer view on this older report.
@@ -196,6 +202,22 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // Profile 1: never a Timeout below one already signed (a restart
+        // from a stale snapshot below its journalled Timeout): the timer is
+        // re-armed, but nothing is signed and `c` stays. The phase marks the
+        // view as left (no proposal from it), and the log line is written
+        // once. The view-cert R3(a) pull moves the node on. Other lines have
+        // no such pull and keep re-signing, so a whole-set restart below the
+        // journal still forms a TC there.
+        if self.vote_rules.profile1 && self.round_state.last_timeout_view() > view {
+            if self.round_state.phase() != Phase::TimedOut {
+                tracing::debug!(target: "n42::cl::timeout", view, timeout_view = self.round_state.last_timeout_view(), "view timed out below the journalled Timeout; nothing signed");
+                self.round_state.mark_timed_out();
+            }
+            self.arm_timeout_repeat_timer(view);
+            return Ok(());
+        }
+
         // Observer guard: if our local key is not a validator for this view
         // (or my_index is stale and points at someone else's key), do not
         // broadcast a timeout. Sending one would carry our signature under
@@ -218,7 +240,8 @@ impl ConsensusEngine {
             // Re-broadcasting ensures validators who missed the first message (network
             // jitter, late join) can still collect our vote for TC formation.
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
-            self.arm_view_timer(view);
+            // Profile 1: the repeat comes every base, not every timeout(c).
+            self.arm_timeout_repeat_timer(view);
             self.sign_and_emit_timeout(view)?;
 
             // Check if quorum was reached while we were waiting (messages may have
@@ -240,7 +263,11 @@ impl ConsensusEngine {
         // Reset pacemaker BEFORE processing to prevent the select! loop from spinning
         // on a deadline that stays in the past. If process_timeout forms a TC and calls
         // advance_to_view, the pacemaker will be reset again — a harmless double reset.
-        self.arm_view_timer(view);
+        // The re-armed timer is the first repeat's (base on Profile 1).
+        // It stands when the Timeout below fails to be journalled and
+        // signed, on a timer expiry and in a join alike: the next expiry
+        // retries.
+        self.arm_timeout_repeat_timer(view);
 
         self.give_up_view(view)
     }
@@ -334,6 +361,16 @@ impl ConsensusEngine {
     /// Future timeouts are buffered by `process_message`; a single validator's
     /// timeout is never sufficient evidence to advance the local view.
     pub(super) fn process_timeout(&mut self, timeout: TimeoutMessage) -> ConsensusResult<()> {
+        self.process_timeout_with(timeout, None)
+    }
+
+    /// [`Self::process_timeout`]; `proof` may carry an off-loop check of the
+    /// sender's signature ([`ConsensusEngine::timeout_checked_off_loop`]).
+    pub(super) fn process_timeout_with(
+        &mut self,
+        timeout: TimeoutMessage,
+        proof: Option<AuthenticatedVoteProof>,
+    ) -> ConsensusResult<()> {
         let view = self.round_state.current_view();
 
         if !crate::validator::certifiable_view(timeout.view) {
@@ -359,11 +396,7 @@ impl ConsensusEngine {
         // Current-view timeout processing.
         let view_set = self.validator_set_for_view(view);
         let pk = view_set.get_public_key(timeout.sender)?;
-        let msg = self.signing_profile.timeout_message(view);
-        if !self
-            .signing_profile
-            .verify_single(pk, &msg, &timeout.signature)
-        {
+        if !self.timeout_signature_holds(pk, &timeout, proof) {
             // N7: the high QC is self-authenticating; adopt it even though
             // the sender's signature fails.
             self.adopt_qc_if_higher(&timeout.high_qc, false);

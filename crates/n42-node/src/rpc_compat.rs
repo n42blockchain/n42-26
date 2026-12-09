@@ -11,15 +11,15 @@ use serde_json::Value;
 use std::{collections::HashSet, future::Future};
 use tower::Layer;
 
-/// Keeps gov5 H2's established JSON-RPC response shape while sharing reth's Ethereum RPC server.
+/// Keeps gov5 H2's JSON-RPC response shape while sharing reth's Ethereum RPC server.
 ///
 /// Reth annotates mined transaction and log objects with the non-standard `blockTimestamp`
-/// convenience field, while gov5 does not. Reth also serializes empty receipt log and topic lists
-/// as `[]`, while gov5's established receipt shape uses `null`. Top-level `eth_getLogs` results
-/// retain an intentionally different gov5 shape: empty data is `""`, indexes are JSON numbers, and
-/// empty topics remain `[]`. Normalizing those response-only differences keeps cross-client
-/// responses structurally identical without changing block, transaction, receipt, or state
-/// commitments.
+/// convenience field, while gov5 does not; this layer strips it from every `eth_*` result. Every
+/// other shape already matches gov5: since gov5 c318cca6 and 6f941136 it serves logs in
+/// Ethereum's JSON form (an empty receipt `logs` is `[]`, a LOG0's `topics` is `[]`, log `data` is
+/// hex and `logIndex`/`transactionIndex` are hex quantities, in receipts and `eth_getLogs`
+/// alike), as do reth and n42-rs. Response shape only: no block, transaction, receipt, or state
+/// commitment changes.
 #[derive(Clone, Copy, Debug)]
 pub struct Gov5RpcCompatLayer {
     enabled: bool,
@@ -112,83 +112,23 @@ fn batch_eth_rewrite_ids(batch: &Batch<'_>) -> HashSet<jsonrpsee::types::Id<'sta
     eth_ids
 }
 
-fn normalize_gov5_metadata(value: &mut Value) -> bool {
+fn strip_block_timestamps(value: &mut Value) -> bool {
     match value {
         Value::Object(fields) => {
-            let mut changed = fields.remove("blockTimestamp").is_some();
-            if fields
-                .get("logs")
-                .is_some_and(|logs| matches!(logs, Value::Array(entries) if entries.is_empty()))
-            {
-                fields.insert("logs".to_owned(), Value::Null);
-                changed = true;
-            }
-            if fields
-                .get("topics")
-                .is_some_and(|topics| matches!(topics, Value::Array(entries) if entries.is_empty()))
-            {
-                fields.insert("topics".to_owned(), Value::Null);
-                changed = true;
-            }
-            changed |= fields
+            let removed = fields.remove("blockTimestamp").is_some();
+            fields
                 .values_mut()
-                .fold(false, |found, value| normalize_gov5_metadata(value) | found);
-            changed
+                .fold(removed, |found, value| strip_block_timestamps(value) | found)
         }
         Value::Array(values) => values
             .iter_mut()
-            .fold(false, |found, value| normalize_gov5_metadata(value) | found),
+            .fold(false, |found, value| strip_block_timestamps(value) | found),
         _ => false,
     }
 }
 
-fn normalize_log_quantity(fields: &mut serde_json::Map<String, Value>, name: &str) -> bool {
-    let Some(quantity) = fields
-        .get(name)
-        .and_then(Value::as_str)
-        .and_then(|value| value.strip_prefix("0x"))
-        .and_then(|value| u64::from_str_radix(if value.is_empty() { "0" } else { value }, 16).ok())
-    else {
-        return false;
-    };
-    fields.insert(name.to_owned(), Value::Number(quantity.into()));
-    true
-}
-
-fn normalize_top_level_logs(value: &mut Value) -> Option<bool> {
-    let Value::Array(logs) = value else {
-        return None;
-    };
-    if logs.is_empty()
-        || !logs.iter().all(|log| {
-            log.as_object().is_some_and(|fields| {
-                fields.contains_key("data")
-                    && fields.contains_key("logIndex")
-                    && fields.contains_key("topics")
-            })
-        })
-    {
-        return None;
-    }
-
-    let mut changed = false;
-    for log in logs {
-        let Value::Object(fields) = log else {
-            unreachable!("top-level log result shape was checked above");
-        };
-        changed |= fields.remove("blockTimestamp").is_some();
-        if fields.get("data").and_then(Value::as_str) == Some("0x") {
-            fields.insert("data".to_owned(), Value::String(String::new()));
-            changed = true;
-        }
-        changed |= normalize_log_quantity(fields, "logIndex");
-        changed |= normalize_log_quantity(fields, "transactionIndex");
-    }
-    Some(changed)
-}
-
 fn normalize_gov5_result(value: &mut Value) -> bool {
-    normalize_top_level_logs(value).unwrap_or_else(|| normalize_gov5_metadata(value))
+    strip_block_timestamps(value)
 }
 
 fn normalize_response(response: MethodResponse, enabled: bool) -> MethodResponse {
@@ -294,26 +234,20 @@ mod tests {
         );
     }
 
+    /// gov5 (c318cca6, 6f941136) and n42-rs serve logs in Ethereum's JSON form:
+    /// empty receipt `logs` and a LOG0's `topics` are `[]`, `data` is hex and the
+    /// indexes are hex quantities, in receipts and `eth_getLogs` alike. Only
+    /// `blockTimestamp` is removed.
     #[test]
-    fn normalizes_empty_receipt_logs_without_changing_top_level_log_results() {
-        let receipt = success(json!({
-            "transactionHash": "0x01",
-            "logs": []
-        }));
-        let normalized = normalize_response(receipt, true);
-        let value: Value = serde_json::from_str(normalized.as_ref()).unwrap();
-        assert_eq!(
-            value["result"],
-            json!({"transactionHash": "0x01", "logs": null})
-        );
+    fn keeps_ethereum_log_shape_in_receipts_and_top_level_logs() {
+        let receipt = success(json!({"transactionHash": "0x01", "logs": []}));
+        let original = receipt.as_ref().to_owned();
+        assert_eq!(normalize_response(receipt, true).as_ref(), original);
 
-        let logs = success(json!([]));
-        let original = logs.as_ref().to_owned();
-        assert_eq!(normalize_response(logs, true).as_ref(), original);
-    }
+        let empty = success(json!([]));
+        let original = empty.as_ref().to_owned();
+        assert_eq!(normalize_response(empty, true).as_ref(), original);
 
-    #[test]
-    fn distinguishes_receipt_logs_from_top_level_log_results() {
         let log = json!({
             "address": "0x01",
             "blockTimestamp": "0x02",
@@ -322,40 +256,25 @@ mod tests {
             "topics": [],
             "transactionIndex": "0x03"
         });
+        let gov5_log = json!({
+            "address": "0x01",
+            "data": "0x",
+            "logIndex": "0x2a",
+            "topics": [],
+            "transactionIndex": "0x03"
+        });
 
-        let receipt = success(json!({
-            "transactionHash": "0x04",
-            "logs": [log.clone()]
-        }));
-        let normalized = normalize_response(receipt, true);
-        let value: Value = serde_json::from_str(normalized.as_ref()).unwrap();
+        let receipt = success(json!({"transactionHash": "0x04", "logs": [log.clone()]}));
+        let value: Value =
+            serde_json::from_str(normalize_response(receipt, true).as_ref()).unwrap();
         assert_eq!(
             value["result"],
-            json!({
-                "transactionHash": "0x04",
-                "logs": [{
-                    "address": "0x01",
-                    "data": "0x",
-                    "logIndex": "0x2a",
-                    "topics": null,
-                    "transactionIndex": "0x03"
-                }]
-            })
+            json!({"transactionHash": "0x04", "logs": [gov5_log.clone()]})
         );
 
         let logs = success(json!([log]));
-        let normalized = normalize_response(logs, true);
-        let value: Value = serde_json::from_str(normalized.as_ref()).unwrap();
-        assert_eq!(
-            value["result"],
-            json!([{
-                "address": "0x01",
-                "data": "",
-                "logIndex": 42,
-                "topics": [],
-                "transactionIndex": 3
-            }])
-        );
+        let value: Value = serde_json::from_str(normalize_response(logs, true).as_ref()).unwrap();
+        assert_eq!(value["result"], json!([gov5_log]));
     }
 
     #[test]
@@ -431,7 +350,7 @@ mod tests {
             value[0]["result"],
             json!({"blockTimestamp": "0x02", "logs": [], "topics": []})
         );
-        assert_eq!(value[1]["result"], json!({"logs": null, "topics": null}));
+        assert_eq!(value[1]["result"], json!({"logs": [], "topics": []}));
         assert_eq!(
             value[2]["result"],
             json!({"blockTimestamp": "0x02", "logs": [], "topics": []})
