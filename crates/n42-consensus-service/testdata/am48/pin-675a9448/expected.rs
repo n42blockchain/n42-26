@@ -8,13 +8,13 @@ struct Expected {
     lock_view: Option<u64>,
     committed_view: u64,
     entry_view: Option<u64>,
-    /// TODO(AM48 step 3): the restart view main computes today (snapshot view).
-    main_restart_view: u64,
-    /// The AM48 1.5b restart view step 3 must produce.
+    /// The pin's restart view (the snapshot view).
+    pin_restart_view: u64,
+    /// The AM48 1.5b restart view (step 3).
     am48_restart_view: u64,
 }
 
-const EXPECTED: [(&str, Expected); 3] = [
+const EXPECTED: [(&str, Expected); 4] = [
     // SIGTERM: the snapshot is already one view above every watermark.
     (
         "term",
@@ -24,7 +24,7 @@ const EXPECTED: [(&str, Expected); 3] = [
             lock_view: Some(12),
             committed_view: 12,
             entry_view: Some(12),
-            main_restart_view: 13,
+            pin_restart_view: 13,
             am48_restart_view: 13,
         },
     ),
@@ -38,7 +38,7 @@ const EXPECTED: [(&str, Expected); 3] = [
             lock_view: Some(20),
             committed_view: 20,
             entry_view: Some(13),
-            main_restart_view: 21,
+            pin_restart_view: 21,
             am48_restart_view: 21,
         },
     ),
@@ -52,8 +52,39 @@ const EXPECTED: [(&str, Expected); 3] = [
             lock_view: Some(29),
             committed_view: 28,
             entry_view: Some(15),
-            main_restart_view: 29,
+            pin_restart_view: 29,
             am48_restart_view: 29,
         },
     ),
+    // The pin's snapshot writes failed from view 44 on (a directory at
+    // consensus_state.json.tmp); it kept voting and journalling to lvv 48,
+    // durable lock QC(48), then SIGKILL. The pin restarts at 44, below its
+    // own lock; 1.5b re-verifies QC(48) (H2-v4, the cell's genesis) and
+    // restarts at 49.
+    (
+        "ahead",
+        Expected {
+            snapshot_view: 44,
+            watermarks: (48, 48, 45),
+            lock_view: Some(48),
+            committed_view: 43,
+            // The pin's entry journal lags here as in kill and r2.
+            entry_view: Some(25),
+            pin_restart_view: 44,
+            am48_restart_view: 49,
+        },
+    ),
 ];
+
+/// The H2-v4 chain identity of the cell genesis a case was captured on, when
+/// 1.5b re-verifies a certificate of the case (`ahead` only; the others need
+/// no re-verification). Public data: chain id and genesis block hash, from the
+/// NEW_BIN log of that cell run.
+fn h2_v4_identity(case: &str) -> Option<n42_primitives::consensus::H2V4ChainIdentity> {
+    (case == "ahead").then(|| n42_primitives::consensus::H2V4ChainIdentity {
+        chain_id: 4386,
+        genesis_hash: "0xf252a7550e06d7813b6844555d4224c335e8383324e8d6da265a92243d2a9af1"
+            .parse()
+            .unwrap(),
+    })
+}

@@ -14,17 +14,25 @@
 //!   before Decide(v) was processed (lcvv = v, durable lock = QC(v), last
 //!   committed QC below v).
 //!
-//! What main restores today is asserted as is. The restart view is the one
-//! AM48 step 3 (1.5b) changes: those assertions carry `TODO(AM48 step 3)` and
-//! the 1.5b value next to them; the step-3 author flips them.
+//! - `ahead`: member SIGKILLed as soon as a vote-log watermark was above its
+//!   snapshot view (the case 1.5b changes: the pin restarts at the snapshot
+//!   view, 1.5b at the watermark).
+//!
+//! The restart view is taken through the node's restore sequence (the engine
+//! restored as `bin/n42-node` restores it, then AM48 1.5b
+//! `restore_restart_view`), next to the abstract 1.5b formula and the pin's
+//! rule (the snapshot view).
 
+use n42_consensus::{ConsensusEngine, EpochManager, RestartView, ValidatorSet};
 use n42_consensus_service::persistence::{
-    JournalState, classify_journal, load_consensus_state, load_durable_lock, load_timeout_count,
-    load_vote_log,
+    FileVoteLog, JournalState, classify_journal, higher_lock, load_consensus_state,
+    load_durable_lock, load_timeout_count, load_vote_log,
 };
-use n42_consensus_service::view_entry::load_view_entry;
+use n42_consensus_service::view_entry::{load_view_entry, restore_view_entry};
+use n42_primitives::BlsSecretKey;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn case_dir(case: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -65,6 +73,68 @@ struct Restored {
     lock_view: Option<u64>,
     committed_view: u64,
     entry_view: Option<u64>,
+    /// The restart view through the node's restore sequence and 1.5b.
+    restart: RestartView,
+}
+
+/// Restores the engine the way `bin/n42-node` does (snapshot view, the max
+/// of the snapshot's and the vote log's watermarks, the higher lock, the E7a
+/// timeout floor, the timeout count, the entry record), then runs AM48 1.5b.
+/// The engine holds the fixture's validator set (from the snapshot), a key
+/// made up for the test (nothing is signed) and, when given, the H2-v4
+/// signing identity the node sets before 1.5b (the re-verification of a lock
+/// above the view uses it).
+fn restore_engine(
+    dir: &Path,
+    identity: Option<n42_primitives::consensus::H2V4ChainIdentity>,
+) -> Result<RestartView, n42_consensus::N42ConsensusError> {
+    let vote_log_path = dir.join("vote_log.bin");
+    let snapshot = load_consensus_state(&dir.join("consensus_state.json"))
+        .unwrap()
+        .unwrap();
+    let journal = classify_journal(&vote_log_path).unwrap();
+    let record = load_vote_log(&vote_log_path).unwrap();
+    let durable_lock = load_durable_lock(&vote_log_path).unwrap();
+    let (_, infos, f) = snapshot
+        .current_epoch_validators
+        .clone()
+        .expect("the pin writes its validator set");
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let vote_log = FileVoteLog::open(vote_log_path.clone()).unwrap();
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        BlsSecretKey::key_gen(&[0x5a; 32]).unwrap(),
+        EpochManager::new(ValidatorSet::new(&infos, f)),
+        8_000,
+        32_000,
+        tx,
+        snapshot.current_view,
+        higher_lock(snapshot.locked_qc.clone(), durable_lock),
+        snapshot.last_committed_qc.clone(),
+        snapshot.consecutive_timeouts,
+        snapshot.last_voted_view.max(record.last_voted_view),
+        snapshot
+            .last_commit_voted_view
+            .max(record.last_commit_voted_view),
+        Arc::new(vote_log),
+    );
+    engine.set_proposal_floor(snapshot.current_view);
+    engine.set_timeout_floor(record.last_timeout_view);
+    engine.restore_timeout_count(
+        Some(snapshot.timeout_count_view),
+        load_timeout_count(&vote_log_path),
+    );
+    let _ = restore_view_entry(&mut engine, &vote_log_path, journal);
+    if let Some(identity) = identity {
+        engine.enable_h2_v4_signing(identity);
+    }
+    let restart = engine.restore_restart_view()?;
+    assert_eq!(engine.current_view(), restart.view);
+    assert!(
+        engine.locked_qc().view <= restart.view,
+        "no lock above the view"
+    );
+    Ok(restart)
 }
 
 fn restore(case: &str) -> Restored {
@@ -86,7 +156,6 @@ fn restore(case: &str) -> Restored {
         "{case}: entry journal {:?}",
         entry.read_error
     );
-    let _ = load_timeout_count(&vote_log);
     Restored {
         snapshot_view: snapshot.current_view,
         lvv: record.last_voted_view,
@@ -95,12 +164,13 @@ fn restore(case: &str) -> Restored {
         lock_view: lock.as_ref().map(|qc| qc.view),
         committed_view: snapshot.last_committed_qc.view,
         entry_view: entry.best.as_ref().map(|(_, view, _)| *view),
+        restart: restore_engine(dir, h2_v4_identity(case)).expect("1.5b restart view"),
     }
 }
 
-/// The restart view main computes today (`restart_entry_view` in
+/// The pin's restart view (`restart_entry_view` in the pin's
 /// bin/n42-node/src/main.rs): the snapshot view, nothing else.
-fn main_restart_view(r: &Restored) -> u64 {
+fn pin_restart_view(r: &Restored) -> u64 {
     r.snapshot_view
 }
 
@@ -138,18 +208,19 @@ fn pin_fixtures_load_through_this_tree() {
             r.entry_view, want.entry_view,
             "{case}: journalled entry view"
         );
-        // TODO(AM48 step 3): main restarts at the snapshot view. Step 3 replaces
-        // `main_restart_view` with 1.5b; then assert
-        // `restart_view == want.am48_restart_view` here instead.
         assert_eq!(
-            main_restart_view(&r),
-            want.main_restart_view,
-            "{case}: main restart view"
+            pin_restart_view(&r),
+            want.pin_restart_view,
+            "{case}: the pin's restart view"
         );
         assert_eq!(
             am48_restart_view(&r),
             want.am48_restart_view,
-            "{case}: 1.5b restart view"
+            "{case}: 1.5b restart view (formula)"
+        );
+        assert_eq!(
+            r.restart.view, want.am48_restart_view,
+            "{case}: 1.5b restart view through the restore path"
         );
     }
 }
@@ -163,7 +234,50 @@ fn r2_fixture_is_after_the_commit_vote_and_before_the_decide() {
         "the CommitVote's QC is the durable lock"
     );
     assert!(r.committed_view < r.lcvv, "Decide(lcvv) was not processed");
-    // TODO(AM48 step 3): 1.5b must restart at or above lcvv so no R1 or R2 is
-    // signed at or below the pin's watermarks; main restarts at the snapshot view.
-    assert!(am48_restart_view(&r) >= r.lcvv.max(r.lvv).max(r.tv));
+    // 1.5b restarts at or above every watermark, so no R1 or R2 is signed at
+    // or below the pin's watermarks.
+    assert!(r.restart.view >= r.lcvv.max(r.lvv).max(r.tv));
+}
+
+/// Fixture 4, the case 1.5b changes: the pin's snapshot stopped at 44 while
+/// it voted on to 48 and locked QC(48) (`locked_qc.bin`). The pin restarts at
+/// 44: below its own lock and its watermarks, so it waits for a certificate
+/// to leave a view it has already voted past. 1.5b re-verifies QC(48) under
+/// the H2-v4 identity and restarts at 49, the view after its lock.
+#[test]
+fn ahead_fixture_pin_and_1_5b_differ_and_1_5b_is_correct() {
+    let r = restore("ahead");
+    assert_eq!(pin_restart_view(&r), 44);
+    assert_eq!(r.restart.view, 49);
+    assert_eq!(
+        r.restart.source,
+        n42_consensus::RestartViewSource::Certificate
+    );
+    // The pin's restart view is wrong by the FINAL text: below the lock
+    // (1.5b's invariant is lock.view <= restart view) and below lvv and
+    // lcvv. (The pin's entry journal lags at 25, below the snapshot.)
+    let lock = r.lock_view.unwrap();
+    assert!(pin_restart_view(&r) < lock);
+    assert!(pin_restart_view(&r) < r.lvv.max(r.lcvv).max(r.tv));
+    // 1.5b: at or above every term, the lock below the view.
+    assert!(r.restart.view > lock);
+    assert!(r.restart.view >= r.lvv.max(r.lcvv).max(r.tv).max(r.entry_view.unwrap()));
+}
+
+/// The corruption tripwire on pin data: QC(48) above the persisted view does
+/// not verify under another signing domain (native, or H2-v4 of another
+/// genesis), so the start is refused rather than entering 49 on an
+/// unverified record.
+#[test]
+fn ahead_fixture_refuses_when_the_lock_does_not_reverify() {
+    let tmp = checked_copy("ahead");
+    assert!(restore_engine(tmp.path(), None).is_err(), "native domain");
+    let other = n42_primitives::consensus::H2V4ChainIdentity {
+        chain_id: 4386,
+        genesis_hash: Default::default(),
+    };
+    assert!(
+        restore_engine(tmp.path(), Some(other)).is_err(),
+        "another genesis"
+    );
 }
