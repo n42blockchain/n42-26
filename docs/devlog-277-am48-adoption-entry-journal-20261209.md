@@ -9,7 +9,7 @@ cutover pins. 1.5b restore, B+ and V14-1 step N are later steps.
 - **One adoption rule.** `adopt_qc_if_higher(qc, prepare_only, carrier)` is the 1.2 function for
   every QC carried by a message the engine does not otherwise process for its QC. With V the
   current view: `q < V`, or `q == V` on a carrier at or below V (`QcCarrier::AtOrBelowView`),
-  raises the lock in place; `q == V` on a carrier above V or a quorum statement
+  raises the lock in place; `q == V` on a carrier above V or a reply 1.2 lists as moving the node
   (`QcCarrier::AboveView`) enters V + 1; `q > V` enters `q + 1`. Before, a QC above V was
   dropped on this path ("could not be snapshotted").
 - **All entries go through the QC jump** (`jump_to_verified_qc`), which now takes the QC's
@@ -36,9 +36,12 @@ cutover pins. 1.5b restore, B+ and V14-1 step N are later steps.
   is not executed (Profile 1) or not durable (AM35), and writes lock and vote log before signing.
   Not for V's leader: its own vote would go into the commit collector the advance closes. A held
   vote is still dropped by the advance; keeping it is B+ (step 4).
-- **view_cert and view report replies are quorum statements.** A prepare-domain QC(V) from a
-  view_cert reply is processed as PrepareQC(V) (as before) and then enters V + 1
-  (`enter_on_view_cert_qc`); a view report reply's QC(V) enters V + 1 (before it stayed in V).
+- **view_cert and view report replies.** 1.2 lists both among the sources whose QC(V) enters
+  V + 1. A prepare-domain QC(V) from a view_cert reply is processed as PrepareQC(V) (as before)
+  and then enters V + 1 (`enter_on_view_cert_qc`); ruling 2 keeps the view_cert reply moving the
+  node under B+. A view report reply's QC(V) enters V + 1 (before it stayed in V); one reply is
+  one member's message, a single-sender carrier (ruling 2), which B+ (step 4) will hold. Only a
+  report result at the V14-1 acceptance threshold is quorum-derived.
 - **Piggybacked PrepareQC above V** enters `q + 1`, and the proposal of the view left is not voted
   on. Before, it was taken as a lock above the view.
 - **Current-view Timeout with a HighQC above V** enters `q + 1` and the Timeout is not counted
@@ -74,13 +77,15 @@ Path table (n42-26 rows of AM48 section 2, `n42-26-lock-view-paths-2a8dd908.md`)
 | 3b piggybacked PrepareQC | lock, unbounded | in place up to V, else `q + 1`, no vote |
 | 4f view_cert QC(V) | stays in V | V + 1 after the PrepareQC path |
 | 6a/6b commit-QC pull, CP1 | `q >= V` jump | same, no CommitVote, entry journalled at the jump |
+| 5b Decide, `decide.view > V` | lock, commit, locked_qc.bin, view `q + 1`, no entry | CommitQC journalled as the entry first; a failed write adopts nothing |
+| 5b Decide(V) in V | commit, V + 1 | unchanged (L = V; entry written before the first signature in V + 1) |
 
 Not changed here: 7a restart (`restart_entry_view`, 1.5b is step 3), the TC builder bound (1.4,
 a SHOULD), 2d reported TC entry (`max(VAT, hqc + 1)` is V14-1 step N).
 
 ## 3. Tests
 
-`protocol/am48_adoption_tests.rs` (20 tests, real BLS over four validators). Every row checks
+`protocol/am48_adoption_tests.rs` (21 tests after section 6, real BLS over four validators). Every row checks
 `L.view <= V'` and, for a node that left V, a durable entry at or above the view reached.
 
 - V-AM48 1.2 rows: late, current, current bad-signature, future, future bad-signature Timeout;
@@ -89,14 +94,14 @@ a SHOULD), 2d reported TC entry (`max(VAT, hqc + 1)` is V14-1 step N).
 - 1.3 rows: received TC with hqc below, at the tie and above VAT; the same under A22 rotation with
   tenure 8 (TC(10) -> VAT 16; hqc 14, 15 tie, 17 -> 18); NewView above VAT; own TC above VAT still
   sends NewView(VAT) with `entry:qc` journalled; stale TC with hqc == V and > V.
-- F8: seven paths with a failing entry write stay in V with L not raised by the entry, no
+- F8: eight paths (a future Decide added in section 6) with a failing entry write stay in V with L not raised by the entry, no
   ViewChanged, nothing journalled; the same QC after the journal recovers enters.
 - CommitVote first: a follower that voted in V receives Proposal(V + 1) justified by PrepareQC(V):
   CommitVote(V) goes out (vote log `commit:10` before `entry:qc:10`) before ViewChanged(V + 1).
 - Shared vote-order table (rs main fa0ba9c98, `vote_order.json`, sha256 a1138061…761b): its eight
   commit rows run at the engine through Timeout(16) carrying PrepareQC(15), plus a control row;
   the RoundState half stays in `round::vote_watermark_table` (#165).
-- Invariant across every adoption path: 13 paths × q in {7, 9, 10, 11, 13}.
+- Invariant across every adoption path: 14 paths (Decide added in section 6) × q in {7, 9, 10, 11, 13}.
 
 Updated for the new write order: `qc_adopt` and `qc_jump_epochs_tests` (entry at the jump; TC
 entry journalled for every member), `n7_a_qc_above_the_view_enters_its_successor_on_the_late_path`,
@@ -123,3 +128,29 @@ Step 3, 1.5b restore: `restart_entry_view` (main.rs) takes max(V, L+1, C+1 after
 re-verification, entry, lvv, lcvv, tv), AM46a restart arm, c kept on a watermark or entry-record
 view. Then B+ (hold on single-sender carriers while a CommitVote(V) is pending or V's commit
 collector is open; late CommitVotes(V)), then V14-1 step N.
+
+## 6. Review follow-ups (PR #167, review f0afe0c0)
+
+Review: `audit-notes/n42-26-pr167-review-f0afe0c0.md` (independent, FIX FIRST).
+
+- **M-1 fixed.** `process_decide` with `decide.view > V` raised the lock, committed, fsynced
+  locked_qc.bin (`advance_durable_lock_on_commit`) and entered `q + 1` without an entry record: a
+  crash before the snapshot restarted with locked_qc.bin above the snapshot view. Decide is exempt
+  from the future buffer and never reached the QC jump, and neither the path table nor the
+  invariant test listed it. Now its CommitQC is journalled as the entry after the output
+  reservations and before staging, lock, commit and durable lock; a failed write returns the
+  error with nothing changed. Decide(V) in V is unchanged (no new fsync on the commit path).
+  Tests: `decide_entry`, a "future Decide" F8 row, Decide in the invariant test (now 14 paths);
+  the test's entry check exempts only the normal Decide(V). Mutant "no journal on a future
+  Decide" is killed by 3 tests.
+- **L-1 fixed (wording only).** A single view report reply is a single-sender carrier, not a
+  quorum statement; code comments and section 1 say so. Behaviour unchanged in this step.
+- **L-4 fixed.** `note_verified_tc` now runs after the entry write on the received-TC and
+  formed-TC paths, so a failed write leaves the held TC as it was too.
+- **L-5 fixed.** The CP1 anchor retry comment in `range_sync.rs` names the failed entry write.
+- **L-2 (V14-1 step N, no code).** A reported TC(V) with HighQC V reaches
+  `adopt_view_report_qc(tc.high_qc)` and now enters V + 1 as a QC entry (c reset), where 1.3
+  would enter by the TC (VAT, c kept on the tie). Lower bound only (V + 1 <= VAT), timer only. The
+  reported TC's own entry rule `max(VAT, hqc + 1)` is V14-1 step N.
+- **L-3 (pre-existing, note only).** A future Proposal's piggybacked PrepareQC is not a jump
+  source (`extract_qc_from_message` returns the justify only); it is adopted at replay.

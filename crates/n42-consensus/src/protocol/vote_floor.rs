@@ -77,13 +77,17 @@ impl ConsensusEngine {
     /// verified again, then
     /// - at or above the current view: the QC jump (lock on it, move to
     ///   `qc.view + 1`, ask for sync), exactly as a far-future message's QC
-    ///   (AM48 1.2: a reply is a quorum statement, so a QC of the current
-    ///   view enters the next one too);
+    ///   (AM48 1.2 lists the view report reply among the sources whose QC
+    ///   of the current view enters the next one; one reply is one member's
+    ///   message, a single-sender carrier that B+ (step 4) will hold, unlike
+    ///   a report result at the V14-1 acceptance threshold);
     /// - above the lock and below the view: taken as the lock.
     pub fn adopt_view_report_qc(&mut self, qc: &QuorumCertificate) -> ConsensusResult<()> {
-        // AM48 1.2: a view report reply is a quorum statement, so a QC of the
-        // current view enters the next one as well (CommitVote first, when it
-        // can be released now).
+        // AM48 1.2: a QC of the current view from a view report reply enters
+        // the next one as well (CommitVote first, when it can be released
+        // now). A single reply is a single-sender carrier (ruling 2): B+
+        // (step 4) holds it while a CommitVote(V) or a commit collector is
+        // open; a reported TC's own entry rule is V14-1 step N.
         if qc.view > 0 && qc.view >= self.round_state.current_view() {
             match self.verify_qc_any_domain_or_known(qc) {
                 Ok(()) => {

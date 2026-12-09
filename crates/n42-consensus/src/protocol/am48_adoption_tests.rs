@@ -20,8 +20,8 @@ use alloy_primitives::{Address, B256};
 use n42_chainspec::ValidatorInfo;
 use n42_primitives::BlsSecretKey;
 use n42_primitives::consensus::{
-    ConsensusMessage, NewView, Proposal, QuorumCertificate, TimeoutCertificate, TimeoutMessage,
-    ViewNumber,
+    ConsensusMessage, Decide, NewView, Proposal, QuorumCertificate, TimeoutCertificate,
+    TimeoutMessage, ViewNumber,
 };
 use tokio::sync::mpsc;
 
@@ -122,6 +122,15 @@ fn tc(
             .unwrap();
     }
     collector.build_tc(vs).unwrap()
+}
+
+fn decide(view: ViewNumber, sks: &[BlsSecretKey], vs: &ValidatorSet) -> ConsensusMessage {
+    ConsensusMessage::Decide(Decide {
+        view,
+        block_hash: hash(view),
+        commit_qc: commit_qc(view, sks, vs),
+        validator_changes_hash: B256::ZERO,
+    })
 }
 
 fn proposal(
@@ -271,12 +280,15 @@ impl Node {
 
     /// `(V', L'.view, c')`, after checking the invariant and the entry
     /// journal: a node that left V holds a durable entry record for the
-    /// view it reached.
+    /// view it reached, except after the normal Decide(V) in V (lock V,
+    /// view V + 1: its entry is written before the first signature in
+    /// V + 1, as before AM48).
     fn state(&self) -> (ViewNumber, ViewNumber, u32) {
         let view = self.engine.current_view();
         let lock = self.engine.locked_qc().view;
         assert!(lock <= view, "AM48 1.1: lock {lock} above view {view}");
-        if view > V {
+        let normal_decide = view == V + 1 && self.engine.last_committed_qc().view == V;
+        if view > V && !normal_decide {
             assert!(
                 self.engine.durable_entry_enter() >= view,
                 "F8: view {view} entered without a durable entry ({})",
@@ -410,7 +422,8 @@ fn refused_justify() {
     }
 }
 
-/// A view report reply's QC (a quorum statement): q < V in place, q == V
+/// A view report reply's QC (one member's reply; B+ will hold it, step 4):
+/// q < V in place, q == V
 /// enters V + 1 (before AM48 it stayed in V), q > V enters q + 1.
 #[test]
 fn view_report_qc() {
@@ -457,6 +470,28 @@ fn commit_qc_pull_of_view_casts_no_commit_vote() {
     let outputs = node.drain();
     assert_eq!(Node::commit_votes(&outputs, V), 0, "{outputs:?}");
     assert_eq!(node.state(), (V + 1, V, RESET));
+}
+
+/// A Decide above V (exempt from the future buffer, so it never reaches the
+/// QC jump) enters q + 1 with its CommitQC journalled first; Decide(V) in V
+/// is the normal commit path and writes no entry.
+#[test]
+fn decide_entry() {
+    let mut node = Node::follower(5);
+    let msg = decide(12, &node.sks, &node.vs);
+    node.deliver(msg).unwrap();
+    assert_eq!(node.state().0, 13);
+    assert_eq!(node.engine.locked_qc().view, 12);
+    assert_eq!(node.journal.entries(), vec!["entry:qc:12".to_string()]);
+
+    let mut node = Node::follower(5);
+    let msg = decide(V, &node.sks, &node.vs);
+    node.deliver(msg).unwrap();
+    assert_eq!(node.state().0, V + 1);
+    assert!(
+        node.journal.entries().is_empty(),
+        "Decide(V): no entry write"
+    );
 }
 
 // ── 1.3: TC entry T = max(VAT, hqc + 1); stale TCs ──
@@ -569,7 +604,11 @@ fn stale_tc_high_qc() {
 #[test]
 fn failed_entry_write_adopts_nothing() {
     type Path = fn(&mut Node) -> bool;
-    let paths: [(&str, Path); 7] = [
+    let paths: [(&str, Path); 8] = [
+        ("future Decide, q > V", |n| {
+            let msg = decide(12, &n.sks, &n.vs);
+            n.deliver(msg).is_err()
+        }),
         ("late Timeout, q > V", |n| {
             let msg = timeout(V - 1, n.other(), n.qc(12), &n.sks);
             n.deliver(ConsensusMessage::Timeout(msg)).is_err()
@@ -734,13 +773,17 @@ fn vote_order_table_commit_rows_before_leaving() {
 
 // ── The invariant across every adoption path ──
 
-/// Every adoption path, for q below, at and above V (and TCs whose HighQC
+/// Every adoption path (Decide included), for q below, at and above V (and TCs whose HighQC
 /// is below, at and above VAT), keeps `L.view <= V'` and backs every move
 /// with a durable entry (checked in `Node::state`).
 #[test]
 fn lock_never_above_view_on_any_adoption_path() {
     type Path = fn(&mut Node, ViewNumber);
-    let paths: [(&str, Path); 13] = [
+    let paths: [(&str, Path); 14] = [
+        ("Decide", |n, q| {
+            let msg = decide(q, &n.sks, &n.vs);
+            let _ = n.deliver(msg);
+        }),
         ("late Timeout", |n, q| {
             let m = timeout(V - 1, n.other(), n.qc(q), &n.sks);
             let _ = n.deliver(ConsensusMessage::Timeout(m));

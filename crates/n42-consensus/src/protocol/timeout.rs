@@ -660,13 +660,13 @@ impl ConsensusEngine {
         // Verify TC's high_qc signature to prevent injection of forged QCs.
         self.verify_embedded_qc(&tc.high_qc)?;
         self.note_verified_qc(&tc.high_qc);
-        self.note_verified_tc(&tc);
         let entry = self.tc_entry(&tc, target);
         // Outputs first: a full output channel leaves lock, epoch and view
         // as they were. Then the entry record (AM48 F8): a failed write
-        // leaves them as well.
+        // leaves them as well, and the held TC too.
         let advance = self.reserve_view_advance(entry.view, false)?;
         self.journal_view_entry(entry.certificate(&tc))?;
+        self.note_verified_tc(&tc);
         self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
             tc.clone(),
         )));
@@ -813,12 +813,12 @@ impl ConsensusEngine {
         };
         let advance = self.reserve_view_advance(entry.view, false)?;
 
-        self.note_verified_tc(&tc);
         // Persist before acting, as on the vote path: the entry record is
         // durable (fsync) before the in-memory lock moves and before
         // NewView(VAT) is signed (AM48 F8, section 4). A failed write leaves
-        // the lock, the epoch and the view as they were.
+        // the lock, the epoch, the view and the held TC as they were.
         self.journal_view_entry(entry.certificate(&tc))?;
+        self.note_verified_tc(&tc);
         // v1.4 entry record: this TC enters VAT.
         self.offer_entry_certificate(super::view_entry::EntryCertificate::Tc(Box::new(
             tc.clone(),

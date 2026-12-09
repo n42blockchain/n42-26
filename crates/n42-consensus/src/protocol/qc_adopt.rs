@@ -46,8 +46,9 @@ pub(crate) enum QcCarrier {
     /// a TC/NewView, a piggybacked high TC or PrepareQC, a stale TC): a QC
     /// of V is taken in place.
     AtOrBelowView,
-    /// A message for a view above V, or a quorum statement (a view_cert or
-    /// view report reply): a QC of V enters V + 1.
+    /// A message for a view above V, or a reply 1.2 lists as moving the node
+    /// (a view_cert reply; a single view report reply, which is a
+    /// single-sender carrier that B+ will hold): a QC of V enters V + 1.
     AboveView,
 }
 
@@ -91,8 +92,9 @@ impl ConsensusEngine {
         Ok(QcAdoption::NotAbove)
     }
 
-    /// AM48 1.2: a `/rpc/view_cert/1` reply is a quorum statement, so its
-    /// prepare-domain QC of the current view V moves this node to V + 1.
+    /// AM48 1.2: a `/rpc/view_cert/1` reply's prepare-domain QC of the
+    /// current view V moves this node to V + 1 (ruling 2: the view_cert reply
+    /// moves the node even under the B+ hold).
     /// The orchestrator first processes the reply as the PrepareQC(V) it
     /// is (lock, and the CommitVote when it can be released now) and then
     /// calls this while the node is still in V. Verified again in the

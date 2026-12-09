@@ -1249,7 +1249,7 @@ impl ConsensusEngine {
     ///
     /// - `qc.view < V`, or `qc.view == V` with a carrier for a view at or
     ///   below V: raises the lock in place when the QC is above it;
-    /// - `qc.view == V` with a carrier above V or a quorum statement: enters
+    /// - `qc.view == V` with a carrier above V or a reply 1.2 lists: enters
     ///   V + 1 ([`Self::jump_to_verified_qc`], which first casts this
     ///   node's CommitVote(V) when it can be released now);
     /// - `qc.view > V`: enters `qc.view + 1`.
