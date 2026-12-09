@@ -974,6 +974,30 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
     ] {
         below(&post(&url, call(1, method, params)).await, what);
     }
+    // Ranges that start below the first body are refused, never answered in
+    // part. With a committed head the log filter is kept by the committed
+    // layer, so the refusal comes when the filter is read; `trace_filter`
+    // is refused at once.
+    let filter = result(&url, "eth_newFilter", json!([{"fromBlock": "0x5"}])).await;
+    for (what, method, params) in [
+        ("filter logs", "eth_getFilterLogs", json!([filter])),
+        ("filter changes", "eth_getFilterChanges", json!([filter])),
+        ("trace filter", "trace_filter", json!([{"fromBlock": "0x5"}])),
+        (
+            "trace filter range",
+            "trace_filter",
+            json!([{"fromBlock": "0x5", "toBlock": "0xa"}]),
+        ),
+    ] {
+        let answer = post(&url, call(1, method, params)).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BELOW_SNAPSHOT_CODE),
+            "{what}: {answer}"
+        );
+        assert_eq!(answer["error"]["data"]["requested"], json!("0x5"), "{what}");
+    }
+
     let ancestor = post(
         &url,
         call(1, "eth_getBlockByHash", json!([h(P - 1), false])),

@@ -185,6 +185,91 @@ fn requests_below_their_kind_are_refused() {
 }
 
 #[test]
+fn a_log_filter_is_refused_when_it_is_installed() {
+    // Same rule as eth_getLogs: both ends and the block hash.
+    for (params, want) in [
+        (
+            json!([{"fromBlock": "0x3e8", "toBlock": "0x3f0"}]),
+            Gate::Refuse(1000),
+        ),
+        (
+            json!([{"fromBlock": "0x3e9", "toBlock": "0x3f0"}]),
+            Gate::Pass,
+        ),
+        (json!([{"fromBlock": "0x1"}]), Gate::Refuse(1)),
+        (json!([{"fromBlock": "0x0"}]), Gate::Refuse(0)),
+        (json!([{"toBlock": "0x10"}]), Gate::Refuse(16)),
+        (json!([{"blockHash": hash(1000)}]), Gate::Refuse(1000)),
+        (json!([{}]), Gate::Pass),
+        (json!([{"fromBlock": "latest"}]), Gate::Pass),
+    ] {
+        assert_eq!(
+            decide("eth_newFilter", params.clone()),
+            want,
+            "eth_newFilter {params}"
+        );
+        assert_eq!(
+            decide("eth_getLogs", params.clone()),
+            want,
+            "eth_getLogs {params}"
+        );
+    }
+    assert_eq!(
+        decide(
+            "eth_newFilter",
+            json!([{"fromBlock": "earliest", "toBlock": "0x3f0"}])
+        ),
+        Gate::Rewrite(json!([{"fromBlock": "0x3e9", "toBlock": "0x3f0"}]))
+    );
+    // Filters read by id carry no range; the range was checked at install.
+    for method in [
+        "eth_getFilterLogs",
+        "eth_getFilterChanges",
+        "eth_uninstallFilter",
+    ] {
+        assert_eq!(decide(method, json!(["0x1"])), Gate::Pass, "{method}");
+    }
+}
+
+#[test]
+fn a_trace_filter_range_below_the_first_body_is_refused() {
+    for (params, want) in [
+        (
+            json!([{"fromBlock": "0x3e8", "toBlock": "0x3f0"}]),
+            Gate::Refuse(1000),
+        ),
+        (
+            json!([{"fromBlock": "0x3e9", "toBlock": "0x3f0"}]),
+            Gate::Pass,
+        ),
+        (json!([{"fromBlock": "0x3e9"}]), Gate::Pass),
+        // Block 0 has no gap-free range to the first body.
+        (
+            json!([{"fromBlock": "0x0", "toBlock": "0x3f0"}]),
+            Gate::Refuse(0),
+        ),
+        (json!([{"fromBlock": "0x2e9"}]), Gate::Refuse(745)),
+        (json!([{"toBlock": "0x3e8"}]), Gate::Refuse(1000)),
+        // Quantities in the other spellings a client may send.
+        (json!([{"fromBlock": 999}]), Gate::Refuse(999)),
+        (json!([{"fromBlock": "999"}]), Gate::Refuse(999)),
+        (json!([{"fromBlock": 1001}]), Gate::Pass),
+        // Both ends omitted: `latest`.
+        (json!([{}]), Gate::Pass),
+        (
+            json!([{"fromAddress": ["0x0000000000000000000000000000000000000001"]}]),
+            Gate::Pass,
+        ),
+        // Not a quantity: the method's to reject.
+        (json!([{"fromBlock": "earliest"}]), Gate::Pass),
+        (json!([{"fromBlock": null}]), Gate::Pass),
+        (json!(["0x1"]), Gate::Pass),
+    ] {
+        assert_eq!(decide("trace_filter", params.clone()), want, "{params}");
+    }
+}
+
+#[test]
 fn genesis_is_served_but_not_its_state() {
     assert_eq!(
         decide("eth_getBlockByNumber", json!(["0x0", true])),

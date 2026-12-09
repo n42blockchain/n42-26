@@ -267,7 +267,7 @@ pub const PROFILE1_ALLOWED_ENV: &[(&str, &str)] = &[
     // Transport: who to dial and where to listen.
     ("N42_TRUSTED_PEERS", "the members' addresses to dial"),
     ("N42_CONSENSUS_PORT", "consensus listen port"),
-    ("N42_STARHUB_PORT", "mobile hub listen port"),
+    ("N42_STARHUB_PORT", "mobile hub listen port; 0 = hub off"),
     ("N42_LISTEN_IP", "listen address"),
     ("N42_ENABLE_MDNS", "local discovery on or off"),
     ("N42_ENABLE_DHT", "DHT discovery on or off"),

@@ -17,7 +17,13 @@
 //!   `headersFrom` for headers, `number` for blocks and logs, `stateFrom` for
 //!   state;
 //! - still serves block 0 (genesis is stored for real) for header and block
-//!   requests.
+//!   requests;
+//! - gates the range methods by both ends of their range: `eth_getLogs` and
+//!   `eth_newFilter` (`fromBlock`, `toBlock`, `blockHash`; a filter that
+//!   could only return part of its range is refused when it is installed),
+//!   and `trace_filter` (`fromBlock`, `toBlock`; traces need bodies, so the
+//!   lowest block is `number`, and block 0 is refused like any other block
+//!   below it).
 //!
 //! The init indexes the real headers `headersFrom..=H` by hash, and reth
 //! reads each as a block with an empty body (H included: the bundle carries
@@ -111,7 +117,7 @@ impl SnapshotBounds {
     fn lowest(&self, kind: Kind) -> u64 {
         match kind {
             Kind::Header => self.headers_from,
-            Kind::Block | Kind::Logs => self.number,
+            Kind::Block | Kind::Logs | Kind::Traces => self.number,
             Kind::State => self.state_from,
         }
     }
@@ -179,6 +185,8 @@ enum Kind {
     Block,
     State,
     Logs,
+    /// `trace_filter`: a range of blocks by plain quantities.
+    Traces,
 }
 
 /// Where a gated method takes its block: (kind, parameter index).
@@ -215,7 +223,8 @@ fn gated(method: &str) -> Option<(Kind, usize)> {
         | "eth_getAccount"
         | "debug_traceCall" => (Kind::State, 1),
         "eth_getStorageAt" | "eth_getProof" => (Kind::State, 2),
-        "eth_getLogs" => (Kind::Logs, 0),
+        "eth_getLogs" | "eth_newFilter" => (Kind::Logs, 0),
+        "trace_filter" => (Kind::Traces, 0),
         _ => return None,
     })
 }
@@ -299,6 +308,23 @@ fn check_ref(
     }
 }
 
+/// Checks one end of a `trace_filter` range: a quantity as a hex or decimal
+/// string or a JSON number. Anything else is the method's to reject.
+fn check_quantity(slot: &Value, lowest: u64) -> Result<(), u64> {
+    let number = match slot {
+        Value::String(text) => match text.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => text.parse().ok(),
+        },
+        Value::Number(number) => number.as_u64(),
+        _ => None,
+    };
+    match number {
+        Some(n) if n < lowest => Err(n),
+        _ => Ok(()),
+    }
+}
+
 fn gate(
     method: &str,
     params: Option<&RawValue>,
@@ -323,6 +349,20 @@ fn gate(
                 for field in ["fromBlock", "toBlock", "blockHash"] {
                     if let Some(slot) = filter.get_mut(field) {
                         result = result.and(check_ref(slot, kind, bounds, hashes, &mut rewritten));
+                    }
+                }
+                result
+            }
+            _ => Ok(()),
+        },
+        (Value::Array(items), Kind::Traces) => match items.get(index) {
+            Some(Value::Object(filter)) => {
+                let lowest = bounds.lowest(kind);
+                let mut result = Ok(());
+                // An omitted end defaults to `latest`.
+                for field in ["fromBlock", "toBlock"] {
+                    if let Some(slot) = filter.get(field) {
+                        result = result.and(check_quantity(slot, lowest));
                     }
                 }
                 result
