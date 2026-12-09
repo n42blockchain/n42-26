@@ -49,9 +49,18 @@ pub struct ShardedStarHub {
 #[derive(Clone, Debug)]
 pub struct ShardedStarHubHandle {
     shard_handles: Vec<StarHubHandle>,
+    /// Set only by [`ShardedStarHub::disabled`]: keeps the event channel open
+    /// for as long as a handle lives, so the event consumer waits instead of
+    /// seeing a closed channel.
+    events_open: Option<mpsc::Sender<HubEvent>>,
 }
 
 impl ShardedStarHubHandle {
+    /// True when the hub was switched off: no shard, no listener.
+    pub fn is_disabled(&self) -> bool {
+        self.events_open.is_some()
+    }
+
     /// Phones connected across all shards.
     pub async fn active_sessions(&self) -> usize {
         let mut total = 0;
@@ -97,6 +106,21 @@ impl ShardedStarHubHandle {
 }
 
 impl ShardedStarHub {
+    /// The hub switched off: no shard is created, so no socket is ever bound
+    /// and there is nothing to run. The handle reports zero sessions and
+    /// accepts every send as a no-op; the event receiver stays open and never
+    /// yields, as long as a clone of the handle is alive.
+    pub fn disabled() -> (ShardedStarHubHandle, mpsc::Receiver<HubEvent>) {
+        let (event_tx, event_rx) = mpsc::channel(1);
+        (
+            ShardedStarHubHandle {
+                shard_handles: Vec::new(),
+                events_open: Some(event_tx),
+            },
+            event_rx,
+        )
+    }
+
     /// Creates N shards, returning the hub, a unified handle, and merged event receiver.
     pub fn new(
         config: ShardedStarHubConfig,
@@ -145,7 +169,10 @@ impl ShardedStarHub {
 
         Ok((
             Self { shards },
-            ShardedStarHubHandle { shard_handles },
+            ShardedStarHubHandle {
+                shard_handles,
+                events_open: None,
+            },
             merged_event_rx,
         ))
     }
@@ -193,6 +220,45 @@ impl ShardedStarHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_disabled_hub_has_no_shard_and_its_handle_is_a_no_op() {
+        let (handle, mut event_rx) = ShardedStarHub::disabled();
+        assert!(handle.is_disabled());
+        assert_eq!(handle.active_sessions().await, 0);
+        handle
+            .broadcast_packet(Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        handle
+            .broadcast_cache_sync(Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        handle
+            .send_to_session(1, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        // The event channel is open and silent while a handle lives, so the
+        // consumer waits; it closes once the last handle is gone.
+        let clone = handle.clone();
+        drop(handle);
+        assert!(matches!(
+            event_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(clone);
+        assert!(event_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_enabled_hub_is_not_reported_as_disabled() {
+        let (_hub, handle, _event_rx) = ShardedStarHub::new(ShardedStarHubConfig {
+            base_port: 19_990,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!handle.is_disabled());
+    }
 
     #[test]
     fn test_sharded_hub_config_default() {

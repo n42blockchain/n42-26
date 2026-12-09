@@ -1540,6 +1540,34 @@ fn listen_gov5_tcp(net_service: &mut NetworkService, default_port: u16) -> eyre:
     Ok(())
 }
 
+/// Profile 1 only: `N42_STARHUB_PORT=0` switches the mobile hub off. On the
+/// other product lines port 0 keeps its old meaning (an OS-chosen port).
+fn starhub_disabled(profile1_node: bool, starhub_port: u16) -> bool {
+    profile1_node && starhub_port == 0
+}
+
+/// The mobile hub port from `N42_STARHUB_PORT` (`raw`); 9443 when unset.
+/// On Profile 1 a value that is not a port stops the start: an operator who
+/// wrote `off` must not get a listener on the default port. The other
+/// product lines keep falling back to the default.
+fn starhub_port(profile1_node: bool, raw: Option<&std::ffi::OsStr>) -> eyre::Result<u16> {
+    const DEFAULT: u16 = 9443;
+    let Some(raw) = raw else {
+        return Ok(DEFAULT);
+    };
+    let port = raw
+        .to_str()
+        .ok_or_else(|| "not Unicode".to_owned())
+        .and_then(|text| text.parse::<u16>().map_err(|error| error.to_string()));
+    match port {
+        Ok(port) => Ok(port),
+        Err(error) if profile1_node => Err(eyre::eyre!(
+            "N42_STARHUB_PORT={raw:?} is not a port ({error}); use 0 to switch the mobile hub off"
+        )),
+        Err(_) => Ok(DEFAULT),
+    }
+}
+
 fn n42_listen_ip() -> eyre::Result<std::net::Ipv4Addr> {
     std::env::var("N42_LISTEN_IP")
         .unwrap_or_else(|_| "0.0.0.0".into())
@@ -2795,6 +2823,12 @@ fn main() {
         }
         let epoch_schedule_path = data_dir.join("epoch_schedule.json");
         refuse_profile1_epoch_schedule(profile1_node, &epoch_schedule_path)?;
+        // Read here, before the RPC server and the network start: a value
+        // that is not a port stops a Profile-1 node with nothing bound.
+        let starhub_port = starhub_port(
+            profile1_node,
+            std::env::var_os("N42_STARHUB_PORT").as_deref(),
+        )?;
         let epoch_schedule = match EpochSchedule::load(&epoch_schedule_path) {
             Ok(Some(schedule)) => {
                 if !observer_mode && let Err(error) =
@@ -4371,38 +4405,48 @@ fn main() {
                     }
                 }
 
-                let starhub_port = env_parse("N42_STARHUB_PORT").unwrap_or(9443);
                 let shard_count = env_parse("N42_STARHUB_SHARDS").unwrap_or(1);
                 let low_mem = env_bool("N42_LOW_MEMORY");
                 let max_conns_per_shard: usize = env_parse("N42_STARHUB_MAX_CONNS")
                     .unwrap_or(if low_mem { 100 } else { 10_000 });
 
-                let (sharded_hub, star_hub_handle, hub_event_rx) =
-                    ShardedStarHub::new(ShardedStarHubConfig {
-                        bind_ip: n42_listen_ip()?.into(),
-                        base_port: starhub_port,
+                // Profile 1: N42_STARHUB_PORT=0 switches the mobile hub off.
+                // No shard is created, so no QUIC socket is bound and no
+                // certificate is written; the mobile tasks below still run and
+                // see a hub with no phones.
+                let hub_off = starhub_disabled(profile1_node, starhub_port);
+                let (star_hub_handle, hub_event_rx) = if hub_off {
+                    info!(target: "n42::cli", "mobile StarHub disabled (N42_STARHUB_PORT=0): no listener bound");
+                    ShardedStarHub::disabled()
+                } else {
+                    let (sharded_hub, star_hub_handle, hub_event_rx) =
+                        ShardedStarHub::new(ShardedStarHubConfig {
+                            bind_ip: n42_listen_ip()?.into(),
+                            base_port: starhub_port,
+                            shard_count,
+                            max_connections_per_shard: max_conns_per_shard,
+                            cert_dir: Some(data_dir.join("certs")),
+                            ..Default::default()
+                        }).map_err(|e| eyre::eyre!("failed to create ShardedStarHub: {e}"))?;
+
+                    info!(
+                        target: "n42::cli",
+                        base_port = starhub_port,
                         shard_count,
-                        max_connections_per_shard: max_conns_per_shard,
-                        cert_dir: Some(data_dir.join("certs")),
-                        ..Default::default()
-                    }).map_err(|e| eyre::eyre!("failed to create ShardedStarHub: {e}"))?;
+                        ports = ?sharded_hub.ports(),
+                        "Starting mobile verification StarHub (sharded)"
+                    );
 
-                info!(
-                    target: "n42::cli",
-                    base_port = starhub_port,
-                    shard_count,
-                    ports = ?sharded_hub.ports(),
-                    "Starting mobile verification StarHub (sharded)"
-                );
-
-                task_executor.spawn_critical_task(
-                    "n42-starhub",
-                    Box::pin(async move {
-                        if let Err(e) = sharded_hub.run().await {
-                            tracing::error!(error = %e, "ShardedStarHub exited with error");
-                        }
-                    }),
-                );
+                    task_executor.spawn_critical_task(
+                        "n42-starhub",
+                        Box::pin(async move {
+                            if let Err(e) = sharded_hub.run().await {
+                                tracing::error!(error = %e, "ShardedStarHub exited with error");
+                            }
+                        }),
+                    );
+                    (star_hub_handle, hub_event_rx)
+                };
 
                 let reward_epoch_blocks = env_parse("N42_REWARD_EPOCH_BLOCKS").unwrap_or(21600); // 24h at 4s
                 let daily_base_reward_gwei = env_parse("N42_DAILY_BASE_REWARD_GWEI").unwrap_or(100_000_000); // 0.1 N42
@@ -5477,6 +5521,46 @@ mod consensus_msg_member_tests {
             1,
             "the member flag is wired once"
         );
+    }
+}
+
+#[cfg(test)]
+mod starhub_switch_tests {
+    use super::{starhub_disabled, starhub_port};
+
+    /// On Profile 1 a value that is not a port stops the start instead of
+    /// binding the default port; unset is still the default, and the other
+    /// product lines keep their fallback.
+    #[test]
+    fn an_unreadable_port_stops_a_profile1_node() {
+        use std::ffi::OsStr;
+        assert_eq!(starhub_port(true, None).unwrap(), 9443);
+        assert_eq!(starhub_port(true, Some(OsStr::new("0"))).unwrap(), 0);
+        assert_eq!(starhub_port(true, Some(OsStr::new("9740"))).unwrap(), 9740);
+        for raw in ["off", "0 ", "-0", "", "65536", "0x0"] {
+            let raw = OsStr::new(raw);
+            let error = starhub_port(true, Some(raw)).unwrap_err().to_string();
+            assert!(error.contains("N42_STARHUB_PORT"), "{raw:?}: {error}");
+            assert_eq!(starhub_port(false, Some(raw)).unwrap(), 9443, "{raw:?}");
+        }
+        // A value that is not Unicode is not a port either.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(b"94\xff43");
+            assert!(starhub_port(true, Some(raw)).is_err());
+            assert_eq!(starhub_port(false, Some(raw)).unwrap(), 9443);
+        }
+    }
+
+    /// Port 0 switches the hub off on Profile 1 only; any other port, and
+    /// port 0 on the other product lines, starts it as before.
+    #[test]
+    fn port_zero_switches_the_hub_off_on_profile1_only() {
+        assert!(starhub_disabled(true, 0));
+        assert!(!starhub_disabled(true, 9443));
+        assert!(!starhub_disabled(false, 0));
+        assert!(!starhub_disabled(false, 9443));
     }
 }
 

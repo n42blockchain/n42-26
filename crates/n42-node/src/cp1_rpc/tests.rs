@@ -185,6 +185,339 @@ fn requests_below_their_kind_are_refused() {
 }
 
 #[test]
+fn a_log_filter_is_refused_when_it_is_installed() {
+    // Same rule as eth_getLogs: both ends and the block hash.
+    for (params, want) in [
+        (
+            json!([{"fromBlock": "0x3e8", "toBlock": "0x3f0"}]),
+            Gate::Refuse(1000),
+        ),
+        (
+            json!([{"fromBlock": "0x3e9", "toBlock": "0x3f0"}]),
+            Gate::Pass,
+        ),
+        (json!([{"fromBlock": "0x1"}]), Gate::Refuse(1)),
+        (json!([{"fromBlock": "0x0"}]), Gate::Refuse(0)),
+        (json!([{"toBlock": "0x10"}]), Gate::Refuse(16)),
+        (json!([{"blockHash": hash(1000)}]), Gate::Refuse(1000)),
+        (json!([{}]), Gate::Pass),
+        (json!([{"fromBlock": "latest"}]), Gate::Pass),
+    ] {
+        assert_eq!(
+            decide("eth_newFilter", params.clone()),
+            want,
+            "eth_newFilter {params}"
+        );
+        assert_eq!(
+            decide("eth_getLogs", params.clone()),
+            want,
+            "eth_getLogs {params}"
+        );
+    }
+    assert_eq!(
+        decide(
+            "eth_newFilter",
+            json!([{"fromBlock": "earliest", "toBlock": "0x3f0"}])
+        ),
+        Gate::Rewrite(json!([{"fromBlock": "0x3e9", "toBlock": "0x3f0"}]))
+    );
+    // Filters read by id carry no range; the range was checked at install.
+    for method in [
+        "eth_getFilterLogs",
+        "eth_getFilterChanges",
+        "eth_uninstallFilter",
+    ] {
+        assert_eq!(decide(method, json!(["0x1"])), Gate::Pass, "{method}");
+    }
+}
+
+#[test]
+fn a_trace_filter_range_below_the_first_body_is_refused() {
+    for (params, want) in [
+        (
+            json!([{"fromBlock": "0x3e8", "toBlock": "0x3f0"}]),
+            Gate::Refuse(1000),
+        ),
+        (
+            json!([{"fromBlock": "0x3e9", "toBlock": "0x3f0"}]),
+            Gate::Pass,
+        ),
+        (json!([{"fromBlock": "0x3e9"}]), Gate::Pass),
+        // Block 0 has no gap-free range to the first body.
+        (
+            json!([{"fromBlock": "0x0", "toBlock": "0x3f0"}]),
+            Gate::Refuse(0),
+        ),
+        (json!([{"fromBlock": "0x2e9"}]), Gate::Refuse(745)),
+        (json!([{"toBlock": "0x3e8"}]), Gate::Refuse(1000)),
+        // Quantities in the other spellings a client may send.
+        (json!([{"fromBlock": 999}]), Gate::Refuse(999)),
+        (json!([{"fromBlock": "999"}]), Gate::Refuse(999)),
+        (json!([{"fromBlock": 1001}]), Gate::Pass),
+        // Both ends omitted: `latest`.
+        (json!([{}]), Gate::Pass),
+        (
+            json!([{"fromAddress": ["0x0000000000000000000000000000000000000001"]}]),
+            Gate::Pass,
+        ),
+        (json!([{"fromBlock": null}]), Gate::Pass),
+        // The server ignores the hash and traces `latest`; a hash below the
+        // first body is refused all the same.
+        (json!([{"blockHash": hash(1000)}]), Gate::Refuse(1000)),
+        (json!([{"blockHash": hash(1200)}]), Gate::Pass),
+    ] {
+        assert_eq!(decide("trace_filter", params.clone()), want, "{params}");
+    }
+    // Not a trace filter for the server either: refused, never forwarded.
+    for params in [
+        json!([{"fromBlock": "earliest"}]),
+        json!([{"fromBlock": "0xzz"}]),
+        json!([{"fromBlock": "0x5", "unknown": 1}]),
+        json!(["0x1"]),
+        json!([null]),
+    ] {
+        assert!(
+            matches!(decide("trace_filter", params.clone()), Gate::Invalid(_)),
+            "{params}"
+        );
+    }
+}
+
+/// Review M1: every spelling the server reads as a block below the snapshot
+/// is refused, whatever its case, prefix, padding or radix.
+#[test]
+fn the_spellings_the_server_accepts_are_gated() {
+    // A quantity padded with zeros to the length of a hash: block 5.
+    let padded = format!("0x{:064x}", 5);
+    for method in ["eth_getLogs", "eth_newFilter"] {
+        for (block, want) in [
+            (json!("0X5"), Gate::Refuse(5)),
+            (json!("0X3E8"), Gate::Refuse(1000)),
+            (json!(padded), Gate::Refuse(5)),
+            (json!("0x0000000000000005"), Gate::Refuse(5)),
+        ] {
+            for field in ["fromBlock", "toBlock"] {
+                assert_eq!(
+                    decide(method, json!([{ field: block }])),
+                    want,
+                    "{method} {field} {block}"
+                );
+            }
+        }
+        // `earliest` in any case is mapped to the first block with a body.
+        for tag in ["Earliest", "EARLIEST", "eArLiEsT"] {
+            assert_eq!(
+                decide(method, json!([{"fromBlock": tag, "toBlock": "0x3f0"}])),
+                Gate::Rewrite(json!([{"fromBlock": "0x3e9", "toBlock": "0x3f0"}])),
+                "{method} {tag}"
+            );
+        }
+        for tag in ["Latest", "PENDING", "Safe", "FINALIZED"] {
+            assert_eq!(
+                decide(method, json!([{"fromBlock": tag}])),
+                Gate::Pass,
+                "{method} {tag}"
+            );
+        }
+        // What the server's filter type rejects is refused here.
+        for filter in [
+            json!({"fromBlock": "5"}),
+            json!({"fromBlock": "0x_5"}),
+            json!({"fromBlock": "0x+5"}),
+            json!({"fromBlock": 5}),
+            json!({"fromBlock": "first"}),
+            json!({"fromBlock": "0x5", "blockHash": hash(1200)}),
+            json!("0x5"),
+            json!(null),
+        ] {
+            assert!(
+                matches!(decide(method, json!([filter])), Gate::Invalid(_)),
+                "{method} {filter}"
+            );
+        }
+    }
+    // trace_filter reads its range as plain quantities.
+    for (block, number) in [
+        (json!("0X5"), 5),
+        (json!("0x_5"), 5),
+        (json!("0o5"), 5),
+        (json!("0b101"), 5),
+        (json!("5_"), 5),
+        (json!("5"), 5),
+        (json!(5), 5),
+        (json!(padded), 5),
+        (json!("0X3E8"), 1000),
+    ] {
+        for field in ["fromBlock", "toBlock"] {
+            let params = json!([{ field: block }]);
+            // Only a spelling the server reads is a block; the others are
+            // refused as unreadable. Neither is ever forwarded.
+            let read = serde_json::from_value::<alloy_rpc_types_trace::filter::TraceFilter>(
+                params[0].clone(),
+            );
+            match decide("trace_filter", params.clone()) {
+                Gate::Refuse(requested) => {
+                    assert!(read.is_ok(), "{params}");
+                    assert_eq!(requested, number, "{params}");
+                }
+                Gate::Invalid(_) => assert!(read.is_err(), "{params}"),
+                other => panic!("{params} is forwarded: {other:?}"),
+            }
+        }
+    }
+    // The spellings the review measured are read as block 5 and refused.
+    for block in ["0X5", "0x_5", "0o5", "0b101", "5_"] {
+        assert_eq!(
+            decide("trace_filter", json!([{"fromBlock": block}])),
+            Gate::Refuse(5),
+            "{block}"
+        );
+    }
+    // Block parameters outside a filter: tags and prefixes in any case.
+    let who = "0x0000000000000000000000000000000000000001";
+    assert_eq!(
+        decide("eth_getBlockByNumber", json!(["0X3E8", false])),
+        Gate::Refuse(1000)
+    );
+    assert_eq!(
+        decide("eth_getBlockByNumber", json!([padded, false])),
+        Gate::Refuse(5)
+    );
+    assert_eq!(
+        decide("eth_getBlockByNumber", json!(["Earliest", false])),
+        Gate::Rewrite(json!(["0x3e9", false]))
+    );
+    assert_eq!(
+        decide("eth_getBalance", json!([who, "0X5"])),
+        Gate::Refuse(5)
+    );
+    assert_eq!(
+        decide("eth_getBalance", json!([who, {"blockNumber": "0X5"}])),
+        Gate::Refuse(5)
+    );
+    assert_eq!(
+        decide("eth_getBalance", json!([who, "EARLIEST"])),
+        Gate::Rewrite(json!([who, "0x3e8"]))
+    );
+    assert_eq!(
+        decide("eth_getBalance", json!([who, {"blockNumber": "Earliest"}])),
+        Gate::Rewrite(json!([who, {"blockNumber": "0x3e8"}]))
+    );
+    assert_eq!(decide("eth_getBalance", json!([who, "LATEST"])), Gate::Pass);
+    assert_eq!(decide("eth_getBalance", json!([who, null])), Gate::Pass);
+    assert_eq!(decide("eth_getBalance", json!([who])), Gate::Pass);
+    // A block the gate cannot read is refused, not passed.
+    for block in [
+        json!("5"),
+        json!(5),
+        json!("0x_5"),
+        json!("first"),
+        json!(true),
+        json!({"blockNumber": "0x5", "blockHash": hash(1200)}),
+        json!({"number": "0x5"}),
+    ] {
+        assert!(
+            matches!(
+                decide("eth_getBalance", json!([who, block])),
+                Gate::Invalid(_)
+            ),
+            "eth_getBalance {block}"
+        );
+        assert!(
+            matches!(
+                decide("eth_getBlockByNumber", json!([block, false])),
+                Gate::Invalid(_)
+            ),
+            "eth_getBlockByNumber {block}"
+        );
+    }
+}
+
+/// Review N1: the server reads the declared parameters one by one and never
+/// looks past them, so parameters that do not parse as a whole are refused,
+/// not forwarded.
+#[test]
+fn parameters_that_do_not_parse_as_a_whole_are_refused() {
+    let who = "0x0000000000000000000000000000000000000001";
+    let below = hash(1000);
+    for (method, params) in [
+        ("eth_getLogs", r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned()),
+        (
+            "eth_getLogs",
+            r#"[{"fromBlock":"0x5"}, "\ud800"]"#.to_owned(),
+        ),
+        (
+            "eth_newFilter",
+            r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned(),
+        ),
+        ("trace_filter", r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned()),
+        (
+            "eth_getBlockByNumber",
+            r#"["0x5", false, 1e999]"#.to_owned(),
+        ),
+        ("eth_getBalance", format!(r#"["{who}", "0x5", 1e999]"#)),
+        (
+            "eth_getBlockByHash",
+            format!(r#"["{below:?}", false, 1e999]"#),
+        ),
+        (
+            "eth_getBlockByNumber",
+            r#"["latest", false, 1e999]"#.to_owned(),
+        ),
+    ] {
+        let raw = RawValue::from_string(params.clone()).expect("valid JSON syntax");
+        assert!(
+            matches!(
+                gate(method, Some(&raw), &bounds(), &hashes()),
+                Gate::Invalid(_)
+            ),
+            "{method} {params}"
+        );
+    }
+    // A method the gate does not read keeps such parameters.
+    let raw = RawValue::from_string("[1e999]".to_owned()).unwrap();
+    assert_eq!(
+        gate("eth_chainId", Some(&raw), &bounds(), &hashes()),
+        Gate::Pass
+    );
+}
+
+/// Review M2: named parameters are refused on every gated method; the
+/// methods the gate does not read keep them.
+#[test]
+fn named_parameters_are_refused_on_gated_methods() {
+    for (method, params) in [
+        ("eth_newFilter", json!({"filter": {"fromBlock": "0x5"}})),
+        ("eth_getLogs", json!({"filter": {"fromBlock": "0x5"}})),
+        ("eth_getLogs", json!({"filter": {}})),
+        ("trace_filter", json!({"filter": {"fromBlock": "0x5"}})),
+        (
+            "eth_getBlockByNumber",
+            json!({"number": "0x5", "full": false}),
+        ),
+        (
+            "eth_getBalance",
+            json!({"address": "0x0000000000000000000000000000000000000001", "block_number": "0x5"}),
+        ),
+        ("eth_call", json!({"request": {}, "block_number": "0x5"})),
+    ] {
+        match decide(method, params.clone()) {
+            Gate::Invalid(message) => assert!(message.contains("named"), "{message}"),
+            other => panic!("{method} {params}: {other:?}"),
+        }
+    }
+    // No parameters at all are not named parameters.
+    assert_eq!(decide("eth_getLogs", json!({})), Gate::Pass);
+    assert_eq!(decide("eth_getLogs", json!(null)), Gate::Pass);
+    // Not gated: untouched.
+    assert_eq!(
+        decide("eth_getFilterLogs", json!({"id": "0x1"})),
+        Gate::Pass
+    );
+    assert_eq!(decide("eth_chainId", json!({"x": 1})), Gate::Pass);
+}
+
+#[test]
 fn genesis_is_served_but_not_its_state() {
     assert_eq!(
         decide("eth_getBlockByNumber", json!(["0x0", true])),
@@ -248,8 +581,12 @@ async fn server(bounds: SnapshotBounds) -> (String, ServerHandle) {
 }
 
 async fn post(url: &str, body: Value) -> Value {
+    post_text(url, &body.to_string()).await
+}
+
+/// Posts `body` as written: for requests `json!` cannot express.
+async fn post_text(url: &str, body: &str) -> Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let body = body.to_string();
     let addr = url.trim_start_matches("http://");
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let request = format!(
@@ -284,6 +621,21 @@ async fn the_layer_answers_refuses_and_rewrites() {
 
     let refused = post(&url, call(2, "eth_getBlockByNumber", json!(["0x5", false]))).await;
     assert_eq!(refused["error"]["code"], BELOW_SNAPSHOT_CODE);
+    // Review N1, single and as a batch entry: answered, never forwarded.
+    let unread =
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x5"}, 1e999]}"#;
+    let answer = post_text(&url, unread).await;
+    assert_eq!(
+        answer["error"]["code"],
+        jsonrpsee::types::error::INVALID_PARAMS_CODE,
+        "{answer}"
+    );
+    let answer = post_text(&url, &format!("[{unread}]")).await;
+    assert_eq!(
+        answer[0]["error"]["code"],
+        jsonrpsee::types::error::INVALID_PARAMS_CODE,
+        "{answer}"
+    );
     assert_eq!(refused["error"]["message"], BELOW_SNAPSHOT_MESSAGE);
     assert_eq!(
         refused["error"]["data"],

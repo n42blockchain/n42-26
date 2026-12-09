@@ -41,6 +41,7 @@
 //! one whose start-up decided to pass through, serves reth's answers
 //! unchanged.
 
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use jsonrpsee::{
     MethodResponse, Methods, PendingSubscriptionSink, RpcModule, SubscriptionMessage,
@@ -197,6 +198,12 @@ impl CommittedTip {
     /// state, and `safe = finalized = P` there (PR-A, accepted Q5).
     pub fn set_snapshot_pivot(&self, pivot: u64) {
         let _ = self.inner.pivot.set(pivot);
+    }
+
+    /// A CP1 node's first block with a body, P + 1: the lowest block whose
+    /// logs it can read.
+    fn first_body(&self) -> Option<u64> {
+        self.inner.pivot.get().map(|pivot| pivot.saturating_add(1))
     }
 
     /// Gives the resolver the execution layer's chain. Once only.
@@ -396,12 +403,65 @@ fn block_ref(value: &Value) -> BlockRef {
         },
         _ => return BlockRef::Other,
     };
-    if text == "latest" {
-        return BlockRef::Latest;
+    // Read as the server reads it: tags in any case, `0X`, a quantity padded
+    // to the length of a hash. A string this does not read is a hash or the
+    // method's to reject.
+    match text.parse::<BlockNumberOrTag>() {
+        Ok(BlockNumberOrTag::Latest) => BlockRef::Latest,
+        Ok(BlockNumberOrTag::Number(number)) => BlockRef::Number(number),
+        _ => BlockRef::Other,
     }
-    text.strip_prefix("0x")
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        .map_or(BlockRef::Other, BlockRef::Number)
+}
+
+/// Whether `value` is the `pending` tag, in any case.
+fn is_pending(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| matches!(text.parse(), Ok(BlockNumberOrTag::Pending)))
+}
+
+/// Rewrites the range of a `trace_filter` filter as canonical quantities.
+/// The server reads it with ruint (`0o5`, `5_`, a JSON number), which
+/// [`block_ref`] does not; a filter the server's type rejects is an error.
+fn canonical_trace_range(filter: &mut Map<String, Value>) -> Result<(), ErrorObjectOwned> {
+    use alloy_rpc_types_trace::filter::TraceFilter;
+    let parsed =
+        serde_json::from_value::<TraceFilter>(Value::Object(filter.clone())).map_err(|error| {
+            ErrorObject::owned(
+                INVALID_PARAMS_CODE,
+                format!("invalid trace filter: {error}"),
+                None::<()>,
+            )
+        })?;
+    for (field, number) in [
+        ("fromBlock", parsed.from_block),
+        ("toBlock", parsed.to_block),
+    ] {
+        match number {
+            Some(number) => filter.insert(field.into(), quantity(number)),
+            // An explicit null is an omitted end.
+            None => filter.remove(field),
+        };
+    }
+    // reth 2.11 ignores `blockHash` here and traces its range, by default
+    // its own `latest`. The hash is dropped so that it cannot keep the
+    // range from being ended at the committed head.
+    filter.remove("blockHash");
+    Ok(())
+}
+
+/// Whether a log filter names one block by its hash. The key alone does
+/// not say so: the server reads `"blockHash": null` as no hash.
+fn names_a_block_hash(filter: &Map<String, Value>) -> bool {
+    filter.get("blockHash").is_some_and(|hash| !hash.is_null())
+}
+
+fn unreadable_params_error(method: &str) -> ErrorObjectOwned {
+    ErrorObject::owned(
+        INVALID_PARAMS_CODE,
+        format!("{method}: invalid parameters"),
+        None::<()>,
+    )
 }
 
 /// Replaces the block in `slot` (a string or an EIP-1898 object) by `number`.
@@ -441,9 +501,9 @@ impl Tags {
             Value::Object(object) => object.get("blockNumber")?.as_str()?,
             _ => return None,
         };
-        match text {
-            "safe" => self.safe,
-            "finalized" => self.finalized,
+        match text.parse() {
+            Ok(BlockNumberOrTag::Safe) => self.safe,
+            Ok(BlockNumberOrTag::Finalized) => self.finalized,
             _ => None,
         }
     }
@@ -452,7 +512,8 @@ impl Tags {
 /// Whether raw parameters name the `safe` or `finalized` tag.
 fn names_a_held_tag(params: Option<&RawValue>) -> bool {
     params.is_some_and(|params| {
-        let text = params.get();
+        // Tags are read in any case.
+        let text = params.get().to_ascii_lowercase();
         text.contains("\"safe\"") || text.contains("\"finalized\"")
     })
 }
@@ -576,8 +637,10 @@ fn resolve_at(method: &str, params: Option<&RawValue>, tags: &Tags) -> Resolutio
     let mut value = match params {
         Some(params) => match serde_json::from_str::<Value>(params.get()) {
             Ok(value) => value,
-            // Malformed parameters are the method's to reject.
-            Err(_) => return Resolution::Pass,
+            // The server reads only the parameters the method declares, so
+            // it may accept what does not parse as a whole (a trailing
+            // `1e999`). What this layer cannot read it does not forward.
+            Err(_) => return Resolution::Answer(Err(unreadable_params_error(method))),
         },
         None => Value::Array(Vec::new()),
     };
@@ -587,11 +650,22 @@ fn resolve_at(method: &str, params: Option<&RawValue>, tags: &Tags) -> Resolutio
     };
     if logs {
         return match items.first_mut() {
-            Some(Value::Object(filter)) => match clamp_range_at(filter, tags) {
-                Range::Unchanged => Resolution::Pass,
-                Range::Clamped => Resolution::Rewrite(value),
-                Range::Empty => Resolution::Answer(Ok(json!([]))),
-            },
+            Some(Value::Object(filter)) => {
+                let mut canonical = false;
+                if method == "trace_filter" {
+                    let before = filter.clone();
+                    if let Err(error) = canonical_trace_range(filter) {
+                        return Resolution::Answer(Err(error));
+                    }
+                    canonical = *filter != before;
+                }
+                match clamp_range_at(filter, tags) {
+                    Range::Unchanged if canonical => Resolution::Rewrite(value),
+                    Range::Unchanged => Resolution::Pass,
+                    Range::Clamped => Resolution::Rewrite(value),
+                    Range::Empty => Resolution::Answer(Ok(json!([]))),
+                }
+            }
             _ => Resolution::Pass,
         };
     }
@@ -672,17 +746,19 @@ fn clamp_range(filter: &mut Map<String, Value>, head: u64) -> Range {
 /// says.
 fn clamp_range_at(filter: &mut Map<String, Value>, tags: &Tags) -> Range {
     let head = tags.latest;
-    if filter.contains_key("blockHash") {
+    if names_a_block_hash(filter) {
         return Range::Unchanged;
     }
+    // The server reads a null hash as no hash: an open range, clamped like
+    // any other.
+    let mut changed = filter.remove("blockHash").is_some();
     let tag = |filter: &Map<String, Value>, field: &str| {
         filter.get(field).map_or(BlockRef::Latest, block_ref)
     };
     // A range from `pending` keeps reth's pending-block meaning.
-    if filter.get("fromBlock").and_then(Value::as_str) == Some("pending") {
+    if filter.get("fromBlock").is_some_and(is_pending) {
         return Range::Unchanged;
     }
-    let mut changed = false;
     for field in ["fromBlock", "toBlock"] {
         if let Some(n) = filter.get(field).and_then(|slot| tags.capped(slot)) {
             filter.insert(field.into(), quantity(n));
@@ -825,14 +901,14 @@ impl Filters {
         installed
     }
 
-    fn install(&self, kind: FilterKind, head: u64) -> String {
+    /// Installs a filter whose first poll reads from `next`.
+    fn install(&self, kind: FilterKind, next: u64) -> String {
         let id = format!("{:#034x}", rand::random::<u128>());
         self.lock().insert(
             id.clone(),
             Installed {
                 kind,
-                // As reth: the first poll starts at the head at install.
-                next: head,
+                next,
                 polled: Instant::now(),
             },
         );
@@ -949,6 +1025,30 @@ fn refused_while_unknown(method: &str, params: Option<&RawValue>) -> bool {
     }
 }
 
+/// Whether `params` are named: a non-empty JSON object.
+fn named_params(params: Option<&RawValue>) -> bool {
+    params
+        .and_then(|params| serde_json::from_str::<Map<String, Value>>(params.get()).ok())
+        .is_some_and(|named| !named.is_empty())
+}
+
+/// Whether `params` do not parse as a whole. The request envelope checks
+/// their syntax only, and the server reads the declared parameters one by
+/// one, so a value after them that no JSON value holds (`1e999`, a lone
+/// surrogate) would hide the request from this layer and not from the
+/// server.
+fn unreadable_params(params: Option<&RawValue>) -> bool {
+    params.is_some_and(|params| serde_json::from_str::<Value>(params.get()).is_err())
+}
+
+fn named_params_error(method: &str) -> ErrorObjectOwned {
+    ErrorObject::owned(
+        INVALID_PARAMS_CODE,
+        format!("{method}: named parameters are not supported; send them by position"),
+        None::<()>,
+    )
+}
+
 /// What [`CommittedLatest::call`] does with a request.
 enum Action {
     /// Refused: the committed head is not known yet.
@@ -979,11 +1079,26 @@ impl<S> CommittedLatest<S> {
         let head = match latest {
             Latest::Number(head) => head,
             Latest::PassThrough => return Action::Forward(None),
+            Latest::Unknown if unreadable_params(params) => {
+                return Action::Answer(Err(unreadable_params_error(&request.method)));
+            }
+            Latest::Unknown if named_params(params) => {
+                return Action::Answer(Err(named_params_error(&request.method)));
+            }
             Latest::Unknown if refused_while_unknown(&request.method, params) => {
                 return Action::Unavailable;
             }
             Latest::Unknown => return Action::Forward(None),
         };
+        if unreadable_params(params) {
+            return Action::Answer(Err(unreadable_params_error(&request.method)));
+        }
+        // Named parameters are read by none of the resolvers below: a
+        // forwarded request would see the execution layer's `latest`, and a
+        // filter would be installed there instead of here.
+        if named_params(params) {
+            return Action::Answer(Err(named_params_error(&request.method)));
+        }
         if let Some(op) = filter_op(&request.method, params) {
             return match op {
                 Ok(op) => Action::Filter(op, head),
@@ -1039,14 +1154,31 @@ where
     async fn filter(&self, request: Request<'_>, op: FilterOp, head: u64) -> MethodResponse {
         let id = request.id.clone();
         match op {
-            FilterOp::New(filter) => response(
-                id,
-                Ok(Value::String(
-                    self.filters.install(FilterKind::Logs(filter), head),
-                )),
-            ),
+            FilterOp::New(filter) => {
+                // As reth, the first poll starts at the head at install. A
+                // CP1 node at its pivot has no body for it: there the first
+                // poll starts at the first block with one, or it would be
+                // refused and the blocks committed meanwhile skipped. A
+                // filter with a range of its own is read at that range.
+                // `fromBlock: "latest"` is the default spelled out.
+                let ranged = names_a_block_hash(&filter)
+                    || filter
+                        .get("fromBlock")
+                        .is_some_and(|from| block_ref(from) != BlockRef::Latest);
+                let next = match self.tip.first_body() {
+                    Some(first) if !ranged => head.max(first),
+                    _ => head,
+                };
+                response(
+                    id,
+                    Ok(Value::String(
+                        self.filters.install(FilterKind::Logs(filter), next),
+                    )),
+                )
+            }
             FilterOp::NewBlocks => response(
                 id,
+                // As reth: the first poll starts at the head at install.
                 Ok(Value::String(
                     self.filters.install(FilterKind::Blocks, head),
                 )),
@@ -1109,7 +1241,7 @@ where
                     }
                     FilterKind::Logs(mut criteria) => {
                         // As reth: an explicit range bound overrides the poll's.
-                        if !criteria.contains_key("blockHash") {
+                        if !names_a_block_hash(&criteria) {
                             criteria
                                 .entry("fromBlock")
                                 .or_insert_with(|| quantity(from));

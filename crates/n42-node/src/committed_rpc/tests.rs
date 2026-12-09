@@ -218,8 +218,12 @@ impl D1 {
 }
 
 async fn post(url: &str, body: Value) -> Value {
+    post_text(url, &body.to_string()).await
+}
+
+/// Posts `body` as written: for requests `json!` cannot express.
+async fn post_text(url: &str, body: &str) -> Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let body = body.to_string();
     let addr = url.trim_start_matches("http://");
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let request = format!(
@@ -236,6 +240,64 @@ async fn post(url: &str, body: Value) -> Value {
 
 fn call(id: u64, method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+/// A request whose parameters are `params` as written.
+fn call_text(method: &str, params: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#)
+}
+
+/// Review N1: requests whose parameters the server reads (it stops after
+/// the last one the method declares) and `serde_json::Value` does not: a
+/// number out of range or a lone surrogate after them. All name a block
+/// below the first body of a snapshot at 10, or `latest`.
+fn unreadable_requests() -> Vec<(&'static str, String)> {
+    let who = "0x0000000000000000000000000000000000000001";
+    vec![
+        ("eth_getLogs", r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned()),
+        (
+            "eth_getLogs",
+            r#"[{"fromBlock":"0x5"}, "\ud800"]"#.to_owned(),
+        ),
+        (
+            "eth_newFilter",
+            r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned(),
+        ),
+        ("trace_filter", r#"[{"fromBlock":"0x5"}, 1e999]"#.to_owned()),
+        (
+            "eth_getBlockByNumber",
+            r#"["0x5", false, 1e999]"#.to_owned(),
+        ),
+        ("eth_getBalance", format!(r#"["{who}", "0x5", 1e999]"#)),
+        (
+            "eth_getBlockByHash",
+            format!(r#"["{:?}", false, 1e999]"#, h(10)),
+        ),
+        (
+            "eth_getBlockByNumber",
+            r#"["latest", false, 1e999]"#.to_owned(),
+        ),
+    ]
+}
+
+/// Every [`unreadable_requests`] row, alone and as a batch entry, is
+/// answered "invalid params" and never reaches the backend.
+async fn assert_unreadable_requests_are_refused(url: &str) {
+    for (method, params) in unreadable_requests() {
+        let request = call_text(method, &params);
+        let answer = post_text(url, &request).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(INVALID_PARAMS_CODE),
+            "{method} {params}: {answer}"
+        );
+        let answer = post_text(url, &format!("[{request}]")).await;
+        assert_eq!(
+            answer[0]["error"]["code"],
+            json!(INVALID_PARAMS_CODE),
+            "batch {method} {params}: {answer}"
+        );
+    }
 }
 
 async fn result(url: &str, method: &str, params: Value) -> Value {
@@ -974,6 +1036,149 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
     ] {
         below(&post(&url, call(1, method, params)).await, what);
     }
+    // Ranges that start below the first body are refused, never answered in
+    // part. With a committed head the log filter is kept by the committed
+    // layer, so the refusal comes when the filter is read; `trace_filter`
+    // is refused at once.
+    let filter = result(&url, "eth_newFilter", json!([{"fromBlock": "0x5"}])).await;
+    for (what, method, params) in [
+        ("filter logs", "eth_getFilterLogs", json!([filter])),
+        ("filter changes", "eth_getFilterChanges", json!([filter])),
+        ("trace filter", "trace_filter", json!([{"fromBlock": "0x5"}])),
+        (
+            "trace filter range",
+            "trace_filter",
+            json!([{"fromBlock": "0x5", "toBlock": "0xa"}]),
+        ),
+    ] {
+        let answer = post(&url, call(1, method, params)).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BELOW_SNAPSHOT_CODE),
+            "{what}: {answer}"
+        );
+        assert_eq!(answer["error"]["data"]["requested"], json!("0x5"), "{what}");
+    }
+
+    // The spellings the server reads as a block below the first body are
+    // refused like the canonical one (review M1).
+    let padded = format!("0x{:064x}", 5);
+    for from in ["0X5", padded.as_str()] {
+        let filter = result(&url, "eth_newFilter", json!([{"fromBlock": from}])).await;
+        for (method, params) in [
+            ("eth_getFilterLogs", json!([filter])),
+            ("eth_getLogs", json!([{"fromBlock": from}])),
+        ] {
+            let answer = post(&url, call(1, method, params)).await;
+            assert_eq!(
+                answer["error"]["code"],
+                json!(BELOW_SNAPSHOT_CODE),
+                "{method} {from}: {answer}"
+            );
+            assert_eq!(answer["error"]["data"]["requested"], json!("0x5"), "{from}");
+        }
+    }
+    for from in ["Earliest", "EARLIEST"] {
+        let filter = result(&url, "eth_newFilter", json!([{"fromBlock": from}])).await;
+        for (method, params) in [
+            ("eth_getFilterLogs", json!([filter])),
+            ("eth_getLogs", json!([{"fromBlock": from}])),
+        ] {
+            let answer = post(&url, call(1, method, params)).await;
+            assert_eq!(
+                answer["error"]["code"],
+                json!(BELOW_SNAPSHOT_CODE),
+                "{method} {from}: {answer}"
+            );
+        }
+    }
+    for from in ["0X5", "0x_5", "0o5", "0b101", "5_"] {
+        let answer = post(&url, call(1, "trace_filter", json!([{"fromBlock": from}]))).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(BELOW_SNAPSHOT_CODE),
+            "trace_filter {from}: {answer}"
+        );
+    }
+    // Named parameters are refused, never forwarded unchecked (review M2).
+    for (method, params) in [
+        ("eth_newFilter", json!({"filter": {"fromBlock": "0x5"}})),
+        ("eth_getLogs", json!({"filter": {"fromBlock": "0x5"}})),
+        ("trace_filter", json!({"filter": {"fromBlock": "0x5"}})),
+        (
+            "eth_getBalance",
+            json!({"address": who, "block_number": "0x5"}),
+        ),
+    ] {
+        let answer = post(&url, call(1, method, params)).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(INVALID_PARAMS_CODE),
+            "{method}: {answer}"
+        );
+    }
+    // A filter installed at N = P starts at the first block with a body:
+    // its first poll is empty, not refused (review M3). `fromBlock: latest`
+    // is the same filter (review N6).
+    let early = result(&url, "eth_newFilter", json!([{}])).await;
+    let early_latest = result(&url, "eth_newFilter", json!([{"fromBlock": "latest"}])).await;
+    let early_cased = result(&url, "eth_newFilter", json!([{"fromBlock": "Latest"}])).await;
+    for filter in [&early, &early_latest, &early_cased] {
+        assert_eq!(
+            result(&url, "eth_getFilterChanges", json!([filter])).await,
+            json!([])
+        );
+    }
+    // Parameters that do not parse as a whole (review N1).
+    assert_unreadable_requests_are_refused(&url).await;
+    // A null hash is an open range, and `trace_filter` ignores its hash:
+    // both read the pivot and are refused like `[{}]` (review R1).
+    for (method, params) in [
+        ("eth_getLogs", json!([{"blockHash": null}])),
+        (
+            "eth_getLogs",
+            json!([{"blockHash": null, "fromBlock": "latest"}]),
+        ),
+        ("trace_filter", json!([{"blockHash": null}])),
+        ("trace_filter", json!([{"blockHash": h(P + 1)}])),
+        (
+            "trace_filter",
+            json!([{"blockHash": h(P + 1), "toBlock": "0xb"}]),
+        ),
+    ] {
+        below(
+            &post(&url, call(1, method, params.clone())).await,
+            &format!("{method} {params}"),
+        );
+    }
+    let null_hash = result(&url, "eth_newFilter", json!([{"blockHash": null}])).await;
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([null_hash])).await,
+        json!([])
+    );
+    below(
+        &post(&url, call(1, "eth_getFilterLogs", json!([null_hash]))).await,
+        "filter logs of a null-hash filter",
+    );
+    // Tags in any case are the committed head, here the pivot, whose body
+    // is a placeholder (review N2).
+    for (method, params) in [
+        ("eth_getBlockByNumber", json!(["Latest", false])),
+        ("eth_getBlockByNumber", json!(["LATEST", true])),
+        ("eth_getBlockReceipts", json!(["Latest"])),
+        ("eth_getBlockReceipts", json!([{"blockNumber": "LATEST"}])),
+        (
+            "eth_getLogs",
+            json!([{"fromBlock": "Latest", "toBlock": "Latest"}]),
+        ),
+        ("eth_getLogs", json!([{"toBlock": "LATEST"}])),
+    ] {
+        below(
+            &post(&url, call(1, method, params.clone())).await,
+            &format!("{method} {params}"),
+        );
+    }
+
     let ancestor = post(
         &url,
         call(1, "eth_getBlockByHash", json!([h(P - 1), false])),
@@ -1019,6 +1224,427 @@ async fn a_cp1_start_answers_latest_at_the_pivot_without_its_body() {
         &post(&url, call(1, "eth_getBlockByNumber", json!(["0xa", false]))).await,
         "P stays below the first body",
     );
+    // The filter installed at N = P receives P + 1, and P + 2 after it.
+    for filter in [&early, &early_latest, &early_cased] {
+        assert_eq!(
+            result(&url, "eth_getFilterChanges", json!([filter])).await,
+            json!([{"blockNumber": "0xb", "blockHash": h(P + 1)}])
+        );
+    }
+    d1.el_head(P + 2);
+    d1.commit(P + 2);
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([early])).await,
+        json!([{"blockNumber": "0xc", "blockHash": h(P + 2)}])
+    );
+}
+
+/// Review N2: the layer reads tags and numbers as the server does. On a
+/// validator past its start (N = 10, reth's head B = 11) no spelling of
+/// `latest`, `safe` or a number above N reaches reth as its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tags_and_numbers_are_read_in_every_spelling_the_server_accepts() {
+    let who = "0x0000000000000000000000000000000000000001";
+    for tag in ["Latest", "LATEST", "lAtEsT"] {
+        assert_eq!(
+            decide("eth_getBlockByNumber", json!([tag, false])),
+            Resolution::Rewrite(json!(["0xa", false])),
+            "{tag}"
+        );
+        assert_eq!(
+            decide("eth_getBalance", json!([who, tag])),
+            Resolution::Rewrite(json!([who, "0xa"])),
+            "{tag}"
+        );
+        assert_eq!(
+            decide("eth_getBalance", json!([who, {"blockNumber": tag}])),
+            Resolution::Rewrite(json!([who, {"blockNumber": "0xa"}])),
+            "{tag}"
+        );
+        assert_eq!(
+            decide("eth_getBlockReceipts", json!([{"blockNumber": tag}])),
+            Resolution::Rewrite(json!([{"blockNumber": "0xa"}])),
+            "{tag}"
+        );
+        assert_eq!(
+            decide("eth_getLogs", json!([{"fromBlock": tag, "toBlock": tag}])),
+            Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}])),
+            "{tag}"
+        );
+    }
+    // A number above N in a spelling the old parser did not read.
+    let padded = format!("0x{:064x}", 11);
+    for number in ["0XB", "0x0B", padded.as_str()] {
+        assert_eq!(
+            decide("eth_getBlockByNumber", json!([number, false])),
+            Resolution::Answer(Ok(Value::Null)),
+            "{number}"
+        );
+        assert!(
+            matches!(
+                decide("eth_getBalance", json!([who, number])),
+                Resolution::Answer(Err(_))
+            ),
+            "{number}"
+        );
+        assert_eq!(
+            decide(
+                "eth_getLogs",
+                json!([{"fromBlock": "0x9", "toBlock": number}])
+            ),
+            Resolution::Rewrite(json!([{"fromBlock": "0x9", "toBlock": "0xa"}])),
+            "{number}"
+        );
+        assert_eq!(
+            decide("eth_getLogs", json!([{"fromBlock": number}])),
+            Resolution::Answer(Ok(json!([]))),
+            "{number}"
+        );
+    }
+    // `safe` and `finalized` in any case are capped.
+    let tags = Tags {
+        latest: 10,
+        safe: Some(9),
+        finalized: Some(9),
+    };
+    let at = |method: &str, params: Value| {
+        let raw = serde_json::value::to_raw_value(&params).unwrap();
+        assert!(names_a_held_tag(Some(&raw)), "{params}");
+        resolve_at(method, Some(&raw), &tags)
+    };
+    for tag in ["Safe", "SAFE", "Finalized", "FINALIZED"] {
+        assert_eq!(
+            at("eth_getBlockByNumber", json!([tag, false])),
+            Resolution::Rewrite(json!(["0x9", false])),
+            "{tag}"
+        );
+        assert_eq!(
+            at("eth_getBalance", json!([who, {"blockNumber": tag}])),
+            Resolution::Rewrite(json!([who, {"blockNumber": "0x9"}])),
+            "{tag}"
+        );
+        assert_eq!(
+            at("eth_getLogs", json!([{"fromBlock": tag, "toBlock": tag}])),
+            Resolution::Rewrite(json!([{"fromBlock": "0x9", "toBlock": "0x9"}])),
+            "{tag}"
+        );
+    }
+    // `pending` in any case keeps reth's meaning.
+    for tag in ["pending", "Pending", "PENDING"] {
+        assert_eq!(
+            decide("eth_getLogs", json!([{"fromBlock": tag}])),
+            Resolution::Pass,
+            "{tag}"
+        );
+    }
+    // trace_filter reads its range with ruint: each spelling is a number.
+    for to in [
+        json!("0XB"),
+        json!("0o13"),
+        json!("0b1011"),
+        json!("11_"),
+        json!(11),
+    ] {
+        assert_eq!(
+            decide("trace_filter", json!([{"fromBlock": "0x9", "toBlock": to}])),
+            Resolution::Rewrite(json!([{"fromBlock": "0x9", "toBlock": "0xa"}])),
+            "{to}"
+        );
+        assert_eq!(
+            decide("trace_filter", json!([{"fromBlock": to}])),
+            Resolution::Answer(Ok(json!([]))),
+            "{to}"
+        );
+    }
+    assert!(matches!(
+        decide("trace_filter", json!([{"fromBlock": "latest"}])),
+        Resolution::Answer(Err(_))
+    ));
+
+    // Through the stack: the mock answers at the block it is asked for and
+    // panics on a tag it does not know, so a forwarded `Latest` would show.
+    let d1 = D1::new();
+    let (url, _server) = d1.server().await;
+    for tag in ["Latest", "LATEST"] {
+        assert_eq!(
+            result(&url, "eth_getBlockByNumber", json!([tag, false])).await["number"],
+            json!("0xa"),
+            "{tag}"
+        );
+        assert_eq!(
+            result(&url, "eth_getBalance", json!([who, tag])).await,
+            json!("0xa"),
+            "{tag}"
+        );
+        assert_eq!(
+            result(
+                &url,
+                "eth_getLogs",
+                json!([{"fromBlock": tag, "toBlock": tag}])
+            )
+            .await,
+            json!([{"blockNumber": "0xa", "blockHash": h(10)}]),
+            "{tag}"
+        );
+    }
+    assert_eq!(
+        result(&url, "eth_getBlockByNumber", json!(["0XB", false])).await,
+        Value::Null
+    );
+    assert_eq!(
+        result(
+            &url,
+            "eth_getLogs",
+            json!([{"fromBlock": "0XA", "toBlock": "0XB"}])
+        )
+        .await,
+        json!([{"blockNumber": "0xa", "blockHash": h(10)}])
+    );
+}
+
+/// Review R1 (third review): the key `blockHash` alone does not make a
+/// filter name one block. A null hash is no hash, and `trace_filter`
+/// ignores the hash whatever it is: both are ended at the committed head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_null_or_ignored_block_hash_does_not_hide_a_range() {
+    assert_eq!(
+        decide("eth_getLogs", json!([{"blockHash": null}])),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "eth_getLogs",
+            json!([{"blockHash": null, "fromBlock": "latest"}])
+        ),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "eth_getLogs",
+            json!([{"blockHash": null, "toBlock": "0xb"}])
+        ),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    // A real hash still names one block and is left alone.
+    assert_eq!(
+        decide("eth_getLogs", json!([{"blockHash": h(11)}])),
+        Resolution::Pass
+    );
+    assert_eq!(
+        decide("trace_filter", json!([{"blockHash": null}])),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide("trace_filter", json!([{"blockHash": h(11)}])),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "trace_filter",
+            json!([{"blockHash": h(3), "toBlock": "0xb"}])
+        ),
+        Resolution::Rewrite(json!([{"fromBlock": "0xa", "toBlock": "0xa"}]))
+    );
+    assert_eq!(
+        decide(
+            "trace_filter",
+            json!([{"blockHash": h(3), "fromBlock": "0xb"}])
+        ),
+        Resolution::Answer(Ok(json!([])))
+    );
+    // The resolver's own answer to parameters that do not parse (it is
+    // also what refuses them while `latest` is unknown).
+    let raw = RawValue::from_string(r#"[{"blockHash":null}, 1e999]"#.to_owned()).unwrap();
+    assert!(matches!(
+        resolve("eth_getLogs", Some(&raw), 10),
+        Resolution::Answer(Err(_))
+    ));
+
+    // A validator: N = 10, reth's head B = 11. Block 11 is never read.
+    let d1 = D1::new();
+    let (url, _server) = d1.server().await;
+    let at_n = json!([{"blockNumber": "0xa", "blockHash": h(10)}]);
+    for filter in [
+        json!({"blockHash": null}),
+        json!({"blockHash": null, "fromBlock": "latest"}),
+        json!({"blockHash": null, "toBlock": "0xb"}),
+    ] {
+        assert_eq!(
+            result(&url, "eth_getLogs", json!([filter])).await,
+            at_n,
+            "{filter}"
+        );
+    }
+    // A filter installed with a null hash is kept by this layer and polled
+    // from the committed head, once.
+    let filter = result(&url, "eth_newFilter", json!([{"blockHash": null}])).await;
+    assert_eq!(
+        result(&url, "eth_getFilterLogs", json!([filter])).await,
+        at_n
+    );
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        at_n
+    );
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        json!([])
+    );
+    d1.commit(11);
+    assert_eq!(
+        result(&url, "eth_getFilterChanges", json!([filter])).await,
+        json!([{"blockNumber": "0xb", "blockHash": h(11)}])
+    );
+}
+
+/// Reviews N1 and N3: the layer's own refusals, with no CP1 gate under it:
+/// on a genesis-synced validator and in the start-up window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_and_unreadable_parameters_are_refused_by_this_layer_alone() {
+    let who = "0x0000000000000000000000000000000000000001";
+    for (what, d1) in [
+        ("committed head", D1::new()),
+        ("start-up window", undecided()),
+    ] {
+        let (url, _server) = d1.server().await;
+        for (method, params) in [
+            ("eth_blockNumber", json!({"x": 1})),
+            (
+                "eth_getBalance",
+                json!({"address": who, "block_number": "latest"}),
+            ),
+            (
+                "eth_getBlockByNumber",
+                json!({"number": "latest", "full": false}),
+            ),
+            ("eth_call", json!({"request": {}, "block_number": "latest"})),
+            ("eth_getLogs", json!({"filter": {}})),
+            ("eth_newFilter", json!({"filter": {}})),
+            ("eth_newBlockFilter", json!({"x": 1})),
+            ("eth_getFilterChanges", json!({"id": "0x1"})),
+            (
+                "eth_simulateV1",
+                json!({"payload": {}, "block_number": "latest"}),
+            ),
+            (
+                "trace_call",
+                json!({"call": {}, "trace_types": [], "block_id": "latest"}),
+            ),
+        ] {
+            let answer = post(&url, call(1, method, params)).await;
+            assert_eq!(
+                answer["error"]["code"],
+                json!(INVALID_PARAMS_CODE),
+                "{what} {method}: {answer}"
+            );
+            let message = answer["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("named") && !message.contains("snapshot"),
+                "{what} {method}: {message}"
+            );
+        }
+        // No gate under this layer: only the requests it reads are its
+        // to refuse (`eth_getBlockByHash` is not one of them).
+        for (method, params) in unreadable_requests() {
+            if method == "eth_getBlockByHash" {
+                continue;
+            }
+            let request = call_text(method, &params);
+            let answer = post_text(&url, &request).await;
+            assert_eq!(
+                answer["error"]["code"],
+                json!(INVALID_PARAMS_CODE),
+                "{what} {method} {params}: {answer}"
+            );
+            let answer = post_text(&url, &format!("[{request}]")).await;
+            assert_eq!(
+                answer[0]["error"]["code"],
+                json!(INVALID_PARAMS_CODE),
+                "{what} batch {method} {params}: {answer}"
+            );
+        }
+        // Positional requests and no parameters at all are untouched.
+        let answer = post(&url, call(1, "eth_chainId", json!({"x": 1}))).await;
+        assert_ne!(
+            answer["error"]["code"],
+            json!(INVALID_PARAMS_CODE),
+            "{what}"
+        );
+    }
+}
+
+/// A CP1 node without a committed head (an observer): filter requests reach
+/// the CP1 gate itself, which refuses a range below the first body when the
+/// filter is installed (review L4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cp1_observer_refuses_a_filter_below_the_snapshot_at_install() {
+    use crate::cp1_rpc::{BELOW_SNAPSHOT_CODE, Cp1SnapshotLayer, SnapshotBounds, SnapshotHashes};
+    use jsonrpsee::types::error::METHOD_NOT_FOUND_CODE;
+    const P: u64 = 10;
+    let chain = Arc::new(MockChain::default());
+    chain.best.store(P + 2, Ordering::SeqCst);
+    let tip = CommittedTip::default();
+    let bounds = SnapshotBounds::at(P, h(P + 1));
+    let hashes = SnapshotHashes::default();
+    assert!(hashes.fill((bounds.headers_from..=P).map(|number| (h(number), number))));
+    let server = Server::builder()
+        .set_rpc_middleware(
+            RpcServiceBuilder::new()
+                .layer(CommittedPinLayer::new(tip.clone()))
+                .layer(ConcurrentBatchLayer::default())
+                .layer(CommittedLatestLayer::new(tip))
+                .layer(Cp1SnapshotLayer::new(bounds).with_hashes(hashes)),
+        )
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let _server = server.start(mock_reth(chain));
+
+    let padded = format!("0x{:064x}", 5);
+    for filter in [
+        json!({"fromBlock": "0x5"}),
+        json!({"fromBlock": "0X5"}),
+        json!({"fromBlock": padded}),
+        json!({"toBlock": "0x5"}),
+        json!({"blockHash": h(P)}),
+    ] {
+        for method in ["eth_newFilter", "trace_filter"] {
+            if method == "trace_filter" && filter.get("fromBlock") == Some(&json!(padded)) {
+                continue;
+            }
+            let answer = post(&url, call(1, method, json!([filter]))).await;
+            assert_eq!(
+                answer["error"]["code"],
+                json!(BELOW_SNAPSHOT_CODE),
+                "{method} {filter}: {answer}"
+            );
+        }
+    }
+    // Parameters that do not parse as a whole (review N1).
+    assert_unreadable_requests_are_refused(&url).await;
+    // Named parameters: refused by the gate.
+    for method in ["eth_newFilter", "trace_filter", "eth_getLogs"] {
+        let answer = post(
+            &url,
+            call(1, method, json!({"filter": {"fromBlock": "0x5"}})),
+        )
+        .await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(INVALID_PARAMS_CODE),
+            "{method}: {answer}"
+        );
+    }
+    // A range the node holds is forwarded: the mock has neither method.
+    for method in ["eth_newFilter", "trace_filter"] {
+        let answer = post(&url, call(1, method, json!([{"fromBlock": "0xb"}]))).await;
+        assert_eq!(
+            answer["error"]["code"],
+            json!(METHOD_NOT_FOUND_CODE),
+            "{method}: {answer}"
+        );
+    }
 }
 
 #[test]
