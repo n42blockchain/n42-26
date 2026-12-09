@@ -5420,7 +5420,7 @@ fn main() {
                 let restart = orchestrator.restore_restart_view().map_err(|e| {
                     eyre::eyre!("refusing to start: AM48 1.5b restart view: {e}")
                 })?;
-                info!(target: "n42::cli", persisted_view = restart.persisted, restart_view = restart.view, source = ?restart.source, "AM48 1.5b restart view");
+                info!(target: "n42::cli", persisted_view = restart.persisted, restart_view = restart.view, source = ?restart.source, missing_data = ?restart.missing_data, "AM48 1.5b restart view");
                 let orchestrator = orchestrator;
 
                 task_executor.spawn_critical_task(

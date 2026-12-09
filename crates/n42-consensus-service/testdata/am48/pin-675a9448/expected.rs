@@ -7,6 +7,9 @@ struct Expected {
     watermarks: (u64, u64, u64),
     lock_view: Option<u64>,
     committed_view: u64,
+    /// The journalled entry record (kind, certificate view).
+    entry_record: Option<(&'static str, u64)>,
+    /// The view it enters.
     entry_view: Option<u64>,
     /// The pin's restart view (the snapshot view).
     pin_restart_view: u64,
@@ -23,13 +26,14 @@ const EXPECTED: [(&str, Expected); 4] = [
             watermarks: (12, 12, 2),
             lock_view: Some(12),
             committed_view: 12,
+            entry_record: Some(("QC", 11)),
             entry_view: Some(12),
             pin_restart_view: 13,
             am48_restart_view: 13,
         },
     ),
-    // SIGKILL: the entry journal lags (13); the snapshot view (21) is above
-    // the watermarks (20).
+    // SIGKILL: the snapshot view (21) is one above the watermarks and the
+    // entry (QC(19), entering 20).
     (
         "kill",
         Expected {
@@ -37,7 +41,8 @@ const EXPECTED: [(&str, Expected); 4] = [
             watermarks: (20, 20, 2),
             lock_view: Some(20),
             committed_view: 20,
-            entry_view: Some(13),
+            entry_record: Some(("QC", 19)),
+            entry_view: Some(20),
             pin_restart_view: 21,
             am48_restart_view: 21,
         },
@@ -51,7 +56,8 @@ const EXPECTED: [(&str, Expected); 4] = [
             watermarks: (29, 29, 2),
             lock_view: Some(29),
             committed_view: 28,
-            entry_view: Some(15),
+            entry_record: Some(("QC", 28)),
+            entry_view: Some(29),
             pin_restart_view: 29,
             am48_restart_view: 29,
         },
@@ -68,8 +74,8 @@ const EXPECTED: [(&str, Expected); 4] = [
             watermarks: (48, 48, 45),
             lock_view: Some(48),
             committed_view: 43,
-            // The pin's entry journal lags here as in kill and r2.
-            entry_view: Some(25),
+            entry_record: Some(("QC", 47)),
+            entry_view: Some(48),
             pin_restart_view: 44,
             am48_restart_view: 49,
         },

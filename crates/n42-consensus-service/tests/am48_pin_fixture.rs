@@ -23,7 +23,7 @@
 //! `restore_restart_view`), next to the abstract 1.5b formula and the pin's
 //! rule (the snapshot view).
 
-use n42_consensus::{ConsensusEngine, EpochManager, RestartView, ValidatorSet};
+use n42_consensus::{ConsensusEngine, EntryCertificate, EpochManager, RestartView, ValidatorSet};
 use n42_consensus_service::persistence::{
     FileVoteLog, JournalState, classify_journal, higher_lock, load_consensus_state,
     load_durable_lock, load_timeout_count, load_vote_log,
@@ -63,6 +63,9 @@ fn checked_copy(case: &str) -> tempfile::TempDir {
     tmp
 }
 
+/// The cell genesis' `epochLength` (all four cases).
+const CELL_EPOCH_LENGTH: u64 = 21;
+
 /// What one fixture restores through this tree's load paths.
 #[derive(Debug)]
 struct Restored {
@@ -72,6 +75,10 @@ struct Restored {
     tv: u64,
     lock_view: Option<u64>,
     committed_view: u64,
+    /// The journalled entry record: its certificate's kind and view.
+    entry_record: Option<(&'static str, u64)>,
+    /// The view the record enters (the engine's `durable_entry_enter`, what
+    /// 1.5b reads).
     entry_view: Option<u64>,
     /// The restart view through the node's restore sequence and 1.5b.
     restart: RestartView,
@@ -87,7 +94,7 @@ struct Restored {
 fn restore_engine(
     dir: &Path,
     identity: Option<n42_primitives::consensus::H2V4ChainIdentity>,
-) -> Result<RestartView, n42_consensus::N42ConsensusError> {
+) -> Result<(RestartView, u64), n42_consensus::N42ConsensusError> {
     let vote_log_path = dir.join("vote_log.bin");
     let snapshot = load_consensus_state(&dir.join("consensus_state.json"))
         .unwrap()
@@ -104,7 +111,18 @@ fn restore_engine(
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         0,
         BlsSecretKey::key_gen(&[0x5a; 32]).unwrap(),
-        EpochManager::new(ValidatorSet::new(&infos, f)),
+        {
+            // As `build_epoch_manager_for` builds it for the cell genesis
+            // (epoch_length 21, Profile 1: fixed membership): the epoch of
+            // the snapshot view.
+            let mut epochs = EpochManager::from_epoch(
+                ValidatorSet::new(&infos, f),
+                CELL_EPOCH_LENGTH,
+                snapshot.current_view.saturating_sub(1) / CELL_EPOCH_LENGTH,
+            );
+            epochs.set_fixed_membership(true);
+            epochs
+        },
         8_000,
         32_000,
         tx,
@@ -125,6 +143,7 @@ fn restore_engine(
         load_timeout_count(&vote_log_path),
     );
     let _ = restore_view_entry(&mut engine, &vote_log_path, journal);
+    let entry_enter = engine.durable_entry_enter();
     if let Some(identity) = identity {
         engine.enable_h2_v4_signing(identity);
     }
@@ -134,7 +153,7 @@ fn restore_engine(
         engine.locked_qc().view <= restart.view,
         "no lock above the view"
     );
-    Ok(restart)
+    Ok((restart, entry_enter))
 }
 
 fn restore(case: &str) -> Restored {
@@ -151,6 +170,8 @@ fn restore(case: &str) -> Restored {
     assert_eq!(record, load_vote_log(&vote_log).unwrap());
     let lock = load_durable_lock(&vote_log).expect("durable lock loads");
     let entry = load_view_entry(&vote_log);
+    let (restart, entry_enter) =
+        restore_engine(dir, h2_v4_identity(case)).expect("1.5b restart view");
     assert!(
         entry.read_error.is_none(),
         "{case}: entry journal {:?}",
@@ -163,8 +184,13 @@ fn restore(case: &str) -> Restored {
         tv: record.last_timeout_view,
         lock_view: lock.as_ref().map(|qc| qc.view),
         committed_view: snapshot.last_committed_qc.view,
-        entry_view: entry.best.as_ref().map(|(_, view, _)| *view),
-        restart: restore_engine(dir, h2_v4_identity(case)).expect("1.5b restart view"),
+        entry_record: entry.certificate().map(|cert| match cert {
+            EntryCertificate::Qc(qc) => ("QC", qc.view),
+            EntryCertificate::Tc(tc) => ("TC", tc.view),
+            EntryCertificate::Jc(jc) => ("JC", jc.enter()),
+        }),
+        entry_view: (entry_enter > 0).then_some(entry_enter),
+        restart,
     }
 }
 
@@ -203,6 +229,10 @@ fn pin_fixtures_load_through_this_tree() {
         assert_eq!(
             r.committed_view, want.committed_view,
             "{case}: committed QC view"
+        );
+        assert_eq!(
+            r.entry_record, want.entry_record,
+            "{case}: journalled entry record"
         );
         assert_eq!(
             r.entry_view, want.entry_view,
@@ -254,24 +284,27 @@ fn ahead_fixture_pin_and_1_5b_differ_and_1_5b_is_correct() {
         n42_consensus::RestartViewSource::Certificate
     );
     // The pin's restart view is wrong by the FINAL text: below the lock
-    // (1.5b's invariant is lock.view <= restart view) and below lvv and
-    // lcvv. (The pin's entry journal lags at 25, below the snapshot.)
+    // (1.5b's invariant is lock.view <= restart view) and below lvv, lcvv
+    // and the journalled entry (QC(47), entering 48).
     let lock = r.lock_view.unwrap();
     assert!(pin_restart_view(&r) < lock);
     assert!(pin_restart_view(&r) < r.lvv.max(r.lcvv).max(r.tv));
+    assert_eq!(r.entry_record, Some(("QC", 47)));
+    assert!(pin_restart_view(&r) < r.entry_view.unwrap());
     // 1.5b: at or above every term, the lock below the view.
     assert!(r.restart.view > lock);
     assert!(r.restart.view >= r.lvv.max(r.lcvv).max(r.tv).max(r.entry_view.unwrap()));
 }
 
 /// The corruption tripwire on pin data: QC(48) above the persisted view does
-/// not verify under another signing domain (native, or H2-v4 of another
-/// genesis), so the start is refused rather than entering 49 on an
-/// unverified record.
+/// not verify under H2-v4 of another genesis, a complete check (H2-v4's
+/// commit domain is the zero hash), so the start is refused. Under the native
+/// domain the failure cannot be told from a commit QC over validator changes
+/// (missing data): the term does not count and the node starts at the
+/// journals' view, 48.
 #[test]
-fn ahead_fixture_refuses_when_the_lock_does_not_reverify() {
+fn ahead_fixture_refuses_under_another_genesis_and_falls_back_on_native() {
     let tmp = checked_copy("ahead");
-    assert!(restore_engine(tmp.path(), None).is_err(), "native domain");
     let other = n42_primitives::consensus::H2V4ChainIdentity {
         chain_id: 4386,
         genesis_hash: Default::default(),
@@ -280,4 +313,8 @@ fn ahead_fixture_refuses_when_the_lock_does_not_reverify() {
         restore_engine(tmp.path(), Some(other)).is_err(),
         "another genesis"
     );
+    let tmp = checked_copy("ahead");
+    let (native, _) = restore_engine(tmp.path(), None).expect("native starts");
+    assert_eq!(native.view, 48);
+    assert_eq!(native.missing_data, Some(48));
 }

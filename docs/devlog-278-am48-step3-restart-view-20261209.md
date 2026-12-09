@@ -92,15 +92,17 @@ voting and journalling, and only refuses its own production in the unpersisted v
 `cell.sh` case `ahead`: at the victim's snapshot view 44 a directory is created at
 `consensus_state.json.tmp` (the pin's `File::create` fails), the victim votes on to lvv 48 (9 failed
 writes logged), SIGKILL, directory removed. The pin wrote every file: snapshot 44, lvv/lcvv 48,
-tv 45, `locked_qc.bin` QC(48), committed QC 43, entry journal 25 (it lags, as in `kill` and `r2`).
+tv 45, `locked_qc.bin` QC(48), committed QC 43, entry record QC(47) (enters 48). (Corrected in
+section 7: an earlier version read the record's sequence number, 25, as its view.)
 Five consensus files plus SHA256SUMS (sha256 of SHA256SUMS 346f4dfb…6d9); the cell's key scan
 (hex and raw test-key secrets) found nothing in the 13 staged files.
 
 The pin restarts at 44: below its own lock and watermarks. 1.5b restarts at 49 (`Certificate`):
 QC(48) re-verifies under the H2-v4 identity of the cell genesis (chain 4386, genesis hash
-0xf252a755…2a9af1); under the native domain or another genesis the start is refused.
+0xf252a755…2a9af1); under another genesis the start is refused (section 7: under the native
+domain it now starts at the journals' 48).
 `ahead_fixture_pin_and_1_5b_differ_and_1_5b_is_correct` and
-`ahead_fixture_refuses_when_the_lock_does_not_reverify`. A mutant that returns the persisted view
+`ahead_fixture_refuses_under_another_genesis_and_falls_back_on_native`. A mutant that returns the persisted view
 (the pin's rule) fails three of the four fixture tests.
 
 ### Mini-cell (not the replay gate)
@@ -134,8 +136,8 @@ rule (persisted view) fails the fixture tests.
 - The startup refusal "R2 watermark v and lock missing or lock.view < v" (next-pin-issues,
   main-only): not in the FINAL text; recorded, not implemented.
 - A native commit-domain lock over a validator change (non-zero changes hash) above V cannot be
-  re-verified from restored state (the changes hash is not persisted with it): such a start is
-  refused. Native locks are prepare-domain QCs in practice.
+  re-verified from restored state (the changes hash is not persisted with it). Superseded by
+  section 7: it is missing data and the node starts.
 - The C term is reached only on the engine: the snapshot LOAD guard refuses C > L and L > V in the
   JSON; the durable lock (`locked_qc.bin`) above V is the case nodes meet (fixture 4).
 
@@ -143,3 +145,70 @@ rule (persisted view) fails the fixture tests.
 
 - Open issue 4 in docs/01 (native R2 with the block journal off): config rule, n42-52's call.
 - The replay gate is separate (not this cell).
+
+## 7. Review of #170 at e94cf39b (n42-52 rulings on HIGH-1, MEDIUM-1, MEDIUM-2, LOW)
+
+Review notes: `/data/n42-build/audit-notes/n42-26-pr170-review-e94cf39b.md`.
+
+### HIGH-1 and MEDIUM-2: missing data does not refuse the start
+
+- The problem: a native chain with epochs (membership not fixed) restored in the last view of an
+  epoch with `locked_qc.bin` in the next, unstaged epoch had no governing set at restart
+  (`known_validator_set_for_view` = None), and the start was refused. An honest node reaches this
+  with a crash between the lock write and the snapshot, or failed snapshot writes (fixture 4).
+  The same happened for a native CommitQC lock over validator changes (non-zero changes hash, not
+  restored).
+- The fix, option (b) as ruled: such an L or C is missing data. It does not count; the restart view
+  is the journals' max(V, lvv, lcvv, tv, entry); WARN with the reason; `RestartView::missing_data`
+  carries the skipped view (logged by the node).
+  - Set unknown at restart → missing data, on every profile.
+  - Native profile, bitmap well-formed against the known set, signature fails in the prepare and
+    the zero-changes commit domain → missing data (cannot be told from a commit QC over changes).
+- Still refused, as FINAL 1.5b requires ("does not verify, refuse to start"): a bitmap that does
+  not fit the known set (length, quorum, indices, AM34) on every profile, and a failed signature
+  under H2-v4 or gov5 legacy, whose commit domain is always the zero hash, so the check is complete.
+  Plus the non-verification refusals (LOW-2 below).
+- Option (a), carrying the current set across an unstaged boundary, was not taken: with a lagging
+  snapshot a staged transition written after it is lost, so the carried set is not exact.
+- The write order does not give lcvv >= L.view: `persist_before_commit_vote` writes the lock before
+  lcvv, and `advance_durable_lock_on_commit` writes a CommitQC lock with no commit vote. When such a
+  lock is missing data the node can start one view below it (the pin's behaviour for that term):
+  the lock is kept and enforced, the next certificate moves the view
+  (`native_unstaged_epoch_lock_above_every_journal_starts_below_it`).
+- Tests: the shared table under H2-v4 (all ten rows as the table has them) and on native (the two
+  unverifiable rows start at the journals with `missing_data`); native lock QC(31) in the unstaged
+  epoch 1 (length 30) starts at lvv 31 (the reviewer's probe); the same in the current epoch is
+  repaired to 29; native commit-domain lock with changes hash 0x07… starts at 8; a malformed bitmap
+  refuses on native. Mutations, each caught: unknown set refuses; native signature failure refuses;
+  bitmap check removed; missing data on every profile; a missing-data term counted.
+- The fixture test now builds the epoch manager as the node does for the cell genesis (epoch length
+  21, fixed membership, the epoch of the snapshot view).
+
+### MEDIUM-1: the entry record
+
+The fixture test read `ViewEntryLoad::best.1` (the slot sequence number) as the entry view. It now
+takes the engine's `durable_entry_enter()` after `restore_view_entry` (what 1.5b reads) and asserts
+the record itself: term QC(11) → 12, kill QC(19) → 20, r2 QC(28) → 29, ahead QC(47) → 48. The pin's
+entry journal does not lag (`ensure_view_entry_durable` before every signature).
+
+### LOW-1: the cell checker sees leader signatures
+
+`cell.sh` now also checks "proposal view reserved durably view=" (the leader's own Round-1, as R1),
+the am35 "commit vote released after durable lock view=" and "casting the held leader commit
+self-vote view=" (as R2), and that the "AM48 1.5b restart view … restart_view=" line is logged once
+and is at or above every pin watermark. Replayed on run-20261209T210138Z: all four PASS (ahead: two
+proposals, 49 and 53); with the watermarks raised to 60 it reports FAIL.
+
+Rerun with the review build (sha256 4a827916…bc07): `run-20261209T213816Z/REPORT.txt`, term, kill,
+r2 and ahead PASS with the extended checker. ahead: snapshot 48, lvv/lcvv 52, tv 49, lock QC(52) →
+restart 53 (Certificate, `missing_data=None`), two proposals, no signature at or below 52.
+
+### LOW-2: every path that refuses the start
+
+1. a lock or committed QC above V that would move the view, with a bitmap that does not fit the
+   known set, or a failed signature under H2-v4 / gov5 legacy (the tripwire);
+2. the repair's entry write fails (F8: the view does not move; the disk takes no vote log either);
+3. the output channel is full when the view moves (`reserve_view_advance`; the channel is fresh at
+   start).
+
+Not refused (start, logged): set unknown; native signature failure with a well-formed bitmap.
