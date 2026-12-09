@@ -6925,6 +6925,7 @@ mod tests {
         consensus_msgs: Arc<Mutex<Vec<n42_network::h2_v4::H2V4Envelope>>>,
         consensus_msg_base_eff: Arc<Mutex<Option<Duration>>>,
         consensus_msg_keys: Arc<Mutex<usize>>,
+        consensus_msg_key_list: Arc<Mutex<Vec<n42_primitives::BlsPublicKey>>>,
     }
 
     impl MockConsensusNetwork {
@@ -7541,6 +7542,7 @@ mod tests {
 
         fn set_consensus_msg_keys(&self, keys: Vec<n42_primitives::BlsPublicKey>) {
             *self.consensus_msg_keys.lock().unwrap() = keys.len();
+            *self.consensus_msg_key_list.lock().unwrap() = keys;
         }
 
         fn send_consensus_msg(

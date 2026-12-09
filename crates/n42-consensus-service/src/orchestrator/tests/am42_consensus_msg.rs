@@ -318,3 +318,97 @@ async fn off_profile1_and_on_followers_the_transport_is_off() {
         assert_eq!(orch.consensus_msg.gossip_not_redelivered, 0, "{case}");
     }
 }
+
+/// Case (ii) of the 2026-12-09 ruling ("no committee for the view" answers
+/// 2) cannot arise on Profile 1, the only line that serves the protocol: the
+/// set is the genesis set in every epoch (AM5), and the engine refuses a set
+/// change where it enters. So the one set the node layer hands to the
+/// receiver is the committee of every view: a Timeout for a view many epochs
+/// ahead, in the next epoch, or in a past epoch outside the kept history is
+/// checked against the keys the engine itself would use, and gets 0 or 1.
+#[tokio::test]
+async fn on_profile1_one_set_is_the_committee_of_every_view() {
+    use n42_network::consensus_msg::{
+        Committees, ConsensusMsgReceiver, RESULT_INVALID, RESULT_TAKEN, ReceiveContext, Received,
+        rate_limit_window, timeout_view, verify_slots, verify_timeout_signature,
+    };
+
+    let (mut orch, network) = orchestrator();
+    // Epochs of three views, membership fixed, as `main` builds the epoch
+    // manager of a Profile-1 node; then eight boundaries crossed.
+    let set = orch.engine.epoch_manager().current_validator_set().clone();
+    let mut epochs = n42_consensus::EpochManager::with_epoch_length_and_history(set, 3, 2);
+    epochs.set_fixed_membership(true);
+    for _ in 0..8 {
+        assert!(epochs.carry_epoch_forward());
+    }
+    assert_eq!(epochs.current_epoch(), 8);
+    assert!(
+        epochs.historical_epoch_count() <= 2,
+        "old epochs are trimmed"
+    );
+    *orch.engine.epoch_manager_mut() = epochs;
+
+    // A set change is refused where it enters.
+    let newcomer = n42_chainspec::ValidatorInfo {
+        address: Address::repeat_byte(0xEE),
+        bls_public_key: test_key(9).public_key(),
+        p2p_peer_id: None,
+    };
+    assert!(orch.engine.propose_add_validator(newcomer).is_err());
+    assert!(!orch.engine.epoch_manager().has_staged_next());
+
+    orch.consensus_msg_sync();
+    let pushed = network.consensus_msg_key_list.lock().unwrap().clone();
+    assert_eq!(pushed.len(), 4);
+    let committees = Committees::Fixed(Arc::new(pushed.clone()));
+
+    let identity = test_h2_identity();
+    let ctx = ReceiveContext {
+        identity,
+        window: rate_limit_window(orch.engine.pacemaker().timeout_duration(0)),
+    };
+    let slots = verify_slots();
+    // Epoch 0 (trimmed from the history), the current epoch, the next one,
+    // and one about 10^15 epochs ahead.
+    for view in [2u64, 26, 29, 3_000_000_000_000_001] {
+        // The engine's own committee for the view is the pushed set.
+        let engine_set = orch
+            .engine
+            .epoch_manager()
+            .known_validator_set_for_view(view)
+            .expect("fixed membership knows every view");
+        let engine_keys: Vec<_> = engine_set.all_public_keys().into_iter().cloned().collect();
+        assert_eq!(engine_keys, pushed, "view {view}");
+
+        // Signed by member 2 (0), and by another key in member 2's name (1).
+        for (signer, expected) in [(2u8, RESULT_TAKEN), (3u8, RESULT_INVALID)] {
+            let message = ConsensusMessage::Timeout(TimeoutMessage {
+                view,
+                high_qc: QuorumCertificate::genesis(),
+                sender: 2,
+                signature: test_key(signer)
+                    .sign_h2_v4(&h2_v4_timeout_signing_message(identity, view)),
+            });
+            let envelope = n42_network::consensus_to_h2_v4(identity, &message).unwrap();
+            let bytes = n42_network::h2_v4::encode_envelope(&envelope).unwrap();
+            let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+            let got = match receiver.receive(
+                PeerId::random(),
+                &bytes,
+                std::time::Instant::now(),
+                ctx,
+                &slots,
+            ) {
+                Received::Answer(code) => panic!("view {view}: answered {code} before the check"),
+                Received::Verify(envelope, _permit) => {
+                    let keys = timeout_view(&envelope)
+                        .and_then(|view| committees.for_view(view))
+                        .expect("a fixed set has every view's committee");
+                    receiver.finish(verify_timeout_signature(identity, keys, &envelope).is_some())
+                }
+            };
+            assert_eq!(got, expected, "view {view}, signer {signer}");
+        }
+    }
+}

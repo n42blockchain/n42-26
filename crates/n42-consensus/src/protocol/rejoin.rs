@@ -104,7 +104,9 @@ impl ConsensusEngine {
             if signed == view {
                 tracing::info!(target: "n42::cl::rejoin", view, "AM42: restarted after Timeout(v), re-sending it at once");
                 let outcome = self.announce_timeout()?;
-                tracing::info!(target: "n42::cl::rejoin", view, ?outcome, "AM42: entered live operation");
+                // The announce may have completed a TC and moved the view.
+                let view_now = self.round_state.current_view();
+                tracing::info!(target: "n42::cl::rejoin", entry_view = view, view = view_now, ?outcome, "AM42: entered live operation");
                 return Ok(outcome);
             }
             // A Timeout above the restart view (a stale snapshot): this node
@@ -124,7 +126,9 @@ impl ConsensusEngine {
             // (c) Only now, with no vote cast.
             None => self.announce_timeout()?,
         };
-        tracing::info!(target: "n42::cl::rejoin", view, ?outcome, "AM42: entered live operation");
+        // The announce may have completed a TC and moved the view.
+        let view_now = self.round_state.current_view();
+        tracing::info!(target: "n42::cl::rejoin", entry_view = view, view = view_now, ?outcome, "AM42: entered live operation");
         Ok(outcome)
     }
 
