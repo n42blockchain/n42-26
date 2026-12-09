@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const V13: &[u8] = include_bytes!("../../testdata/am42/consensus_msg.json");
-const V13_SHA256: &str = "0f4c9af7722c49baa0a85a9734703d69532619994f8e3700e7152885417b87a4";
+const V13_SHA256: &str = "c1cdf7757fa86be02b6127f4ac03049d1f2352b6832b6e65e0cc5708d8565d6b";
 
 fn v13() -> Value {
     serde_json::from_slice(V13).expect("V13")
@@ -85,7 +85,7 @@ fn answer_with(
 }
 
 #[test]
-fn the_vendored_v13_is_rs_655566fc5() {
+fn the_vendored_v13_is_rs_e48ae738c() {
     use sha2::{Digest, Sha256};
     assert_eq!(hex::encode(Sha256::digest(V13)), V13_SHA256);
     let v = v13();
@@ -100,6 +100,27 @@ fn the_vendored_v13_is_rs_655566fc5() {
     );
     let results = &v["results"];
     assert!(results["0"].is_string() && results["1"].is_string() && results["2"].is_string());
+    // The ruled order of a ready receiver, as [`ConsensusMsgReceiver::receive`]
+    // runs it (the last three stages are the caller's).
+    let order: Vec<&str> = v["receiverOrder"]
+        .as_array()
+        .expect("receiverOrder")
+        .iter()
+        .map(|stage| stage.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "rate limit by transport peer id",
+            "decode and stateless AM36",
+            "committee lookup for the Timeout's view",
+            "signer index against that committee",
+            "verify slot",
+            "BLS verify",
+            "delivered-set check and fill",
+            "engine",
+        ]
+    );
 }
 
 /// Every V13 case, each from an empty receiver: the result bytes in order.
@@ -109,15 +130,38 @@ fn every_v13_case_gives_its_results() {
     let ctx = ctx(&v);
     let keys = keys(&v);
     let cases = v["cases"].as_array().expect("cases");
-    assert!(cases.len() >= 9, "V13 lists nine cases");
-    for ruled in ["receiver_not_ready", "view_in_an_epoch_without_committee"] {
-        assert!(
-            cases
-                .iter()
-                .any(|case| case["name"].as_str() == Some(ruled)),
-            "V13 has {ruled}"
-        );
-    }
+    // Every case by name and step count: a case or a step this loop does
+    // not run fails here, not silently.
+    let listed: Vec<(&str, usize)> = cases
+        .iter()
+        .map(|case| {
+            (
+                case["name"].as_str().unwrap(),
+                case["steps"].as_array().unwrap().len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("valid", 1),
+            ("corrupted_signature", 1),
+            ("same_view_repeat_within_window", 2),
+            ("same_view_repeat_after_base_eff", 2),
+            ("refused_request_consumes_the_budget", 2),
+            ("another_peer_has_its_own_budget", 2),
+            ("no_free_verify_slot_consumes_the_budget", 3),
+            ("receiver_not_ready", 2),
+            ("view_in_an_epoch_without_committee", 1),
+            ("malformed_request_for_a_view_without_committee", 2),
+            ("malformed_message_of_another_kind", 1),
+            ("well_formed_message_of_another_kind_is_dropped", 2),
+            ("certificate_bitmap_width_is_a_committee_check", 1),
+            ("sender_index_is_a_committee_check", 3),
+            ("unknown_committee_counts_as_one_request", 3),
+        ]
+    );
+    let mut ran = 0;
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
@@ -128,7 +172,8 @@ fn every_v13_case_gives_its_results() {
             let peer = *peers
                 .entry(step["peer"].as_str().unwrap().to_string())
                 .or_insert_with(PeerId::random);
-            let bytes = hex_bytes(&v["messages"][step["message"].as_str().unwrap()]["envelope"]);
+            let message = &v["messages"][step["message"].as_str().unwrap()];
+            let bytes = hex_bytes(&message["envelope"]);
             let in_flight = step["checksInFlight"].as_u64().unwrap_or(0) as u32;
             let held =
                 (in_flight > 0).then(|| slots.clone().try_acquire_many_owned(in_flight).unwrap());
@@ -142,7 +187,9 @@ fn every_v13_case_gives_its_results() {
             let committees = if step["committeeKnown"].as_bool().unwrap_or(true) {
                 Committees::Fixed(Arc::new(keys.clone()))
             } else {
-                let (_, view) = peek_kind_and_view(&bytes).expect("a keyed envelope");
+                // The view comes from the vector, not from the bytes: a
+                // malformed request need not be readable.
+                let view = message["view"].as_u64().expect("view");
                 Committees::Views {
                     first: 1,
                     last: view - 1,
@@ -167,8 +214,13 @@ fn every_v13_case_gives_its_results() {
                 step["result"].as_u64().unwrap(),
                 "{name} step {i}"
             );
+            ran += 1;
         }
     }
+    // Includes sender_index_is_a_committee_check: a Timeout naming sender
+    // 0xFFFFFFFF answers 2 without the committee, and 1 against a known
+    // one, also with every slot taken (#161).
+    assert_eq!(ran, 28, "V13 has 28 steps");
 }
 
 /// The framed requests decode to the envelopes (the vector writes an
