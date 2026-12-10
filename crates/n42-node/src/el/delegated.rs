@@ -29,6 +29,17 @@ pub struct DelegatedExecutionLayer {
     /// With the frame queue: takes committed blocks' transactions out of
     /// this key's queue, which no canonical chain of its own drains.
     committed: Option<std::sync::Arc<super::committed_frames::CommittedFrames>>,
+    /// P2a (perf/n42-26, `N42_DELEGATED_ASYNC_HASHES=1`): hash derivations
+    /// still running when `new_payload` answered. Their only reader,
+    /// `CommittedFrames::committed` in `fork_choice_updated`, awaits them
+    /// first, so it never runs before the hashes of an imported block exist.
+    pending: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// Whether `new_payload` answers without awaiting the block's hash derivation.
+fn async_hashes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N42_DELEGATED_ASYNC_HASHES").is_ok_and(|v| v == "1"))
 }
 
 impl DelegatedExecutionLayer {
@@ -49,7 +60,34 @@ impl DelegatedExecutionLayer {
             owner,
             wait: Duration::from_millis(wait),
             committed: crate::frame_queue::frame_queue_enabled().then(Default::default),
+            pending: Default::default(),
         }))
+    }
+
+    /// Hands a running hash derivation to `committed` without awaiting it;
+    /// [`Self::settle_imports`] awaits it before any reader.
+    fn import_later(
+        &self,
+        committed: std::sync::Arc<super::committed_frames::CommittedFrames>,
+        imported: tokio::task::JoinHandle<super::committed_frames::ImportedBlock>,
+    ) {
+        let task = tokio::spawn(async move {
+            if let Ok(block) = imported.await {
+                committed.imported(block);
+            }
+        });
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|task| !task.is_finished());
+        pending.push(task);
+    }
+
+    /// Waits until every block `new_payload` answered for is kept in
+    /// `committed`, so marking a committed head never misses one.
+    async fn settle_imports(&self) {
+        let tasks = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        for task in tasks {
+            let _ = task.await;
+        }
     }
 
     /// Whether the owner's canonical chain holds `hash`.
@@ -104,10 +142,12 @@ impl ExecutionLayer for DelegatedExecutionLayer {
             if self.owner_holds(hash).await? {
                 metrics::histogram!("n42_delegated_el_wait_ms")
                     .record(started.elapsed().as_secs_f64() * 1000.0);
-                if let (Some(committed), Some(imported)) = (&self.committed, imported)
-                    && let Ok(block) = imported.await
-                {
-                    committed.imported(block);
+                if let (Some(committed), Some(imported)) = (&self.committed, imported) {
+                    if async_hashes_enabled() {
+                        self.import_later(std::sync::Arc::clone(committed), imported);
+                    } else if let Ok(block) = imported.await {
+                        committed.imported(block);
+                    }
                 }
                 return Ok(PayloadStatus::new(PayloadStatusEnum::Valid, Some(hash)));
             }
@@ -124,6 +164,8 @@ impl ExecutionLayer for DelegatedExecutionLayer {
         state: ForkchoiceState,
     ) -> Result<ForkchoiceUpdated, ElError> {
         // The owner moves its own head; this key has no chain to move.
+        // Every block answered for is kept before a committed head is marked.
+        self.settle_imports().await;
         let status = if self.owner_holds(state.head_block_hash).await? {
             // Only the finalized block is committed; the head may run ahead.
             if let Some(committed) = self.committed.clone()
@@ -185,11 +227,48 @@ mod stalled_owner_tests {
             owner,
             wait: Duration::from_millis(100),
             committed: None,
+            pending: Default::default(),
         };
         let answer = tokio::time::timeout(Duration::from_secs(5), layer.owner_holds(B256::ZERO))
             .await
             .expect("the exchange must end on its own");
         assert!(answer.unwrap_err().0.contains("no answer"));
         held.abort();
+    }
+
+    /// P2a: `new_payload` may answer before the block's transaction hashes
+    /// are derived; the only reader of those hashes (marking a committed head
+    /// in `fork_choice_updated`) first waits until they are kept.
+    #[tokio::test]
+    async fn a_committed_head_is_marked_only_after_pending_hashes_exist() {
+        use super::super::committed_frames::{CommittedFrames, ImportedBlock};
+        let committed = std::sync::Arc::new(CommittedFrames::default());
+        let layer = DelegatedExecutionLayer {
+            owner: "127.0.0.1:9".parse().unwrap(),
+            wait: Duration::from_millis(100),
+            committed: Some(std::sync::Arc::clone(&committed)),
+            pending: Default::default(),
+        };
+        let hash = B256::repeat_byte(7);
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let derivation = tokio::spawn(async move {
+            let _ = gate.await;
+            ImportedBlock::empty(hash, B256::ZERO, 1)
+        });
+        layer.import_later(std::sync::Arc::clone(&committed), derivation);
+        // Answered, but the hashes do not exist yet.
+        assert!(!committed.holds(hash));
+        let settle = layer.settle_imports();
+        tokio::pin!(settle);
+        // The reader's wait does not end while the derivation runs.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut settle)
+                .await
+                .is_err()
+        );
+        assert!(!committed.holds(hash));
+        release.send(()).unwrap();
+        settle.await;
+        assert!(committed.holds(hash));
     }
 }

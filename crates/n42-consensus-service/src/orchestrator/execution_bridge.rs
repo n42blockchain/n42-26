@@ -50,6 +50,18 @@ pub fn shared_execution_enabled() -> bool {
 /// The execution layer is told to treat the leader's own uncommitted block as
 /// its head while the child is built. With the frame queue, transactions of a
 /// block that is then not committed are not offered again.
+/// P2a (perf/n42-26): `N42_FRAME_REF_EARLY=1` starts the frame-reference
+/// encoding of the leader's own block as soon as it is serialized, beside the
+/// proposal validation and the publish permit, instead of after them. The
+/// encoded copy still leaves the node only after the permit.
+fn frame_ref_early_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N42_FRAME_REF_EARLY").is_ok_and(|v| v == "1"))
+}
+
+/// A frame-reference encoding started early, with its encode time in ms.
+type EarlyFrameRefs = tokio::task::JoinHandle<(Option<super::frame_ref::FrameRefPayload>, u64)>;
+
 pub fn build_on_seal_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("N42_BUILD_ON_SEAL").is_ok_and(|v| v == "1"))
@@ -2595,7 +2607,7 @@ pub(super) async fn handle_built_payload(
     let payload_format = encoded_payload.format;
     let payload_header_bytes = encoded_payload.header_bytes;
     let payload_transaction_bytes = encoded_payload.transaction_bytes;
-    let payload_wire = encoded_payload.bytes;
+    let payload_wire = Arc::new(encoded_payload.bytes);
 
     info!(
         target: "n42::cl::exec_bridge",
@@ -2642,6 +2654,21 @@ pub(super) async fn handle_built_payload(
         has_compact_block = execution_output_bytes.is_some(),
         "N42_TIMEOUT_VIEW: leader_ready"
     );
+    // Where the copy for peers carries frame references, encode them now,
+    // off this task, so the encoding overlaps validation and the permit.
+    let frame_refs_wanted = h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled();
+    let early_frame_refs: Option<EarlyFrameRefs> = (frame_refs_wanted && frame_ref_early_enabled())
+        .then(|| {
+            let wire = Arc::clone(&payload_wire);
+            tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let refs = super::frame_ref::encode_frame_ref_payload(
+                    &wire,
+                    n42_tx_types::FrameStore::global(),
+                );
+                (refs, started.elapsed().as_millis() as u64)
+            })
+        });
     // The native header was remembered during normalization; it does not
     // depend on the Gov5 encoding below.
     let native_header_rlp = if h2_v4_participant {
@@ -2821,7 +2848,8 @@ pub(super) async fn handle_built_payload(
         build_start,
         // Only where a full copy of the block also travels (the Gov5 body):
         // a follower missing a frame falls back to it.
-        h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled(),
+        frame_refs_wanted,
+        early_frame_refs,
     )
     .await;
     broadcast_blob_sidecars(
@@ -2969,6 +2997,7 @@ async fn broadcast_block_data(
     native_header_rlp: Option<Vec<u8>>,
     build_start: Instant,
     frame_refs: bool,
+    early_frame_refs: Option<EarlyFrameRefs>,
 ) {
     if payload_wire.is_empty() {
         return;
@@ -2978,14 +3007,27 @@ async fn broadcast_block_data(
     // Frame references replace the transaction bytes on the wire when this
     // node holds the frames the block was built from. The full payload is then
     // kept uncompressed for this node's own cache and for serving sync.
-    let frame_refs = frame_refs
-        .then(|| {
-            super::frame_ref::encode_frame_ref_payload(
-                payload_wire,
-                n42_tx_types::FrameStore::global(),
-            )
-        })
-        .flatten();
+    let encode_here = || {
+        frame_refs
+            .then(|| {
+                super::frame_ref::encode_frame_ref_payload(
+                    payload_wire,
+                    n42_tx_types::FrameStore::global(),
+                )
+            })
+            .flatten()
+    };
+    let (frame_refs, early_encode_ms) = match early_frame_refs {
+        Some(task) => match task.await {
+            Ok((refs, encode_ms)) => (refs, Some(encode_ms)),
+            Err(join_error) => {
+                warn!(target: "n42::cl::exec_bridge", %hash, %join_error,
+                    "early frame-reference encoding failed; encoding inline");
+                (encode_here(), None)
+            }
+        },
+        None => (encode_here(), None),
+    };
     let compressed = match &frame_refs {
         Some(_) => payload_wire.to_vec(),
         None => super::compress_execution_payload(payload_wire),
@@ -3004,6 +3046,7 @@ async fn broadcast_block_data(
             wire_bytes = refs.bytes.len(),
             full_bytes = payload_wire.len(),
             encode_ms = compress_ms,
+            early_encode_ms = early_encode_ms.unwrap_or(0),
             "N42_FRAME_REF: block payload encoded as frame references"
         );
     }

@@ -33,6 +33,17 @@ pub(super) struct ImportedBlock {
 }
 
 impl ImportedBlock {
+    /// A block with no transactions (tests only).
+    #[cfg(test)]
+    pub(super) fn empty(hash: B256, parent: B256, number: u64) -> Self {
+        Self {
+            hash,
+            parent,
+            number,
+            transactions: Vec::new(),
+        }
+    }
+
     /// The block a payload carries. A transaction's hash is the keccak of
     /// its EIP-2718 encoding, which is how the payload carries it.
     pub(super) fn of(payload: &ExecutionData) -> Self {
@@ -63,6 +74,13 @@ pub(super) struct CommittedFrames {
 }
 
 impl CommittedFrames {
+    /// Whether `hash` is kept (tests only).
+    #[cfg(test)]
+    pub(super) fn holds(&self, hash: B256) -> bool {
+        let imported = self.imported.lock().unwrap_or_else(|e| e.into_inner());
+        imported.iter().any(|kept| kept.hash == hash)
+    }
+
     /// Keeps `block` until a committed head covers it.
     pub(super) fn imported(&self, block: ImportedBlock) {
         let mut imported = self.imported.lock().unwrap_or_else(|e| e.into_inner());
