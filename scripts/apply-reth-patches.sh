@@ -6,6 +6,8 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 reth_dir=${1:-"$script_dir/../../reth"}
 patch_dir=${N42_RETH_PATCH_DIR:-"$script_dir/../patches"}
 base_revision=${N42_RETH_BASE_REVISION:-b9abbcc1b982755baa9021e6874e2e58936ca65f}
+# Historical id: 1243a618 existed only in a local git directory deleted on 2026-12-10 (devlog-281); the
+# source is now defined as upstream b9abbcc1 + the ordered patch set, checked with N42_RETH_CHECK_ONLY.
 adapted_revision=${N42_RETH_ADAPTED_REVISION:-1243a6182c7b2a8d348243ded180e44c4ffa6589}
 current_revision=$(git -C "$reth_dir" rev-parse HEAD 2>/dev/null || true)
 if [[ "$current_revision" != "$base_revision" && "$current_revision" != "$adapted_revision" ]]; then
