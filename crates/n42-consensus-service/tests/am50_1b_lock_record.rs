@@ -1015,3 +1015,76 @@ fn the_four_field_769b4aad_record_is_unreadable() {
     assert!(ext.unverified_at_restore && ext.never_fails);
     assert_eq!(ext.changes_hash, None);
 }
+
+/// Child of `a_rewrite_killed_mid_write_keeps_the_old_record` (not a test
+/// on its own): rewrites the lock record in `N42_AM50_TORN_DIR` with a long
+/// extension, under the file-size limit its parent set with `prlimit`, so
+/// the write is cut short and the process is killed (SIGXFSZ) mid-write.
+#[test]
+#[ignore]
+fn torn_child_rewrite() {
+    let Ok(dir) = std::env::var("N42_AM50_TORN_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let log = open_log(dir);
+    let lock = commit_qc(9, &keys(0x48), ConsensusSigningProfile::Native, CHANGES);
+    let ext = DurableLockExt {
+        changes_hash: Some(CHANGES),
+        unverified_at_restore: true,
+        ..DurableLockExt::default()
+    };
+    println!("CHILD-READY");
+    let result = log.record_lock_ext(&lock, Some(&ext));
+    println!("CHILD-RETURNED {result:?}");
+}
+
+/// n42-52's condition 3 (#172 follow-up): a rewrite of `locked_qc.bin` cut
+/// short by a real crash (the writer killed mid-write by SIGXFSZ under a
+/// file-size limit of 64 bytes) leaves the old record whole: the node
+/// restarts with L. A rewrite in place (truncate, then write) would leave
+/// a torn file that fails its checksum (the non-atomic-rewrite mutation).
+#[test]
+fn a_rewrite_killed_mid_write_keeps_the_old_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = prepare_qc(8, &keys(0x48), ConsensusSigningProfile::Native);
+    let log = open_log(dir.path());
+    log.record_vote(8).unwrap();
+    log.record_lock_ext(&old, Some(&DurableLockExt::default()))
+        .unwrap();
+    drop(log);
+    let before = std::fs::read(dir.path().join("locked_qc.bin")).unwrap();
+    assert!(before.len() > 64);
+
+    let output = std::process::Command::new("prlimit")
+        .arg("--fsize=64")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "torn_child_rewrite", "--nocapture"])
+        .env("N42_AM50_TORN_DIR", dir.path())
+        .output()
+        .expect("prlimit");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("CHILD-READY"), "{stdout}");
+    assert!(
+        !stdout.contains("CHILD-RETURNED Ok"),
+        "the rewrite was not cut short: {stdout}"
+    );
+    // The cut-short write is real: a temp file of at most 64 bytes, or the
+    // process killed by SIGXFSZ.
+    use std::os::unix::process::ExitStatusExt;
+    assert!(
+        output.status.signal() == Some(25) || stdout.contains("CHILD-RETURNED Err"),
+        "{:?} {stdout}",
+        output.status
+    );
+
+    assert_eq!(
+        std::fs::read(dir.path().join("locked_qc.bin")).unwrap(),
+        before,
+        "the old record is whole"
+    );
+    assert_eq!(
+        record(dir.path()),
+        (old, RestoredLockExt::Present(DurableLockExt::default()))
+    );
+}

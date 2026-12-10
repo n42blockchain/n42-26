@@ -740,6 +740,11 @@ fn the_load_paths_under_test_are_the_pins_code() {
         ),
         (
             pin_durable_lock,
+            "pub fn durable_lock_path(",
+            "2460ac74c8413b043c783f02982a92800fb72c4431b27dad3281706e5dd94c75",
+        ),
+        (
+            pin_durable_lock,
             "pub fn load_durable_lock(",
             "1ad45dc11be38b17f0ccd47acd65024e6b701343d6eef23630ae29d93471254f",
         ),
@@ -760,6 +765,14 @@ fn the_load_paths_under_test_are_the_pins_code() {
             "{signature} differs from the pin"
         );
     }
+    // The frozen decoder's constant is the pin's line, verbatim.
+    assert_eq!(
+        pin_durable_lock
+            .lines()
+            .filter(|line| line.contains("DURABLE_LOCK_MAGIC:"))
+            .collect::<Vec<_>>(),
+        ["const DURABLE_LOCK_MAGIC: &[u8; 4] = b\"N42L\";"]
+    );
 }
 
 /// A datadir a v1.4 node wrote (votes, a timeout, a floor, the durable

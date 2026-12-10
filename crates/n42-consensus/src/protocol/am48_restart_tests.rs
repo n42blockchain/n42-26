@@ -749,6 +749,39 @@ fn native_changes_lock(index: u32) -> Node {
 
 const CHANGES: B256 = B256::repeat_byte(7);
 
+/// #172 follow-up: the changes hash persisted with this exact lock (AM50 1b
+/// source (b)) takes precedence over a block-keyed decided entry for the
+/// same block from another CommitQC: the restart verifies L from its own
+/// record. Control: with the record's hash absent, the decided entry is
+/// authoritative and the mismatch FAILS.
+#[test]
+fn am50_the_hash_bound_to_l_wins_over_a_block_keyed_decided_entry() {
+    use crate::vote_log::{DurableLockExt, RestoredLockExt};
+    for with_record in [true, false] {
+        let mut node = native_changes_lock(0);
+        let lock = node.engine.locked_qc().clone();
+        let ext = DurableLockExt {
+            changes_hash: with_record.then_some(CHANGES),
+            ..DurableLockExt::default()
+        };
+        node.engine
+            .restore_durable_lock_record(lock, RestoredLockExt::Present(ext));
+        node.engine
+            .decided_changes_hashes
+            .insert(hash(8), B256::repeat_byte(9));
+        let restart = node.restart();
+        if with_record {
+            let restart = restart.unwrap();
+            assert_eq!(
+                (restart.view, restart.source, restart.unverified_lock),
+                (9, RestartViewSource::Certificate, None)
+            );
+        } else {
+            assert!(restart.is_err(), "the decided entry is authoritative");
+        }
+    }
+}
+
 /// AM50 items 3 and 4: while marked, the lock is no held certificate (the
 /// "already verified" shortcut does not apply, it is not offered as an
 /// entry certificate), the node does not propose on it, and its own Timeout

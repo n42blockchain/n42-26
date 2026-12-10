@@ -214,3 +214,9 @@ The residual replaces "not on any native network before AM50 1b", with four corr
 4. For pre-upgrade or unreadable-extension case-2 locks, only a verified QC above L clears the mark: the Decide source never fires, and n42-26 has no journal source.
 
 Added: before a native network with real validators runs this code, a native cell with epochs and a set change must show a rolling restart under that rule. This is not done; c2bad591 has not run in any cell.
+
+### Small items
+- **Torn-file test** `a_rewrite_killed_mid_write_keeps_the_old_record`: a child process (the test binary itself, under `prlimit --fsize=64`) rewrites `locked_qc.bin` and is killed by SIGXFSZ mid-write. The old record stays whole and is read back. An in-place rewrite leaves a torn file that fails its checksum: mutation T1 caught.
+- **Pin text check:** extended to `durable_lock_path` (sha256 2460ac74…4c75, from 675a9448's text) and to the `DURABLE_LOCK_MAGIC` line of the frozen decoder.
+- **`authoritative_changes_hash`:** now prefers the hash persisted with this exact QC over the block-keyed decided map. Test `am50_the_hash_bound_to_l_wins_over_a_block_keyed_decided_entry`: with the record's hash the restart verifies L despite a mismatched decided entry for the same block; without it, the decided entry is authoritative and FAILS. Mutation P1 (decided map first) caught.
+- **Tests:** n42-consensus, n42-consensus-service, n42-node-bin and n42-primitives: 1442 passed, 0 failed. Clippy: workspace, all targets, `-D warnings`, clean.

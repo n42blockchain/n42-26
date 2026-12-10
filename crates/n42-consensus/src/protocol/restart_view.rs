@@ -405,14 +405,15 @@ impl ConsensusEngine {
     /// source: a verified Decide or this node's own CommitQC
     /// (`decided_changes_hashes`), or the hash persisted in the same record
     /// as this exact lock (1b source (b)).
+    ///
+    /// The hash bound to this exact QC (the record's) comes first: the
+    /// decided map is keyed by block hash only, so an entry for the same
+    /// block from another CommitQC must not override it (#172 follow-up).
     fn authoritative_changes_hash(&self, qc: &QuorumCertificate) -> Option<B256> {
-        self.decided_changes_hashes
-            .get(&qc.block_hash)
-            .copied()
-            .or_else(|| match self.unverified_at_restore.lock_changes.as_ref() {
-                Some((record, changes)) if record == qc => Some(*changes),
-                _ => None,
-            })
+        match self.unverified_at_restore.lock_changes.as_ref() {
+            Some((record, changes)) if record == qc => Some(*changes),
+            _ => self.decided_changes_hashes.get(&qc.block_hash).copied(),
+        }
     }
 
     /// Rewrites the durable lock record of `qc` with the mark set or
