@@ -227,6 +227,69 @@ fn validate_built_payload_linkage(
 }
 
 /// Whether `N42_GOV5_COPY_LATE=1` is set (see the leader's emit path).
+/// T1 (perf/n42-26, bench only): `N42_GOV5_COPY_OFF=1` drops the Gov5 full
+/// copy of a block in the E=1 frame-reference shape: the leader neither
+/// encodes nor pushes it, and a follower does not fetch it when a proposal
+/// arrives before the block data (the frame-reference copy carries the block).
+/// Catch-up fetches (parent walk, execution pull, range) are unchanged.
+/// Startup refuses it outside that shape ([`gov5_copy_off_refusal`]).
+pub fn gov5_copy_off_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_GOV5_COPY_OFF").is_ok_and(|value| value == "1"))
+}
+
+/// Why this node must not start with `N42_GOV5_COPY_OFF=1`, or `None` when it
+/// may (or the switch is off). Reads the environment; see
+/// [`gov5_copy_off_refusal_with`] for the rule.
+pub fn gov5_copy_off_refusal(profile1_node: bool, my_index: usize) -> Option<String> {
+    let var = |name: &str| std::env::var(name).ok();
+    gov5_copy_off_refusal_with(
+        var("N42_GOV5_COPY_OFF").as_deref(),
+        var("N42_BENCH_UNSAFE").as_deref(),
+        var("N42_FRAME_REF_BLOCKS").as_deref(),
+        var("N42_E1_OWNER_INDEX").as_deref(),
+        var("N42_EL_OWNER_RPC").is_some(),
+        profile1_node,
+        my_index,
+    )
+}
+
+/// The rule behind [`gov5_copy_off_refusal`]: the switch needs the benchmark
+/// acknowledgement, a non-Profile-1 genesis, frame-reference blocks, and the
+/// E=1 shape declared by `N42_E1_OWNER_INDEX` and consistent on this node: the
+/// owner executes (no `N42_EL_OWNER_RPC`), every other key delegates (has it).
+pub fn gov5_copy_off_refusal_with(
+    copy_off: Option<&str>,
+    bench_unsafe: Option<&str>,
+    frame_ref_blocks: Option<&str>,
+    e1_owner_index: Option<&str>,
+    delegates_execution: bool,
+    profile1_node: bool,
+    my_index: usize,
+) -> Option<String> {
+    if copy_off != Some("1") {
+        return None;
+    }
+    let refuse = |why: &str| Some(format!("N42_GOV5_COPY_OFF=1 refused: {why}"));
+    if bench_unsafe != Some("1") {
+        return refuse("it is a benchmark probe; set N42_BENCH_UNSAFE=1");
+    }
+    if profile1_node {
+        return refuse("the genesis is Profile 1");
+    }
+    if frame_ref_blocks != Some("1") {
+        return refuse("frame-reference blocks are off (N42_FRAME_REF_BLOCKS=1)");
+    }
+    let Some(owner) = e1_owner_index.and_then(|value| value.parse::<usize>().ok()) else {
+        return refuse("the E=1 owner is not declared (N42_E1_OWNER_INDEX=<validator index>)");
+    };
+    match (my_index == owner, delegates_execution) {
+        (true, true) => refuse("this node is the declared E=1 owner but delegates execution"),
+        (false, false) => refuse("this node is not the E=1 owner but executes (N42_EL_OWNER_RPC unset)"),
+        _ => None,
+    }
+}
+
 fn gov5_copy_late() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("N42_GOV5_COPY_LATE").is_ok_and(|value| value == "1"))
@@ -2519,7 +2582,7 @@ pub(super) async fn handle_built_payload(
     }
     // The Gov5 copy is encoded beside serialization and validation; it is
     // pushed only after the publish permit, like every other copy.
-    let gov5_encode = h2_v4_participant.then(|| {
+    let gov5_encode = (h2_v4_participant && !gov5_copy_off_enabled()).then(|| {
         let data = copy_payload(&mut execution_data);
         tokio::task::spawn_blocking(move || {
             let encode_start = Instant::now();
@@ -3907,5 +3970,29 @@ mod seal_permit_tests {
         assert!(unsigned.is_err());
         assert_eq!(rx.try_recv().unwrap().kind, ReadyKind::SealAborted);
         assert!(rx.try_recv().is_err(), "one report per permit");
+    }
+}
+
+#[cfg(test)]
+mod gov5_copy_off_tests {
+    use super::gov5_copy_off_refusal_with as rule;
+
+    #[test]
+    fn the_switch_starts_only_in_the_e1_frame_reference_bench_shape() {
+        let ok = Some("1");
+        // Off: never refused.
+        assert!(rule(None, None, None, None, false, true, 0).is_none());
+        // Owner (index 0, executes) and a delegated key (index 3) in the shape.
+        assert!(rule(ok, ok, ok, Some("0"), false, false, 0).is_none());
+        assert!(rule(ok, ok, ok, Some("0"), true, false, 3).is_none());
+        // Each condition missing is refused.
+        let refused = |r: Option<String>, what: &str| assert!(r.is_some_and(|r| r.contains(what)));
+        refused(rule(ok, None, ok, Some("0"), false, false, 0), "N42_BENCH_UNSAFE");
+        refused(rule(ok, ok, ok, Some("0"), false, true, 0), "Profile 1");
+        refused(rule(ok, ok, None, Some("0"), false, false, 0), "frame-reference");
+        refused(rule(ok, ok, ok, None, false, false, 0), "not declared");
+        refused(rule(ok, ok, ok, Some("x"), false, false, 0), "not declared");
+        refused(rule(ok, ok, ok, Some("0"), true, false, 0), "delegates");
+        refused(rule(ok, ok, ok, Some("0"), false, false, 3), "executes");
     }
 }

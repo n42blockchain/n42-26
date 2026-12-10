@@ -6,7 +6,9 @@ mod execution_bridge;
 mod journal_replay;
 mod publish_gate;
 pub mod frame_ref;
-pub use execution_bridge::{compact_block_enabled, shared_execution_enabled};
+pub use execution_bridge::{
+    compact_block_enabled, gov5_copy_off_enabled, gov5_copy_off_refusal, shared_execution_enabled,
+};
 mod range_import;
 mod range_sync;
 mod rejoin;
@@ -6491,8 +6493,11 @@ impl ConsensusService {
         verified_bindings.dedup();
         for (block_hash, view) in verified_bindings {
             self.remember_h2_v4_block_view(block_hash, view);
+            // T1: without the Gov5 copy the frame-reference block data
+            // carries the proposed block; do not fetch a copy that is not sent.
             if !self.pending_block_data.contains_key(&block_hash)
                 && !self.h2_v4_unbound_blocks.contains_key(&block_hash)
+                && !execution_bridge::gov5_copy_off_enabled()
             {
                 self.request_h2_v4_gov5_block(source, block_hash);
             }

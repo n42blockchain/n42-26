@@ -3094,6 +3094,15 @@ fn main() {
                 }
             });
 
+        // T1 (perf/n42-26): the bench-only Gov5-copy switch starts only in
+        // the E=1 frame-reference shape it was measured in.
+        if let Some(refusal) = n42_consensus_service::orchestrator::gov5_copy_off_refusal(
+            profile1_node,
+            my_index as usize,
+        ) {
+            return Err(eyre::eyre!(refusal));
+        }
+
         let fee_recipient = startup_validator_set
             .get_address(my_index)
             .copied()
