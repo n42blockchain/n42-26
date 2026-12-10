@@ -75,5 +75,8 @@ pub use validator::{
     ResolvedLeaderSchedule, ValidatorSet, install_leader_schedule, leader_index, leader_schedule,
     leader_tenure, view_after_tc,
 };
-pub use vote_log::{BlockDurability, NoopVoteLog, VOTE_FLOOR_UNKNOWN, VoteLogWriter};
+pub use vote_log::{
+    BlockDurability, DurableLockExt, NoopVoteLog, RestoredLockExt, VOTE_FLOOR_UNKNOWN,
+    VoteLogWriter,
+};
 pub use vote_rules::VoteRules;

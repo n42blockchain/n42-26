@@ -430,6 +430,10 @@ impl ConsensusEngine {
         };
 
         self.round_state.commit(commit_qc.clone());
+        // AM50 1c (ii): this node's own CommitQC, built from commit votes
+        // over `changes_hash`: an authoritative changes hash for its block
+        // (persisted with the lock, AM50 1b source (b)).
+        self.decided_changes_hashes.insert(block_hash, changes_hash);
         self.advance_durable_lock_on_commit(&commit_qc);
 
         let decide = n42_primitives::consensus::Decide {

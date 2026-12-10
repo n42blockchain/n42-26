@@ -72,6 +72,17 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// [`Self::record_lock`] with the AM50 1b lock extension (`None`: the
+    /// plain record, byte for byte as before; always `None` off native).
+    /// The default writes the plain record.
+    fn record_lock_ext(
+        &self,
+        qc: &QuorumCertificate,
+        _ext: Option<&DurableLockExt>,
+    ) -> ConsensusResult<()> {
+        self.record_lock(qc)
+    }
+
     /// AM35: make the block an R2 vote is about to certify durable on this
     /// node before the vote is signed. Called on every R2 path (follower
     /// commit vote and leader self-vote) immediately before
@@ -108,6 +119,36 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     fn record_restore_corruption(&self, _view: u64, _reason: &str) -> ConsensusResult<()> {
         Ok(())
     }
+}
+
+/// AM50 1b (FINAL sha256 c905a263…625f), as ruled by n42-52 for n42-26:
+/// what a native node writes beside its durable lock, in the same record
+/// (`locked_qc.bin`). Profile 1 and every non-native signing profile write
+/// the plain record without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DurableLockExt {
+    /// The changes hash the lock's commit domain signs, when this node knew
+    /// it from an authoritative source (its own CommitQC or a verified
+    /// Decide, or the record it restored). `None` for a prepare-domain lock
+    /// or an unknown hash.
+    pub changes_hash: Option<B256>,
+    /// AM50 D2: the lock is marked unverified at restore.
+    pub unverified_at_restore: bool,
+    /// AM50 1c (i), LOW-D: the set of the lock's epoch was carried forward
+    /// (not known exactly) when the record was written.
+    pub epoch_carried: bool,
+}
+
+/// The lock extension as read at start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoredLockExt {
+    /// A plain record (a pin, Profile 1, or a pre-1b native node).
+    Absent,
+    Present(DurableLockExt),
+    /// An extension that does not decode or has an unknown version: the
+    /// lock is restored unverified, with no changes hash, and never FAILS
+    /// (n42-52's condition 5).
+    Unreadable,
 }
 
 /// AM43: the vote-floor value persisted when the journal was missing and no

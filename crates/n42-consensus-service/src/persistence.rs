@@ -415,7 +415,16 @@ pub fn save_consensus_state(path: &Path, snapshot: &ConsensusSnapshot) -> io::Re
             lock_view = snapshot.locked_qc.view, committed_view = snapshot.last_committed_qc.view,
             reason = %e, "AM48 1.5b SAVE guard: refusing to persist an invalid consensus snapshot");
         metrics::counter!("n42_am48_snapshot_save_refused_total").increment(1);
-        debug_assert!(false, "AM48 1.5b SAVE guard: invalid consensus snapshot: {e}");
+        // The debug_assert covers the AM48 1.5b invariant (lock not above
+        // the view), which no honest path breaks. A committed QC above the
+        // durable lock has an honest trigger (#170 delta review item 6): a
+        // failed `record_lock` in `advance_durable_lock_on_commit` keeps the
+        // durable lock below the commit (it warns and the commit stands), so
+        // that refusal logs and counts only.
+        debug_assert!(
+            snapshot.locked_qc.view <= snapshot.current_view,
+            "AM48 1.5b SAVE guard: invalid consensus snapshot: {e}"
+        );
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("refusing to persist invalid snapshot: {e}"),
@@ -809,6 +818,58 @@ pub fn durable_lock_path(vote_log_path: &Path) -> PathBuf {
 /// Loads the lock recorded before the last R2 vote, if any. An unreadable file
 /// is an error: guessing here could release a lock a CommitVote relied on.
 pub fn load_durable_lock(vote_log_path: &Path) -> io::Result<Option<QuorumCertificate>> {
+    Ok(load_durable_lock_record(vote_log_path)?.map(|(qc, _)| qc))
+}
+
+/// AM50 1b (FINAL sha256
+/// c905a263d95851a17bdfc1ad890b830474d6b70745aa08a2aaa4cb01900d625f), with
+/// n42-52's format ruling: `locked_qc.bin` is
+/// `"N42L" | blake3(payload) | payload` with `payload = bincode(QC)` (the
+/// pin's layout, which Profile 1 and every non-native profile keep writing
+/// byte for byte) or, on native, `bincode(QC) ‖ "N42X" ‖ bincode(LockExt)`.
+/// The checksum covers the whole payload; the pin's decoder
+/// (`bincode::deserialize`, trailing bytes allowed) reads the QC and
+/// ignores the extension.
+const LOCK_EXT_TAG: &[u8; 4] = b"N42X";
+const LOCK_EXT_VERSION: u8 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct LockExtWire {
+    version: u8,
+    changes_hash: Option<B256>,
+    unverified_at_restore: bool,
+    epoch_carried: bool,
+}
+
+/// The bytes of `locked_qc.bin` for `qc` with the extension `ext`
+/// (`None`: the plain record).
+pub fn encode_durable_lock(
+    qc: &QuorumCertificate,
+    ext: Option<&n42_consensus::DurableLockExt>,
+) -> Result<Vec<u8>, bincode::Error> {
+    let mut payload = bincode::serialize(qc)?;
+    if let Some(ext) = ext {
+        payload.extend_from_slice(LOCK_EXT_TAG);
+        payload.extend_from_slice(&bincode::serialize(&LockExtWire {
+            version: LOCK_EXT_VERSION,
+            changes_hash: ext.changes_hash,
+            unverified_at_restore: ext.unverified_at_restore,
+            epoch_carried: ext.epoch_carried,
+        })?);
+    }
+    let mut bytes = Vec::with_capacity(DURABLE_LOCK_MAGIC.len() + 32 + payload.len());
+    bytes.extend_from_slice(DURABLE_LOCK_MAGIC);
+    bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
+    bytes.extend_from_slice(&payload);
+    Ok(bytes)
+}
+
+/// The durable lock and its extension. A damaged frame (magic, checksum,
+/// QC) is an error as before; an extension that does not decode or has
+/// an unknown version reads as [`n42_consensus::RestoredLockExt::Unreadable`].
+pub fn load_durable_lock_record(
+    vote_log_path: &Path,
+) -> io::Result<Option<(QuorumCertificate, n42_consensus::RestoredLockExt)>> {
     let path = durable_lock_path(vote_log_path);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -831,9 +892,29 @@ pub fn load_durable_lock(vote_log_path: &Path) -> io::Result<Option<QuorumCertif
     if blake3::hash(encoded).as_bytes() != checksum {
         return Err(invalid("checksum mismatch"));
     }
-    bincode::deserialize(encoded)
-        .map(Some)
-        .map_err(|e| invalid(&e.to_string()))
+    let mut cursor = io::Cursor::new(encoded);
+    let qc: QuorumCertificate =
+        bincode::deserialize_from(&mut cursor).map_err(|e| invalid(&e.to_string()))?;
+    let rest = &encoded[cursor.position() as usize..];
+    Ok(Some((qc, decode_lock_ext(rest))))
+}
+
+fn decode_lock_ext(rest: &[u8]) -> n42_consensus::RestoredLockExt {
+    use n42_consensus::{DurableLockExt, RestoredLockExt};
+    if rest.is_empty() {
+        return RestoredLockExt::Absent;
+    }
+    let Some(body) = rest.strip_prefix(LOCK_EXT_TAG) else {
+        return RestoredLockExt::Unreadable;
+    };
+    match bincode::deserialize::<LockExtWire>(body) {
+        Ok(wire) if wire.version == LOCK_EXT_VERSION => RestoredLockExt::Present(DurableLockExt {
+            changes_hash: wire.changes_hash,
+            unverified_at_restore: wire.unverified_at_restore,
+            epoch_carried: wire.epoch_carried,
+        }),
+        _ => RestoredLockExt::Unreadable,
+    }
 }
 
 /// Picks the lock a restart must honour.
@@ -1195,12 +1276,16 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_lock(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {
-        let encoded = bincode::serialize(qc)
+        self.record_lock_ext(qc, None)
+    }
+
+    fn record_lock_ext(
+        &self,
+        qc: &QuorumCertificate,
+        ext: Option<&n42_consensus::DurableLockExt>,
+    ) -> ConsensusResult<()> {
+        let bytes = encode_durable_lock(qc, ext)
             .map_err(|e| ConsensusError::VoteLogFsync(format!("encode lock: {e}")))?;
-        let mut bytes = Vec::with_capacity(DURABLE_LOCK_MAGIC.len() + 32 + encoded.len());
-        bytes.extend_from_slice(DURABLE_LOCK_MAGIC);
-        bytes.extend_from_slice(blake3::hash(&encoded).as_bytes());
-        bytes.extend_from_slice(&encoded);
 
         // The vote-log mutex also serializes lock writers.
         let _guard = self

@@ -35,6 +35,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+#[path = "support/pin_675a9448_durable_lock.rs"]
+mod pin_durable_lock;
+
 const N: usize = 4;
 
 fn key(i: usize) -> BlsSecretKey {
@@ -710,6 +713,9 @@ fn function_hash(source: &str, signature: &str) -> String {
 #[test]
 fn the_load_paths_under_test_are_the_pins_code() {
     let persistence = include_str!("../src/persistence.rs");
+    // AM50 1b: the tree's `load_durable_lock` reads the lock extension; the
+    // rollback test runs the frozen pin copy, whose text must stay the pin's.
+    let pin_durable_lock = include_str!("support/pin_675a9448_durable_lock.rs");
     let block_journal = include_str!("../src/block_journal.rs");
     for (source, signature, pin) in [
         (
@@ -733,7 +739,7 @@ fn the_load_paths_under_test_are_the_pins_code() {
             "1d0c89c2cc6556e2dd8ba267157d035967fd2a37c763be0cecdbe51cfa1c27b3",
         ),
         (
-            persistence,
+            pin_durable_lock,
             "pub fn load_durable_lock(",
             "1ad45dc11be38b17f0ccd47acd65024e6b701343d6eef23630ae29d93471254f",
         ),
@@ -836,7 +842,13 @@ fn a_v14_datadir_loads_through_the_pin_load_paths() {
         ),
         (6, 6, 7, 2)
     );
-    assert_eq!(load_durable_lock(&path).unwrap().unwrap().view, 6);
+    assert_eq!(
+        pin_durable_lock::load_durable_lock(&path)
+            .unwrap()
+            .unwrap()
+            .view,
+        6
+    );
     let (journal, report) = BlockJournal::open(dir.path().join(BLOCK_JOURNAL_FILE)).unwrap();
     assert_eq!(report.records, 1);
     assert_eq!(report.truncated_bytes, 0, "{:?}", report.truncation_reason);

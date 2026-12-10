@@ -4514,6 +4514,12 @@ impl ConsensusService {
         self.engine.restore_restart_view()
     }
 
+    /// AM50 1b: whether the durable lock record read at start marks its
+    /// lock unverified at restore (the Profile-1 start guard).
+    pub fn restored_lock_record_marked(&self) -> bool {
+        self.engine.restored_lock_record_marked()
+    }
+
     /// Cross-client rule: the CP1 anchor Commit QC of a start without a
     /// consensus snapshot. [`Self::run`] hands it to the engine, which
     /// verifies it and jumps to `qc.view + 1` before anything else runs.

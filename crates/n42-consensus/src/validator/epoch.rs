@@ -362,6 +362,16 @@ impl EpochManager {
         (staged_next || !self.carried_epochs.contains(&epoch)).then_some(set)
     }
 
+    /// AM50 LOW-D: notes a held `epoch` (current or in history) as carried
+    /// forward, as the durable lock record says it was when written. No
+    /// effect under fixed membership or for an epoch not held.
+    pub fn note_carried_epoch(&mut self, epoch: u64) {
+        let held = epoch == self.current_epoch || self.historical_sets.contains_key(&epoch);
+        if !self.fixed_membership && self.epoch_length != 0 && held {
+            self.carried_epochs.insert(epoch);
+        }
+    }
+
     /// AM50 1c item (i): whether `epoch`'s set was carried forward.
     pub fn is_carried_epoch(&self, epoch: u64) -> bool {
         self.carried_epochs.contains(&epoch)

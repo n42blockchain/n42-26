@@ -70,6 +70,7 @@ use super::quorum::ConsensusSigningProfile;
 use super::state_machine::ConsensusEngine;
 use super::view_entry::EntryCertificate;
 use crate::error::{ConsensusError, ConsensusResult};
+use crate::vote_log::{DurableLockExt, RestoredLockExt};
 
 /// What set the restart view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,18 @@ pub(crate) struct UnverifiedAtRestore {
     committed: Option<QuorumCertificate>,
     /// `(qc view, reason)` of the failed re-check.
     corruption: Option<(ViewNumber, String)>,
+    /// AM50 1b: the durable lock record read at start (`locked_qc.bin`)
+    /// and its extension, until the restart view consumes it.
+    record: Option<(QuorumCertificate, RestoredLockExt)>,
+    /// AM50 1b source (b): the changes hash persisted in the same record as
+    /// this lock (authoritative for exactly this QC, 1c (ii)).
+    lock_changes: Option<(QuorumCertificate, B256)>,
+    /// n42-52's condition 5: the lock's extension was unreadable, so a
+    /// check of this lock never FAILS.
+    lock_never_fails: Option<QuorumCertificate>,
+    /// The record's extension marked the lock unverified (read by the
+    /// Profile-1 start guard, which ignores the other fields).
+    record_marked: bool,
 }
 
 /// The result of checking a restored QC from the state at hand.
@@ -170,6 +183,10 @@ impl ConsensusEngine {
         // view past what the journals already give.
         let lock = self.round_state.locked_qc().clone();
         let committed = self.round_state.last_committed_qc().clone();
+        // AM50 1b, D2, LOW-D: the extension of the durable lock record, when
+        // the restored lock is that record's QC (native only; Profile 1 and
+        // the other profiles ignore it, the Profile-1 guard excepted).
+        let recheck_lock = self.apply_restored_lock_record(&lock);
         let mut entry_qc: Option<QuorumCertificate> = None;
         let mut unverified_lock = None;
         let mut unverified_committed = None;
@@ -211,11 +228,48 @@ impl ConsensusEngine {
                 Checked::Failed(error) => return Err(Self::refuse_restored_qc(qc, error)),
             }
         }
+        // A marked record whose lock verified above: the cleared mark is
+        // durable first (condition 4), else the lock stays marked.
+        if recheck_lock
+            && unverified_lock.is_none()
+            && entry_qc.as_ref() == Some(&lock)
+            && let Err(error) = self.persist_lock_mark(&lock, false)
+        {
+            tracing::warn!(target: "n42::cl::engine", qc_view = lock.view, %error,
+                "AM50 D2: the lock verifies but its cleared mark could not be written; kept marked");
+            unverified_lock = Some(lock.clone());
+        }
+        // D2: a lock the record marked unverified (or whose extension is
+        // unreadable) at or below the journals' view is checked as well:
+        // verified → the mark is cleared durably; otherwise it stays marked.
+        if recheck_lock && unverified_lock.is_none() && entry_qc.as_ref() != Some(&lock) {
+            match self.check_restored_qc(&lock) {
+                Checked::Verified => self.persist_lock_mark(&lock, false).unwrap_or_else(|error| {
+                    // Condition 4: not cleared unless durable; still marked.
+                    tracing::warn!(target: "n42::cl::engine", qc_view = lock.view, %error,
+                        "AM50 D2: the lock verifies but its cleared mark could not be written; kept marked");
+                    unverified_lock = Some(lock.clone());
+                }),
+                Checked::Uncheckable(reason) => {
+                    tracing::warn!(target: "n42::cl::engine", qc_view = lock.view, %reason,
+                        "AM50 D2: the lock record is marked unverified at restore and still cannot be checked; kept marked");
+                    metrics::counter!("n42_am50_unverified_at_restore_total", "term" => "lock")
+                        .increment(1);
+                    unverified_lock = Some(lock.clone());
+                }
+                Checked::Failed(error) => return Err(Self::refuse_restored_qc(&lock, error)),
+            }
+        }
 
         // Marked before the entry write and the view move, so neither holds
         // the marked QCs (second review N3).
         self.unverified_at_restore.lock = unverified_lock.clone();
         self.unverified_at_restore.committed = unverified_committed.clone();
+        // n42-52's condition 3: the mark is durable FIRST (a failed write
+        // refuses the start), then the entry of L.view + 1 is journalled.
+        if let Some(qc) = unverified_lock.as_ref() {
+            self.persist_lock_mark(qc, true)?;
+        }
         if view > persisted {
             let advance = self.reserve_view_advance(view, false)?;
             if let Some(qc) = entry_qc.as_ref() {
@@ -256,6 +310,98 @@ impl ConsensusEngine {
         // marked; drop them from it.
         self.exclude_unverified_from_view_entry();
         Ok(result)
+    }
+
+    /// AM50 1b: hands the engine the durable lock record read at start
+    /// (`locked_qc.bin`: its QC and extension). Call before
+    /// [`Self::restore_restart_view`], which applies it when the restored
+    /// lock is this QC.
+    pub fn restore_durable_lock_record(&mut self, qc: QuorumCertificate, ext: RestoredLockExt) {
+        self.unverified_at_restore.record_marked =
+            matches!(ext, RestoredLockExt::Present(e) if e.unverified_at_restore);
+        self.unverified_at_restore.record = Some((qc, ext));
+    }
+
+    /// Whether the durable lock record read at start marks its lock
+    /// unverified at restore, whatever the profile (n42-52's condition 1:
+    /// the Profile-1 start guard refuses on it).
+    pub fn restored_lock_record_marked(&self) -> bool {
+        self.unverified_at_restore.record_marked
+    }
+
+    /// Applies the record's extension to the restored lock `lock` (native
+    /// only). Returns whether the lock must be checked even at or below the
+    /// journals' view (marked, or an unreadable extension).
+    fn apply_restored_lock_record(&mut self, lock: &QuorumCertificate) -> bool {
+        let Some((qc, ext)) = self.unverified_at_restore.record.take() else {
+            return false;
+        };
+        if self.signing_profile != ConsensusSigningProfile::Native || &qc != lock || lock.view == 0
+        {
+            return false;
+        }
+        match ext {
+            RestoredLockExt::Absent => false,
+            RestoredLockExt::Present(ext) => {
+                if let Some(changes) = ext.changes_hash {
+                    self.unverified_at_restore.lock_changes = Some((qc.clone(), changes));
+                }
+                if ext.epoch_carried {
+                    let epoch = self.epoch_manager.epoch_for_view(qc.view);
+                    self.epoch_manager.note_carried_epoch(epoch);
+                }
+                ext.unverified_at_restore
+            }
+            RestoredLockExt::Unreadable => {
+                tracing::warn!(target: "n42::cl::engine", qc_view = qc.view, block_hash = %qc.block_hash,
+                    "AM50: the durable lock's extension is unreadable (unknown version or damaged); the lock is restored unverified, with no changes hash, and never FAILS");
+                self.unverified_at_restore.lock_never_fails = Some(qc);
+                true
+            }
+        }
+    }
+
+    /// AM50 1b: the extension written beside `qc` as the durable lock: on
+    /// native only (`None` elsewhere: the plain record, byte for byte).
+    pub(super) fn durable_lock_ext(&self, qc: &QuorumCertificate) -> Option<DurableLockExt> {
+        if self.signing_profile != ConsensusSigningProfile::Native {
+            return None;
+        }
+        Some(DurableLockExt {
+            changes_hash: self.authoritative_changes_hash(qc),
+            unverified_at_restore: self.unverified_at_restore.lock.as_ref() == Some(qc),
+            epoch_carried: self
+                .epoch_manager
+                .exact_validator_set_for_view(qc.view)
+                .is_none(),
+        })
+    }
+
+    /// AM50 1c (ii): the changes hash of `qc`'s block from an authoritative
+    /// source: a verified Decide or this node's own CommitQC
+    /// (`decided_changes_hashes`), or the hash persisted in the same record
+    /// as this exact lock (1b source (b)).
+    fn authoritative_changes_hash(&self, qc: &QuorumCertificate) -> Option<B256> {
+        self.decided_changes_hashes
+            .get(&qc.block_hash)
+            .copied()
+            .or_else(|| match self.unverified_at_restore.lock_changes.as_ref() {
+                Some((record, changes)) if record == qc => Some(*changes),
+                _ => None,
+            })
+    }
+
+    /// Rewrites the durable lock record of `qc` with the mark set or
+    /// cleared (native only; atomic in the vote-log sink). Only `qc` that
+    /// is this node's durable lock is rewritten: never a lower lock.
+    fn persist_lock_mark(&mut self, qc: &QuorumCertificate, marked: bool) -> ConsensusResult<()> {
+        if self.signing_profile != ConsensusSigningProfile::Native || qc != &self.durable_locked_qc
+        {
+            return Ok(());
+        }
+        let mut ext = self.durable_lock_ext(qc).unwrap_or_default();
+        ext.unverified_at_restore = marked;
+        self.vote_log.record_lock_ext(qc, Some(&ext))
     }
 
     /// AM50 items 3 and 7a: whether `qc` is the lock or the last committed
@@ -323,6 +469,16 @@ impl ConsensusEngine {
                 Some(true)
             } else {
                 match self.check_restored_qc(&qc) {
+                    Checked::Verified
+                        if matches!(term, Term::Lock)
+                            && self.persist_lock_mark(&qc, false).is_err() =>
+                    {
+                        // Condition 4: the cleared mark is durable before
+                        // the lock is used as held; retried next time.
+                        tracing::warn!(target: "n42::cl::engine", qc_view = qc.view,
+                            "AM50: the lock verifies but its cleared mark could not be written; kept marked");
+                        None
+                    }
                     Checked::Verified => {
                         tracing::info!(target: "n42::cl::engine", term = term.name(), qc_view = qc.view,
                             block_hash = %qc.block_hash,
@@ -407,6 +563,20 @@ impl ConsensusEngine {
     /// for its block, if any. The lookup is shared by the restore path and
     /// the re-check (AM50 item 3a).
     fn check_restored_qc(&self, qc: &QuorumCertificate) -> Checked {
+        match self.check_restored_qc_inputs(qc) {
+            // Condition 5: an unreadable extension never lets the lock FAIL.
+            Checked::Failed(error)
+                if self.unverified_at_restore.lock_never_fails.as_ref() == Some(qc) =>
+            {
+                Checked::Uncheckable(format!(
+                    "the durable lock's extension is unreadable, so a mismatch is not authoritative: {error}"
+                ))
+            }
+            checked => checked,
+        }
+    }
+
+    fn check_restored_qc_inputs(&self, qc: &QuorumCertificate) -> Checked {
         let Some(set) = self.epoch_manager.known_validator_set_for_view(qc.view) else {
             return Checked::Uncheckable(
                 "the validator set of the certificate's view is not known or staged".into(),
@@ -416,8 +586,11 @@ impl ConsensusEngine {
         // d97cc5d8fd9418bae8b75da33b19efe28d23f0428a46719044595c39440ee309):
         // FAILED only when every input is authoritative. (i) the set is
         // known exactly (not carried forward across a boundary); (ii) a
-        // changes hash comes from a verified Decide (the journalled-block
-        // recompute and the hash stored with L are AM50 1b, not yet here);
+        // changes hash comes from a verified Decide or this node's own
+        // CommitQC, or is the hash persisted with L (AM50 1b source (b); the
+        // journalled-block recompute, source (a), is not available on
+        // n42-26: neither the payload nor the block hash commits to the
+        // native validator changes);
         // (iii) the QC is the node's own durable record (the restored lock
         // and committed QC are). Otherwise a mismatch cannot be checked.
         let exact = self
@@ -450,9 +623,10 @@ impl ConsensusEngine {
             Err(error) => error,
         };
         // Native: a commit QC over validator changes signs a changes hash.
-        // (ii) Only one from a VERIFIED Decide for this block is
-        // authoritative (#170 Delta 2, HIGH-2).
-        if let Some(changes) = self.decided_changes_hashes.get(&qc.block_hash).copied() {
+        // (ii) Only an authoritative hash for this block (a VERIFIED Decide,
+        // this node's own CommitQC, or the hash persisted with L) counts
+        // (#170 Delta 2, HIGH-2).
+        if let Some(changes) = self.authoritative_changes_hash(qc) {
             if changes == B256::ZERO {
                 return fail_or_uncheckable(error, "the signature fails");
             }

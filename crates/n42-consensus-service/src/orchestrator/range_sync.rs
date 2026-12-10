@@ -181,6 +181,17 @@ fn decode_range_block(rlp: Vec<u8>, profile1: bool) -> Result<RangeBlock, String
 }
 
 impl ConsensusService {
+    /// The engine's last committed QC as a strict range anchor, unless it is
+    /// kept unverified at restore (AM50 7a; #170 delta review item 5): a
+    /// marked QC authenticates nothing until it is checked.
+    fn note_committed_strict_anchor(&mut self) {
+        let committed = self.engine.last_committed_qc();
+        if !self.engine.unverified_at_restore(committed) {
+            let hash = committed.block_hash;
+            self.range_catchup.note_strict_anchor(hash);
+        }
+    }
+
     /// Called only when an authenticated block's parent is missing. Returns
     /// true when the range client owns the gap (the caller then skips the
     /// reverse hash walk).
@@ -215,13 +226,7 @@ impl ConsensusService {
             // AM50 (PR #170 second review, LOW-C): a lock or committed QC
             // unverified at restore authenticates nothing until it is
             // checked.
-            if !self
-                .engine
-                .unverified_at_restore(self.engine.last_committed_qc())
-            {
-                self.range_catchup
-                    .note_strict_anchor(self.engine.last_committed_qc().block_hash);
-            }
+            self.note_committed_strict_anchor();
             if !self.engine.unverified_at_restore(self.engine.locked_qc()) {
                 self.range_catchup
                     .note_loose_anchor(self.engine.locked_qc().block_hash);
@@ -313,8 +318,7 @@ impl ConsensusService {
             return false;
         }
         self.range_decoded.retire();
-        self.range_catchup
-            .note_strict_anchor(self.engine.last_committed_qc().block_hash);
+        self.note_committed_strict_anchor();
         counter!("n42_range_catchup_activations_total").increment(1);
         counter!("n42_range_catchup_status_activations_total").increment(1);
         info!(
@@ -598,8 +602,7 @@ impl ConsensusService {
             return;
         }
         let now = std::time::Instant::now();
-        self.range_catchup
-            .note_strict_anchor(self.engine.last_committed_qc().block_hash);
+        self.note_committed_strict_anchor();
         let stop_at = self.range_stop_at();
         let quorum = self.status_quorum();
         let (requests, stopped) =

@@ -1389,7 +1389,8 @@ impl ConsensusEngine {
         if commit_qc.view <= self.durable_locked_qc.view {
             return;
         }
-        match self.vote_log.record_lock(commit_qc) {
+        let ext = self.durable_lock_ext(commit_qc);
+        match self.vote_log.record_lock_ext(commit_qc, ext.as_ref()) {
             Ok(()) => self.durable_locked_qc = commit_qc.clone(),
             Err(error) => tracing::warn!(
                 target: "n42::am35",
@@ -1436,7 +1437,8 @@ impl ConsensusEngine {
                 return Ok(Some(missing));
             }
         }
-        self.vote_log.record_lock(&lock)?;
+        let ext = self.durable_lock_ext(&lock);
+        self.vote_log.record_lock_ext(&lock, ext.as_ref())?;
         if lock.view > self.durable_locked_qc.view {
             self.durable_locked_qc = lock;
         }
@@ -5162,6 +5164,107 @@ mod tests {
 
         assert_eq!(*log.0.lock().unwrap(), ["vote:1", "block:1", "lock:1", "commit:1"]);
         assert!(output_rx.try_recv().is_ok());
+    }
+
+    /// AM50 1b source (b): the lock extension of a CommitQC a native leader
+    /// forms itself carries that QC's changes hash (its own CommitQC is an
+    /// authoritative source, 1c (ii)).
+    #[test]
+    fn test_leader_commit_writes_its_changes_hash_with_the_lock() {
+        use crate::protocol::quorum::{commit_signing_message, signing_message};
+
+        #[derive(Debug, Default)]
+        struct ExtLog(std::sync::Mutex<Vec<(u64, Option<crate::DurableLockExt>)>>);
+        impl VoteLogWriter for ExtLog {
+            fn record_vote(&self, _view: u64) -> ConsensusResult<()> {
+                Ok(())
+            }
+            fn record_commit_vote(&self, _view: u64) -> ConsensusResult<()> {
+                Ok(())
+            }
+            fn record_timeout(&self, _view: u64) -> ConsensusResult<()> {
+                Ok(())
+            }
+            fn record_vote_floor(&self, _view: u64) -> ConsensusResult<()> {
+                Ok(())
+            }
+            fn record_lock_ext(
+                &self,
+                qc: &QuorumCertificate,
+                ext: Option<&crate::DurableLockExt>,
+            ) -> ConsensusResult<()> {
+                self.0.lock().unwrap().push((qc.view, ext.copied()));
+                Ok(())
+            }
+        }
+
+        let (_fresh_engine, sks, vs, _fresh_rx) = make_engine(4, 0);
+        let (output_tx, mut output_rx) = mpsc::channel(64);
+        let log = Arc::new(ExtLog::default());
+        let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+            1,
+            sks[1].clone(),
+            EpochManager::new(vs.clone()),
+            60_000,
+            120_000,
+            output_tx,
+            1,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            0,
+            0,
+            log.clone(),
+        );
+        let block_hash = B256::repeat_byte(0xCA);
+        engine
+            .process_event(ConsensusEvent::BlockReady(block_hash, None))
+            .unwrap();
+        for voter in [0u32, 2] {
+            let vote = Vote {
+                view: 1,
+                block_hash,
+                voter,
+                signature: sks[voter as usize].sign(&signing_message(1, &block_hash)),
+            };
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Vote(vote)))
+                .unwrap();
+        }
+        for voter in [0u32, 2] {
+            let commit_vote = CommitVote {
+                view: 1,
+                block_hash,
+                voter,
+                signature: sks[voter as usize].sign(&commit_signing_message(
+                    1,
+                    &block_hash,
+                    &B256::ZERO,
+                )),
+            };
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::CommitVote(
+                    commit_vote,
+                )))
+                .unwrap();
+        }
+        while output_rx.try_recv().is_ok() {}
+
+        assert_eq!(engine.last_committed_qc().view, 1, "the leader committed");
+        // Its own R2 made the prepare QC(1) the durable lock (no hash: a
+        // prepare-domain lock needs none), so the CommitQC(1) is not
+        // rewritten here; when the leader's lock is below the view (no own
+        // R2, E7a) `advance_durable_lock_on_commit` writes the CommitQC with
+        // this extension.
+        let writes = log.0.lock().unwrap().clone();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        let commit_qc = engine.last_committed_qc().clone();
+        assert_eq!(
+            engine
+                .durable_lock_ext(&commit_qc)
+                .and_then(|ext| ext.changes_hash),
+            Some(B256::ZERO)
+        );
     }
 
     /// A follower that never sent R2 (its import was too slow) still commits

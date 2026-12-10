@@ -1539,9 +1539,18 @@ fn listen_gov5_tcp(net_service: &mut NetworkService, default_port: u16) -> eyre:
 fn refuse_profile1_unverified_restart(
     profile1_node: bool,
     restart: &n42_consensus::RestartView,
+    record_marked: bool,
 ) -> eyre::Result<()> {
     if !profile1_node {
         return Ok(());
+    }
+    // n42-52's format ruling, condition 1: Profile 1 ignores the lock
+    // extension's fields, but a record that marks its lock unverified at
+    // restore refuses the start.
+    if record_marked {
+        return Err(eyre::eyre!(
+            "refusing to start: profile 1: AM50: the durable lock record (locked_qc.bin) marks its lock unverified at restore; Profile 1 never marks a lock, so the record is not this chain's or is damaged"
+        ));
     }
     if restart.unverified_lock.is_some() || restart.unverified_committed.is_some() {
         return Err(eyre::eyre!(
@@ -2980,9 +2989,11 @@ fn main() {
             )
         })?;
 
-        let durable_lock = persistence::load_durable_lock(&vote_log_path).map_err(|e| {
-            eyre::eyre!("failed to read durable consensus lock: {e}")
-        })?;
+        // AM50 1b: the durable lock and its extension (native only; read on
+        // every profile, the Profile-1 guard checks the mark).
+        let durable_lock_record = persistence::load_durable_lock_record(&vote_log_path)
+            .map_err(|e| eyre::eyre!("failed to read durable consensus lock: {e}"))?;
+        let durable_lock = durable_lock_record.as_ref().map(|(qc, _)| qc.clone());
 
         let initial_validator_infos = initial_validator_set.validator_infos();
         let startup_epoch_manager = build_epoch_manager(
@@ -4743,6 +4754,11 @@ fn main() {
                         lcvv,
                         vote_log.clone(),
                     );
+                    // AM50 1b: the record's extension applies when its QC is
+                    // the restored lock (`restore_restart_view`).
+                    if let Some((qc, ext)) = durable_lock_record.clone() {
+                        engine.restore_durable_lock_record(qc, ext);
+                    }
                     // AM38 item 9: no proposal at or below the persisted
                     // current view; this node may have proposed there before
                     // the restart.
@@ -5448,7 +5464,11 @@ fn main() {
                     eyre::eyre!("refusing to start: AM48 1.5b restart view: {e}")
                 })?;
                 info!(target: "n42::cli", persisted_view = restart.persisted, restart_view = restart.view, source = ?restart.source, unverified_lock = ?restart.unverified_lock, unverified_committed = ?restart.unverified_committed, "AM48 1.5b restart view");
-                refuse_profile1_unverified_restart(profile1_node, &restart)?;
+                refuse_profile1_unverified_restart(
+                    profile1_node,
+                    &restart,
+                    orchestrator.restored_lock_record_marked(),
+                )?;
                 let orchestrator = orchestrator;
 
                 task_executor.spawn_critical_task(
@@ -6280,13 +6300,17 @@ mod am50_start_guard_tests {
     #[test]
     fn a_profile1_start_refuses_an_unverified_restored_qc() {
         for (lock, committed) in [(Some(48), None), (None, Some(47)), (Some(48), Some(47))] {
-            let error = refuse_profile1_unverified_restart(true, &restart(lock, committed))
+            let error = refuse_profile1_unverified_restart(true, &restart(lock, committed), false)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("AM50 item 7"), "{error}");
-            refuse_profile1_unverified_restart(false, &restart(lock, committed)).unwrap();
+            refuse_profile1_unverified_restart(false, &restart(lock, committed), true).unwrap();
         }
-        refuse_profile1_unverified_restart(true, &restart(None, None)).unwrap();
+        refuse_profile1_unverified_restart(true, &restart(None, None), false).unwrap();
+        let error = refuse_profile1_unverified_restart(true, &restart(None, None), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("marks its lock unverified"), "{error}");
     }
 
     /// The guards are wired: the restore corruption marker refuses before
@@ -6310,11 +6334,11 @@ mod am50_start_guard_tests {
         }
         let restore = body.find("orchestrator.restore_restart_view()").unwrap();
         let guard = body
-            .find("refuse_profile1_unverified_restart(profile1_node, &restart)?;")
+            .find("refuse_profile1_unverified_restart(\n                    profile1_node,")
             .expect("Profile-1 guard wired");
         assert!(restore < guard);
         assert_eq!(
-            body.matches("refuse_profile1_unverified_restart(profile1_node")
+            body.matches("refuse_profile1_unverified_restart(\n                    profile1_node")
                 .count(),
             1
         );
