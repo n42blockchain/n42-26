@@ -203,3 +203,14 @@ Test `the_four_field_769b4aad_record_is_unreadable` pins the four-field claim:
 The WARN is captured by a minimal global `tracing` subscriber keyed by thread. A scoped one (`with_default`) lost the events when tests ran in parallel, because of tracing's callsite interest cache.
 
 Mutations caught: the WARN removed; a decode error read as Absent.
+
+## 8. Follow-up PR (feat/am50-1b-followup, after #172 merged at c2bad591)
+
+### docs/01 issue 5: n42-52's decision
+The residual replaces "not on any native network before AM50 1b", with four corrections:
+1. "Holds a lock above L" means a **durable** lock: after the node's first Round-2 vote or commit above L. A higher QC adopted only in memory clears the mark only in memory, and a restart before the next R2 vote marks L again.
+2. The bound is **marked + faulty validators ≤ f**, not "restarted ≤ f".
+3. Case-1 locks (the set of L's epoch unknown at restart) also stay marked until that epoch is staged or entered.
+4. For pre-upgrade or unreadable-extension case-2 locks, only a verified QC above L clears the mark: the Decide source never fires, and n42-26 has no journal source.
+
+Added: before a native network with real validators runs this code, a native cell with epochs and a set change must show a rolling restart under that rule. This is not done; c2bad591 has not run in any cell.
