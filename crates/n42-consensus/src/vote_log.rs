@@ -137,6 +137,10 @@ pub struct DurableLockExt {
     /// AM50 1c (i), LOW-D: the set of the lock's epoch was carried forward
     /// (not known exactly) when the record was written.
     pub epoch_carried: bool,
+    /// n42-52's condition 5 across restarts (#172 review MEDIUM-1): the lock
+    /// was restored from an unreadable extension (it may have held a carried
+    /// flag this node cannot read), so a check of it never FAILS.
+    pub never_fails: bool,
 }
 
 /// The lock extension as read at start.

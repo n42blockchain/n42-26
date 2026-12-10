@@ -145,6 +145,7 @@ fn checked_in_ext() -> (QuorumCertificate, DurableLockExt) {
             changes_hash: Some(CHANGES),
             unverified_at_restore: true,
             epoch_carried: true,
+            never_fails: false,
         },
     )
 }
@@ -435,6 +436,7 @@ fn a_verified_decide_writes_its_changes_hash_with_the_lock() {
                         changes_hash: Some(CHANGES),
                         unverified_at_restore: false,
                         epoch_carried: false,
+                        never_fails: false,
                     })
                 )
             );
@@ -509,6 +511,7 @@ fn an_h2_v4_engine_ignores_the_extension_but_reports_the_mark() {
             changes_hash: Some(B256::repeat_byte(9)),
             unverified_at_restore: marked,
             epoch_carried: true,
+            never_fails: false,
         };
         log.record_lock_ext(&lock, Some(&ext)).unwrap();
         // Epochs on (length 30, lock in epoch 0): a carried flag applied
@@ -651,6 +654,36 @@ fn a_failed_mark_write_refuses_the_start() {
         (lock, RestoredLockExt::Absent),
         "L kept as it was"
     );
+}
+
+/// #172 review LOW-2: a marked record whose lock is above the journals'
+/// view and verifies at restart: the restart repairs to L + 1 and the
+/// cleared mark is on disk (written before the entry).
+#[test]
+fn a_marked_lock_that_verifies_at_restart_is_cleared_durably() {
+    let sks = keys(0x48);
+    let lock = prepare_qc(8, &sks, ConsensusSigningProfile::Native);
+    let marked = DurableLockExt {
+        unverified_at_restore: true,
+        ..DurableLockExt::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    open_log(dir.path())
+        .record_lock_ext(&lock, Some(&marked))
+        .unwrap();
+    let (engine, restart) = start(
+        dir.path(),
+        &NATIVE_CASE2,
+        QuorumCertificate::genesis(),
+        open_log(dir.path()),
+    );
+    let restart = restart.unwrap();
+    assert_eq!(
+        (restart.view, restart.source, restart.unverified_lock),
+        (9, RestartViewSource::Certificate, None)
+    );
+    assert!(!engine.unverified_at_restore(engine.locked_qc()));
+    assert!(!ext_of(dir.path()).unverified_at_restore, "cleared durably");
 }
 
 /// Condition 4: a marked lock (case 1, the set of 31 unknown at restart)
@@ -812,10 +845,23 @@ fn an_unreadable_extension_never_fails_the_lock() {
             assert_eq!(restart.unverified_lock, Some(8));
             assert!(engine.restore_corruption().is_none());
             // The mark is written as a readable (version 1) extension with
-            // no changes hash.
+            // no changes hash, and keeps the lock never-FAIL.
             let ext = ext_of(dir.path());
-            assert!(ext.unverified_at_restore);
+            assert!(ext.unverified_at_restore && ext.never_fails);
             assert_eq!(ext.changes_hash, None);
+            drop(engine);
+            // #172 review MEDIUM-1: the second restart (L <= V now, D2
+            // re-check) does not FAIL it either.
+            let second = Start {
+                snapshot_view: 9,
+                lvv: 9,
+                ..NATIVE_CASE2
+            };
+            let (engine, restart) = start(dir.path(), &second, lock.clone(), open_log(dir.path()));
+            let restart = restart.expect("never FAILS at the second restart");
+            assert_eq!(restart.unverified_lock, Some(8));
+            assert!(engine.restore_corruption().is_none());
+            assert!(ext_of(dir.path()).never_fails);
         } else {
             assert!(restart.is_err(), "a plain record: the bitmap check FAILS");
         }

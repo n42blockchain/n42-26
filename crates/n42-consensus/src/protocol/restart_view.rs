@@ -350,7 +350,10 @@ impl ConsensusEngine {
                     let epoch = self.epoch_manager.epoch_for_view(qc.view);
                     self.epoch_manager.note_carried_epoch(epoch);
                 }
-                ext.unverified_at_restore
+                if ext.never_fails {
+                    self.unverified_at_restore.lock_never_fails = Some(qc);
+                }
+                ext.unverified_at_restore || ext.never_fails
             }
             RestoredLockExt::Unreadable => {
                 tracing::warn!(target: "n42::cl::engine", qc_view = qc.view, block_hash = %qc.block_hash,
@@ -368,13 +371,34 @@ impl ConsensusEngine {
             return None;
         }
         Some(DurableLockExt {
-            changes_hash: self.authoritative_changes_hash(qc),
+            changes_hash: self.persistable_changes_hash(qc),
             unverified_at_restore: self.unverified_at_restore.lock.as_ref() == Some(qc),
             epoch_carried: self
                 .epoch_manager
                 .exact_validator_set_for_view(qc.view)
                 .is_none(),
+            // Condition 5 is kept across restarts (#172 review MEDIUM-1).
+            never_fails: self.unverified_at_restore.lock_never_fails.as_ref() == Some(qc),
         })
+    }
+
+    /// The changes hash written with `qc` (#172 review LOW-1): a restart
+    /// treats it as authoritative (1c (ii)), so a wrong one would FAIL an
+    /// honest node. The record's own hash for this exact QC is kept as read;
+    /// a hash from `decided_changes_hashes` is written only when `qc`
+    /// verifies under it (which binds it to `qc`'s view and block), so a
+    /// prepare-domain lock or a mismatched entry stores none.
+    fn persistable_changes_hash(&self, qc: &QuorumCertificate) -> Option<B256> {
+        if let Some((record, changes)) = self.unverified_at_restore.lock_changes.as_ref()
+            && record == qc
+        {
+            return Some(*changes);
+        }
+        let changes = *self.decided_changes_hashes.get(&qc.block_hash)?;
+        let set = self.epoch_manager.known_validator_set_for_view(qc.view)?;
+        super::quorum::verify_commit_qc_with_profile(qc, set, &changes, self.signing_profile)
+            .ok()
+            .map(|()| changes)
     }
 
     /// AM50 1c (ii): the changes hash of `qc`'s block from an authoritative

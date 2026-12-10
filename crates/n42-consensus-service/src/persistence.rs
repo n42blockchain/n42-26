@@ -839,6 +839,7 @@ struct LockExtWire {
     changes_hash: Option<B256>,
     unverified_at_restore: bool,
     epoch_carried: bool,
+    never_fails: bool,
 }
 
 /// The bytes of `locked_qc.bin` for `qc` with the extension `ext`
@@ -855,6 +856,7 @@ pub fn encode_durable_lock(
             changes_hash: ext.changes_hash,
             unverified_at_restore: ext.unverified_at_restore,
             epoch_carried: ext.epoch_carried,
+            never_fails: ext.never_fails,
         })?);
     }
     let mut bytes = Vec::with_capacity(DURABLE_LOCK_MAGIC.len() + 32 + payload.len());
@@ -912,6 +914,7 @@ fn decode_lock_ext(rest: &[u8]) -> n42_consensus::RestoredLockExt {
             changes_hash: wire.changes_hash,
             unverified_at_restore: wire.unverified_at_restore,
             epoch_carried: wire.epoch_carried,
+            never_fails: wire.never_fails,
         }),
         _ => RestoredLockExt::Unreadable,
     }

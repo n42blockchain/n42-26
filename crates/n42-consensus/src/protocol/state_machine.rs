@@ -6609,6 +6609,73 @@ mod tests {
         )));
     }
 
+    /// #172 review LOW-1: a native leader that commits a block with
+    /// validator changes persists exactly the changes hash its CommitQC
+    /// signs; a decided entry the QC does not verify under is not persisted
+    /// (a wrong same-record hash would FAIL an honest node at restart).
+    #[test]
+    fn test_leader_commit_with_changes_persists_the_signed_hash() {
+        use crate::protocol::quorum::{commit_signing_message, signing_message};
+
+        let (mut engine, sks, _vs, mut rx) = make_engine(4, 1);
+        let block_hash = B256::repeat_byte(0xDE);
+        let view = 1u64;
+        let changes = vec![ValidatorChange::Add {
+            address: Address::with_last_byte(0xA5),
+            bls_public_key: test_key(0xA5).public_key(),
+            p2p_peer_id: None,
+        }];
+        engine.epoch_manager.replace_pending_from_proposal(&changes);
+        let changes_hash = engine.epoch_manager.pending_changes_hash();
+        assert_ne!(changes_hash, B256::ZERO);
+
+        engine
+            .process_event(ConsensusEvent::BlockReady(block_hash, None))
+            .expect("block ready");
+        let msg = signing_message(view, &block_hash);
+        for voter in [0u32, 2] {
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Vote(Vote {
+                    view,
+                    block_hash,
+                    voter,
+                    signature: sks[voter as usize].sign(&msg),
+                })))
+                .expect("valid vote");
+        }
+        let msg = commit_signing_message(view, &block_hash, &changes_hash);
+        for voter in [0u32, 2] {
+            let cv = CommitVote {
+                view,
+                block_hash,
+                voter,
+                signature: sks[voter as usize].sign(&msg),
+            };
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::CommitVote(cv)))
+                .expect("valid commit vote");
+        }
+        while rx.try_recv().is_ok() {}
+        let commit_qc = engine.last_committed_qc().clone();
+        assert_eq!(commit_qc.view, 1, "the leader committed");
+        assert_eq!(
+            engine
+                .durable_lock_ext(&commit_qc)
+                .and_then(|ext| ext.changes_hash),
+            Some(changes_hash)
+        );
+        // A decided entry the QC does not verify under is never persisted.
+        engine
+            .decided_changes_hashes
+            .insert(block_hash, B256::repeat_byte(0x77));
+        assert_eq!(
+            engine
+                .durable_lock_ext(&commit_qc)
+                .and_then(|ext| ext.changes_hash),
+            None
+        );
+    }
+
     #[test]
     fn test_late_committed_proposal_recovers_validator_changes_before_boundary() {
         use crate::protocol::quorum::proposal_signing_message;

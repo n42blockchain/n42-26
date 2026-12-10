@@ -145,3 +145,43 @@ Mutations, all caught after the test reshaping noted below:
   - (a) the restore corruption marker refuses;
   - (b) a Profile-1 `locked_qc.bin` marked by the native extension refuses through the Profile-1 guard;
   - (c) the same copy, unmarked, votes.
+
+## 6. Review notes on #172 @ 769b4aad (independent review: APPROVE WITH NOTES)
+
+### MEDIUM-1: condition 5 held at the first restart only
+The mark rewrite at restart 1 saved a version-1 extension with no hash and `epoch_carried = false`. At restart 2 the record read as Present, so the D2 re-check could FAIL it (reproduced by the reviewer: "signers bitmap length mismatch").
+
+Fix: a new field `never_fails` in the version-1 extension. It is set when the lock was restored from an unreadable extension, written with every rewrite of that lock, and read back into `lock_never_fails`. `epoch_carried = true` was not used, because `note_carried_epoch` has no effect with epochs disabled or under fixed membership, while condition 5 is categorical.
+
+The checked-in extended record was regenerated. The pin decoder ignores trailing bytes, and the frozen pin copy (hash-checked) reads it in CI.
+
+Residual: the rewrite replaces the newer version's bytes, so a node that rolls forward again reads `never_fails` instead of its own extension. This is conservative.
+
+The test `an_unreadable_extension_never_fails_the_lock` now runs a second restart (L ≤ V, D2 re-check): it still does not FAIL, and the lock stays marked.
+
+### LOW-1: a persisted hash must bind to L
+`durable_lock_ext` now stores a hash from `decided_changes_hashes` only if L verifies under it, through `verify_commit_qc_with_profile`. That binds the hash to L's view, block and signers. A prepare-domain lock, or an entry for the same block from another QC, stores none.
+
+The record's own hash for this exact QC is kept as read. It was verified when it was first written, and re-verifying it under a carried set could drop an authoritative hash.
+
+New test `test_leader_commit_with_changes_persists_the_signed_hash`: a native leader commits a block with an Add change, its CommitQC's extension carries the signed non-zero hash, and a mismatched decided entry is not persisted.
+
+### LOW-2
+New test `a_marked_lock_that_verifies_at_restart_is_cleared_durably`: a marked record whose lock is above V verifies at restart. The view is repaired to L + 1 and the cleared mark is on disk.
+
+### LOW-3
+The real start path is checked by the mini-cell's `refuse` scenario:
+- (a) the restore corruption marker refuses;
+- (b) a Profile-1 record marked through the extension refuses through the P1 guard;
+- (c) the same copy unmarked votes.
+
+The unit tests stay.
+
+### Docs
+docs/01 issue 5 now reads: "do not restart more than f such validators before the restarted ones hold a lock above L". It also lists locks still marked under d29f7f70 and locks restored from an unreadable extension.
+
+### Mutations
+- The reviewer's X7 (restart clear off) and X8 (leader stores a zero hash): see the result below.
+- New: N1 `never_fails` not persisted; N2 `never_fails` not applied; N3 hash persisted without verifying L.
+
+Result: all five caught (X7 by the LOW-2 test; X8 and N3 by the leader test with changes; N1 and N2 by the second restart of the condition-5 test). The Profile-1 restart path is unchanged (the new code is native only), so the cell was not rerun.
