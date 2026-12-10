@@ -193,3 +193,13 @@ LockExt version 1 with five fields is accepted: `version`, `changes_hash`, `unve
 The v1 layout is exactly these five fields from the first released commit. The branch-only four-field record (769b4aad) reads as Unreadable: its body ends one byte early, so the v1 decoder fails and condition 5 applies. Any later field = version 2.
 
 docs/01 issue 5: n42-52 decides on the residual after its review. Until then the old sentence ("required follow-up (AM50 1b) before this code may run on any native network") stands. The residual text is kept beside it, marked "proposed".
+
+Test `the_four_field_769b4aad_record_is_unreadable` pins the four-field claim:
+- It frames L with the 769b4aad extension (version 1, hash, two flags, under one checksum).
+- The record reads as Unreadable; the pin's decoder still reads the QC.
+- On native the start completes: L is unverified at restore, not FAILED, although it is a lock that FAILS in a plain record.
+- The WARN "extension is unreadable" is logged, and the rewrite is a five-field v1 record (marked, no hash, `never_fails`).
+
+The WARN is captured by a minimal global `tracing` subscriber keyed by thread. A scoped one (`with_default`) lost the events when tests ran in parallel, because of tracing's callsite interest cache.
+
+Mutations caught: the WARN removed; a decode error read as Absent.

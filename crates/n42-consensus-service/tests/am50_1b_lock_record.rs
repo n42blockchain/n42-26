@@ -890,3 +890,128 @@ fn cell_mark_lock_record() {
     assert_eq!(record(dir), (qc.clone(), RestoredLockExt::Present(ext)));
     println!("CELL-MARKED view={} block_hash={}", qc.view, qc.block_hash);
 }
+
+/// Collects every WARN event's message with the thread that emitted it (a
+/// minimal subscriber; the crate has no tracing-subscriber dependency). It
+/// is the global default for this test binary: a scoped default races with
+/// tracing's callsite interest cache when tests run in parallel.
+#[derive(Default, Clone)]
+struct WarnLog(Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>>);
+
+impl WarnLog {
+    fn global() -> &'static WarnLog {
+        static LOG: std::sync::OnceLock<WarnLog> = std::sync::OnceLock::new();
+        LOG.get_or_init(|| {
+            let log = WarnLog::default();
+            tracing::subscriber::set_global_default(log.clone())
+                .expect("the only global subscriber of this test binary");
+            log
+        })
+    }
+
+    /// The WARN messages this thread emitted.
+    fn mine(&self) -> Vec<String> {
+        let me = std::thread::current().id();
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(thread, _)| *thread == me)
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+}
+
+impl tracing::Subscriber for WarnLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap()
+                .push((std::thread::current().id(), message.0));
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// n42-52 ruling F1: the v1 layout is exactly five fields. The branch-only
+/// four-field record of 769b4aad (`version 1, changes_hash, unverified,
+/// carried`, no `never_fails`) reads as Unreadable; on native the lock is
+/// restored unverified at restore, with no hash, never FAILED (a lock that
+/// FAILS in a plain record), and a WARN is logged.
+#[test]
+fn the_four_field_769b4aad_record_is_unreadable() {
+    let five = keys_n(0x90, 5);
+    let message = ConsensusSigningProfile::Native.vote_message(8, hash(8));
+    let mut collector = VoteCollector::new(8, hash(8), 5);
+    for i in 0..4u32 {
+        collector
+            .add_vote(
+                i,
+                ConsensusSigningProfile::Native.sign(&five[i as usize], &message),
+            )
+            .unwrap();
+    }
+    let lock = collector
+        .build_qc_with_profile_message(&set(&five), &message, ConsensusSigningProfile::Native)
+        .unwrap();
+    // The 769b4aad encoder: bincode(QC) ‖ "N42X" ‖ bincode(LockExtWire with
+    // four fields), under one checksum.
+    let mut payload = bincode::serialize(&lock).unwrap();
+    payload.extend_from_slice(b"N42X");
+    payload.extend_from_slice(&bincode::serialize(&(1u8, Some(CHANGES), false, false)).unwrap());
+    let mut bytes = b"N42L".to_vec();
+    bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
+    bytes.extend_from_slice(&payload);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("locked_qc.bin"), &bytes).unwrap();
+    assert_eq!(
+        record(dir.path()),
+        (lock.clone(), RestoredLockExt::Unreadable)
+    );
+    // The pin's decoder still reads the QC.
+    assert_eq!(
+        pin_675a9448_load_durable_lock(&dir.path().join("locked_qc.bin")).unwrap(),
+        Some(lock.clone())
+    );
+
+    let warns = WarnLog::global();
+    let (engine, restart) = start(
+        dir.path(),
+        &NATIVE_CASE2,
+        QuorumCertificate::genesis(),
+        open_log(dir.path()),
+    );
+    let restart = restart.expect("never FAILS");
+    assert_eq!(restart.unverified_lock, Some(8));
+    assert!(engine.unverified_at_restore(engine.locked_qc()));
+    assert!(engine.restore_corruption().is_none());
+    let warns = warns.mine();
+    assert!(
+        warns.iter().any(|w| w.contains("extension is unreadable")),
+        "{warns:?}"
+    );
+    // Rewritten as v1 (five fields): marked, no hash, never-FAIL kept.
+    let ext = ext_of(dir.path());
+    assert!(ext.unverified_at_restore && ext.never_fails);
+    assert_eq!(ext.changes_hash, None);
+}
