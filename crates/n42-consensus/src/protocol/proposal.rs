@@ -793,9 +793,11 @@ impl ConsensusEngine {
         // vote_log fsync MUST succeed before we sign — otherwise a crash after
         // signing but before record could let the recovered node re-vote.
         // The v1.4 entry record for `view` is durable before the watermark.
+        let persist_started = std::time::Instant::now();
         self.ensure_view_entry_durable(view)?;
         self.round_state.record_vote(view);
         self.vote_log.record_vote(view)?;
+        self.view_timing.r1_persist_us = Some(persist_started.elapsed().as_micros() as u64);
 
         // AM38 item 6: remember the justify view behind this vote for the
         // outer node's header-view check.
@@ -859,6 +861,14 @@ impl ConsensusEngine {
             self.imported_parents.remove(&block_hash);
         }
 
+        // Log only: when this view's proposed block was reported imported.
+        if self.view_timing.import_reported.is_none()
+            && self.pending_proposal.as_ref().is_some_and(|pending| {
+                pending.view == self.round_state.current_view() && pending.block_hash == block_hash
+            })
+        {
+            self.view_timing.import_reported = Some(std::time::Instant::now());
+        }
         self.release_import_gated_vote(block_hash)?;
 
         // The commit vote held for this block's execution (Profile 1).

@@ -920,6 +920,124 @@ mod tests {
         assert_eq!(journal.records().unwrap(), vec![record]);
     }
 
+    /// P1a (perf/n42-26): the leader journals its own block in the
+    /// background at seal, before its R2 self-vote. A kill between the seal
+    /// and the end of that append, or between the append and R2, restarts
+    /// consistent: no commit vote and no lock rest on a block that is not
+    /// durable, a torn append is dropped, and the R2 path never appends the
+    /// block twice.
+    #[test]
+    fn leader_eager_append_crash_points_restart_consistent() {
+        use crate::persistence::{FileVoteLog, durable_lock_path, load_vote_log};
+        use n42_consensus::{BlockDurability, VoteLogWriter};
+
+        let view = 7;
+        let block = h(1);
+        let data = block_data(h(0), block, 1, view);
+
+        // Crash point 1: killed during the background append, before its
+        // fdatasync returned (the frame is torn on disk).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let vote_log_path = dir.path().join("vote_log.bin");
+            {
+                let (journal, _) = open(dir.path());
+                let journal = Arc::new(journal);
+                journal.set_persisted_chain(persisted(&[h(0)]));
+                let _log = FileVoteLog::open(vote_log_path.clone())
+                    .unwrap()
+                    .with_block_journal(Arc::clone(&journal));
+                journal.stage_data(block, view, Arc::clone(&data));
+                let writer = Arc::clone(&journal);
+                std::thread::spawn(move || writer.ensure_durable(block).unwrap())
+                    .join()
+                    .unwrap();
+            }
+            // Tear the tail: the kill landed inside the append.
+            let path = dir.path().join(BLOCK_JOURNAL_FILE);
+            let len = std::fs::metadata(&path).unwrap().len();
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(len - 5)
+                .unwrap();
+
+            let (journal, report) = open(dir.path());
+            assert_eq!(report.records, 0, "the torn append is dropped");
+            assert!(report.truncated_bytes > 0);
+            assert!(!journal.is_durable(&block));
+            let votes = load_vote_log(&vote_log_path).unwrap();
+            assert!(votes.last_commit_voted_view < view, "no commit vote was signed");
+            assert!(!durable_lock_path(&vote_log_path).exists(), "no lock was written");
+
+            // After restart the R2 path cannot vote until the block is
+            // staged and made durable again.
+            let journal = Arc::new(journal);
+            journal.set_persisted_chain(persisted(&[h(0)]));
+            let log = FileVoteLog::open(vote_log_path.clone())
+                .unwrap()
+                .with_block_journal(Arc::clone(&journal));
+            assert_eq!(
+                log.ensure_block_durable(view, block).unwrap(),
+                BlockDurability::Unavailable { missing: block }
+            );
+            journal.stage_data(block, view, Arc::clone(&data));
+            assert_eq!(
+                log.ensure_block_durable(view, block).unwrap(),
+                BlockDurability::Durable
+            );
+        }
+
+        // Crash point 2: killed after the background append synced, before
+        // the R2 self-vote. Restart holds the block and no vote.
+        // Crash point 3: no kill; R2 runs after the background append and
+        // finds the block durable without a second append.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let vote_log_path = dir.path().join("vote_log.bin");
+            let path = dir.path().join(BLOCK_JOURNAL_FILE);
+            {
+                let (journal, _) = open(dir.path());
+                let journal = Arc::new(journal);
+                journal.set_persisted_chain(persisted(&[h(0)]));
+                let _log = FileVoteLog::open(vote_log_path.clone())
+                    .unwrap()
+                    .with_block_journal(Arc::clone(&journal));
+                journal.stage_data(block, view, Arc::clone(&data));
+                let writer = Arc::clone(&journal);
+                let stats = std::thread::spawn(move || writer.ensure_durable(block).unwrap())
+                    .join()
+                    .unwrap();
+                assert!(matches!(stats, Durability::Durable(s) if s.blocks == 1));
+            }
+            let (journal, report) = open(dir.path());
+            assert_eq!(report.records, 1);
+            assert!(journal.is_durable(&block));
+            assert!(load_vote_log(&vote_log_path).unwrap().last_commit_voted_view < view);
+            assert!(!durable_lock_path(&vote_log_path).exists());
+
+            let journal = Arc::new(journal);
+            journal.set_persisted_chain(persisted(&[h(0)]));
+            let log = FileVoteLog::open(vote_log_path.clone())
+                .unwrap()
+                .with_block_journal(Arc::clone(&journal));
+            let len_before = std::fs::metadata(&path).unwrap().len();
+            assert_eq!(
+                log.ensure_block_durable(view, block).unwrap(),
+                BlockDurability::Durable
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                len_before,
+                "R2 does not append the block again"
+            );
+            log.record_commit_vote(view).unwrap();
+            drop(log);
+            assert_eq!(load_vote_log(&vote_log_path).unwrap().last_commit_voted_view, view);
+        }
+    }
+
     #[test]
     fn unstaged_block_or_ancestor_is_unavailable() {
         let dir = tempfile::tempdir().unwrap();

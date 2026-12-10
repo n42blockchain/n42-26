@@ -57,6 +57,16 @@ pub struct ViewTiming {
     /// Time spent making the R2 vote durable before signing it (AM35 block
     /// journal + lock + R2 vote-log fsyncs), in microseconds.
     pub r2_persist_us: Option<u64>,
+    /// Log-only split of `r2_persist_us` in microseconds: view entry record,
+    /// block durability (proposal and lock blocks), lock + LockExt record,
+    /// CommitVote record.
+    pub r2_split_us: Option<[u64; 4]>,
+    /// Follower: when the import report of this view's proposed block
+    /// arrived (log only; the R1 vote waits for it).
+    pub import_reported: Option<Instant>,
+    /// Follower: view entry record + R1 vote-log write before signing the
+    /// R1 vote, in microseconds (log only).
+    pub r1_persist_us: Option<u64>,
 }
 
 impl ViewTiming {
@@ -72,6 +82,9 @@ impl ViewTiming {
             prepare_vote_count: 0,
             commit_vote_count: 0,
             r2_persist_us: None,
+            r2_split_us: None,
+            import_reported: None,
+            r1_persist_us: None,
         }
     }
 
@@ -107,11 +120,23 @@ impl ViewTiming {
             .r2_persist_us
             .map(|us| format!("{:.2}ms", us as f64 / 1000.0))
             .unwrap_or_else(|| "-".to_string());
+        let r2_split = self
+            .r2_split_us
+            .map(|[entry, blocks, lock, vote]| {
+                format!(
+                    "{:.2}/{:.2}/{:.2}/{:.2}ms",
+                    entry as f64 / 1000.0,
+                    blocks as f64 / 1000.0,
+                    lock as f64 / 1000.0,
+                    vote as f64 / 1000.0
+                )
+            })
+            .unwrap_or_else(|| "-".to_string());
 
         if self.proposal_sent.is_some() {
             // Leader view
             format!(
-                "leader proposal=@{} R1_collect={} R2_collect={} total={} votes={}+{} r2_persist={}",
+                "leader proposal=@{} R1_collect={} R2_collect={} total={} votes={}+{} r2_persist={} r2_split={}",
                 ms(self.proposal_sent),
                 d(prepare_delta),
                 d(commit_delta),
@@ -119,16 +144,22 @@ impl ViewTiming {
                 self.prepare_vote_count,
                 self.commit_vote_count,
                 r2_persist,
+                r2_split,
             )
         } else {
             // Follower view
             format!(
-                "follower proposal=@{} vote_delay={} commit_vote=@{} total=@{} r2_persist={}",
+                "follower proposal=@{} import_seen=@{} r1_persist={} vote_delay={} commit_vote=@{} total=@{} r2_persist={} r2_split={}",
                 ms(self.proposal_received),
+                ms(self.import_reported),
+                self.r1_persist_us
+                    .map(|us| format!("{:.2}ms", us as f64 / 1000.0))
+                    .unwrap_or_else(|| "-".to_string()),
                 d(vote_delta),
                 ms(self.commit_vote_sent),
                 ms(self.commit_qc_formed),
                 r2_persist,
+                r2_split,
             )
         }
     }
@@ -1425,6 +1456,7 @@ impl ConsensusEngine {
         // v1.4 entry record: durable before the lock, the R2 watermark and
         // the CommitVote signature.
         self.ensure_view_entry_durable(view)?;
+        let entry_done = Instant::now();
         let lock = self.round_state.locked_qc().clone();
         let mut targets = vec![block_hash];
         if lock.block_hash != block_hash && lock.view > 0 {
@@ -1437,14 +1469,24 @@ impl ConsensusEngine {
                 return Ok(Some(missing));
             }
         }
+        let blocks_done = Instant::now();
         let ext = self.durable_lock_ext(&lock);
         self.vote_log.record_lock_ext(&lock, ext.as_ref())?;
         if lock.view > self.durable_locked_qc.view {
             self.durable_locked_qc = lock;
         }
+        let lock_done = Instant::now();
         self.round_state.record_commit_vote(view);
         self.vote_log.record_commit_vote(view)?;
-        self.view_timing.r2_persist_us = Some(started.elapsed().as_micros() as u64);
+        let done = Instant::now();
+        self.view_timing.r2_persist_us = Some(done.duration_since(started).as_micros() as u64);
+        let us = |a: Instant, b: Instant| b.duration_since(a).as_micros() as u64;
+        self.view_timing.r2_split_us = Some([
+            us(started, entry_done),
+            us(entry_done, blocks_done),
+            us(blocks_done, lock_done),
+            us(lock_done, done),
+        ]);
         // Stable text: the mixed-gate kill tool (E9) regex-matches this line.
         tracing::info!(
             target: "n42::am35",

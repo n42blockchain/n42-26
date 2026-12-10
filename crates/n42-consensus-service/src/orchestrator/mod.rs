@@ -3739,6 +3739,7 @@ impl ConsensusService {
             } else {
                 self.cache_pending_block_data(hash, Arc::clone(&data), protected_hashes);
             }
+            self.spawn_leader_journal_append(hash);
             let execution_lineage = self
                 .recent_execution_lineage(hash)
                 .into_iter()
@@ -4787,6 +4788,40 @@ impl ConsensusService {
         };
         journal.stage_data(hash, view, Arc::clone(data));
         self.retry_held_commit_vote();
+    }
+
+    /// P1a (perf/n42-26): journal the leader's own block off the event loop
+    /// as soon as its data is staged at seal, so the leader's R2 self-vote
+    /// usually finds it durable instead of encoding and syncing it inline.
+    /// Followers already do this at import completion
+    /// (`record_eager_import_completion`). Safety is unchanged: the R2 path
+    /// still calls `ensure_durable`, which returns only after the append's
+    /// fdatasync (the journal mutex orders the two writers), so no commit
+    /// vote is signed before the block is durable. A failed background
+    /// append is retried inline by the R2 path. `N42_LEADER_JOURNAL_EAGER=0`
+    /// turns it off (bench A/B).
+    fn spawn_leader_journal_append(&self, hash: B256) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            !std::env::var("N42_LEADER_JOURNAL_EAGER")
+                .is_ok_and(|value| matches!(value.as_str(), "0" | "false" | "off"))
+        });
+        let Some(journal) = self.block_journal.as_ref() else {
+            return;
+        };
+        if !enabled
+            || !journal.holds(&hash)
+            || journal.is_durable(&hash)
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            return;
+        }
+        let journal = Arc::clone(journal);
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = journal.ensure_durable(hash) {
+                warn!(target: "n42::cl::block_journal", %hash, %error, "leader background journal append failed; the R2 path retries it inline");
+            }
+        });
     }
 
     /// AM35: newly staged block data (the held block's own, or a missing
