@@ -2442,6 +2442,10 @@ impl ConsensusService {
             .increment(data.len() as u64);
             debug!(target: "n42::cl::consensus_loop", %hash, "cached leader block data for deferred import");
         }
+        // P1a: the select loop delivers the leader's own block here, not via
+        // `drain_leader_payload_rx`, so start the background journal append
+        // on this path too.
+        self.spawn_leader_journal_append(hash);
 
         if let Some(ref broadcast) = decoded_broadcast
             && broadcast.timestamp > 0
