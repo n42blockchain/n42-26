@@ -24,14 +24,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### Reth 稳定版基线
 
 当前基线为官方 **v2.11.0**，上游 commit
-`b9abbcc1b982755baa9021e6874e2e58936ca65f`，加二十二个 N42 补丁后为
-`1243a6182c7b2a8d348243ded180e44c4ffa6589`。版本、补丁序列与直接依赖以
+`b9abbcc1b982755baa9021e6874e2e58936ca65f` 加二十二个 N42 补丁（按 `reth-source.lock` 顺序，
+补丁集 sha256 `d4d197b589c765d9620279c470349e2603a03319506e85aa4f277990d4fb2fd1`）。版本、补丁序列与直接依赖以
 [`reth-source.lock`](reth-source.lock) 为准；CI 检出官方源并应用 `patches/reth-*.patch`。
+原适配分支提交 `1243a618…` 只存在于 2026-12-10 清理时删除的本地 git 目录，已不存在，仅作历史编号
+（见 devlog-281）；适配源以“上游 b9abbcc1 + 补丁集”按内容定义。
 
 本机原 `../reth` 是包含未提交改动的旧 checkout，不可直接作为当前构建源或覆盖修改。
-已适配源位于 `.artifacts/reth-upgrade-2110/reth-worktree`（分支 `n42/v2.11.0`），同目录的 `reth` 链接指向它；
-在 `.artifacts/reth-upgrade-2110/` 下建 n42-26 的 git worktree，其 `../reth` 即解析到适配源，
-无需改写 Cargo.toml。用 `bash scripts/check-reth-source.sh <reth-source>` 验证源码。
+已适配源位于 `.artifacts/pin-mx7702b/reth`：git HEAD 为上游 b9abbcc1，二十二个补丁为未提交改动
+（文件清单哈希 `5f798b10…ae11`）。在 `.artifacts/pin-mx7702b/` 下建 n42-26 的 git worktree，
+其 `../reth` 即解析到适配源，无需改写 Cargo.toml。用 `bash scripts/check-reth-source.sh <reth-source>` 验证源码。
 
 EVM 为 evm2（reth v2.9.0 起取代 revm）：git `alloy-rs/evm2` rev
 `66687c18b34d3bdbb899f5eb7605070615c03475`；evm2 本体经 `[patch]` 换成 vendored 修复
