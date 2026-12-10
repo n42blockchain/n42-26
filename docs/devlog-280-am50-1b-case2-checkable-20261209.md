@@ -185,3 +185,11 @@ docs/01 issue 5 now reads: "do not restart more than f such validators before th
 - New: N1 `never_fails` not persisted; N2 `never_fails` not applied; N3 hash persisted without verifying L.
 
 Result: all five caught (X7 by the LOW-2 test; X8 and N3 by the leader test with changes; N1 and N2 by the second restart of the condition-5 test). The Profile-1 restart path is unchanged (the new code is native only), so the cell was not rerun.
+
+## 7. n42-52 ruling F1 on #172: the version-1 layout
+
+LockExt version 1 with five fields is accepted: `version`, `changes_hash`, `unverified_at_restore`, `epoch_carried`, `never_fails`.
+
+The v1 layout is exactly these five fields from the first released commit. The branch-only four-field record (769b4aad) reads as Unreadable: its body ends one byte early, so the v1 decoder fails and condition 5 applies. Any later field = version 2.
+
+docs/01 issue 5: n42-52 decides on the residual after its review. Until then the old sentence ("required follow-up (AM50 1b) before this code may run on any native network") stands. The residual text is kept beside it, marked "proposed".
