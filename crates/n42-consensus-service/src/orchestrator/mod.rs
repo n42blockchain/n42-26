@@ -4803,8 +4803,10 @@ impl ConsensusService {
     fn spawn_leader_journal_append(&self, hash: B256) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| {
-            !std::env::var("N42_LEADER_JOURNAL_EAGER")
-                .is_ok_and(|value| matches!(value.as_str(), "0" | "false" | "off"))
+            // Off by default: P1a measured no TPS gain (perf/n42-26 P1A.md);
+            // `N42_LEADER_JOURNAL_EAGER=1` turns it on.
+            std::env::var("N42_LEADER_JOURNAL_EAGER")
+                .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "on"))
         });
         let Some(journal) = self.block_journal.as_ref() else {
             return;

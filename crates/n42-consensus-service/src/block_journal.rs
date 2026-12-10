@@ -126,6 +126,26 @@ pub enum Durability {
     Unavailable { missing: B256 },
 }
 
+/// P1c (perf/n42-26, bound only): `N42_JOURNAL_BOUND=nosync` together with
+/// `N42_BENCH_UNSAFE=1` skips the fdatasync of block journal appends. The
+/// frames are still written, so the journal's bookkeeping is unchanged, but a
+/// power loss can lose blocks the node has voted to commit. It measures the
+/// most any journal scheme can save; never use it on a real chain.
+fn journal_sync_skipped() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| {
+        let skip = std::env::var("N42_JOURNAL_BOUND").is_ok_and(|value| value == "nosync")
+            && std::env::var("N42_BENCH_UNSAFE").is_ok_and(|value| value == "1");
+        if skip {
+            tracing::warn!(
+                target: "n42::cl::block_journal",
+                "N42_JOURNAL_BOUND=nosync: block journal appends are not fsynced (benchmark bound only, not durable)"
+            );
+        }
+        skip
+    })
+}
+
 /// What one durability call wrote.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AppendStats {
@@ -604,7 +624,13 @@ impl BlockJournal {
             .and_then(|_| inner.file.write_all(&buffer));
         let write_us = started.elapsed().as_micros() as u64;
         let sync_started = Instant::now();
-        let synced = written.and_then(|_| inner.file.sync_data());
+        let synced = written.and_then(|_| {
+            if journal_sync_skipped() {
+                Ok(())
+            } else {
+                inner.file.sync_data()
+            }
+        });
         let sync_us = sync_started.elapsed().as_micros() as u64;
         if let Err(error) = synced {
             // Roll the partial append back so the next open does not see it;
