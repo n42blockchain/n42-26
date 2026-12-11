@@ -133,6 +133,8 @@ pub struct FrameQueue {
     /// block to be applied (`mark_mined` of a full block is ~35 ms). Apart
     /// from `inner`, so the child does not queue behind a marking.
     frontiers: parking_lot::Mutex<VecDeque<((u64, B256), QueuePosition)>>,
+    /// `Inner::pending` as of the last change, read without the lock.
+    pending_now: std::sync::atomic::AtomicUsize,
     time_to_live: Duration,
 }
 
@@ -149,6 +151,7 @@ impl FrameQueue {
             inner: parking_lot::Mutex::new(Inner::default()),
             applied: parking_lot::Condvar::new(),
             frontiers: parking_lot::Mutex::new(VecDeque::new()),
+            pending_now: std::sync::atomic::AtomicUsize::new(0),
             time_to_live,
         }
     }
@@ -167,6 +170,13 @@ impl FrameQueue {
 
     fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
         self.inner.lock()
+    }
+
+    /// Publishes `inner.pending` for [`Self::pending`]; called under the
+    /// lock after every change of it.
+    fn publish_pending(&self, inner: &Inner) {
+        self.pending_now
+            .store(inner.pending, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Queues a frame the caller has just put into `store`, with its
@@ -207,11 +217,13 @@ impl FrameQueue {
             })
             .collect();
         if left == 0 {
+            self.publish_pending(&inner);
             return 0;
         }
         let sequence = inner.next;
         inner.next += 1;
         inner.pending += left;
+        self.publish_pending(&inner);
         inner.by_root.insert(root, sequence);
         inner.entries.insert(
             sequence,
@@ -242,6 +254,7 @@ impl FrameQueue {
             // Another block took this height: give back what the first took.
             Some(false) => {
                 Self::revert_locked(&mut inner, number);
+                self.publish_pending(&inner);
                 metrics::counter!("n42_frame_queue_replaced_blocks_total").increment(1);
             }
             None => {}
@@ -316,6 +329,7 @@ impl FrameQueue {
             if let Some((_, block)) = inner.recent.iter_mut().rev().find(|(n, _)| *n == number) {
                 block.extend(taken);
             }
+            self.publish_pending(&inner);
             if chunks.peek().is_some() {
                 // Fair hand-over: a waiting walk, push or child gets the
                 // lock before the next chunk.
@@ -332,6 +346,7 @@ impl FrameQueue {
     pub fn revert_mined(&self, number: u64) {
         let mut inner = self.lock();
         Self::revert_locked(&mut inner, number);
+        self.publish_pending(&inner);
     }
 
     fn revert_locked(inner: &mut Inner, number: u64) {
@@ -440,7 +455,7 @@ impl FrameQueue {
 
     /// Transactions not yet mined.
     pub fn pending(&self) -> usize {
-        self.lock().pending
+        self.pending_now.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Unmined transactions of up to `WALK_FRAMES` frames from `cursor` on,
