@@ -102,8 +102,11 @@ pub struct ParallelRun<C: ConfigureEvm> {
     /// Candidates the EVM refused, with every later one of the same sender
     /// in its batch: left to the serial loop, in candidate order.
     pub skipped: Vec<usize>,
-    /// The batches' changes, merged and checked.
+    /// The batches' changes, merged and checked (empty when `sharded`).
     pub merged: MergedBatches,
+    /// The batches' changes kept apart and indexed by shard, in place of
+    /// `merged` ([`execute_batches_sharded`]).
+    pub sharded: Option<crate::sharded_output::ShardedOutput>,
     /// Accounts the transfers touched and left unchanged, for the block's
     /// bundle (`restored_slots`).
     pub touched: Vec<(Address, AccountInfo)>,
@@ -390,11 +393,84 @@ where
     Ok(committed)
 }
 
-/// What one batch hands back: the candidates it skipped, its bundle, the
-/// accounts it touched and left unchanged, and its times (open, run, bundle,
-/// whole; microseconds) with the direct path's counts.
+/// Hands a sharded run's transfers to the block executor without their
+/// state ([`execute_batches_sharded`]): their hashes, for the restored-slot
+/// key, and nothing else. Their receipts are made here, in the order given
+/// (the block's), on the worker pool, with the cumulative gas a commit one
+/// after another gives them, by the executor's own receipt builder. The
+/// caller puts them ahead of the finished output's receipts (there are
+/// none: no transaction may follow) and adds `gas_used` to its gas.
+/// Refused unless nothing was committed before.
+pub fn commit_detached<E, T>(
+    executor: &mut TrackingExecutor<E>,
+    executed: Vec<(B256, N42TxType, evm2::TxResult<T>)>,
+) -> Result<(Vec<Receipt>, Committed), Refused>
+where
+    E: BlockExecutor,
+    T: evm2::EvmTypes,
+    evm2::TxResult<T>: Send,
+{
+    use rayon::prelude::*;
+    use reth_evm::{ReceiptBuilder as _, ReceiptBuilderCtx};
+    let mut committed = Committed::default();
+    let mut cumulative = Vec::with_capacity(executed.len());
+    for (_, _, result) in &executed {
+        committed.gas_used += result.tx_gas_used();
+        committed.regular_gas_used += result.execution_gas_spent();
+        committed.state_gas_used += result.state_gas_spent();
+        cumulative.push(committed.gas_used);
+    }
+    executor
+        .commit_detached_hashes(executed.iter().map(|(hash, _, _)| *hash))
+        .map_err(|err| Refused::Commit(err.to_string()))?;
+    let receipts = executed
+        .into_par_iter()
+        .with_min_len(2048)
+        .zip(cumulative)
+        .map(|((_, tx_type, result), cumulative_gas_used)| {
+            crate::evm_config::N42ReceiptBuilder.build_receipt::<T>(ReceiptBuilderCtx {
+                tx_type,
+                result,
+                cumulative_gas_used,
+            })
+        })
+        .collect();
+    Ok((receipts, committed))
+}
+
+/// A batch's changes: checked, for the merge, or also split by shard.
+enum BatchBundle {
+    Checked(crate::graft_fold::CheckedBundle),
+    Part(crate::sharded_output::ShardPart),
+}
+
+/// What one batch hands back: its place among the batches, the candidates
+/// it skipped, its bundle, the accounts it touched and left unchanged, and
+/// its times (open, run, bundle, whole; microseconds) with the direct path's
+/// counts.
 type BatchOut =
-    Result<(Vec<usize>, crate::graft_fold::CheckedBundle, Vec<(Address, AccountInfo)>, [u64; 4], (u64, u64)), Refused>;
+    Result<(usize, Vec<usize>, BatchBundle, Vec<(Address, AccountInfo)>, [u64; 4], (u64, u64)), Refused>;
+
+/// [`execute_batches`] with the batches' changes kept apart and indexed by
+/// shard ([`crate::sharded_output`]) instead of merged into one map: the run's
+/// `sharded` holds them and its `merged` is empty.
+pub fn execute_batches_sharded<C, D>(
+    config: &C,
+    env: &EvmEnvFor<C>,
+    keys: &[(Address, Address)],
+    convert: &(dyn Fn(usize) -> Recovered<EvmTxOf<C>> + Sync),
+    open: &(dyn Fn() -> Option<D> + Sync),
+    direct: Option<&DirectTransfers<EvmTxOf<C>>>,
+) -> Result<ParallelRun<C>, Refused>
+where
+    C: ConfigureEvm + Sync,
+    EvmEnvFor<C>: Sync,
+    D: evm2::evm::Database + Send + 'static,
+    evm2::TxResult<TypesOf<C>>: Send + Sync + Default,
+    EvmTxOf<C>: alloy_consensus::Transaction,
+{
+    run_batches(config, env, keys, convert, open, direct, true)
+}
 
 /// Runs the candidates' transfers in batches on the build pool, each batch on
 /// an EVM from `config` with `env` over a database `open` returns (a view of
@@ -418,6 +494,25 @@ pub fn execute_batches<C, D>(
     convert: &(dyn Fn(usize) -> Recovered<EvmTxOf<C>> + Sync),
     open: &(dyn Fn() -> Option<D> + Sync),
     direct: Option<&DirectTransfers<EvmTxOf<C>>>,
+) -> Result<ParallelRun<C>, Refused>
+where
+    C: ConfigureEvm + Sync,
+    EvmEnvFor<C>: Sync,
+    D: evm2::evm::Database + Send + 'static,
+    evm2::TxResult<TypesOf<C>>: Send + Sync + Default,
+    EvmTxOf<C>: alloy_consensus::Transaction,
+{
+    run_batches(config, env, keys, convert, open, direct, false)
+}
+
+fn run_batches<C, D>(
+    config: &C,
+    env: &EvmEnvFor<C>,
+    keys: &[(Address, Address)],
+    convert: &(dyn Fn(usize) -> Recovered<EvmTxOf<C>> + Sync),
+    open: &(dyn Fn() -> Option<D> + Sync),
+    direct: Option<&DirectTransfers<EvmTxOf<C>>>,
+    sharded: bool,
 ) -> Result<ParallelRun<C>, Refused>
 where
     C: ConfigureEvm + Sync,
@@ -451,7 +546,7 @@ where
     // 80-150 ms of a full block's build (loop138-139).
     let slots: Vec<std::sync::OnceLock<Executed<C>>> = (0..keys.len()).map(|_| std::sync::OnceLock::new()).collect();
     let micros = |at: std::time::Instant| at.elapsed().as_micros() as u64;
-    let run_batch = |members: &Vec<&Vec<usize>>| -> BatchOut {
+    let run_batch = |id: usize, members: &Vec<&Vec<usize>>| -> BatchOut {
         let batch_at = std::time::Instant::now();
         // The parent's state: the direct path reads through it into the
         // batch state, and the batch's EVM, when one is made, reads it under
@@ -533,8 +628,13 @@ where
         let merge_at = std::time::Instant::now();
         // Checked here, on the batch's thread: the merge only enters it.
         let bundle = crate::graft_fold::CheckedBundle::new(state.take_bundle()).map_err(Refused::Fold)?;
+        let bundle = if sharded {
+            BatchBundle::Part(crate::sharded_output::ShardPart::new(bundle))
+        } else {
+            BatchBundle::Checked(bundle)
+        };
         let touched = state.take_touched();
-        Ok((skipped, bundle, touched, [open_us, run_us, micros(merge_at), micros(batch_at)], (direct_hits, delegated)))
+        Ok((id, skipped, bundle, touched, [open_us, run_us, micros(merge_at), micros(batch_at)], (direct_hits, delegated)))
     };
     // Each batch's bundle is merged here as the batch finishes, beside the
     // batches still running: a full block's merge after the last of them was
@@ -544,18 +644,20 @@ where
     // Room for every sender and recipient, and for the block's own accounts
     // the fold enters afterwards.
     let capacity = keys.len() * 2 + 64;
-    let mut merger = match merge_map::take(capacity) {
-        Some(state) => crate::graft_fold::BatchMerger::with_state(state),
-        None => crate::graft_fold::BatchMerger::with_capacity(capacity),
+    let mut merger = match (sharded, merge_map::take(capacity)) {
+        (true, _) => crate::graft_fold::BatchMerger::default(),
+        (false, Some(state)) => crate::graft_fold::BatchMerger::with_state(state),
+        (false, None) => crate::graft_fold::BatchMerger::with_capacity(capacity),
     };
+    let mut parts: Vec<Option<crate::sharded_output::ShardPart>> = (0..batches.len()).map(|_| None).collect();
     let mut failed = None;
     let (send, results) = std::sync::mpsc::channel::<BatchOut>();
     pool.in_place_scope(|scope| {
-        for members in &batches {
+        for (id, members) in batches.iter().enumerate() {
             let (send, run_batch) = (send.clone(), &run_batch);
             scope.spawn(move |_| {
                 // The receiver outlives the scope.
-                let _ = send.send(run_batch(members));
+                let _ = send.send(run_batch(id, members));
             });
         }
         drop(send);
@@ -564,7 +666,7 @@ where
                 continue;
             }
             match result {
-                Ok((s, bundle, t, [open, run, merge, whole], (hits, delegated))) => {
+                Ok((id, s, bundle, t, [open, run, merge, whole], (hits, delegated))) => {
                     skipped.extend(s);
                     touched.extend(t);
                     open_us += open;
@@ -574,8 +676,13 @@ where
                     phases.direct_hits += hits;
                     phases.direct_delegated += delegated;
                     let fold_at = std::time::Instant::now();
-                    if let Err(refused) = merger.add(bundle) {
-                        failed = Some(Refused::Fold(refused));
+                    match bundle {
+                        BatchBundle::Checked(bundle) => {
+                            if let Err(refused) = merger.add(bundle) {
+                                failed = Some(Refused::Fold(refused));
+                            }
+                        }
+                        BatchBundle::Part(part) => parts[id] = Some(part),
                     }
                     fold_us += micros(fold_at);
                 }
@@ -592,18 +699,30 @@ where
     phases.open_ms_sum = open_us / 1000;
     phases.run_ms_sum = run_us / 1000;
     phases.batch_merge_ms_sum = merge_us / 1000;
-    // The reverts' one sorted set, on the pool the batches have left.
-    let merged = pool.install(|| merger.finish());
+    let (merged, sharded) = if sharded {
+        // The shards' index, one task per shard on the pool the batches
+        // have left; the batches in their order.
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        if parts.len() != batches.len() {
+            return Err(Refused::NotParallel(NotParallel::Failed(0, "a batch's part is missing".to_owned())));
+        }
+        let sharded = pool.install(|| crate::sharded_output::ShardedOutput::build(parts)).map_err(Refused::Fold)?;
+        (MergedBatches::default(), Some(sharded))
+    } else {
+        // The reverts' one sorted set, on the pool the batches have left.
+        let merged = pool.install(|| merger.finish());
+        // The next block's map is made while this one's output is used.
+        merge_map::prepare(capacity);
+        (merged, None)
+    };
     phases.merge_ms = (fold_us + micros(at)) / 1000;
-    // The next block's map is made while this one's output is used.
-    merge_map::prepare(capacity);
     // Candidate order, as the serial builder would have laid the block out
     // (each sender's transfers were run in that order, and the merge does
     // not care): the slots are in that order already.
     let executed: Vec<Executed<C>> = slots.into_iter().filter_map(|slot| slot.into_inner()).collect();
     skipped.sort_unstable();
     phases.collect_ms = at.elapsed().as_millis() as u64;
-    Ok(ParallelRun { executed, skipped, merged, touched, phases })
+    Ok(ParallelRun { executed, skipped, merged, sharded, touched, phases })
 }
 
 /// `N42_MERGE_PREFAULT=1`: the batches' merge enters a block's accounts into
@@ -1338,6 +1457,77 @@ mod tests {
         }
     }
 
+    /// A block of transfers through the sharded path
+    /// ([`execute_batches_sharded`], [`commit_detached`], the executor's
+    /// own finish, [`crate::sharded_output::ShardedBlock`]): the bundle it
+    /// materializes, the receipts and the gas equal the stock import's, and
+    /// every account the sharded readers answer is the bundle's. Several
+    /// batches credit the same new recipients (conflicts), zero-value
+    /// transfers touch an account and leave it, and the fees go to the
+    /// beneficiary (the executor's own change).
+    #[test]
+    fn the_sharded_build_equals_the_sequential_execution() {
+        let mut txs = Vec::new();
+        for from in 1..=29u64 {
+            for nonce in 0..300u64 {
+                let to = if nonce % 50 == 7 { addr(35) } else { addr(1_000 + (from * 7 + nonce) % 400) };
+                let value = if to == addr(35) { 0 } else { 1 + nonce };
+                txs.push(transfer(from, nonce, to, value));
+            }
+        }
+        let built = block_with(&txs, 300_000_000);
+        let header = built.header().clone();
+        let body = BlockBody { transactions: built.body().transactions.clone(), ommers: Vec::new(), withdrawals: Some(Vec::new().into()) };
+        let block = RecoveredBlock::new_unhashed(Block { header, body }, built.senders().to_vec());
+        let reference = stock(&block);
+        for direct in [false, true] {
+            let c = config();
+            let env = c.evm_env(block.header()).expect("env");
+            let convert = |i: usize| Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(txs[i].inner()), txs[i].signer());
+            let direct_path = direct.then(|| {
+                DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("the fork has the direct path")
+            });
+            let db = parent();
+            let run = execute_batches_sharded(&c, &env, &keys(&txs), &convert, &|| Some(db.clone()), direct_path.as_ref())
+                .expect("the batches run");
+            assert!(run.skipped.is_empty());
+            assert!(run.phases.batches >= 3, "{} batches", run.phases.batches);
+            assert!(run.merged.is_empty());
+            let shards = run.sharded.expect("sharded");
+            assert!(shards.conflicts() >= 100, "{} conflicts", shards.conflicts());
+
+            use alloy_consensus::transaction::TxHashRef as _;
+            let transactions = &block.body().transactions;
+            let ctx = c.context_for_block(block.sealed_block()).expect("ctx");
+            let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(parent(), env.clone()), ctx);
+            ex.apply_pre_execution_changes().expect("pre");
+            let results: Vec<_> = run
+                .executed
+                .into_iter()
+                .map(|e| {
+                    let tx = &transactions[e.index];
+                    (*tx.tx_hash(), alloy_consensus::TransactionEnvelope::tx_type(tx), e.result)
+                })
+                .collect();
+            let (receipts, committed) = commit_detached::<_, TypesOf<N42EvmConfig>>(&mut ex, results).expect("the commit");
+            let touched = if ex.keeps_touched() { run.touched } else { Vec::new() };
+            let mut ours = ex.finish().expect("the executor's own end");
+            let sharded = crate::sharded_output::ShardedBlock::new(shards, std::mem::take(&mut ours.state), touched)
+                .expect("not stale");
+            let mut spliced = receipts;
+            spliced.append(&mut ours.result.receipts);
+            ours.result.receipts = spliced;
+            ours.result.gas_used += committed.gas_used;
+            ours.state = sharded.materialize().expect("materializes");
+            assert_same(&ours, &reference, &format!("sharded (direct {direct})"));
+            assert!(restored_slots_for(restored_key(&config(), &block)).is_some(), "the hashes are recorded");
+            for (address, account) in &reference.state.state {
+                assert_eq!(sharded.account(address), Some(account), "{address}");
+            }
+            assert_eq!(sharded.accounts().len(), reference.state.state.len());
+        }
+    }
+
     /// `txs` through the batches on evm2 alone and with the direct path, on
     /// Cancun and on Prague: the same skipped set, the same results (status,
     /// gas, refund, floor, output, logs), the same touched accounts and,
@@ -1784,6 +1974,59 @@ mod tests {
         );
         let ms = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
         let mut rows: Vec<[f64; 7]> = Vec::new();
+        // `N42_BENCH_SHARDED=1`: the sharded path (REFACTOR-E1 rev 2), its
+        // critical path (batches with the shards' index, the detached
+        // commit, the executor's own finish, the sharded block, the QMDB
+        // operations' account list) and the bundle made off the path.
+        if std::env::var("N42_BENCH_SHARDED").is_ok_and(|v| v == "1") {
+            let mut rows: Vec<[f64; 7]> = Vec::new();
+            for round in 0..rounds {
+                let at = std::time::Instant::now();
+                let run = execute_batches_sharded(&c, &env, &keys, &convert, &|| Some(db.clone()), Some(&direct))
+                    .expect("the batches run");
+                let run_ms = ms(at);
+                let phases = run.phases;
+                let ctx = c.context_for_block(block.sealed_block()).expect("ctx");
+                let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(db.clone(), env.clone()), ctx);
+                ex.apply_pre_execution_changes().expect("pre");
+                let at = std::time::Instant::now();
+                let results: Vec<_> = run.executed.into_iter().map(|e| (hashes[e.index], types[e.index], e.result)).collect();
+                let (receipts, _) = commit_detached::<_, TypesOf<N42EvmConfig>>(&mut ex, results).expect("the commit");
+                let commit_ms = ms(at);
+                let at = std::time::Instant::now();
+                let out = ex.finish().expect("the executor's own end");
+                let shards = run.sharded.expect("sharded");
+                let conflicts = shards.conflicts();
+                let sharded = crate::sharded_output::ShardedBlock::new(shards, out.state, Vec::new()).expect("not stale");
+                let finish_ms = ms(at);
+                let at = std::time::Instant::now();
+                let listed = build_pool().install(|| sharded.accounts().len());
+                let list_ms = ms(at);
+                let at = std::time::Instant::now();
+                let bundle = sharded.materialize().expect("materializes");
+                let materialize_ms = ms(at);
+                assert_eq!(bundle.state.len(), listed);
+                assert!(listed as u64 >= count + recipients, "every sender and recipient");
+                let at = std::time::Instant::now();
+                drop((bundle, sharded, receipts));
+                let drop_ms = ms(at);
+                println!(
+                    "round {round}: sharded run {run_ms:.1} (partition {} batches {} index {}) conflicts {conflicts} commit {commit_ms:.1} finish {finish_ms:.1} list {list_ms:.1} | off path: materialize {materialize_ms:.1} drop {drop_ms:.1}",
+                    phases.partition_ms, phases.groups_ms, phases.merge_ms
+                );
+                rows.push([run_ms, phases.groups_ms as f64, phases.merge_ms as f64, commit_ms, finish_ms, list_ms, materialize_ms]);
+            }
+            let median = |k: usize| {
+                let mut v: Vec<f64> = rows.iter().skip(2).map(|r| r[k]).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            println!(
+                "SHARDED_STAGES median_ms run={:.1} batches={:.0} index={:.0} commit={:.1} finish={:.1} list={:.1} materialize_off_path={:.1}",
+                median(0), median(1), median(2), median(3), median(4), median(5), median(6)
+            );
+            return;
+        }
         for round in 0..rounds {
             let at = std::time::Instant::now();
             let run = execute_batches(&c, &env, &keys, &convert, &|| Some(db.clone()), Some(&direct)).expect("the batches run");

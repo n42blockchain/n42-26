@@ -301,6 +301,7 @@ where
             touched: HashMap::new(),
             pending: None,
             pending_fold: None,
+            detached: false,
         }
     }
 
@@ -342,6 +343,9 @@ pub struct TrackingExecutor<E> {
     /// The parallel transfer batches' merged changes, folded into the bundle
     /// at the end (`graft_fold`).
     pending_fold: Option<crate::graft_fold::MergedBatches>,
+    /// Transfers committed whose receipts and state the caller keeps
+    /// (`parallel_build::commit_detached`): no transaction may follow them.
+    detached: bool,
 }
 
 /// An account a transaction touched and left unchanged, without its code.
@@ -397,6 +401,16 @@ fn add_touched(state: &mut reth_evm::BundleState, touched: HashMap<Address, Acco
         state.state_size += account.size_hint();
         state.state.insert(address, account);
     }
+}
+
+/// [`add_touched`] over a list, the first entry of an address winning, as
+/// the executor's map keeps it.
+pub(crate) fn add_touched_list(state: &mut reth_evm::BundleState, touched: &[(Address, AccountInfo)]) {
+    let mut map = HashMap::with_capacity(touched.len());
+    for (address, info) in touched {
+        map.entry(*address).or_insert_with(|| info.clone());
+    }
+    add_touched(state, map);
 }
 
 /// Folds the parallel batches' merge, when there is one, into the finished
@@ -525,6 +539,39 @@ impl<E: BlockExecutor> TrackingExecutor<E> {
         self.pending_fold.is_some()
     }
 
+    /// Whether this block's root counts touched and unchanged accounts.
+    pub const fn keeps_touched(&self) -> bool {
+        self.keeps_touched
+    }
+
+    /// Records transfers executed apart whose receipts and state changes the
+    /// caller keeps and splices into the finished output
+    /// (`parallel_build::commit_detached`): only their hashes, for the
+    /// restored-slot key. Refused after any other transaction, and no
+    /// transaction may follow.
+    pub(crate) fn commit_detached_hashes(
+        &mut self,
+        hashes: impl IntoIterator<Item = B256>,
+    ) -> Result<(), BlockExecutionError> {
+        if self.pending.is_some() || self.pending_fold.is_some() || self.detached || !self.inner.receipts().is_empty() {
+            return Err(BlockExecutionError::other(std::io::Error::other(
+                "detached transfers must be the block's first and only transactions",
+            )));
+        }
+        self.tx_hashes.extend(hashes);
+        self.detached = true;
+        Ok(())
+    }
+
+    fn refuse_after_detached(&self) -> Result<(), BlockExecutionError> {
+        if self.detached {
+            return Err(BlockExecutionError::other(std::io::Error::other(
+                "no transaction may follow detached transfers",
+            )));
+        }
+        Ok(())
+    }
+
     /// Record a locally executed transfer whose changes are in the pending
     /// fold. Only the execution module may bypass the ordinary
     /// per-transaction path.
@@ -533,6 +580,7 @@ impl<E: BlockExecutor> TrackingExecutor<E> {
         hash: B256,
         output: E::TransactionResultWithState,
     ) -> Result<GasOutput, BlockExecutionError> {
+        self.refuse_after_detached()?;
         if self.pending.is_some() || !output.result().pending_state.is_empty() {
             return Err(BlockExecutionError::other(std::io::Error::other(
                 "preexecuted transfer overlaps pending execution or carries its own state",
@@ -615,6 +663,7 @@ where
         transaction: impl ExecutorTx<Self>,
         f: impl FnOnce(&TxResult<<Self::Evm as Evm>::EvmTypes>, TxStateChanges<'_>) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
+        self.refuse_after_detached()?;
         let (tx_env, recovered) = ExecutableTxParts::into_parts(transaction);
         let hash = *recovered.tx().tx_hash();
         let capture = crate::dirty_storage::Capture::start();
@@ -641,6 +690,7 @@ where
         &mut self,
         transaction: impl ExecutorTx<Self>,
     ) -> Result<Self::TransactionResultWithState, BlockExecutionError> {
+        self.refuse_after_detached()?;
         let (tx_env, recovered) = ExecutableTxParts::into_parts(transaction);
         let hash = *recovered.tx().tx_hash();
         let capture = crate::dirty_storage::Capture::start();
@@ -660,6 +710,7 @@ where
         &mut self,
         output: Self::TransactionResultWithState,
     ) -> Result<GasOutput, BlockExecutionError> {
+        self.refuse_after_detached()?;
         if let Some((hash, changed, touched)) = self.pending.take() {
             self.record(hash, changed, touched);
         }

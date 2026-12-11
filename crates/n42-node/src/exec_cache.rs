@@ -113,17 +113,21 @@ impl ExecutionOutputCache for RethExecutionOutputCache {
         if old_hash == new_hash {
             return true;
         }
-        let Some(output) =
-            reth_evm::payload_cache::take_payload_execution::<CachedPayloadData>(&old_hash)
-        else {
+        // A block built with a sharded output may not have its whole output
+        // filed yet: it is filed under the new hash from here on.
+        let sharded = crate::sharded_block::rekey(old_hash, new_hash);
+        let output = reth_evm::payload_cache::take_payload_execution::<CachedPayloadData>(&old_hash);
+        if output.is_none() && !sharded {
             return false;
-        };
+        }
         let transactions_root = reth_evm::payload_cache::payload_transactions_root(&old_hash);
         reth_evm::payload_cache::remove_payload_transactions_root(&old_hash);
         if let Some(root) = transactions_root {
             reth_evm::payload_cache::store_payload_transactions_root(new_hash, root);
         }
-        reth_evm::payload_cache::store_payload_execution(new_hash, output);
+        if let Some(output) = output {
+            reth_evm::payload_cache::store_payload_execution(new_hash, output);
+        }
         // Shared execution keeps a broadcast copy under the builder's hash;
         // followers know the block by its normalized hash.
         if let Some(shared) =
@@ -360,8 +364,8 @@ fn take_built_gov5_roots(hash: &B256) -> Option<(B256, B256)> {
 
 /// The QMDB operations of a block's state changes in the tree's canonical
 /// order. The ordering buffer is owned here, before the tree lock is taken.
-pub(crate) fn gov5_sorted_operations<C>(
-    state: &reth_trie_common::bundle_state::BundleState,
+pub(crate) fn gov5_sorted_operations<C, S: crate::qmdb_state::BlockAccounts + ?Sized>(
+    state: &S,
     restored: &[n42_execution::RestoredSlot],
     chain_spec: &C,
     timestamp: u64,

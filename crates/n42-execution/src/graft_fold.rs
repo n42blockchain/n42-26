@@ -97,7 +97,7 @@ pub fn refused_count() -> u64 {
     REFUSED.load(Ordering::Relaxed)
 }
 
-fn refuse<T>(err: FoldRefused) -> Result<T, FoldRefused> {
+pub(crate) fn refuse<T>(err: FoldRefused) -> Result<T, FoldRefused> {
     REFUSED.fetch_add(1, Ordering::Relaxed);
     tracing::warn!(target: "n42::graft", reason = %err, "parallel graft refused");
     Err(err)
@@ -134,7 +134,7 @@ impl MergedBatches {
     }
 }
 
-fn debits(original: Option<&AccountInfo>, info: &AccountInfo) -> bool {
+pub(crate) fn debits(original: Option<&AccountInfo>, info: &AccountInfo) -> bool {
     let (balance, nonce) = original.map_or((U256::ZERO, 0), |o| (o.balance, o.nonce));
     info.balance < balance || info.nonce != nonce
 }
@@ -192,6 +192,16 @@ impl CheckedBundle {
             return refuse(FoldRefused::Reverts(address));
         }
         Ok(Self(bundle))
+    }
+
+    /// The checked bundle.
+    pub(crate) fn into_inner(self) -> BundleState {
+        self.0
+    }
+
+    /// A copy of a bundle [`Self::new`] has checked already.
+    pub(crate) const fn checked(bundle: BundleState) -> Self {
+        Self(bundle)
     }
 }
 
@@ -366,7 +376,7 @@ fn loaded_status(original: Option<&AccountInfo>) -> AccountStatus {
 /// The bundle account and revert of one transition from `original` (the
 /// parent's) to `info`, as reth's accumulator makes them: the status from
 /// the pair, never copied from either side.
-fn transition(original: Option<AccountInfo>, info: AccountInfo) -> (BundleAccount, Option<AccountRevert>) {
+pub(crate) fn transition(original: Option<AccountInfo>, info: AccountInfo) -> (BundleAccount, Option<AccountRevert>) {
     let previous_status = loaded_status(original.as_ref());
     let had_no_nonce_and_code = original.as_ref().is_none_or(|o| o.nonce == 0 && o.is_empty_code_hash());
     let t = TransitionAccount {
@@ -393,7 +403,7 @@ fn transition(original: Option<AccountInfo>, info: AccountInfo) -> (BundleAccoun
 /// account had no nonce and no code after the batches, so it had none in the
 /// parent either. Only `Changed` is the batches' own status carried on. The
 /// revert is then the one transition from the parent's account.
-fn sequential(original: Option<AccountInfo>, serial: BundleAccount) -> (BundleAccount, Option<AccountRevert>) {
+pub(crate) fn sequential(original: Option<AccountInfo>, serial: BundleAccount) -> (BundleAccount, Option<AccountRevert>) {
     let previous_status = loaded_status(original.as_ref());
     let status = match serial.status {
         AccountStatus::Changed => {

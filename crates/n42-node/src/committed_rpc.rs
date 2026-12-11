@@ -1068,6 +1068,17 @@ fn response(id: Id<'_>, answer: Result<Value, ErrorObjectOwned>) -> MethodRespon
 
 impl<S> CommittedLatest<S> {
     fn action(&self, request: &Request<'_>) -> Action {
+        // RB-1b: an own block's header from its publication at seal.
+        if request.method == "eth_getHeaderByHash"
+            && crate::build_on_output::header_at_seal()
+            && let Some(answer) = request
+                .params
+                .as_deref()
+                .and_then(|params| serde_json::from_str::<(B256,)>(params.get()).ok())
+                .and_then(|(hash,)| crate::build_on_output::header_answer(hash))
+        {
+            return Action::Answer(Ok(answer));
+        }
         if !reads_latest(&request.method) {
             return Action::Forward(None);
         }

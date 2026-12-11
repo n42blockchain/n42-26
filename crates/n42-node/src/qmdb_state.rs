@@ -17,7 +17,7 @@ use n42_twig_core::qmdb_compat::{
 use n42_tx_types::{Block, Receipt};
 use reth_execution_types::BlockExecutionOutput;
 use reth_primitives_traits::SealedBlock;
-use reth_trie_common::bundle_state::BundleState;
+use reth_trie_common::bundle_state::{BundleAccount, BundleState};
 use std::collections::HashSet;
 
 /// Apply the additional state that Gov5 replay-v2 inserts after sealing the source block-zero
@@ -105,14 +105,14 @@ pub fn gov5_unchanged_account_rule_active_from_genesis(genesis: &Genesis) -> boo
 /// value. Other accounts emit only changed slots. Ordering is deliberately left to
 /// `QmdbCompatTree::apply_sorted_ops`, which rejects duplicates and sorts by hashed key exactly
 /// once immediately before mutation.
-pub fn gov5_qmdb_operations(state: &BundleState) -> Vec<QmdbOperation> {
+pub fn gov5_qmdb_operations<S: BlockAccounts + ?Sized>(state: &S) -> Vec<QmdbOperation> {
     // Every operation hashes its key. A full native block changes about 190k
     // accounts, which took about 25 ms on the importing thread; the order of
     // the result is not significant (callers sort by key), so large changes
     // are derived on the rayon pool.
-    if state.state.len() >= PARALLEL_OPERATIONS_FROM {
+    if state.account_count() >= PARALLEL_OPERATIONS_FROM {
         use rayon::prelude::*;
-        let accounts: Vec<_> = state.state.iter().collect();
+        let accounts = state.account_list();
         return accounts
             .par_iter()
             .with_min_len(1024)
@@ -125,11 +125,52 @@ pub fn gov5_qmdb_operations(state: &BundleState) -> Vec<QmdbOperation> {
                 left
             });
     }
-    let mut operations = Vec::with_capacity(state.state_size);
-    for (address, account) in &state.state {
+    let mut operations = Vec::with_capacity(state.account_count());
+    for (address, account) in state.account_list() {
         push_account_operations(&mut operations, address, account);
     }
     operations
+}
+
+/// The accounts of a block's state that its QMDB operations are derived
+/// from: the block's bundle, or the leader's sharded output
+/// ([`n42_execution::sharded_output::ShardedBlock`]), which answers exactly
+/// the accounts the block's bundle would hold.
+pub trait BlockAccounts: Sync {
+    /// Every account, in no order.
+    fn account_list(&self) -> Vec<(&alloy_primitives::Address, &BundleAccount)>;
+    /// One account.
+    fn account_of(&self, address: &alloy_primitives::Address) -> Option<&BundleAccount>;
+    /// How many accounts, about.
+    fn account_count(&self) -> usize;
+}
+
+impl BlockAccounts for BundleState {
+    fn account_list(&self) -> Vec<(&alloy_primitives::Address, &BundleAccount)> {
+        self.state.iter().collect()
+    }
+
+    fn account_of(&self, address: &alloy_primitives::Address) -> Option<&BundleAccount> {
+        self.state.get(address)
+    }
+
+    fn account_count(&self) -> usize {
+        self.state.len()
+    }
+}
+
+impl BlockAccounts for n42_execution::sharded_output::ShardedBlock {
+    fn account_list(&self) -> Vec<(&alloy_primitives::Address, &BundleAccount)> {
+        self.accounts()
+    }
+
+    fn account_of(&self, address: &alloy_primitives::Address) -> Option<&BundleAccount> {
+        self.account(address)
+    }
+
+    fn account_count(&self) -> usize {
+        self.len()
+    }
 }
 
 /// Accounts from which [`gov5_qmdb_operations`] derives in parallel.
@@ -236,14 +277,14 @@ pub fn with_gov5_prague_system_caller(operations: &mut Vec<QmdbOperation>) {
 /// and never for a zero value: that would be the deletion of a leaf that is not there, which
 /// neither side records. Keys never repeat: the bundle's own storage writes are excluded and
 /// the restored list is deduplicated.
-pub fn gov5_qmdb_operations_with_restored(
-    state: &BundleState,
+pub fn gov5_qmdb_operations_with_restored<S: BlockAccounts + ?Sized>(
+    state: &S,
     restored: &[RestoredSlot],
 ) -> Vec<QmdbOperation> {
     let mut operations = gov5_qmdb_operations(state);
     let mut seen = HashSet::with_capacity(restored.len());
     for (address, slot, original) in restored {
-        let Some(account) = state.state.get(address) else {
+        let Some(account) = state.account_of(address) else {
             continue;
         };
         if account.was_destroyed()
@@ -306,8 +347,8 @@ where
 /// - D5: a slot changed and restored within the block gets no op (no
 ///   restored-slot rewrite).
 /// - D3: no system caller leaf.
-pub fn gov5_block_operations<C>(
-    state: &BundleState,
+pub fn gov5_block_operations<C, S: BlockAccounts + ?Sized>(
+    state: &S,
     restored: &[RestoredSlot],
     chain_spec: &C,
     timestamp: u64,
@@ -318,8 +359,8 @@ where
     if profile1_write_rules_at(chain_spec, timestamp) {
         let mut operations = gov5_qmdb_operations(state);
         let unchanged: HashSet<_> = state
-            .state
-            .iter()
+            .account_list()
+            .into_iter()
             .filter(|(_, account)| {
                 !account.was_destroyed()
                     && account.info.is_some()

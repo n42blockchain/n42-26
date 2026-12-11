@@ -16,6 +16,7 @@ mod parallel_tests;
 pub mod precompile_random;
 pub mod read_log;
 pub mod restored_slots;
+pub mod sharded_output;
 pub mod sender_warmup;
 pub mod state_diff;
 pub mod upfront_cost;

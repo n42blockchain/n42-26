@@ -39,6 +39,62 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("N42_BUILD_ON_OUTPUT").is_ok_and(|v| v == "1"))
 }
 
+/// RB-1b (`N42_E1_HEADER_AT_SEAL=1`, perf branch only): the E=1 owner
+/// answers `eth_getHeaderByHash` for an own block from its published header
+/// ([`header_answer`]), as soon as the block is sealed, instead of once the
+/// engine holds the block. A delegated key (RB-1) votes on that header; the
+/// owner's engine may not hold the block yet. Refused outside RB-1
+/// ([`header_at_seal_refusal`]).
+pub fn header_at_seal() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_E1_HEADER_AT_SEAL").is_ok_and(|v| v == "1"))
+}
+
+/// Why this node must not start with `N42_E1_HEADER_AT_SEAL=1` or
+/// `N42_E1_SHARDED_OUTPUT=1`, or `None` when it may (or both are off): both
+/// are rule-breaking or unproven bench switches, never on a Profile-1
+/// genesis; the header answer serves RB-1 only and needs the published
+/// headers.
+pub fn header_at_seal_refusal(profile1_node: bool) -> Option<String> {
+    let var = |name: &str| std::env::var(name).ok();
+    let sharded = var("N42_E1_SHARDED_OUTPUT").as_deref() == Some("1");
+    let at_seal = var("N42_E1_HEADER_AT_SEAL").as_deref() == Some("1");
+    if !sharded && !at_seal {
+        return None;
+    }
+    let refuse = |why: &str| Some(format!("N42_E1_SHARDED_OUTPUT / N42_E1_HEADER_AT_SEAL refused: {why}"));
+    if var("N42_BENCH_UNSAFE").as_deref() != Some("1") {
+        return refuse("bench-only switches; set N42_BENCH_UNSAFE=1");
+    }
+    if profile1_node {
+        return refuse("the genesis is Profile 1");
+    }
+    if at_seal && var("N42_E1_HEADER_VOTE").as_deref() != Some("1") {
+        return refuse("the header answer at seal serves RB-1 only (N42_E1_HEADER_VOTE=1)");
+    }
+    if at_seal && !enabled() {
+        return refuse("the header answer at seal needs the published headers (N42_BUILD_ON_OUTPUT=1)");
+    }
+    None
+}
+
+/// The `eth_getHeaderByHash` result for the own block `hash` once it is
+/// published ([`header_at_seal`]): the header as reth's RPC gives it, without
+/// the block size (not part of the hash). `None` otherwise: reth answers.
+pub fn header_answer(hash: B256) -> Option<serde_json::Value> {
+    if !header_at_seal() {
+        return None;
+    }
+    header_answer_of(&sealed(hash)?.header)
+}
+
+/// `header`'s `eth_getHeaderByHash` result: reth's answer for the same
+/// block, without the block size.
+fn header_answer_of(header: &SealedHeader) -> Option<serde_json::Value> {
+    let sealed = alloy_consensus::Sealed::new_unchecked(header.header().clone(), header.hash());
+    serde_json::to_value(alloy_rpc_types_eth::Header::from_sealed(sealed)).ok()
+}
+
 /// How long a build waits for its parent's output to be published.
 pub const SEALED_WAIT: Duration = Duration::from_millis(500);
 
@@ -48,11 +104,45 @@ const COMMIT_WAIT: Duration = Duration::from_secs(2);
 /// Own blocks kept; a child reads at most a short chain of them.
 const KEPT: usize = 4;
 
-/// An own block, sealed under its normalized header, with its execution output.
+/// An own block, sealed under its normalized header, with its state.
 #[derive(Debug)]
 pub struct SealedOutput {
     pub header: SealedHeader,
-    pub output: Arc<BlockExecutionOutput<Receipt>>,
+    pub state: SealedState,
+}
+
+/// What a child reads an own block's state from.
+#[derive(Debug)]
+pub enum SealedState {
+    /// The builder's execution output.
+    Output(Arc<BlockExecutionOutput<Receipt>>),
+    /// The builder's sharded output (`N42_E1_SHARDED_OUTPUT=1`), which
+    /// answers every account exactly as the output's bundle would; the
+    /// bundle itself is made later, off the critical path.
+    Sharded(Arc<n42_execution::sharded_output::ShardedBlock>),
+}
+
+impl SealedState {
+    /// The block's account, as its bundle holds it.
+    pub fn account(&self, address: &Address) -> Option<&reth_trie_common::bundle_state::BundleAccount> {
+        match self {
+            Self::Output(output) => output.state.account(address),
+            Self::Sharded(block) => block.account(address),
+        }
+    }
+
+    /// [`BundleState::storage`] on the block's bundle.
+    pub fn storage(&self, address: &Address, slot: U256) -> Option<U256> {
+        self.account(address).and_then(|account| account.storage_slot(slot))
+    }
+
+    /// [`BundleState::bytecode`] on the block's bundle.
+    pub fn bytecode(&self, hash: &B256) -> Option<reth_primitives_traits::Bytecode> {
+        match self {
+            Self::Output(output) => output.state.bytecode(hash).map(Bytecode),
+            Self::Sharded(block) => block.bytecode(hash).map(Bytecode),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -71,10 +161,14 @@ fn record(hash: B256, entry: Option<Arc<SealedOutput>>) {
     let mut registry = lock.lock().unwrap_or_else(|error| error.into_inner());
     registry.blocks.retain(|(held, _)| *held != hash);
     registry.blocks.push_back((hash, entry));
+    let mut evicted = Vec::new();
     while registry.blocks.len() > KEPT {
-        registry.blocks.pop_front();
+        evicted.extend(registry.blocks.pop_front());
     }
     published.notify_all();
+    drop(registry);
+    // A sharded block's state may be freed here: not on this thread.
+    crate::sharded_block::drop_off_path(evicted);
 }
 
 /// Publishes an own block for a child built on it. Its header must hash to
@@ -84,7 +178,16 @@ pub fn publish(header: SealedHeader, output: Arc<BlockExecutionOutput<Receipt>>)
     if !enabled() {
         return;
     }
-    record(header.hash(), Some(Arc::new(SealedOutput { header, output })));
+    record(header.hash(), Some(Arc::new(SealedOutput { header, state: SealedState::Output(output) })));
+}
+
+/// [`publish`] for a block whose builder kept its output sharded: `block`
+/// must be the state of exactly its transactions on its parent.
+pub fn publish_sharded(header: SealedHeader, block: Arc<n42_execution::sharded_output::ShardedBlock>) {
+    if !enabled() {
+        return;
+    }
+    record(header.hash(), Some(Arc::new(SealedOutput { header, state: SealedState::Sharded(block) })));
 }
 
 /// Records that the own block `hash` will not be published, so a build
@@ -243,8 +346,8 @@ struct SealedParentState {
 }
 
 impl SealedParentState {
-    fn bundle(&self) -> &BundleState {
-        &self.sealed.output.state
+    fn state(&self) -> &SealedState {
+        &self.sealed.state
     }
 }
 
@@ -256,7 +359,7 @@ fn unavailable() -> ProviderError {
 
 impl AccountReader for SealedParentState {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
-        match self.bundle().account(address) {
+        match self.state().account(address) {
             Some(account) => Ok(account.info.as_ref().map(Into::into)),
             None => self.inner.basic_account(address),
         }
@@ -265,7 +368,7 @@ impl AccountReader for SealedParentState {
 
 impl StateProvider for SealedParentState {
     fn storage(&self, address: Address, slot: B256) -> ProviderResult<Option<U256>> {
-        match self.bundle().storage(&address, U256::from_be_bytes(slot.0)) {
+        match self.state().storage(&address, U256::from_be_bytes(slot.0)) {
             Some(value) => Ok((!value.is_zero()).then_some(value)),
             None => self.inner.storage(address, slot),
         }
@@ -274,8 +377,8 @@ impl StateProvider for SealedParentState {
 
 impl BytecodeReader for SealedParentState {
     fn bytecode_by_hash(&self, hash: &B256) -> ProviderResult<Option<Bytecode>> {
-        match self.bundle().bytecode(hash) {
-            Some(code) => Ok(Some(Bytecode(code))),
+        match self.state().bytecode(hash) {
+            Some(code) => Ok(Some(code)),
             None => self.inner.bytecode_by_hash(hash),
         }
     }
@@ -416,6 +519,43 @@ mod tests {
         }
     }
 
+    /// RB-1b: the header answered at seal is reth's answer for the block
+    /// but for the size, and a delegated key reads from it the header that
+    /// hashes to the block's hash.
+    #[test]
+    fn the_header_answered_at_seal_is_the_engine_answer() {
+        let header = SealedHeader::seal_slow(Header {
+            parent_hash: B256::repeat_byte(3),
+            number: 9,
+            timestamp: 11,
+            gas_limit: 30_000_000,
+            gas_used: 21_000,
+            state_root: B256::repeat_byte(4),
+            receipts_root: B256::repeat_byte(5),
+            base_fee_per_gas: Some(7),
+            withdrawals_root: Some(B256::repeat_byte(6)),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::repeat_byte(8)),
+            requests_hash: Some(B256::repeat_byte(9)),
+            extra_data: alloy_primitives::Bytes::from_static(b"n42"),
+            ..Default::default()
+        });
+        let ours = header_answer_of(&header).expect("serializes");
+        let sealed = alloy_consensus::Sealed::new_unchecked(header.header().clone(), header.hash());
+        let mut engine = serde_json::to_value(alloy_rpc_types_eth::Header::from_consensus(
+            sealed,
+            None,
+            Some(U256::from(1234u64)),
+        ))
+        .expect("serializes");
+        engine.as_object_mut().expect("an object").remove("size");
+        assert_eq!(ours, engine);
+        let parsed: alloy_consensus::Header = serde_json::from_value(ours).expect("a header");
+        assert_eq!(parsed.hash_slow(), header.hash());
+        assert_eq!(&parsed, header.header());
+    }
+
     fn sealed_on(parent: B256, number: u64, bundle: BundleState) -> Arc<SealedOutput> {
         let header = SealedHeader::seal_slow(Header {
             parent_hash: parent,
@@ -425,10 +565,10 @@ mod tests {
         });
         Arc::new(SealedOutput {
             header,
-            output: Arc::new(BlockExecutionOutput {
+            state: SealedState::Output(Arc::new(BlockExecutionOutput {
                 state: bundle,
                 result: Default::default(),
-            }),
+            })),
         })
     }
 

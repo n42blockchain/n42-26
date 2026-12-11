@@ -1,6 +1,7 @@
 pub mod attestation_store;
 pub mod blob_port;
 pub mod build_on_output;
+pub mod sharded_block;
 mod components;
 pub mod committed_rpc;
 pub mod cp1_history;

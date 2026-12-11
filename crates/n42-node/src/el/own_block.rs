@@ -133,6 +133,9 @@ fn prepare(
     .into_sealed_header();
     stage("rebuild", rebuild_started);
     let (parent_hash, state_root) = (header.parent_hash, header.state_root);
+    if let Some(held) = crate::sharded_block::get(&hash) {
+        return prepare_sharded(hash, header, built, held, store);
+    }
     let (output, senders) =
         reth_evm::payload_cache::take_payload_execution::<CachedExecution>(&hash)
             .ok_or("no_builder_output")?;
@@ -183,6 +186,89 @@ fn prepare(
         reth_evm::payload_cache::store_payload_execution(hash, (output, senders));
         return Err("qmdb_commit_refused");
     }
+    reth_evm::payload_cache::remove_payload_transactions_root(&hash);
+    Ok(BuiltPayloadExecutedBlock {
+        recovered_block: Arc::new(RecoveredBlock::new_sealed(sealed, senders)),
+        execution_output: output,
+        hashed_state: Arc::new(hashed_state),
+        trie_updates: Arc::default(),
+    })
+}
+
+/// How long the insert of a block built with a sharded output waits for
+/// its whole output.
+const MATERIALIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`prepare`] for a block whose builder kept its output sharded
+/// (`N42_E1_SHARDED_OUTPUT=1`): the child can be built on the sharded state
+/// at once, the QMDB candidate is committed first, and the engine gets the
+/// block only with its whole output, complete (made off the path,
+/// `crate::sharded_block`). A whole output that is not complete in time is
+/// never inserted: `newPayload` takes the block.
+fn prepare_sharded(
+    hash: alloy_primitives::B256,
+    header: reth_primitives_traits::SealedHeader,
+    built: Arc<RecoveredBlock<Block>>,
+    held: Arc<crate::sharded_block::Held>,
+    store: &crate::qmdb_state_root::Gov5QmdbStateRootStore,
+) -> Result<BuiltPayloadExecutedBlock<N42Primitives>, &'static str> {
+    let stage = |name: &'static str, since: std::time::Instant| {
+        metrics::histogram!("n42_own_block_insert_ms", "stage" => name)
+            .record(since.elapsed().as_secs_f64() * 1000.0);
+    };
+    let (parent_hash, state_root) = (header.parent_hash, header.state_root);
+    // The whole output in the payload cache, for the insert or for
+    // `newPayload` to reuse.
+    let complete = || {
+        let started = std::time::Instant::now();
+        let outcome = held.wait_complete(MATERIALIZE_WAIT);
+        stage("materialize_wait", started);
+        match outcome {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => Err("sharded_output_incomplete"),
+            None => Err("sharded_output_late"),
+        }
+    };
+    // A child can be built on this block from here on: its header hashes to
+    // the block's hash and the state is the builder's.
+    crate::build_on_output::publish_sharded(header.clone(), Arc::clone(&held.block));
+    let Some(binding) = store.prepared_binding(parent_hash, state_root).ok().flatten() else {
+        complete()?;
+        return Err("no_bound_candidate");
+    };
+    let started = std::time::Instant::now();
+    let committed = store.commit_bound_candidate(parent_hash, hash, state_root, binding);
+    stage("qmdb_commit", started);
+    if !matches!(committed, Ok(Some(root)) if root == state_root) {
+        tracing::warn!(target: "n42::el", %hash, ?committed, "own block's QMDB candidate was not committed");
+        complete()?;
+        return Err("qmdb_commit_refused");
+    }
+    complete()?;
+    let (output, senders) =
+        reth_evm::payload_cache::take_payload_execution::<CachedExecution>(&hash).ok_or("no_builder_output")?;
+    // Complete before the insert: the materializer filed it only after it
+    // held every account the sharded readers answered.
+    if output.result.receipts.len() != built.body().transactions.len() {
+        tracing::error!(target: "n42::el", %hash, "the sharded block's whole output does not match its body");
+        return Err("sharded_output_mismatch");
+    }
+    let output = Arc::new(output);
+    let (hashed_state, body) = rayon::join(
+        || {
+            let started = std::time::Instant::now();
+            let hashed = hashed_post_state(&output.state);
+            stage("hashed_state", started);
+            hashed
+        },
+        || {
+            let started = std::time::Instant::now();
+            let body = Arc::unwrap_or_clone(built).into_block().body;
+            stage("body", started);
+            body
+        },
+    );
+    let sealed = reth_primitives_traits::SealedBlock::from_sealed_parts(header, body);
     reth_evm::payload_cache::remove_payload_transactions_root(&hash);
     Ok(BuiltPayloadExecutedBlock {
         recovered_block: Arc::new(RecoveredBlock::new_sealed(sealed, senders)),

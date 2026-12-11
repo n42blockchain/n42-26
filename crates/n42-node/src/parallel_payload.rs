@@ -89,6 +89,16 @@ fn move_executed<T: Send>(
     }
 }
 
+/// A sharded prefix handed to the executor without its state
+/// ([`parallel_build::commit_detached`]): its receipts and gas, spliced into
+/// the finished output, and its changes kept by shard.
+struct Detached {
+    receipts: Vec<n42_tx_types::Receipt>,
+    gas_used: u64,
+    shards: n42_execution::sharded_output::ShardedOutput,
+    touched: Vec<(Address, evm2::evm::AccountInfo)>,
+}
+
 #[expect(clippy::type_complexity)]
 fn into_parts<'a, F, E, A, N>(
     builder: BasicBlockBuilder<'a, F, E, A, N>,
@@ -340,6 +350,17 @@ where
     // Transactions root of a block that is exactly the parallel prefix, derived
     // on a helper thread while the prefix is committed: (transaction count, job).
     let mut early_transactions_root: Option<(usize, std::thread::JoinHandle<B256>)> = None;
+    // N42_E1_SHARDED_OUTPUT=1: a prefix that fills the block keeps the
+    // batches' changes sharded (REFACTOR-E1 rev 2), for a block whose roots
+    // the H2-v4 normalization replaces and whose QMDB root this builder
+    // derives; its receipts are spliced in at the finish.
+    let shard_output = n42_execution::sharded_output::enabled()
+        && skip_state_root
+        && !is_amsterdam
+        && crate::payload::builder_state_root_replaced()
+        && !n42_consensus_service::orchestrator::shared_execution_enabled()
+        && crate::payload::builder_qmdb_store().is_some();
+    let mut detached: Option<Detached> = None;
     let mut replay = std::collections::VecDeque::new();
     // The batches reproduce Cancun to Osaka; Amsterdam's block access list
     // needs every transaction's own changes.
@@ -452,14 +473,25 @@ where
             let batch_config = parallel_build::batch_config(&evm_config);
             let direct =
                 DirectTransfers::for_env(&batch_env, n42_execution::direct_transfer::shape_of);
-            let run = parallel_build::execute_batches(
-                &batch_config,
-                &batch_env,
-                &keys,
-                &convert,
-                &open,
-                direct.as_ref(),
-            );
+            let run = if shard_output && !keeps_cache {
+                parallel_build::execute_batches_sharded(
+                    &batch_config,
+                    &batch_env,
+                    &keys,
+                    &convert,
+                    &open,
+                    direct.as_ref(),
+                )
+            } else {
+                parallel_build::execute_batches(
+                    &batch_config,
+                    &batch_env,
+                    &keys,
+                    &convert,
+                    &open,
+                    direct.as_ref(),
+                )
+            };
             if cancel.is_cancelled() {
                 return Ok(BuildOutcome::Cancelled);
             }
@@ -473,6 +505,7 @@ where
                     executed,
                     skipped,
                     merged,
+                    sharded,
                     touched,
                     phases,
                 } = run;
@@ -515,6 +548,18 @@ where
                     .into_iter()
                     .zip(executed)
                     .map(|((hash, tx_type, _), executed)| (hash, tx_type, executed.result));
+                if let Some(shards) = sharded {
+                    // The receipts are made here and spliced in at the
+                    // finish; the state stays in the shards.
+                    let (receipts, committed) = parallel_build::commit_detached::<
+                        _,
+                        parallel_build::TypesOf<N42EvmConfig>,
+                    >(&mut builder.executor, results.collect())?;
+                    let touched = if builder.executor.keeps_touched() { touched } else { Vec::new() };
+                    let detached =
+                        Detached { receipts, gas_used: committed.gas_used, shards, touched };
+                    return Ok((order, skipped, fees, committed, phases, Some(detached)));
+                }
                 let scope = if keeps_cache {
                     CacheScope::All
                 } else {
@@ -522,11 +567,12 @@ where
                 };
                 let committed =
                     parallel_build::commit_run(&mut builder.executor, results, merged, touched, scope)?;
-                Ok((order, skipped, fees, committed, phases))
+                Ok((order, skipped, fees, committed, phases, None))
             });
             let commit_ms = commit_started.elapsed().as_millis() as u64;
             match handed {
-                Ok((order, skipped, fees, committed, phases)) => {
+                Ok((order, skipped, fees, committed, phases, kept_apart)) => {
+                    detached = kept_apart;
                     let accepted = order.len();
                     // The job hashed every candidate; its root stands only if
                     // all of them executed (they keep candidate order in the
@@ -846,6 +892,7 @@ where
 
     let finish_start = std::time::Instant::now();
     let mut built_gov5_roots = None;
+    let mut sharded_output = None;
     let BlockBuilderOutcome {
         execution_result,
         execution_state,
@@ -863,8 +910,29 @@ where
         let (executor, evm_env, transactions, ctx, parent, assembler) = into_parts(builder);
         let BlockExecutionOutput {
             state: execution_state,
-            result: execution_result,
+            result: mut execution_result,
         } = executor.finish()?;
+        // A sharded prefix: its receipts ahead of the executor's (it has
+        // none of its own: nothing may follow the prefix), and the block's
+        // state the shards with the executor's own changes laid over them.
+        let sharded_started = std::time::Instant::now();
+        let (execution_state, sharded_block) = match detached.take() {
+            Some(Detached { mut receipts, gas_used, shards, touched }) => {
+                if !execution_result.receipts.is_empty() {
+                    return Err(PayloadBuilderError::other(std::io::Error::other(
+                        "a transaction followed the sharded prefix",
+                    )));
+                }
+                receipts.append(&mut execution_result.receipts);
+                execution_result.receipts = receipts;
+                execution_result.gas_used += gas_used;
+                let block = n42_execution::sharded_output::ShardedBlock::new(shards, execution_state, touched)
+                    .map_err(PayloadBuilderError::other)?;
+                (reth_trie_common::bundle_state::BundleState::default(), Some(Arc::new(block)))
+            }
+            None => (execution_state, None),
+        };
+        let sharded_ms = sharded_started.elapsed().as_millis() as u64;
         let executor_finish_ms = finish_start.elapsed().as_millis() as u64;
         let [finish_file_us, finish_inner_us, finish_fold_us, finish_touched_us] =
             n42_execution::restored_slots::last_finish_split_us();
@@ -893,6 +961,11 @@ where
         let timestamp = attributes.timestamp();
         let root_chain_spec = chain_spec.as_ref();
         let bundle_state = &execution_state;
+        // The QMDB operations' accounts: the sharded block's, or the bundle's.
+        let operations_from: &dyn crate::qmdb_state::BlockAccounts = match &sharded_block {
+            Some(block) => block.as_ref(),
+            None => bundle_state,
+        };
         let (qmdb_root, block) = std::thread::scope(|scope| {
             let qmdb_root = qmdb_root_job.map(|(store, key, parent_hash)| {
                 scope.spawn(move || {
@@ -900,18 +973,21 @@ where
                     let restored = n42_execution::restored_slots_for(key).unwrap_or_default();
                     let operations =
                         crate::exec_cache::gov5_sorted_operations(
-                            bundle_state,
+                            operations_from,
                             &restored,
                             root_chain_spec,
                             timestamp,
                         );
+                    let operations_ms = started.elapsed().as_secs_f64() * 1000.0;
                     // A parent built just before this block may still be
                     // committing its own candidate, the one the store holds.
+                    let waited = std::time::Instant::now();
                     crate::build_on_output::wait_parent_committed(store, parent_hash);
+                    let parent_wait_ms = waited.elapsed().as_secs_f64() * 1000.0;
                     let root = store.prepare_bound_candidate(parent_hash, operations, key);
                     metrics::histogram!("n42_payload_builder_qmdb_root_ms")
                         .record(started.elapsed().as_secs_f64() * 1000.0);
-                    root
+                    (root, [operations_ms, parent_wait_ms, started.elapsed().as_secs_f64() * 1000.0])
                 })
             });
             let assemble_started = std::time::Instant::now();
@@ -948,9 +1024,19 @@ where
                 .map(|block| RecoveredBlock::new_unhashed(block, senders));
             let assemble_ms = assemble_started.elapsed().as_millis() as u64 - root_join_ms;
             let qmdb_root = qmdb_root.map(|job| job.join());
+            let [root_ops_ms, root_parent_wait_ms, root_job_ms] = match &qmdb_root {
+                Some(Ok((_, split))) => split.map(|ms| ms as u64),
+                _ => [0; 3],
+            };
+            let qmdb_root = qmdb_root.map(|joined| joined.map(|(root, _)| root));
             info!(
                 target: "payload_builder",
                 executor_finish_ms,
+                sharded = sharded_block.is_some(),
+                sharded_ms,
+                root_ops_ms,
+                root_parent_wait_ms,
+                root_job_ms,
                 finish_file_us,
                 finish_inner_us,
                 finish_fold_us,
@@ -965,6 +1051,7 @@ where
             (qmdb_root, block)
         });
         let block = block?;
+        sharded_output = sharded_block;
         match qmdb_root {
             Some(Ok(Ok(state_root))) => built_gov5_roots = Some((state_root, receipts_root)),
             // Normalization derives the root again and reports the failure.
@@ -1025,14 +1112,32 @@ where
     let block_hash = block.hash();
     let transactions_root = block.header().transactions_root;
     let senders = block.senders().to_vec();
-    let execution_output = BlockExecutionOutput {
-        state: execution_state,
-        result: execution_result,
-    };
     reth_evm::payload_cache::store_payload_transactions_root(block_hash, transactions_root);
     if let Some(roots) = built_gov5_roots {
         crate::exec_cache::store_built_gov5_roots(block_hash, roots);
     }
+    if let Some(sharded) = sharded_output {
+        // The whole output is made off the path and filed when complete;
+        // the engine insert waits for it (`el::own_block`).
+        crate::sharded_block::file_and_materialize(block_hash, sharded, execution_result, senders);
+        let cache_ms = cache_start.elapsed().as_secs_f64() * 1000.0;
+        metrics::histogram!("n42_payload_builder_cache_ms").record(cache_ms);
+        info!(
+            target: "payload_builder",
+            %block_hash,
+            finish_ms,
+            cache_ms,
+            "N42_PAYLOAD_CACHE: sharded output filed; the whole output follows off the path"
+        );
+        let block_access_list = block_access_list.map(|bal| bal.split().1);
+        let payload = N42BuiltPayload::new(Arc::new(block), total_fees, requests, block_access_list)
+            .with_sidecars(blob_sidecars);
+        return Ok(BuildOutcome::Better { payload, cached_reads });
+    }
+    let execution_output = BlockExecutionOutput {
+        state: execution_state,
+        result: execution_result,
+    };
     // The second copy exists to be sent to peers. A block whose roots the
     // H2-v4 normalization replaces is sent without its output unless shared
     // execution is on; the normalization then borrows the copy kept for this

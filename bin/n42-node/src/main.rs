@@ -3110,6 +3110,11 @@ fn main() {
         ) {
             return Err(eyre::eyre!(refusal));
         }
+        // REFACTOR-E1 rev 2 (perf/n42-26-e1): the sharded output and the
+        // header answer at seal; refused on Profile 1 and outside the bench.
+        if let Some(refusal) = n42_node::build_on_output::header_at_seal_refusal(profile1_node) {
+            return Err(eyre::eyre!(refusal));
+        }
 
         let fee_recipient = startup_validator_set
             .get_address(my_index)
