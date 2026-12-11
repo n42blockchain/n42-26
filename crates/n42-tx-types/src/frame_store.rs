@@ -174,11 +174,37 @@ impl FrameStore {
     /// For each transaction hash, the frame holding it and its position.
     /// One lock for the whole list.
     pub fn locate_all(&self, hashes: &[B256]) -> Vec<Option<(B256, u32)>> {
+        /// Below this many hashes one thread is quicker than a split.
+        const SPLIT_AT: usize = 8_192;
+        /// Threads for a large lookup (a full block: 95k-200k hashes, each
+        /// one a cache miss in a map of millions, ~20 ms on one thread).
+        const THREADS: usize = 8;
         let inner = self.read();
-        hashes
-            .iter()
-            .map(|hash| inner.by_transaction.get(hash).copied())
-            .collect()
+        let by_transaction = &inner.by_transaction;
+        if hashes.len() < SPLIT_AT {
+            return hashes
+                .iter()
+                .map(|hash| by_transaction.get(hash).copied())
+                .collect();
+        }
+        let chunk = hashes.len().div_ceil(THREADS);
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = hashes
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|hash| by_transaction.get(hash).copied())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut located = Vec::with_capacity(hashes.len());
+            for part in parts {
+                located.extend(part.join().expect("frame lookup thread panicked"));
+            }
+            located
+        })
     }
 
     /// The frames with these roots, `None` for each one not held.
@@ -234,6 +260,33 @@ mod tests {
             .map(alloy_primitives::keccak256)
             .collect();
         (crate::frame_root(&hashes), transactions, hashes)
+    }
+
+    #[test]
+    fn a_large_lookup_split_across_threads_keeps_the_order() {
+        let store = FrameStore::new(64);
+        let mut asked = Vec::new();
+        let mut expected = Vec::new();
+        for frame_index in 0u32..12 {
+            let hashes: Vec<B256> = (0u32..1_000)
+                .map(|i| alloy_primitives::keccak256((frame_index * 1_000 + i).to_be_bytes()))
+                .collect();
+            let root = crate::frame_root(&hashes);
+            let transactions = hashes
+                .iter()
+                .map(|h| Bytes::copy_from_slice(h.as_slice()))
+                .collect();
+            assert!(store.insert(root, transactions, hashes.clone()));
+            for (position, hash) in hashes.iter().enumerate() {
+                asked.push(*hash);
+                expected.push(Some((root, position as u32)));
+            }
+        }
+        // Unknown hashes in between answer None in place.
+        asked.insert(5_000, B256::repeat_byte(0xee));
+        expected.insert(5_000, None);
+        assert!(asked.len() > 8_192);
+        assert_eq!(store.locate_all(&asked), expected);
     }
 
     #[test]
