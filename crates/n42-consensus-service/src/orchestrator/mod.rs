@@ -1278,6 +1278,32 @@ struct RecentBlockData {
 
 /// Bridges the consensus engine with the P2P network layer and reth Engine API.
 ///
+/// Perf (`N42_ORCH_ARM_TIMING=1`, off by default): logs an orchestrator
+/// select arm whose handling held the loop for more than 2 ms.
+struct ArmTimer {
+    arm: &'static str,
+    started: Option<Instant>,
+}
+
+impl ArmTimer {
+    fn start(arm: &'static str) -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ENABLED.get_or_init(|| std::env::var("N42_ORCH_ARM_TIMING").is_ok_and(|v| v == "1"));
+        Self { arm, started: on.then(Instant::now) }
+    }
+}
+
+impl Drop for ArmTimer {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            if ms > 2.0 {
+                info!(target: "n42::cl::orchestrator", arm = self.arm, ms, "N42_ORCH_ARM: slow select arm");
+            }
+        }
+    }
+}
+
 /// Runs as a background task via `tokio::select!` over network events, engine outputs,
 /// pacemaker timeouts, and BlockReady signals.
 pub struct ConsensusService {
@@ -5593,6 +5619,7 @@ impl ConsensusService {
 
                 // === Priority 1: Safety-critical ===
                 _ = &mut timeout => {
+                    let _arm = ArmTimer::start("timeout");
                     let view = self.engine.current_view();
                     if view != timeout_view || !self.engine.pacemaker().is_timed_out() {
                         debug!(target: "n42::cl::orchestrator", timeout_view, current_view = view,
@@ -5621,6 +5648,7 @@ impl ConsensusService {
 
                 // === Priority 2: Consensus engine outputs (Vote broadcast, ViewChanged, Decide) ===
                 output = self.output_rx.recv() => {
+                    let _arm = ArmTimer::start("engine_output");
                     match output {
                         Some(engine_output) => self.handle_engine_output(engine_output).await,
                         None => {
@@ -5633,10 +5661,12 @@ impl ConsensusService {
                 // Keep the current view's locally signed R1/R2 vote alive when
                 // a collector's direct or gossip receive path was transiently lost.
                 _ = &mut vote_resend_timer => {
+                    let _arm = ArmTimer::start("arm@5635");
                     self.resend_pending_vote();
                 }
 
                 _ = &mut held_commit_retry_timer => {
+                    let _arm = ArmTimer::start("arm@5639");
                     self.retry_held_commit_vote();
                 }
 
@@ -5644,26 +5674,32 @@ impl ConsensusService {
                 // traffic. A quiet stall must still clear and re-drive all
                 // request state at its configured deadline.
                 _ = &mut sync_request_timer => {
+                    let _arm = ArmTimer::start("arm@5646");
                     self.retry_expired_sync_request();
                 }
 
                 _ = &mut h2_v4_fetch_timer => {
+                    let _arm = ArmTimer::start("arm@5650");
                     self.retry_expired_h2_v4_fetches();
                 }
 
                 _ = &mut range_catchup_timer => {
+                    let _arm = ArmTimer::start("arm@5654");
                     self.drive_range_catchup().await;
                 }
 
                 _ = &mut view_report_timer => {
+                    let _arm = ArmTimer::start("arm@5658");
                     self.start_view_report_round();
                 }
 
                 _ = &mut view_cert_timer => {
+                    let _arm = ArmTimer::start("arm@5662");
                     self.fire_view_cert_ask();
                 }
 
                 decoded = self.range_decoded.rx.recv(), if self.range_catchup.is_active() => {
+                    let _arm = ArmTimer::start("arm@5666");
                     if let Some((source, start, reply)) = decoded {
                         self.on_range_reply_decoded(source, start, reply).await;
                     }
@@ -5677,6 +5713,7 @@ impl ConsensusService {
                         self.finalize_done_rx.recv().await
                     }
                 } => {
+                    let _arm = ArmTimer::start("finalize_done");
                     if let Some((view, block_hash, commit_qc, finalized)) = finalize_done {
                         self.handle_finalize_done(view, block_hash, commit_qc, finalized).await;
                         self.drive_async_commits().await;
@@ -5693,6 +5730,7 @@ impl ConsensusService {
                         self.commit_execution_timeout_rx.recv().await
                     }
                 } => {
+                    let _arm = ArmTimer::start("commit_exec_timeout");
                     if let Some((view, block_hash)) = commit_execution_timeout {
                         self.handle_commit_execution_timeout(view, block_hash);
                     }
@@ -5707,6 +5745,7 @@ impl ConsensusService {
                         None => std::future::pending().await,
                     }
                 } => {
+                    let _arm = ArmTimer::start("consensus_events");
                     match event {
                         Some(ev) => {
                             let mut events = Vec::with_capacity(CONSENSUS_VOTE_BATCH_MAX);
@@ -5737,6 +5776,7 @@ impl ConsensusService {
                         self.block_ready_rx.recv().await
                     }
                 } => {
+                    let _arm = ArmTimer::start("block_ready");
                     if let Some(ready) = payload_ready {
                         if ready.kind == ReadyKind::Payload {
                             self.handle_payload_build_ready(ready);
@@ -5757,6 +5797,7 @@ impl ConsensusService {
                 // Lower priority than consensus — under high TPS these fire thousands of
                 // times per second but should never delay vote/proposal processing.
                 event = self.net_event_rx.recv() => {
+                    let _arm = ArmTimer::start("net_event");
                     match event {
                         Some(ev) => self.handle_network_event(ev).await,
                         None => {
@@ -5774,6 +5815,7 @@ impl ConsensusService {
                         self.import_done_rx.recv().await
                     }
                 } => {
+                    let _arm = ArmTimer::start("arm@5776");
                     if let Some((hash, view, outcome, block_ts)) = import_result {
                         self.handle_import_done(hash, view, outcome, block_ts).await;
                         self.drive_async_commits().await;
@@ -5791,6 +5833,7 @@ impl ConsensusService {
                         self.eager_import_done_rx.recv().await
                     }
                 } => {
+                    let _arm = ArmTimer::start("arm@5793");
                     if let Some((hash, block_ts, parent_hash, block_number, has_staking_target, state_diff)) = eager_done {
                         // Pipeline: import complete — record timing.
                         if let Some(timing) = self.pipeline_timings.get_mut(&hash) {
@@ -5804,6 +5847,7 @@ impl ConsensusService {
                 }
 
                 checked = self.deferred_check_rx.recv() => {
+                    let _arm = ArmTimer::start("arm@5806");
                     if let Some(done) = checked {
                         self.handle_deferred_check_report(done);
                     }
@@ -5816,6 +5860,7 @@ impl ConsensusService {
                         self.state_diff_ready_rx.recv().await
                     }
                 } => {
+                    let _arm = ArmTimer::start("arm@5818");
                     if let Some((hash, state_diff)) = state_diff_ready {
                         self.handle_state_diff_ready(hash, state_diff);
                     }
@@ -5828,6 +5873,7 @@ impl ConsensusService {
                         self.leader_payload_rx.recv().await
                     }
                 } => {
+                    let _arm = ArmTimer::start("arm@5830");
                     if let Some((hash, data)) = payload_data {
                         self.handle_leader_payload_feedback(hash, data).await;
                     }
@@ -5840,6 +5886,7 @@ impl ConsensusService {
                         self.build_complete_rx.recv().await
                     }
                 } => {
+                    let _arm = ArmTimer::start("arm@5842");
                     // Payload resolve task finished (success or failure).
                     // A stale task must never clear a newer view's build guard.
                     if let Some(completed) = completed_build {
@@ -5853,6 +5900,7 @@ impl ConsensusService {
 
                 // === Priority 8: Slot timing ===
                 _ = &mut build_timer => {
+                    let _arm = ArmTimer::start("build_timer");
                     let slot_ts = self.next_slot_timestamp.take();
                     self.next_build_at = None;
 
@@ -5904,6 +5952,7 @@ impl ConsensusService {
                         None => std::future::pending().await,
                     }
                 } => {
+                    let _arm = ArmTimer::start("arm@5906");
                     // TX Forward to Leader: instead of GossipSub broadcast, buffer txs
                     // and forward to the current leader in batches.
                     if let Some(data) = tx_data {
@@ -5925,6 +5974,7 @@ impl ConsensusService {
                 }
 
                 _ = &mut tx_flush_timer => {
+                    let _arm = ArmTimer::start("tx_flush");
                     self.flush_tx_forward_buffer().await;
                 }
 
@@ -5935,6 +5985,7 @@ impl ConsensusService {
                         None => std::future::pending().await,
                     }
                 } => {
+                    let _arm = ArmTimer::start("arm@5937");
                     if let Some(cmd) = msg {
                         self.handle_admin_command(cmd);
                     }
