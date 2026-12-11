@@ -50,6 +50,9 @@ const RECENT_BLOCKS: usize = 8;
 /// Frames handed to a builder per lock.
 const WALK_FRAMES: usize = 64;
 
+/// Transactions marked mined per hold of the queue lock.
+const MARK_CHUNK: usize = 4096;
+
 /// Built blocks whose walk frontier is kept for a child build.
 const FRONTIERS: usize = 8;
 
@@ -245,48 +248,10 @@ impl FrameQueue {
             inner.applied_marks.pop_front();
         }
         let located = store.locate_all(hashes);
-        let mut early = Vec::new();
-        let mut taken = Vec::new();
-        for (hash, located) in hashes.iter().zip(located) {
-            let Some((root, position)) = located else {
-                early.push(*hash);
-                continue;
-            };
-            let Some(sequence) = inner.by_root.get(&root).copied() else {
-                // Held by the store but not queued yet: the frame's push is
-                // about to run and must not queue this transaction.
-                early.push(*hash);
-                continue;
-            };
-            let Some(entry) = inner.entries.get_mut(&sequence) else {
-                continue;
-            };
-            let Some(tx) = entry
-                .transactions
-                .get_mut(position as usize)
-                .and_then(Option::take)
-            else {
-                continue;
-            };
-            taken.push(Taken {
-                sequence,
-                root,
-                position,
-                frame_len: entry.transactions.len() as u32,
-                admitted: entry.admitted,
-                tx,
-            });
-            entry.left -= 1;
-            let used_up = entry.left == 0;
-            inner.pending -= 1;
-            if used_up {
-                inner.entries.remove(&sequence);
-                inner.by_root.remove(&root);
-            }
-        }
-        inner.early_set.extend(early.iter().copied());
-        inner.early.push_back((number, early));
-        inner.recent.push_back((number, taken));
+        // This block's records exist from the start, so a revert while the
+        // chunks below run finds what was taken so far.
+        inner.early.push_back((number, Vec::new()));
+        inner.recent.push_back((number, Vec::new()));
         while inner.recent.len() > RECENT_BLOCKS {
             inner.recent.pop_front();
         }
@@ -295,6 +260,62 @@ impl FrameQueue {
                 for hash in old {
                     inner.early_set.remove(&hash);
                 }
+            }
+        }
+        // In chunks, the lock released between them: a full block is ~190k
+        // transactions (~25 ms under one lock), and a child build on its
+        // frontier, a walk or a frame push should not wait for all of it.
+        let mut chunks = hashes.iter().zip(located).peekable();
+        while chunks.peek().is_some() {
+            let mut early = Vec::new();
+            let mut taken = Vec::new();
+            for (hash, located) in chunks.by_ref().take(MARK_CHUNK) {
+                let Some((root, position)) = located else {
+                    early.push(*hash);
+                    continue;
+                };
+                let Some(sequence) = inner.by_root.get(&root).copied() else {
+                    // Held by the store but not queued yet: the frame's push is
+                    // about to run and must not queue this transaction.
+                    early.push(*hash);
+                    continue;
+                };
+                let Some(entry) = inner.entries.get_mut(&sequence) else {
+                    continue;
+                };
+                let Some(tx) = entry
+                    .transactions
+                    .get_mut(position as usize)
+                    .and_then(Option::take)
+                else {
+                    continue;
+                };
+                taken.push(Taken {
+                    sequence,
+                    root,
+                    position,
+                    frame_len: entry.transactions.len() as u32,
+                    admitted: entry.admitted,
+                    tx,
+                });
+                entry.left -= 1;
+                let used_up = entry.left == 0;
+                inner.pending -= 1;
+                if used_up {
+                    inner.entries.remove(&sequence);
+                    inner.by_root.remove(&root);
+                }
+            }
+            inner.early_set.extend(early.iter().copied());
+            if let Some((_, block)) = inner.early.iter_mut().rev().find(|(n, _)| *n == number) {
+                block.extend(early);
+            }
+            if let Some((_, block)) = inner.recent.iter_mut().rev().find(|(n, _)| *n == number) {
+                block.extend(taken);
+            }
+            if chunks.peek().is_some() {
+                drop(inner);
+                inner = self.lock();
             }
         }
         inner.tip = inner.tip.max(number);
@@ -780,6 +801,32 @@ pub(crate) mod tests {
         queue.mark_mined(&store, 7, &parent);
         assert_eq!(queue.wait_parent(7, root, Duration::ZERO), (true, None));
         assert_eq!(drain(queue), vec![*second[1].hash()]);
+    }
+
+    #[test]
+    fn a_block_larger_than_a_mark_chunk_is_marked_and_reverted_whole() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+        let frames: Vec<Vec<QueuedTx>> = (0..3u8)
+            .map(|seed| {
+                (0..(MARK_CHUNK as u64))
+                    .map(|nonce| tx(seed + 10, nonce))
+                    .collect()
+            })
+            .collect();
+        for (seed, frame) in frames.iter().enumerate() {
+            admit(&store, queue, seed as u8 + 10, frame);
+        }
+        let all: Vec<B256> = frames.iter().flatten().map(|tx| *tx.hash()).collect();
+        // Two whole frames and part of the third: more than two chunks.
+        let block = &all[..2 * MARK_CHUNK + 7];
+        queue.mark_mined(&store, 3, block);
+        assert!(queue.wait_applied(3, Duration::ZERO));
+        assert_eq!(queue.pending(), all.len() - block.len());
+        assert_eq!(drain(queue), all[block.len()..].to_vec());
+        queue.revert_mined(3);
+        assert_eq!(queue.pending(), all.len());
+        assert_eq!(drain(queue), all);
     }
 
     #[test]
