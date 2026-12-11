@@ -459,9 +459,17 @@ where
                     .name("tx-root".into())
                     .spawn(move || {
                         let started = std::time::Instant::now();
-                        let txs: Vec<_> =
-                            pooled.iter().map(|tx| tx.to_consensus().into_inner()).collect();
-                        let root = alloy_consensus::proofs::calculate_transaction_root(&txs);
+                        // The ordered trie on the rayon pool: one thread took
+                        // about 150 ms of a full block, the finish's longest wait.
+                        let root = n42_execution::ordered_root::ordered_trie_root_parallel(
+                            pooled.len(),
+                            |i, out| {
+                                alloy_eips::eip2718::Encodable2718::encode_2718(
+                                    pooled[i].transaction.consensus_ref().inner(),
+                                    out,
+                                )
+                            },
+                        );
                         metrics::histogram!("n42_payload_builder_tx_root_ms")
                             .record(started.elapsed().as_secs_f64() * 1000.0);
                         debug!(target: "payload_builder", tx_root_ms = started.elapsed().as_millis() as u64, "early transactions root derived");

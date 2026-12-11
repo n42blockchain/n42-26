@@ -15,6 +15,7 @@ pub mod parallel_common;
 mod parallel_tests;
 pub mod precompile_random;
 pub mod read_log;
+pub mod ordered_root;
 pub mod restored_slots;
 pub mod sharded_output;
 pub mod sender_warmup;
