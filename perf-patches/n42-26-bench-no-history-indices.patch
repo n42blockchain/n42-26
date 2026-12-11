@@ -1,0 +1,30 @@
+--- a/crates/storage/provider/src/providers/rocksdb/provider.rs	2026-12-06 06:48:58.444753690 -0500
++++ b/crates/storage/provider/src/providers/rocksdb/provider.rs	2026-12-11 07:53:12.671909915 -0500
+@@ -1656,8 +1656,14 @@
+ 
+         let write_tx_hash =
+             ctx.storage_settings.storage_v2 && ctx.prune_tx_lookup.is_none_or(|m| !m.is_full());
+-        let write_account_history = ctx.storage_settings.storage_v2;
+-        let write_storage_history = ctx.storage_settings.storage_v2;
++        // N42 perf-only bench patch (never in the main patch set): with
++        // `N42_BENCH_NO_HISTORY_INDICES=1` no account or storage history index
++        // is written, so historical state by block is not served. The node
++        // refuses the switch without `N42_BENCH_UNSAFE=1` and on a Profile-1
++        // genesis.
++        let history = ctx.storage_settings.storage_v2 && !n42_bench_no_history_indices();
++        let write_account_history = history;
++        let write_storage_history = history;
+ 
+         // Propagate tracing context into rayon-spawned threads so that RocksDB
+         // write spans appear as children of write_blocks_data in traces.
+@@ -5684,3 +5690,10 @@
+         assert_eq!(storage_shard_layout(&provider, addr, slot2), vec![(u64::MAX, vec![40])]);
+     }
+ }
++
++/// Whether the N42 perf bench switch `N42_BENCH_NO_HISTORY_INDICES=1` is set
++/// (read once).
++fn n42_bench_no_history_indices() -> bool {
++    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *SET.get_or_init(|| std::env::var("N42_BENCH_NO_HISTORY_INDICES").is_ok_and(|v| v == "1"))
++}

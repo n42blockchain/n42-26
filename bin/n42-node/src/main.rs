@@ -513,6 +513,33 @@ fn bench_no_tx_lookup(
     }
 }
 
+/// RULE-BREAKING bench switch `N42_BENCH_NO_HISTORY_INDICES=1` (perf branch
+/// only): with the perf-only reth patch
+/// `perf-patches/n42-26-bench-no-history-indices.patch` (never in the main
+/// patch set) reth's persistence writes no account or storage history
+/// index, so historical state by block is not served. Refused without
+/// `N42_BENCH_UNSAFE=1` and on a Profile-1 genesis.
+fn bench_no_history_indices(profile1_node: bool) -> eyre::Result<()> {
+    if !env_bool("N42_BENCH_NO_HISTORY_INDICES") {
+        return Ok(());
+    }
+    if profile1_node {
+        return Err(eyre::eyre!(
+            "N42_BENCH_NO_HISTORY_INDICES is refused on a Profile-1 genesis"
+        ));
+    }
+    if !env_bool("N42_BENCH_UNSAFE") {
+        return Err(eyre::eyre!(
+            "N42_BENCH_NO_HISTORY_INDICES requires N42_BENCH_UNSAFE=1"
+        ));
+    }
+    warn!(
+        target: "n42::cli",
+        "N42_BENCH_NO_HISTORY_INDICES: RULE-BREAKING bench mode, no history indices are persisted (needs the perf-only reth patch)"
+    );
+    Ok(())
+}
+
 fn validate_immediate_persistence(
     persistence_threshold: u64,
     state_masking_blocks: u64,
@@ -3170,6 +3197,7 @@ fn main() {
         if let Some(refusal) = n42_node::build_on_output::header_at_seal_refusal(profile1_node) {
             return Err(eyre::eyre!(refusal));
         }
+        bench_no_history_indices(profile1_node)?;
 
         let fee_recipient = startup_validator_set
             .get_address(my_index)
