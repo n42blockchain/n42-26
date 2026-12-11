@@ -52,6 +52,19 @@ use tracing::{debug, info, trace, warn};
 
 type Factory = <N42EvmConfig as ConfigureEvm>::BlockExecutorFactory;
 
+/// `N42_PREFIX_PRECHECK_CHUNK`: candidates checked together on the build
+/// pool; 0 or 1 (default) checks them one by one.
+fn precheck_chunk() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("N42_PREFIX_PRECHECK_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(65_536)
+    })
+}
+
 fn flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| value == "1")
 }
@@ -371,20 +384,10 @@ where
         let mut lengths = Vec::new();
         let mut reserved_gas = 0u64;
         let mut reserved_rlp = 0usize;
-        while candidates.len() < max_txs_per_block {
-            if cancel.is_cancelled() {
-                return Ok(BuildOutcome::Cancelled);
-            }
-            if packing_start.elapsed() >= build_time_budget {
-                break;
-            }
-            let Some(pool_tx) = best_txs.next() else {
-                break;
-            };
-            let Some(to) = pool_tx.to() else {
-                replay.push_back(pool_tx);
-                break;
-            };
+        // What the prefix needs of a candidate, derived from it alone: its
+        // recipient, whether it is a plain transfer, its encoded length.
+        let precheck = |pool_tx: &Arc<ValidPoolTransaction<Pool::Transaction>>| {
+            let to = pool_tx.to()?;
             // 0x50 executes as an EIP-1559 call from its key's address
             // (`n42_tx_types::execution`), so a plain 0x50 transfer is one too.
             let plain = (pool_tx.tx_type() <= 2
@@ -401,6 +404,55 @@ where
                 pool_tx.transaction.consensus_ref().inner().length()
             } else {
                 0
+            };
+            Some((to, plain, length))
+        };
+        // N42_PREFIX_PRECHECK_CHUNK=<n> (perf branch, off by default): the
+        // candidates are taken from the pool n at a time and their checks run
+        // on the build pool; the scan over the results is the loop below,
+        // and what a chunk pulled past the prefix's end is replayed in order.
+        let chunk = precheck_chunk();
+        let mut pulled: std::collections::VecDeque<_> = std::collections::VecDeque::new();
+        let mut checked: std::collections::VecDeque<Option<(Address, bool, usize)>> =
+            std::collections::VecDeque::new();
+        while candidates.len() < max_txs_per_block {
+            if cancel.is_cancelled() {
+                return Ok(BuildOutcome::Cancelled);
+            }
+            if chunk > 1 && pulled.is_empty() {
+                if packing_start.elapsed() >= build_time_budget {
+                    break;
+                }
+                let want = chunk.min(max_txs_per_block - candidates.len());
+                pulled.extend(best_txs.by_ref().take(want));
+                if pulled.is_empty() {
+                    break;
+                }
+                let slice = pulled.make_contiguous();
+                let results: Vec<_> = n42_execution::parallel_common::build_pool().install(|| {
+                    use rayon::prelude::*;
+                    slice.par_iter().map(precheck).collect()
+                });
+                checked.extend(results);
+            }
+            let (pool_tx, prechecked) = if chunk > 1 {
+                match (pulled.pop_front(), checked.pop_front()) {
+                    (Some(pool_tx), Some(prechecked)) => (pool_tx, prechecked),
+                    _ => break,
+                }
+            } else {
+                if packing_start.elapsed() >= build_time_budget {
+                    break;
+                }
+                let Some(pool_tx) = best_txs.next() else {
+                    break;
+                };
+                let prechecked = precheck(&pool_tx);
+                (pool_tx, prechecked)
+            };
+            let Some((to, plain, length)) = prechecked else {
+                replay.push_back(pool_tx);
+                break;
             };
             // Reserve declared gas, which bounds actual gas even when candidates
             // are refused. The ordinary loop can spend any unused capacity later.
@@ -420,6 +472,9 @@ where
             lengths.push(length);
             candidates.push(pool_tx);
         }
+        // Pulled past the prefix's end: replayed in order after the one that
+        // ended it.
+        replay.extend(pulled);
         let collect_ms = packing_start.elapsed().as_secs_f64() * 1000.0;
         if candidates.len() >= 10_000 {
             metrics::histogram!("n42_parallel_prefix_collect_ms").record(collect_ms);
