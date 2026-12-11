@@ -3102,6 +3102,14 @@ fn main() {
         ) {
             return Err(eyre::eyre!(refusal));
         }
+        // RB-1 (perf/n42-26-e1): delegated keys vote on the owner's header;
+        // refused outside the E=1 bench shape and on Profile 1.
+        if let Some(refusal) = n42_consensus_service::orchestrator::e1_header_vote_refusal(
+            profile1_node,
+            my_index as usize,
+        ) {
+            return Err(eyre::eyre!(refusal));
+        }
 
         let fee_recipient = startup_validator_set
             .get_address(my_index)

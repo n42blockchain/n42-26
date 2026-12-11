@@ -10,7 +10,7 @@
 //! Scope: keys of one operator on one machine. A key configured this way
 //! adds a signature to the owner's check, not an independent execution.
 
-use super::{BuiltBlock, ElError, ExecutionLayer, ResolveKind};
+use super::{BuiltBlock, ElError, ExecutionLayer, OwnerHeader, ResolveKind};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{
     ExecutionData, ForkchoiceState, ForkchoiceUpdated, PayloadAttributes, PayloadId, PayloadStatus,
@@ -52,8 +52,9 @@ impl DelegatedExecutionLayer {
         }))
     }
 
-    /// Whether the owner's canonical chain holds `hash`.
-    async fn owner_holds(&self, hash: B256) -> Result<bool, ElError> {
+    /// One `eth_getHeaderByHash` exchange with the owner: the JSON-RPC answer
+    /// body.
+    async fn owner_header_answer(&self, hash: B256) -> Result<String, ElError> {
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getHeaderByHash","params":["{hash:?}"]}}"#
         );
@@ -76,9 +77,23 @@ impl DelegatedExecutionLayer {
         .map_err(|_| ElError(format!("execution owner: no answer in {:?}", self.wait)))?
         .map_err(failed)?;
         let response = String::from_utf8_lossy(&response);
-        let Some((_, answer)) = response.split_once("\r\n\r\n") else {
+        let Some((head, answer)) = response.split_once("\r\n\r\n") else {
             return Err(ElError("execution owner: malformed HTTP response".into()));
         };
+        if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            return Err(ElError(
+                "execution owner: chunked HTTP answer not supported".into(),
+            ));
+        }
+        Ok(answer.to_owned())
+    }
+
+    /// Whether the owner's canonical chain holds `hash`.
+    async fn owner_holds(&self, hash: B256) -> Result<bool, ElError> {
+        let answer = self.owner_header_answer(hash).await?;
         if answer.contains(r#""result":null"#) {
             Ok(false)
         } else if answer.contains(r#""result":{"#) {
@@ -87,6 +102,32 @@ impl DelegatedExecutionLayer {
             Err(ElError(format!("execution owner: unexpected answer {answer:.200}")))
         }
     }
+}
+
+/// RB-1: the header in an `eth_getHeaderByHash` answer, accepted only when it
+/// hashes to `hash`. The hash is recomputed from the header fields; the
+/// answer's own `hash` field is ignored. `Ok(None)` for a `null` result.
+fn header_from_answer(hash: B256, answer: &str) -> Result<Option<OwnerHeader>, ElError> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        result: Option<alloy_consensus::Header>,
+    }
+    let parsed: Answer = serde_json::from_str(answer)
+        .map_err(|error| ElError(format!("execution owner: header answer: {error}")))?;
+    let Some(header) = parsed.result else {
+        return Ok(None);
+    };
+    let computed = header.hash_slow();
+    if computed != hash {
+        return Err(ElError(format!(
+            "execution owner: header for {hash} hashes to {computed}"
+        )));
+    }
+    Ok(Some(OwnerHeader {
+        parent_hash: header.parent_hash,
+        number: header.number,
+        timestamp: header.timestamp,
+    }))
 }
 
 #[async_trait::async_trait]
@@ -160,6 +201,23 @@ impl ExecutionLayer for DelegatedExecutionLayer {
     ) -> Option<Result<BuiltBlock, ElError>> {
         None
     }
+
+    async fn owner_header(&self, hash: B256) -> Result<Option<OwnerHeader>, ElError> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(header) = header_from_answer(hash, &self.owner_header_answer(hash).await?)?
+            {
+                metrics::histogram!("n42_e1_owner_header_wait_ms")
+                    .record(started.elapsed().as_secs_f64() * 1000.0);
+                return Ok(Some(header));
+            }
+            if started.elapsed() >= self.wait {
+                metrics::counter!("n42_e1_owner_header_timeout_total").increment(1);
+                return Ok(None);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -191,5 +249,58 @@ mod stalled_owner_tests {
             .expect("the exchange must end on its own");
         assert!(answer.unwrap_err().0.contains("no answer"));
         held.abort();
+    }
+}
+
+#[cfg(test)]
+mod owner_header_tests {
+    use super::*;
+
+    fn answer_for(header: &alloy_consensus::Header, claimed_hash: B256) -> String {
+        // The answer shape of `eth_getHeaderByHash`: the header fields plus
+        // the owner's own `hash` field, which the check must not trust.
+        let mut value = serde_json::to_value(header).unwrap();
+        value["hash"] = serde_json::json!(claimed_hash);
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": value}).to_string()
+    }
+
+    fn header() -> alloy_consensus::Header {
+        alloy_consensus::Header {
+            parent_hash: B256::repeat_byte(0x11),
+            number: 42,
+            timestamp: 1_700_000_000,
+            gas_limit: 8_000_000_000,
+            base_fee_per_gas: Some(7),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_header_that_hashes_to_the_asked_hash_is_accepted() {
+        let header = header();
+        let hash = header.hash_slow();
+        let got = header_from_answer(hash, &answer_for(&header, hash)).unwrap();
+        assert_eq!(
+            got,
+            Some(OwnerHeader {
+                parent_hash: header.parent_hash,
+                number: 42,
+                timestamp: 1_700_000_000
+            })
+        );
+    }
+
+    #[test]
+    fn the_answers_own_hash_field_is_not_trusted() {
+        let header = header();
+        let asked = B256::repeat_byte(0x22);
+        // The owner claims the asked hash, but the fields hash elsewhere.
+        assert!(header_from_answer(asked, &answer_for(&header, asked)).is_err());
+    }
+
+    #[test]
+    fn a_null_result_means_not_held_yet() {
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
+        assert_eq!(header_from_answer(B256::ZERO, answer).unwrap(), None);
     }
 }

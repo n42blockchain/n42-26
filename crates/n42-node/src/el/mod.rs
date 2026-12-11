@@ -17,4 +17,6 @@ pub use delegated::DelegatedExecutionLayer;
 pub use follower_import::FollowerImport;
 pub use reth_engine::RethExecutionLayer;
 
-pub use n42_consensus_service::el::{BuiltBlock, ElError, ExecutionLayer, ResolveKind};
+pub use n42_consensus_service::el::{
+    BuiltBlock, ElError, ExecutionLayer, OwnerHeader, ResolveKind,
+};

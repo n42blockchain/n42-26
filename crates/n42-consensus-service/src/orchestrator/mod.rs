@@ -7,7 +7,8 @@ mod journal_replay;
 mod publish_gate;
 pub mod frame_ref;
 pub use execution_bridge::{
-    compact_block_enabled, gov5_copy_off_enabled, gov5_copy_off_refusal, shared_execution_enabled,
+    compact_block_enabled, e1_header_vote_enabled, e1_header_vote_refusal, gov5_copy_off_enabled,
+    gov5_copy_off_refusal, shared_execution_enabled,
 };
 mod range_import;
 mod range_sync;
@@ -14858,4 +14859,111 @@ mod tests {
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
     /// start through the catch-up import, then its stored copy is removed.
     mod cp1_next_block;
+
+    /// RB-1 (perf/n42-26-e1): a delegated key's header vote.
+    mod e1_header_vote {
+        use super::*;
+        use crate::el::OwnerHeader;
+
+        /// An execution layer that only answers the owner-header question.
+        struct OwnerAnswers(Result<Option<OwnerHeader>, String>);
+
+        #[async_trait::async_trait]
+        impl ExecutionLayer for OwnerAnswers {
+            async fn new_payload(
+                &self,
+                _payload: ExecutionData,
+            ) -> Result<PayloadStatus, crate::el::ElError> {
+                unreachable!("a header vote never imports a body")
+            }
+            async fn fork_choice_updated(
+                &self,
+                _state: ForkchoiceState,
+            ) -> Result<ForkchoiceUpdated, crate::el::ElError> {
+                unreachable!()
+            }
+            async fn fork_choice_updated_with_attrs(
+                &self,
+                _state: ForkchoiceState,
+                _attrs: PayloadAttributes,
+            ) -> Result<ForkchoiceUpdated, crate::el::ElError> {
+                unreachable!()
+            }
+            async fn resolve_payload(
+                &self,
+                _id: PayloadId,
+                _kind: crate::el::ResolveKind,
+            ) -> Option<Result<crate::el::BuiltBlock, crate::el::ElError>> {
+                None
+            }
+            async fn owner_header(
+                &self,
+                _hash: B256,
+            ) -> Result<Option<OwnerHeader>, crate::el::ElError> {
+                self.0.clone().map_err(crate::el::ElError)
+            }
+        }
+
+        fn orchestrator(answer: Result<Option<OwnerHeader>, String>) -> ConsensusService {
+            let mut orch = make_test_orchestrator_with_state(None);
+            orch.el = Some(Arc::new(OwnerAnswers(answer)));
+            orch
+        }
+
+        fn in_flight(orch: &ConsensusService, hash: B256) -> bool {
+            orch.eager_imports_in_flight.lock().unwrap().contains(&hash)
+        }
+
+        #[tokio::test]
+        async fn a_held_header_reports_the_block_with_its_parent() {
+            let header = OwnerHeader {
+                parent_hash: B256::repeat_byte(0x41),
+                number: 9,
+                timestamp: 1_700_000_009,
+            };
+            let mut orch = orchestrator(Ok(Some(header)));
+            let hash = B256::repeat_byte(0x42);
+            orch.spawn_e1_header_vote(hash);
+            let done =
+                tokio::time::timeout(Duration::from_secs(5), orch.eager_import_done_rx.recv())
+                    .await
+                    .expect("completion in time")
+                    .expect("channel open");
+            assert_eq!(done.0, hash);
+            assert_eq!(done.1, header.timestamp);
+            assert_eq!(done.2, header.parent_hash);
+            assert_eq!(done.3, header.number);
+            assert!(!done.4, "no staking target is claimed without the body");
+            assert!(done.5.is_none());
+        }
+
+        #[tokio::test]
+        async fn no_header_or_a_failed_check_reports_nothing() {
+            for answer in [Ok(None), Err("hashes elsewhere".to_owned())] {
+                let mut orch = orchestrator(answer);
+                let hash = B256::repeat_byte(0x43);
+                orch.spawn_e1_header_vote(hash);
+                // The task ends without a completion and leaves the in-flight set.
+                for _ in 0..200 {
+                    if !in_flight(&orch, hash) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(!in_flight(&orch, hash));
+                assert!(orch.eager_import_done_rx.try_recv().is_err());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_hash_already_in_flight_is_not_asked_twice() {
+            let mut orch = orchestrator(Ok(None));
+            let hash = B256::repeat_byte(0x44);
+            let _held = EagerImportInFlight::enter(&orch.eager_imports_in_flight, hash);
+            orch.spawn_e1_header_vote(hash);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(in_flight(&orch, hash), "the first holder keeps it");
+            assert!(orch.eager_import_done_rx.try_recv().is_err());
+        }
+    }
 }

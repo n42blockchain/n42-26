@@ -226,4 +226,24 @@ pub trait ExecutionLayer: Send + Sync + 'static {
     fn sender_warmup(&self) -> Option<std::sync::Arc<n42_execution::SenderWarmup>> {
         None
     }
+
+    /// RB-1 (perf/n42-26-e1, bench only): the header of `hash` as the E=1
+    /// owner holds it, once it does, with the hash recomputed from the header
+    /// here (never taken from the answer). `Ok(None)` when the owner does not
+    /// hold it within the layer's wait. Only a delegated layer answers.
+    async fn owner_header(&self, _hash: B256) -> Result<Option<OwnerHeader>, ElError> {
+        Err(ElError("this execution layer has no owner to ask".into()))
+    }
+}
+
+/// What a delegated key learns about a block from the E=1 owner's header
+/// ([`ExecutionLayer::owner_header`]): the header hashed to the asked hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerHeader {
+    /// The header's parent hash.
+    pub parent_hash: B256,
+    /// The header's block number.
+    pub number: u64,
+    /// The header's timestamp (seconds).
+    pub timestamp: u64,
 }

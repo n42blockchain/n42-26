@@ -226,7 +226,81 @@ fn validate_built_payload_linkage(
     Ok(())
 }
 
-/// Whether `N42_GOV5_COPY_LATE=1` is set (see the leader's emit path).
+/// RB-1 (perf/n42-26-e1, bench only, rule-breaking): with
+/// `N42_E1_HEADER_VOTE=1` a key that delegates execution to the E=1 owner
+/// never receives a block body. On a proposal it asks the owner for the
+/// block's header, recomputes the hash from it, and reports the block with
+/// its parent as imported; that releases the Round-1 vote through the usual
+/// extends rule. The leader (the owner) keeps its own copy of the block data
+/// and sends none to peers. What a delegated key has checked is then the
+/// proposer's signature over (view, block hash), the header hashing to that
+/// hash, and the header's parent being the justify block; not the body, the
+/// transactions, or the execution. Startup refuses it outside the shape
+/// ([`e1_header_vote_refusal`]).
+pub fn e1_header_vote_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_E1_HEADER_VOTE").is_ok_and(|value| value == "1"))
+}
+
+/// Why this node must not start with `N42_E1_HEADER_VOTE=1`, or `None` when it
+/// may (or the switch is off). See [`e1_header_vote_refusal_with`].
+pub fn e1_header_vote_refusal(profile1_node: bool, my_index: usize) -> Option<String> {
+    let var = |name: &str| std::env::var(name).ok();
+    e1_header_vote_refusal_with(
+        var("N42_E1_HEADER_VOTE").as_deref(),
+        var("N42_BENCH_UNSAFE").as_deref(),
+        var("N42_GOV5_COPY_OFF").as_deref(),
+        var("N42_BLOCK_JOURNAL").as_deref(),
+        var("N42_E1_OWNER_INDEX").as_deref(),
+        var("N42_EL_OWNER_RPC").is_some(),
+        profile1_node,
+        my_index,
+    )
+}
+
+/// The rule behind [`e1_header_vote_refusal`]: the benchmark acknowledgement,
+/// a non-Profile-1 genesis, no Gov5 body (`N42_GOV5_COPY_OFF=1`), no block
+/// journal (`N42_BLOCK_JOURNAL=0`: a key without the body cannot journal it),
+/// and the E=1 shape declared and consistent on this node.
+#[allow(clippy::too_many_arguments)]
+pub fn e1_header_vote_refusal_with(
+    header_vote: Option<&str>,
+    bench_unsafe: Option<&str>,
+    gov5_copy_off: Option<&str>,
+    block_journal: Option<&str>,
+    e1_owner_index: Option<&str>,
+    delegates_execution: bool,
+    profile1_node: bool,
+    my_index: usize,
+) -> Option<String> {
+    if header_vote != Some("1") {
+        return None;
+    }
+    let refuse = |why: &str| Some(format!("N42_E1_HEADER_VOTE=1 refused: {why}"));
+    if bench_unsafe != Some("1") {
+        return refuse("it is a rule-breaking benchmark switch; set N42_BENCH_UNSAFE=1");
+    }
+    if profile1_node {
+        return refuse("the genesis is Profile 1");
+    }
+    if gov5_copy_off != Some("1") {
+        return refuse("the Gov5 body still travels (set N42_GOV5_COPY_OFF=1)");
+    }
+    if block_journal != Some("0") {
+        return refuse("the block journal is on (set N42_BLOCK_JOURNAL=0)");
+    }
+    let Some(owner) = e1_owner_index.and_then(|value| value.parse::<usize>().ok()) else {
+        return refuse("the E=1 owner is not declared (N42_E1_OWNER_INDEX=<validator index>)");
+    };
+    match (my_index == owner, delegates_execution) {
+        (true, true) => refuse("this node is the declared E=1 owner but delegates execution"),
+        (false, false) => {
+            refuse("this node is not the E=1 owner but executes (N42_EL_OWNER_RPC unset)")
+        }
+        _ => None,
+    }
+}
+
 /// T1 (perf/n42-26, bench only): `N42_GOV5_COPY_OFF=1` drops the Gov5 full
 /// copy of a block in the E=1 frame-reference shape: the leader neither
 /// encodes nor pushes it, and a follower does not fetch it when a proposal
@@ -290,6 +364,7 @@ pub fn gov5_copy_off_refusal_with(
     }
 }
 
+/// Whether `N42_GOV5_COPY_LATE=1` is set (see the leader's emit path).
 fn gov5_copy_late() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("N42_GOV5_COPY_LATE").is_ok_and(|value| value == "1"))
@@ -3041,7 +3116,10 @@ async fn broadcast_block_data(
     // Frame references replace the transaction bytes on the wire when this
     // node holds the frames the block was built from. The full payload is then
     // kept uncompressed for this node's own cache and for serving sync.
-    let frame_refs = frame_refs
+    // RB-1: no peer receives the block, so nothing is frame-referenced or
+    // compressed; the full payload is kept for this node only.
+    let peers_get_block = !e1_header_vote_enabled();
+    let frame_refs = (frame_refs && peers_get_block)
         .then(|| {
             super::frame_ref::encode_frame_ref_payload(
                 payload_wire,
@@ -3051,6 +3129,7 @@ async fn broadcast_block_data(
         .flatten();
     let compressed = match &frame_refs {
         Some(_) => payload_wire.to_vec(),
+        None if !peers_get_block => payload_wire.to_vec(),
         None => super::compress_execution_payload(payload_wire),
     };
     let compress_ms = compress_start.elapsed().as_millis() as u64;
@@ -3103,6 +3182,21 @@ async fn broadcast_block_data(
             return;
         }
     };
+    if !peers_get_block {
+        metrics::counter!("n42_e1_block_data_kept_local_total").increment(1);
+        info!(
+            target: "n42::cl::exec_bridge",
+            %hash,
+            current_view,
+            own_bytes = own_copy.len(),
+            build_start_to_broadcast_ms = build_start.elapsed().as_millis() as u64,
+            "N42_E1: block data kept local (RB-1, peers vote on the header)"
+        );
+        if leader_payload_tx.send((hash, own_copy)).await.is_err() {
+            debug!(target: "n42::cl::exec_bridge", %hash, "leader payload feedback receiver dropped");
+        }
+        return;
+    }
     // `encoded` is what peers receive; `own_copy` always holds the full payload.
     let encoded = match frame_refs {
         Some(refs) => {
@@ -3994,5 +4088,48 @@ mod gov5_copy_off_tests {
         refused(rule(ok, ok, ok, Some("x"), false, false, 0), "not declared");
         refused(rule(ok, ok, ok, Some("0"), true, false, 0), "delegates");
         refused(rule(ok, ok, ok, Some("0"), false, false, 3), "executes");
+    }
+}
+
+#[cfg(test)]
+mod e1_header_vote_tests {
+    use super::e1_header_vote_refusal_with as rule;
+
+    #[test]
+    fn the_switch_starts_only_in_the_e1_bench_shape_without_journal_or_gov5_body() {
+        let ok = Some("1");
+        let off = Some("0");
+        // Off: never refused, even on Profile 1.
+        assert!(rule(None, None, None, None, None, false, true, 0).is_none());
+        // Owner (index 0, executes) and a delegated key (index 3).
+        assert!(rule(ok, ok, ok, off, Some("0"), false, false, 0).is_none());
+        assert!(rule(ok, ok, ok, off, Some("0"), true, false, 3).is_none());
+        let refused = |r: Option<String>, what: &str| assert!(r.is_some_and(|r| r.contains(what)));
+        refused(
+            rule(ok, None, ok, off, Some("0"), true, false, 3),
+            "N42_BENCH_UNSAFE",
+        );
+        refused(rule(ok, ok, ok, off, Some("0"), true, true, 3), "Profile 1");
+        refused(
+            rule(ok, ok, None, off, Some("0"), true, false, 3),
+            "N42_GOV5_COPY_OFF",
+        );
+        refused(
+            rule(ok, ok, ok, None, Some("0"), true, false, 3),
+            "N42_BLOCK_JOURNAL",
+        );
+        refused(
+            rule(ok, ok, ok, ok, Some("0"), true, false, 3),
+            "N42_BLOCK_JOURNAL",
+        );
+        refused(rule(ok, ok, ok, off, None, true, false, 3), "not declared");
+        refused(
+            rule(ok, ok, ok, off, Some("0"), true, false, 0),
+            "delegates",
+        );
+        refused(
+            rule(ok, ok, ok, off, Some("0"), false, false, 3),
+            "executes",
+        );
     }
 }

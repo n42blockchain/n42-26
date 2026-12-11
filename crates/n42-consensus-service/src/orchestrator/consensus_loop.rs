@@ -531,7 +531,69 @@ impl ConsensusService {
         // bounded import evidence, and the hash behind it is not yet proven.
         if !has_data {
             self.pending_executions.insert(block_hash);
+            if super::execution_bridge::e1_header_vote_enabled() {
+                self.spawn_e1_header_vote(block_hash);
+            }
         }
+    }
+
+    /// RB-1 (`N42_E1_HEADER_VOTE=1`, bench only): asks the E=1 owner for the
+    /// header of `block_hash` and reports it as an eager import completion
+    /// with the header's parent, number and timestamp. The completion
+    /// releases the Round-1 vote through the extends rule exactly as an
+    /// imported body would; no staking target is claimed (the body is never
+    /// seen) and no state diff is produced.
+    pub(super) fn spawn_e1_header_vote(&mut self, block_hash: B256) {
+        let Some(el) = self.el.clone() else {
+            return;
+        };
+        if self
+            .eager_imports_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&block_hash)
+        {
+            return;
+        }
+        let in_flight =
+            super::EagerImportInFlight::enter(&self.eager_imports_in_flight, block_hash);
+        let done_tx = self.eager_import_done_tx.clone();
+        tokio::spawn(async move {
+            let _in_flight = in_flight;
+            let started = Instant::now();
+            match el.owner_header(block_hash).await {
+                Ok(Some(header)) => {
+                    metrics::counter!("n42_e1_header_vote_total", "outcome" => "held").increment(1);
+                    debug!(target: "n42::cl::consensus_loop", %block_hash,
+                        number = header.number, parent = %header.parent_hash,
+                        wait_ms = started.elapsed().as_millis() as u64,
+                        "N42_E1: owner holds the block; header checked");
+                    let done = (
+                        block_hash,
+                        header.timestamp,
+                        header.parent_hash,
+                        header.number,
+                        false,
+                        None,
+                    );
+                    if done_tx.send(done).await.is_err() {
+                        debug!(target: "n42::cl::consensus_loop", %block_hash, "eager import completion receiver dropped");
+                    }
+                }
+                Ok(None) => {
+                    metrics::counter!("n42_e1_header_vote_total", "outcome" => "not_held")
+                        .increment(1);
+                    warn!(target: "n42::cl::consensus_loop", %block_hash,
+                        "N42_E1: the owner did not hold the block in time; no vote");
+                }
+                Err(error) => {
+                    metrics::counter!("n42_e1_header_vote_total", "outcome" => "error")
+                        .increment(1);
+                    warn!(target: "n42::cl::consensus_loop", %block_hash, %error,
+                        "N42_E1: owner header check failed; no vote");
+                }
+            }
+        });
     }
 
     pub(super) async fn handle_block_committed(
