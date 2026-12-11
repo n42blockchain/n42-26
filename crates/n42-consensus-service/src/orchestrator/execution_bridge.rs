@@ -2678,6 +2678,41 @@ pub(super) async fn handle_built_payload(
         tokio::task::yield_now().await;
     }
 
+    // RB-1 (M1): no peer receives the body and the owner executed the block
+    // itself, so the proposal is asked for and the child build started before
+    // the local validation and the serialization finish; both then run off the
+    // leader's build chain. The leader's own import report still waits for
+    // the validation below.
+    let e1_early_permit = e1_header_vote_enabled() && leader_validation.is_some();
+    if e1_early_permit {
+        if !leader_publish_permit(
+            &publish_gate,
+            &block_ready_tx,
+            build_context,
+            hash,
+            current_view,
+            exec_output_cache.as_ref(),
+            emit_started,
+        )
+        .await
+        {
+            return;
+        }
+        metrics::counter!("n42_e1_early_permit_total").increment(1);
+        if build_on_output_enabled()
+            && block_ready_tx
+                .send(super::PayloadBuildReady {
+                    context: build_context,
+                    block_hash: hash,
+                    kind: super::ReadyKind::OwnBlockSealed,
+                })
+                .await
+                .is_err()
+        {
+            debug!(target: "n42::cl::exec_bridge", %hash, "block_ready receiver dropped");
+        }
+    }
+
     // The execution payload and compact execution output are independent wire
     // representations of the same finished block.  Large blocks spend roughly
     // 40-50 ms in each serializer, so running them serially leaves a core idle
@@ -2883,29 +2918,18 @@ pub(super) async fn handle_built_payload(
     //    reports it imported (on H2 it sits in the local tree, never made
     //    canonical): a sealed block never travels without the proposal, so
     //    this leader never publishes two blocks for one view.
-    let proposal_ready = super::PayloadBuildReady {
-        context: build_context,
-        block_hash: hash,
-        kind: super::ReadyKind::Payload,
-    };
-    let permit_started = Instant::now();
-    let permitted = super::publish_gate::ask(
-        &publish_gate,
-        &block_ready_tx,
-        proposal_ready,
-        super::publish_gate::PERMIT_WAIT,
-    )
-    .await;
-    metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "publish_permit")
-        .record(permit_started.elapsed().as_secs_f64() * 1000.0);
-    metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "to_publish")
-        .record(emit_started.elapsed().as_secs_f64() * 1000.0);
-    if !permitted {
-        warn!(target: "n42::cl::exec_bridge", %hash, view = current_view,
-            "not publishing the sealed block: the engine did not sign its proposal");
-        if let Some(ref cache) = exec_output_cache {
-            cache.evict(hash);
-        }
+    if !e1_early_permit
+        && !leader_publish_permit(
+            &publish_gate,
+            &block_ready_tx,
+            build_context,
+            hash,
+            current_view,
+            exec_output_cache.as_ref(),
+            emit_started,
+        )
+        .await
+    {
         return;
     }
     if let Some(seal) = withheld_seal.take() {
@@ -2927,7 +2951,11 @@ pub(super) async fn handle_built_payload(
             debug!(target: "n42::cl::exec_bridge", %hash, "leader eager import completion receiver dropped");
         }
         for (enabled, kind) in [
-            (build_on_output_enabled(), super::ReadyKind::OwnBlockSealed),
+            // RB-1 sent the sealed-block signal before the validation.
+            (
+                build_on_output_enabled() && !e1_early_permit,
+                super::ReadyKind::OwnBlockSealed,
+            ),
             (build_on_seal_enabled(), super::ReadyKind::OwnBlockValidated),
         ] {
             if enabled
@@ -3095,6 +3123,44 @@ pub(super) async fn handle_built_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The publish permit: the engine signs the proposal for exactly this block.
+/// `false` (and the block's cached execution evicted) when it refuses.
+async fn leader_publish_permit(
+    publish_gate: &Arc<super::publish_gate::PublishGate>,
+    block_ready_tx: &mpsc::Sender<super::PayloadBuildReady>,
+    build_context: super::PayloadBuildContext,
+    hash: B256,
+    current_view: u64,
+    exec_output_cache: Option<&Arc<dyn ExecutionOutputCache>>,
+    emit_started: Instant,
+) -> bool {
+    let proposal_ready = super::PayloadBuildReady {
+        context: build_context,
+        block_hash: hash,
+        kind: super::ReadyKind::Payload,
+    };
+    let permit_started = Instant::now();
+    let permitted = super::publish_gate::ask(
+        publish_gate,
+        block_ready_tx,
+        proposal_ready,
+        super::publish_gate::PERMIT_WAIT,
+    )
+    .await;
+    metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "publish_permit")
+        .record(permit_started.elapsed().as_secs_f64() * 1000.0);
+    metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "to_publish")
+        .record(emit_started.elapsed().as_secs_f64() * 1000.0);
+    if !permitted {
+        warn!(target: "n42::cl::exec_bridge", %hash, view = current_view,
+            "not publishing the sealed block: the engine did not sign its proposal");
+        if let Some(cache) = exec_output_cache {
+            cache.evict(hash);
+        }
+    }
+    permitted
+}
+
 async fn broadcast_block_data(
     network: Arc<dyn ConsensusNetwork>,
     leader_payload_tx: &mpsc::Sender<(B256, super::SharedBlockData)>,
