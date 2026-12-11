@@ -99,6 +99,11 @@ fn move_executed<T: Send>(
     }
 }
 
+/// The late body of a detached prefix, when it has one.
+fn kept_apart_body(detached: &mut Option<Detached>) -> Option<&mut LateBody> {
+    detached.as_mut().and_then(|detached| detached.late_body.as_mut())
+}
+
 /// A sharded prefix handed to the executor without its state
 /// ([`parallel_build::commit_detached`]): its receipts and gas, spliced into
 /// the finished output, and its changes kept by shard.
@@ -107,6 +112,25 @@ struct Detached {
     gas_used: u64,
     shards: n42_execution::sharded_output::ShardedOutput,
     touched: Vec<(Address, evm2::evm::AccountInfo)>,
+    /// `N42_EARLY_FINISH`: the prefix's transaction hashes, in block order,
+    /// and its transactions, moved into the body beside the root job.
+    late_body: Option<LateBody>,
+}
+
+/// A sharded prefix's transactions not yet in the block's body.
+struct LateBody {
+    hashes: Vec<B256>,
+    candidates: Vec<std::sync::OnceLock<Recovered<N42TxEnvelope>>>,
+    order: Vec<usize>,
+}
+
+/// `N42_EARLY_FINISH=1` (off by default, with `N42_COMMIT_ONE_PASS=1`): a
+/// sharded prefix records only its hashes before the executor finishes, so
+/// the QMDB root job starts right after the run; the receipts are made and
+/// the transactions moved into the body while it runs.
+fn early_finish_enabled() -> bool {
+    static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EARLY.get_or_init(|| flag("N42_EARLY_FINISH"))
 }
 
 static DEFER_RECEIPTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -116,6 +140,8 @@ static DEFER_RECEIPTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 enum DetachedReceipts {
     Made(Vec<n42_tx_types::Receipt>),
     Pending(std::thread::JoinHandle<Vec<n42_tx_types::Receipt>>),
+    /// Made at the finish, beside the root job (`N42_EARLY_FINISH`).
+    Late(Box<dyn FnOnce() -> Vec<n42_tx_types::Receipt> + Send>),
 }
 
 #[expect(clippy::type_complexity)]
@@ -616,14 +642,31 @@ where
                     && let Some(shards) = sharded
                 {
                     let order: Vec<usize> = executed.iter().map(|executed| executed.index).collect();
+                    let touched_kept = builder.executor.keeps_touched();
+                    if early_finish_enabled() {
+                        let (late, committed, fees, hashes) = parallel_build::commit_detached_late(
+                            &mut builder.executor,
+                            executed,
+                            info,
+                        )?;
+                        let detached = Detached {
+                            receipts: DetachedReceipts::Late(Box::new(move || late.make())),
+                            gas_used: committed.gas_used,
+                            shards,
+                            touched: if touched_kept { touched } else { Vec::new() },
+                            late_body: Some(LateBody { hashes, candidates: Vec::new(), order: Vec::new() }),
+                        };
+                        return Ok((order, skipped, fees, committed, phases, Some(detached)));
+                    }
                     let (receipts, committed, fees) =
                         parallel_build::commit_detached_with(&mut builder.executor, executed, info)?;
-                    let touched = if builder.executor.keeps_touched() { touched } else { Vec::new() };
+                    let touched = if touched_kept { touched } else { Vec::new() };
                     let detached = Detached {
                         receipts: DetachedReceipts::Made(receipts),
                         gas_used: committed.gas_used,
                         shards,
                         touched,
+                        late_body: None,
                     };
                     return Ok((order, skipped, fees, committed, phases, Some(detached)));
                 }
@@ -678,8 +721,13 @@ where
                             "N42_COMMIT_PROFILE: sharded prefix commit stages");
                     }
                     let touched = if builder.executor.keeps_touched() { touched } else { Vec::new() };
-                    let detached =
-                        Detached { receipts, gas_used: committed.gas_used, shards, touched };
+                    let detached = Detached {
+                        receipts,
+                        gas_used: committed.gas_used,
+                        shards,
+                        touched,
+                        late_body: None,
+                    };
                     return Ok((order, skipped, fees, committed, phases, Some(detached)));
                 }
                 let scope = if keeps_cache {
@@ -709,7 +757,14 @@ where
                     block_transactions_rlp_length +=
                         order.iter().map(|&index| lengths[index]).sum::<usize>();
                     let moved_started = std::time::Instant::now();
-                    move_executed(consensus, &order, &mut builder.transactions);
+                    match kept_apart_body(&mut detached) {
+                        // Moved into the body at the finish.
+                        Some(late) => {
+                            late.candidates = consensus;
+                            late.order = order.clone();
+                        }
+                        None => move_executed(consensus, &order, &mut builder.transactions),
+                    }
                     let moved_ms = moved_started.elapsed().as_millis() as u64;
                     serial_allowed = keeps_cache;
                     tx_count = accepted;
@@ -761,9 +816,13 @@ where
         inner: best_txs,
     };
 
+    // `N42_SKIP_TAIL_WALK=1` (off by default): once a prefix ruled out serial
+    // transactions, the walk is not asked for one more only to stop (~5 ms).
+    static SKIP_TAIL_WALK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let skip_tail_walk = *SKIP_TAIL_WALK.get_or_init(|| flag("N42_SKIP_TAIL_WALK"));
     while let Some(pool_tx) = {
         let iter_start = std::time::Instant::now();
-        let tx = best_txs.next();
+        let tx = if skip_tail_walk && !serial_allowed { None } else { best_txs.next() };
         iter_total += iter_start.elapsed();
         tx
     } {
@@ -1029,7 +1088,7 @@ where
         // `BasicBlockBuilder::finish_with_state_root` without those two steps;
         // Amsterdam (block access lists) is excluded above and takes the
         // upstream path.
-        let (executor, evm_env, transactions, ctx, parent, assembler) = into_parts(builder);
+        let (executor, evm_env, mut transactions, ctx, parent, assembler) = into_parts(builder);
         let BlockExecutionOutput {
             state: execution_state,
             result: mut execution_result,
@@ -1040,8 +1099,11 @@ where
         let sharded_started = std::time::Instant::now();
         // Receipts still being made: joined after the QMDB root job starts.
         let mut pending_receipts = None;
+        let mut late_receipts = None;
+        let mut late_body = None;
         let (execution_state, sharded_block) = match detached.take() {
-            Some(Detached { receipts, gas_used, shards, touched }) => {
+            Some(Detached { receipts, gas_used, shards, touched, late_body: body }) => {
+                late_body = body;
                 if !execution_result.receipts.is_empty() {
                     return Err(PayloadBuilderError::other(std::io::Error::other(
                         "a transaction followed the sharded prefix",
@@ -1053,6 +1115,7 @@ where
                         execution_result.receipts = receipts;
                     }
                     DetachedReceipts::Pending(job) => pending_receipts = Some(job),
+                    DetachedReceipts::Late(make) => late_receipts = Some(make),
                 }
                 execution_result.gas_used += gas_used;
                 let block = n42_execution::sharded_output::ShardedBlock::new(shards, execution_state, touched)
@@ -1078,10 +1141,14 @@ where
                     ctx.withdrawals.as_deref(),
                     [],
                 );
-                let key = n42_execution::restored_slots_key(
-                    context,
-                    transactions.iter().map(|tx| *tx.tx_hash()),
-                );
+                // Before the late body is moved in, its hashes stand for it.
+                let key = match &late_body {
+                    Some(late) => n42_execution::restored_slots_key(context, late.hashes.iter().copied()),
+                    None => n42_execution::restored_slots_key(
+                        context,
+                        transactions.iter().map(|tx| *tx.tx_hash()),
+                    ),
+                };
                 (store, key, ctx.parent_hash)
             });
         let timestamp = attributes.timestamp();
@@ -1119,6 +1186,14 @@ where
             // The receipts, made beside the root job when deferred; the block
             // needs them from here on.
             let receipts_started = std::time::Instant::now();
+            if let Some(make) = late_receipts.take() {
+                let mut receipts = make();
+                receipts.append(&mut execution_result.receipts);
+                execution_result.receipts = receipts;
+            }
+            if let Some(LateBody { candidates, order, .. }) = late_body.take() {
+                move_executed(candidates, &order, &mut transactions);
+            }
             let receipts_joined = match pending_receipts.take().map(|job| job.join()) {
                 Some(Ok(mut receipts)) => {
                     receipts.append(&mut execution_result.receipts);

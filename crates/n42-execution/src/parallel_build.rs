@@ -498,6 +498,81 @@ where
     Ok((receipts, committed, fees))
 }
 
+/// The receipts of a run committed by [`commit_detached_late`], made later
+/// (beside the state root job) by [`LateReceipts::make`].
+pub struct LateReceipts<C: ConfigureEvm> {
+    executed: Vec<Executed<C>>,
+    types: Vec<N42TxType>,
+    cumulative: Vec<u64>,
+}
+
+impl<C: ConfigureEvm> LateReceipts<C>
+where
+    evm2::TxResult<TypesOf<C>>: Send,
+{
+    /// The receipts, in block order, made on the build pool.
+    pub fn make(self) -> Vec<Receipt> {
+        use rayon::prelude::*;
+        use reth_evm::{ReceiptBuilder as _, ReceiptBuilderCtx};
+        let Self { executed, types, cumulative } = self;
+        build_pool().install(|| {
+            executed
+                .into_par_iter()
+                .with_min_len(2048)
+                .zip(types)
+                .zip(cumulative)
+                .map(|((executed, tx_type), cumulative_gas_used)| {
+                    crate::evm_config::N42ReceiptBuilder.build_receipt::<TypesOf<C>>(ReceiptBuilderCtx {
+                        tx_type,
+                        result: executed.result,
+                        cumulative_gas_used,
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
+/// [`commit_detached_with`] without the receipts: the run's hashes are
+/// recorded in the executor (so it can finish at once) and returned, with
+/// the committed gas, the fees' sum and the work to make the receipts later.
+pub fn commit_detached_late<E, C, F>(
+    executor: &mut TrackingExecutor<E>,
+    executed: Vec<Executed<C>>,
+    info: F,
+) -> Result<(LateReceipts<C>, Committed, alloy_primitives::U256, Vec<B256>), Refused>
+where
+    E: BlockExecutor,
+    C: ConfigureEvm,
+    evm2::TxResult<TypesOf<C>>: Send + Sync,
+    F: Fn(usize, u64) -> Result<(B256, N42TxType, alloy_primitives::U256), Refused> + Sync,
+{
+    use rayon::prelude::*;
+    let mut committed = Committed::default();
+    let mut cumulative = Vec::with_capacity(executed.len());
+    for executed in &executed {
+        let result = &executed.result;
+        committed.gas_used += result.tx_gas_used();
+        committed.regular_gas_used += result.execution_gas_spent();
+        committed.state_gas_used += result.state_gas_spent();
+        cumulative.push(committed.gas_used);
+    }
+    let infos: Vec<(B256, N42TxType, alloy_primitives::U256)> = build_pool().install(|| {
+        executed
+            .par_iter()
+            .with_min_len(2048)
+            .map(|executed| info(executed.index, executed.result.tx_gas_used()))
+            .collect::<Result<Vec<_>, Refused>>()
+    })?;
+    let hashes: Vec<B256> = infos.iter().map(|(hash, _, _)| *hash).collect();
+    executor
+        .commit_detached_hashes(hashes.iter().copied())
+        .map_err(|err| Refused::Commit(err.to_string()))?;
+    let fees = infos.iter().fold(alloy_primitives::U256::ZERO, |fees, (_, _, fee)| fees + *fee);
+    let types = infos.into_iter().map(|(_, tx_type, _)| tx_type).collect();
+    Ok((LateReceipts { executed, types, cumulative }, committed, fees, hashes))
+}
+
 /// [`commit_detached`] with the receipts made on a thread of their own: the
 /// state does not depend on them, so the caller derives the block's state
 /// root while they are made and joins them before it needs them.
@@ -1667,6 +1742,23 @@ mod tests {
                 .expect("the one-pass commit");
                 assert_eq!(one_pass, receipts, "one-pass receipts (direct {direct})");
                 assert_eq!(one_pass_committed.gas_used, committed.gas_used);
+                assert_eq!(fees, alloy_primitives::U256::from((0..txs.len()).sum::<usize>()));
+            }
+            // And through the late commit: the hashes first, the receipts
+            // made afterwards, the same.
+            {
+                let rerun = execute_batches_sharded(&c, &env, &keys(&txs), &convert, &|| Some(db.clone()), direct_path.as_ref())
+                    .expect("the batches run again");
+                let mut again = c.block_executor_factory().create_executor(c.evm_with_env(parent(), env.clone()), c.context_for_block(block.sealed_block()).expect("ctx"));
+                again.apply_pre_execution_changes().expect("pre");
+                let (late, late_committed, fees, hashes) = commit_detached_late(&mut again, rerun.executed, |index, _| {
+                    let tx = &transactions[index];
+                    Ok((*tx.tx_hash(), alloy_consensus::TransactionEnvelope::tx_type(tx), alloy_primitives::U256::from(index)))
+                })
+                .expect("the late commit");
+                assert_eq!(hashes, transactions.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>());
+                assert_eq!(late.make(), receipts, "late receipts (direct {direct})");
+                assert_eq!(late_committed.gas_used, committed.gas_used);
                 assert_eq!(fees, alloy_primitives::U256::from((0..txs.len()).sum::<usize>()));
             }
             let touched = if ex.keeps_touched() { run.touched } else { Vec::new() };
