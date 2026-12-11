@@ -2638,10 +2638,10 @@ pub(super) async fn handle_built_payload(
     // while the payload is serialized and the Gov5 copy encoded. The insert
     // into the local tree is not canonical (no forkchoice update), and
     // nothing about the block is reported or sent before the publish permit.
-    let leader_validation = h2_v4_participant.then(|| {
+    let spawn_validation = |execution_data: &mut alloy_rpc_types_engine::ExecutionData| {
         let el = el.clone();
         let copy_started = Instant::now();
-        let data = copy_payload(&mut execution_data);
+        let data = copy_payload(execution_data);
         metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "validation_copy")
             .record(copy_started.elapsed().as_secs_f64() * 1000.0);
         let import_start = std::time::Instant::now();
@@ -2650,21 +2650,32 @@ pub(super) async fn handle_built_payload(
                 .await
         });
         (import_start, task)
-    });
+    };
+    let spawn_gov5_encode = |execution_data: &mut alloy_rpc_types_engine::ExecutionData| {
+        let data = copy_payload(execution_data);
+        tokio::task::spawn_blocking(move || {
+            let encode_start = Instant::now();
+            let encoded = n42_network::encode_gov5_block_rlp(&data);
+            (encoded, encode_start.elapsed().as_millis() as u64)
+        })
+    };
+    // `N42_E1_COPIES_AFTER_PERMIT=1` (off by default): under RB-1 the
+    // validation and Gov5 copies are taken after the proposal permit and the
+    // child build's start, not before: nothing about the block is reported
+    // or sent before the validation, which still gates the import report.
+    let copies_after_permit = h2_v4_participant
+        && e1_header_vote_enabled()
+        && std::env::var("N42_E1_COPIES_AFTER_PERMIT").is_ok_and(|v| v == "1");
+    let mut leader_validation =
+        (h2_v4_participant && !copies_after_permit).then(|| spawn_validation(&mut execution_data));
     if leader_validation.is_some() {
         metrics::histogram!("n42_leader_emit_stage_ms", "stage" => "to_validation_spawn")
             .record(emit_started.elapsed().as_secs_f64() * 1000.0);
     }
     // The Gov5 copy is encoded beside serialization and validation; it is
     // pushed only after the publish permit, like every other copy.
-    let gov5_encode = (h2_v4_participant && !gov5_copy_off_enabled()).then(|| {
-        let data = copy_payload(&mut execution_data);
-        tokio::task::spawn_blocking(move || {
-            let encode_start = Instant::now();
-            let encoded = n42_network::encode_gov5_block_rlp(&data);
-            (encoded, encode_start.elapsed().as_millis() as u64)
-        })
-    });
+    let mut gov5_encode = (h2_v4_participant && !gov5_copy_off_enabled() && !copies_after_permit)
+        .then(|| spawn_gov5_encode(&mut execution_data));
     {
         let span = tracing::Span::current();
         span.record("hash", tracing::field::display(&hash));
@@ -2683,7 +2694,8 @@ pub(super) async fn handle_built_payload(
     // the local validation and the serialization finish; both then run off the
     // leader's build chain. The leader's own import report still waits for
     // the validation below.
-    let e1_early_permit = e1_header_vote_enabled() && leader_validation.is_some();
+    let e1_early_permit =
+        e1_header_vote_enabled() && (leader_validation.is_some() || copies_after_permit);
     if e1_early_permit {
         let permit_asked = Instant::now();
         info!(target: "n42::cl::exec_bridge", %hash,
@@ -2718,6 +2730,23 @@ pub(super) async fn handle_built_payload(
                 .is_err()
         {
             debug!(target: "n42::cl::exec_bridge", %hash, "block_ready receiver dropped");
+        }
+        // `N42_E1_YIELD_AFTER_SEALED=1` (off by default): the orchestrator,
+        // woken by the send, waits in this worker's own slot, which no other
+        // worker takes from, until this task yields; the serialization below
+        // does not, so the child build started ~27 ms late. Yield once here.
+        static YIELD_AFTER_SEALED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *YIELD_AFTER_SEALED
+            .get_or_init(|| std::env::var("N42_E1_YIELD_AFTER_SEALED").is_ok_and(|v| v == "1"))
+        {
+            tokio::task::yield_now().await;
+        }
+        if copies_after_permit {
+            leader_validation = Some(spawn_validation(&mut execution_data));
+            if !gov5_copy_off_enabled() {
+                gov5_encode = Some(spawn_gov5_encode(&mut execution_data));
+            }
+            tokio::task::yield_now().await;
         }
     }
 
