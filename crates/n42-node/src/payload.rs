@@ -722,6 +722,8 @@ where
             pool_pending,
             frame_queue_parent_wait_ms = parent_wait_ms,
             walk_from_frontier = walk_start.is_some(),
+            parent_number = args.config.parent_header.number,
+            parent_transactions_root = %args.config.parent_header.transactions_root,
             idle_wait_ms,
             backlog_wait_ms,
             "N42_BUILD_ENTRY: payload builder entered"
@@ -842,11 +844,24 @@ where
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner),
                             );
-                            if let Some(frontier) =
-                                crate::frame_queue::frontier_of(&handed, &hashes)
-                            {
+                            let frontier = crate::frame_queue::frontier_of(&handed, &hashes);
+                            if let Some(frontier) = frontier {
                                 queue.set_frontier(number, transactions_root, frontier);
                             }
+                            let mismatch = handed
+                                .iter()
+                                .zip(&hashes)
+                                .position(|((handed, _), included)| handed != included);
+                            tracing::info!(
+                                target: "n42::payload",
+                                number,
+                                %transactions_root,
+                                handed = handed.len(),
+                                included = hashes.len(),
+                                ?mismatch,
+                                ?frontier,
+                                "N42_FRAME_FRONTIER: built block against its walk"
+                            );
                         }
                         queue.mark_mined(n42_tx_types::FrameStore::global(), number, &hashes);
                     };
