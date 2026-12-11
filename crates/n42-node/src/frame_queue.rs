@@ -442,6 +442,35 @@ impl FrameQueue {
         self.publish_pending(&inner);
     }
 
+    /// Gives back what every block at `number` or above took. A build at
+    /// `number` replaces whatever was built there before and everything
+    /// built on it (a parent view that failed, its child built ahead): their
+    /// transactions return to their places, so the new walk offers each
+    /// sender's next nonce first, not a later one. Returns how many heights
+    /// were given back.
+    pub fn revert_from(&self, number: u64) -> usize {
+        let mut inner = self.lock();
+        let mut heights: Vec<u64> = inner
+            .applied_marks
+            .iter()
+            .map(|(height, _)| *height)
+            .chain(inner.recent.iter().map(|(height, _)| *height))
+            .chain(inner.early.iter().map(|(height, _)| *height))
+            .filter(|height| *height >= number)
+            .collect();
+        heights.sort_unstable();
+        heights.dedup();
+        // Highest first, like a reorg unwinding.
+        for height in heights.iter().rev() {
+            Self::revert_locked(&mut inner, *height);
+        }
+        if !heights.is_empty() {
+            self.publish_pending(&inner);
+            metrics::counter!("n42_frame_queue_stale_heights_reverted_total").increment(heights.len() as u64);
+        }
+        heights.len()
+    }
+
     fn revert_locked(inner: &mut Inner, number: u64) {
         inner.applied_marks.retain(|(applied, _)| *applied != number);
         let mut restored = 0usize;
@@ -830,6 +859,39 @@ pub(crate) mod tests {
         queue.mark_mined(&store, 3, &[*first[1].hash()]);
         assert_eq!(queue.pending(), 0);
         assert!(drain(queue).is_empty());
+    }
+
+    #[test]
+    fn a_failed_parent_and_its_child_built_ahead_give_their_transactions_back() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+        let sender = [tx(1, 0), tx(1, 1), tx(1, 2), tx(1, 3)];
+        let other = [tx(2, 0), tx(2, 1)];
+        admit(&store, queue, 1, &sender);
+        admit(&store, queue, 2, &other);
+        // Block 5 (the parent) takes nonce 0; block 6, its child built
+        // ahead at the seal, takes nonces 1 and 2 and the other sender's 0.
+        queue.mark_mined(&store, 5, &[*sender[0].hash()]);
+        queue.mark_mined(&store, 6, &[*sender[1].hash(), *sender[2].hash(), *other[0].hash()]);
+        assert_eq!(queue.pending(), 2);
+        // Without giving them back, a new block 5's walk would offer nonce 3
+        // after nonce 0 was taken away from it: a gap.
+        assert_eq!(drain(queue), vec![*sender[3].hash(), *other[1].hash()]);
+
+        // The parent's view failed; the next build is at height 5 again.
+        assert_eq!(queue.revert_from(5), 2);
+        assert_eq!(queue.pending(), 6);
+        let offered = drain(queue);
+        let all: Vec<B256> = sender.iter().chain(&other).map(|tx| *tx.hash()).collect();
+        assert_eq!(offered, all, "every transaction back, each sender's nonces in order");
+
+        // Nothing at or above the height is left to give back; a parent
+        // below the height is untouched.
+        assert_eq!(queue.revert_from(5), 0);
+        queue.mark_mined(&store, 5, &[*sender[0].hash()]);
+        assert_eq!(queue.revert_from(6), 0);
+        assert_eq!(queue.pending(), 5);
+        assert_eq!(drain(queue)[0], *sender[1].hash());
     }
 
     #[test]

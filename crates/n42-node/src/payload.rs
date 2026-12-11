@@ -681,6 +681,19 @@ where
             // notification is applied; offering them again would only have
             // the builder skip them one by one.
             let parent = args.config.parent_header.number;
+            // `N42_FRAME_REVERT_STALE=1` (off by default): what blocks at this
+            // height or above took (a replaced block and the children built
+            // ahead on it) goes back first, so the walk leaves no nonce gap.
+            static REVERT_STALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *REVERT_STALE
+                .get_or_init(|| std::env::var("N42_FRAME_REVERT_STALE").is_ok_and(|v| v == "1"))
+            {
+                let reverted = queue.revert_from(parent + 1);
+                if reverted > 0 {
+                    tracing::info!(target: "n42::payload", height = parent + 1, reverted,
+                        "N42_FRAME_REVERT_STALE: stale builds' transactions given back");
+                }
+            }
             let wait = std::time::Instant::now();
             let applied = if walk_record.is_some() {
                 // A parent this node built took exactly the first
