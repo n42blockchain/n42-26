@@ -1290,6 +1290,9 @@ where
         let block_access_list = block_access_list.map(|bal| bal.split().1);
         let payload = N42BuiltPayload::new(Arc::new(block), total_fees, requests, block_access_list)
             .with_sidecars(blob_sidecars);
+        if n42_execution::batch_profile::enabled() {
+            info!(target: "payload_builder", %block_hash, "N42_BUILD_RETURNING: sharded payload made");
+        }
         return Ok(BuildOutcome::Better { payload, cached_reads });
     }
     let execution_output = BlockExecutionOutput {

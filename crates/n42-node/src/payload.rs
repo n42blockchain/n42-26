@@ -810,6 +810,9 @@ where
             self.parallel_transfers,
             &self.authority_deferrals,
         );
+        if n42_execution::batch_profile::enabled() {
+            tracing::info!(target: "n42::payload", "N42_BUILD_RETURNED: builder returned");
+        }
         let result = match result {
             Ok(BuildOutcome::Better {
                 payload,
