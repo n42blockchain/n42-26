@@ -56,6 +56,16 @@ const MARK_CHUNK: usize = 4096;
 /// Built blocks whose walk frontier is kept for a child build.
 const FRONTIERS: usize = 8;
 
+/// Drops `value` on a thread of its own (freeing a block's transactions).
+fn drop_off_lock<T: Send + 'static>(value: T) {
+    if let Err(error) = std::thread::Builder::new()
+        .name("frame-drop".into())
+        .spawn(move || drop(value))
+    {
+        tracing::debug!(target: "n42::payload", %error, "frame-drop thread not started");
+    }
+}
+
 /// A place in the queue's walk order: frame sequence, position in the frame.
 pub type QueuePosition = (u64, u32);
 
@@ -269,7 +279,9 @@ impl FrameQueue {
         inner.early.push_back((number, Vec::new()));
         inner.recent.push_back((number, Vec::new()));
         while inner.recent.len() > RECENT_BLOCKS {
-            inner.recent.pop_front();
+            // A full block's taken transactions: freeing them is ~10-20 ms,
+            // not to be spent under the queue lock.
+            drop_off_lock(inner.recent.pop_front());
         }
         while inner.early.len() > EARLY_BLOCKS {
             if let Some((_, old)) = inner.early.pop_front() {
@@ -372,7 +384,9 @@ impl FrameQueue {
         }
         inner.recent.push_back((number, Vec::new()));
         while inner.recent.len() > RECENT_BLOCKS {
-            inner.recent.pop_front();
+            // A full block's taken transactions: freeing them is ~10-20 ms,
+            // not to be spent under the queue lock.
+            drop_off_lock(inner.recent.pop_front());
         }
         let mut chunks = walked.iter().peekable();
         while chunks.peek().is_some() {
