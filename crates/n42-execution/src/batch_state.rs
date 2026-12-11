@@ -126,7 +126,7 @@ impl BatchState {
         match self.accounts.entry(*address) {
             alloy_primitives::map::Entry::Occupied(entry) => Ok(entry.get().info.clone()),
             alloy_primitives::map::Entry::Vacant(entry) => {
-                let read = inner.get_account(address)?.map(|mut info| {
+                let read = crate::batch_profile::parent_read(|| inner.get_account(address))?.map(|mut info| {
                     info.code = None;
                     info
                 });

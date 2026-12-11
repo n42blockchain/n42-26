@@ -592,6 +592,7 @@ where
                 // Each transfer's hash, type and fee are read out of its
                 // transaction side by side: one after another, a full block's
                 // 95,000 scattered transactions took about 4 ms.
+                let entries_started = std::time::Instant::now();
                 let spent: Vec<(usize, u64)> = executed
                     .iter()
                     .map(|executed| (executed.index, executed.result.tx_gas_used()))
@@ -620,6 +621,7 @@ where
                         })
                         .collect::<Result<Vec<_>, parallel_build::Refused>>()?
                 };
+                let entries_ms = entries_started.elapsed().as_secs_f64() * 1000.0;
                 let fees = entries
                     .iter()
                     .fold(U256::ZERO, |fees, (_, _, fee)| fees + *fee);
@@ -629,6 +631,8 @@ where
                     .zip(executed)
                     .map(|((hash, tx_type, _), executed)| (hash, tx_type, executed.result));
                 if let Some(shards) = sharded {
+                    let detached_started = std::time::Instant::now();
+                    let profile = n42_execution::batch_profile::enabled();
                     // The receipts are made here and spliced in at the
                     // finish; the state stays in the shards.
                     static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -645,6 +649,11 @@ where
                         >(&mut builder.executor, results.collect())?;
                         (DetachedReceipts::Made(receipts), committed)
                     };
+                    if profile {
+                        info!(target: "n42::payload", entries_ms,
+                            detached_ms = detached_started.elapsed().as_secs_f64() * 1000.0,
+                            "N42_COMMIT_PROFILE: sharded prefix commit stages");
+                    }
                     let touched = if builder.executor.keeps_touched() { touched } else { Vec::new() };
                     let detached =
                         Detached { receipts, gas_used: committed.gas_used, shards, touched };

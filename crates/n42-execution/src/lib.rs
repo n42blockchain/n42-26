@@ -1,3 +1,4 @@
+pub mod batch_profile;
 pub mod batch_state;
 #[cfg(test)]
 mod block_tests;

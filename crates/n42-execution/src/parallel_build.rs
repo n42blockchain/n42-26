@@ -600,6 +600,9 @@ where
         // the accounts the direct path changed (`Layered::over`).
         let mut parent = Some(open().ok_or(Refused::NotParallel(NotParallel::NoState))?);
         let open_us = micros(batch_at);
+        crate::batch_profile::reset_thread();
+        let mut sums = crate::batch_profile::BatchSums::default();
+        use crate::batch_profile::Segment;
         let run_at = std::time::Instant::now();
         let txs = members.iter().map(|g| g.len()).sum::<usize>();
         let (mut direct_hits, mut delegated) = (0u64, 0u64);
@@ -626,21 +629,31 @@ where
                 // Converted here, on the batch's thread: the conversion of a
                 // full block was 55-100 ms of the builder's own thread
                 // otherwise.
+                let at = sums.start();
                 let tx = convert(i);
+                sums.end(Segment::Convert, at);
                 if tx.signer() != sender || alloy_consensus::Transaction::to(tx.inner()) != Some(to) {
                     return Err(Refused::NotParallel(NotParallel::Failed(
                         i,
                         "candidate identity changed during conversion".to_owned(),
                     )));
                 }
-                if let (Some(direct), Some(parent)) = (direct, parent.as_mut())
-                    && let Some(shape) = direct.shape(&tx)
-                    && let Step::Applied { state_gas } = direct.apply(&shape, parent, &mut state, |_| true)
-                {
-                    direct_hits += 1;
-                    put(i, direct.result_for(&shape, state_gas))?;
-                    continue;
+                let at = sums.start();
+                let shape = direct.zip(parent.as_ref()).and_then(|(direct, _)| direct.shape(&tx));
+                sums.end(Segment::Shape, at);
+                if let (Some(direct), Some(parent), Some(shape)) = (direct, parent.as_mut(), shape.as_ref()) {
+                    let at = sums.start();
+                    let step = direct.apply(shape, parent, &mut state, |_| true);
+                    sums.end(Segment::Apply, at);
+                    if let Step::Applied { state_gas } = step {
+                        direct_hits += 1;
+                        let at = sums.start();
+                        put(i, direct.result_for(shape, state_gas))?;
+                        sums.end(Segment::Result, at);
+                        continue;
+                    }
                 }
+                let evm_at = sums.start();
                 if direct.is_some() {
                     delegated += 1;
                 }
@@ -668,8 +681,10 @@ where
                         refused.insert(sender);
                     }
                 }
+                sums.end(Segment::Evm, evm_at);
             }
         }
+        sums.finish();
         crate::direct_transfer::count(direct_hits, delegated);
         let run_us = micros(run_at);
         let merge_at = std::time::Instant::now();
@@ -769,6 +784,19 @@ where
     let executed: Vec<Executed<C>> = slots.into_iter().filter_map(|slot| slot.into_inner()).collect();
     skipped.sort_unstable();
     phases.collect_ms = at.elapsed().as_millis() as u64;
+    if crate::batch_profile::enabled() {
+        let (sums, parent_reads) = crate::batch_profile::take_run();
+        tracing::info!(
+            target: "n42::payload",
+            transfers = keys.len(),
+            batches = batches.len(),
+            parent_reads,
+            ?sums,
+            run_ms_sum = phases.run_ms_sum,
+            batch_merge_ms_sum = phases.batch_merge_ms_sum,
+            "N42_BATCH_PROFILE: batch time by segment (thread ms)"
+        );
+    }
     Ok(ParallelRun { executed, skipped, merged, sharded, touched, phases })
 }
 
