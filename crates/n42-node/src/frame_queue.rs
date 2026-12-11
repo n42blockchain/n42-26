@@ -50,6 +50,15 @@ const RECENT_BLOCKS: usize = 8;
 /// Frames handed to a builder per lock.
 const WALK_FRAMES: usize = 64;
 
+/// Built blocks whose walk frontier is kept for a child build.
+const FRONTIERS: usize = 8;
+
+/// A place in the queue's walk order: frame sequence, position in the frame.
+pub type QueuePosition = (u64, u32);
+
+/// What a build walking the queue handed out, in order: hash and place.
+pub type WalkRecord = Arc<Mutex<Vec<(B256, QueuePosition)>>>;
+
 struct Entry {
     root: B256,
     /// `None` once mined.
@@ -108,6 +117,11 @@ struct Inner {
     /// block this node built is applied when it is built; its canonical
     /// notification then finds the same mark and has nothing left to do.
     applied_marks: VecDeque<(u64, BlockMark)>,
+    /// Built blocks, by number and transactions root, whose transactions
+    /// were exactly the first ones a walk handed out: the place after the
+    /// last. A child build starts its walk there instead of waiting for the
+    /// block to be applied (`mark_mined` of a full block is ~35 ms).
+    frontiers: VecDeque<((u64, B256), QueuePosition)>,
 }
 
 /// Frames waiting to be built, in arrival order.
@@ -333,6 +347,51 @@ impl FrameQueue {
         metrics::counter!("n42_frame_queue_restored_transactions_total").increment(restored as u64);
     }
 
+    /// Records that block `number` with `transactions_root` took exactly the
+    /// first transactions of a walk, up to (not including) `frontier`.
+    pub fn set_frontier(&self, number: u64, transactions_root: B256, frontier: QueuePosition) {
+        let mut inner = self.lock();
+        inner
+            .frontiers
+            .retain(|(key, _)| *key != (number, transactions_root));
+        inner
+            .frontiers
+            .push_back(((number, transactions_root), frontier));
+        while inner.frontiers.len() > FRONTIERS {
+            inner.frontiers.pop_front();
+        }
+        drop(inner);
+        self.applied.notify_all();
+    }
+
+    /// Waits, like [`Self::wait_applied`], until the parent block is applied,
+    /// or a frontier for it is recorded. Returns whether it was applied and,
+    /// when it was not, the frontier to start the child's walk at.
+    pub fn wait_parent(
+        &self,
+        number: u64,
+        transactions_root: B256,
+        timeout: Duration,
+    ) -> (bool, Option<QueuePosition>) {
+        let frontier = |inner: &Inner| {
+            inner
+                .frontiers
+                .iter()
+                .rev()
+                .find(|(key, _)| *key == (number, transactions_root))
+                .map(|(_, at)| *at)
+        };
+        let inner = self.lock();
+        let (inner, _) = self
+            .applied
+            .wait_timeout_while(inner, timeout, |inner| {
+                inner.tip < number && inner.pending > 0 && frontier(inner).is_none()
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        let applied = inner.tip >= number || inner.pending == 0;
+        (applied, (!applied).then(|| frontier(&inner)).flatten())
+    }
+
     /// Waits until block `number` has been applied, the queue is empty, or
     /// `timeout` passes. A builder calls this for its parent so it does not
     /// offer transactions the parent already included.
@@ -353,14 +412,25 @@ impl FrameQueue {
     }
 
     /// Unmined transactions of up to `WALK_FRAMES` frames from `cursor` on,
-    /// and the cursor for the next call. Empty when no frame is left.
-    fn walk(&self, cursor: u64) -> (Vec<QueuedTx>, u64) {
+    /// with their places, and the cursor for the next call. Empty when no
+    /// frame is left.
+    fn walk(&self, cursor: QueuePosition) -> (Vec<(QueuePosition, QueuedTx)>, QueuePosition) {
         let inner = self.lock();
         let mut transactions = Vec::new();
         let mut next = cursor;
-        for (sequence, entry) in inner.entries.range(cursor..).take(WALK_FRAMES) {
-            transactions.extend(entry.transactions.iter().flatten().cloned());
-            next = sequence + 1;
+        for (&sequence, entry) in inner.entries.range(cursor.0..).take(WALK_FRAMES) {
+            let from = if sequence == cursor.0 {
+                cursor.1 as usize
+            } else {
+                0
+            };
+            transactions.extend(entry.transactions.iter().enumerate().skip(from).filter_map(
+                |(position, tx)| {
+                    tx.as_ref()
+                        .map(|tx| ((sequence, position as u32), tx.clone()))
+                },
+            ));
+            next = (sequence + 1, 0);
         }
         (transactions, next)
     }
@@ -374,8 +444,11 @@ type Rest = Box<dyn BestTransactions<Item = QueuedTx>>;
 /// used up.
 pub struct QueuedFrameTransactions<R> {
     queue: &'static FrameQueue,
-    cursor: u64,
-    current: VecDeque<QueuedTx>,
+    cursor: QueuePosition,
+    current: VecDeque<(QueuePosition, QueuedTx)>,
+    record: Option<WalkRecord>,
+    /// What was handed out, moved into `record` when the walk is dropped.
+    handed: Vec<(B256, QueuePosition)>,
     rest_factory: Option<R>,
     rest: Option<Rest>,
     invalid_senders: HashSet<Address>,
@@ -385,10 +458,23 @@ pub struct QueuedFrameTransactions<R> {
 
 impl<R: FnOnce() -> Rest> QueuedFrameTransactions<R> {
     pub fn new(queue: &'static FrameQueue, rest: R) -> Self {
+        Self::starting_at(queue, (0, 0), None, rest)
+    }
+
+    /// A walk from `start` on (a parent's frontier), recording what it hands
+    /// out into `record` when given.
+    pub fn starting_at(
+        queue: &'static FrameQueue,
+        start: QueuePosition,
+        record: Option<WalkRecord>,
+        rest: R,
+    ) -> Self {
         Self {
             queue,
-            cursor: 0,
+            cursor: start,
             current: VecDeque::new(),
+            record,
+            handed: Vec::new(),
             rest_factory: Some(rest),
             rest: None,
             invalid_senders: HashSet::new(),
@@ -415,8 +501,11 @@ impl<R: FnOnce() -> Rest> Iterator for QueuedFrameTransactions<R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            while let Some(tx) = self.current.pop_front() {
+            while let Some((at, tx)) = self.current.pop_front() {
                 if !self.invalid_senders.contains(tx.sender_ref()) {
+                    if self.record.is_some() {
+                        self.handed.push((*tx.hash(), at));
+                    }
                     return Some(tx);
                 }
             }
@@ -434,6 +523,29 @@ impl<R: FnOnce() -> Rest> Iterator for QueuedFrameTransactions<R> {
             }
         }
     }
+}
+
+impl<R> Drop for QueuedFrameTransactions<R> {
+    fn drop(&mut self) {
+        if let Some(record) = &self.record {
+            *record.lock().unwrap_or_else(PoisonError::into_inner) =
+                std::mem::take(&mut self.handed);
+        }
+    }
+}
+
+/// The place after a block's last transaction when the block's
+/// transactions, in order, are exactly the first ones a walk handed out.
+pub fn frontier_of(handed: &[(B256, QueuePosition)], block: &[B256]) -> Option<QueuePosition> {
+    if block.is_empty() || handed.len() < block.len() {
+        return None;
+    }
+    let same = handed
+        .iter()
+        .zip(block)
+        .all(|((handed, _), included)| handed == included);
+    let (_, (sequence, position)) = handed[block.len() - 1];
+    same.then_some((sequence, position + 1))
 }
 
 impl<R: FnOnce() -> Rest + Send> BestTransactions for QueuedFrameTransactions<R> {
@@ -608,6 +720,66 @@ pub(crate) mod tests {
         queue.mark_mined(&store, 5, &[*second[0].hash()]);
         assert_eq!(queue.pending(), 2);
         assert_eq!(drain(queue), vec![*first[0].hash(), *first[1].hash()]);
+    }
+
+    fn walk_from(
+        queue: &'static FrameQueue,
+        start: QueuePosition,
+        take: usize,
+    ) -> (Vec<B256>, Vec<(B256, QueuePosition)>) {
+        let record = WalkRecord::default();
+        let taken: Vec<B256> =
+            QueuedFrameTransactions::starting_at(queue, start, Some(record.clone()), || {
+                reth_transaction_pool::noop::NoopTransactionPool::<N42PooledTransaction>::new()
+                    .best_transactions()
+            })
+            .take(take)
+            .map(|tx| *tx.hash())
+            .collect();
+        let handed = record.lock().unwrap().clone();
+        (taken, handed)
+    }
+
+    #[test]
+    fn a_child_build_walks_on_from_its_parents_frontier() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+        let first = [tx(1, 0), tx(1, 1), tx(1, 2)];
+        let second = [tx(2, 0), tx(2, 1)];
+        admit(&store, queue, 1, &first);
+        admit(&store, queue, 2, &second);
+
+        // The parent takes the first four transactions it is handed (mid-frame).
+        let (parent, handed) = walk_from(queue, (0, 0), 4);
+        assert_eq!(handed.len(), 4);
+        let frontier = frontier_of(&handed, &parent).expect("the block is the walk's prefix");
+        assert_eq!(frontier, (1, 1));
+        // Not the prefix (a transaction left out, or another order): no frontier.
+        assert_eq!(frontier_of(&handed, &[parent[0], parent[2]]), None);
+        assert_eq!(frontier_of(&handed, &[]), None);
+
+        let root = B256::repeat_byte(9);
+        // Before the parent is applied a child waits for its frontier, not for it.
+        assert_eq!(queue.wait_parent(7, root, Duration::ZERO), (false, None));
+        queue.set_frontier(7, root, frontier);
+        assert_eq!(
+            queue.wait_parent(7, root, Duration::ZERO),
+            (false, Some(frontier))
+        );
+        // Another parent at that height has no frontier.
+        assert_eq!(
+            queue.wait_parent(7, B256::repeat_byte(8), Duration::ZERO),
+            (false, None)
+        );
+
+        // The child, from the frontier, is handed only what the parent left.
+        let (child, _) = walk_from(queue, frontier, usize::MAX);
+        assert_eq!(child, vec![*second[1].hash()]);
+
+        // Once the parent is applied the child starts from the front again.
+        queue.mark_mined(&store, 7, &parent);
+        assert_eq!(queue.wait_parent(7, root, Duration::ZERO), (true, None));
+        assert_eq!(drain(queue), vec![*second[1].hash()]);
     }
 
     #[test]

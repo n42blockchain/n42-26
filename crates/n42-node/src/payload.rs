@@ -618,6 +618,14 @@ fn idle_block_wait() -> Option<std::time::Duration> {
 /// Waits, when [`idle_block_wait`] is set and `pending` counts no
 /// transaction, until one is pending or the wait is over. Returns how long
 /// it waited, if it did.
+/// Perf branch (`N42_FRAME_FRONTIER=1`, off by default): a build on a parent
+/// this node built walks the frame queue from the parent's frontier instead
+/// of waiting for the parent's transactions to be marked mined.
+fn frame_frontier_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N42_FRAME_FRONTIER").is_ok_and(|v| v == "1"))
+}
+
 fn idle_wait_for_transactions(pending: impl Fn() -> usize) -> Option<std::time::Duration> {
     idle_wait_up_to(idle_block_wait()?, pending)
 }
@@ -655,13 +663,30 @@ where
         let frame_queue =
             crate::frame_queue::frame_queue_enabled().then(crate::frame_queue::FrameQueue::global);
         let mut parent_wait_ms = 0.0;
+        let mut walk_start = None;
+        let walk_record = (frame_queue.is_some() && frame_frontier_enabled())
+            .then(crate::frame_queue::WalkRecord::default);
         if let Some(queue) = frame_queue {
             // The parent's transactions leave the queue when its canonical
             // notification is applied; offering them again would only have
             // the builder skip them one by one.
             let parent = args.config.parent_header.number;
             let wait = std::time::Instant::now();
-            if !queue.wait_applied(parent, std::time::Duration::from_millis(500)) {
+            let applied = if walk_record.is_some() {
+                // A parent this node built took exactly the first
+                // transactions of its walk: start after them instead of
+                // waiting for the parent to be applied.
+                let (applied, frontier) = queue.wait_parent(
+                    parent,
+                    args.config.parent_header.transactions_root,
+                    std::time::Duration::from_millis(500),
+                );
+                walk_start = frontier;
+                applied || frontier.is_some()
+            } else {
+                queue.wait_applied(parent, std::time::Duration::from_millis(500))
+            };
+            if !applied {
                 tracing::warn!(
                     target: "n42::payload",
                     parent,
@@ -696,6 +721,7 @@ where
             parent = %args.config.parent_header.hash(),
             pool_pending,
             frame_queue_parent_wait_ms = parent_wait_ms,
+            walk_from_frontier = walk_start.is_some(),
             idle_wait_ms,
             backlog_wait_ms,
             "N42_BUILD_ENTRY: payload builder entered"
@@ -721,8 +747,11 @@ where
                 let best = if let Some(queue) = frame_queue {
                     // Queued frames first; the pool holds only what did not
                     // come in as a native frame.
-                    Box::new(crate::frame_queue::QueuedFrameTransactions::new(
-                        queue, ordinary,
+                    Box::new(crate::frame_queue::QueuedFrameTransactions::starting_at(
+                        queue,
+                        walk_start.unwrap_or((0, 0)),
+                        walk_record.clone(),
+                        ordinary,
                     )) as Box<_>
                 } else if crate::frame_order::frame_order_build_enabled() {
                     // Frames first, in arrival order; the pool-wide order only
@@ -804,7 +833,21 @@ where
                     // On a thread of its own: on the global pool it queued
                     // behind the block's root work while the child build
                     // waited for it (`wait_applied`).
+                    let transactions_root = payload.block().header().transactions_root;
+                    let record = walk_record.clone();
                     let mark = move || {
+                        if let Some(record) = record {
+                            let handed = std::mem::take(
+                                &mut *record
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                            );
+                            if let Some(frontier) =
+                                crate::frame_queue::frontier_of(&handed, &hashes)
+                            {
+                                queue.set_frontier(number, transactions_root, frontier);
+                            }
+                        }
                         queue.mark_mined(n42_tx_types::FrameStore::global(), number, &hashes);
                     };
                     let mark = std::sync::Arc::new(std::sync::Mutex::new(Some(mark)));
