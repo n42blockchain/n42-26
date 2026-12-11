@@ -1291,7 +1291,18 @@ where
         let payload = N42BuiltPayload::new(Arc::new(block), total_fees, requests, block_access_list)
             .with_sidecars(blob_sidecars);
         if n42_execution::batch_profile::enabled() {
-            info!(target: "payload_builder", %block_hash, "N42_BUILD_RETURNING: sharded payload made");
+            // Which of the build's locals take the time to drop.
+            let at = std::time::Instant::now();
+            drop(best_txs);
+            let best_txs_ms = at.elapsed().as_secs_f64() * 1000.0;
+            let at = std::time::Instant::now();
+            drop(cached_state_provider);
+            let cached_provider_ms = at.elapsed().as_secs_f64() * 1000.0;
+            let at = std::time::Instant::now();
+            drop(state_provider);
+            let provider_ms = at.elapsed().as_secs_f64() * 1000.0;
+            info!(target: "payload_builder", %block_hash, best_txs_ms, cached_provider_ms, provider_ms,
+                "N42_BUILD_RETURNING: sharded payload made");
         }
         return Ok(BuildOutcome::Better { payload, cached_reads });
     }
