@@ -704,14 +704,19 @@ where
     EvmTxOf<C>: alloy_consensus::Transaction,
 {
     use evm2::EvmFeatures;
+    let beneficiary = env.block_env().beneficiary;
+    // Taken before anything can return, so it never reaches a later run.
+    let pre_partition = crate::parallel_common::take_pre_partition(keys.len(), beneficiary);
     let version = env.version();
     if version.feature(EvmFeatures::EIP2780) || version.feature(EvmFeatures::EIP8037) {
         return Err(Refused::Fork);
     }
-    let beneficiary = env.block_env().beneficiary;
     let mut phases = Phases::default();
     let at = std::time::Instant::now();
-    let groups = partition_by_sender(keys, beneficiary).map_err(Refused::NotParallel)?;
+    let groups = match pre_partition {
+        Some(groups) => groups,
+        None => partition_by_sender(keys, beneficiary).map_err(Refused::NotParallel)?,
+    };
     phases.groups = groups.len();
     // Batches of whole groups, about equal in transfers: a couple of
     // thousand transfers each, at most two per worker. Each batch opens its
@@ -1604,6 +1609,34 @@ mod tests {
         assert_eq!(account.original_info, None);
         assert!(!account.storage.is_empty());
         assert_eq!(account.info.as_ref().map(|i| i.balance), Some(U256::from(514u64)));
+    }
+
+    /// A partition made ahead and handed to the run gives the run it would
+    /// have made itself; one for another count of keys is not used.
+    #[test]
+    fn a_partition_made_ahead_runs_like_the_one_the_run_makes() {
+        let txs = vec![
+            transfer(1, 0, addr(2), 1),
+            transfer(3, 0, addr(4), 1),
+            transfer(1, 1, addr(5), 2),
+            transfer(4, 0, addr(1), 1),
+            transfer(6, 0, addr(7), 1),
+        ];
+        let summary = |run: &ParallelRun<N42EvmConfig>| {
+            run.executed.iter().map(|e| (e.index, e.result.tx_gas_used())).collect::<Vec<_>>()
+        };
+        let own = run_batches(&txs).expect("the batches run");
+        let beneficiary = config().evm_env(block_of(&txs).header()).expect("env").block_env().beneficiary;
+        let groups = partition_by_sender(&keys(&txs), beneficiary).expect("partitioned");
+        crate::parallel_common::set_pre_partition(txs.len(), beneficiary, groups.clone());
+        let ahead = run_batches(&txs).expect("the batches run");
+        assert_eq!(summary(&ahead), summary(&own));
+        assert_eq!(ahead.skipped, own.skipped);
+        // Taken by that run: nothing is left for the next.
+        assert!(crate::parallel_common::take_pre_partition(txs.len(), beneficiary).is_none());
+        // Another count of keys: dropped, not used.
+        crate::parallel_common::set_pre_partition(txs.len() + 1, beneficiary, groups);
+        assert!(crate::parallel_common::take_pre_partition(txs.len(), beneficiary).is_none());
     }
 
     /// A transfer the EVM refuses (a nonce ahead of the sender's) is

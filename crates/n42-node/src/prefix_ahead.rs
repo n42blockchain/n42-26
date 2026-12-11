@@ -48,6 +48,9 @@ pub(crate) struct Collected {
     pub stopped: Option<QueuedTx>,
     /// Everything the walk handed out, with places, for the walk record.
     pub handed: Vec<(B256, QueuePosition)>,
+    /// `N42_PARTITION_AHEAD=1`: the candidates' sender partition, made here
+    /// off the build's path.
+    pub groups: Option<Vec<Vec<usize>>>,
 }
 
 impl Collected {
@@ -162,6 +165,7 @@ fn collect(queue: &'static FrameQueue, start: QueuePosition, params: Params) -> 
         reserved_rlp: 0,
         stopped: None,
         handed: Vec::with_capacity(params.max_txs),
+        groups: None,
     };
     let sized = params.block_size_limit.is_some();
     let mut cursor = start;
@@ -199,9 +203,20 @@ fn collect(queue: &'static FrameQueue, start: QueuePosition, params: Params) -> 
             }
         }
     }
+    if partition_ahead_enabled() {
+        collected.groups =
+            n42_execution::parallel_common::partition_by_sender(&collected.keys, params.beneficiary).ok();
+    }
     metrics::histogram!("n42_prefix_ahead_collect_ms")
         .record(started.elapsed().as_secs_f64() * 1000.0);
     collected
+}
+
+/// Whether a prefix collected ahead is also partitioned by sender ahead
+/// (`N42_PARTITION_AHEAD=1`, off by default).
+pub(crate) fn partition_ahead_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N42_PARTITION_AHEAD").is_ok_and(|v| v == "1"))
 }
 
 thread_local! {

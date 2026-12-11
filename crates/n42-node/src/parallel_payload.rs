@@ -430,6 +430,9 @@ where
         // `N42_PREFIX_AHEAD=1`: the prefix was collected while the parent
         // executed (see `prefix_ahead`).
         let mut ended = false;
+        // The sender partition made with a prefix collected ahead, for its
+        // keys as they are.
+        let mut pre_groups = None;
         if let Some(collected) = crate::prefix_ahead::take_current() {
             if collected.params == params {
                 let stopped = collected.stopped.map(|tx| vec![tx]).unwrap_or_default();
@@ -440,6 +443,7 @@ where
                     (Some(taken), Some(stopped)) => {
                         metrics::counter!("n42_prefix_ahead_used_total").increment(1);
                         candidates = taken;
+                        pre_groups = collected.groups;
                         keys = collected.keys;
                         lengths = collected.lengths;
                         reserved_gas = collected.reserved_gas;
@@ -581,6 +585,12 @@ where
             let batch_config = parallel_build::batch_config(&evm_config);
             let direct =
                 DirectTransfers::for_env(&batch_env, n42_execution::direct_transfer::shape_of);
+            // Only when no candidate was added after the collected ones.
+            if let Some(groups) = pre_groups.take()
+                && groups.iter().map(Vec::len).sum::<usize>() == keys.len()
+            {
+                n42_execution::parallel_common::set_pre_partition(keys.len(), batch_env.block_env().beneficiary, groups);
+            }
             let run = if shard_output && !keeps_cache {
                 parallel_build::execute_batches_sharded(
                     &batch_config,

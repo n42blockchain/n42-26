@@ -62,6 +62,32 @@ impl Groups {
     }
 }
 
+/// A partition made ahead: the keys' count, the beneficiary, the groups.
+type PrePartition = (usize, Address, Vec<Vec<usize>>);
+
+thread_local! {
+    /// A partition made ahead for the next run on this thread
+    /// ([`set_pre_partition`]): the keys' count, the beneficiary, the groups.
+    static PRE_PARTITION: std::cell::RefCell<Option<PrePartition>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hands the next run on this thread a partition made ahead: `groups` is
+/// [`partition_by_sender`] of exactly the keys that run is given (the caller
+/// guarantees it; the count and beneficiary are checked).
+pub fn set_pre_partition(keys: usize, beneficiary: Address, groups: Vec<Vec<usize>>) {
+    PRE_PARTITION.with(|pre| *pre.borrow_mut() = Some((keys, beneficiary, groups)));
+}
+
+/// The partition set ahead for `keys` keys and `beneficiary`, taken; any
+/// other one is dropped.
+pub fn take_pre_partition(keys: usize, beneficiary: Address) -> Option<Vec<Vec<usize>>> {
+    PRE_PARTITION
+        .with(|pre| pre.borrow_mut().take())
+        .filter(|(count, of, _)| *count == keys && *of == beneficiary)
+        .map(|(_, _, groups)| groups)
+}
+
 /// Groups candidate transfers by sender: every sender's transfers, in
 /// candidate order, form one group. If a recipient is also a sender, the
 /// affected sender groups are joined and retain candidate order. `keys` is
