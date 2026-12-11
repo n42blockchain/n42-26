@@ -515,6 +515,36 @@ fn elapsed_since_unix_ms(start_ms: u64) -> Option<u64> {
     Some(now_ms.saturating_sub(start_ms))
 }
 
+/// The fields of a [`BlockDataBroadcast`] the leader's own feedback reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BroadcastHead {
+    pub view: u64,
+    pub payload_len: usize,
+    pub timestamp: u64,
+}
+
+impl BroadcastHead {
+    pub(crate) fn of(broadcast: &BlockDataBroadcast) -> Self {
+        Self { view: broadcast.view, payload_len: broadcast.payload_json.len(), timestamp: broadcast.timestamp }
+    }
+
+    /// Decodes the leading fields of an encoded [`BlockDataBroadcast`],
+    /// borrowing its payload instead of copying it; the rest is not read.
+    pub(crate) fn decode(encoded: &[u8]) -> Result<Self, bincode::Error> {
+        #[derive(serde::Deserialize)]
+        struct Leading<'a> {
+            #[allow(dead_code)]
+            block_hash: B256,
+            view: u64,
+            #[serde(borrow)]
+            payload_json: &'a [u8],
+            timestamp: u64,
+        }
+        let leading: Leading<'_> = bincode::deserialize(encoded)?;
+        Ok(Self { view: leading.view, payload_len: leading.payload_json.len(), timestamp: leading.timestamp })
+    }
+}
+
 /// Block data broadcast via /n42/blocks/1 GossipSub topic.
 ///
 /// NOTE: Serialized with bincode. Adding new fields requires all nodes to upgrade
@@ -6927,6 +6957,30 @@ fn remove_cp1_next_block_copy(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broadcast_head_decodes_as_the_whole_broadcast_reads() {
+        for (payload, output, header) in [
+            (vec![7u8; 1000], Some(vec![1u8; 64]), Some(vec![2u8; 9])),
+            (Vec::new(), None, None),
+        ] {
+            let broadcast = BlockDataBroadcast {
+                block_hash: B256::repeat_byte(3),
+                view: 42,
+                payload_json: payload,
+                timestamp: 1_797_000_000,
+                execution_output: output,
+                leader_ready_unix_ms: 5,
+                native_header_rlp: header,
+            };
+            let encoded = bincode::serialize(&broadcast).expect("encodes");
+            assert_eq!(
+                BroadcastHead::decode(&encoded).expect("decodes"),
+                BroadcastHead::of(&bincode::deserialize(&encoded).expect("decodes whole"))
+            );
+        }
+        assert!(BroadcastHead::decode(&[0u8; 8]).is_err());
+    }
     use alloy_consensus::{
         Block, BlockBody, Header, TxEnvelope, proofs::calculate_transaction_root,
     };

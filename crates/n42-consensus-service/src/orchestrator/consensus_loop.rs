@@ -2458,8 +2458,21 @@ impl ConsensusService {
         hash: B256,
         data: super::SharedBlockData,
     ) {
+        // `N42_FEEDBACK_HEAD_DECODE=1` (off by default): only the fields read
+        // here (view, payload length, timestamp) are decoded, the payload
+        // borrowed in place. Decoding the whole own copy (~29 MB for a full
+        // E=1 block) held the orchestrator loop for ~37 ms.
+        static HEAD_DECODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let decoded_broadcast = if *HEAD_DECODE
+            .get_or_init(|| std::env::var("N42_FEEDBACK_HEAD_DECODE").is_ok_and(|v| v == "1"))
+        {
+            super::BroadcastHead::decode(data.as_slice())
+        } else {
+            bincode::deserialize::<super::BlockDataBroadcast>(data.as_slice())
+                .map(|broadcast| super::BroadcastHead::of(&broadcast))
+        };
         let decoded_broadcast =
-            match bincode::deserialize::<super::BlockDataBroadcast>(data.as_slice()) {
+            match decoded_broadcast {
                 Ok(broadcast) => Some(broadcast),
                 Err(error) => {
                     warn!(
@@ -2487,7 +2500,7 @@ impl ConsensusService {
                 Arc::clone(&data),
                 &[hash, pending_finalization_hash],
                 broadcast.view,
-                broadcast.payload_json.len(),
+                broadcast.payload_len,
             )
         } else {
             self.cache_pending_block_data(
@@ -2520,7 +2533,7 @@ impl ConsensusService {
         {
             block.block_data = Some(Arc::clone(&data));
             if let Some(ref broadcast) = decoded_broadcast {
-                block.payload_len = broadcast.payload_json.len();
+                block.payload_len = broadcast.payload_len;
             }
             debug!(target: "n42::cl::consensus_loop", %hash, "linked committed block to shared leader envelope");
         }
