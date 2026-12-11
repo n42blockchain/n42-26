@@ -115,12 +115,15 @@ impl OpenTwig {
         };
         let mut first = TWIG_SIZE + start;
         let mut last = TWIG_SIZE + end - 1;
+        // One level at a time, batched across SIMD lanes: a level's parents
+        // read only the level below, as `simd::hash_parents` requires.
+        let mut parents = Vec::with_capacity(TWIG_SIZE / 2);
         while first > 1 {
             first >>= 1;
             last >>= 1;
-            for node in first..=last {
-                self.nodes[node] = hash_node(&self.nodes[node * 2], &self.nodes[node * 2 + 1]);
-            }
+            parents.clear();
+            parents.extend(first..=last);
+            crate::simd::hash_parents(&mut self.nodes[..], &parents);
         }
     }
 
