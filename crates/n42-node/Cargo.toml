@@ -8,6 +8,7 @@ description = "N42 node type definition and component assembly"
 
 [dependencies]
 blake3.workspace = true
+parking_lot.workspace = true
 n42-primitives.workspace = true
 n42-chainspec.workspace = true
 n42-consensus.workspace = true

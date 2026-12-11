@@ -22,7 +22,7 @@ use reth_transaction_pool::{
 };
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -120,17 +120,19 @@ struct Inner {
     /// block this node built is applied when it is built; its canonical
     /// notification then finds the same mark and has nothing left to do.
     applied_marks: VecDeque<(u64, BlockMark)>,
-    /// Built blocks, by number and transactions root, whose transactions
-    /// were exactly the first ones a walk handed out: the place after the
-    /// last. A child build starts its walk there instead of waiting for the
-    /// block to be applied (`mark_mined` of a full block is ~35 ms).
-    frontiers: VecDeque<((u64, B256), QueuePosition)>,
 }
 
 /// Frames waiting to be built, in arrival order.
 pub struct FrameQueue {
-    inner: Mutex<Inner>,
-    applied: Condvar,
+    /// A fair lock (parking_lot): `mark_mined` hands it on between chunks.
+    inner: parking_lot::Mutex<Inner>,
+    applied: parking_lot::Condvar,
+    /// Built blocks, by number and transactions root, whose transactions
+    /// were exactly the first ones a walk handed out: the place after the
+    /// last. A child build starts its walk there instead of waiting for the
+    /// block to be applied (`mark_mined` of a full block is ~35 ms). Apart
+    /// from `inner`, so the child does not queue behind a marking.
+    frontiers: parking_lot::Mutex<VecDeque<((u64, B256), QueuePosition)>>,
     time_to_live: Duration,
 }
 
@@ -144,8 +146,9 @@ impl FrameQueue {
     /// A queue that drops a frame not used up within `time_to_live`.
     pub fn new(time_to_live: Duration) -> Self {
         Self {
-            inner: Mutex::new(Inner::default()),
-            applied: Condvar::new(),
+            inner: parking_lot::Mutex::new(Inner::default()),
+            applied: parking_lot::Condvar::new(),
+            frontiers: parking_lot::Mutex::new(VecDeque::new()),
             time_to_live,
         }
     }
@@ -162,8 +165,8 @@ impl FrameQueue {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
+        self.inner.lock()
     }
 
     /// Queues a frame the caller has just put into `store`, with its
@@ -314,8 +317,9 @@ impl FrameQueue {
                 block.extend(taken);
             }
             if chunks.peek().is_some() {
-                drop(inner);
-                inner = self.lock();
+                // Fair hand-over: a waiting walk, push or child gets the
+                // lock before the next chunk.
+                parking_lot::MutexGuard::bump(&mut inner);
             }
         }
         inner.tip = inner.tip.max(number);
@@ -371,59 +375,66 @@ impl FrameQueue {
     /// Records that block `number` with `transactions_root` took exactly the
     /// first transactions of a walk, up to (not including) `frontier`.
     pub fn set_frontier(&self, number: u64, transactions_root: B256, frontier: QueuePosition) {
-        let mut inner = self.lock();
-        inner
-            .frontiers
-            .retain(|(key, _)| *key != (number, transactions_root));
-        inner
-            .frontiers
-            .push_back(((number, transactions_root), frontier));
-        while inner.frontiers.len() > FRONTIERS {
-            inner.frontiers.pop_front();
+        let mut frontiers = self.frontiers.lock();
+        frontiers.retain(|(key, _)| *key != (number, transactions_root));
+        frontiers.push_back(((number, transactions_root), frontier));
+        while frontiers.len() > FRONTIERS {
+            frontiers.pop_front();
         }
-        drop(inner);
+        drop(frontiers);
+        // Through `inner`, so a waiter between its check and its sleep is
+        // not missed.
+        drop(self.lock());
         self.applied.notify_all();
     }
 
-    /// Waits, like [`Self::wait_applied`], until the parent block is applied,
-    /// or a frontier for it is recorded. Returns whether it was applied and,
-    /// when it was not, the frontier to start the child's walk at.
+    fn frontier(&self, number: u64, transactions_root: B256) -> Option<QueuePosition> {
+        self.frontiers
+            .lock()
+            .iter()
+            .rev()
+            .find(|(key, _)| *key == (number, transactions_root))
+            .map(|(_, at)| *at)
+    }
+
+    /// Waits, like [`Self::wait_applied`], until the parent block is applied
+    /// or a frontier for it is recorded; a recorded frontier is returned at
+    /// once, without the queue lock. Returns whether the parent was applied
+    /// and the frontier to start the child's walk at, if there is one.
     pub fn wait_parent(
         &self,
         number: u64,
         transactions_root: B256,
         timeout: Duration,
     ) -> (bool, Option<QueuePosition>) {
-        let frontier = |inner: &Inner| {
-            inner
-                .frontiers
-                .iter()
-                .rev()
-                .find(|(key, _)| *key == (number, transactions_root))
-                .map(|(_, at)| *at)
-        };
-        let inner = self.lock();
-        let (inner, _) = self
-            .applied
-            .wait_timeout_while(inner, timeout, |inner| {
-                inner.tip < number && inner.pending > 0 && frontier(inner).is_none()
-            })
-            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(frontier) = self.frontier(number, transactions_root) {
+            return (false, Some(frontier));
+        }
+        let mut inner = self.lock();
+        self.applied.wait_while_for(
+            &mut inner,
+            |inner| {
+                inner.tip < number
+                    && inner.pending > 0
+                    && self.frontier(number, transactions_root).is_none()
+            },
+            timeout,
+        );
         let applied = inner.tip >= number || inner.pending == 0;
-        (applied, (!applied).then(|| frontier(&inner)).flatten())
+        drop(inner);
+        (applied, self.frontier(number, transactions_root))
     }
 
     /// Waits until block `number` has been applied, the queue is empty, or
     /// `timeout` passes. A builder calls this for its parent so it does not
     /// offer transactions the parent already included.
     pub fn wait_applied(&self, number: u64, timeout: Duration) -> bool {
-        let inner = self.lock();
-        let (inner, _) = self
-            .applied
-            .wait_timeout_while(inner, timeout, |inner| {
-                inner.tip < number && inner.pending > 0
-            })
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.lock();
+        self.applied.wait_while_for(
+            &mut inner,
+            |inner| inner.tip < number && inner.pending > 0,
+            timeout,
+        );
         inner.tip >= number || inner.pending == 0
     }
 
@@ -797,9 +808,17 @@ pub(crate) mod tests {
         let (child, _) = walk_from(queue, frontier, usize::MAX);
         assert_eq!(child, vec![*second[1].hash()]);
 
-        // Once the parent is applied the child starts from the front again.
+        // Once the parent is applied its frontier still holds (what lies
+        // before it is mined); a parent without one starts from the front.
         queue.mark_mined(&store, 7, &parent);
-        assert_eq!(queue.wait_parent(7, root, Duration::ZERO), (true, None));
+        assert_eq!(
+            queue.wait_parent(7, root, Duration::ZERO),
+            (false, Some(frontier))
+        );
+        assert_eq!(
+            queue.wait_parent(7, B256::repeat_byte(8), Duration::ZERO),
+            (true, None)
+        );
         assert_eq!(drain(queue), vec![*second[1].hash()]);
     }
 

@@ -7349,6 +7349,7 @@ dependencies = [
  "n42-twig-core",
  "n42-tx-types",
  "n42-zkproof",
+ "parking_lot 0.13.0",
  "pprof",
  "rand 0.10.4",
  "rayon",
