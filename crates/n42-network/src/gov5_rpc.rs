@@ -83,7 +83,18 @@ pub struct Gov5CanonicalBlockReader {
     /// tip instead of the storage head.
     canonical_number_of: Option<Arc<Gov5CanonicalNumberOf>>,
     committed: Arc<std::sync::Mutex<Gov5CommittedTip>>,
+    /// G4: the last few by-hash answers read from storage. Followers fetch a
+    /// new block from its leader at about the same time, before the leader's
+    /// pushed copy reaches the served-block cache; without this each of them
+    /// cost a full storage read, encode and verify of the same block.
+    by_hash_memo: Arc<std::sync::Mutex<ByHashMemo>>,
 }
+
+/// Recent by-hash storage answers, oldest first.
+type ByHashMemo = std::collections::VecDeque<(B256, Vec<u8>)>;
+
+/// How many by-hash storage answers [`Gov5CanonicalBlockReader`] keeps.
+const BY_HASH_MEMO_BLOCKS: usize = 4;
 
 impl fmt::Debug for Gov5CanonicalBlockReader {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -108,6 +119,7 @@ impl Gov5CanonicalBlockReader {
             header_rlps_by_range: None,
             canonical_number_of: None,
             committed: Arc::default(),
+            by_hash_memo: Arc::default(),
             block_rlps_by_range: Arc::new(move |numbers| {
                 let mut rlps = Vec::new();
                 for number in numbers {
@@ -143,6 +155,7 @@ impl Gov5CanonicalBlockReader {
             header_rlps_by_range: None,
             canonical_number_of: None,
             committed: Arc::default(),
+            by_hash_memo: Arc::default(),
         }
     }
 
@@ -245,6 +258,32 @@ impl Gov5CanonicalBlockReader {
     }
 
     pub fn block_rlp_by_hash(&self, hash: B256) -> Result<Option<Vec<u8>>, String> {
+        if self.block_rlp_by_hash.is_none() {
+            return Ok(None);
+        }
+        // Held across the read: concurrent requests for the same new block
+        // wait for the first answer instead of each building their own. A
+        // block-by-hash read is short and these requests are rare outside
+        // that burst, so one lock for every hash is enough.
+        let mut memo = self
+            .by_hash_memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, rlp)) = memo.iter().find(|(held, _)| *held == hash) {
+            metrics::counter!("n42_gov5_block_by_hash_memo_hits_total").increment(1);
+            return Ok(Some(rlp.clone()));
+        }
+        let answer = self.block_rlp_by_hash_uncached(hash)?;
+        if let Some(rlp) = &answer {
+            memo.push_back((hash, rlp.clone()));
+            while memo.len() > BY_HASH_MEMO_BLOCKS {
+                memo.pop_front();
+            }
+        }
+        Ok(answer)
+    }
+
+    fn block_rlp_by_hash_uncached(&self, hash: B256) -> Result<Option<Vec<u8>>, String> {
         let Some(reader) = &self.block_rlp_by_hash else { return Ok(None) };
         let Some(rlp) = reader(hash)? else { return Ok(None) };
         if rlp.len() > MAX_GOV5_BLOCK_SIZE { return Err("stored block exceeds by-hash bound".into()) }
@@ -1750,6 +1789,51 @@ mod tests {
         let wire = wire.into_inner();
         assert_eq!(&wire[1..5], &[1,2,3,4]);
         assert_eq!(decode_chunked_block(&wire).unwrap(), rlp);
+    }
+
+    #[test]
+    fn by_hash_storage_answers_are_built_once_per_block() {
+        let (hash, rlp) = range_block(42, B256::ZERO);
+        let (other, other_rlp) = range_block(43, hash);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let reader = Gov5CanonicalBlockReader::new(|| Ok(43), |_| Ok(None)).with_hash_reader(
+            move |wanted| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(if wanted == hash {
+                    Some(rlp.clone())
+                } else if wanted == other {
+                    Some(other_rlp.clone())
+                } else {
+                    None
+                })
+            },
+        );
+        // Every response clones the reader; the memo is shared by the clones.
+        for _ in 0..6 {
+            assert!(reader.clone().block_rlp_by_hash(hash).unwrap().is_some());
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A miss is not remembered: the block may be stored later.
+        assert!(
+            reader
+                .block_rlp_by_hash(B256::repeat_byte(0x55))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reader
+                .block_rlp_by_hash(B256::repeat_byte(0x55))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // A rejected answer is not remembered either.
+        let wrong = Gov5CanonicalBlockReader::new(|| Ok(43), |_| Ok(None))
+            .with_hash_reader(move |_| Ok(Some(range_block(43, B256::ZERO).1)));
+        assert!(wrong.block_rlp_by_hash(hash).is_err());
+        assert!(wrong.block_rlp_by_hash(hash).is_err());
+        assert!(reader.block_rlp_by_hash(other).unwrap().is_some());
     }
 
     #[test]
