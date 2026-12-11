@@ -321,7 +321,7 @@ pub fn build(
     let sealed = wait_sealed(parent, wait);
     let waited_ms = started.elapsed().as_secs_f64() * 1000.0;
     metrics::histogram!("n42_build_on_output_wait_ms", "stage" => "sealed_parent").record(waited_ms);
-    tracing::debug!(target: "n42::payload", %parent, waited_ms, "N42_BUILD_ON_OUTPUT: parent published");
+    tracing::info!(target: "n42::payload", %parent, waited_ms, "N42_BUILD_ON_OUTPUT: parent published");
     let sealed = sealed.ok_or_else(|| format!("own block {parent} was not published"))?;
     check_attributes(&sealed.header, &attributes)?;
     builder(sealed.header.clone(), attributes)

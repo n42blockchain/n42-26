@@ -615,9 +615,6 @@ fn idle_block_wait() -> Option<std::time::Duration> {
     (ms > 0).then(|| std::time::Duration::from_millis(ms))
 }
 
-/// Waits, when [`idle_block_wait`] is set and `pending` counts no
-/// transaction, until one is pending or the wait is over. Returns how long
-/// it waited, if it did.
 /// Perf branch (`N42_FRAME_FRONTIER=1`, off by default): a build on a parent
 /// this node built walks the frame queue from the parent's frontier instead
 /// of waiting for the parent's transactions to be marked mined.
@@ -626,6 +623,9 @@ fn frame_frontier_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("N42_FRAME_FRONTIER").is_ok_and(|v| v == "1"))
 }
 
+/// Waits, when [`idle_block_wait`] is set and `pending` counts no
+/// transaction, until one is pending or the wait is over. Returns how long
+/// it waited, if it did.
 fn idle_wait_for_transactions(pending: impl Fn() -> usize) -> Option<std::time::Duration> {
     idle_wait_up_to(idle_block_wait()?, pending)
 }
@@ -659,6 +659,7 @@ where
         &self,
         args: BuildArguments<EthPayloadAttributes, N42BuiltPayload>,
     ) -> Result<BuildOutcome<N42BuiltPayload>, PayloadBuilderError> {
+        let try_build_started = std::time::Instant::now();
         // Log pool depth before building — key diagnostic for TPS bottleneck analysis.
         let frame_queue =
             crate::frame_queue::frame_queue_enabled().then(crate::frame_queue::FrameQueue::global);
@@ -704,8 +705,10 @@ where
             || self.pool.pool_size().pending + frame_queue.map_or(0, |queue| queue.pending());
         let idle_wait_ms = idle_wait_for_transactions(pending)
             .map_or(0.0, |waited| waited.as_secs_f64() * 1_000.0);
+        let pool_size_started = std::time::Instant::now();
         let pool_size = self.pool.pool_size();
         let pool_pending = pool_size.pending + frame_queue.map_or(0, |queue| queue.pending());
+        let pool_size_ms = pool_size_started.elapsed().as_secs_f64() * 1_000.0;
         let pool_queued = pool_size.queued;
         self.consensus_state
             .update_pool_depth(pool_pending, pool_queued);
@@ -722,6 +725,8 @@ where
             pool_pending,
             frame_queue_parent_wait_ms = parent_wait_ms,
             walk_from_frontier = walk_start.is_some(),
+            pool_size_ms,
+            entry_ms = try_build_started.elapsed().as_secs_f64() * 1_000.0,
             parent_number = args.config.parent_header.number,
             parent_transactions_root = %args.config.parent_header.transactions_root,
             idle_wait_ms,

@@ -285,6 +285,11 @@ impl ExecutionLayer for RethExecutionLayer {
         }
         let started = std::time::Instant::now();
         let built = tokio::task::spawn_blocking(move || {
+            // Time from the call to the blocking thread running it.
+            let queued_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            metrics::histogram!("n42_build_on_output_wait_ms", "stage" => "blocking_start")
+                .record(queued_ms);
+            tracing::info!(target: "n42::el", %parent, queued_ms, "N42_BUILD_ON_OUTPUT: build thread started");
             crate::build_on_output::build(parent, attributes, crate::build_on_output::SEALED_WAIT)
         })
         .await
