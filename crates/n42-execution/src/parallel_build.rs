@@ -1761,7 +1761,11 @@ mod tests {
             accounts.insert(addr(BASE + i), AccountInfo::empty().with_balance(U256::from(FUND)));
         }
         let db = SharedDb(std::sync::Arc::new(accounts));
-        let txs: Vec<Tx> = (0..count).map(|i| transfer(BASE + i, 0, addr(BASE + count + i), 1_000)).collect();
+        // `N42_BENCH_RECIPIENTS`: that many recipients, each credited by
+        // transfers in many batches (every transfer its own by default).
+        let recipients = var("N42_BENCH_RECIPIENTS", count as usize) as u64;
+        let txs: Vec<Tx> =
+            (0..count).map(|i| transfer(BASE + i, 0, addr(BASE + count + i % recipients), 1_000)).collect();
         let block = block_with(&txs, count * 21_000);
         let hashes: Vec<B256> = block.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
         let types: Vec<N42TxType> =
@@ -1798,7 +1802,7 @@ mod tests {
             let finish_ms = ms(at);
             let split = crate::restored_slots::last_finish_split_us();
             println!("round {round}: finish split us file={} inner={} fold={} touched={}", split[0], split[1], split[2], split[3]);
-            assert!(out.state.state.len() as u64 >= 2 * count, "every sender and recipient");
+            assert!(out.state.state.len() as u64 >= count + recipients, "every sender and recipient");
             let at = std::time::Instant::now();
             drop(out);
             let drop_ms = ms(at);

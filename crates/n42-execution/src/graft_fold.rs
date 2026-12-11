@@ -415,8 +415,9 @@ fn sequential(original: Option<AccountInfo>, serial: BundleAccount) -> (BundleAc
 /// The accounts the fold made anew, in place of the batches' own entries.
 #[derive(Default)]
 struct Remade {
-    /// Their reverts (`None`: the account has none).
-    reverts: AddressMap<Option<AccountRevert>>,
+    /// Their reverts (`None`: the account has none), one per account, in no
+    /// order until [`fold_into`] sorts them by address.
+    reverts: Vec<(Address, Option<AccountRevert>)>,
     /// Accounts whose block-level transition has no revert: out of the
     /// bundle, and the serial part's revert to the post-batch value with them.
     unchanged: Vec<Address>,
@@ -446,7 +447,7 @@ impl Remade {
                 0
             }
         };
-        self.reverts.insert(address, revert);
+        self.reverts.push((address, revert));
         size
     }
 }
@@ -484,18 +485,59 @@ pub fn fold_into(block: &mut BundleState, merged: MergedBatches) -> Result<FoldS
     let mut state_size = block.state_size + state.len();
     let mut remade = Remade::default();
     // An account several batches changed and the serial part did not: one
-    // transition from the parent's value to the sum of their changes.
-    for address in shared.keys() {
-        if block.state.contains_key(address) {
-            continue;
+    // transition from the parent's value to the sum of their changes. A
+    // block's tens of thousands of them are made in parallel from the
+    // entries, then written over the entries in place.
+    let lone: Vec<Address> = shared.keys().filter(|address| !block.state.contains_key(*address)).copied().collect();
+    // Each made in parallel from its entry, and compared with it there: an
+    // account the batches only credited, or debited in one of them, comes
+    // out as the entry the merge holds (the status and revert depend on the
+    // parent's value, which every batch shares), so only the rare one that
+    // differs is written here.
+    let made: Vec<Option<(BundleAccount, Option<AccountRevert>, bool)>> = {
+        use rayon::prelude::*;
+        let state = &state;
+        lone.par_iter()
+            .with_min_len(1024)
+            .map(|address| {
+                let batch = state.get(address)?;
+                let (account, revert) = transition(batch.original_info.clone(), batch.info.clone()?);
+                let same = revert.is_some() && account == *batch;
+                Some((account, revert, same))
+            })
+            .collect()
+    };
+    remade.reverts.reserve(lone.len() + block.state.len());
+    for (address, made) in lone.into_iter().zip(made) {
+        match made {
+            Some((_, revert, true)) => remade.reverts.push((address, revert)),
+            // The accumulator leaves an account whose block-level
+            // transition has no revert out of the bundle
+            // (`apply_transitions_and_create_reverts`): one the parent did
+            // not have and the block destroyed.
+            Some((_, None, _)) => {
+                if let Some(batch) = state.remove(&address) {
+                    state_size -= batch.size_hint();
+                }
+                remade.unchanged.push(address);
+                remade.reverts.push((address, None));
+            }
+            Some((account, revert, false)) => {
+                if let Some(entry) = state.get_mut(&address) {
+                    state_size = state_size - entry.size_hint() + account.size_hint();
+                    *entry = account;
+                }
+                remade.reverts.push((address, revert));
+            }
+            // A batch account without info: the merge refuses one.
+            None => {
+                if let Some(batch) = state.remove(&address) {
+                    state_size -= batch.size_hint();
+                }
+            }
         }
-        let Some(batch) = state.remove(address) else { continue };
-        state_size -= batch.size_hint();
-        let Some(info) = batch.info else { continue };
-        state_size += remade.put(&mut state, *address, transition(batch.original_info, info));
     }
-    state.reserve(block.state.len());
-    for (address, serial) in std::mem::take(&mut block.state) {
+    state.reserve(block.state.len());    for (address, serial) in std::mem::take(&mut block.state) {
         match state.remove(&address) {
             Some(batch) => {
                 stats.overlapped += 1;
@@ -511,21 +553,33 @@ pub fn fold_into(block: &mut BundleState, merged: MergedBatches) -> Result<FoldS
     // A batch's revert has no storage ([`CheckedBundle::new`]), nor has one
     // made here of a batch's original and a serial account's unless the
     // serial part gave it some.
-    let plain = remade.values().flatten().all(|revert| revert.size_hint() == 1);
+    let plain = remade.iter().filter_map(|(_, revert)| revert.as_ref()).all(|revert| revert.size_hint() == 1);
     block.state = state;
     block.state_size = state_size;
     if !remade.is_empty() {
         // The first of an account's reverts gives its place to the one made
-        // anew; the others go.
-        reverts.retain_mut(|(address, revert)| match remade.get_mut(address) {
-            None => true,
-            Some(slot) => match slot.take() {
+        // anew; the others go. Both lists sorted by address, one walk.
+        crate::parallel_common::sort_by_address(&mut remade);
+        debug_assert!(reverts.is_sorted_by_key(|(address, _)| *address), "the merge sorts the batches' reverts");
+        let (mut next, mut last) = (0usize, None);
+        reverts.retain_mut(|(address, revert)| {
+            while next < remade.len() && remade[next].0 < *address {
+                next += 1;
+            }
+            if next == remade.len() || remade[next].0 != *address {
+                return true;
+            }
+            if last == Some(*address) {
+                return false;
+            }
+            last = Some(*address);
+            match remade[next].1.take() {
                 Some(new) => {
                     *revert = new;
                     true
                 }
                 None => false,
-            },
+            }
         });
     }
     if !unchanged.is_empty() {
@@ -847,5 +901,221 @@ mod tests {
         assert_eq!(fresh, prefaulted);
         assert_eq!(prefaulted.addresses().count(), 400);
         assert_eq!(fresh.get(&addr(3)), Some(&info(905, 1)));
+    }
+
+    /// The fold against the reference fold, byte for byte: many accounts
+    /// several batches credited (one of them created by the batches), some
+    /// of them and some lone ones touched by the serial part too, one the
+    /// serial part took back to the parent's absence, and a refusal.
+    #[test]
+    fn the_fold_equals_the_reference_fold() {
+        let spread = |n: u64| Address::from_slice(&alloy_primitives::keccak256(n.to_be_bytes())[..20]);
+        let batch = |b: u64| {
+            let mut bundle = BundleState::default();
+            for k in 0..2_000u64 {
+                let key = k * 3 % 1_500 + if k % 2 == 0 { 0 } else { 100_000 + b * 10_000 };
+                let x = spread(key);
+                if bundle.state.contains_key(&x) {
+                    continue;
+                }
+                // A credit (the batches never debit a shared account); one in
+                // 97 creates its account.
+                let (original, now) = if key % 97 == 0 {
+                    (None, info(b + 1, 0))
+                } else {
+                    (Some(info(1_000, 2)), info(1_000 + b + 1, 2))
+                };
+                let one = one_account_bundle(x, original, now, AccountStatus::Changed);
+                bundle.state_size += one.state_size;
+                bundle.state.extend(one.state);
+                if bundle.reverts.is_empty() {
+                    bundle.reverts.push(Vec::new());
+                }
+                bundle.reverts[0].extend(one.reverts.iter().flatten().cloned());
+            }
+            bundle
+        };
+        let merged = || merge_batches((0..6).map(batch).collect()).expect("mergeable");
+        let probe = merged();
+        assert!(probe.shared.len() >= 200, "{} shared", probe.shared.len());
+        // The serial part: shared and lone batch accounts read at their
+        // post-batch values and changed again, one taken back to absence.
+        let mut serial = BundleState::default();
+        let mut picked = 0;
+        for (address, account) in probe.state.iter() {
+            if picked == 40 {
+                break;
+            }
+            picked += 1;
+            let held = account.info.clone().expect("info");
+            let mut later = held.clone();
+            later.balance -= U256::from(1u64);
+            let (now, status) = if picked == 1 && account.original_info.is_none() {
+                (None, AccountStatus::Destroyed)
+            } else {
+                (Some(later), AccountStatus::Changed)
+            };
+            let one = BundleAccount { info: now, original_info: Some(held.clone()), storage: Default::default(), status };
+            serial.state_size += one.size_hint();
+            serial.state.insert(*address, one);
+            serial.reverts.push(Vec::new());
+            serial.reverts[0].push((
+                *address,
+                AccountRevert {
+                    account: AccountInfoRevert::RevertTo(held),
+                    storage: Default::default(),
+                    previous_status: AccountStatus::Loaded,
+                    wipe_storage: false,
+                },
+            ));
+            serial.reverts.truncate(1);
+        }
+        let (mut ours, mut theirs) = (serial.clone(), serial.clone());
+        let a = fold_into(&mut ours, merged());
+        let b = fold_into_reference(&mut theirs, merged());
+        assert_eq!(a, b);
+        assert_eq!(ours, theirs);
+        assert_eq!(ours.reverts_size, theirs.reverts_size);
+        assert_eq!(ours.state_size, theirs.state_size);
+        // An account with no revert: created by the batches, destroyed by
+        // the serial part.
+        let created = probe.state.iter().find(|(_, a)| a.original_info.is_none()).map(|(a, _)| *a).expect("a created one");
+        let held = probe.get(&created).cloned().expect("info");
+        let mut gone = BundleState::default();
+        gone.state.insert(
+            created,
+            BundleAccount { info: None, original_info: Some(held.clone()), storage: Default::default(), status: AccountStatus::Destroyed },
+        );
+        gone.reverts.push(vec![(
+            created,
+            AccountRevert {
+                account: AccountInfoRevert::RevertTo(held),
+                storage: Default::default(),
+                previous_status: AccountStatus::Loaded,
+                wipe_storage: false,
+            },
+        )]);
+        let (mut ours, mut theirs) = (gone.clone(), gone);
+        assert_eq!(fold_into(&mut ours, merged()), fold_into_reference(&mut theirs, merged()));
+        assert_eq!(ours, theirs);
+        // A refusal leaves both as they were.
+        let x = *probe.addresses().next().expect("one");
+        let stale = one_account_bundle(x, Some(info(1, 0)), info(2, 0), AccountStatus::Changed);
+        let (mut ours, mut theirs) = (stale.clone(), stale.clone());
+        assert_eq!(fold_into(&mut ours, merged()), fold_into_reference(&mut theirs, merged()));
+        assert_eq!((ours, theirs), (stale.clone(), stale));
+    }
+
+    // The fold as it was before the shared accounts were remade in place
+    // (commit 190ee456), kept as the reference the new one must equal.
+    /// The accounts the fold made anew, in place of the batches' own entries.
+    #[derive(Default)]
+    struct RemadeReference {
+        /// Their reverts (`None`: the account has none).
+        reverts: AddressMap<Option<AccountRevert>>,
+        /// Accounts whose block-level transition has no revert: out of the
+        /// bundle, and the serial part's revert to the post-batch value with them.
+        unchanged: Vec<Address>,
+    }
+
+    impl RemadeReference {
+        /// Enters `account` into `state` when its transition has a revert, and
+        /// returns what it adds to the bundle's size.
+        fn put(
+            &mut self,
+            state: &mut AddressMap<BundleAccount>,
+            address: Address,
+            (account, revert): (BundleAccount, Option<AccountRevert>),
+        ) -> usize {
+            let size = match &revert {
+                Some(_) => {
+                    let size = account.size_hint();
+                    state.insert(address, account);
+                    size
+                }
+                // The accumulator leaves an account whose block-level transition
+                // has no revert out of the bundle
+                // (`apply_transitions_and_create_reverts`): one the parent did
+                // not have and the block destroyed.
+                None => {
+                    self.unchanged.push(address);
+                    0
+                }
+            };
+            self.reverts.insert(address, revert);
+            size
+        }
+    }
+
+    fn fold_into_reference(block: &mut BundleState, merged: MergedBatches) -> Result<FoldStats, FoldRefused> {
+        // Checks first: the block is left as it was on a refusal.
+        for (address, serial) in &block.state {
+            if let Some(m) = merged.state.get(address)
+                && serial.original_info != m.info
+            {
+                return refuse(FoldRefused::Stale(*address));
+            }
+        }
+        let MergedBatches { mut state, reverts, shared } = merged;
+        let mut reverts = reverts.into_iter().next().unwrap_or_default();
+        let mut stats = FoldStats { accounts: state.len(), overlapped: 0 };
+        // A batch account has no storage (the merge refuses one), so each
+        // counts one.
+        let mut state_size = block.state_size + state.len();
+        let mut remade = RemadeReference::default();
+        // An account several batches changed and the serial part did not: one
+        // transition from the parent's value to the sum of their changes.
+        for address in shared.keys() {
+            if block.state.contains_key(address) {
+                continue;
+            }
+            let Some(batch) = state.remove(address) else { continue };
+            state_size -= batch.size_hint();
+            let Some(info) = batch.info else { continue };
+            state_size += remade.put(&mut state, *address, transition(batch.original_info, info));
+        }
+        state.reserve(block.state.len());
+        for (address, serial) in std::mem::take(&mut block.state) {
+            match state.remove(&address) {
+                Some(batch) => {
+                    stats.overlapped += 1;
+                    state_size -= batch.size_hint() + serial.size_hint();
+                    state_size += remade.put(&mut state, address, sequential(batch.original_info, serial));
+                }
+                None => {
+                    state.insert(address, serial);
+                }
+            }
+        }
+        let RemadeReference { reverts: mut remade, mut unchanged } = remade;
+        // A batch's revert has no storage ([`CheckedBundle::new`]), nor has one
+        // made here of a batch's original and a serial account's unless the
+        // serial part gave it some.
+        let plain = remade.values().flatten().all(|revert| revert.size_hint() == 1);
+        block.state = state;
+        block.state_size = state_size;
+        if !remade.is_empty() {
+            // The first of an account's reverts gives its place to the one made
+            // anew; the others go.
+            reverts.retain_mut(|(address, revert)| match remade.get_mut(address) {
+                None => true,
+                Some(slot) => match slot.take() {
+                    Some(new) => {
+                        *revert = new;
+                        true
+                    }
+                    None => false,
+                },
+            });
+        }
+        if !unchanged.is_empty() {
+            unchanged.sort_unstable();
+            if let Some(last) = block.reverts.last_mut() {
+                last.retain(|(address, _)| unchanged.binary_search(address).is_err());
+            }
+            block.reverts_size = block.reverts.iter().flatten().map(|(_, revert)| revert.size_hint()).sum();
+        }
+        crate::parallel_common::append_sorted_reverts(block, reverts, plain);
+        Ok(stats)
     }
 }

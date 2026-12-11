@@ -287,3 +287,13 @@ pub(crate) fn sort_reverts(reverts: &mut [(Address, AccountRevert)]) {
         reverts.sort_unstable_by_key(|(address, _)| *address);
     }
 }
+
+/// Sorts `items` by address, in parallel when there are enough of them.
+pub(crate) fn sort_by_address<T: Send>(items: &mut [(Address, T)]) {
+    if items.len() >= 4096 {
+        use rayon::prelude::*;
+        items.par_sort_unstable_by_key(|(address, _)| *address);
+    } else {
+        items.sort_unstable_by_key(|(address, _)| *address);
+    }
+}
