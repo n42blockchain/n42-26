@@ -34,7 +34,7 @@ use n42_network::{NetworkError, NetworkEvent, PeerId, SyncPayload};
 #[cfg(debug_assertions)]
 use n42_primitives::BlsSecretKey;
 use n42_primitives::{ConsensusMessage, QuorumCertificate};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1374,6 +1374,10 @@ pub struct ConsensusService {
     /// that same peer forever prevents either Rust node from reaching a Gov
     /// peer that already has the missing parent.
     h2_v4_fetch_failed_peers: BTreeMap<B256, (Instant, HashSet<PeerId>)>,
+    /// Hashes fetched past a cached native copy (`native_copy_counts =
+    /// false`): their requested Gov5 body is needed itself, so G1's
+    /// retire-without-decode must not apply to them.
+    h2_v4_gov5_copy_required: BTreeSet<B256>,
     /// Accepted Gov5 block-by-hash commands awaiting a body. The network layer
     /// has its own bounded request table, but capacity/cooldown suppression is
     /// intentionally non-blocking; this orchestrator-owned deadline guarantees
@@ -1811,6 +1815,12 @@ impl ConsensusService {
         }
         match self.network.request_gov5_block_by_hash(peer, block_hash) {
             Ok(()) => {
+                if !native_copy_counts {
+                    self.h2_v4_gov5_copy_required.insert(block_hash);
+                    while self.h2_v4_gov5_copy_required.len() > 2048 {
+                        self.h2_v4_gov5_copy_required.pop_first();
+                    }
+                }
                 self.h2_v4_fetch_requested_at
                     .insert(block_hash, (Instant::now(), peer));
                 while self.h2_v4_fetch_requested_at.len() > 2048 {
@@ -2322,19 +2332,34 @@ impl ConsensusService {
         // The leader sends each block as native block data and as a Gov5
         // block; the native copy usually arrives first. Hashing the header is
         // enough to recognise it, before the full decode (every transaction
-        // and the transaction root) runs on the consensus loop. A requested
-        // body keeps the full path: its fetch bookkeeping needs the decode.
-        // So does every body while a reverse walk waits: the staged suffix is
-        // released only when it is contiguous, and the native copy of a block
-        // above a missing parent is not executable, so it cannot stand in.
-        if requested_hash.is_none()
-            && !self.h2_v4_catchup_active
+        // and the transaction root) runs on the consensus loop.
+        // G1: a requested body takes the same path when it is the requested
+        // block. The hash compared is the one computed here (keccak256 of the
+        // header RLP), never a field of the response, and the body is then
+        // discarded in favour of the native copy, exactly as for a pushed one.
+        // A body fetched past the native cache (the reverse walk's refetch) is
+        // needed itself and keeps the full path, as does a mismatching one,
+        // which the full path rejects.
+        // Every body keeps the full path while a reverse walk waits: the
+        // staged suffix is released only when it is contiguous, and the native
+        // copy of a block above a missing parent is not executable, so it
+        // cannot stand in.
+        if !self.h2_v4_catchup_active
             && let Some(hash) = n42_network::gov5_attributable_hash(&rlp)
+            && requested_hash.is_none_or(|requested| {
+                requested == hash && !self.h2_v4_gov5_copy_required.contains(&hash)
+            })
             && self.pending_block_data.contains_key(&hash)
         {
             counter!("n42_h2_v4_gov5_block_already_cached_total").increment(1);
+            if requested_hash.is_some() {
+                counter!("n42_h2_v4_gov5_requested_block_already_cached_total").increment(1);
+            }
             self.retire_h2_v4_fetch_satisfied_elsewhere(hash).await;
             return;
+        }
+        if let Some(requested) = requested_hash {
+            self.h2_v4_gov5_copy_required.remove(&requested);
         }
         let block = match self.decode_wire_block(&rlp) {
             Ok(block) => block,
@@ -4069,6 +4094,7 @@ impl ConsensusService {
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
+            h2_v4_gov5_copy_required: BTreeSet::new(),
             h2_v4_fetch_requested_at: HashMap::new(),
             h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff::default(),
             gov5_execution_pull_rounds: 0,
@@ -4378,6 +4404,7 @@ impl ConsensusService {
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
+            h2_v4_gov5_copy_required: BTreeSet::new(),
             h2_v4_fetch_requested_at: HashMap::new(),
             h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff::default(),
             gov5_execution_pull_rounds: 0,
@@ -10398,6 +10425,79 @@ mod tests {
         (orch, prx, libp2p::PeerId::random())
     }
 
+    fn drain_priority_commands(prx: &mut mpsc::Receiver<NetworkCommand>) -> Vec<NetworkCommand> {
+        std::iter::from_fn(|| prx.try_recv().ok()).collect()
+    }
+
+    /// G1: a requested body whose computed header hash is the requested one,
+    /// with the native copy cached, retires the fetch without being decoded,
+    /// held or staged.
+    #[tokio::test]
+    async fn g1_requested_body_with_cached_native_copy_retires_without_decode() {
+        let (mut orch, mut prx, peer) = gov5_g_orchestrator();
+        let (hash, rlp) = test_gov5_block_rlp(B256::ZERO, 1, 1);
+        orch.pending_block_data
+            .insert(hash, test_block_data(B256::ZERO, hash, 1).into());
+        orch.h2_v4_fetch_requested_at
+            .insert(hash, (Instant::now(), peer));
+
+        orch.handle_h2_v4_gov5_block(peer, rlp, Some(hash)).await;
+
+        assert!(!orch.h2_v4_fetch_requested_at.contains_key(&hash));
+        assert!(
+            !orch.h2_v4_unbound_blocks.contains_key(&hash),
+            "the body was not taken"
+        );
+        assert!(orch.h2_v4_catchup_blocks.is_empty());
+        assert!(
+            drain_priority_commands(&mut prx)
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    NetworkCommand::CancelGov5BlockFetch { block_hash } if *block_hash == hash
+                ))
+        );
+    }
+
+    /// G1: a body that is not the requested block keeps the full path, which
+    /// rejects it; the fetch stays outstanding.
+    #[tokio::test]
+    async fn g1_requested_body_with_another_hash_takes_the_full_path() {
+        let (mut orch, _prx, peer) = gov5_g_orchestrator();
+        let (hash, rlp) = test_gov5_block_rlp(B256::ZERO, 1, 1);
+        let requested = B256::repeat_byte(0x42);
+        orch.pending_block_data
+            .insert(hash, test_block_data(B256::ZERO, hash, 1).into());
+        orch.h2_v4_fetch_requested_at
+            .insert(requested, (Instant::now(), peer));
+
+        orch.handle_h2_v4_gov5_block(peer, rlp, Some(requested))
+            .await;
+
+        assert!(orch.h2_v4_fetch_requested_at.contains_key(&requested));
+        assert!(!orch.h2_v4_unbound_blocks.contains_key(&hash));
+    }
+
+    /// G1: the reverse walk's refetch past a cached native copy needs the
+    /// Gov5 body itself; its response is decoded and kept.
+    #[tokio::test]
+    async fn g1_refetch_past_the_native_cache_keeps_the_body() {
+        let (mut orch, _prx, peer) = gov5_g_orchestrator();
+        let (hash, rlp) = test_gov5_block_rlp(B256::ZERO, 1, 1);
+        orch.pending_block_data
+            .insert(hash, test_block_data(B256::ZERO, hash, 1).into());
+        orch.request_h2_v4_gov5_block_inner(peer, hash, false);
+        assert!(orch.h2_v4_gov5_copy_required.contains(&hash));
+
+        orch.handle_h2_v4_gov5_block(peer, rlp, Some(hash)).await;
+
+        assert!(
+            orch.h2_v4_unbound_blocks.contains_key(&hash),
+            "the body was taken"
+        );
+        assert!(!orch.h2_v4_gov5_copy_required.contains(&hash));
+    }
+
     /// G5: the vote is released and the fetch bookkeeping cleared even when
     /// the network command lane is full; the cancel is deferred, not awaited.
     #[tokio::test]
@@ -10435,6 +10535,40 @@ mod tests {
             }
         }
         assert!(cancelled.contains(&hash));
+    }
+
+    /// G5: a late body for a block whose import released the vote (its
+    /// fetch retired without waiting) neither re-binds nor stages it: the
+    /// native copy is still cached until commit, and after commit the
+    /// execution head is past it.
+    #[tokio::test]
+    async fn g5_late_body_after_the_vote_does_not_rebind_or_restage() {
+        let (mut orch, _prx, peer) = gov5_g_orchestrator();
+        let (hash, rlp) = test_gov5_block_rlp(B256::ZERO, 1, 7);
+        orch.remember_h2_v4_block_view(hash, 7);
+        orch.pending_block_data
+            .insert(hash, test_block_data(B256::ZERO, hash, 7).into());
+        orch.h2_v4_fetch_requested_at
+            .insert(hash, (Instant::now(), peer));
+        orch.handle_eager_import_done(hash, 1, B256::ZERO, 1, false, None)
+            .await;
+
+        for requested in [Some(hash), None] {
+            orch.handle_h2_v4_gov5_block(peer, rlp.clone(), requested)
+                .await;
+        }
+        assert_eq!(orch.h2_v4_block_views.get(&hash), Some(&7));
+        assert!(orch.h2_v4_catchup_blocks.is_empty());
+        assert!(!orch.h2_v4_unbound_blocks.contains_key(&hash));
+
+        // After the commit the cache is pruned and the head is the block.
+        orch.pending_block_data.remove(&hash);
+        orch.head_block_number = 1;
+        orch.head_block_hash = hash;
+        orch.handle_h2_v4_gov5_block(peer, rlp, Some(hash)).await;
+        assert_eq!(orch.h2_v4_block_views.get(&hash), Some(&7));
+        assert!(orch.h2_v4_catchup_blocks.is_empty());
+        assert!(!orch.h2_v4_unbound_blocks.contains_key(&hash));
     }
 
     /// Native mode never fetches bodies from Gov5, so it must not pay for the
