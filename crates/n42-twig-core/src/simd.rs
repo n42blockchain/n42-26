@@ -124,6 +124,39 @@ fn hash_parents_scalar(nodes: &mut [Hash], parents: &[usize]) {
 /// scalar path; our account (72 B) and storage (32 B) values are always ≤ 128.
 pub(crate) fn hash_leaves(jobs: &[(&Hash, &[u8])], out: &mut [Hash]) {
     debug_assert_eq!(jobs.len(), out.len());
+    // A full block's leaves (hundreds of thousands) on several threads; each
+    // leaf's hash depends on its own job only, so the result is the same.
+    let threads = parallel_leaf_threads(jobs.len());
+    if threads > 1 {
+        let chunk = jobs.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (jobs, out) in jobs.chunks(chunk).zip(out.chunks_mut(chunk)) {
+                scope.spawn(move || hash_leaves_serial(jobs, out));
+            }
+        });
+        return;
+    }
+    hash_leaves_serial(jobs, out);
+}
+
+/// Leaves per thread below which [`hash_leaves`] stays on one thread.
+const LEAVES_PER_THREAD: usize = 16_384;
+
+/// Threads for `count` leaves: `N42_QMDB_LEAF_THREADS` (default 8, 1 keeps
+/// one thread), fewer when there are not enough leaves to share.
+fn parallel_leaf_threads(count: usize) -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        std::env::var("N42_QMDB_LEAF_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, 32)
+    });
+    (count / LEAVES_PER_THREAD).clamp(1, max)
+}
+
+fn hash_leaves_serial(jobs: &[(&Hash, &[u8])], out: &mut [Hash]) {
     match kernel() {
         #[cfg(target_arch = "x86_64")]
         Kernel::Avx512 => unsafe { x86::hash_leaves_avx512(jobs, out) },
@@ -752,6 +785,31 @@ mod tests {
             for _ in 0..50 {
                 check(len);
             }
+        }
+    }
+
+    #[test]
+    fn leaves_hashed_on_several_threads_match_one_by_one() {
+        let mut rng = rand::rng();
+        let count = LEAVES_PER_THREAD * 3 + 17;
+        let keys = random_nodes(count);
+        let values: Vec<Vec<u8>> = (0..count)
+            .map(|n| {
+                let mut value = vec![0u8; n % 96];
+                rng.fill_bytes(&mut value);
+                value
+            })
+            .collect();
+        let jobs: Vec<(&Hash, &[u8])> = keys
+            .iter()
+            .zip(&values)
+            .map(|(k, v)| (k, v.as_slice()))
+            .collect();
+        assert!(parallel_leaf_threads(jobs.len()) > 1);
+        let mut out = vec![[0u8; 32]; count];
+        hash_leaves(&jobs, &mut out);
+        for ((key, value), hash) in jobs.iter().zip(&out) {
+            assert_eq!(*hash, crate::hash_leaf(key, value));
         }
     }
 

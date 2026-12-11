@@ -1939,6 +1939,75 @@ mod tests {
         );
     }
 
+    /// Per-phase time of one full block's apply (perf diagnosis): leaf
+    /// hashing, index batch, serial slot appends, fold and root.
+    #[test]
+    #[ignore]
+    fn bench_apply_phases() {
+        use std::time::Instant;
+        let base_keys: u64 = std::env::var("QMDB_BENCH_BASE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2_000_000);
+        let block_ops: u64 = std::env::var("QMDB_BENCH_OPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(380_000);
+        let mut base = QmdbLeafTree::new();
+        base.apply_sorted_ops(sets(0..base_keys, 1)).unwrap();
+        // Updates of existing keys spread over the base, sorted by key.
+        let step = (base_keys / block_ops).max(1);
+        let mut ops: Vec<QmdbOperation> = (0..block_ops)
+            .map(|n| QmdbOperation {
+                key: key(n * step),
+                value: Some(vec![7u8; 80]),
+            })
+            .collect();
+        ops.sort_unstable_by_key(|op| op.key);
+        for round in 0..5 {
+            let mut tree = base.clone();
+            tree.start_undo_recording();
+            let t0 = Instant::now();
+            let jobs: Vec<_> = ops
+                .iter()
+                .filter_map(|op| op.value.as_deref().map(|v| (&op.key, v)))
+                .collect();
+            let mut leaves = vec![NULL_HASH; jobs.len()];
+            crate::simd::hash_leaves(&jobs, &mut leaves);
+            drop(jobs);
+            let t1 = Instant::now();
+            let displaced = tree.live.apply_batch(&ops, tree.next_slot);
+            let t2 = Instant::now();
+            let mut leaves = leaves.into_iter();
+            for (op, displaced) in ops.iter().zip(displaced) {
+                if op.value.is_some() {
+                    tree.append_slot(op.key, displaced, leaves.next().unwrap(), true);
+                } else if let Some(entry) = displaced {
+                    tree.record_deactivation(entry.slot, op.key, entry.value);
+                    tree.set_bit(entry.slot, false);
+                }
+            }
+            let t3 = Instant::now();
+            let root = tree.finish_operations();
+            let t4 = Instant::now();
+            let undo = tree.stop_undo_recording().unwrap();
+            let t5 = Instant::now();
+            drop(undo);
+            let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
+            eprintln!(
+                "apply_phases round={round} ops={} hash_ms={:.1} index_ms={:.1} append_ms={:.1} fold_root_ms={:.1} undo_ms={:.1} total_ms={:.1} root={}",
+                ops.len(),
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, t3),
+                ms(t3, t4),
+                ms(t4, t5),
+                ms(t0, t4),
+                root[0]
+            );
+        }
+    }
+
     /// Storage microbenchmark, not transaction or consensus TPS. Timings include
     /// sorting, mutations, undo recording and the root; input creation is outside.
     #[test]
