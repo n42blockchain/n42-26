@@ -447,6 +447,57 @@ where
     Ok((receipts, committed))
 }
 
+/// [`commit_detached`] in one parallel pass over the run's results, in
+/// block order: `info` gives each executed candidate's hash, type and fee
+/// (from its index and gas used), and its receipt is made from its result in
+/// the same pass, so no result is moved on the caller's thread. Returns the
+/// receipts, the committed gas and the fees' sum.
+pub fn commit_detached_with<E, C, F>(
+    executor: &mut TrackingExecutor<E>,
+    executed: Vec<Executed<C>>,
+    info: F,
+) -> Result<(Vec<Receipt>, Committed, alloy_primitives::U256), Refused>
+where
+    E: BlockExecutor,
+    C: ConfigureEvm,
+    evm2::TxResult<TypesOf<C>>: Send,
+    F: Fn(usize, u64) -> Result<(B256, N42TxType, alloy_primitives::U256), Refused> + Sync,
+{
+    use rayon::prelude::*;
+    use reth_evm::{ReceiptBuilder as _, ReceiptBuilderCtx};
+    let mut committed = Committed::default();
+    let mut cumulative = Vec::with_capacity(executed.len());
+    for executed in &executed {
+        let result = &executed.result;
+        committed.gas_used += result.tx_gas_used();
+        committed.regular_gas_used += result.execution_gas_spent();
+        committed.state_gas_used += result.state_gas_spent();
+        cumulative.push(committed.gas_used);
+    }
+    let made: Vec<(B256, (alloy_primitives::U256, Receipt))> = build_pool().install(|| {
+        executed
+            .into_par_iter()
+            .with_min_len(2048)
+            .zip(cumulative)
+            .map(|(executed, cumulative_gas_used)| {
+                let (hash, tx_type, fee) = info(executed.index, executed.result.tx_gas_used())?;
+                let receipt = crate::evm_config::N42ReceiptBuilder.build_receipt::<TypesOf<C>>(ReceiptBuilderCtx {
+                    tx_type,
+                    result: executed.result,
+                    cumulative_gas_used,
+                });
+                Ok((hash, (fee, receipt)))
+            })
+            .collect::<Result<Vec<_>, Refused>>()
+    })?;
+    executor
+        .commit_detached_hashes(made.iter().map(|(hash, _)| *hash))
+        .map_err(|err| Refused::Commit(err.to_string()))?;
+    let fees = made.iter().fold(alloy_primitives::U256::ZERO, |fees, (_, (fee, _))| fees + *fee);
+    let receipts = build_pool().install(|| made.into_par_iter().with_min_len(2048).map(|(_, (_, receipt))| receipt).collect());
+    Ok((receipts, committed, fees))
+}
+
 /// [`commit_detached`] with the receipts made on a thread of their own: the
 /// state does not depend on them, so the caller derives the block's state
 /// root while they are made and joins them before it needs them.
@@ -1602,6 +1653,22 @@ mod tests {
             } else {
                 commit_detached::<_, TypesOf<N42EvmConfig>>(&mut ex, results).expect("the commit")
             };
+            // The same results through the one-pass commit on a fresh
+            // executor: the same receipts and gas.
+            {
+                let rerun = execute_batches_sharded(&c, &env, &keys(&txs), &convert, &|| Some(db.clone()), direct_path.as_ref())
+                    .expect("the batches run again");
+                let mut again = c.block_executor_factory().create_executor(c.evm_with_env(parent(), env.clone()), c.context_for_block(block.sealed_block()).expect("ctx"));
+                again.apply_pre_execution_changes().expect("pre");
+                let (one_pass, one_pass_committed, fees) = commit_detached_with(&mut again, rerun.executed, |index, _| {
+                    let tx = &transactions[index];
+                    Ok((*tx.tx_hash(), alloy_consensus::TransactionEnvelope::tx_type(tx), alloy_primitives::U256::from(index)))
+                })
+                .expect("the one-pass commit");
+                assert_eq!(one_pass, receipts, "one-pass receipts (direct {direct})");
+                assert_eq!(one_pass_committed.gas_used, committed.gas_used);
+                assert_eq!(fees, alloy_primitives::U256::from((0..txs.len()).sum::<usize>()));
+            }
             let touched = if ex.keeps_touched() { run.touched } else { Vec::new() };
             let mut ours = ex.finish().expect("the executor's own end");
             let sharded = crate::sharded_output::ShardedBlock::new(shards, std::mem::take(&mut ours.state), touched)

@@ -109,6 +109,8 @@ struct Detached {
     touched: Vec<(Address, evm2::evm::AccountInfo)>,
 }
 
+static DEFER_RECEIPTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// A sharded prefix's receipts: made, or being made on their own thread
 /// (`N42_DEFER_RECEIPTS=1`, off by default) while the state root is derived.
 enum DetachedReceipts {
@@ -589,6 +591,42 @@ where
                     touched,
                     phases,
                 } = run;
+                // Each transfer's hash, type and fee, from its transaction.
+                let info = |index: usize, gas_used: u64| {
+                    let tx = consensus[index].get().ok_or_else(|| {
+                        parallel_build::Refused::Commit(
+                            "an executed transfer was not converted".to_owned(),
+                        )
+                    })?;
+                    let fee = tx.effective_tip_per_gas(base_fee).ok_or_else(|| {
+                        parallel_build::Refused::Commit("invalid executed transfer fee".to_owned())
+                    })?;
+                    Ok::<_, parallel_build::Refused>((
+                        *tx.tx_hash(),
+                        tx.tx_type(),
+                        U256::from(fee) * U256::from(gas_used),
+                    ))
+                };
+                // `N42_COMMIT_ONE_PASS=1` (off by default): a sharded prefix's
+                // hashes, fees and receipts in one parallel pass over the
+                // results, none of them moved on this thread.
+                static ONE_PASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *ONE_PASS.get_or_init(|| flag("N42_COMMIT_ONE_PASS"))
+                    && !*DEFER_RECEIPTS.get_or_init(|| flag("N42_DEFER_RECEIPTS"))
+                    && let Some(shards) = sharded
+                {
+                    let order: Vec<usize> = executed.iter().map(|executed| executed.index).collect();
+                    let (receipts, committed, fees) =
+                        parallel_build::commit_detached_with(&mut builder.executor, executed, info)?;
+                    let touched = if builder.executor.keeps_touched() { touched } else { Vec::new() };
+                    let detached = Detached {
+                        receipts: DetachedReceipts::Made(receipts),
+                        gas_used: committed.gas_used,
+                        shards,
+                        touched,
+                    };
+                    return Ok((order, skipped, fees, committed, phases, Some(detached)));
+                }
                 // Each transfer's hash, type and fee are read out of its
                 // transaction side by side: one after another, a full block's
                 // 95,000 scattered transactions took about 4 ms.
@@ -602,23 +640,7 @@ where
                     spent
                         .par_iter()
                         .with_min_len(2048)
-                        .map(|&(index, gas_used)| {
-                            let tx = consensus[index].get().ok_or_else(|| {
-                                parallel_build::Refused::Commit(
-                                    "an executed transfer was not converted".to_owned(),
-                                )
-                            })?;
-                            let fee = tx.effective_tip_per_gas(base_fee).ok_or_else(|| {
-                                parallel_build::Refused::Commit(
-                                    "invalid executed transfer fee".to_owned(),
-                                )
-                            })?;
-                            Ok::<_, parallel_build::Refused>((
-                                *tx.tx_hash(),
-                                tx.tx_type(),
-                                U256::from(fee) * U256::from(gas_used),
-                            ))
-                        })
+                        .map(|&(index, gas_used)| info(index, gas_used))
                         .collect::<Result<Vec<_>, parallel_build::Refused>>()?
                 };
                 let entries_ms = entries_started.elapsed().as_secs_f64() * 1000.0;
@@ -637,8 +659,7 @@ where
                     let results_ms = detached_started.elapsed().as_secs_f64() * 1000.0;
                     // The receipts are made here and spliced in at the
                     // finish; the state stays in the shards.
-                    static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    let (receipts, committed) = if *DEFER.get_or_init(|| flag("N42_DEFER_RECEIPTS")) {
+                    let (receipts, committed) = if *DEFER_RECEIPTS.get_or_init(|| flag("N42_DEFER_RECEIPTS")) {
                         let (receipts, committed) = parallel_build::commit_detached_deferred::<
                             _,
                             parallel_build::TypesOf<N42EvmConfig>,
