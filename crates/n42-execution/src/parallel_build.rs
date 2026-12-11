@@ -412,6 +412,7 @@ where
 {
     use rayon::prelude::*;
     use reth_evm::{ReceiptBuilder as _, ReceiptBuilderCtx};
+    let started = std::time::Instant::now();
     let mut committed = Committed::default();
     let mut cumulative = Vec::with_capacity(executed.len());
     for (_, _, result) in &executed {
@@ -420,9 +421,12 @@ where
         committed.state_gas_used += result.state_gas_spent();
         cumulative.push(committed.gas_used);
     }
+    let gas_ms = started.elapsed().as_secs_f64() * 1000.0;
     executor
         .commit_detached_hashes(executed.iter().map(|(hash, _, _)| *hash))
         .map_err(|err| Refused::Commit(err.to_string()))?;
+    let hashes_ms = started.elapsed().as_secs_f64() * 1000.0 - gas_ms;
+    let receipts_started = std::time::Instant::now();
     let receipts = executed
         .into_par_iter()
         .with_min_len(2048)
@@ -435,6 +439,11 @@ where
             })
         })
         .collect();
+    if crate::batch_profile::enabled() {
+        tracing::info!(target: "n42::payload", gas_ms, hashes_ms,
+            receipts_ms = receipts_started.elapsed().as_secs_f64() * 1000.0,
+            "N42_COMMIT_PROFILE: detached commit stages");
+    }
     Ok((receipts, committed))
 }
 

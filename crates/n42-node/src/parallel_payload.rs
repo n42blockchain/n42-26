@@ -633,6 +633,8 @@ where
                 if let Some(shards) = sharded {
                     let detached_started = std::time::Instant::now();
                     let profile = n42_execution::batch_profile::enabled();
+                    let results: Vec<_> = results.collect();
+                    let results_ms = detached_started.elapsed().as_secs_f64() * 1000.0;
                     // The receipts are made here and spliced in at the
                     // finish; the state stays in the shards.
                     static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -640,17 +642,17 @@ where
                         let (receipts, committed) = parallel_build::commit_detached_deferred::<
                             _,
                             parallel_build::TypesOf<N42EvmConfig>,
-                        >(&mut builder.executor, results.collect())?;
+                        >(&mut builder.executor, results)?;
                         (DetachedReceipts::Pending(receipts), committed)
                     } else {
                         let (receipts, committed) = parallel_build::commit_detached::<
                             _,
                             parallel_build::TypesOf<N42EvmConfig>,
-                        >(&mut builder.executor, results.collect())?;
+                        >(&mut builder.executor, results)?;
                         (DetachedReceipts::Made(receipts), committed)
                     };
                     if profile {
-                        info!(target: "n42::payload", entries_ms,
+                        info!(target: "n42::payload", entries_ms, results_ms,
                             detached_ms = detached_started.elapsed().as_secs_f64() * 1000.0,
                             "N42_COMMIT_PROFILE: sharded prefix commit stages");
                     }
