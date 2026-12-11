@@ -2685,7 +2685,12 @@ pub(super) async fn handle_built_payload(
     // the validation below.
     let e1_early_permit = e1_header_vote_enabled() && leader_validation.is_some();
     if e1_early_permit {
-        if !leader_publish_permit(
+        let permit_asked = Instant::now();
+        info!(target: "n42::cl::exec_bridge", %hash,
+            since_build_start_ms = build_start.elapsed().as_secs_f64() * 1000.0,
+            emit_ms = emit_started.elapsed().as_secs_f64() * 1000.0,
+            "N42_EMIT_TIMING: proposal permit asked");
+        let permitted = leader_publish_permit(
             &publish_gate,
             &block_ready_tx,
             build_context,
@@ -2694,8 +2699,11 @@ pub(super) async fn handle_built_payload(
             exec_output_cache.as_ref(),
             emit_started,
         )
-        .await
-        {
+        .await;
+        info!(target: "n42::cl::exec_bridge", %hash, permitted,
+            permit_wait_ms = permit_asked.elapsed().as_secs_f64() * 1000.0,
+            "N42_EMIT_TIMING: proposal permit answered");
+        if !permitted {
             return;
         }
         metrics::counter!("n42_e1_early_permit_total").increment(1);

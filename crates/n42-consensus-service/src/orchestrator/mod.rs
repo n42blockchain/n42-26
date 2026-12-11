@@ -3473,8 +3473,8 @@ impl ConsensusService {
             && ready.context.view > current_view
             && ready.context.view <= current_view + depth
         {
-            debug!(target: "n42::cl::orchestrator", built_view = ready.context.view,
-                block_hash = %ready.block_hash, "holding a payload built ahead of its view");
+            info!(target: "n42::cl::orchestrator", built_view = ready.context.view,
+                current_view, block_hash = %ready.block_hash, "holding a payload built ahead of its view");
             let replaced: Vec<B256> = self
                 .ahead
                 .ready
