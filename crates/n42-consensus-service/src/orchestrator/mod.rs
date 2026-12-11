@@ -1180,6 +1180,16 @@ impl Drop for EagerImportInFlight {
 }
 type StateDiffReady = (B256, n42_execution::state_diff::StateDiff);
 type CommitExecutionTimeout = (u64, B256);
+/// G2: a live Gov5 body decoded off the consensus loop.
+pub(super) struct Gov5DecodeDone {
+    source: PeerId,
+    rlp: Vec<u8>,
+    requested_hash: Option<B256>,
+    /// keccak256 of the header RLP, computed on the loop before the decode.
+    hash: B256,
+    decoded: Result<n42_network::Gov5GossipBlock, n42_network::Gov5BlockError>,
+}
+
 /// The outcome of a Profile-1 deferred proposal check of `hash`.
 pub(super) struct DeferredCheckDone {
     pub(super) hash: B256,
@@ -1598,6 +1608,12 @@ pub struct ConsensusService {
     /// import report `(block, parent, outcome)` here.
     deferred_check_tx: mpsc::Sender<DeferredCheckDone>,
     deferred_check_rx: mpsc::Receiver<DeferredCheckDone>,
+    /// G2: Gov5 bodies decoded off the loop.
+    gov5_decode_tx: mpsc::Sender<Gov5DecodeDone>,
+    gov5_decode_rx: mpsc::Receiver<Gov5DecodeDone>,
+    /// G2: hashes with a decode in flight, how many, and the peer of a
+    /// proposal fetch held back until they finish.
+    h2_v4_gov5_decoding: HashMap<B256, (usize, Option<PeerId>)>,
     /// Profile 1: checks that answered Retry, run again when the import of
     /// their parent completes ([`Self::rerun_deferred_checks_after`]).
     deferred_check_retries: VecDeque<RetriedDeferredCheck>,
@@ -1805,6 +1821,13 @@ impl ConsensusService {
     /// check of [`Self::request_h2_v4_gov5_block_inner`] at that moment. A
     /// zero grace sends it at once.
     fn request_proposal_gov5_block(&mut self, peer: PeerId, block_hash: B256, grace: Duration) {
+        // G2: a body for this hash is being decoded off the loop; the fetch
+        // waits for that result (see `apply_decoded_h2_v4_gov5_block`).
+        if let Some((_, held)) = self.h2_v4_gov5_decoding.get_mut(&block_hash) {
+            counter!("n42_h2_v4_proposal_fetch_held_for_decode_total").increment(1);
+            *held = Some(peer);
+            return;
+        }
         if grace.is_zero() || self.h2_v4_fetch_requested_at.contains_key(&block_hash) {
             self.request_h2_v4_gov5_block(peer, block_hash);
             return;
@@ -2359,13 +2382,121 @@ impl ConsensusService {
             .is_ok()
     }
 
+    /// Handles a Gov5 body with its decode on the consensus loop: the
+    /// catch-up paths and tests. Live network deliveries go through
+    /// [`Self::dispatch_h2_v4_gov5_block`], which decodes off the loop.
     async fn handle_h2_v4_gov5_block(
         &mut self,
         source: PeerId,
         rlp: Vec<u8>,
         requested_hash: Option<B256>,
     ) {
-        const MAX_H2_V4_UNBOUND_BLOCKS: usize = 512;
+        if self
+            .h2_v4_gov5_block_already_satisfied(&rlp, requested_hash)
+            .await
+        {
+            return;
+        }
+        let decoded = self.decode_wire_block(&rlp);
+        self.continue_h2_v4_gov5_block(source, rlp, requested_hash, decoded)
+            .await;
+    }
+
+    /// G2: a live Gov5 body. The checks that need no decode run here, on the
+    /// loop; the decode (every transaction and the transaction root, ~30 ms
+    /// for a full block) runs on a blocking thread. Its result comes back
+    /// through `gov5_decode_rx` to [`Self::apply_decoded_h2_v4_gov5_block`].
+    ///
+    /// State ownership: the blocking thread owns only the body bytes and the
+    /// decode result. Every piece of orchestrator state (hash bindings, the
+    /// unbound and catch-up buffers, fetch bookkeeping, `h2_v4_gov5_decoding`)
+    /// is read and written on the loop only.
+    async fn dispatch_h2_v4_gov5_block(
+        &mut self,
+        source: PeerId,
+        rlp: Vec<u8>,
+        requested_hash: Option<B256>,
+    ) {
+        if self
+            .h2_v4_gov5_block_already_satisfied(&rlp, requested_hash)
+            .await
+        {
+            return;
+        }
+        // Bytes that name no block are rejected by the decode at once; there
+        // is nothing to track them by.
+        let Some(hash) = n42_network::gov5_attributable_hash(&rlp) else {
+            let decoded = self.decode_wire_block(&rlp);
+            self.continue_h2_v4_gov5_block(source, rlp, requested_hash, decoded)
+                .await;
+            return;
+        };
+        self.h2_v4_gov5_decoding.entry(hash).or_default().0 += 1;
+        counter!("n42_h2_v4_gov5_decode_offloaded_total").increment(1);
+        let profile1 = self.profile1.is_some();
+        let tx = self.gov5_decode_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let decoded = n42_network::decode_block_rlp_for(&rlp, profile1);
+            // A closed channel means the loop has stopped.
+            let _ = tx.blocking_send(Gov5DecodeDone {
+                source,
+                rlp,
+                requested_hash,
+                hash,
+                decoded,
+            });
+        });
+    }
+
+    /// G2: applies a body decoded off the loop. It first re-runs, on the loop
+    /// and against the state of this moment, every check the inline path runs
+    /// before its decode (the native copy may have arrived meanwhile); the
+    /// rest is the inline path itself, so the hash, view, execution-head and
+    /// staging checks all see current state. A proposal fetch held back while
+    /// the body was decoding is sent afterwards unless the body satisfied it.
+    async fn apply_decoded_h2_v4_gov5_block(&mut self, done: Gov5DecodeDone) {
+        let Gov5DecodeDone {
+            source,
+            rlp,
+            requested_hash,
+            hash,
+            decoded,
+        } = done;
+        let held_fetch = match self.h2_v4_gov5_decoding.get_mut(&hash) {
+            Some((in_flight, _)) if *in_flight > 1 => {
+                *in_flight -= 1;
+                None
+            }
+            Some(_) => self
+                .h2_v4_gov5_decoding
+                .remove(&hash)
+                .and_then(|(_, held)| held),
+            None => None,
+        };
+        if !self
+            .h2_v4_gov5_block_already_satisfied(&rlp, requested_hash)
+            .await
+        {
+            self.continue_h2_v4_gov5_block(source, rlp, requested_hash, decoded)
+                .await;
+        }
+        if let Some(peer) = held_fetch {
+            // A no-op when the body was accepted: the fetch checks the
+            // native cache, the unbound and staged buffers, and the retired
+            // fetches again.
+            self.request_h2_v4_gov5_block(peer, hash);
+        }
+    }
+
+    /// The part of the Gov5 receive path that needs no decode: drops data
+    /// an import rejected, then retires the body without decoding it when
+    /// the native copy of the same block is cached. `true` when the body
+    /// needs nothing more.
+    async fn h2_v4_gov5_block_already_satisfied(
+        &mut self,
+        rlp: &[u8],
+        requested_hash: Option<B256>,
+    ) -> bool {
         self.drop_rejected_block_data();
         // The leader sends each block as native block data and as a Gov5
         // block; the native copy usually arrives first. Hashing the header is
@@ -2383,7 +2514,7 @@ impl ConsensusService {
         // copy of a block above a missing parent is not executable, so it
         // cannot stand in.
         if !self.h2_v4_catchup_active
-            && let Some(hash) = n42_network::gov5_attributable_hash(&rlp)
+            && let Some(hash) = n42_network::gov5_attributable_hash(rlp)
             && requested_hash.is_none_or(|requested| {
                 requested == hash && !self.h2_v4_gov5_copy_required.contains(&hash)
             })
@@ -2394,12 +2525,25 @@ impl ConsensusService {
                 counter!("n42_h2_v4_gov5_requested_block_already_cached_total").increment(1);
             }
             self.retire_h2_v4_fetch_satisfied_elsewhere(hash).await;
-            return;
+            return true;
         }
+        false
+    }
+
+    /// The Gov5 receive path after the decode, shared by the inline and the
+    /// off-loop forms.
+    async fn continue_h2_v4_gov5_block(
+        &mut self,
+        source: PeerId,
+        rlp: Vec<u8>,
+        requested_hash: Option<B256>,
+        decoded: Result<n42_network::Gov5GossipBlock, n42_network::Gov5BlockError>,
+    ) {
+        const MAX_H2_V4_UNBOUND_BLOCKS: usize = 512;
         if let Some(requested) = requested_hash {
             self.h2_v4_gov5_copy_required.remove(&requested);
         }
-        let block = match self.decode_wire_block(&rlp) {
+        let block = match decoded {
             Ok(block) => block,
             Err(error) => {
                 counter!("n42_h2_v4_blocks_rejected_total", "reason" => "decode").increment(1);
@@ -4097,6 +4241,7 @@ impl ConsensusService {
         let (finalize_done_tx, finalize_done_rx) = mpsc::channel(256);
         let (eager_import_done_tx, eager_import_done_rx) = mpsc::channel(256);
         let (deferred_check_tx, deferred_check_rx) = mpsc::channel(256);
+        let (gov5_decode_tx, gov5_decode_rx) = mpsc::channel(64);
         let (commit_execution_timeout_tx, commit_execution_timeout_rx) = mpsc::channel(256);
         let (state_diff_ready_tx, state_diff_ready_rx) = mpsc::channel(256);
         let (build_complete_tx, build_complete_rx) = mpsc::channel(256);
@@ -4210,6 +4355,9 @@ impl ConsensusService {
             eager_import_done_rx,
             deferred_check_tx,
             deferred_check_rx,
+            gov5_decode_tx,
+            gov5_decode_rx,
+            h2_v4_gov5_decoding: HashMap::new(),
             deferred_check_retries: VecDeque::new(),
             deferred_check_inputs: VecDeque::new(),
             deferred_check_ledger: VecDeque::new(),
@@ -4375,6 +4523,7 @@ impl ConsensusService {
         let (finalize_done_tx, finalize_done_rx) = mpsc::channel(256);
         let (eager_import_done_tx, eager_import_done_rx) = mpsc::channel(256);
         let (deferred_check_tx, deferred_check_rx) = mpsc::channel(256);
+        let (gov5_decode_tx, gov5_decode_rx) = mpsc::channel(64);
         let (commit_execution_timeout_tx, commit_execution_timeout_rx) = mpsc::channel(256);
         let (state_diff_ready_tx, state_diff_ready_rx) = mpsc::channel(256);
         let (build_complete_tx, build_complete_rx) = mpsc::channel(256);
@@ -4520,6 +4669,9 @@ impl ConsensusService {
             eager_import_done_rx,
             deferred_check_tx,
             deferred_check_rx,
+            gov5_decode_tx,
+            gov5_decode_rx,
+            h2_v4_gov5_decoding: HashMap::new(),
             deferred_check_retries: VecDeque::new(),
             deferred_check_inputs: VecDeque::new(),
             deferred_check_ledger: VecDeque::new(),
@@ -5934,6 +6086,12 @@ impl ConsensusService {
                     }
                 }
 
+                decoded = self.gov5_decode_rx.recv() => {
+                    if let Some(done) = decoded {
+                        self.apply_decoded_h2_v4_gov5_block(done).await;
+                    }
+                }
+
                 state_diff_ready = async {
                     if self.state_diff_ready_rx.is_closed() && self.state_diff_ready_rx.is_empty() {
                         std::future::pending::<Option<StateDiffReady>>().await
@@ -6757,14 +6915,14 @@ impl ConsensusService {
                 self.handle_block_data(data).await;
             }
             NetworkEvent::Gov5Block { source, rlp } if self.h2_v4_identity.is_some() => {
-                self.handle_h2_v4_gov5_block(source, rlp, None).await;
+                self.dispatch_h2_v4_gov5_block(source, rlp, None).await;
             }
             NetworkEvent::Gov5BlockFetched {
                 source,
                 requested_hash,
                 rlp,
             } if self.h2_v4_identity.is_some() => {
-                self.handle_h2_v4_gov5_block(source, rlp, Some(requested_hash))
+                self.dispatch_h2_v4_gov5_block(source, rlp, Some(requested_hash))
                     .await;
             }
             NetworkEvent::Gov5BlockFetchFailed {
@@ -10467,6 +10625,30 @@ mod tests {
         std::iter::from_fn(|| prx.try_recv().ok()).collect()
     }
 
+    /// A Gov5 body whose header is well-formed (so it has an attributable
+    /// hash) but whose body is not a valid block body.
+    fn undecodable_gov5_block_rlp(number: u64) -> (B256, Vec<u8>) {
+        let (block_hash, valid) = test_gov5_block_rlp(B256::ZERO, number, number);
+        let mut payload = &valid[..];
+        alloy_rlp::Header::decode(&mut payload).expect("outer list");
+        let mut item = payload;
+        let header = alloy_rlp::Header::decode(&mut item).expect("header item");
+        let header_len = (payload.len() - item.len()) + header.payload_length;
+        let mut body = payload[..header_len].to_vec();
+        // A byte string where the transaction list belongs.
+        body.push(0x81);
+        body.push(0x01);
+        let mut rlp = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: body.len(),
+        }
+        .encode(&mut rlp);
+        rlp.extend_from_slice(&body);
+        assert_eq!(n42_network::gov5_attributable_hash(&rlp), Some(block_hash));
+        (block_hash, rlp)
+    }
+
     /// G1: a requested body whose computed header hash is the requested one,
     /// with the native copy cached, retires the fetch without being decoded,
     /// held or staged.
@@ -10534,6 +10716,119 @@ mod tests {
             "the body was taken"
         );
         assert!(!orch.h2_v4_gov5_copy_required.contains(&hash));
+    }
+
+    /// G2: a fresh off-loop result is applied exactly as the inline path
+    /// handles the same body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g2_off_loop_result_is_bound_as_the_inline_path_binds_it() {
+        let (hash, rlp) = test_gov5_block_rlp(B256::ZERO, 1, 1);
+        let (mut inline, _inline_prx, peer) = gov5_g_orchestrator();
+        inline
+            .handle_h2_v4_gov5_block(peer, rlp.clone(), None)
+            .await;
+        let (mut orch, _prx, _) = gov5_g_orchestrator();
+
+        orch.dispatch_h2_v4_gov5_block(peer, rlp, None).await;
+        assert!(
+            !orch.h2_v4_unbound_blocks.contains_key(&hash),
+            "nothing changes before the result"
+        );
+        assert_eq!(
+            orch.h2_v4_gov5_decoding.get(&hash).map(|entry| entry.0),
+            Some(1)
+        );
+        let done = orch.gov5_decode_rx.recv().await.expect("decode result");
+        orch.apply_decoded_h2_v4_gov5_block(done).await;
+
+        assert!(inline.h2_v4_unbound_blocks.contains_key(&hash));
+        assert_eq!(
+            orch.h2_v4_unbound_blocks.keys().collect::<Vec<_>>(),
+            inline.h2_v4_unbound_blocks.keys().collect::<Vec<_>>()
+        );
+        assert!(orch.h2_v4_gov5_decoding.is_empty());
+    }
+
+    /// G2 race: the native copy arrives while the Gov5 body is being decoded.
+    /// The result is checked again on the loop and dropped like a body that
+    /// arrived after the native copy; the fetch is retired.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g2_native_copy_arriving_during_the_decode_wins() {
+        let (mut orch, mut prx, peer) = gov5_g_orchestrator();
+        let (hash, rlp) = test_gov5_block_rlp(B256::ZERO, 1, 1);
+        orch.remember_h2_v4_block_view(hash, 1);
+        orch.h2_v4_fetch_requested_at
+            .insert(hash, (Instant::now(), peer));
+
+        orch.dispatch_h2_v4_gov5_block(peer, rlp, Some(hash)).await;
+        // The native copy lands while the decode runs.
+        orch.pending_block_data
+            .insert(hash, test_block_data(B256::ZERO, hash, 1).into());
+        let done = orch.gov5_decode_rx.recv().await.expect("decode result");
+        assert!(done.decoded.is_ok());
+        orch.apply_decoded_h2_v4_gov5_block(done).await;
+
+        assert!(!orch.h2_v4_unbound_blocks.contains_key(&hash));
+        assert!(orch.h2_v4_catchup_blocks.is_empty(), "nothing staged");
+        assert!(!orch.h2_v4_fetch_requested_at.contains_key(&hash));
+        assert!(
+            drain_priority_commands(&mut prx)
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    NetworkCommand::CancelGov5BlockFetch { block_hash } if *block_hash == hash
+                ))
+        );
+        assert!(orch.h2_v4_gov5_decoding.is_empty());
+    }
+
+    /// G2: a proposal fetch for a hash being decoded waits for the result. A
+    /// body that fails its decode leaves the block missing, so the held
+    /// fetch is then sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g2_held_proposal_fetch_is_sent_when_the_decoded_body_fails() {
+        let (mut orch, mut prx, peer) = gov5_g_orchestrator();
+        let (hash, rlp) = undecodable_gov5_block_rlp(1);
+
+        orch.dispatch_h2_v4_gov5_block(peer, rlp, None).await;
+        orch.request_proposal_gov5_block(peer, hash, Duration::ZERO);
+        assert!(
+            drain_priority_commands(&mut prx).is_empty(),
+            "the fetch waits for the decode"
+        );
+
+        let done = orch.gov5_decode_rx.recv().await.expect("decode result");
+        assert!(done.decoded.is_err());
+        orch.apply_decoded_h2_v4_gov5_block(done).await;
+
+        assert!(
+            drain_priority_commands(&mut prx)
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    NetworkCommand::RequestGov5BlockByHash { block_hash, .. } if *block_hash == hash
+                ))
+        );
+        assert!(orch.h2_v4_fetch_requested_at.contains_key(&hash));
+    }
+
+    /// G2: a held fetch is not sent when the decoded body was accepted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g2_held_proposal_fetch_is_dropped_when_the_body_is_taken() {
+        let (mut orch, mut prx, peer) = gov5_g_orchestrator();
+        let (hash, rlp) = test_gov5_block_rlp(B256::ZERO, 1, 1);
+
+        orch.dispatch_h2_v4_gov5_block(peer, rlp, None).await;
+        orch.request_proposal_gov5_block(peer, hash, Duration::ZERO);
+        let done = orch.gov5_decode_rx.recv().await.expect("decode result");
+        orch.apply_decoded_h2_v4_gov5_block(done).await;
+
+        assert!(orch.h2_v4_unbound_blocks.contains_key(&hash));
+        assert!(
+            !drain_priority_commands(&mut prx)
+                .iter()
+                .any(|command| matches!(command, NetworkCommand::RequestGov5BlockByHash { .. }))
+        );
     }
 
     /// G3: with a grace period the proposal fetch is parked, and sent when
@@ -10656,7 +10951,13 @@ mod tests {
         for requested in [Some(hash), None] {
             orch.handle_h2_v4_gov5_block(peer, rlp.clone(), requested)
                 .await;
+            orch.dispatch_h2_v4_gov5_block(peer, rlp.clone(), requested)
+                .await;
         }
+        assert!(
+            orch.h2_v4_gov5_decoding.is_empty(),
+            "nothing was sent to decode"
+        );
         assert_eq!(orch.h2_v4_block_views.get(&hash), Some(&7));
         assert!(orch.h2_v4_catchup_blocks.is_empty());
         assert!(!orch.h2_v4_unbound_blocks.contains_key(&hash));
