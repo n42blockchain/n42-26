@@ -1290,7 +1290,13 @@ where
         let block_access_list = block_access_list.map(|bal| bal.split().1);
         let payload = N42BuiltPayload::new(Arc::new(block), total_fees, requests, block_access_list)
             .with_sidecars(blob_sidecars);
-        if n42_execution::batch_profile::enabled() {
+        // `N42_PROVIDER_DROP_OFF=1` (off by default): the parent's state
+        // provider is dropped on a thread of its own. Over a sealed own block
+        // it can hold the last reference to an output, whose freeing took
+        // ~18 ms on this thread.
+        static DROP_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let drop_off = *DROP_OFF.get_or_init(|| flag("N42_PROVIDER_DROP_OFF"));
+        if n42_execution::batch_profile::enabled() || drop_off {
             // Which of the build's locals take the time to drop.
             let at = std::time::Instant::now();
             drop(best_txs);
@@ -1299,10 +1305,20 @@ where
             drop(cached_state_provider);
             let cached_provider_ms = at.elapsed().as_secs_f64() * 1000.0;
             let at = std::time::Instant::now();
-            drop(state_provider);
+            if drop_off {
+                // On a spawn error the closure, and the provider with it, is
+                // dropped here.
+                let _ = std::thread::Builder::new()
+                    .name("provider-drop".into())
+                    .spawn(move || drop(state_provider));
+            } else {
+                drop(state_provider);
+            }
             let provider_ms = at.elapsed().as_secs_f64() * 1000.0;
-            info!(target: "payload_builder", %block_hash, best_txs_ms, cached_provider_ms, provider_ms,
-                "N42_BUILD_RETURNING: sharded payload made");
+            if n42_execution::batch_profile::enabled() {
+                info!(target: "payload_builder", %block_hash, best_txs_ms, cached_provider_ms, provider_ms,
+                    "N42_BUILD_RETURNING: sharded payload made");
+            }
         }
         return Ok(BuildOutcome::Better { payload, cached_reads });
     }
