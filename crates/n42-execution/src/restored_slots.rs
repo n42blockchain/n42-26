@@ -68,11 +68,21 @@ pub type RestoredSlot = (Address, U256, U256);
 /// transaction hashes here, twice per import (executor and root job), which
 /// took about 10 ms each with Keccak-256.
 pub fn restored_slots_key(context_key: B256, tx_hashes: impl IntoIterator<Item = B256>) -> B256 {
+    // Fed in large pieces: blake3 hashes a long input several chunks at a
+    // time, where 32-byte updates go one at a time (a full block's 190,000
+    // hashes took 9 ms). The bytes, and so the key, are the same.
+    const PIECE: usize = 2048;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(context_key.as_slice());
+    let mut piece = Vec::with_capacity(PIECE * 32 + 32);
+    piece.extend_from_slice(context_key.as_slice());
     for hash in tx_hashes {
-        hasher.update(hash.as_slice());
+        piece.extend_from_slice(hash.as_slice());
+        if piece.len() >= PIECE * 32 {
+            hasher.update(&piece);
+            piece.clear();
+        }
     }
+    hasher.update(&piece);
     B256::from(*hasher.finalize().as_bytes())
 }
 
@@ -436,6 +446,21 @@ fn changed_slots(changes: TxStateChanges<'_>, stores: Vec<(Address, U256)>) -> V
     changed
 }
 
+thread_local! {
+    static FINISH_SPLIT: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+fn note_finish_split(parts: [std::time::Duration; 4]) {
+    FINISH_SPLIT.with(|cell| cell.set(parts.map(|d| d.as_micros() as u64)));
+}
+
+/// The last `finish` on this thread, in microseconds: filing the restored
+/// slots, the wrapped executor's own finish, the fold of the parallel
+/// batches, and the touched accounts. Zero until one ran here.
+pub fn last_finish_split_us() -> [u64; 4] {
+    FINISH_SPLIT.with(std::cell::Cell::get)
+}
+
 impl<E> TrackingExecutor<E> {
     /// The wrapped executor.
     pub const fn inner(&self) -> &E {
@@ -649,11 +674,16 @@ where
         mut self,
     ) -> Result<(BlockExecutionOutput<Self::Receipt>, Option<BlockAccessList>), BlockExecutionError>
     {
+        let at = std::time::Instant::now();
         self.file();
+        let filed = at.elapsed();
         let touched = std::mem::take(&mut self.touched);
         let (mut output, block_access_list) = self.inner.finish_with_block_access_list()?;
+        let inner = at.elapsed();
         fold(self.pending_fold, &mut output.state)?;
+        let folded = at.elapsed();
         add_touched(&mut output.state, touched);
+        note_finish_split([filed, inner - filed, folded - inner, at.elapsed() - folded]);
         Ok((output, block_access_list))
     }
 
@@ -769,5 +799,25 @@ mod tests {
         assert!(registry.get(keys.last().unwrap()).is_some());
         assert_eq!(registry.slots.len(), RESTORED_SLOTS_KEPT);
         assert_eq!(registry.order.len(), RESTORED_SLOTS_KEPT);
+    }
+
+    /// The key fed in pieces is blake3 over the context key and the hashes
+    /// one after another, at every length around a piece's bound.
+    #[test]
+    fn the_key_is_blake3_over_the_context_and_the_hashes() {
+        let context = B256::repeat_byte(0x5A);
+        for count in [0usize, 1, 2047, 2048, 2049, 4097, 10_000] {
+            let hashes: Vec<B256> = (0..count).map(|i| B256::from(U256::from(i * 31 + 7))).collect();
+            let mut reference = blake3::Hasher::new();
+            reference.update(context.as_slice());
+            for hash in &hashes {
+                reference.update(hash.as_slice());
+            }
+            assert_eq!(
+                restored_slots_key(context, hashes.iter().copied()),
+                B256::from(*reference.finalize().as_bytes()),
+                "{count} hashes"
+            );
+        }
     }
 }

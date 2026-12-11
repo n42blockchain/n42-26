@@ -37,6 +37,15 @@ tracing.workspace = true
 metrics.workspace = true
 rayon.workspace = true
 
+# bench-jemalloc
+tikv-jemallocator = { version = "0.7", optional = true }
+
+[features]
+# The node's allocator under the lib tests, for the timing runs
+# (`leader_stages_of_a_full_block_of_transfers`): the system allocator
+# faults fresh pages where jemalloc reuses its own.
+bench-jemalloc = ["dep:tikv-jemallocator"]
+
 [dev-dependencies]
 ed25519-dalek = { version = "3.0", default-features = false }
 serde_json.workspace = true

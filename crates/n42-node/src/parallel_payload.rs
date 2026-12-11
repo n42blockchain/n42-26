@@ -866,6 +866,8 @@ where
             result: execution_result,
         } = executor.finish()?;
         let executor_finish_ms = finish_start.elapsed().as_millis() as u64;
+        let [finish_file_us, finish_inner_us, finish_fold_us, finish_touched_us] =
+            n42_execution::restored_slots::last_finish_split_us();
         let receipts_started = std::time::Instant::now();
         let receipts_root = n42_network::gov5_native_receipts_root(&execution_result.receipts);
         let receipts_root_ms = receipts_started.elapsed().as_millis() as u64;
@@ -949,6 +951,10 @@ where
             info!(
                 target: "payload_builder",
                 executor_finish_ms,
+                finish_file_us,
+                finish_inner_us,
+                finish_fold_us,
+                finish_touched_us,
                 receipts_root_ms,
                 early_tx_root = transactions_root.is_some(),
                 root_join_ms,

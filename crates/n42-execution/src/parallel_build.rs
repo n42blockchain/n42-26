@@ -1796,6 +1796,8 @@ mod tests {
             let at = std::time::Instant::now();
             let out = ex.finish().expect("the block finishes with the fold");
             let finish_ms = ms(at);
+            let split = crate::restored_slots::last_finish_split_us();
+            println!("round {round}: finish split us file={} inner={} fold={} touched={}", split[0], split[1], split[2], split[3]);
             assert!(out.state.state.len() as u64 >= 2 * count, "every sender and recipient");
             let at = std::time::Instant::now();
             drop(out);
