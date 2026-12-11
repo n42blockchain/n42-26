@@ -65,6 +65,29 @@ const HELD_COMMIT_VOTE_RETRY: Duration = Duration::from_millis(200);
 // timeout makes a long reverse ancestry effectively serial at one block per
 // timeout whenever a command is suppressed or a swarm terminal event is lost.
 const H2_V4_FETCH_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// G3: how long a proposal-time Gov5 fetch waits for the block's own data
+/// before it is sent (`N42_GOV5_PROPOSAL_FETCH_GRACE_MS`). The default, zero,
+/// fetches at once, as before. Catch-up fetches never wait.
+fn gov5_proposal_fetch_grace() -> Duration {
+    static GRACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        parse_gov5_proposal_fetch_grace(
+            std::env::var("N42_GOV5_PROPOSAL_FETCH_GRACE_MS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_gov5_proposal_fetch_grace(value: Option<&str>) -> Duration {
+    // Bounded below the fetch deadline so a parked fetch is always sent
+    // before the deadline retry would look for it.
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms).min(H2_V4_FETCH_RETRY_TIMEOUT / 2))
+        .unwrap_or(Duration::ZERO)
+}
 const H2_V4_FETCH_RETRY_ROUND: Duration = Duration::from_secs(30);
 // A body can be delivered and committed before duplicate H2 proposals/QCs
 // already queued on the consensus lane are drained. Keep the same short
@@ -1774,6 +1797,21 @@ impl ConsensusService {
 
     fn request_h2_v4_gov5_block(&mut self, peer: PeerId, block_hash: B256) {
         self.request_h2_v4_gov5_block_inner(peer, block_hash, true);
+    }
+
+    /// G3: the fetch for a block a proposal just bound. With a grace period
+    /// the request is parked and sent when it ends, and only if the block's
+    /// data has not arrived by then: `release_due_h2_v4_fetches` re-runs every
+    /// check of [`Self::request_h2_v4_gov5_block_inner`] at that moment. A
+    /// zero grace sends it at once.
+    fn request_proposal_gov5_block(&mut self, peer: PeerId, block_hash: B256, grace: Duration) {
+        if grace.is_zero() || self.h2_v4_fetch_requested_at.contains_key(&block_hash) {
+            self.request_h2_v4_gov5_block(peer, block_hash);
+            return;
+        }
+        counter!("n42_h2_v4_proposal_fetch_deferred_total").increment(1);
+        self.h2_v4_fetch_backoff
+            .park_until(block_hash, Instant::now() + grace, (peer, true));
     }
 
     /// `native_copy_counts = false` fetches the Gov5 copy of a hash although
@@ -6587,7 +6625,7 @@ impl ConsensusService {
                 && !self.h2_v4_unbound_blocks.contains_key(&block_hash)
                 && !execution_bridge::gov5_copy_off_enabled()
             {
-                self.request_h2_v4_gov5_block(source, block_hash);
+                self.request_proposal_gov5_block(source, block_hash, gov5_proposal_fetch_grace());
             }
         }
         match result {
@@ -10496,6 +10534,68 @@ mod tests {
             "the body was taken"
         );
         assert!(!orch.h2_v4_gov5_copy_required.contains(&hash));
+    }
+
+    /// G3: with a grace period the proposal fetch is parked, and sent when
+    /// the grace ends only if the block's data has not arrived.
+    #[tokio::test]
+    async fn g3_proposal_fetch_waits_for_the_grace_period() {
+        let grace = Duration::from_millis(40);
+        let (mut orch, mut prx, peer) = gov5_g_orchestrator();
+        orch.connected_peers.insert(peer);
+        let missing = B256::repeat_byte(0x31);
+        let arrived = B256::repeat_byte(0x32);
+
+        orch.request_proposal_gov5_block(peer, missing, grace);
+        orch.request_proposal_gov5_block(peer, arrived, grace);
+        assert!(
+            drain_priority_commands(&mut prx).is_empty(),
+            "no fetch before the grace ends"
+        );
+
+        orch.pending_block_data
+            .insert(arrived, test_block_data(B256::ZERO, arrived, 1).into());
+        tokio::time::sleep(grace).await;
+        orch.retry_expired_h2_v4_fetches();
+
+        let requested: Vec<B256> = drain_priority_commands(&mut prx)
+            .into_iter()
+            .filter_map(|command| match command {
+                NetworkCommand::RequestGov5BlockByHash { block_hash, .. } => Some(block_hash),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requested,
+            vec![missing],
+            "one fetch, for the block still missing"
+        );
+    }
+
+    /// G3: the default grace is zero, the fetch is sent at once.
+    #[tokio::test]
+    async fn g3_zero_grace_fetches_at_once() {
+        assert_eq!(parse_gov5_proposal_fetch_grace(None), Duration::ZERO);
+        assert_eq!(parse_gov5_proposal_fetch_grace(Some("x")), Duration::ZERO);
+        assert_eq!(
+            parse_gov5_proposal_fetch_grace(Some("150")),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            parse_gov5_proposal_fetch_grace(Some("60000")),
+            H2_V4_FETCH_RETRY_TIMEOUT / 2
+        );
+        let (mut orch, mut prx, peer) = gov5_g_orchestrator();
+        let hash = B256::repeat_byte(0x33);
+        orch.request_proposal_gov5_block(peer, hash, Duration::ZERO);
+        assert!(
+            drain_priority_commands(&mut prx)
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    NetworkCommand::RequestGov5BlockByHash { block_hash, .. } if *block_hash == hash
+                ))
+        );
     }
 
     /// G5: the vote is released and the fetch bookkeeping cleared even when
