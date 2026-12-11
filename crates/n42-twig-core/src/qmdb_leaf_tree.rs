@@ -165,7 +165,18 @@ impl LiveIndex {
     const SHARDS: usize = 256;
     /// Batches below this are applied on the calling thread.
     const PARALLEL_FROM: usize = 8192;
-    const THREADS: usize = 8;
+    /// Threads a large batch is applied on: `N42_QMDB_INDEX_THREADS`
+    /// (default 8, at most 32).
+    fn threads() -> usize {
+        static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *THREADS.get_or_init(|| {
+            std::env::var("N42_QMDB_INDEX_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(8)
+                .clamp(1, 32)
+        })
+    }
 
     fn new() -> Self {
         use std::hash::{BuildHasher, Hasher};
@@ -246,7 +257,7 @@ impl LiveIndex {
             by_shard[self.shard_of(&operation.key)].push((position as u32, slot));
             slot += u64::from(operation.value.is_some());
         }
-        let per_thread = Self::SHARDS.div_ceil(Self::THREADS);
+        let per_thread = Self::SHARDS.div_ceil(Self::threads());
         let found: Vec<Vec<(u32, LiveEntry)>> = std::thread::scope(|scope| {
             let workers: Vec<_> = self
                 .shards

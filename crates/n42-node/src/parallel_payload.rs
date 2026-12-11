@@ -103,10 +103,17 @@ fn move_executed<T: Send>(
 /// ([`parallel_build::commit_detached`]): its receipts and gas, spliced into
 /// the finished output, and its changes kept by shard.
 struct Detached {
-    receipts: Vec<n42_tx_types::Receipt>,
+    receipts: DetachedReceipts,
     gas_used: u64,
     shards: n42_execution::sharded_output::ShardedOutput,
     touched: Vec<(Address, evm2::evm::AccountInfo)>,
+}
+
+/// A sharded prefix's receipts: made, or being made on their own thread
+/// (`N42_DEFER_RECEIPTS=1`, off by default) while the state root is derived.
+enum DetachedReceipts {
+    Made(Vec<n42_tx_types::Receipt>),
+    Pending(std::thread::JoinHandle<Vec<n42_tx_types::Receipt>>),
 }
 
 #[expect(clippy::type_complexity)]
@@ -624,10 +631,20 @@ where
                 if let Some(shards) = sharded {
                     // The receipts are made here and spliced in at the
                     // finish; the state stays in the shards.
-                    let (receipts, committed) = parallel_build::commit_detached::<
-                        _,
-                        parallel_build::TypesOf<N42EvmConfig>,
-                    >(&mut builder.executor, results.collect())?;
+                    static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let (receipts, committed) = if *DEFER.get_or_init(|| flag("N42_DEFER_RECEIPTS")) {
+                        let (receipts, committed) = parallel_build::commit_detached_deferred::<
+                            _,
+                            parallel_build::TypesOf<N42EvmConfig>,
+                        >(&mut builder.executor, results.collect())?;
+                        (DetachedReceipts::Pending(receipts), committed)
+                    } else {
+                        let (receipts, committed) = parallel_build::commit_detached::<
+                            _,
+                            parallel_build::TypesOf<N42EvmConfig>,
+                        >(&mut builder.executor, results.collect())?;
+                        (DetachedReceipts::Made(receipts), committed)
+                    };
                     let touched = if builder.executor.keeps_touched() { touched } else { Vec::new() };
                     let detached =
                         Detached { receipts, gas_used: committed.gas_used, shards, touched };
@@ -989,15 +1006,22 @@ where
         // none of its own: nothing may follow the prefix), and the block's
         // state the shards with the executor's own changes laid over them.
         let sharded_started = std::time::Instant::now();
+        // Receipts still being made: joined after the QMDB root job starts.
+        let mut pending_receipts = None;
         let (execution_state, sharded_block) = match detached.take() {
-            Some(Detached { mut receipts, gas_used, shards, touched }) => {
+            Some(Detached { receipts, gas_used, shards, touched }) => {
                 if !execution_result.receipts.is_empty() {
                     return Err(PayloadBuilderError::other(std::io::Error::other(
                         "a transaction followed the sharded prefix",
                     )));
                 }
-                receipts.append(&mut execution_result.receipts);
-                execution_result.receipts = receipts;
+                match receipts {
+                    DetachedReceipts::Made(mut receipts) => {
+                        receipts.append(&mut execution_result.receipts);
+                        execution_result.receipts = receipts;
+                    }
+                    DetachedReceipts::Pending(job) => pending_receipts = Some(job),
+                }
                 execution_result.gas_used += gas_used;
                 let block = n42_execution::sharded_output::ShardedBlock::new(shards, execution_state, touched)
                     .map_err(PayloadBuilderError::other)?;
@@ -1009,9 +1033,6 @@ where
         let executor_finish_ms = finish_start.elapsed().as_millis() as u64;
         let [finish_file_us, finish_inner_us, finish_fold_us, finish_touched_us] =
             n42_execution::restored_slots::last_finish_split_us();
-        let receipts_started = std::time::Instant::now();
-        let receipts_root = n42_network::gov5_native_receipts_root(&execution_result.receipts);
-        let receipts_root_ms = receipts_started.elapsed().as_millis() as u64;
         // The QMDB root that replaces this block's state root depends only on
         // the state changes, which are final here. Derive it beside the block
         // assembly instead of after the payload has been handed over.
@@ -1039,7 +1060,7 @@ where
             Some(block) => block.as_ref(),
             None => bundle_state,
         };
-        let (qmdb_root, block) = std::thread::scope(|scope| {
+        let (qmdb_root, block, receipts_root) = std::thread::scope(|scope| {
             let qmdb_root = qmdb_root_job.map(|(store, key, parent_hash)| {
                 scope.spawn(move || {
                     let started = std::time::Instant::now();
@@ -1063,6 +1084,22 @@ where
                     (root, [operations_ms, parent_wait_ms, started.elapsed().as_secs_f64() * 1000.0])
                 })
             });
+            // The receipts, made beside the root job when deferred; the block
+            // needs them from here on.
+            let receipts_started = std::time::Instant::now();
+            let receipts_joined = match pending_receipts.take().map(|job| job.join()) {
+                Some(Ok(mut receipts)) => {
+                    receipts.append(&mut execution_result.receipts);
+                    execution_result.receipts = receipts;
+                    Ok(())
+                }
+                Some(Err(_)) => Err(BlockExecutionError::other(
+                    std::io::Error::other("the detached receipts worker panicked"),
+                )),
+                None => Ok(()),
+            };
+            let receipts_root = n42_network::gov5_native_receipts_root(&execution_result.receipts);
+            let receipts_root_ms = receipts_started.elapsed().as_millis() as u64;
             let assemble_started = std::time::Instant::now();
             // Used only when the block holds exactly the transactions the job
             // hashed; a panicked job falls back to the assembler's own root.
@@ -1109,6 +1146,7 @@ where
                     Some(receipts_root),
                     Some(logs_bloom),
                 )
+                .and_then(|block| receipts_joined.map(|()| block))
                 .map(|block| RecoveredBlock::new_unhashed(block, senders));
             let assemble_ms = assemble_started.elapsed().as_millis() as u64 - root_join_ms;
             let qmdb_root = qmdb_root.map(|job| job.join());
@@ -1136,7 +1174,7 @@ where
                 root_wait_ms = assemble_started.elapsed().as_millis() as u64 - assemble_ms,
                 "N42_PAYLOAD_FINISH: block finish stages"
             );
-            (qmdb_root, block)
+            (qmdb_root, block, receipts_root)
         });
         let block = block?;
         sharded_output = sharded_block;

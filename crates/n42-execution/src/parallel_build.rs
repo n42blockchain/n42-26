@@ -438,6 +438,53 @@ where
     Ok((receipts, committed))
 }
 
+/// [`commit_detached`] with the receipts made on a thread of their own: the
+/// state does not depend on them, so the caller derives the block's state
+/// root while they are made and joins them before it needs them.
+pub fn commit_detached_deferred<E, T>(
+    executor: &mut TrackingExecutor<E>,
+    executed: Vec<(B256, N42TxType, evm2::TxResult<T>)>,
+) -> Result<(std::thread::JoinHandle<Vec<Receipt>>, Committed), Refused>
+where
+    E: BlockExecutor,
+    T: evm2::EvmTypes + 'static,
+    evm2::TxResult<T>: Send + 'static,
+{
+    use rayon::prelude::*;
+    use reth_evm::{ReceiptBuilder as _, ReceiptBuilderCtx};
+    let mut committed = Committed::default();
+    let mut cumulative = Vec::with_capacity(executed.len());
+    for (_, _, result) in &executed {
+        committed.gas_used += result.tx_gas_used();
+        committed.regular_gas_used += result.execution_gas_spent();
+        committed.state_gas_used += result.state_gas_spent();
+        cumulative.push(committed.gas_used);
+    }
+    executor
+        .commit_detached_hashes(executed.iter().map(|(hash, _, _)| *hash))
+        .map_err(|err| Refused::Commit(err.to_string()))?;
+    let receipts = std::thread::Builder::new()
+        .name("detached-receipts".into())
+        .spawn(move || {
+            crate::parallel_common::build_pool().install(|| {
+                executed
+                    .into_par_iter()
+                    .with_min_len(2048)
+                    .zip(cumulative)
+                    .map(|((_, tx_type, result), cumulative_gas_used)| {
+                        crate::evm_config::N42ReceiptBuilder.build_receipt::<T>(ReceiptBuilderCtx {
+                            tx_type,
+                            result,
+                            cumulative_gas_used,
+                        })
+                    })
+                    .collect()
+            })
+        })
+        .map_err(|err| Refused::Commit(err.to_string()))?;
+    Ok((receipts, committed))
+}
+
 /// A batch's changes: checked, for the merge, or also split by shard.
 enum BatchBundle {
     Checked(crate::graft_fold::CheckedBundle),
@@ -1509,7 +1556,15 @@ mod tests {
                     (*tx.tx_hash(), alloy_consensus::TransactionEnvelope::tx_type(tx), e.result)
                 })
                 .collect();
-            let (receipts, committed) = commit_detached::<_, TypesOf<N42EvmConfig>>(&mut ex, results).expect("the commit");
+            // The direct leg makes its receipts on their own thread
+            // (`commit_detached_deferred`): the same receipts.
+            let (receipts, committed) = if direct {
+                let (receipts, committed) =
+                    commit_detached_deferred::<_, TypesOf<N42EvmConfig>>(&mut ex, results).expect("the commit");
+                (receipts.join().expect("the receipts"), committed)
+            } else {
+                commit_detached::<_, TypesOf<N42EvmConfig>>(&mut ex, results).expect("the commit")
+            };
             let touched = if ex.keeps_touched() { run.touched } else { Vec::new() };
             let mut ours = ex.finish().expect("the executor's own end");
             let sharded = crate::sharded_output::ShardedBlock::new(shards, std::mem::take(&mut ours.state), touched)
