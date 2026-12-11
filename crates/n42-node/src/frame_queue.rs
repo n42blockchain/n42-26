@@ -594,6 +594,8 @@ pub struct QueuedFrameTransactions<R> {
     invalid_senders: HashSet<Address>,
     skip_blobs: bool,
     no_updates: bool,
+    /// Time spent in `FrameQueue::walk`, logged when the walk is dropped.
+    walk_time: std::time::Duration,
 }
 
 impl<R: FnOnce() -> Rest> QueuedFrameTransactions<R> {
@@ -620,6 +622,7 @@ impl<R: FnOnce() -> Rest> QueuedFrameTransactions<R> {
             invalid_senders: HashSet::new(),
             skip_blobs: false,
             no_updates: false,
+            walk_time: std::time::Duration::ZERO,
         }
     }
 
@@ -642,14 +645,18 @@ impl<R: FnOnce() -> Rest> Iterator for QueuedFrameTransactions<R> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             while let Some((at, tx)) = self.current.pop_front() {
-                if !self.invalid_senders.contains(tx.sender_ref()) {
+                if self.invalid_senders.is_empty()
+                    || !self.invalid_senders.contains(tx.sender_ref())
+                {
                     if self.record.is_some() {
                         self.handed.push((*tx.hash(), at));
                     }
                     return Some(tx);
                 }
             }
+            let walk_started = std::time::Instant::now();
             let (transactions, cursor) = self.queue.walk(self.cursor);
+            self.walk_time += walk_started.elapsed();
             if cursor == self.cursor {
                 break;
             }
@@ -667,6 +674,10 @@ impl<R: FnOnce() -> Rest> Iterator for QueuedFrameTransactions<R> {
 
 impl<R> Drop for QueuedFrameTransactions<R> {
     fn drop(&mut self) {
+        if !self.walk_time.is_zero() {
+            metrics::histogram!("n42_frame_queue_walk_ms")
+                .record(self.walk_time.as_secs_f64() * 1000.0);
+        }
         if let Some(record) = &self.record {
             *record.lock().unwrap_or_else(PoisonError::into_inner) =
                 std::mem::take(&mut self.handed);

@@ -420,6 +420,16 @@ where
             lengths.push(length);
             candidates.push(pool_tx);
         }
+        let collect_ms = packing_start.elapsed().as_secs_f64() * 1000.0;
+        if candidates.len() >= 10_000 {
+            metrics::histogram!("n42_parallel_prefix_collect_ms").record(collect_ms);
+            tracing::info!(
+                target: "payload_builder",
+                candidates = candidates.len(),
+                collect_ms,
+                "N42_PREFIX_COLLECT: prefix candidates taken from the pool"
+            );
+        }
         if !candidates.is_empty() {
             let batch_started = std::time::Instant::now();
             // Each candidate as the block carries it, kept from its
