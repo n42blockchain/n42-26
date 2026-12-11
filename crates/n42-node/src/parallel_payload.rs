@@ -1075,8 +1075,23 @@ where
             for log in execution_result.receipts.iter().flat_map(|r| &r.logs) {
                 logs_bloom.accrue_log(log);
             }
-            let (transactions, senders): (Vec<_>, Vec<Address>) =
-                transactions.into_iter().map(|tx| tx.into_parts()).unzip();
+            // `N42_ASSEMBLE_PARALLEL=1` (off by default): a full block's
+            // transactions (tens of MB moved into fresh vectors) are split
+            // into the body and its senders on the build pool, in order.
+            static PARALLEL_UNZIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let (transactions, senders): (Vec<_>, Vec<Address>) = if transactions.len() >= 16_384
+                && *PARALLEL_UNZIP.get_or_init(|| flag("N42_ASSEMBLE_PARALLEL"))
+            {
+                n42_execution::parallel_common::build_pool().install(|| {
+                    use rayon::prelude::*;
+                    transactions
+                        .into_par_iter()
+                        .map(|tx| tx.into_parts())
+                        .unzip()
+                })
+            } else {
+                transactions.into_iter().map(|tx| tx.into_parts()).unzip()
+            };
             let block = assembler
                 .assemble_block(
                     BlockAssemblerInput::<Factory>::new(
