@@ -341,6 +341,85 @@ impl FrameQueue {
         self.applied.notify_all();
     }
 
+    /// [`Self::mark_mined`] for a block this node built that is exactly the
+    /// first transactions its walk handed out: `walked` holds each one's hash
+    /// and place, so no lookup by hash is needed (a full block marks in a few
+    /// ms instead of ~30 and holds the lock that much less, while the child
+    /// walks on from the frontier). A place whose transaction is not the one
+    /// named is left alone.
+    pub fn mark_walked(&self, number: u64, walked: &[(B256, QueuePosition)]) {
+        let hashes: Vec<B256> = walked.iter().map(|(hash, _)| *hash).collect();
+        let mark = BlockMark::of(&hashes);
+        let mut inner = self.lock();
+        match inner
+            .applied_marks
+            .iter()
+            .rev()
+            .find(|(applied, _)| *applied == number)
+            .map(|(_, applied)| *applied == mark)
+        {
+            Some(true) => return,
+            Some(false) => {
+                Self::revert_locked(&mut inner, number);
+                self.publish_pending(&inner);
+                metrics::counter!("n42_frame_queue_replaced_blocks_total").increment(1);
+            }
+            None => {}
+        }
+        inner.applied_marks.push_back((number, mark));
+        while inner.applied_marks.len() > RECENT_BLOCKS {
+            inner.applied_marks.pop_front();
+        }
+        inner.recent.push_back((number, Vec::new()));
+        while inner.recent.len() > RECENT_BLOCKS {
+            inner.recent.pop_front();
+        }
+        let mut chunks = walked.iter().peekable();
+        while chunks.peek().is_some() {
+            let mut taken = Vec::new();
+            for (hash, (sequence, position)) in chunks.by_ref().take(MARK_CHUNK) {
+                let Some(entry) = inner.entries.get_mut(sequence) else {
+                    continue;
+                };
+                let Some(slot) = entry.transactions.get_mut(*position as usize) else {
+                    continue;
+                };
+                if slot.as_ref().is_none_or(|tx| tx.hash() != hash) {
+                    continue;
+                }
+                let Some(tx) = slot.take() else {
+                    continue;
+                };
+                let root = entry.root;
+                taken.push(Taken {
+                    sequence: *sequence,
+                    root,
+                    position: *position,
+                    frame_len: entry.transactions.len() as u32,
+                    admitted: entry.admitted,
+                    tx,
+                });
+                entry.left -= 1;
+                let used_up = entry.left == 0;
+                inner.pending -= 1;
+                if used_up {
+                    inner.entries.remove(sequence);
+                    inner.by_root.remove(&root);
+                }
+            }
+            if let Some((_, block)) = inner.recent.iter_mut().rev().find(|(n, _)| *n == number) {
+                block.extend(taken);
+            }
+            self.publish_pending(&inner);
+            if chunks.peek().is_some() {
+                parking_lot::MutexGuard::bump(&mut inner);
+            }
+        }
+        inner.tip = inner.tip.max(number);
+        drop(inner);
+        self.applied.notify_all();
+    }
+
     /// Puts back what canonical block `number` took, after a reorg removed
     /// that block from the chain. Only the latest blocks can be put back.
     pub fn revert_mined(&self, number: u64) {
@@ -861,6 +940,42 @@ pub(crate) mod tests {
         queue.revert_mined(3);
         assert_eq!(queue.pending(), all.len());
         assert_eq!(drain(queue), all);
+    }
+
+    #[test]
+    fn a_block_marked_by_its_walked_places_matches_one_marked_by_hash() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+        let first = [tx(21, 0), tx(21, 1), tx(21, 2)];
+        let second = [tx(22, 0), tx(22, 1)];
+        admit(&store, queue, 21, &first);
+        admit(&store, queue, 22, &second);
+        let (block, handed) = walk_from(queue, (0, 0), 4);
+        // A place whose transaction is not the one named is left alone.
+        let mut walked = handed[..4].to_vec();
+        walked[1].0 = B256::repeat_byte(0xEE);
+        queue.mark_walked(6, &walked);
+        assert!(queue.wait_applied(6, Duration::ZERO));
+        assert_eq!(queue.pending(), 2);
+        assert_eq!(drain(queue), vec![block[1], *second[1].hash()]);
+        // Its canonical notification (same block) changes nothing more.
+        queue.mark_mined(
+            &store,
+            6,
+            &walked.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+        );
+        assert_eq!(queue.pending(), 2);
+        // A reorg gives back what it took, in place.
+        queue.revert_mined(6);
+        assert_eq!(queue.pending(), 5);
+        assert_eq!(
+            drain(queue),
+            block
+                .iter()
+                .copied()
+                .chain([*second[1].hash()])
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

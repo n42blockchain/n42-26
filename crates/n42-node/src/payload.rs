@@ -615,6 +615,13 @@ fn idle_block_wait() -> Option<std::time::Duration> {
     (ms > 0).then(|| std::time::Duration::from_millis(ms))
 }
 
+/// Perf branch (`N42_FRAME_WALKED_MARK=1` with the frontier): a built block
+/// that is its walk's prefix is marked mined by the places the walk recorded.
+fn walked_mark_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N42_FRAME_WALKED_MARK").is_ok_and(|v| v == "1"))
+}
+
 /// Perf branch (`N42_FRAME_FRONTIER=1`, off by default): a build on a parent
 /// this node built walks the frame queue from the parent's frontier instead
 /// of waiting for the parent's transactions to be marked mined.
@@ -843,32 +850,39 @@ where
                     let transactions_root = payload.block().header().transactions_root;
                     let record = walk_record.clone();
                     let mark = move || {
-                        if let Some(record) = record {
-                            let handed = std::mem::take(
-                                &mut *record
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                            );
-                            let frontier = crate::frame_queue::frontier_of(&handed, &hashes);
-                            if let Some(frontier) = frontier {
-                                queue.set_frontier(number, transactions_root, frontier);
-                            }
-                            let mismatch = handed
-                                .iter()
-                                .zip(&hashes)
-                                .position(|((handed, _), included)| handed != included);
-                            tracing::info!(
-                                target: "n42::payload",
-                                number,
-                                %transactions_root,
-                                handed = handed.len(),
-                                included = hashes.len(),
-                                ?mismatch,
-                                ?frontier,
-                                "N42_FRAME_FRONTIER: built block against its walk"
-                            );
+                        let started = std::time::Instant::now();
+                        let Some(record) = record else {
+                            queue.mark_mined(n42_tx_types::FrameStore::global(), number, &hashes);
+                            return;
+                        };
+                        let handed = std::mem::take(
+                            &mut *record
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        );
+                        let frontier = crate::frame_queue::frontier_of(&handed, &hashes);
+                        if let Some(frontier) = frontier {
+                            queue.set_frontier(number, transactions_root, frontier);
                         }
-                        queue.mark_mined(n42_tx_types::FrameStore::global(), number, &hashes);
+                        let walked = frontier.is_some() && walked_mark_enabled();
+                        if walked {
+                            // The block is the walk's prefix: its places are
+                            // known, no lookup by hash.
+                            queue.mark_walked(number, &handed[..hashes.len()]);
+                        } else {
+                            queue.mark_mined(n42_tx_types::FrameStore::global(), number, &hashes);
+                        }
+                        tracing::info!(
+                            target: "n42::payload",
+                            number,
+                            %transactions_root,
+                            handed = handed.len(),
+                            included = hashes.len(),
+                            ?frontier,
+                            walked,
+                            mark_ms = started.elapsed().as_secs_f64() * 1_000.0,
+                            "N42_FRAME_FRONTIER: built block against its walk"
+                        );
                     };
                     let mark = std::sync::Arc::new(std::sync::Mutex::new(Some(mark)));
                     let spawned = {
