@@ -463,6 +463,56 @@ fn env_bool(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The smallest `--prune.block-interval` the tx-lookup bench switch accepts:
+/// the pruner then never walks the chain's transactions to delete lookups
+/// that were never written.
+const BENCH_NO_TX_LOOKUP_MIN_PRUNE_INTERVAL: usize = 1_000_000_000;
+
+/// RULE-BREAKING bench switch `N42_BENCH_NO_TX_LOOKUP=1` (perf branch only):
+/// lets exactly `--prune.transaction-lookup.full` (with a prune block
+/// interval of at least [`BENCH_NO_TX_LOOKUP_MIN_PRUNE_INTERVAL`]) through
+/// the archive+ refusal of every pruning option, so reth's persistence
+/// writes no transaction-hash lookup (no `eth_getTransactionByHash` /
+/// receipt by hash). Blocks, receipts and state stay durable. Refused
+/// without `N42_BENCH_UNSAFE=1` and on a Profile-1 genesis. Returns whether
+/// the prune configuration given is the switch's.
+fn bench_no_tx_lookup(
+    prune: Option<(&reth_prune_types::PruneModes, usize)>,
+    profile1_node: bool,
+) -> eyre::Result<bool> {
+    if !env_bool("N42_BENCH_NO_TX_LOOKUP") {
+        return Ok(false);
+    }
+    if profile1_node {
+        return Err(eyre::eyre!(
+            "N42_BENCH_NO_TX_LOOKUP is refused on a Profile-1 genesis"
+        ));
+    }
+    if !env_bool("N42_BENCH_UNSAFE") {
+        return Err(eyre::eyre!(
+            "N42_BENCH_NO_TX_LOOKUP requires N42_BENCH_UNSAFE=1"
+        ));
+    }
+    let only_tx_lookup = reth_prune_types::PruneModes {
+        transaction_lookup: Some(reth_prune_types::PruneMode::Full),
+        ..Default::default()
+    };
+    match prune {
+        Some((segments, interval))
+            if *segments == only_tx_lookup && interval >= BENCH_NO_TX_LOOKUP_MIN_PRUNE_INTERVAL =>
+        {
+            warn!(
+                target: "n42::cli",
+                "N42_BENCH_NO_TX_LOOKUP: RULE-BREAKING bench mode, no transaction-hash lookup is persisted"
+            );
+            Ok(true)
+        }
+        _ => Err(eyre::eyre!(
+            "N42_BENCH_NO_TX_LOOKUP needs exactly --prune.transaction-lookup.full and --prune.block-interval={BENCH_NO_TX_LOOKUP_MIN_PRUNE_INTERVAL} or more"
+        )),
+    }
+}
+
 fn validate_immediate_persistence(
     persistence_threshold: u64,
     state_masking_blocks: u64,
@@ -2613,7 +2663,12 @@ fn main() {
         } else if env_bool("N42_GOV5_QMDB_EXECUTION")
             || bootstrap_bundle.is_some()
         {
-            if builder.config().prune_config().is_some() {
+            let prune = builder.config().prune_config();
+            let bench_no_tx_lookup = bench_no_tx_lookup(
+                prune.as_ref().map(|prune| (&prune.segments, prune.block_interval)),
+                profile1_node,
+            )?;
+            if prune.is_some() && !bench_no_tx_lookup {
                 return Err(eyre::eyre!(
                     "replay-v2 QMDB archive+ mode rejects all CLI pruning options; historical blocks, bodies, receipts, transaction lookup, and state below the published archive floor must remain immutable"
                 ));
@@ -6364,5 +6419,41 @@ mod am50_start_guard_tests {
                 .count(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod bench_no_tx_lookup_tests {
+    use super::{BENCH_NO_TX_LOOKUP_MIN_PRUNE_INTERVAL, bench_no_tx_lookup};
+    use reth_prune_types::{PruneMode, PruneModes};
+
+    /// The switch lets through exactly the tx-lookup prune mode with a
+    /// pruner that never runs, and never on Profile 1 or without the bench
+    /// opt-in. (The only test reading these two variables.)
+    #[test]
+    fn the_tx_lookup_switch_admits_only_its_own_prune_mode() {
+        let only = PruneModes {
+            transaction_lookup: Some(PruneMode::Full),
+            ..Default::default()
+        };
+        let more = PruneModes {
+            receipts: Some(PruneMode::Full),
+            ..only.clone()
+        };
+        let interval = BENCH_NO_TX_LOOKUP_MIN_PRUNE_INTERVAL;
+        // SAFETY: no other test reads or writes these variables.
+        unsafe { std::env::remove_var("N42_BENCH_NO_TX_LOOKUP") };
+        assert!(!bench_no_tx_lookup(Some((&only, interval)), false).unwrap());
+        unsafe { std::env::set_var("N42_BENCH_NO_TX_LOOKUP", "1") };
+        unsafe { std::env::remove_var("N42_BENCH_UNSAFE") };
+        assert!(bench_no_tx_lookup(Some((&only, interval)), false).is_err());
+        unsafe { std::env::set_var("N42_BENCH_UNSAFE", "1") };
+        assert!(bench_no_tx_lookup(Some((&only, interval)), false).unwrap());
+        assert!(bench_no_tx_lookup(Some((&only, interval)), true).is_err());
+        assert!(bench_no_tx_lookup(Some((&more, interval)), false).is_err());
+        assert!(bench_no_tx_lookup(Some((&only, 5)), false).is_err());
+        assert!(bench_no_tx_lookup(None, false).is_err());
+        unsafe { std::env::remove_var("N42_BENCH_NO_TX_LOOKUP") };
+        unsafe { std::env::remove_var("N42_BENCH_UNSAFE") };
     }
 }
