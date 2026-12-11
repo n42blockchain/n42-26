@@ -3122,7 +3122,6 @@ pub(super) async fn handle_built_payload(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The publish permit: the engine signs the proposal for exactly this block.
 /// `false` (and the block's cached execution evicted) when it refuses.
 async fn leader_publish_permit(
@@ -3161,6 +3160,7 @@ async fn leader_publish_permit(
     permitted
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn broadcast_block_data(
     network: Arc<dyn ConsensusNetwork>,
     leader_payload_tx: &mpsc::Sender<(B256, super::SharedBlockData)>,
