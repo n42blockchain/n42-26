@@ -554,7 +554,10 @@ impl FrameQueue {
     /// Unmined transactions of up to `WALK_FRAMES` frames from `cursor` on,
     /// with their places, and the cursor for the next call. Empty when no
     /// frame is left.
-    fn walk(&self, cursor: QueuePosition) -> (Vec<(QueuePosition, QueuedTx)>, QueuePosition) {
+    pub(crate) fn walk(
+        &self,
+        cursor: QueuePosition,
+    ) -> (Vec<(QueuePosition, QueuedTx)>, QueuePosition) {
         let inner = self.lock();
         let mut transactions = Vec::new();
         let mut next = cursor;
@@ -639,6 +642,18 @@ impl<R: FnOnce() -> Rest> QueuedFrameTransactions<R> {
     }
 }
 
+impl<R> QueuedFrameTransactions<R> {
+    /// Takes `handed` as already handed out by this walk (a prefix collected
+    /// ahead of it); the walk itself starts after them.
+    pub(crate) fn with_handed(mut self, handed: Vec<(B256, QueuePosition)>) -> Self {
+        if let Some(&(_, at)) = handed.last() {
+            crate::prefix_ahead::note_handed(at);
+        }
+        self.handed = handed;
+        self
+    }
+}
+
 impl<R: FnOnce() -> Rest> Iterator for QueuedFrameTransactions<R> {
     type Item = QueuedTx;
 
@@ -650,6 +665,7 @@ impl<R: FnOnce() -> Rest> Iterator for QueuedFrameTransactions<R> {
                 {
                     if self.record.is_some() {
                         self.handed.push((*tx.hash(), at));
+                        crate::prefix_ahead::note_handed(at);
                     }
                     return Some(tx);
                 }
@@ -889,6 +905,52 @@ pub(crate) mod tests {
             .collect();
         let handed = record.lock().unwrap().clone();
         (taken, handed)
+    }
+
+    #[test]
+    fn a_prefix_collected_ahead_is_what_the_walk_from_its_start_hands_out() {
+        let store = FrameStore::new(16);
+        let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+        admit(&store, queue, 31, &[tx(31, 0), tx(31, 1), tx(31, 2)]);
+        admit(&store, queue, 32, &[tx(32, 0), tx(32, 1), tx(32, 2)]);
+        // The parent took the first two; the next prefix starts after them.
+        let (_, parent) = walk_from(queue, (0, 0), 2);
+        let (sequence, position) = parent[1].1;
+        let start = (sequence, position + 1);
+        let params = crate::prefix_ahead::Params {
+            gas_limit: 30_000_000,
+            block_size_limit: Some(1 << 20),
+            withdrawals_rlp_length: 0,
+            beneficiary: Address::ZERO,
+            max_txs: 3,
+        };
+        crate::prefix_ahead::spawn(queue, start, params);
+        assert!(crate::prefix_ahead::take((sequence, position)).is_none());
+        crate::prefix_ahead::spawn(queue, start, params);
+        let collected = crate::prefix_ahead::take(start).expect("collected from its start");
+        let (walked, handed) = walk_from(queue, start, 3);
+        let taken: Vec<B256> = collected.candidates.iter().map(|tx| *tx.hash()).collect();
+        assert_eq!(taken, walked);
+        assert_eq!(collected.handed, handed);
+        assert!(collected.stopped.is_none());
+        assert_eq!(collected.reserved_gas, 3 * 21_000);
+        assert_eq!(collected.end(start), (handed[2].1.0, handed[2].1.1 + 1));
+        // The walk after it goes on with the rest.
+        let (rest, _) = walk_from(queue, collected.end(start), 10);
+        assert_eq!(rest.len(), 1);
+        // A block too small for the third: the prefix ends at it.
+        let small = crate::prefix_ahead::Params {
+            gas_limit: 2 * 21_000,
+            ..params
+        };
+        crate::prefix_ahead::spawn(queue, start, small);
+        let collected = crate::prefix_ahead::take(start).unwrap();
+        assert_eq!(collected.candidates.len(), 2);
+        assert_eq!(
+            collected.stopped.as_ref().map(|tx| *tx.hash()),
+            Some(walked[2])
+        );
+        assert_eq!(collected.handed.len(), 3);
     }
 
     #[test]

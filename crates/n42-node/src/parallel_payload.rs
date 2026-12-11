@@ -52,17 +52,14 @@ use tracing::{debug, info, trace, warn};
 
 type Factory = <N42EvmConfig as ConfigureEvm>::BlockExecutorFactory;
 
-/// `N42_PREFIX_PRECHECK_CHUNK`: candidates checked together on the build
-/// pool; 0 or 1 (default) checks them one by one.
-fn precheck_chunk() -> usize {
-    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CHUNK.get_or_init(|| {
-        std::env::var("N42_PREFIX_PRECHECK_CHUNK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0)
-            .min(65_536)
-    })
+/// `txs` as the pool's own transaction type, when it is the frame queue's.
+fn downcast_pool_txs<T: PoolTransaction + 'static>(
+    txs: Vec<crate::frame_queue::QueuedTx>,
+) -> Option<Vec<Arc<ValidPoolTransaction<T>>>> {
+    let any: Box<dyn std::any::Any> = Box::new(txs);
+    any.downcast::<Vec<Arc<ValidPoolTransaction<T>>>>()
+        .ok()
+        .map(|txs| *txs)
 }
 
 fn flag(name: &str) -> bool {
@@ -172,7 +169,7 @@ pub(crate) fn build_with_parallel<Client, Pool, F>(
 ) -> Result<BuildOutcome<N42BuiltPayload>, PayloadBuilderError>
 where
     Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks>,
-    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = N42TxEnvelope>>,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = N42TxEnvelope> + 'static>,
     F: FnOnce(BestTransactionsAttributes) -> BestTransactionsIter<Pool>,
 {
     // Profile 1 builds with the sequential builder, which applies the
@@ -384,84 +381,77 @@ where
         let mut lengths = Vec::new();
         let mut reserved_gas = 0u64;
         let mut reserved_rlp = 0usize;
-        // What the prefix needs of a candidate, derived from it alone: its
-        // recipient, whether it is a plain transfer, its encoded length.
-        let precheck = |pool_tx: &Arc<ValidPoolTransaction<Pool::Transaction>>| {
-            let to = pool_tx.to()?;
-            // 0x50 executes as an EIP-1559 call from its key's address
-            // (`n42_tx_types::execution`), so a plain 0x50 transfer is one too.
-            let plain = (pool_tx.tx_type() <= 2
-                || pool_tx.tx_type() == n42_tx_types::ALT_SIG_TX_TYPE_ID)
-                && pool_tx.transaction.input().is_empty()
-                && pool_tx
-                    .transaction
-                    .access_list()
-                    .is_none_or(|list| list.is_empty())
-                && pool_tx.sender() != to
-                && pool_tx.sender() != beneficiary
-                && to != beneficiary;
-            let length = if block_size_limit.is_some() {
-                pool_tx.transaction.consensus_ref().inner().length()
-            } else {
-                0
-            };
-            Some((to, plain, length))
+        let sized = block_size_limit.is_some();
+        let params = crate::prefix_ahead::Params {
+            gas_limit,
+            block_size_limit,
+            withdrawals_rlp_length,
+            beneficiary,
+            max_txs: max_txs_per_block,
         };
-        // N42_PREFIX_PRECHECK_CHUNK=<n> (perf branch, off by default): the
-        // candidates are taken from the pool n at a time and their checks run
-        // on the build pool; the scan over the results is the loop below,
-        // and what a chunk pulled past the prefix's end is replayed in order.
-        let chunk = precheck_chunk();
-        let mut pulled: std::collections::VecDeque<_> = std::collections::VecDeque::new();
-        let mut checked: std::collections::VecDeque<Option<(Address, bool, usize)>> =
-            std::collections::VecDeque::new();
-        while candidates.len() < max_txs_per_block {
+        // Candidates handed out ahead of the pool iterator: a prefix collected
+        // ahead whose checks used other parameters, walked again in order.
+        let mut front = std::collections::VecDeque::new();
+        // `N42_PREFIX_AHEAD=1`: the prefix was collected while the parent
+        // executed (see `prefix_ahead`).
+        let mut ended = false;
+        if let Some(collected) = crate::prefix_ahead::take_current() {
+            if collected.params == params {
+                let stopped = collected.stopped.map(|tx| vec![tx]).unwrap_or_default();
+                match (
+                    downcast_pool_txs::<Pool::Transaction>(collected.candidates),
+                    downcast_pool_txs::<Pool::Transaction>(stopped),
+                ) {
+                    (Some(taken), Some(stopped)) => {
+                        metrics::counter!("n42_prefix_ahead_used_total").increment(1);
+                        candidates = taken;
+                        keys = collected.keys;
+                        lengths = collected.lengths;
+                        reserved_gas = collected.reserved_gas;
+                        reserved_rlp = collected.reserved_rlp;
+                        if !stopped.is_empty() {
+                            replay.extend(stopped);
+                            ended = true;
+                        }
+                    }
+                    _ => {
+                        warn!(target: "n42::payload", "a prefix collected ahead had another pool type")
+                    }
+                }
+            } else {
+                metrics::counter!("n42_prefix_ahead_refused_total").increment(1);
+                if let Some(handed) =
+                    downcast_pool_txs::<Pool::Transaction>(collected.into_handed_transactions())
+                {
+                    front.extend(handed);
+                }
+            }
+        }
+        while !ended && candidates.len() < max_txs_per_block {
             if cancel.is_cancelled() {
                 return Ok(BuildOutcome::Cancelled);
             }
-            if chunk > 1 && pulled.is_empty() {
-                if packing_start.elapsed() >= build_time_budget {
-                    break;
-                }
-                let want = chunk.min(max_txs_per_block - candidates.len());
-                pulled.extend(best_txs.by_ref().take(want));
-                if pulled.is_empty() {
-                    break;
-                }
-                let slice = pulled.make_contiguous();
-                let results: Vec<_> = n42_execution::parallel_common::build_pool().install(|| {
-                    use rayon::prelude::*;
-                    slice.par_iter().map(precheck).collect()
-                });
-                checked.extend(results);
+            if packing_start.elapsed() >= build_time_budget {
+                break;
             }
-            let (pool_tx, prechecked) = if chunk > 1 {
-                match (pulled.pop_front(), checked.pop_front()) {
-                    (Some(pool_tx), Some(prechecked)) => (pool_tx, prechecked),
-                    _ => break,
-                }
-            } else {
-                if packing_start.elapsed() >= build_time_budget {
-                    break;
-                }
-                let Some(pool_tx) = best_txs.next() else {
-                    break;
-                };
-                let prechecked = precheck(&pool_tx);
-                (pool_tx, prechecked)
+            let Some(pool_tx) = front.pop_front().or_else(|| best_txs.next()) else {
+                break;
             };
-            let Some((to, plain, length)) = prechecked else {
+            let Some((to, plain, length)) =
+                crate::prefix_ahead::check(&pool_tx, beneficiary, sized)
+            else {
                 replay.push_back(pool_tx);
                 break;
             };
             // Reserve declared gas, which bounds actual gas even when candidates
             // are refused. The ordinary loop can spend any unused capacity later.
-            let fits = pool_tx.gas_limit() <= gas_limit.saturating_sub(reserved_gas)
-                && reserved_rlp
-                    .saturating_add(length)
-                    .saturating_add(withdrawals_rlp_length)
-                    .saturating_add(1024)
-                    <= block_size_limit.unwrap_or(usize::MAX);
+            let fits = crate::prefix_ahead::fits(
+                &params,
+                reserved_gas,
+                reserved_rlp,
+                pool_tx.gas_limit(),
+                length,
+            );
             if !plain || !fits {
                 replay.push_back(pool_tx);
                 break;
@@ -472,9 +462,19 @@ where
             lengths.push(length);
             candidates.push(pool_tx);
         }
-        // Pulled past the prefix's end: replayed in order after the one that
-        // ended it.
-        replay.extend(pulled);
+        // Not reached by the prefix: replayed in order after what ended it.
+        replay.extend(front);
+        // A full prefix ended at a known place of the frame queue: collect the
+        // next block's from there while this one executes.
+        if crate::prefix_ahead::enabled()
+            && crate::payload::frame_frontier_enabled()
+            && crate::frame_queue::frame_queue_enabled()
+            && candidates.len() >= max_txs_per_block
+            && replay.is_empty()
+            && let Some(start) = crate::prefix_ahead::last_handed()
+        {
+            crate::prefix_ahead::spawn(crate::frame_queue::FrameQueue::global(), start, params);
+        }
         let collect_ms = packing_start.elapsed().as_secs_f64() * 1000.0;
         if candidates.len() >= 10_000 {
             metrics::histogram!("n42_parallel_prefix_collect_ms").record(collect_ms);

@@ -13,6 +13,7 @@ pub mod eof_guard;
 pub mod exec_cache;
 pub mod frame_order;
 pub mod frame_queue;
+pub(crate) mod prefix_ahead;
 pub mod ingest;
 pub mod memory_watch;
 pub mod mobile_bridge;

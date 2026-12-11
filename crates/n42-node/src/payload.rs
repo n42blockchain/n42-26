@@ -625,7 +625,7 @@ fn walked_mark_enabled() -> bool {
 /// Perf branch (`N42_FRAME_FRONTIER=1`, off by default): a build on a parent
 /// this node built walks the frame queue from the parent's frontier instead
 /// of waiting for the parent's transactions to be marked mined.
-fn frame_frontier_enabled() -> bool {
+pub(crate) fn frame_frontier_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("N42_FRAME_FRONTIER").is_ok_and(|v| v == "1"))
 }
@@ -672,6 +672,8 @@ where
             crate::frame_queue::frame_queue_enabled().then(crate::frame_queue::FrameQueue::global);
         let mut parent_wait_ms = 0.0;
         let mut walk_start = None;
+        crate::prefix_ahead::reset_handed();
+        crate::prefix_ahead::set_current(None);
         let walk_record = (frame_queue.is_some() && frame_frontier_enabled())
             .then(crate::frame_queue::WalkRecord::default);
         if let Some(queue) = frame_queue {
@@ -761,12 +763,32 @@ where
                 let best = if let Some(queue) = frame_queue {
                     // Queued frames first; the pool holds only what did not
                     // come in as a native frame.
-                    Box::new(crate::frame_queue::QueuedFrameTransactions::starting_at(
-                        queue,
-                        walk_start.unwrap_or((0, 0)),
-                        walk_record.clone(),
-                        ordinary,
-                    )) as Box<_>
+                    // A prefix collected ahead from this walk's start: the
+                    // walk goes on after what it handed out.
+                    let ahead = walk_start
+                        .filter(|_| walk_record.is_some() && crate::prefix_ahead::enabled())
+                        .and_then(crate::prefix_ahead::take);
+                    let start = walk_start.unwrap_or((0, 0));
+                    let walk = match ahead {
+                        Some(collected) => {
+                            let walk = crate::frame_queue::QueuedFrameTransactions::starting_at(
+                                queue,
+                                collected.end(start),
+                                walk_record.clone(),
+                                ordinary,
+                            )
+                            .with_handed(collected.handed.clone());
+                            crate::prefix_ahead::set_current(Some(collected));
+                            walk
+                        }
+                        None => crate::frame_queue::QueuedFrameTransactions::starting_at(
+                            queue,
+                            start,
+                            walk_record.clone(),
+                            ordinary,
+                        ),
+                    };
+                    Box::new(walk) as Box<_>
                 } else if crate::frame_order::frame_order_build_enabled() {
                     // Frames first, in arrival order; the pool-wide order only
                     // once they are used up.
