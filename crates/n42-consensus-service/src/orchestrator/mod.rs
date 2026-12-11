@@ -1925,6 +1925,13 @@ impl ConsensusService {
     }
 
     async fn retire_h2_v4_fetch_satisfied_elsewhere(&mut self, block_hash: B256) {
+        self.retire_h2_v4_fetch_bookkeeping(block_hash);
+    }
+
+    /// G5: retires a fetch without waiting on the network service. The
+    /// loop's own bookkeeping is cleared here, synchronously, so no later
+    /// event on this loop sees the fetch as outstanding.
+    fn retire_h2_v4_fetch_bookkeeping(&mut self, block_hash: B256) {
         self.h2_v4_fetch_requested_at.remove(&block_hash);
         self.h2_v4_fetch_failed_peers.remove(&block_hash);
         self.remember_h2_v4_fetch_fulfilled(block_hash, Instant::now());
@@ -1934,17 +1941,34 @@ impl ConsensusService {
         // started by the other one. Always retire the network-layer hash;
         // conditioning this command on the local tracker leaves that shared
         // request alive until its transport deadline.
-        if let Err(error) = self
-            .network
-            .cancel_gov5_block_fetch_reliable(block_hash)
-            .await
-        {
-            warn!(
+        //
+        // The cancel goes on the lane the fetch requests use, so it stays
+        // ordered with them. Only when that lane is full does it move to a
+        // task that waits for room. A late response is harmless either way;
+        // the network can always deliver one that was already in flight
+        // (see `handle_h2_v4_gov5_block`).
+        match self.network.try_cancel_gov5_block_fetch(block_hash) {
+            Ok(()) => {}
+            Err(n42_network::NetworkError::ChannelFull) => {
+                counter!("n42_h2_v4_fetch_cancel_deferred_total").increment(1);
+                let network = Arc::clone(&self.network);
+                tokio::spawn(async move {
+                    if let Err(error) = network.cancel_gov5_block_fetch_reliable(block_hash).await {
+                        warn!(
+                            target: "n42::interop::h2v4",
+                            %block_hash,
+                            %error,
+                            "could not retire Gov5 fetch satisfied by another delivery path"
+                        );
+                    }
+                });
+            }
+            Err(error) => warn!(
                 target: "n42::interop::h2v4",
                 %block_hash,
                 %error,
                 "could not retire Gov5 fetch satisfied by another delivery path"
-            );
+            ),
         }
     }
 
@@ -7699,6 +7723,17 @@ mod tests {
             Ok(())
         }
 
+        fn try_cancel_gov5_block_fetch(
+            &self,
+            block_hash: B256,
+        ) -> Result<(), n42_network::NetworkError> {
+            self.cancelled_gov5_fetches
+                .lock()
+                .expect("mock cancelled Gov5 fetches lock")
+                .push(block_hash);
+            Ok(())
+        }
+
         fn broadcast_blob_sidecar(&self, _data: Vec<u8>) -> Result<(), n42_network::NetworkError> {
             self.block_publishes.lock().expect("mock publishes lock").push("blob_sidecar");
             Ok(())
@@ -10348,6 +10383,58 @@ mod tests {
             NetworkCommand::CancelGov5BlockFetch { block_hash: hash }
                 if hash == block_hash
         ));
+    }
+
+    fn gov5_g_orchestrator() -> (
+        ConsensusService,
+        mpsc::Receiver<NetworkCommand>,
+        libp2p::PeerId,
+    ) {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+            .with_h2_v4_participant(test_h2_identity());
+        (orch, prx, libp2p::PeerId::random())
+    }
+
+    /// G5: the vote is released and the fetch bookkeeping cleared even when
+    /// the network command lane is full; the cancel is deferred, not awaited.
+    #[tokio::test]
+    async fn g5_vote_release_does_not_wait_for_a_full_network_lane() {
+        let (mut orch, mut prx, peer) = gov5_g_orchestrator();
+        let hash = B256::repeat_byte(0xa8);
+        orch.h2_v4_fetch_requested_at
+            .insert(hash, (Instant::now(), peer));
+        // Fill the priority lane (capacity 8) so a cancel cannot be queued.
+        let mut filler = 0u8;
+        while orch
+            .network
+            .try_cancel_gov5_block_fetch(B256::repeat_byte(filler))
+            .is_ok()
+        {
+            filler += 1;
+        }
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            orch.handle_eager_import_done(hash, 1, B256::ZERO, 1, false, None),
+        )
+        .await
+        .expect("the vote release must not wait on the network lane");
+
+        assert!(!orch.h2_v4_fetch_requested_at.contains_key(&hash));
+        // Once the lane drains, the deferred cancel still reaches it.
+        let mut cancelled = Vec::new();
+        for _ in 0..(usize::from(filler) + 1) {
+            match tokio::time::timeout(Duration::from_secs(1), prx.recv()).await {
+                Ok(Some(NetworkCommand::CancelGov5BlockFetch { block_hash })) => {
+                    cancelled.push(block_hash)
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(cancelled.contains(&hash));
     }
 
     /// Native mode never fetches bodies from Gov5, so it must not pay for the

@@ -2214,13 +2214,6 @@ impl ConsensusService {
         // Gov5-compatible votes are execution attestations. Only a successful
         // reth new_payload result reaches this callback, so this is the first
         // safe point to release an H2 participant's deferred vote.
-        if self.h2_v4_identity.is_some() {
-            // Same reasoning retires the Gov5 fetch here rather than on arrival
-            // of the block-data envelope: reth accepting this payload is what
-            // proves the hash, so a forged envelope can no longer cancel an
-            // in-flight ancestry fetch. Native mode never fetches from Gov5.
-            self.retire_h2_v4_fetch_satisfied_elsewhere(hash).await;
-        }
         // Every profile: reth accepted this exact payload, so its parent is
         // proven. The engine's extends rule needs it before any Round-1 vote
         // (n42-52 ruling 2026-12-09; the native profile used to vote on the
@@ -2233,6 +2226,15 @@ impl ConsensusService {
                 })
         {
             error!(target: "n42::interop::h2v4", %hash, %error, "failed to release the execution-gated vote");
+        }
+        if self.h2_v4_identity.is_some() {
+            // Same reasoning retires the Gov5 fetch here rather than on arrival
+            // of the block-data envelope: reth accepting this payload is what
+            // proves the hash, so a forged envelope can no longer cancel an
+            // in-flight ancestry fetch. Native mode never fetches from Gov5.
+            // G5: after the vote is released, and without waiting on the
+            // network service; the vote depends only on reth's acceptance.
+            self.retire_h2_v4_fetch_bookkeeping(hash);
         }
         self.rerun_deferred_checks_after(hash);
 

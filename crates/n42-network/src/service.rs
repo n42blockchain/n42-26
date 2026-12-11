@@ -1456,6 +1456,14 @@ impl NetworkHandle {
         self.send(NetworkCommand::NoteCommittedBlock { hash })
     }
 
+    /// Non-blocking form of [`Self::cancel_gov5_block_fetch_reliable`]. It
+    /// uses the same priority lane as `request_gov5_block_by_hash`, so a
+    /// queued cancel stays ordered with the fetches around it. Fails with
+    /// `ChannelFull` instead of waiting.
+    pub fn try_cancel_gov5_block_fetch(&self, block_hash: B256) -> Result<(), NetworkError> {
+        self.send_priority(NetworkCommand::CancelGov5BlockFetch { block_hash })
+    }
+
     pub async fn cancel_gov5_block_fetch_reliable(
         &self,
         block_hash: B256,
