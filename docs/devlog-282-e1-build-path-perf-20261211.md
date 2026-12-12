@@ -1,0 +1,69 @@
+# devlog-282: E=1 build path — 1.17M to 1.5M TPS (perf/n42-26-e1, 2026-12-11)
+
+Perf branch only. Every switch below is off by default, refused without `N42_BENCH_UNSAFE=1`, and not for main. Full numbers, legs and stage budgets: `/data/n42-build/perf/n42-26/E1-BUILD-PATH-20261211.md`.
+
+## 1. Design decisions
+
+- **Profile first, then cut.**
+  - Each stage was timed in code (`perf` is not available: `perf_event_paranoid=4`).
+  - The EVM stage was profiled by segment (`N42_BATCH_PROFILE`).
+  - The orchestrator loop was profiled by select arm (`N42_ORCH_ARM_TIMING`).
+  - Both showed that the serial work around the batches, and the time after the build, set the cycle. The batches themselves (17 ms wall) did not. So rs-style flat reads were not taken: about −6 ms wall for the work.
+- **Late work beside the root job, not a second root batch.** The QMDB root depends on applying the sorted ops in one batch, so a two-batch apply was ruled out. Instead, the executor finishes as soon as the run's hashes are recorded, and receipts and the body are made while the root job runs (`N42_EARLY_FINISH`).
+- **The child build at seal already existed** (build on output, started on OwnBlockSealed). Only the yield after sending that message was missing; no new protocol rule.
+- **Rejected:**
+  - receipts on their own thread (`N42_DEFER_RECEIPTS`): no gain, competes with the root job;
+  - validation copies after the permit (`N42_E1_COPIES_AFTER_PERMIT`): no gain on top of the yield;
+  - the precheck chunk: worse.
+
+## 2. Implementation
+
+- `n42-execution`:
+  - `batch_profile.rs`.
+  - `commit_detached_with`: one parallel pass for hashes, fees and receipts.
+  - `commit_detached_late` + `LateReceipts`.
+  - `parallel_common::{set,take}_pre_partition`.
+- `n42-node`:
+  - `parallel_payload.rs`:
+    - one-pass commit;
+    - `Detached.late_body` and `DetachedReceipts::Late`;
+    - the provider dropped off the build thread;
+    - the tail-walk skip.
+  - `prefix_ahead.rs`: groups computed ahead.
+  - `frame_queue.rs`: `FrameQueue::revert_from(n)`.
+  - `payload.rs`: `N42_FRAME_REVERT_STALE` at build entry.
+- `n42-consensus-service`:
+  - `BroadcastHead::decode` (head-only bincode decode, payload borrowed);
+  - `N42_E1_YIELD_AFTER_SEALED`;
+  - `ArmTimer` and `N42_EMIT_TIMING` logs.
+
+## 3. Problems and fixes
+
+- **18 ms at the builder's return.** Dropping the parent's state provider (an overlay holding the last reference to an output) ran on the build thread; it now runs on its own thread.
+- **The orchestrator decoded the leader's whole 29 MB own copy** to read three fields: 37 ms of loop time per block.
+- **Late child build.** The emit task serialized for 27 ms after sending OwnBlockSealed without yielding. The orchestrator sat in that worker's LIFO slot, so the child build started ~30 ms late.
+- **Frame-mark gap, found by the discard test.**
+  - After a failed parent view, the replacement build walked past the discarded parent's and child's marks and could offer a sender's later nonce first.
+  - Fix: `revert_from`.
+  - On main and the pin this is unreachable in the Profile-1 shape: the frame queue is opt-in and fed only by native ingest.
+- **60 s trailed 30 s because of the load generator,** whose ingest fell from 1.55M to 0.9M/s after ~52 s. With 32 connections and 7000 frames, 60 s ≈ 30 s.
+- **Process rule:** builds during my own legs contaminated two legs, which were discarded. Since then, no cargo commands run while my legs run.
+
+## 4. Status
+
+| milestone | commit | 30 s | 60 s |
+|---|---|---|---|
+| checkpoint | — | 1.17M | — |
+| B + yield | 37e21406 | 1,327 / 1,441 / 1,448k | 1,308 / 1,387 / 1,390k |
+| early finish + revert | 13f59c81 | 1,537–1,549k | 1.42–1.44M (load-limited) |
+| partition ahead | 89463959 | 1,524 / 1,530 / 1,530k | 1,498 / 1,521 / 1,508k |
+
+At 89463959: build 101 ms, interval 128 ms ≈ the ingest rate. The load is now the bound.
+
+## 5. Next
+
+- A faster load generator, to find the node's own ceiling (the build has ~15 ms of headroom per cycle).
+- Main candidates, to request through the normal path:
+  - the head-only feedback decode;
+  - the yield after OwnBlockSealed;
+  - `revert_from`, if main uses the frame queue with build-ahead.
