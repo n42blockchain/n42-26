@@ -190,6 +190,22 @@ pub fn publish_sharded(header: SealedHeader, block: Arc<n42_execution::sharded_o
     record(header.hash(), Some(Arc::new(SealedOutput { header, state: SealedState::Sharded(block) })));
 }
 
+/// Whether a sharded own block is published for its child as soon as its
+/// validation starts, before the import gate (`N42_PUBLISH_AT_FINISH=1`,
+/// off by default; `el::own_block::publish_early`).
+pub fn publish_at_finish() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_PUBLISH_AT_FINISH").is_ok_and(|v| v == "1"))
+}
+
+/// Takes back an own block published at its finish whose insert refused it:
+/// nothing more is built on it.
+pub fn withdraw(hash: B256) {
+    if enabled() {
+        record(hash, None);
+    }
+}
+
 /// Records that the own block `hash` will not be published, so a build
 /// waiting for it gives up at once.
 pub fn refuse(hash: B256) {

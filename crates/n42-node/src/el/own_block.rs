@@ -41,6 +41,49 @@ pub(super) fn remember_built(block: &Arc<RecoveredBlock<Block>>) {
     }
 }
 
+/// `N42_PUBLISH_AT_FINISH=1` (off by default): publishes the sharded own
+/// block `payload` names for its child before the import gate and the
+/// insert's payload copy, as [`prepare_sharded`] would publish it. Only
+/// the header is rebuilt here; an insert that then refuses the block
+/// withdraws it.
+pub(super) fn publish_early(payload: &ExecutionData) {
+    if !enabled() || !crate::build_on_output::publish_at_finish() {
+        return;
+    }
+    let hash = payload.block_hash();
+    let Some(held) = crate::sharded_block::get(&hash) else {
+        return;
+    };
+    let Some(built) = LAST_BUILT.lock().ok().and_then(|last| {
+        last.as_ref()
+            .filter(|built| {
+                built.header().parent_hash == payload.parent_hash()
+                    && built.header().number == payload.block_number()
+                    && built.body().transactions.len() == payload.payload.transactions().len()
+            })
+            .cloned()
+    }) else {
+        return;
+    };
+    let transactions_root = reth_evm::payload_cache::payload_transactions_root(&hash)
+        .unwrap_or(built.header().transactions_root);
+    let Ok(block) = crate::engine_validator::gov5_block_from_built_body(
+        payload,
+        n42_tx_types::BlockBody {
+            transactions: Vec::new(),
+            ommers: built.body().ommers.clone(),
+            withdrawals: built.body().withdrawals.clone(),
+        },
+        transactions_root,
+    ) else {
+        return;
+    };
+    let header = block.into_sealed_header();
+    if header.hash() == hash {
+        crate::build_on_output::publish_sharded(header, Arc::clone(&held.block));
+    }
+}
+
 /// Inserts the block `payload` names if this node built it. Returns whether
 /// the engine tree has it queued ahead of every later engine message.
 pub(super) async fn try_insert(payload: &ExecutionData) -> bool {
@@ -65,6 +108,9 @@ pub(super) async fn try_insert(payload: &ExecutionData) -> bool {
     let block = match prepared {
         Ok(block) => block,
         Err(reason) => {
+            if crate::build_on_output::publish_at_finish() {
+                crate::build_on_output::withdraw(hash);
+            }
             crate::build_on_output::refuse(hash);
             metrics::counter!("n42_own_block_insert_total", "outcome" => "refused").increment(1);
             log_outcome(payload, reason);

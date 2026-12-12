@@ -122,6 +122,7 @@ fn record_parent_import_wait(started: std::time::Instant) {
 #[async_trait::async_trait]
 impl ExecutionLayer for RethExecutionLayer {
     async fn new_payload(&self, payload: ExecutionData) -> Result<PayloadStatus, ElError> {
+        super::own_block::publish_early(&payload);
         let _import_guard = match &self.import_gate {
             Some(gate) => Some(gate.acquire(payload.block_hash()).await),
             None => None,
