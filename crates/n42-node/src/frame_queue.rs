@@ -199,6 +199,35 @@ impl FrameQueue {
         // Located under the queue lock: `mark_mined` locates under the same
         // lock, so one of the two always sees the other's effect.
         let located = store.locate_all(&hashes);
+        self.push_locked(&mut inner, root, transactions, &hashes, located)
+    }
+
+    /// [`Self::push`] with the places `store` gave the transactions when the
+    /// caller inserted the frame (`FrameStore::insert_located`), so the
+    /// queue lock is not held for a store lookup (`N42_PUSH_LOCATED=1`, off
+    /// by default). A transaction keeps the place its first frame gave it,
+    /// so the places are the ones a lookup under the lock would return; what
+    /// `mark_mined` decides depends only on the queue, which is still read
+    /// and changed under its lock.
+    pub fn push_located(
+        &self,
+        root: B256,
+        transactions: Vec<QueuedTx>,
+        located: Vec<Option<(B256, u32)>>,
+    ) -> usize {
+        let hashes: Vec<B256> = transactions.iter().map(|tx| *tx.hash()).collect();
+        let mut inner = self.lock();
+        self.push_locked(&mut inner, root, transactions, &hashes, located)
+    }
+
+    fn push_locked(
+        &self,
+        inner: &mut Inner,
+        root: B256,
+        transactions: Vec<QueuedTx>,
+        hashes: &[B256],
+        located: Vec<Option<(B256, u32)>>,
+    ) -> usize {
         if inner.by_root.contains_key(&root) {
             return 0;
         }
@@ -227,13 +256,13 @@ impl FrameQueue {
             })
             .collect();
         if left == 0 {
-            self.publish_pending(&inner);
+            self.publish_pending(inner);
             return 0;
         }
         let sequence = inner.next;
         inner.next += 1;
         inner.pending += left;
-        self.publish_pending(&inner);
+        self.publish_pending(inner);
         inner.by_root.insert(root, sequence);
         inner.entries.insert(
             sequence,
@@ -1146,6 +1175,50 @@ pub(crate) mod tests {
         admit(&store, queue, 5, &[shared.clone(), tx(4, 1)]);
         assert_eq!(queue.pending(), 2);
         assert_eq!(drain(queue).len(), 2);
+    }
+
+    /// `admit` with the places the store insert returns, pushed without a
+    /// lookup under the queue lock.
+    fn admit_located(store: &FrameStore, queue: &FrameQueue, seed: u8, txs: &[QueuedTx]) {
+        let root = B256::repeat_byte(seed);
+        let hashes: Vec<B256> = txs.iter().map(|tx| *tx.hash()).collect();
+        let bytes = hashes
+            .iter()
+            .map(|h| Bytes::copy_from_slice(&h[..]))
+            .collect();
+        let located = store
+            .insert_located(root, bytes, hashes.clone(), Vec::new())
+            .expect("a new frame is kept");
+        assert_eq!(located, store.locate_all(&hashes));
+        queue.push_located(root, txs.to_vec(), located);
+    }
+
+    #[test]
+    fn a_push_with_the_places_from_the_insert_queues_what_a_push_does() {
+        let run = |located: bool| {
+            let store = FrameStore::new(16);
+            let queue = leak(FrameQueue::new(Duration::from_secs(60)));
+            let shared = tx(8, 0);
+            let late = tx(9, 0);
+            queue.mark_mined(&store, 1, &[*late.hash()]);
+            let frames: [(u8, Vec<QueuedTx>); 3] = [
+                (8, vec![shared.clone()]),
+                (9, vec![shared.clone(), tx(8, 1)]),
+                (10, vec![late.clone(), tx(9, 1)]),
+            ];
+            for (seed, txs) in &frames {
+                if located {
+                    admit_located(&store, queue, *seed, txs);
+                } else {
+                    admit(&store, queue, *seed, txs);
+                }
+            }
+            (queue.pending(), drain(queue))
+        };
+        let (pending, order) = run(true);
+        assert_eq!((pending, order.clone()), run(false));
+        assert_eq!(pending, 3);
+        assert_eq!(order.len(), 3);
     }
 
     #[test]

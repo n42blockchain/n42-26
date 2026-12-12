@@ -1084,6 +1084,14 @@ impl NativeIngest {
     }
 }
 
+/// Whether a frame's queue push takes the places from the frame's store
+/// insert instead of looking them up under the queue lock
+/// (`N42_PUSH_LOCATED=1`, off by default).
+fn push_located_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N42_PUSH_LOCATED").is_ok_and(|v| v == "1"))
+}
+
 /// Bench-only stage timing of native frame admission (`N42_INGEST_TIMING=1`),
 /// summed in microseconds and logged with the ingest stats.
 mod frame_timing {
@@ -1225,6 +1233,7 @@ where
         }
         let verify_start = Instant::now();
         let mut stored = false;
+        let mut located = None;
         let admitted = AdmittedFrame::authenticate(
             auth_native.chain_id,
             &frame.transactions,
@@ -1247,20 +1256,21 @@ where
                 .iter()
                 .map(|tx| (*tx.transaction().hash(), tx.sender()))
                 .unzip();
-            stored = n42_tx_types::FrameStore::global().insert_with_senders(
+            located = n42_tx_types::FrameStore::global().insert_located(
                 admitted.root(),
                 frame.transactions,
                 hashes,
                 senders,
             );
+            stored = located.is_some();
         }
         if timing {
             frame_timing::add(&frame_timing::STORE_US, store_start);
         }
-        Ok((admitted, stored))
+        Ok((admitted, stored, located))
     })
     .await;
-    let (frame, stored) = match admitted {
+    let (frame, stored, located) = match admitted {
         Ok(Ok(admitted)) => admitted,
         Ok(Err::<_, n42_tx_types::admission::FrameAdmissionError>(error)) => {
             metrics::counter!("n42_ingest_native_frames_total", "outcome" => "rejected")
@@ -1353,11 +1363,17 @@ where
                     })
                 })
                 .collect();
-            crate::frame_queue::FrameQueue::global().push(
-                n42_tx_types::FrameStore::global(),
-                frame.root(),
-                queued,
-            );
+            let queue = crate::frame_queue::FrameQueue::global();
+            match located {
+                // Places from this frame's own insert: no store lookup under
+                // the queue lock.
+                Some(located) if push_located_enabled() => {
+                    queue.push_located(frame.root(), queued, located);
+                }
+                _ => {
+                    queue.push(n42_tx_types::FrameStore::global(), frame.root(), queued);
+                }
+            }
         }
         batch_size
     } else {

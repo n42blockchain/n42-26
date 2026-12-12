@@ -110,15 +110,29 @@ impl FrameStore {
         hashes: Vec<B256>,
         senders: Vec<Address>,
     ) -> bool {
+        self.insert_located(root, transactions, hashes, senders).is_some()
+    }
+
+    /// [`Self::insert_with_senders`], returning for each transaction the
+    /// frame and position the store files it under from now on (what
+    /// [`Self::locate_all`] would return right after), or `None` when the
+    /// frame was not kept.
+    pub fn insert_located(
+        &self,
+        root: B256,
+        transactions: Vec<Bytes>,
+        hashes: Vec<B256>,
+        senders: Vec<Address>,
+    ) -> Option<Vec<Option<(B256, u32)>>> {
         if transactions.len() != hashes.len() || transactions.is_empty() {
-            return false;
+            return None;
         }
         if !senders.is_empty() && senders.len() != hashes.len() {
-            return false;
+            return None;
         }
         let mut inner = self.lock();
         if inner.frames.contains_key(&root) {
-            return false;
+            return None;
         }
         while inner.order.len() >= self.capacity {
             let Some(oldest) = inner.order.pop_front() else {
@@ -133,12 +147,18 @@ impl FrameStore {
                 }
             }
         }
-        for (position, hash) in hashes.iter().enumerate() {
-            inner
-                .by_transaction
-                .entry(*hash)
-                .or_insert((root, position as u32));
-        }
+        let located = hashes
+            .iter()
+            .enumerate()
+            .map(|(position, hash)| {
+                Some(
+                    *inner
+                        .by_transaction
+                        .entry(*hash)
+                        .or_insert((root, position as u32)),
+                )
+            })
+            .collect();
         inner.order.push_back(root);
         inner.unbuilt.push_back(root);
         inner.frames.insert(
@@ -150,7 +170,7 @@ impl FrameStore {
                 senders,
             }),
         );
-        true
+        Some(located)
     }
 
     /// The sender admission authenticated for this transaction, if a held
