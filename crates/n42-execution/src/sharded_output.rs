@@ -32,7 +32,7 @@ use alloy_primitives::{
     map::{AddressMap, Entry},
 };
 use evm2::{
-    block::bundle_state::{BundleAccount, BundleState},
+    block::bundle_state::{AccountRevert, BundleAccount, BundleState},
     bytecode::Bytecode,
     evm::AccountInfo,
 };
@@ -64,6 +64,15 @@ pub fn shard_of(address: &Address) -> usize {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 31;
     (x >> 60) as usize & (SHARDS - 1)
+}
+
+/// `N42_MATERIALIZE_PARALLEL=1` (off by default): a sharded block's bundle
+/// takes the batches' merge from the shards' index, one task per shard,
+/// instead of merging the batches' bundles one after another
+/// ([`ShardedOutput::merged_batches`]). The bundle is the same.
+pub fn materialize_parallel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_MATERIALIZE_PARALLEL").is_ok_and(|v| v == "1"))
 }
 
 /// One batch's checked bundle with its addresses split by shard, made on
@@ -174,6 +183,41 @@ impl ShardedOutput {
             CONFLICT => shard.conflicts.get(address).map(|c| &c.merged),
             batch => self.parts[batch as usize].bundle.state.get(address),
         }
+    }
+
+    /// The merge of the batches, as [`BatchMerger`] over their bundles in
+    /// batch order makes it, from the shards' index: each account's entry
+    /// copied one task per shard on the current rayon pool, then entered in
+    /// one map, and every batch's revert sets copied in batch order.
+    pub fn merged_batches(&self) -> graft_fold::MergedBatches {
+        use rayon::prelude::*;
+        let parts = &self.parts;
+        type ShardMerge = (Vec<(Address, BundleAccount)>, Vec<(Address, bool)>);
+        let lists: Vec<ShardMerge> = self
+            .shards
+            .par_iter()
+            .map(|shard| {
+                let mut accounts = Vec::with_capacity(shard.index.len());
+                for (address, &batch) in &shard.index {
+                    let account = match batch {
+                        CONFLICT => &shard.conflicts[address].merged,
+                        batch => &parts[batch as usize].bundle.state[address],
+                    };
+                    accounts.push((*address, account.clone()));
+                }
+                let shared = shard.conflicts.iter().map(|(address, c)| (*address, c.debited)).collect();
+                (accounts, shared)
+            })
+            .collect();
+        let reverts: Vec<Vec<Vec<(Address, AccountRevert)>>> =
+            parts.par_iter().map(|part| part.bundle.reverts.iter().cloned().collect()).collect();
+        let mut state = AddressMap::with_capacity_and_hasher(self.len + 64, Default::default());
+        let mut shared = AddressMap::default();
+        for (accounts, conflicts) in lists {
+            state.extend(accounts);
+            shared.extend(conflicts);
+        }
+        graft_fold::MergedBatches::assemble(state, shared, reverts.into_iter().flatten().collect())
     }
 
     /// The block's account for `address` if the executor changes nothing
@@ -481,15 +525,20 @@ impl ShardedBlock {
     pub fn materialize_timed(&self) -> Result<(BundleState, [u64; 4]), FoldRefused> {
         let micros = |at: std::time::Instant| at.elapsed().as_micros() as u64;
         let at = std::time::Instant::now();
-        let capacity = self.shards.parts.iter().map(ShardPart::len).sum::<usize>() + 64;
-        let mut merger = BatchMerger::with_capacity(capacity);
-        for part in &self.shards.parts {
-            merger.add(CheckedBundle::checked(part.bundle.clone()))?;
-        }
-        let added = micros(at);
-        let at = std::time::Instant::now();
-        let merged = merger.finish();
-        let finished = micros(at);
+        let (merged, added, finished) = if materialize_parallel() {
+            let merged = self.shards.merged_batches();
+            (merged, micros(at), 0)
+        } else {
+            let capacity = self.shards.parts.iter().map(ShardPart::len).sum::<usize>() + 64;
+            let mut merger = BatchMerger::with_capacity(capacity);
+            for part in &self.shards.parts {
+                merger.add(CheckedBundle::checked(part.bundle.clone()))?;
+            }
+            let added = micros(at);
+            let at = std::time::Instant::now();
+            let merged = merger.finish();
+            (merged, added, micros(at))
+        };
         let at = std::time::Instant::now();
         let mut block = self.residual.clone();
         graft_fold::fold_into(&mut block, merged)?;
@@ -749,6 +798,27 @@ mod tests {
         for hash in reference.contracts.keys().chain([&B256::ZERO]) {
             assert_eq!(block.bytecode(hash), reference.bytecode(hash));
         }
+    }
+
+    /// The merge taken from the shards' index equals the merge of the
+    /// batches' bundles one after another: every account, the shared ones
+    /// with their debits, and the one sorted revert set; and the bundle
+    /// folded from it equals the one folded from the merge.
+    #[test]
+    fn the_merge_from_the_shards_equals_the_batches_merged_in_order() {
+        let merged = merge_batches((0..BATCHES).map(batch).collect()).expect("mergeable");
+        let shards = sharded();
+        assert!(shards.conflicts() >= 200, "{} conflicts", shards.conflicts());
+        let from_shards = shards.merged_batches();
+        assert_eq!(from_shards, merged);
+        let (serial, _) = residual(&merged);
+        let mut want = serial.clone();
+        crate::graft_fold::fold_into(&mut want, merged).expect("folds");
+        let mut ours = serial;
+        crate::graft_fold::fold_into(&mut ours, from_shards).expect("folds");
+        assert_eq!(ours, want);
+        assert_eq!(ours.state_size, want.state_size);
+        assert_eq!(ours.reverts_size, want.reverts_size);
     }
 
     /// The executor reading a batch account at another value than the

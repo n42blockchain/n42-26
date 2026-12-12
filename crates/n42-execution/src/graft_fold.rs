@@ -128,6 +128,26 @@ pub struct MergedBatches {
 }
 
 impl MergedBatches {
+    /// The merge [`BatchMerger`] makes of the same batches, from its parts
+    /// made elsewhere: every account as the merge holds it, the shared
+    /// accounts with whether a batch debited them, and every batch's revert
+    /// sets in batch order; the sets are made one sorted set as
+    /// [`BatchMerger::finish`] makes them.
+    pub fn assemble(
+        state: AddressMap<BundleAccount>,
+        shared: AddressMap<bool>,
+        reverts: Vec<Vec<(Address, AccountRevert)>>,
+    ) -> Self {
+        BatchMerger {
+            merged: Self {
+                state,
+                reverts: reverts.into_iter().filter(|set| !set.is_empty()).collect(),
+                shared,
+            },
+        }
+        .finish()
+    }
+
     /// The accounts the batches changed, in the order the bundle holds them.
     pub fn addresses(&self) -> impl Iterator<Item = &Address> + '_ {
         self.state.keys()
