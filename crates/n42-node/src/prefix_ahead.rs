@@ -51,6 +51,9 @@ pub(crate) struct Collected {
     /// `N42_PARTITION_AHEAD=1`: the candidates' sender partition, made here
     /// off the build's path.
     pub groups: Option<Vec<Vec<usize>>>,
+    /// `N42_CONVERT_AHEAD=1`: each candidate as the block carries it, in
+    /// the run's slots, made here off the build's path.
+    pub converted: Option<Vec<std::sync::OnceLock<alloy_consensus::transaction::Recovered<n42_tx_types::N42TxEnvelope>>>>,
 }
 
 impl Collected {
@@ -166,6 +169,7 @@ fn collect(queue: &'static FrameQueue, start: QueuePosition, params: Params) -> 
         stopped: None,
         handed: Vec::with_capacity(params.max_txs),
         groups: None,
+        converted: None,
     };
     let sized = params.block_size_limit.is_some();
     let mut cursor = start;
@@ -207,9 +211,28 @@ fn collect(queue: &'static FrameQueue, start: QueuePosition, params: Params) -> 
         collected.groups =
             n42_execution::parallel_common::partition_by_sender(&collected.keys, params.beneficiary).ok();
     }
+    if convert_ahead_enabled() {
+        use rayon::prelude::*;
+        collected.converted = Some(
+            collected
+                .candidates
+                .par_iter()
+                .with_min_len(2048)
+                .map(|tx| std::sync::OnceLock::from(tx.to_consensus()))
+                .collect(),
+        );
+    }
     metrics::histogram!("n42_prefix_ahead_collect_ms")
         .record(started.elapsed().as_secs_f64() * 1000.0);
     collected
+}
+
+/// Whether a prefix collected ahead also converts its candidates to the
+/// form the block carries (`N42_CONVERT_AHEAD=1`, off by default): the
+/// run's conversion then finds them made.
+pub(crate) fn convert_ahead_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("N42_CONVERT_AHEAD").is_ok_and(|v| v == "1"))
 }
 
 /// Whether a prefix collected ahead is also partitioned by sender ahead

@@ -512,6 +512,8 @@ where
         // The sender partition made with a prefix collected ahead, for its
         // keys as they are.
         let mut pre_groups = None;
+        // The collected candidates already converted, in order.
+        let mut pre_converted = None;
         if let Some(collected) = crate::prefix_ahead::take_current() {
             if collected.params == params {
                 let stopped = collected.stopped.map(|tx| vec![tx]).unwrap_or_default();
@@ -523,6 +525,7 @@ where
                         metrics::counter!("n42_prefix_ahead_used_total").increment(1);
                         candidates = taken;
                         pre_groups = collected.groups;
+                        pre_converted = collected.converted;
                         keys = collected.keys;
                         lengths = collected.lengths;
                         reserved_gas = collected.reserved_gas;
@@ -608,7 +611,15 @@ where
             // Each candidate as the block carries it, kept from its
             // conversion on the batch's thread.
             let slots_started = std::time::Instant::now();
-            let consensus = slots_ahead::take(candidates.len());
+            // Slot i is candidate i's: the converted ones are the first
+            // candidates, any added after them are converted in the run.
+            let consensus = match pre_converted.take().filter(|slots: &Vec<_>| slots.len() <= candidates.len()) {
+                Some(mut slots) => {
+                    slots.resize_with(candidates.len(), std::sync::OnceLock::new);
+                    slots
+                }
+                None => slots_ahead::take(candidates.len()),
+            };
             let slots_ms = slots_started.elapsed().as_millis() as u64;
             let convert = |i: usize| {
                 let tx = consensus[i].get_or_init(|| candidates[i].to_consensus());

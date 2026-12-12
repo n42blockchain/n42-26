@@ -551,6 +551,8 @@ where
     F: Fn(usize, u64) -> Result<(B256, N42TxType, alloy_primitives::U256), Refused> + Sync,
 {
     use rayon::prelude::*;
+    let micros = |at: std::time::Instant| at.elapsed().as_micros() as u64;
+    let at = std::time::Instant::now();
     let mut committed = Committed::default();
     let mut cumulative = Vec::with_capacity(executed.len());
     for executed in &executed {
@@ -560,6 +562,8 @@ where
         committed.state_gas_used += result.state_gas_spent();
         cumulative.push(committed.gas_used);
     }
+    let gas_us = micros(at);
+    let at = std::time::Instant::now();
     let infos: Vec<(B256, N42TxType, alloy_primitives::U256)> = build_pool().install(|| {
         executed
             .par_iter()
@@ -567,12 +571,20 @@ where
             .map(|executed| info(executed.index, executed.result.tx_gas_used()))
             .collect::<Result<Vec<_>, Refused>>()
     })?;
+    let infos_us = micros(at);
+    let at = std::time::Instant::now();
     let hashes: Vec<B256> = infos.iter().map(|(hash, _, _)| *hash).collect();
     executor
         .commit_detached_hashes(hashes.iter().copied())
         .map_err(|err| Refused::Commit(err.to_string()))?;
+    let hashes_us = micros(at);
+    let at = std::time::Instant::now();
     let fees = infos.iter().fold(alloy_primitives::U256::ZERO, |fees, (_, _, fee)| fees + *fee);
     let types = infos.into_iter().map(|(_, tx_type, _)| tx_type).collect();
+    if crate::batch_profile::enabled() {
+        tracing::info!(target: "n42::payload", gas_us, infos_us, hashes_us, fees_us = micros(at),
+            "N42_COMMIT_PROFILE: late commit stages");
+    }
     Ok((LateReceipts { executed, types, cumulative }, committed, fees, hashes))
 }
 
