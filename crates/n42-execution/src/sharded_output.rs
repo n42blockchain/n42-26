@@ -472,16 +472,31 @@ impl ShardedBlock {
     /// fold into the residual and the touched accounts. Off the critical
     /// path; the result is the bundle `finish` would have returned.
     pub fn materialize(&self) -> Result<BundleState, FoldRefused> {
+        self.materialize_timed().map(|(block, _)| block)
+    }
+
+    /// [`Self::materialize`], with its stages' wall times in microseconds:
+    /// the batches cloned and added, the merge's finish, the residual
+    /// cloned and folded into, the touched accounts added.
+    pub fn materialize_timed(&self) -> Result<(BundleState, [u64; 4]), FoldRefused> {
+        let micros = |at: std::time::Instant| at.elapsed().as_micros() as u64;
+        let at = std::time::Instant::now();
         let capacity = self.shards.parts.iter().map(ShardPart::len).sum::<usize>() + 64;
         let mut merger = BatchMerger::with_capacity(capacity);
         for part in &self.shards.parts {
             merger.add(CheckedBundle::checked(part.bundle.clone()))?;
         }
+        let added = micros(at);
+        let at = std::time::Instant::now();
         let merged = merger.finish();
+        let finished = micros(at);
+        let at = std::time::Instant::now();
         let mut block = self.residual.clone();
         graft_fold::fold_into(&mut block, merged)?;
+        let folded = micros(at);
+        let at = std::time::Instant::now();
         crate::restored_slots::add_touched_list(&mut block, &self.touched);
-        Ok(block)
+        Ok((block, [added, finished, folded, micros(at)]))
     }
 }
 

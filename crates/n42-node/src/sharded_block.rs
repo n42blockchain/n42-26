@@ -137,10 +137,14 @@ pub fn file_and_materialize(
     let job = Arc::clone(&held);
     let spawned = std::thread::Builder::new().name("materialize".into()).spawn(move || {
         let started = Instant::now();
-        let outcome = job.block.materialize().map_err(|refused| refused.to_string()).and_then(|state| {
+        let mut stages = [0u64; 5];
+        let outcome = job.block.materialize_timed().map_err(|refused| refused.to_string()).and_then(|(state, timed)| {
+            stages[..4].copy_from_slice(&timed);
+            let checked = Instant::now();
             // Complete: every account the sharded readers answer, and no
             // other (the readers answered the QMDB root and the child).
             let listed = job.block.accounts().len();
+            stages[4] = checked.elapsed().as_micros() as u64;
             if state.state.len() != listed {
                 return Err(format!("the bundle holds {} accounts, the sharded readers {listed}", state.state.len()));
             }
@@ -151,7 +155,10 @@ pub fn file_and_materialize(
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         metrics::histogram!("n42_sharded_materialize_ms").record(ms);
         match &outcome {
-            Ok(()) => tracing::info!(target: "n42::payload", %hash, materialize_ms = ms, "N42_SHARDED_OUTPUT: block bundle made off the path"),
+            Ok(()) => {
+                let [added_us, finished_us, folded_us, touched_us, checked_us] = stages;
+                tracing::info!(target: "n42::payload", %hash, materialize_ms = ms, added_us, finished_us, folded_us, touched_us, checked_us, "N42_SHARDED_OUTPUT: block bundle made off the path")
+            }
             Err(error) => tracing::error!(target: "n42::payload", %hash, %error, "N42_SHARDED_OUTPUT: the block's bundle was not made"),
         }
         job.finish(outcome);
