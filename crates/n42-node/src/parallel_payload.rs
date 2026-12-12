@@ -591,6 +591,8 @@ where
             {
                 n42_execution::parallel_common::set_pre_partition(keys.len(), batch_env.block_env().beneficiary, groups);
             }
+            let call_started = std::time::Instant::now();
+            let pre_call_ms = call_started.duration_since(batch_started).as_millis() as u64;
             let run = if shard_output && !keeps_cache {
                 parallel_build::execute_batches_sharded(
                     &batch_config,
@@ -613,6 +615,7 @@ where
             if cancel.is_cancelled() {
                 return Ok(BuildOutcome::Cancelled);
             }
+            let call_ms = call_started.elapsed().as_millis() as u64;
             let run_ms = batch_started.elapsed().as_millis() as u64;
             let commit_started = std::time::Instant::now();
             // The run handed to the executor: the cache half, the receipts
@@ -789,6 +792,9 @@ where
                     info!(target: "n42::payload", accepted, skipped = replay.len(),
                         batches = phases.batches,
                         run_ms,
+                        pre_call_ms,
+                        call_ms,
+                        inner_ms = phases.inner_ms,
                         commit_ms,
                         keeps_cache,
                         total_ms = batch_started.elapsed().as_millis() as u64,

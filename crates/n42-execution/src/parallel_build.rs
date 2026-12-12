@@ -83,6 +83,9 @@ pub struct Phases {
     /// finished (inside `groups_ms`), then the reverts' set (inside
     /// `collect_ms`).
     pub merge_ms: u64,
+    /// From the run's entry to its return, wall time (the drops of its
+    /// locals at the return are not in it).
+    pub inner_ms: u64,
     /// How many sender groups there were.
     pub groups: usize,
     /// How many batches of groups ran.
@@ -704,6 +707,7 @@ where
     EvmTxOf<C>: alloy_consensus::Transaction,
 {
     use evm2::EvmFeatures;
+    let entered = std::time::Instant::now();
     let beneficiary = env.block_env().beneficiary;
     // Taken before anything can return, so it never reaches a later run.
     let pre_partition = crate::parallel_common::take_pre_partition(keys.len(), beneficiary);
@@ -937,6 +941,7 @@ where
             "N42_BATCH_PROFILE: batch time by segment (thread ms)"
         );
     }
+    phases.inner_ms = entered.elapsed().as_millis() as u64;
     Ok(ParallelRun { executed, skipped, merged, sharded, touched, phases })
 }
 
