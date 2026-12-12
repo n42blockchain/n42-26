@@ -173,6 +173,23 @@ impl BlockAccounts for n42_execution::sharded_output::ShardedBlock {
     }
 }
 
+/// The batches' part of a sharded block alone, as if the executor changed
+/// nothing: the view [`gov5_block_operations_from_early`] derives ahead of
+/// the block's finish.
+impl BlockAccounts for n42_execution::sharded_output::ShardedOutput {
+    fn account_list(&self) -> Vec<(&alloy_primitives::Address, &BundleAccount)> {
+        self.accounts_except(&|_| false).into_iter().flatten().collect()
+    }
+
+    fn account_of(&self, address: &alloy_primitives::Address) -> Option<&BundleAccount> {
+        self.account(address)
+    }
+
+    fn account_count(&self) -> usize {
+        self.len()
+    }
+}
+
 /// Accounts from which [`gov5_qmdb_operations`] derives in parallel.
 const PARALLEL_OPERATIONS_FROM: usize = 4096;
 
@@ -282,6 +299,17 @@ pub fn gov5_qmdb_operations_with_restored<S: BlockAccounts + ?Sized>(
     restored: &[RestoredSlot],
 ) -> Vec<QmdbOperation> {
     let mut operations = gov5_qmdb_operations(state);
+    push_restored_operations(&mut operations, state, restored);
+    operations
+}
+
+/// The rewrites of [`gov5_qmdb_operations_with_restored`], added to
+/// `operations`.
+fn push_restored_operations<S: BlockAccounts + ?Sized>(
+    operations: &mut Vec<QmdbOperation>,
+    state: &S,
+    restored: &[RestoredSlot],
+) {
     let mut seen = HashSet::with_capacity(restored.len());
     for (address, slot, original) in restored {
         let Some(account) = state.account_of(address) else {
@@ -307,7 +335,6 @@ pub fn gov5_qmdb_operations_with_restored<S: BlockAccounts + ?Sized>(
             value: Some(original.to_be_bytes::<32>().to_vec()),
         });
     }
-    operations
 }
 
 /// Whether a block at `timestamp` writes the system caller's leaf
@@ -379,6 +406,60 @@ where
         with_gov5_prague_system_caller(&mut operations);
     }
     operations
+}
+
+/// [`gov5_block_operations`] of a sharded `block`, sorted by key, from
+/// `early`: the operations of the block's shards alone
+/// ([`gov5_qmdb_operations`] of [`ShardedBlock::shards`], derived before the
+/// executor finished), sorted by key. The early operations of every account
+/// the executor decides are taken out and that account's own put in, then
+/// the restored slots' rewrites and the system caller's leaf are added as
+/// [`gov5_block_operations`] adds them. Under the Profile-1 write rules the
+/// operations are derived whole, as before.
+///
+/// [`ShardedBlock::shards`]: n42_execution::sharded_output::ShardedBlock::shards
+pub fn gov5_block_operations_from_early<C>(
+    block: &n42_execution::sharded_output::ShardedBlock,
+    early: Vec<QmdbOperation>,
+    restored: &[RestoredSlot],
+    chain_spec: &C,
+    timestamp: u64,
+) -> Vec<QmdbOperation>
+where
+    C: reth_chainspec::EthChainSpec + reth_chainspec::EthereumHardforks + ?Sized,
+{
+    let sort = |mut operations: Vec<QmdbOperation>| {
+        rayon::slice::ParallelSliceMut::par_sort_unstable_by_key(
+            operations.as_mut_slice(),
+            |operation| operation.key,
+        );
+        operations
+    };
+    if profile1_write_rules_at(chain_spec, timestamp) {
+        return sort(gov5_block_operations(block, restored, chain_spec, timestamp));
+    }
+    let mut operations = early;
+    let mut replaced = HashSet::new();
+    let mut patched = Vec::new();
+    for (address, account) in block.patched() {
+        if let Some(early) = block.shards().account(address) {
+            let mut taken = Vec::new();
+            push_account_operations(&mut taken, address, early);
+            replaced.extend(taken.into_iter().map(|operation| operation.key));
+        }
+        if let Some(account) = account {
+            push_account_operations(&mut patched, address, account);
+        }
+    }
+    if !replaced.is_empty() {
+        operations.retain(|operation| !replaced.contains(&operation.key));
+    }
+    operations.append(&mut patched);
+    push_restored_operations(&mut operations, block, restored);
+    if gov5_system_caller_leaf_at(chain_spec, timestamp) {
+        with_gov5_prague_system_caller(&mut operations);
+    }
+    sort(operations)
 }
 
 #[cfg(test)]

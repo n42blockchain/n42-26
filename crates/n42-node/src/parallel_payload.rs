@@ -110,7 +110,10 @@ fn kept_apart_body(detached: &mut Option<Detached>) -> Option<&mut LateBody> {
 struct Detached {
     receipts: DetachedReceipts,
     gas_used: u64,
-    shards: n42_execution::sharded_output::ShardedOutput,
+    shards: Arc<n42_execution::sharded_output::ShardedOutput>,
+    /// `N42_ROOT_OPS_EARLY`: the shards' QMDB operations, sorted, derived
+    /// from the end of the run on.
+    early_ops: Option<std::thread::JoinHandle<Vec<n42_twig_core::qmdb_compat::QmdbOperation>>>,
     touched: Vec<(Address, evm2::evm::AccountInfo)>,
     /// `N42_EARLY_FINISH`: the prefix's transaction hashes, in block order,
     /// and its transactions, moved into the body beside the root job.
@@ -192,6 +195,16 @@ mod slots_ahead {
             }
         }
     }
+}
+
+/// `N42_ROOT_OPS_EARLY=1` (off by default): a sharded prefix's QMDB
+/// operations are derived and sorted on their own thread from the end of the
+/// parallel run, beside the commit and the finish; the root job then only
+/// replaces the accounts the executor decided
+/// ([`crate::qmdb_state::gov5_block_operations_from_early`]).
+fn root_ops_early_enabled() -> bool {
+    static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EARLY.get_or_init(|| flag("N42_ROOT_OPS_EARLY"))
 }
 
 fn early_finish_enabled() -> bool {
@@ -697,6 +710,24 @@ where
                     touched,
                     phases,
                 } = run;
+                let sharded = sharded.map(Arc::new);
+                let mut early_ops = sharded
+                    .as_ref()
+                    .filter(|_| root_ops_early_enabled() && crate::payload::builder_qmdb_store().is_some())
+                    .and_then(|shards| {
+                        let shards = Arc::clone(shards);
+                        std::thread::Builder::new()
+                            .name("root-ops-early".into())
+                            .spawn(move || {
+                                let mut operations = crate::qmdb_state::gov5_qmdb_operations(&*shards);
+                                rayon::slice::ParallelSliceMut::par_sort_unstable_by_key(
+                                    operations.as_mut_slice(),
+                                    |operation| operation.key,
+                                );
+                                operations
+                            })
+                            .ok()
+                    });
                 // Each transfer's hash, type and fee, from its transaction.
                 let info = |index: usize, gas_used: u64| {
                     let tx = consensus[index].get().ok_or_else(|| {
@@ -733,6 +764,7 @@ where
                             receipts: DetachedReceipts::Late(Box::new(move || late.make())),
                             gas_used: committed.gas_used,
                             shards,
+                            early_ops: early_ops.take(),
                             touched: if touched_kept { touched } else { Vec::new() },
                             late_body: Some(LateBody { hashes, candidates: Vec::new(), order: Vec::new() }),
                         };
@@ -745,6 +777,7 @@ where
                         receipts: DetachedReceipts::Made(receipts),
                         gas_used: committed.gas_used,
                         shards,
+                        early_ops: early_ops.take(),
                         touched,
                         late_body: None,
                     };
@@ -805,6 +838,7 @@ where
                         receipts,
                         gas_used: committed.gas_used,
                         shards,
+                        early_ops: early_ops.take(),
                         touched,
                         late_body: None,
                     };
@@ -1185,8 +1219,10 @@ where
         let mut pending_receipts = None;
         let mut late_receipts = None;
         let mut late_body = None;
+        let mut early_ops = None;
         let (execution_state, sharded_block) = match detached.take() {
-            Some(Detached { receipts, gas_used, shards, touched, late_body: body }) => {
+            Some(Detached { receipts, gas_used, shards, early_ops: early, touched, late_body: body }) => {
+                early_ops = early;
                 late_body = body;
                 if !execution_result.receipts.is_empty() {
                     return Err(PayloadBuilderError::other(std::io::Error::other(
@@ -1243,18 +1279,28 @@ where
             Some(block) => block.as_ref(),
             None => bundle_state,
         };
+        let sharded_view = sharded_block.as_deref();
         let (qmdb_root, block, receipts_root) = std::thread::scope(|scope| {
             let qmdb_root = qmdb_root_job.map(|(store, key, parent_hash)| {
                 scope.spawn(move || {
                     let started = std::time::Instant::now();
                     let restored = n42_execution::restored_slots_for(key).unwrap_or_default();
-                    let operations =
-                        crate::exec_cache::gov5_sorted_operations(
+                    let early = early_ops.and_then(|job| job.join().ok());
+                    let operations = match (early, sharded_view) {
+                        (Some(early), Some(block)) => crate::qmdb_state::gov5_block_operations_from_early(
+                            block,
+                            early,
+                            &restored,
+                            root_chain_spec,
+                            timestamp,
+                        ),
+                        _ => crate::exec_cache::gov5_sorted_operations(
                             operations_from,
                             &restored,
                             root_chain_spec,
                             timestamp,
-                        );
+                        ),
+                    };
                     let operations_ms = started.elapsed().as_secs_f64() * 1000.0;
                     // A parent built just before this block may still be
                     // committing its own candidate, the one the store holds.

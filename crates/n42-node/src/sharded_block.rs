@@ -381,6 +381,57 @@ mod tests {
         );
     }
 
+    /// The operations made from the shards' operations derived ahead, with
+    /// the executor's accounts replaced at the finish, equal those the
+    /// builder derives from the whole sharded block, key and value, with and
+    /// without the system caller's leaf and a restored slot; and so does
+    /// the root they give.
+    #[test]
+    fn operations_derived_ahead_equal_the_whole_blocks() {
+        let (block, _, picked) = block();
+        assert!(block.patched().count() >= 5, "the executor decides several accounts");
+        let ahead = || {
+            let mut operations = crate::qmdb_state::gov5_qmdb_operations(block.shards());
+            operations.sort_by_key(|op| op.key);
+            operations
+        };
+        let same = |a: &[n42_twig_core::qmdb_compat::QmdbOperation],
+                    b: &[n42_twig_core::qmdb_compat::QmdbOperation]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.key == y.key && x.value == y.value)
+        };
+        let chain_spec = reth_chainspec::MAINNET.clone();
+        for (timestamp, restored) in [
+            (1_800_000_000, vec![(picked[3], U256::from(9u64), U256::from(4u64))]),
+            (1_800_000_000, vec![]),
+            (1_600_000_000, vec![(picked[3], U256::from(9u64), U256::from(4u64))]),
+        ] {
+            let whole =
+                crate::exec_cache::gov5_sorted_operations(&block, &restored, &*chain_spec, timestamp);
+            let early = crate::qmdb_state::gov5_block_operations_from_early(
+                &block,
+                ahead(),
+                &restored,
+                &*chain_spec,
+                timestamp,
+            );
+            assert!(whole.len() > 5_000, "{} operations", whole.len());
+            assert!(same(&whole, &early), "timestamp {timestamp}, {} restored", restored.len());
+            let root = |operations: Vec<n42_twig_core::qmdb_compat::QmdbOperation>| {
+                let mut base = n42_twig_core::qmdb_compat::QmdbCompatTree::new();
+                base.set([1; 32], vec![1]);
+                let parent = B256::repeat_byte(0x10);
+                let store = crate::qmdb_state_root::Gov5QmdbStateRootStore::new(
+                    parent,
+                    B256::from(base.root()),
+                    base.snapshot(),
+                )
+                .expect("store");
+                store.prepare_candidate(parent, operations).expect("root")
+            };
+            assert_eq!(root(whole), root(early));
+        }
+    }
+
     /// A child's reads of the parent (accounts, storage, code) through the
     /// sharded state equal its reads through the parent's whole output.
     #[test]

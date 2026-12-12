@@ -176,6 +176,43 @@ impl ShardedOutput {
         }
     }
 
+    /// The block's account for `address` if the executor changes nothing
+    /// of it: what [`ShardedBlock::account`] answers for an address the
+    /// executor did not change.
+    pub fn account(&self, address: &Address) -> Option<&BundleAccount> {
+        self.folded(address).flatten()
+    }
+
+    /// Every account the batches leave in the block, but those `skip`
+    /// names, in no order, gathered one task per shard on the current rayon
+    /// pool: the shards' part of [`ShardedBlock::accounts`].
+    pub fn accounts_except(
+        &self,
+        skip: &(dyn Fn(&Address) -> bool + Sync),
+    ) -> Vec<Vec<(&Address, &BundleAccount)>> {
+        use rayon::prelude::*;
+        let parts = &self.parts;
+        self.shards
+            .par_iter()
+            .map(|shard| {
+                let mut out = Vec::with_capacity(shard.index.len());
+                for (address, &batch) in &shard.index {
+                    if skip(address) {
+                        continue;
+                    }
+                    let account = match batch {
+                        CONFLICT => shard.conflicts.get(address).and_then(|c| c.folded.as_ref()),
+                        batch => parts[batch as usize].bundle.state.get(address),
+                    };
+                    if let Some(account) = account {
+                        out.push((address, account));
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
     /// The account the fold leaves for `address` when the executor did not
     /// change it: `Some(None)` when the fold leaves it out, `None` when the
     /// batches did not change it.
@@ -290,7 +327,7 @@ fn add_change(
 /// what the block's bundle would hold, without the bundle.
 #[derive(Debug)]
 pub struct ShardedBlock {
-    shards: ShardedOutput,
+    shards: std::sync::Arc<ShardedOutput>,
     /// The block's account for every address the executor changed or a
     /// transfer touched (`None`: left out of the block's bundle). Wins over
     /// the shards.
@@ -308,10 +345,11 @@ impl ShardedBlock {
     /// refuses: an account the executor changed that it did not read at its
     /// post-batch value ([`FoldRefused::Stale`]).
     pub fn new(
-        shards: ShardedOutput,
+        shards: impl Into<std::sync::Arc<ShardedOutput>>,
         residual: BundleState,
         touched: Vec<(Address, AccountInfo)>,
     ) -> Result<Self, FoldRefused> {
+        let shards = shards.into();
         for (address, serial) in &residual.state {
             if let Some(m) = shards.merged(address)
                 && serial.original_info != m.info
@@ -385,6 +423,17 @@ impl ShardedBlock {
         self.residual.contracts.get(hash).cloned()
     }
 
+    /// The batches' part of the block, as the batches left it.
+    pub fn shards(&self) -> &ShardedOutput {
+        &self.shards
+    }
+
+    /// The accounts the executor's changes or the touched transfers decide,
+    /// winning over the shards (`None`: left out of the block's bundle).
+    pub fn patched(&self) -> impl Iterator<Item = (&Address, Option<&BundleAccount>)> {
+        self.patch.iter().map(|(address, account)| (address, account.as_ref()))
+    }
+
     /// Accounts in the block's bundle, about.
     pub fn len(&self) -> usize {
         self.shards.len() + self.patch.len()
@@ -403,29 +452,7 @@ impl ShardedBlock {
     /// Every account in the block's bundle, in no order, gathered one task
     /// per shard on the current rayon pool.
     pub fn accounts(&self) -> Vec<(&Address, &BundleAccount)> {
-        use rayon::prelude::*;
-        let parts = &self.shards.parts;
-        let mut lists: Vec<Vec<(&Address, &BundleAccount)>> = self
-            .shards
-            .shards
-            .par_iter()
-            .map(|shard| {
-                let mut out = Vec::with_capacity(shard.index.len());
-                for (address, &batch) in &shard.index {
-                    if self.patch.contains_key(address) {
-                        continue;
-                    }
-                    let account = match batch {
-                        CONFLICT => shard.conflicts.get(address).and_then(|c| c.folded.as_ref()),
-                        batch => parts[batch as usize].bundle.state.get(address),
-                    };
-                    if let Some(account) = account {
-                        out.push((address, account));
-                    }
-                }
-                out
-            })
-            .collect();
+        let mut lists = self.shards.accounts_except(&|address| self.patch.contains_key(address));
         lists.push(
             self.patch
                 .iter()
