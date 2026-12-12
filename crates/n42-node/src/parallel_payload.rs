@@ -128,6 +128,72 @@ struct LateBody {
 /// sharded prefix records only its hashes before the executor finishes, so
 /// the QMDB root job starts right after the run; the receipts are made and
 /// the transactions moved into the body while it runs.
+/// The run's per-candidate slots for the transaction as the block carries
+/// it. A full block's are ~190k slots of a few hundred bytes, fresh pages
+/// written on the build thread (~15 ms). With `N42_SLOTS_AHEAD=1` (off by
+/// default) the next block's are made, pages written, on a background
+/// thread once a block takes its own; a block of another size makes fresh
+/// ones.
+mod slots_ahead {
+    use alloy_consensus::transaction::Recovered;
+    use n42_tx_types::N42TxEnvelope;
+    use std::sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    type Slots = Vec<OnceLock<Recovered<N42TxEnvelope>>>;
+
+    static READY: Mutex<Option<Slots>> = Mutex::new(None);
+    static MAKING: AtomicBool = AtomicBool::new(false);
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("N42_SLOTS_AHEAD").is_ok_and(|v| v == "1"))
+    }
+
+    fn make(len: usize) -> Slots {
+        (0..len).map(|_| OnceLock::new()).collect()
+    }
+
+    /// `len` empty slots: the ones made ahead when they fit.
+    pub(super) fn take(len: usize) -> Slots {
+        if !enabled() {
+            return make(len);
+        }
+        let ready = READY.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let slots = match ready {
+            Some(slots) if slots.len() == len => slots,
+            _ => make(len),
+        };
+        if !MAKING.swap(true, Ordering::AcqRel) {
+            let spawned = std::thread::Builder::new()
+                .name("slots-ahead".into())
+                .spawn(move || {
+                    let next = make(len);
+                    *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                    MAKING.store(false, Ordering::Release);
+                });
+            if spawned.is_err() {
+                MAKING.store(false, Ordering::Release);
+            }
+        }
+        slots
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn slots_made_ahead_are_empty_and_of_the_asked_length() {
+            for len in [3, 3, 5, 3] {
+                let slots = super::take(len);
+                assert_eq!(slots.len(), len);
+                assert!(slots.iter().all(|slot| slot.get().is_none()));
+            }
+        }
+    }
+}
+
 fn early_finish_enabled() -> bool {
     static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EARLY.get_or_init(|| flag("N42_EARLY_FINISH"))
@@ -528,8 +594,9 @@ where
             let batch_started = std::time::Instant::now();
             // Each candidate as the block carries it, kept from its
             // conversion on the batch's thread.
-            let consensus: Vec<std::sync::OnceLock<Recovered<N42TxEnvelope>>> =
-                (0..candidates.len()).map(|_| std::sync::OnceLock::new()).collect();
+            let slots_started = std::time::Instant::now();
+            let consensus = slots_ahead::take(candidates.len());
+            let slots_ms = slots_started.elapsed().as_millis() as u64;
             let convert = |i: usize| {
                 let tx = consensus[i].get_or_init(|| candidates[i].to_consensus());
                 Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(tx.inner()), tx.signer())
@@ -793,6 +860,7 @@ where
                         batches = phases.batches,
                         run_ms,
                         pre_call_ms,
+                        slots_ms,
                         call_ms,
                         inner_ms = phases.inner_ms,
                         commit_ms,
