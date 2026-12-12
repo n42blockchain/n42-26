@@ -123,3 +123,49 @@ At 89463959: build 101 ms, interval 128 ms ≈ the ingest rate. The load is now 
 - flat account table;
 - commit and collect;
 - the post-build tail (built → asked p90 22 ms).
+
+## 9. M6 step 1: the post-build tail (49bfec79, d597ad8c, 77127ef6)
+
+### Design
+
+The next own block asks for its proposal permit after the parent's ExecutionReady. That follows the own-block insert, which waits for the materialize thread: ~96 ms single-threaded, equal to the cycle.
+
+Stage timing (49bfec79, `materialize_timed`) put 71 ms in cloning the 64 batch bundles and merging them one after another.
+
+Two changes, both off by default:
+- `N42_MATERIALIZE_PARALLEL` (d597ad8c): `ShardedOutput::merged_batches` takes the merge from the shards' index.
+  - Each account's merged entry is copied with one task per shard.
+  - The shared accounts take their debits from the conflicts.
+  - The revert sets stay in batch order.
+  - `MergedBatches::assemble` sorts them as `BatchMerger::finish` does.
+  - Alternative considered: fold the shards straight into the residual bundle. That needs the fold's ordering rules twice, so it was dropped.
+- `N42_CONVERT_AHEAD` (77127ef6): the prefix-ahead job also converts its candidates to the block's transactions, in the run's slots (`Collected.converted`). The build starts from those slots, and any candidate added later is converted in the run as before.
+
+### Tests
+
+- `the_merge_from_the_shards_equals_the_batches_merged_in_order`: the merge and the folded bundle (state, reverts, sizes) equal the batches merged in order, with ≥200 conflicts.
+- clippy and lib tests pass (583/178/395/38).
+
+### Measurements (3 + 3 legs, interleaved)
+
+| | build | materialize | child start p50 |
+|---|---|---|---|
+| without | 90 ms | 100 ms | 104.5 ms |
+| CA | 78 ms | 65 ms | 94.3 ms |
+
+The materialize is off the cycle: in CA the child build starts 13 ms after the parent's finish.
+
+### Problems
+
+- **Box drift.** From ~03:30Z the unchanged flood ran 79.01 s instead of 72.01 s (1.77M/s against 1.94M/s). All legs became supply-bound at a 106 ms mean interval, so no TPS A/B is valid.
+  - Suspected cause: memory fragmentation after 4.5 days of uptime (compact_stall 2.4M, kcompactd active).
+  - run-leg.sh now records the vmstat and buddyinfo counters.
+  - RULES.md now asks for a calibration number per slot.
+- **Stale run directories.** The MP legs refused to start because run directories of the same name existed. Leg labels must be new in each slot.
+- **Slot discipline.** Builds moved out of slots: `e1-build.sh` builds, and `e1-slot2.sh SKIP_BUILD=1` only measures.
+
+### Next
+
+- Commit-stage split under `N42_BATCH_PROFILE` (commit 8–10 ms, collect 7 ms).
+- Then the flat account table.
+- TPS checkpoint once the box is back at its calibration.
