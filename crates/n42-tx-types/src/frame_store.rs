@@ -82,7 +82,21 @@ impl FrameStore {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(4_096);
-            Self::new(capacity)
+            let store = Self::new(capacity);
+            // `N42_FRAME_STORE_RESERVE_TXS` (default 0: grown as filled): room
+            // made up front in the transaction index. Growing it doubles the
+            // table under the write lock, which stops the ingest for as long
+            // (about a second at 30M transactions).
+            let reserve = std::env::var("N42_FRAME_STORE_RESERVE_TXS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            if reserve > 0 {
+                let mut inner = store.lock();
+                inner.by_transaction.reserve(reserve);
+                inner.frames.reserve(capacity);
+            }
+            store
         })
     }
 
