@@ -496,6 +496,23 @@ where
                     deferred = stats_clone.deferred.load(Ordering::Relaxed),
                     "ingest stats"
                 );
+                if frame_timing::enabled() {
+                    let [frames, read, spawn_wait, auth, store, wrap, push, admit] =
+                        frame_timing::take();
+                    let per = |us: u64| us / frames.max(1);
+                    info!(
+                        target: "n42::ingest",
+                        frames,
+                        read_us = per(read),
+                        spawn_wait_us = per(spawn_wait),
+                        auth_us = per(auth),
+                        store_us = per(store),
+                        wrap_us = per(wrap),
+                        push_us = per(push),
+                        admit_us = per(admit),
+                        "N42_INGEST_TIMING per frame"
+                    );
+                }
             }
         }
     });
@@ -769,9 +786,14 @@ where
         }
         if let IngestFrameHeader::Native(num_txs) = frame_header {
             stats.received.fetch_add(num_txs as u64, Ordering::Relaxed);
+            let read_start = Instant::now();
             let Some(frame) = read_native_frame(&mut stream, num_txs).await? else {
                 return Ok(());
             };
+            if frame_timing::enabled() {
+                frame_timing::add(&frame_timing::READ_US, read_start);
+                frame_timing::FRAMES.fetch_add(1, Ordering::Relaxed);
+            }
             let pending_before = pool.pending_count();
             let dynamic_high_water = effective_high_water(base_high_water, credit_probe_enabled);
             // A frame's root covers all of it, so it is admitted whole or deferred whole.
@@ -1062,6 +1084,45 @@ impl NativeIngest {
     }
 }
 
+/// Bench-only stage timing of native frame admission (`N42_INGEST_TIMING=1`),
+/// summed in microseconds and logged with the ingest stats.
+mod frame_timing {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) static FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static READ_US: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SPAWN_WAIT_US: AtomicU64 = AtomicU64::new(0);
+    pub(super) static AUTH_US: AtomicU64 = AtomicU64::new(0);
+    pub(super) static STORE_US: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WRAP_US: AtomicU64 = AtomicU64::new(0);
+    pub(super) static PUSH_US: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ADMIT_US: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("N42_INGEST_TIMING").as_deref() == Ok("1"))
+    }
+
+    pub(super) fn add(counter: &AtomicU64, since: tokio::time::Instant) {
+        counter.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    /// Takes and resets every sum: (frames, read, spawn wait, auth, store, wrap, push, admit).
+    pub(super) fn take() -> [u64; 8] {
+        [
+            &FRAMES,
+            &READ_US,
+            &SPAWN_WAIT_US,
+            &AUTH_US,
+            &STORE_US,
+            &WRAP_US,
+            &PUSH_US,
+            &ADMIT_US,
+        ]
+        .map(|counter| counter.swap(0, Relaxed))
+    }
+}
+
 /// A native frame as read off the wire, before authentication.
 struct NativeFrameWire {
     transactions: Vec<Bytes>,
@@ -1157,7 +1218,12 @@ where
     }
     let auth_start = Instant::now();
     let auth_native = native.clone();
+    let timing = frame_timing::enabled();
     let admitted = tokio::task::spawn_blocking(move || {
+        if timing {
+            frame_timing::add(&frame_timing::SPAWN_WAIT_US, auth_start);
+        }
+        let verify_start = Instant::now();
         let mut stored = false;
         let admitted = AdmittedFrame::authenticate(
             auth_native.chain_id,
@@ -1171,6 +1237,10 @@ where
         )?;
         // Keep the authenticated frame's exact bytes so a block built from it
         // can be sent, and put back together, by reference.
+        if timing {
+            frame_timing::add(&frame_timing::AUTH_US, verify_start);
+        }
+        let store_start = Instant::now();
         if n42_tx_types::frame_ref_blocks_enabled() {
             let (hashes, senders) = admitted
                 .transactions()
@@ -1183,6 +1253,9 @@ where
                 hashes,
                 senders,
             );
+        }
+        if timing {
+            frame_timing::add(&frame_timing::STORE_US, store_start);
         }
         Ok((admitted, stored))
     })
@@ -1232,6 +1305,7 @@ where
 
     // The sender is now authenticated: record it so this node's own payload
     // building and import do not verify the signature again.
+    let wrap_start = Instant::now();
     let cache = AltSigSenderCache::global();
     let mut pooled = Vec::with_capacity(num_txs);
     for admitted in frame.transactions() {
@@ -1247,6 +1321,10 @@ where
         }
     }
     let batch_size = pooled.len();
+    if timing {
+        frame_timing::add(&frame_timing::WRAP_US, wrap_start);
+    }
+    let push_start = Instant::now();
     let accepted = if crate::frame_queue::frame_queue_enabled() {
         // The frame waits for the builder outside the pool. One the store
         // already held was queued when it first arrived, unless it arrived
@@ -1288,6 +1366,10 @@ where
             .filter(|r| r.is_ok())
             .count()
     };
+    if timing {
+        frame_timing::add(&frame_timing::PUSH_US, push_start);
+        frame_timing::add(&frame_timing::ADMIT_US, auth_start);
+    }
     stats.accepted.fetch_add(accepted as u64, Ordering::Relaxed);
     if accepted < batch_size {
         stats
