@@ -9,7 +9,7 @@
 //! their positions in it; a follower that holds those frames puts the same
 //! bytes back. A follower that misses a frame takes the block's full copy.
 
-use alloy_primitives::{Address, B256, Bytes, map::B256HashMap};
+use alloy_primitives::{Address, B256, Bytes, map::{B256HashMap, B256HashSet}};
 use std::{
     collections::VecDeque,
     sync::{Arc, RwLock, OnceLock, PoisonError},
@@ -138,7 +138,11 @@ impl FrameStore {
             let Some(oldest) = inner.order.pop_front() else {
                 break;
             };
-            inner.unbuilt.retain(|root| *root != oldest);
+            // `unbuilt` keeps arrival order and `oldest` arrived first, so
+            // it can only stand at the front (no scan per insert).
+            if inner.unbuilt.front() == Some(&oldest) {
+                inner.unbuilt.pop_front();
+            }
             if let Some(frame) = inner.frames.remove(&oldest) {
                 for hash in &frame.hashes {
                     if inner.by_transaction.get(hash).is_some_and(|(r, _)| *r == oldest) {
@@ -252,8 +256,20 @@ impl FrameStore {
         if roots.is_empty() {
             return;
         }
+        // One set lookup per frame: a scan of `roots` per frame took tens of
+        // milliseconds under the write lock with a backlog of thousands of
+        // frames, and stopped the ingest for that long.
+        let retired: B256HashSet = roots.iter().copied().collect();
         let mut inner = self.lock();
-        inner.unbuilt.retain(|root| !roots.contains(root));
+        // Used-up frames are mostly the oldest the walk has: off the front.
+        let mut left = retired.len();
+        while left > 0 && inner.unbuilt.front().is_some_and(|root| retired.contains(root)) {
+            inner.unbuilt.pop_front();
+            left -= 1;
+        }
+        if left > 0 {
+            inner.unbuilt.retain(|root| !retired.contains(root));
+        }
     }
 
     /// Number of frames held.
@@ -363,5 +379,25 @@ mod tests {
         store.retire(&[root_b]);
         assert_eq!(walk(&store), vec![root_c]);
         assert!(store.get(&root_b).is_some());
+    }
+
+    #[test]
+    fn retired_frames_leave_the_walk_wherever_they_stand() {
+        let store = FrameStore::new(16);
+        let roots: Vec<B256> = (1..=6u8).map(B256::repeat_byte).collect();
+        for root in &roots {
+            let hash = B256::repeat_byte(root[0] | 0x80);
+            assert!(store.insert(*root, vec![Bytes::copy_from_slice(&hash[..])], vec![hash]));
+        }
+        let walk = |store: &FrameStore| -> Vec<B256> {
+            store.unbuilt(16).iter().map(|frame| frame.root).collect()
+        };
+        // From the front, from the middle, twice, and one not held.
+        store.retire(&[roots[1], roots[0], roots[4], roots[0], B256::ZERO]);
+        assert_eq!(walk(&store), vec![roots[2], roots[3], roots[5]]);
+        store.retire(&[roots[5]]);
+        assert_eq!(walk(&store), vec![roots[2], roots[3]]);
+        store.retire(&[]);
+        assert_eq!(walk(&store), vec![roots[2], roots[3]]);
     }
 }
