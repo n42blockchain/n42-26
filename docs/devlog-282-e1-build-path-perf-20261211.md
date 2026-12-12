@@ -67,3 +67,19 @@ At 89463959: build 101 ms, interval 128 ms ≈ the ingest rate. The load is now 
   - the head-only feedback decode;
   - the yield after OwnBlockSealed;
   - `revert_from`, if main uses the frame queue with build-ahead.
+
+## 6. Ceiling run: ingest timing and push located (3712e26a, 137f23cc)
+
+- **Design:** `N42_INGEST_TIMING` times each native frame by stage.
+  - It showed the frame-queue push taking 8–9 ms per frame: a store lookup of the frame's hashes held inside the queue lock.
+  - `FrameStore::insert_located` returns the places the insert files the transactions under.
+  - `FrameQueue::push_located` uses them and holds the queue lock only for the queue (`N42_PUSH_LOCATED`, off by default). A transaction keeps the place of its first frame, so the result equals the lookup.
+  - A test compares both pushes, including a transaction mined before its frame arrives and one shared by two frames.
+- **Problem:** smaller frames (500) and more connections lowered ingest. The cost was per frame inside the node, not in the generator.
+- **Result:** 30 s 1,549/1,600/1,568k, 60 s 1,556/1,597/1,571k, against control 1.42M.
+  - The node is now the bound: the pool is at its high-water mark and frames are deferred.
+- **Next:** the ≥3M plan is in `/data/n42-build/perf/n42-26/E1-3M-NOTE-20261211.md`:
+  - ingest store index sharding;
+  - flat account table;
+  - per-shard root;
+  - serial edges and post-build.
