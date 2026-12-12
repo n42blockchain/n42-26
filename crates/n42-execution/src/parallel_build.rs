@@ -536,6 +536,13 @@ where
     }
 }
 
+/// Whether the late commit makes its hashes, types and fees' sum side by
+/// side (`N42_COMMIT_PARALLEL_INFOS=1`, off by default).
+pub fn commit_parallel_infos() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_COMMIT_PARALLEL_INFOS").is_ok_and(|v| v == "1"))
+}
+
 /// [`commit_detached_with`] without the receipts: the run's hashes are
 /// recorded in the executor (so it can finish at once) and returned, with
 /// the committed gas, the fees' sum and the work to make the receipts later.
@@ -543,6 +550,22 @@ pub fn commit_detached_late<E, C, F>(
     executor: &mut TrackingExecutor<E>,
     executed: Vec<Executed<C>>,
     info: F,
+) -> Result<(LateReceipts<C>, Committed, alloy_primitives::U256, Vec<B256>), Refused>
+where
+    E: BlockExecutor,
+    C: ConfigureEvm,
+    evm2::TxResult<TypesOf<C>>: Send + Sync,
+    F: Fn(usize, u64) -> Result<(B256, N42TxType, alloy_primitives::U256), Refused> + Sync,
+{
+    commit_detached_late_as(executor, executed, info, commit_parallel_infos())
+}
+
+/// [`commit_detached_late`], its infos gathered side by side or not.
+pub fn commit_detached_late_as<E, C, F>(
+    executor: &mut TrackingExecutor<E>,
+    executed: Vec<Executed<C>>,
+    info: F,
+    parallel_infos: bool,
 ) -> Result<(LateReceipts<C>, Committed, alloy_primitives::U256, Vec<B256>), Refused>
 where
     E: BlockExecutor,
@@ -563,6 +586,38 @@ where
         cumulative.push(committed.gas_used);
     }
     let gas_us = micros(at);
+    if parallel_infos {
+        // Hashes, types and the fees' sum each made side by side; the
+        // executor keeps the hash list it is given.
+        let at = std::time::Instant::now();
+        let (hashes, (types, fees)) = build_pool().install(|| {
+            executed
+                .par_iter()
+                .with_min_len(2048)
+                .map(|executed| info(executed.index, executed.result.tx_gas_used()))
+                .collect::<Result<Vec<_>, Refused>>()
+                .map(|infos| {
+                    let hashes: Vec<B256> = infos.par_iter().with_min_len(4096).map(|(hash, _, _)| *hash).collect();
+                    let types: Vec<N42TxType> =
+                        infos.par_iter().with_min_len(4096).map(|(_, tx_type, _)| *tx_type).collect();
+                    let fees = infos
+                        .par_iter()
+                        .with_min_len(4096)
+                        .map(|(_, _, fee)| *fee)
+                        .reduce(|| alloy_primitives::U256::ZERO, |a, b| a + b);
+                    (hashes, (types, fees))
+                })
+        })?;
+        let infos_us = micros(at);
+        let at = std::time::Instant::now();
+        let kept = build_pool().install(|| hashes.par_iter().with_min_len(4096).copied().collect::<Vec<B256>>());
+        executor.commit_detached_hash_list(kept).map_err(|err| Refused::Commit(err.to_string()))?;
+        if crate::batch_profile::enabled() {
+            tracing::info!(target: "n42::payload", gas_us, infos_us, hashes_us = micros(at), fees_us = 0u64,
+                "N42_COMMIT_PROFILE: late commit stages");
+        }
+        return Ok((LateReceipts { executed, types, cumulative }, committed, fees, hashes));
+    }
     let at = std::time::Instant::now();
     let infos: Vec<(B256, N42TxType, alloy_primitives::U256)> = build_pool().install(|| {
         executed
@@ -1794,20 +1849,26 @@ mod tests {
                 assert_eq!(one_pass_committed.gas_used, committed.gas_used);
                 assert_eq!(fees, alloy_primitives::U256::from((0..txs.len()).sum::<usize>()));
             }
-            // And through the late commit: the hashes first, the receipts
-            // made afterwards, the same.
-            {
+            // And through the late commit, its infos gathered one after
+            // another and side by side: the hashes first, the receipts made
+            // afterwards, the same.
+            for parallel_infos in [false, true] {
                 let rerun = execute_batches_sharded(&c, &env, &keys(&txs), &convert, &|| Some(db.clone()), direct_path.as_ref())
                     .expect("the batches run again");
                 let mut again = c.block_executor_factory().create_executor(c.evm_with_env(parent(), env.clone()), c.context_for_block(block.sealed_block()).expect("ctx"));
                 again.apply_pre_execution_changes().expect("pre");
-                let (late, late_committed, fees, hashes) = commit_detached_late(&mut again, rerun.executed, |index, _| {
-                    let tx = &transactions[index];
-                    Ok((*tx.tx_hash(), alloy_consensus::TransactionEnvelope::tx_type(tx), alloy_primitives::U256::from(index)))
-                })
+                let (late, late_committed, fees, hashes) = commit_detached_late_as(
+                    &mut again,
+                    rerun.executed,
+                    |index, _| {
+                        let tx = &transactions[index];
+                        Ok((*tx.tx_hash(), alloy_consensus::TransactionEnvelope::tx_type(tx), alloy_primitives::U256::from(index)))
+                    },
+                    parallel_infos,
+                )
                 .expect("the late commit");
                 assert_eq!(hashes, transactions.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>());
-                assert_eq!(late.make(), receipts, "late receipts (direct {direct})");
+                assert_eq!(late.make(), receipts, "late receipts (direct {direct}, parallel infos {parallel_infos})");
                 assert_eq!(late_committed.gas_used, committed.gas_used);
                 assert_eq!(fees, alloy_primitives::U256::from((0..txs.len()).sum::<usize>()));
             }

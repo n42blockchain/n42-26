@@ -563,6 +563,17 @@ impl<E: BlockExecutor> TrackingExecutor<E> {
         Ok(())
     }
 
+    /// [`Self::commit_detached_hashes`] taking the list as it is: the
+    /// executor has none before detached transfers, so it keeps this one.
+    pub(crate) fn commit_detached_hash_list(&mut self, hashes: Vec<B256>) -> Result<(), BlockExecutionError> {
+        if self.tx_hashes.is_empty() {
+            self.commit_detached_hashes(std::iter::empty())?;
+            self.tx_hashes = hashes;
+            return Ok(());
+        }
+        self.commit_detached_hashes(hashes)
+    }
+
     fn refuse_after_detached(&self) -> Result<(), BlockExecutionError> {
         if self.detached {
             return Err(BlockExecutionError::other(std::io::Error::other(
