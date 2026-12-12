@@ -59,6 +59,11 @@ pub trait ExecutionLayer: Send + Sync + 'static {
     /// Engine-API `newPayload` — insert/validate a block in the EL.
     async fn new_payload(&self, payload: ExecutionData) -> Result<PayloadStatus, ElError>;
 
+    /// Makes a block this node built, about to be proposed, available to its
+    /// child's build before the block's validation runs. Nothing by default;
+    /// `payload` is left as it was.
+    fn publish_own_block(&self, _payload: &mut ExecutionData) {}
+
     /// Classified Engine-API `newPayload` call.
     ///
     /// The raw method remains the implementation seam for adapters and test

@@ -42,11 +42,12 @@ pub(super) fn remember_built(block: &Arc<RecoveredBlock<Block>>) {
 }
 
 /// `N42_PUBLISH_AT_FINISH=1` (off by default): publishes the sharded own
-/// block `payload` names for its child before the import gate and the
-/// insert's payload copy, as [`prepare_sharded`] would publish it. Only
-/// the header is rebuilt here; an insert that then refuses the block
-/// withdraws it.
-pub(super) fn publish_early(payload: &ExecutionData) {
+/// block `payload` names for its child as soon as the leader has it
+/// normalized, before its validation, as [`prepare_sharded`] would publish
+/// it. Only the header is rebuilt, from the payload without its
+/// transactions (taken out and put back, so they are not copied); an
+/// insert that then refuses the block withdraws it.
+pub(super) fn publish_early(payload: &mut ExecutionData) {
     if !enabled() || !crate::build_on_output::publish_at_finish() {
         return;
     }
@@ -67,7 +68,8 @@ pub(super) fn publish_early(payload: &ExecutionData) {
     };
     let transactions_root = reth_evm::payload_cache::payload_transactions_root(&hash)
         .unwrap_or(built.header().transactions_root);
-    let Ok(block) = crate::engine_validator::gov5_block_from_built_body(
+    let transactions = std::mem::take(&mut payload.payload.as_v1_mut().transactions);
+    let rebuilt = crate::engine_validator::gov5_block_from_built_body(
         payload,
         n42_tx_types::BlockBody {
             transactions: Vec::new(),
@@ -75,7 +77,9 @@ pub(super) fn publish_early(payload: &ExecutionData) {
             withdrawals: built.body().withdrawals.clone(),
         },
         transactions_root,
-    ) else {
+    );
+    payload.payload.as_v1_mut().transactions = transactions;
+    let Ok(block) = rebuilt else {
         return;
     };
     let header = block.into_sealed_header();

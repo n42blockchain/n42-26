@@ -2638,6 +2638,12 @@ pub(super) async fn handle_built_payload(
     // while the payload is serialized and the Gov5 copy encoded. The insert
     // into the local tree is not canonical (no forkchoice update), and
     // nothing about the block is reported or sent before the publish permit.
+    // A sharded own block is published for its child's build here, before
+    // the validation and its copy (`N42_PUBLISH_AT_FINISH`, off by default;
+    // a no-op otherwise).
+    if h2_v4_participant && e1_header_vote_enabled() {
+        el.publish_own_block(&mut execution_data);
+    }
     let spawn_validation = |execution_data: &mut alloy_rpc_types_engine::ExecutionData| {
         let el = el.clone();
         let copy_started = Instant::now();
