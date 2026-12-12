@@ -100,3 +100,26 @@ At 89463959: build 101 ms, interval 128 ms ≈ the ingest rate. The load is now 
 1. Time the ~19 ms of the run not yet attributed to a phase.
 2. Per-shard root.
 3. The flat account table moves to M6, because it shortens only the 19 ms batch phase.
+
+## 8. M5: slots ahead and root operations early (100ba4f8, 9de8abfd)
+
+**Design:**
+- `N42_SLOTS_AHEAD`: the run's ~190k per-candidate slots are made on a background thread for the next block. They were 15 ms of fresh-page writes on the build thread, the "unattributed" part of the run.
+- `N42_ROOT_OPS_EARLY`: the shards' QMDB operations are derived and sorted from the end of the run.
+  - At the finish, `gov5_block_operations_from_early` replaces the accounts the executor decided, then adds the restored rewrites and the system caller's leaf.
+  - `ShardedBlock` holds its `ShardedOutput` in an `Arc`, so the early job can read it.
+- Rejected: applying the shards' operations to the tree early. The tree assigns slots in operation order, so the root would change.
+
+**Tests:**
+- a differential test of operations and root against the whole block (system caller's leaf on and off, restored slot);
+- sharded and builder integration tests with the switches on.
+
+**Result:**
+- 30 s: 1,981 / 1,924 / 1,975k; 60 s: 1,968 / 1,940 / 1,965k (control 1.65–1.69M before slots ahead).
+- Stop line 1.8M cleared; target 2.1M not reached.
+- The cycle is 97 ms: build 77 + post-build ~20.
+
+**Next (M6, approved in principle):**
+- flat account table;
+- commit and collect;
+- the post-build tail (built → asked p90 22 ms).
