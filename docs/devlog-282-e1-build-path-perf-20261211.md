@@ -83,3 +83,20 @@ At 89463959: build 101 ms, interval 128 ms ≈ the ingest rate. The load is now 
   - flat account table;
   - per-shard root;
   - serial edges and post-build.
+
+## 7. M4: ingest ≥3.5M/s (da674bc1, acad7800)
+
+**Design:** the ingest probe lets every frame in (raised high water, large store), so its accepted rate measures the ingest alone while the chain keeps building.
+
+**Problems found:**
+- The store's `retire` scanned the retired roots once per unbuilt frame under the write lock. It now uses a set, and takes frames off the front first. Eviction checks only the front, since `unbuilt` is a subsequence of arrival order.
+- The transaction index (hashbrown) doubled under the write lock, which stopped the ingest for about a second per doubling. `N42_FRAME_STORE_RESERVE_TXS` (default 0) reserves it up front.
+
+**Result, 3 legs:**
+- steady median 3.75 / 3.76 / 3.76M tx/s from second 5;
+- run average 3.33M including the 4 s page-fault ramp of the fresh reserved table.
+
+**Next (M5):**
+1. Time the ~19 ms of the run not yet attributed to a phase.
+2. Per-shard root.
+3. The flat account table moves to M6, because it shortens only the 19 ms batch phase.
