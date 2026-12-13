@@ -212,3 +212,45 @@ The cycle segments come from five log events: build thread started, builder ente
 
 - A healthy slot for the cycle/TPS A/B of the full flag set.
 - The flat account table: batch parent reads 125 thread-ms of the ~20 ms groups phase.
+
+## 11. M6 steps 4–6: frame-store cap, build threads, QMDB root job, finish (4d5ee17a, 91ef21c3, 9510bdea)
+
+### The "box drift" was the frame store
+
+- Floods had stuck at 1.77–1.94M/s with two modes (72 s vs exactly 79.01 s for 140M transfers). The cause was not the box.
+- FrameStore holds 4,096 frames by default (`N42_FRAME_STORE_FRAMES`). It fills ~2 s into a flood. From then on each insert evicts the oldest frame inside the store's write lock: 1,000 index removes and 1,000 inserts, ~0.5 ms exclusive per frame.
+- M4 runs had set a large store, but the run scripts from M5 on had lost the two settings. Every run script now carries `N42_FRAME_STORE_FRAMES=150000 N42_FRAME_STORE_RESERVE_TXS=150000000`.
+- With the store unevicted the pool stays deep, the ahead jobs rarely miss (1–3%), and the node is the bound again. M6 checkpoint (slot W, 1336847a): base 1.86M → full M6 set 2.04M at 60 s.
+
+### Design decisions
+
+- **Build pool past 32 threads (4d5ee17a).** `build_pool` was clamped to 32 threads while `batch_groups` makes up to 64 batches, so the batches ran in two rounds. The clamp is now 128; 64 threads make the batch phase one round (groups 22 → 16 ms).
+- **QMDB root job (91ef21c3).**
+  - The ordered apply grew its undo record by doubling inside the store lock. It is now reserved once, by exact counts, so the prepared candidate's byte charge cannot grow.
+  - The existing `N42_QMDB_INDEX_THREADS` / `N42_QMDB_LEAF_THREADS` settings (default 8) were measured at 32 / 16.
+  - `qmdb_leaf_tree::apply_profile` and the example `qmdb_block_profile` time the stages. Synthetic: 17.5 → 11.1 ms.
+- **Finish (9510bdea).** Two switches:
+  - `N42_RECEIPTS_BESIDE` puts the receipts and their root on a thread beside the body move;
+  - `N42_ROOT_OPS_ON_BUILD_POOL` makes and sorts the early QMDB operations on the build pool instead of the global rayon pool (8 threads, shared).
+  - Both are off by default.
+
+### Problems found
+
+- In the node the root job is not on the critical path at p50: the builder thread's receipts (17 ms) and assembly (7 ms) take longer. The QMDB thread gain only showed in the tail.
+- In slow builds (>90 ms), receipts and the root job doubled together. The root job's extra time was its wait for the early operations, which queued on the shared global pool. With `N42_ROOT_OPS_ON_BUILD_POOL` that wait's p90 fell from 23 to 2 ms.
+
+### Status (all legs PASS, same=True; 60 s TPS)
+
+| slot | A | B |
+|---|---|---|
+| X (threads) | X32 2.00M | X64 2.04M |
+| Y (QMDB threads) | Y0 2.06M | Y1 2.09M |
+| Z (finish) | Z0 2.06M | Z1 2.09M (best leg 2.14M) |
+
+The build is ~78 ms mean (prefix 39, finish 28–30) and the cycle ~93 ms.
+
+### Next
+
+- The flat account table is dropped from M6: it only shortens parent reads inside 16 ms of groups, ~2 ms of wall time.
+- What is left in the build is many 3–10 ms moves of 190k items.
+- The structural lever is the serial cycle. The child starts only after the parent's finish and emit (~38 ms). Proposed: execute-ahead, i.e. run the child's batches on the parent's sharded output during the parent's finish, and adopt the run only when its parent, candidates and env match and the finish patch does not touch its accounts. Proposed to the coordinator.
