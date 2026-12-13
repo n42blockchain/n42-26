@@ -792,7 +792,7 @@ where
     // Batches of whole groups, about equal in transfers: a couple of
     // thousand transfers each, at most two per worker. Each batch opens its
     // own view of the parent, which is not free.
-    let pool = build_pool();
+    let pool = crate::parallel_common::run_pool();
     let workers = pool.current_num_threads().max(1);
     let batches = batch_groups(&groups, keys.len(), workers);
     phases.batches = batches.len();
@@ -1616,6 +1616,84 @@ mod tests {
         Ok(ex.finish().expect("the block finishes with the fold"))
     }
 
+    /// The W2 workload's ERC-20 runtime, byte for byte
+    /// (`/data/n42-build/perf/W2/runtime.hex`, 221 bytes, sha256
+    /// 3d1759b5...2653d1): `balances` mapping at slot 0.
+    const W2_RUNTIME: &[&str] = &[
+        "346100325760043610610032575f3560e01c8063a9059cbb1461003657806370",
+        "a08231146100ad576318160ddd146100d3575b5f5ffd5b506044361061003257",
+        "6004358060a01c61003257602435335f525f60205260405f2080548083116100",
+        "32578290039055815f5260405f2080548201808311610032579055805f528133",
+        "7fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3",
+        "ef60205fa360015f5260205ff35b5060243610610032576004358060a01c6100",
+        "32575f525f60205260405f20545f5260205ff35b6002545f5260205ff3",
+    ];
+    const TOKEN: u64 = 0x4242;
+
+    /// `balances[holder]`: keccak256(pad32(holder) ++ pad32(0)).
+    fn balance_slot(holder: Address) -> U256 {
+        let mut preimage = [0u8; 64];
+        preimage[12..32].copy_from_slice(holder.as_slice());
+        U256::from_be_bytes(keccak256(preimage).0)
+    }
+
+    /// The parent with the token deployed and holders 1 and 3 funded.
+    fn with_token() -> CacheDB<EmptyDB> {
+        let mut db = parent();
+        let runtime = alloy_primitives::hex::decode(W2_RUNTIME.concat()).expect("hex");
+        assert_eq!(runtime.len(), 221, "the W2 runtime");
+        code(&mut db, addr(TOKEN), runtime.into(), 0);
+        for holder in [1, 3] {
+            db.insert_account_storage(&addr(TOKEN), &balance_slot(addr(holder)), &U256::from(1_000_000u64));
+        }
+        db
+    }
+
+    /// `transfer(to, value)` on the token, at W2's 60k gas limit.
+    fn erc20_transfer(from: u64, nonce: u64, to: Address, value: u64) -> Tx {
+        let mut input = vec![0xa9, 0x05, 0x9c, 0xbb];
+        input.extend_from_slice(B256::left_padding_from(to.as_slice()).as_slice());
+        input.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
+        tx(from, nonce, addr(TOKEN), 0, 60_000, input.into())
+    }
+
+    /// Contract calls are never run in a batch. Two ERC-20 transfers from
+    /// two senders (two sender groups) crediting one recipient: the
+    /// import's key and so the build's prefix take neither; offered to the
+    /// batches anyway, neither is executed there; and a block of batched
+    /// plain transfers followed by the two calls gives the receipts, gas,
+    /// bundle and the recipient's token balance (1,000) of the sequential
+    /// execution.
+    #[test]
+    fn two_erc20_credits_of_one_recipient_are_serial_and_equal_the_sequential_execution() {
+        let c = config();
+        let recipient = addr(0x7e57);
+        let calls = vec![erc20_transfer(1, 0, recipient, 700), erc20_transfer(3, 0, recipient, 300)];
+        for call in &calls {
+            assert!(import_key(call.inner(), call.signer()).is_none(), "a call is not a batch candidate");
+        }
+        for direct in [false, true] {
+            // Refused outright also means the block goes serial.
+            if let Ok(run) = run_on(&c, &with_token(), &calls, direct) {
+                assert!(run.executed.is_empty(), "direct {direct}: a batch executed a call");
+                assert_eq!(run.skipped, vec![0, 1], "direct {direct}: both left to the serial loop");
+            }
+        }
+        // After the batch part, where senders 1 and 3 each sent one.
+        let calls = vec![erc20_transfer(1, 1, recipient, 700), erc20_transfer(3, 1, recipient, 300)];
+        let batch = batch_part();
+        let all: Vec<_> = batch.iter().chain(&calls).cloned().collect();
+        let block = block_of(&all);
+        let run = run_on(&c, &with_token(), &batch, false).expect("the batches run");
+        assert!(run.skipped.is_empty(), "skipped {:?}", run.skipped);
+        let ours = finish_on(&c, with_token(), &block, run, CacheScope::All).expect("the commit");
+        let theirs = stock_on(&c, with_token(), &block);
+        assert_same(&ours, &theirs, "batched transfers then two ERC-20 credits");
+        assert!(ours.result.receipts.iter().all(|r| r.success), "every transaction succeeds");
+        let token = ours.state.account(&addr(TOKEN)).expect("the token changed");
+        assert_eq!(token.storage_slot(balance_slot(recipient)), Some(U256::from(1_000u64)));
+    }
+
     /// The batches' part through [`execute_batches`] and [`commit_run`],
     /// then `serial` through the block's executor.
     fn parallel(batch: &[Tx], serial: &[Tx]) -> (Output, usize) {
@@ -2426,5 +2504,213 @@ mod tests {
             "LEADER_STAGES median_ms run={:.1} partition={:.0} batches={:.0} collect={:.0} commit={:.1} finish={:.1} drop={:.1}",
             median(0), median(1), median(2), median(3), median(4), median(5), median(6)
         );
+    }
+
+    /// A block's run made ahead on its parent's batches alone
+    /// (`crate::ahead`) against the run on the parent's final state: the
+    /// parent's executor credits fees and withdrawals after its batches, so
+    /// the two views differ exactly on the parent's patch.
+    mod ahead {
+        use super::*;
+        use crate::{
+            ahead::{OverDb, Rejected, check_run},
+            sharded_output::ShardedBlock,
+        };
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        /// The block's run, finished on an executor over `db` (the parent's
+        /// final state): its sharded block and its output, the bundle
+        /// materialized.
+        fn finish(c: &N42EvmConfig, db: CacheDB<EmptyDB>, block: &RecoveredBlock<Block>, run: ParallelRun<N42EvmConfig>) -> (Arc<ShardedBlock>, Output) {
+            use alloy_consensus::transaction::TxHashRef as _;
+            let transactions = &block.body().transactions;
+            let env = c.evm_env(block.header()).expect("env");
+            let ctx = c.context_for_block(block.sealed_block()).expect("ctx");
+            let mut ex = c.block_executor_factory().create_executor(c.evm_with_env(db, env), ctx);
+            ex.apply_pre_execution_changes().expect("pre");
+            let results: Vec<_> = run
+                .executed
+                .into_iter()
+                .map(|e| {
+                    let tx = &transactions[e.index];
+                    (*tx.tx_hash(), alloy_consensus::TransactionEnvelope::tx_type(tx), e.result)
+                })
+                .collect();
+            let (receipts, committed) = commit_detached::<_, TypesOf<N42EvmConfig>>(&mut ex, results).expect("the commit");
+            let touched = if ex.keeps_touched() { run.touched } else { Vec::new() };
+            let mut out = ex.finish().expect("the executor's own end");
+            let block = ShardedBlock::new(run.sharded.expect("sharded"), std::mem::take(&mut out.state), touched)
+                .expect("not stale");
+            let mut spliced = receipts;
+            spliced.append(&mut out.result.receipts);
+            out.result.receipts = spliced;
+            out.result.gas_used += committed.gas_used;
+            out.state = block.materialize().expect("materializes");
+            (Arc::new(block), out)
+        }
+
+        /// `db` after a block whose bundle is `bundle`.
+        fn after(mut db: CacheDB<EmptyDB>, bundle: &evm2::block::bundle_state::BundleState) -> CacheDB<EmptyDB> {
+            for (address, account) in &bundle.state {
+                let info = account.info.clone().unwrap_or_default();
+                db.insert_account_info(address, info);
+                for (slot, value) in &account.storage {
+                    db.insert_account_storage(address, slot, &value.present_value);
+                }
+            }
+            db
+        }
+
+        fn run<D: evm2::evm::Database + Send + 'static>(c: &N42EvmConfig, block: &RecoveredBlock<Block>, txs: &[Tx], open: &(dyn Fn() -> Option<D> + Sync)) -> ParallelRun<N42EvmConfig> {
+            let env = c.evm_env(block.header()).expect("env");
+            let convert = |i: usize| Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(txs[i].inner()), txs[i].signer());
+            let direct = DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("the fork has the direct path");
+            execute_batches_sharded(c, &env, &keys(txs), &convert, open, Some(&direct)).expect("the batches run")
+        }
+
+        /// The parent: transfers between funded accounts and to fresh ones
+        /// (100 and up), with the withdrawals to 7 and FRESH, its fees to
+        /// the beneficiary.
+        fn parent_block() -> (Vec<Tx>, Arc<ShardedBlock>, CacheDB<EmptyDB>) {
+            let c = config();
+            let mut txs = Vec::new();
+            for from in 1..=12u64 {
+                if from == 7 {
+                    continue;
+                }
+                for nonce in 0..20u64 {
+                    txs.push(transfer(from, nonce, addr(100 + (from * 13 + nonce) % 60), 1_000_000_000_000_000 + nonce));
+                }
+            }
+            let block = block_with(&txs, 300_000_000);
+            let db = parent();
+            let ran = run(&c, &block, &txs, &|| Some(db.clone()));
+            let (sharded, out) = finish(&c, parent(), &block, ran);
+            let patched: Vec<Address> = sharded.patched().map(|(address, _)| *address).collect();
+            assert!(patched.contains(&addr(7)) && patched.contains(&addr(FRESH)), "the withdrawals are the parent's patch");
+            // The fees are paid inside the batches: the beneficiary is the
+            // parent's shards' (at its final value), not its patch.
+            assert!(!patched.contains(&addr(BENEFICIARY)), "the fees are not the parent's patch");
+            assert!(sharded.shards_shared().holds(&addr(BENEFICIARY)), "the fees are the parent's shards'");
+            (txs, sharded, after(parent(), &out.state))
+        }
+
+        fn ahead_and_final(child: &[Tx]) -> (ParallelRun<N42EvmConfig>, ParallelRun<N42EvmConfig>, Arc<ShardedBlock>, CacheDB<EmptyDB>, bool) {
+            let c = config();
+            let (_, parent_block, final_db) = parent_block();
+            let block = block_with(child, 300_000_000);
+            let shards = Arc::clone(parent_block.shards_shared());
+            let asked = Arc::new(AtomicBool::new(false));
+            let number = block.header().number - 1;
+            let ahead = run(&c, &block, child, &|| {
+                Some(OverDb::hiding(Arc::clone(&shards), parent(), number, Arc::clone(&asked)))
+            });
+            let plain = run(&c, &block, child, &|| Some(final_db.clone()));
+            let asked = asked.load(std::sync::atomic::Ordering::Relaxed);
+            (ahead, plain, parent_block, final_db, asked)
+        }
+
+        #[test]
+        fn a_run_made_ahead_and_adopted_is_the_run_on_the_parents_final_state() {
+            // The parent's senders again, the accounts it created spending
+            // what it credited them, and senders it did not touch.
+            let mut child = Vec::new();
+            for from in 1..=6u64 {
+                child.push(transfer(from, 20, addr(200 + from), 5));
+            }
+            for i in 0..30u64 {
+                child.push(transfer(100 + i, 0, addr(300 + i), 1_000 + i));
+            }
+            for from in 13..=29u64 {
+                if from == POOR || from == FRESH {
+                    continue;
+                }
+                child.push(transfer(from, 0, addr(100 + from % 60), 7));
+            }
+            let (ahead, plain, made, final_db, asked) = ahead_and_final(&child);
+            let patched: Vec<Address> = made.patched().map(|(address, _)| *address).collect();
+            assert_eq!(check_run(&ahead, child.len(), patched.iter().copied(), asked), Ok(()), "adopted");
+            assert_eq!(check_run(&plain, child.len(), patched.iter().copied(), false), Ok(()));
+            assert_eq!(ahead.skipped, plain.skipped);
+            let results = |run: &ParallelRun<N42EvmConfig>| {
+                run.executed.iter().map(|e| (e.index, format!("{:?}", e.result))).collect::<Vec<_>>()
+            };
+            assert_eq!(results(&ahead), results(&plain), "results");
+            let touched = |run: &ParallelRun<N42EvmConfig>| {
+                let mut touched: Vec<_> = run.touched.iter().map(|(a, i)| (*a, i.balance, i.nonce)).collect();
+                touched.sort_unstable();
+                touched
+            };
+            assert_eq!(touched(&ahead), touched(&plain), "touched");
+            let c = config();
+            let block = block_with(&child, 300_000_000);
+            let (ahead_block, ahead_out) = finish(&c, final_db.clone(), &block, ahead);
+            let (plain_block, plain_out) = finish(&c, final_db.clone(), &block, plain);
+            assert_same(&ahead_out, &plain_out, "the child block made ahead");
+            assert_eq!(ahead_block.accounts().len(), plain_block.accounts().len());
+            // And the plain run is the stock import on the parent's state.
+            assert_same(&plain_out, &stock_on(&c, final_db, &block), "the child block, stock");
+        }
+
+        #[test]
+        fn a_run_touching_the_parents_patch_is_not_adopted() {
+            let base = |extra: Tx| {
+                let mut child: Vec<Tx> = (13..=20u64).map(|from| transfer(from, 0, addr(400 + from), 3)).collect();
+                child.push(extra);
+                child
+            };
+            // Spending a withdrawal, paying into one, a fresh account the
+            // withdrawal created: each reads an account the parent's finish
+            // changed after its batches.
+            for (extra, what) in [
+                (transfer(7, 0, addr(500), 9), "a withdrawal recipient spends"),
+                (transfer(21, 0, addr(7), 9), "a withdrawal recipient is paid"),
+                (transfer(22, 0, addr(FRESH), 9), "the withdrawal-created account is paid"),
+            ] {
+                let child = base(extra);
+                let (ahead, plain, made, _, asked) = ahead_and_final(&child);
+                let patched: Vec<Address> = made.patched().map(|(address, _)| *address).collect();
+                assert!(
+                    matches!(check_run(&ahead, child.len(), patched.iter().copied(), asked), Err(Rejected::Patched(_))),
+                    "{what}: not adopted"
+                );
+                // The plain run is what the build then uses; the check does
+                // not depend on the view, so it refuses it as well -- the
+                // caller only checks runs made ahead.
+                assert!(check_run(&plain, child.len(), patched.iter().copied(), false).is_err(), "{what}");
+            }
+            // The beneficiary: a run with a transfer to or from it is refused
+            // as a whole (`TouchesBeneficiary`), so there is no run to adopt
+            // (the node's "refused").
+            let c = config();
+            let (_, made, _) = parent_block();
+            let shards = Arc::clone(made.shards_shared());
+            for (extra, what) in [
+                (transfer(23, 0, addr(BENEFICIARY), 9), "the beneficiary is paid"),
+                (transfer(BENEFICIARY, 0, addr(501), 1), "the beneficiary spends"),
+            ] {
+                let child = base(extra);
+                let block = block_with(&child, 300_000_000);
+                let env = c.evm_env(block.header()).expect("env");
+                let convert = |i: usize| Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(child[i].inner()), child[i].signer());
+                let direct = DirectTransfers::of_env(&env, crate::direct_transfer::shape_of).expect("the direct path");
+                let number = block.header().number - 1;
+                let open = || Some(OverDb::hiding(Arc::clone(&shards), parent(), number, Arc::new(AtomicBool::new(false))));
+                let ran = execute_batches_sharded(&c, &env, &keys(&child), &convert, &open, Some(&direct));
+                assert!(matches!(ran, Err(Refused::NotParallel(_))), "{what}: refused, nothing to adopt");
+            }
+        }
+
+        #[test]
+        fn a_read_of_the_hidden_parent_hash_is_noted() {
+            use evm2::evm::Database as _;
+            let (_, made, _) = parent_block();
+            let asked = Arc::new(AtomicBool::new(false));
+            let mut db = OverDb::hiding(Arc::clone(made.shards_shared()), parent(), 4, Arc::clone(&asked));
+            let _ = db.get_block_hash(&U256::from(3));
+            assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+            let _ = db.get_block_hash(&U256::from(4));
+            assert!(asked.load(std::sync::atomic::Ordering::Relaxed));
+        }
     }
 }

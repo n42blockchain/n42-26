@@ -453,6 +453,13 @@ where
                     .build_on(parent, attributes)
                     .map_err(|error| error.to_string())
             }));
+            // Runs made ahead read a parent as the builder does.
+            if crate::execute_ahead::enabled() {
+                let client = builder.client.clone();
+                crate::execute_ahead::register_opener(Box::new(move |hash| {
+                    crate::build_on_output::parent_state(&client, hash)
+                }));
+            }
         }
         Ok(builder)
     }
@@ -778,9 +785,16 @@ where
                     // come in as a native frame.
                     // A prefix collected ahead from this walk's start: the
                     // walk goes on after what it handed out.
+                    // `N42_EXECUTE_AHEAD=1`: with the run made on it while
+                    // the parent finished, kept for this build's run.
                     let ahead = walk_start
                         .filter(|_| walk_record.is_some() && crate::prefix_ahead::enabled())
-                        .and_then(crate::prefix_ahead::take);
+                        .and_then(|start| {
+                            crate::execute_ahead::enabled()
+                                .then(|| crate::execute_ahead::take(start))
+                                .flatten()
+                                .or_else(|| crate::prefix_ahead::take(start))
+                        });
                     let start = walk_start.unwrap_or((0, 0));
                     let walk = match ahead {
                         Some(collected) => {

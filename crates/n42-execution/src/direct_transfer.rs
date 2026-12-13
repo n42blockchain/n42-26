@@ -331,6 +331,23 @@ impl<X> DirectTransfers<X> {
         Self::new(env.spec.into(), &env.version, env.block.beneficiary, env.block.basefee, env.block.gas_limit, shape)
     }
 
+    /// Whether `other` applies every transaction exactly as this does:
+    /// every block value the checks read and the same shape function. A run
+    /// that only took the direct path depends on its environment through
+    /// these alone (`crate::ahead`).
+    pub fn same_as(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.shape, other.shape)
+            && self.beneficiary == other.beneficiary
+            && self.basefee == other.basefee
+            && self.block_gas_limit == other.block_gas_limit
+            && self.chain_id == other.chain_id
+            && self.tx_gas_cap == other.tx_gas_cap
+            && self.floor_gas == other.floor_gas
+            && self.zero_value_gas == other.zero_value_gas
+            && self.new_account_state_gas == other.new_account_state_gas
+            && self.transfer_logs == other.transfer_logs
+    }
+
     /// The transaction's shape, when it has one.
     pub fn shape(&self, tx: &Recovered<X>) -> Option<TxShape> {
         (self.shape)(tx)

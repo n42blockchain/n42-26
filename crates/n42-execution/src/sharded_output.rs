@@ -257,6 +257,12 @@ impl ShardedOutput {
             .collect()
     }
 
+    /// Whether the batches changed `address` (whatever the fold leaves of
+    /// it).
+    pub fn holds(&self, address: &Address) -> bool {
+        self.shards[shard_of(address)].index.contains_key(address)
+    }
+
     /// The account the fold leaves for `address` when the executor did not
     /// change it: `Some(None)` when the fold leaves it out, `None` when the
     /// batches did not change it.
@@ -469,6 +475,11 @@ impl ShardedBlock {
 
     /// The batches' part of the block, as the batches left it.
     pub fn shards(&self) -> &ShardedOutput {
+        &self.shards
+    }
+
+    /// [`Self::shards`], shared: the very output the block was made from.
+    pub fn shards_shared(&self) -> &std::sync::Arc<ShardedOutput> {
         &self.shards
     }
 

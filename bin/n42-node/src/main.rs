@@ -3197,6 +3197,9 @@ fn main() {
         if let Some(refusal) = n42_node::build_on_output::header_at_seal_refusal(profile1_node) {
             return Err(eyre::eyre!(refusal));
         }
+        if let Some(refusal) = n42_node::execute_ahead::refusal(profile1_node) {
+            return Err(eyre::eyre!(refusal));
+        }
         bench_no_history_indices(profile1_node)?;
 
         let fee_recipient = startup_validator_set

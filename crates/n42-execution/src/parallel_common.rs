@@ -154,6 +154,24 @@ pub fn build_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+thread_local! {
+    static RUN_POOL: std::cell::Cell<Option<&'static rayon::ThreadPool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The pool a run's batches take on this thread: [`build_pool`], unless
+/// [`with_run_pool`] names another.
+pub fn run_pool() -> &'static rayon::ThreadPool {
+    RUN_POOL.with(std::cell::Cell::get).unwrap_or_else(build_pool)
+}
+
+/// `f` with the runs it makes on this thread on `pool`.
+pub fn with_run_pool<T>(pool: &'static rayon::ThreadPool, f: impl FnOnce() -> T) -> T {
+    let before = RUN_POOL.with(|cell| cell.replace(Some(pool)));
+    let out = f();
+    RUN_POOL.with(|cell| cell.set(before));
+    out
+}
+
 /// Whole groups packed into at most `2 x workers` batches of about equal
 /// size (a couple of thousand transfers each), in group order: what one
 /// worker executes on one view of the parent's state.

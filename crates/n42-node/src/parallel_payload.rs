@@ -374,6 +374,8 @@ where
     let batch_env = evm_config
         .next_evm_env(&parent_header, &next_block_env_attributes)
         .map_err(PayloadBuilderError::other)?;
+    // `N42_EXECUTE_AHEAD=1`: the child's environment derives from these.
+    let ahead_attributes = crate::execute_ahead::enabled().then(|| next_block_env_attributes.clone());
     let ctx = evm_config
         .context_for_next_block(&parent_header, next_block_env_attributes)
         .map_err(PayloadBuilderError::other)?;
@@ -514,6 +516,10 @@ where
         let mut pre_groups = None;
         // The collected candidates already converted, in order.
         let mut pre_converted = None;
+        // The prefix taken whole, as collected: its count.
+        let mut whole_prefix = None;
+        // Where prefix-ahead collects this block's child from.
+        let mut child_start = None;
         if let Some(collected) = crate::prefix_ahead::take_current() {
             if collected.params == params {
                 let stopped = collected.stopped.map(|tx| vec![tx]).unwrap_or_default();
@@ -524,6 +530,7 @@ where
                     (Some(taken), Some(stopped)) => {
                         metrics::counter!("n42_prefix_ahead_used_total").increment(1);
                         candidates = taken;
+                        whole_prefix = Some(candidates.len());
                         pre_groups = collected.groups;
                         pre_converted = collected.converted;
                         keys = collected.keys;
@@ -595,6 +602,7 @@ where
             && let Some(start) = crate::prefix_ahead::last_handed()
         {
             crate::prefix_ahead::spawn(crate::frame_queue::FrameQueue::global(), start, params);
+            child_start = Some(start);
         }
         let collect_ms = packing_start.elapsed().as_secs_f64() * 1000.0;
         if candidates.len() >= 10_000 {
@@ -676,15 +684,28 @@ where
             let batch_config = parallel_build::batch_config(&evm_config);
             let direct =
                 DirectTransfers::for_env(&batch_env, n42_execution::direct_transfer::shape_of);
+            // `N42_EXECUTE_AHEAD=1`: the run made while the parent
+            // finished, when it is this block's (see `execute_ahead`).
+            let adopted = crate::execute_ahead::take_current().and_then(|taken| {
+                taken.adopt(
+                    parent_header.hash(),
+                    candidates.len(),
+                    shard_output && !keeps_cache && whole_prefix == Some(candidates.len()),
+                    direct.as_ref(),
+                )
+            });
             // Only when no candidate was added after the collected ones.
-            if let Some(groups) = pre_groups.take()
+            if adopted.is_none()
+                && let Some(groups) = pre_groups.take()
                 && groups.iter().map(Vec::len).sum::<usize>() == keys.len()
             {
                 n42_execution::parallel_common::set_pre_partition(keys.len(), batch_env.block_env().beneficiary, groups);
             }
             let call_started = std::time::Instant::now();
             let pre_call_ms = call_started.duration_since(batch_started).as_millis() as u64;
-            let run = if shard_output && !keeps_cache {
+            let run = if let Some(adopted) = adopted {
+                Ok(adopted)
+            } else if shard_output && !keeps_cache {
                 parallel_build::execute_batches_sharded(
                     &batch_config,
                     &batch_env,
@@ -722,6 +743,27 @@ where
                     phases,
                 } = run;
                 let sharded = sharded.map(Arc::new);
+                // `N42_EXECUTE_AHEAD=1`: a full prefix with nothing after it
+                // and nothing skipped launches its child's run now, on these
+                // shards.
+                if let (Some(shards), Some(start), Some(attributes)) =
+                    (sharded.as_ref(), child_start, ahead_attributes.as_ref())
+                    && skipped.is_empty()
+                    && candidates.len() >= max_txs_per_block
+                    && replay.is_empty()
+                {
+                    crate::execute_ahead::launch(
+                        &evm_config,
+                        crate::execute_ahead::ChildEnv {
+                            grandparent: &parent_header,
+                            parent_attributes: attributes,
+                            parent_base_fee: batch_env.block.basefee.saturating_to(),
+                            parent_gas_used: executed.iter().map(|e| e.result.tx_gas_used()).sum(),
+                        },
+                        start,
+                        Arc::clone(shards),
+                    );
+                }
                 let mut early_ops = sharded
                     .as_ref()
                     .filter(|_| root_ops_early_enabled() && crate::payload::builder_qmdb_store().is_some())
