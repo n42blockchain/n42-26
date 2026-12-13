@@ -169,3 +169,46 @@ The materialize is off the cycle: in CA the child build starts 13 ms after the p
 - Commit-stage split under `N42_BATCH_PROFILE` (commit 8–10 ms, collect 7 ms).
 - Then the flat account table.
 - TPS checkpoint once the box is back at its calibration.
+
+## 10. M6 steps 2–3: commit infos, early publish, segment timing (6ba833d6, d37841ab, 1336847a)
+
+### Corrections to section 9 (healthy Q slot, 12-12 11:22Z)
+
+- The materialize does not set the cycle; the parent's tail runs off the path. Parallel materialize fixes the built→asked p90 tail (21 → 10 ms).
+- Convert-ahead has no build gain on a healthy box. The drift-slot gain was the baseline losing its partition-ahead to a shallow pool.
+
+### Design
+
+- `N42_COMMIT_PARALLEL_INFOS` (6ba833d6): the late commit makes hashes, types and the fees' sum on the build pool, and the executor keeps the hash list (`commit_detached_hash_list`). Commit 10 → 8 ms.
+  - `commit_detached_late_as` takes the mode as a parameter, so one test runs both ways.
+- `N42_PUBLISH_AT_FINISH` publishes a sharded own block for its child before its validation.
+  - First tried at the builder's finish. Rejected: the block is re-keyed by the leader's normalisation, so the child waits on another hash.
+  - Then tried at the start of `new_payload` (d37841ab). It ran on the emit's path and cloned the 28 MB payload to rebuild a header (+3.7 ms).
+  - Final (1336847a): `ExecutionLayer::publish_own_block` (default no-op) is called in the emit after the normalisation. The reth layer rebuilds the header with the payload's transactions taken out and put back.
+  - An insert that refuses the block withdraws it (`build_on_output::withdraw`).
+
+### Segment timing
+
+The cycle segments come from five log events: build thread started, builder entered, finish, child built, permit asked.
+
+| segment | S (base) | SFC (both switches + COPIES_AFTER_PERMIT) |
+|---|---|---|
+| thread→entry | 3.9 | 0.2 |
+| finish→built | 4.0 | 4.1 |
+| built→asked | 7.6 | 3.5 |
+| asked→thread | 0.9 | 0.9 |
+| **sum** | **16.4** | **8.7** |
+
+### Problems
+
+- **Box drift persists.** The flood took 79 s instead of 72 in every slot after 12-12 11:22Z, even after the owner's cache clean. While supply-bound, the saved time reappears as build time, so TPS can't show the gain.
+  - Fragmentation suspected (thp_fault_fallback rising, kcompactd busy with 106 GB free); compaction suggested to the owner.
+- **Slot etiquette.**
+  - Builds outside slots kept racing other sessions' locks; they are now done in-slot or with an abort-on-lock watcher.
+  - A waiter deadlock with rs (3 h): waiters now yield only to older WAITING files (`wait-turn.sh`).
+- **Missing test crate.** n42-execution was missing from the slot test set; added.
+
+### Next
+
+- A healthy slot for the cycle/TPS A/B of the full flag set.
+- The flat account table: batch parent reads 125 thread-ms of the ~20 ms groups phase.
