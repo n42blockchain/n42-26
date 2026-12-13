@@ -730,12 +730,33 @@ where
                         std::thread::Builder::new()
                             .name("root-ops-early".into())
                             .spawn(move || {
-                                let mut operations = crate::qmdb_state::gov5_qmdb_operations(&*shards);
-                                rayon::slice::ParallelSliceMut::par_sort_unstable_by_key(
-                                    operations.as_mut_slice(),
-                                    |operation| operation.key,
-                                );
-                                operations
+                                let make = || {
+                                    let started = std::time::Instant::now();
+                                    let mut operations = crate::qmdb_state::gov5_qmdb_operations(&*shards);
+                                    let made_us = started.elapsed().as_micros() as u64;
+                                    rayon::slice::ParallelSliceMut::par_sort_unstable_by_key(
+                                        operations.as_mut_slice(),
+                                        |operation| operation.key,
+                                    );
+                                    if n42_execution::batch_profile::enabled() {
+                                        tracing::info!(
+                                            target: "n42::cl::payload",
+                                            made_us,
+                                            sorted_us = started.elapsed().as_micros() as u64 - made_us,
+                                            operations = operations.len(),
+                                            "N42_ROOT_OPS_EARLY: early operations made"
+                                        );
+                                    }
+                                    operations
+                                };
+                                // `N42_ROOT_OPS_ON_BUILD_POOL=1` (off by
+                                // default): on the build pool, not the
+                                // global one the node's other work shares.
+                                if flag("N42_ROOT_OPS_ON_BUILD_POOL") {
+                                    n42_execution::parallel_common::build_pool().install(make)
+                                } else {
+                                    make()
+                                }
                             })
                             .ok()
                     });
@@ -1341,28 +1362,64 @@ where
                 })
             });
             // The receipts, made beside the root job when deferred; the block
-            // needs them from here on.
+            // needs them from here on. `N42_RECEIPTS_BESIDE=1` (off by
+            // default): the receipts and their root are made on a thread of
+            // their own while this one moves the executed transactions into
+            // the body, instead of one after the other.
             let receipts_started = std::time::Instant::now();
-            if let Some(make) = late_receipts.take() {
-                let mut receipts = make();
-                receipts.append(&mut execution_result.receipts);
-                execution_result.receipts = receipts;
-            }
-            if let Some(LateBody { candidates, order, .. }) = late_body.take() {
-                move_executed(candidates, &order, &mut transactions);
-            }
-            let receipts_joined = match pending_receipts.take().map(|job| job.join()) {
-                Some(Ok(mut receipts)) => {
-                    receipts.append(&mut execution_result.receipts);
-                    execution_result.receipts = receipts;
-                    Ok(())
+            static RECEIPTS_BESIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let beside = *RECEIPTS_BESIDE.get_or_init(|| flag("N42_RECEIPTS_BESIDE"));
+            let receipts_part = |receipts: &mut Vec<n42_tx_types::Receipt>,
+                                 late: Option<Box<dyn FnOnce() -> Vec<n42_tx_types::Receipt> + Send>>,
+                                 pending: Option<std::thread::JoinHandle<Vec<n42_tx_types::Receipt>>>| {
+                if let Some(make) = late {
+                    let mut made = make();
+                    made.append(receipts);
+                    *receipts = made;
                 }
-                Some(Err(_)) => Err(BlockExecutionError::other(
-                    std::io::Error::other("the detached receipts worker panicked"),
-                )),
-                None => Ok(()),
+                let joined = match pending.map(|job| job.join()) {
+                    Some(Ok(mut made)) => {
+                        made.append(receipts);
+                        *receipts = made;
+                        Ok(())
+                    }
+                    Some(Err(_)) => Err(BlockExecutionError::other(std::io::Error::other(
+                        "the detached receipts worker panicked",
+                    ))),
+                    None => Ok(()),
+                };
+                (joined, n42_network::gov5_native_receipts_root(receipts))
             };
-            let receipts_root = n42_network::gov5_native_receipts_root(&execution_result.receipts);
+            let late = late_receipts.take();
+            let pending = pending_receipts.take();
+            let (receipts_joined, receipts_root, move_us) = if beside {
+                std::thread::scope(|inner| {
+                    let receipts = &mut execution_result.receipts;
+                    let job = inner.spawn(move || receipts_part(receipts, late, pending));
+                    let moving = std::time::Instant::now();
+                    if let Some(LateBody { candidates, order, .. }) = late_body.take() {
+                        move_executed(candidates, &order, &mut transactions);
+                    }
+                    let move_us = moving.elapsed().as_micros() as u64;
+                    let (joined, root) = job.join().unwrap_or_else(|_| {
+                        (
+                            Err(BlockExecutionError::other(std::io::Error::other(
+                                "the receipts thread panicked",
+                            ))),
+                            B256::ZERO,
+                        )
+                    });
+                    (joined, root, move_us)
+                })
+            } else {
+                let moving = std::time::Instant::now();
+                if let Some(LateBody { candidates, order, .. }) = late_body.take() {
+                    move_executed(candidates, &order, &mut transactions);
+                }
+                let move_us = moving.elapsed().as_micros() as u64;
+                let (joined, root) = receipts_part(&mut execution_result.receipts, late, pending);
+                (joined, root, move_us)
+            };
             let receipts_root_ms = receipts_started.elapsed().as_millis() as u64;
             let assemble_started = std::time::Instant::now();
             // Used only when the block holds exactly the transactions the job
@@ -1432,6 +1489,8 @@ where
                 finish_fold_us,
                 finish_touched_us,
                 receipts_root_ms,
+                move_us,
+                receipts_beside = beside,
                 early_tx_root = transactions_root.is_some(),
                 root_join_ms,
                 assemble_ms,
