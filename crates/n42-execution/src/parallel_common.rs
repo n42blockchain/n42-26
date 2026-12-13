@@ -134,7 +134,8 @@ pub fn partition_by_sender(
 /// The worker pool the build's batches run on: its own, so that they do not
 /// queue behind the global pool's other jobs (the QMDB root of the block
 /// before, a follower import). `N42_PARALLEL_BUILD_THREADS` threads, 16 by
-/// default.
+/// default, up to 128: the batches stay at most 64 ([`batch_groups`]), so
+/// from 64 threads on they all run at once instead of in two rounds.
 pub fn build_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -143,7 +144,7 @@ pub fn build_pool() -> &'static rayon::ThreadPool {
             .and_then(|v| v.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(16usize)
-            .clamp(1, 32)
+            .clamp(1, 128)
             .min(std::thread::available_parallelism().map_or(1, usize::from));
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
