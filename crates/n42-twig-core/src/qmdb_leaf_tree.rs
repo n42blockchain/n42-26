@@ -704,6 +704,7 @@ impl QmdbLeafTree {
     }
 
     fn apply_ordered_refs(&mut self, operations: &[QmdbOperation]) -> Hash {
+        let at = std::time::Instant::now();
         // As in the owned path: the leaf hashes are independent of the
         // structural writes, so they are hashed as one batch.
         let jobs: Vec<_> = operations
@@ -718,10 +719,26 @@ impl QmdbLeafTree {
         let mut leaves = vec![NULL_HASH; jobs.len()];
         crate::simd::hash_leaves(&jobs, &mut leaves);
         drop(jobs);
+        apply_profile::add(0, at);
+        let at = std::time::Instant::now();
         // The index entries go in first, per shard and on several threads;
         // what stays serial is the slot order: retiring displaced entries
         // and appending leaves.
         let displaced = self.live.apply_batch(operations, self.next_slot);
+        apply_profile::add(1, at);
+        let at = std::time::Instant::now();
+        // The undo record's exact growth, reserved once instead of regrowing
+        // (and copying) a block's worth of entries: one entry per displaced
+        // value, one key per set. Exact, so the capacity the prepared
+        // candidate is charged for never exceeds what doubling would leave.
+        if let Some(record) = self.recording.as_mut() {
+            record
+                .entries
+                .reserve(displaced.iter().filter(|old| old.is_some()).count());
+            record
+                .appended_keys
+                .reserve(operations.iter().filter(|op| op.value.is_some()).count());
+        }
         let mut leaves = leaves.into_iter();
         for (operation, displaced) in operations.iter().zip(displaced) {
             if operation.value.is_some() {
@@ -731,7 +748,11 @@ impl QmdbLeafTree {
                 self.set_bit(entry.slot, false);
             }
         }
-        self.finish_operations()
+        apply_profile::add(2, at);
+        let at = std::time::Instant::now();
+        let root = self.finish_operations();
+        apply_profile::add(3, at);
+        root
     }
 
     fn finish_operations(&mut self) -> Hash {
@@ -2465,5 +2486,23 @@ mod tests {
                 leaf.apply_sorted_ops(ops).unwrap()
             );
         }
+    }
+}
+
+/// Time spent in the stages of an ordered apply, summed since the last
+/// [`apply_profile::take`]: leaf hashes, index batch, serial slot loop,
+/// fold and root (microseconds). For profiling; a few atomic adds a block.
+pub mod apply_profile {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub(crate) fn add(stage: usize, since: std::time::Instant) {
+        STAGES[stage].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// The sums, reset: [leaves, index, slots, root] in microseconds.
+    pub fn take() -> [u64; 4] {
+        std::array::from_fn(|i| STAGES[i].swap(0, Ordering::Relaxed))
     }
 }

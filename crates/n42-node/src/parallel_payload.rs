@@ -1318,7 +1318,23 @@ where
                     let waited = std::time::Instant::now();
                     crate::build_on_output::wait_parent_committed(store, parent_hash);
                     let parent_wait_ms = waited.elapsed().as_secs_f64() * 1000.0;
+                    let profiled = n42_execution::batch_profile::enabled();
+                    if profiled {
+                        let _ = n42_twig_core::qmdb_leaf_tree::apply_profile::take();
+                    }
                     let root = store.prepare_bound_candidate(parent_hash, operations, key);
+                    if profiled {
+                        let [leaves_us, index_us, slots_us, root_us] =
+                            n42_twig_core::qmdb_leaf_tree::apply_profile::take();
+                        tracing::info!(
+                            target: "n42::cl::payload",
+                            leaves_us,
+                            index_us,
+                            slots_us,
+                            root_us,
+                            "N42_QMDB_APPLY_PROFILE: root job apply stages"
+                        );
+                    }
                     metrics::histogram!("n42_payload_builder_qmdb_root_ms")
                         .record(started.elapsed().as_secs_f64() * 1000.0);
                     (root, [operations_ms, parent_wait_ms, started.elapsed().as_secs_f64() * 1000.0])
