@@ -612,8 +612,15 @@ pub enum JournalState {
 
 /// AM43 rule 5: classifies the journal beside `vote_log_path` before the
 /// vote log is opened (opening creates it). An unreadable or wrongly sized
-/// vote log, a damaged durable lock, or a durable lock without any vote
-/// record is refused rather than treated as missing.
+/// vote log, a damaged durable lock, a damaged journal-open marker, or a
+/// durable lock without any vote record is refused rather than treated as
+/// missing, unless the journal-open marker ([`record_journal_open`]) shows
+/// that this data directory started without a journal and without a floor
+/// (plan `None`): such a node writes `locked_qc.bin` before its first R2
+/// record (AM35) and on a commit it never voted on (AM35
+/// `advance_durable_lock_on_commit`), with the vote log still all zero. That
+/// start classifies as missing again, as its first start did, and keeps the
+/// durable lock (`restart_lock` takes the higher copy).
 pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
     let empty_file = std::fs::metadata(vote_log_path).is_ok_and(|meta| meta.len() == 0);
     let record = if empty_file {
@@ -625,17 +632,90 @@ pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
     if !record.is_empty() {
         return Ok(JournalState::Present(record));
     }
-    if lock.is_some() {
+    if lock.is_some() && !load_journal_open(vote_log_path)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "durable lock {} exists but the vote log {} records nothing; the consensus journal is partial (AM43)",
+                "durable lock {} exists but the vote log {} records nothing and there is no journal-open marker {}; the consensus journal is partial (AM43)",
                 durable_lock_path(vote_log_path).display(),
-                vote_log_path.display()
+                vote_log_path.display(),
+                journal_open_path(vote_log_path).display()
             ),
         ));
     }
     Ok(JournalState::Missing)
+}
+
+// ── Journal-open marker: a start without a journal and without a floor ──────
+//
+// `journal_open.bin` beside the vote log, 16 bytes, written once (temp file,
+// fsync, rename, directory fsync) before consensus starts on a start whose
+// journal is missing and whose plan is `VoteFloorPlan::None`:
+//
+//   magic "N42O" | version u8 (1) | 3 zero bytes | blake3(first 8 bytes)[..8]
+//
+// It carries no view and no floor and is read only by `classify_journal`:
+// the vote log, its watermarks and the AM43 floor field (`Floor` / the
+// `VOTE_FLOOR_UNKNOWN` abstain sentinel) are not touched, so no vote decision
+// changes. A binary without this marker (pin 675a9448) ignores the file and
+// behaves as before.
+
+const JOURNAL_OPEN_MAGIC: &[u8; 4] = b"N42O";
+const JOURNAL_OPEN_VERSION: u8 = 1;
+const JOURNAL_OPEN_BYTES: usize = 16;
+
+/// Path of the journal-open marker beside the vote log.
+pub fn journal_open_path(vote_log_path: &Path) -> PathBuf {
+    vote_log_path.with_file_name("journal_open.bin")
+}
+
+fn encode_journal_open() -> [u8; JOURNAL_OPEN_BYTES] {
+    let mut record = [0u8; JOURNAL_OPEN_BYTES];
+    record[..4].copy_from_slice(JOURNAL_OPEN_MAGIC);
+    record[4] = JOURNAL_OPEN_VERSION;
+    let checksum = blake3::hash(&record[..8]);
+    record[8..].copy_from_slice(&checksum.as_bytes()[..8]);
+    record
+}
+
+/// Whether the journal-open marker is present. Absent is `false`; any other
+/// content than the one record [`record_journal_open`] writes is an error
+/// (refused, never guessed).
+pub fn load_journal_open(vote_log_path: &Path) -> io::Result<bool> {
+    let path = journal_open_path(vote_log_path);
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes == encode_journal_open() => Ok(true),
+        Ok(bytes) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "journal-open marker {} is damaged ({} bytes); refusing to guess (AM43)",
+                path.display(),
+                bytes.len()
+            ),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes the journal-open marker durably (temp file, fsync, rename,
+/// directory fsync); a no-op when it is already present. Called before
+/// consensus starts, on a start whose journal is missing and whose plan is
+/// [`VoteFloorPlan::None`].
+pub fn record_journal_open(vote_log_path: &Path) -> io::Result<()> {
+    if load_journal_open(vote_log_path)? {
+        return Ok(());
+    }
+    let path = journal_open_path(vote_log_path);
+    let tmp = path.with_extension("bin.tmp");
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&encode_journal_open())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    n42_jmt::snapshot::sync_parent_directory(&path)
 }
 
 /// AM43 rule 7: the operator floor knob. The name is shared with the test
@@ -1881,6 +1961,72 @@ mod tests {
         assert!(classify_journal(&path).is_ok());
         std::fs::write(durable_lock_path(&path), b"N42junk").unwrap();
         assert!(classify_journal(&path).is_err());
+    }
+
+    /// §5.1(b): a durable lock beside an all-zero or absent vote log is a
+    /// missing journal only with the journal-open marker; without it (a
+    /// truly partial journal) it is refused, and a damaged marker is refused.
+    /// The marker is a separate file: the vote log, its floor field and the
+    /// vote-floor plan are unchanged by it.
+    #[test]
+    fn am43_journal_open_marker_admits_a_lock_beside_an_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        assert!(!load_journal_open(&path).unwrap());
+        record_journal_open(&path).unwrap();
+        record_journal_open(&path).unwrap(); // idempotent
+        assert!(load_journal_open(&path).unwrap());
+        assert_eq!(std::fs::read(journal_open_path(&path)).unwrap().len(), 16);
+        // No vote log was created or written by the marker.
+        assert!(!path.exists());
+
+        // Lock + absent vote log, and lock + the all-zero file: missing.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_lock(&lock_at(4)).unwrap();
+        drop(log);
+        assert!(load_vote_log(&path).unwrap().is_empty());
+        assert_eq!(classify_journal(&path).unwrap(), JournalState::Missing);
+        assert_eq!(load_vote_log(&path).unwrap(), VoteLogRecord::default());
+        assert_eq!(
+            plan_vote_floor(classify_journal(&path).unwrap(), None, false),
+            VoteFloorPlan::None
+        );
+        assert_eq!(
+            plan_vote_floor(classify_journal(&path).unwrap(), None, true),
+            VoteFloorPlan::Abstain
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(classify_journal(&path).unwrap(), JournalState::Missing);
+
+        // Without the marker the same files are refused (truly partial).
+        std::fs::remove_file(journal_open_path(&path)).unwrap();
+        let error = classify_journal(&path).unwrap_err().to_string();
+        assert!(error.contains("partial (AM43)"), "{error}");
+        drop(FileVoteLog::open(path.clone()).unwrap());
+        assert!(classify_journal(&path).is_err());
+
+        // A damaged marker is refused, never read as present or absent.
+        for junk in [&b""[..], &b"N42O"[..], &[0u8; 16][..]] {
+            std::fs::write(journal_open_path(&path), junk).unwrap();
+            assert!(load_journal_open(&path).is_err());
+            assert!(classify_journal(&path).is_err());
+            assert!(record_journal_open(&path).is_err());
+        }
+
+        // With a vote record the marker plays no part.
+        std::fs::remove_file(journal_open_path(&path)).unwrap();
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote(5).unwrap();
+        drop(log);
+        record_journal_open(&path).unwrap();
+        assert!(matches!(
+            classify_journal(&path).unwrap(),
+            JournalState::Present(VoteLogRecord {
+                last_voted_view: 5,
+                vote_floor: 0,
+                ..
+            })
+        ));
     }
 
     #[test]

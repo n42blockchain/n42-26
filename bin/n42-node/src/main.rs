@@ -4856,6 +4856,14 @@ fn main() {
                         consensus_engine.abstain_without_vote_floor();
                     }
                     persistence::VoteFloorPlan::None => {
+                        // A start without a journal and a floor writes the lock
+                        // before any vote record (AM35); the marker lets the next
+                        // start tell that from a partial journal (AM43 rule 5).
+                        if journal_state == persistence::JournalState::Missing {
+                            persistence::record_journal_open(&vote_log_path).map_err(|e| {
+                                eyre::eyre!("failed to journal the journal-open marker: {e}")
+                            })?;
+                        }
                         info!(target: "n42::cli", journal = ?journal_state, "AM43: effective vote floor 0 (journal vote clocks only)");
                     }
                 }
