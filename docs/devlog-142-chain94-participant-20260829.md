@@ -315,3 +315,16 @@ cd /data/blockchain/scripts-qs && set -a && source /data/blockchain/faucet.env &
 ```
 
 The node is left running as validator 5.
+
+## Addendum 2026-12-14: --consensus-state-out is gov5-only and guarded
+
+Outside review (finding 4) of the lock/journal guard (main 0b5b5b53): the snapshot written by
+`n42-bootstrap --consensus-state-out` carries gov5's locked QC with the Round-2 watermark at gov5's
+R2 clock (v2) or closed at the current view (v1, no vote clocks), so its lock is below the R2 watermark
+and the node's guard (`persistence::restart_lock`) refuses that first start (always for v1).
+Ruling (coordinator, 2026-12-14): the mode now requires `--genesis`, refuses a Profile-1 genesis (a
+Profile-1 member starts at a checkpoint only from a CP1 bundle through `n42-init-snapshot --bundle`)
+and a genesis of another chain id, and refuses before writing any gov5 state whose lock is below its
+R2 watermark: unsupported, rebuild the member by sync from a peer. The flow above is therefore no
+longer usable for v1 state. Tests: `a_profile1_genesis_or_another_chain_is_refused`,
+`state_the_lock_journal_guard_would_refuse_is_not_written` (bin/n42-node/src/bootstrap_main.rs).

@@ -56,11 +56,24 @@ struct Args {
     /// Checkpoint-anchored mode: write only `consensus_state.json` for a
     /// member whose execution layer was initialised at the checkpoint by
     /// `n42-init-snapshot` (a chain whose history cannot be re-executed).
-    /// Requires `--gov5-hotstuff-state-hex`, `--checkpoint-block` and
-    /// `--checkpoint-hash`; the commit QC is verified against the validator
-    /// set and must name the checkpoint block.
-    #[arg(long, requires = "gov5_hotstuff_state_hex")]
+    /// Requires `--gov5-hotstuff-state-hex`, `--genesis`, `--checkpoint-block`
+    /// and `--checkpoint-hash`; the commit QC is verified against the
+    /// validator set and must name the checkpoint block.
+    ///
+    /// Not for Profile-1 chains: a Profile-1 genesis is refused (a Profile-1
+    /// member starts at a checkpoint only from a CP1 bundle through
+    /// `n42-init-snapshot --bundle`). Unsupported as well, and refused before
+    /// anything is written: gov5 state whose locked QC is below its Round-2
+    /// (CommitVote) watermark, which is always so for v1 state (no vote
+    /// clocks; the watermark is closed at the current view). The node's
+    /// lock/journal guard refuses to start from such state; rebuild the
+    /// member by sync from a peer instead.
+    #[arg(long, requires_all = ["gov5_hotstuff_state_hex", "genesis"])]
     consensus_state_out: Option<PathBuf>,
+    /// The chain's genesis file (checkpoint-anchored mode): its chain id must
+    /// equal `--chain-id`, and a Profile-1 genesis is refused.
+    #[arg(long, requires = "consensus_state_out")]
+    genesis: Option<PathBuf>,
     #[arg(long, requires = "consensus_state_out")]
     checkpoint_block: Option<u64>,
     #[arg(long, requires = "consensus_state_out")]
@@ -192,11 +205,57 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Checkpoint-anchored mode is for gov5 chains only: a Profile-1 genesis is
+/// refused, and the genesis must be the chain `--chain-id` names.
+fn refuse_profile1_genesis(raw: &serde_json::Value, chain_id: u64) -> eyre::Result<()> {
+    if n42_chainspec::profile1::raw_genesis_declares_profile(raw) {
+        return Err(eyre::eyre!(
+            "the genesis declares a Profile-1 chain; --consensus-state-out does not serve Profile-1 \
+             chains: a Profile-1 member starts at a checkpoint only from a CP1 bundle \
+             (n42-init-snapshot --bundle), or is rebuilt by sync from a peer"
+        ));
+    }
+    let genesis_chain_id = raw
+        .get("config")
+        .and_then(|config| config.get("chainId"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| eyre::eyre!("the genesis has no config.chainId"))?;
+    if genesis_chain_id != chain_id {
+        return Err(eyre::eyre!(
+            "the genesis is chain {genesis_chain_id}, --chain-id is {chain_id}"
+        ));
+    }
+    Ok(())
+}
+
+/// The node's lock/journal guard (`persistence::restart_lock`) refuses a start
+/// whose lock is below the Round-2 watermark; such state is refused here,
+/// before anything is written.
+fn refuse_lock_below_commit_watermark(snapshot: &ConsensusSnapshot) -> eyre::Result<()> {
+    if snapshot.locked_qc.view < snapshot.last_commit_voted_view {
+        return Err(eyre::eyre!(
+            "gov5 state has its locked QC at view {} below its Round-2 (CommitVote) watermark {} \
+             (always so for v1 state, which has no vote clocks); the node's lock/journal guard \
+             refuses to start from it. Unsupported: rebuild this member by sync from a peer",
+            snapshot.locked_qc.view,
+            snapshot.last_commit_voted_view
+        ));
+    }
+    Ok(())
+}
+
 fn write_checkpoint_consensus_state(args: &Args, config: &ConsensusConfig) -> eyre::Result<()> {
     let out = args
         .consensus_state_out
         .as_ref()
         .expect("checkpoint mode is selected by this argument");
+    let genesis_path = args
+        .genesis
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("--consensus-state-out requires --genesis"))?;
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(genesis_path)?)
+        .map_err(|error| eyre::eyre!("genesis {}: {error}", genesis_path.display()))?;
+    refuse_profile1_genesis(&raw, args.chain_id)?;
     let state_hex = args
         .gov5_hotstuff_state_hex
         .as_ref()
@@ -248,6 +307,7 @@ fn write_checkpoint_consensus_state(args: &Args, config: &ConsensusConfig) -> ey
     snapshot
         .validate()
         .map_err(|error| eyre::eyre!("consensus snapshot is inconsistent: {error}"))?;
+    refuse_lock_below_commit_watermark(&snapshot)?;
     save_consensus_state(out, &snapshot)?;
     println!(
         "wrote {} view={} locked_qc_view={} committed_qc_view={} committed_block={} {}",
@@ -456,6 +516,34 @@ mod gov5_recovery_tests {
         let snapshot = snapshot_from_gov5_state(&hex::encode(state(false)), 42, &[], 0).unwrap();
         assert_eq!(snapshot.last_voted_view, 9);
         assert_eq!(snapshot.last_commit_voted_view, 9);
+    }
+    #[test]
+    fn a_profile1_genesis_or_another_chain_is_refused() {
+        let p1 = serde_json::json!({"config": {"chainId": 94, "n42Profile": 1}});
+        let error = refuse_profile1_genesis(&p1, 94).unwrap_err().to_string();
+        assert!(error.contains("Profile-1"), "{error}");
+        let case_variant = serde_json::json!({"Config": {"chainId": 94, "N42PROFILE": 1}});
+        assert!(refuse_profile1_genesis(&case_variant, 94).is_err());
+        let gov5 = serde_json::json!({"config": {"chainId": 94}});
+        refuse_profile1_genesis(&gov5, 94).unwrap();
+        assert!(refuse_profile1_genesis(&gov5, 95).is_err());
+        assert!(refuse_profile1_genesis(&serde_json::json!({"config": {}}), 94).is_err());
+    }
+    #[test]
+    fn state_the_lock_journal_guard_would_refuse_is_not_written() {
+        // v1: no vote clocks, the R2 watermark is closed at the current view (9),
+        // above the locked QC.
+        let v1 = snapshot_from_gov5_state(&hex::encode(state(false)), 42, &[], 0).unwrap();
+        assert!(v1.locked_qc.view < v1.last_commit_voted_view);
+        let error = refuse_lock_below_commit_watermark(&v1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("rebuild this member by sync"), "{error}");
+        let mut v2 = snapshot_from_gov5_state(&hex::encode(state(true)), 42, &[], 0).unwrap();
+        v2.last_commit_voted_view = v2.locked_qc.view;
+        refuse_lock_below_commit_watermark(&v2).unwrap();
+        v2.last_commit_voted_view += 1;
+        assert!(refuse_lock_below_commit_watermark(&v2).is_err());
     }
     #[test]
     fn v2_truncation_and_trailing_data_fail_closed() {
