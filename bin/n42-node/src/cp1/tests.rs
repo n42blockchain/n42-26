@@ -623,14 +623,27 @@ impl Gov5Vector {
     pub(crate) const SHA256: &'static str =
         "86692c45ef570fc781303d2f0063f2f7f2a8eb91f88deae96864ff28a61d33df";
 
+    /// gov5 a3f845273's v3: v2's chain, its `bundle.json` with
+    /// `empty_counts_complete` and the three empty-account counters.
+    pub(crate) const V3_SHA256: &'static str =
+        "d39d234f468d3dabba6ae52012940079c702b8bf1650195f8d45917eae0c5015";
+
     /// The vector's bundle files and `genesis.json` in a fresh directory
     /// (bundle under `bundle/`).
     pub(crate) fn load() -> Self {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cp1_next_block_vector_v2.json");
+        Self::load_file("testdata/cp1_next_block_vector_v2.json", Self::SHA256)
+    }
+
+    /// v3 (see [`Self::V3_SHA256`]).
+    pub(crate) fn load_v3() -> Self {
+        Self::load_file("testdata/cp1_next_block_vector_v3.json", Self::V3_SHA256)
+    }
+
+    fn load_file(name: &str, sha256: &str) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
         assert_eq!(
             sha256_file(&path).unwrap(),
-            Self::SHA256,
+            sha256,
             "the vector as gov5 shipped it"
         );
         let json: serde_json::Value =
@@ -918,4 +931,37 @@ fn the_manifest_counters_must_equal_the_bundle() {
     });
     let error = fixture.verify().unwrap_err().to_string();
     assert!(error.contains("but no retained_empty"), "{error}");
+}
+
+/// v2 (the pin exporter's shape: counters without `empty_counts_complete`)
+/// and v3 (gov5 a3f845273: the flag and the three empty-account counters,
+/// all 0) are both accepted; v2's retained_empty is "not counted by the
+/// exporter", v3's is compared.
+#[test]
+fn gov5_vectors_v2_and_v3_manifest_counters() {
+    for (vector, counted) in [(Gov5Vector::load(), false), (Gov5Vector::load_v3(), true)] {
+        let chain = vector.chain();
+        let verified = verify_bundle(&vector.bundle(), &chain).unwrap();
+        assert_eq!(
+            verified.manifest.extra.contains_key(EMPTY_COUNTS_COMPLETE),
+            counted
+        );
+        let lines = check_manifest_counts(
+            &verified.manifest,
+            verified.accounts,
+            verified.slots,
+            verified.tree.len() as u64,
+            verified.dump.retained_empty,
+        )
+        .unwrap();
+        println!("v3={counted}: {lines:?}");
+        assert_eq!(lines[0], "accounts: 13, manifest 13");
+        assert_eq!(lines[1], "storage_slots: 13, manifest 13");
+        assert_eq!(lines[2], "qmdb_live_leaves: 26, manifest 26");
+        if counted {
+            assert_eq!(lines[3], "retained_empty: 0, manifest 0");
+        } else {
+            assert_eq!(lines[3], "retained_empty: 0 (not counted by the exporter)");
+        }
+    }
 }
