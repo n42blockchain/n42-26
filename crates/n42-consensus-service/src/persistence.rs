@@ -794,6 +794,13 @@ pub fn load_durable_lock(vote_log_path: &Path) -> io::Result<Option<QuorumCertif
 /// its view). A deleted `locked_qc.bin` under a journal with a CommitVote above
 /// the snapshot's lock is refused: the error tells the operator not to delete
 /// files or lower the floor, and to rebuild the member by sync from a peer.
+///
+/// Unsupported: consensus state written before cacc66e9 (2026-11-02, the
+/// lock made durable before the R2 record) or migrated from a pre-v5
+/// snapshot or an 8-byte vote log. Those migrations set the R2 watermark to
+/// the R1 watermark, which is normally above the lock, and older binaries
+/// wrote the R2 record without `locked_qc.bin`; such a data directory can be
+/// refused with no tampering and is rebuilt by sync from a peer.
 pub fn restart_lock(
     snapshot_lock: QuorumCertificate,
     durable_lock: Option<QuorumCertificate>,
