@@ -390,7 +390,9 @@ fn v3_main_write_sets_and_roots_equal_gov5() {
 /// written as an empty account) and is touched by a zero-value transfer is
 /// removed by EIP-161: its leaf gets a delete op, as gov5 deletes the leaf.
 /// V3 `empty-account-touch` with its recipient added to the genesis as an
-/// empty account.
+/// empty account. 26-only, no cross-client reference: gov5 has not published
+/// ops or a root for this variant, so it checks the delete op and gov5's
+/// other ops only, and is not counted as a cross-client vector.
 #[test]
 fn a_touched_existing_empty_account_gets_a_delete_op() {
     use alloy_consensus::Transaction;
