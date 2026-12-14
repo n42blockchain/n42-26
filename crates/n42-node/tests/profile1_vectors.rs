@@ -262,22 +262,37 @@ struct V3Block {
 /// Runs a V3 file's blocks in order, each on the post-state of the one
 /// before (ours, so a difference carries forward and shows where it starts).
 fn run_v3(file: &str) -> (B256, B256, Vec<V3Block>) {
-    run_v3_on(&vector(file))
+    run_v3_on(&vector(file), &[])
 }
 
 /// [`run_v3`] on a vector value (a test may change its alloc additions).
-fn run_v3_on(vector: &Value) -> (B256, B256, Vec<V3Block>) {
+/// `empty_leaves`: accounts that hold gov5's empty-account leaf `[0]` before
+/// block 1 (the genesis tree keeps none), as a retained leaf of an earlier
+/// block would; the genesis-root check is then skipped.
+fn run_v3_on(vector: &Value, empty_leaves: &[Address]) -> (B256, B256, Vec<V3Block>) {
     let (spec, config) = chain(&vector["allocAdditions"]);
     let evm = N42EvmConfig::new(spec.clone());
     let blocks = vector["blocks"].as_array().expect("blocks");
 
     let mut tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
     let genesis_root = B256::from(tree.root());
-    assert_eq!(
-        spec.genesis_header().state_root,
-        genesis_root,
-        "the genesis header carries the QMDB root"
-    );
+    if empty_leaves.is_empty() {
+        assert_eq!(
+            spec.genesis_header().state_root,
+            genesis_root,
+            "the genesis header carries the QMDB root"
+        );
+    } else {
+        let mut seeds: Vec<_> = empty_leaves
+            .iter()
+            .map(|who| n42_twig_core::qmdb_compat::QmdbOperation {
+                key: n42_twig_core::qmdb_compat::gov5_account_key(&who.0.0),
+                value: Some(vec![0]),
+            })
+            .collect();
+        seeds.sort_by_key(|op| op.key);
+        tree.apply_sorted_ops(seeds).expect("the seeded empty leaves");
+    }
 
     let mut db = genesis_state(&spec);
     let mut out = Vec::new();
@@ -412,13 +427,11 @@ fn a_touched_existing_empty_account_gets_a_delete_op() {
     let (spec, _) = chain(&vector["allocAdditions"]);
     let tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
     let key = n42_twig_core::qmdb_compat::gov5_account_key(&target.0.0);
-    assert_eq!(
-        tree.get(&key),
-        Some(&[0u8][..]),
-        "the empty account is a live empty leaf"
-    );
+    // The Profile-1 genesis tree drops empty alloc accounts; the retained
+    // `[0]` leaf is seeded by `run_v3_on`.
+    assert_eq!(tree.get(&key), None);
 
-    let (_, _, blocks) = run_v3_on(&vector);
+    let (_, _, blocks) = run_v3_on(&vector, &[target]);
     let block = blocks
         .iter()
         .find(|block| block.case == "empty-account-touch")
