@@ -96,6 +96,11 @@ struct Args {
     /// calldata, and the sender recovered from the signed transaction), then exit.
     #[arg(long)]
     vector: Option<String>,
+    /// Pool-pruning probe: send `--senders` x `--nonces` plain 21,000-gas transfers
+    /// (1 wei from sender i to sender i+1, an existing account) to this JSON-RPC URL
+    /// with eth_sendRawTransaction, nonce round by nonce round, then exit.
+    #[arg(long)]
+    rpc_transfers: Option<String>,
 }
 
 const SENDER_DOMAIN: &[u8] = b"n42-txflood-sender-v1";
@@ -294,6 +299,85 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
+/// One JSON-RPC POST over a fresh HTTP/1.1 connection; returns the body.
+fn rpc_post(url: &str, body: &str) -> std::io::Result<String> {
+    let rest = url.trim_start_matches("http://");
+    let (host, path) = rest
+        .split_once('/')
+        .map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
+    let mut stream = TcpStream::connect(host)?;
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response
+        .split_once("\r\n\r\n")
+        .map_or(String::new(), |(_, b)| b.to_owned()))
+}
+
+fn rpc_transfers(args: &Args, url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let keys: Vec<PrivateKeySigner> = (0..args.senders as u64)
+        .into_par_iter()
+        .map(|i| sender_key(args.offset, i))
+        .collect();
+    let started = Instant::now();
+    let (mut sent, mut errors) = (0u64, 0u64);
+    let mut first_error = None;
+    for nonce in args.start_nonce..args.start_nonce + args.nonces {
+        let raws: Vec<String> = (0..args.senders)
+            .into_par_iter()
+            .map(|i| {
+                let tx = TxEip1559 {
+                    chain_id: args.chain_id,
+                    nonce,
+                    gas_limit: 21_000,
+                    max_fee_per_gas: args.max_fee,
+                    max_priority_fee_per_gas: args.priority_fee,
+                    to: TxKind::Call(keys[(i + 1) % args.senders].address()),
+                    value: U256::from(1),
+                    input: Bytes::new(),
+                    access_list: Default::default(),
+                };
+                let signature = keys[i].sign_hash_sync(&tx.signature_hash()).expect("sign");
+                let mut out = Vec::with_capacity(120);
+                tx.into_signed(signature).encode_2718(&mut out);
+                hex::encode_prefixed(out)
+            })
+            .collect();
+        for chunk in raws.chunks(args.batch_size.max(1)) {
+            let body = serde_json::to_string(
+                &chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(id, raw)| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"eth_sendRawTransaction","params":[raw]}))
+                    .collect::<Vec<_>>(),
+            )?;
+            let reply: serde_json::Value = serde_json::from_str(&rpc_post(url, &body)?)?;
+            for item in reply.as_array().ok_or("batch reply")? {
+                sent += 1;
+                if let Some(error) = item.get("error") {
+                    errors += 1;
+                    first_error.get_or_insert_with(|| error.to_string());
+                }
+            }
+        }
+    }
+    println!(
+        "rpc transfers: sent {sent} errors {errors} in {:.1}s (chain {} max_fee {} priority {}){}",
+        started.elapsed().as_secs_f64(),
+        args.chain_id,
+        args.max_fee,
+        args.priority_fee,
+        first_error
+            .map(|e| format!("; first error {e}"))
+            .unwrap_or_default()
+    );
+    Ok(())
+}
+
 fn encode_batch(transactions: &[(Vec<u8>, Address)]) -> Vec<u8> {
     let body: usize = transactions.iter().map(|(tx, _)| 2 + tx.len() + 20).sum();
     let mut out = Vec::with_capacity(4 + body);
@@ -308,6 +392,9 @@ fn encode_batch(transactions: &[(Vec<u8>, Address)]) -> Vec<u8> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if let Some(url) = &args.rpc_transfers {
+        return rpc_transfers(&args, url);
+    }
     if let Some(path) = &args.vector {
         return check_vector(path);
     }
