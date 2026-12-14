@@ -229,6 +229,25 @@ fn restart(state_dir: &Path, vote_log: &Path) -> ConsensusService {
 /// Live run until the crash: an optional Round-1 vote for B in 15 (snapshot
 /// saved at 15), then the snapshot disk fails, TC(15) moves the node to 16,
 /// and it either votes Round 1 for C or sends Timeout(16).
+/// Whether a directory without write permission refuses a write here. The
+/// stale-snapshot tests make the snapshot save fail that way; run as root
+/// (or with `CAP_DAC_OVERRIDE`) the write succeeds and the scenario cannot
+/// be set up, so those tests skip with a message instead of failing.
+fn read_only_dirs_refuse_writes() -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = std::fs::write(dir.path().join("probe"), b"x").is_err();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !refused {
+        eprintln!(
+            "SKIPPED: a read-only directory accepted a write (running as root or with \
+             CAP_DAC_OVERRIDE?); this test needs the snapshot save to fail, so it cannot \
+             set up its scenario here. Run it as an unprivileged user."
+        );
+    }
+    refused
+}
+
 async fn live_until_crash(state_dir: &Path, vote_log: &Path, timeout16: bool, vote15: bool) {
     let state = state_dir.join("consensus_state.json");
     let (engine, rx) = engine_at(15, QuorumCertificate::genesis(), 14, 14, vote_log);
@@ -311,6 +330,9 @@ async fn after_restart(
 /// PrepareQC, with or without the AM42 start entry. None signs CommitVote(15).
 #[tokio::test]
 async fn no_commit_vote_below_the_round1_watermark_after_a_stale_restart() {
+    if !read_only_dirs_refuse_writes() {
+        return;
+    }
     for (timeout16, vote15) in [(false, true), (false, false), (true, true), (true, false)] {
         for (import_first, am42_entry) in
             [(true, true), (false, true), (true, false), (false, false)]
@@ -557,6 +579,9 @@ async fn round1_below_live_commit_vote(drop_lock: bool) -> Vec<u64> {
 
 #[tokio::test]
 async fn no_round1_vote_below_a_live_commit_vote_after_a_stale_restart() {
+    if !read_only_dirs_refuse_writes() {
+        return;
+    }
     assert!(round1_below_live_commit_vote(false).await.is_empty());
     assert!(
         round1_below_live_commit_vote(true).await.is_empty(),
