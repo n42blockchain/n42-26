@@ -49,6 +49,12 @@ struct Args {
     /// their key, so they are not among the secp256k1 test senders).
     #[arg(long, requires = "alt_sig")]
     alt_sig_fund: Option<PathBuf>,
+    /// JSON object of extra genesis accounts (`{"0x…": {"code":…, "storage":…,
+    /// "balance":…, "nonce":…}}`), e.g. the W2 token contracts from
+    /// `/data/n42-build/perf/W2/genesis_alloc.py`. An entry may not collide
+    /// with any other genesis account.
+    #[arg(long)]
+    extra_alloc: Option<PathBuf>,
 }
 
 fn write_new(path: &Path, data: &[u8]) -> eyre::Result<()> {
@@ -233,6 +239,17 @@ fn generate(args: Args) -> eyre::Result<()> {
             alt_sig_funded += 1;
         }
     }
+    let mut extra_accounts = 0usize;
+    if let Some(path) = &args.extra_alloc {
+        let extra: BTreeMap<Address, serde_json::Value> = serde_json::from_slice(&fs::read(path)?)?;
+        for (address, account) in extra {
+            eyre::ensure!(
+                alloc.insert(address, account).is_none(),
+                "extra account {address} collides with another genesis account"
+            );
+            extra_accounts += 1;
+        }
+    }
     let mut genesis_value = json!({
         "config": {
             "chainId":args.chain_id,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,
@@ -332,7 +349,7 @@ fn generate(args: Args) -> eyre::Result<()> {
         "snapshot":{"block_number":0,"block_hash":hash,"state_root":native.header.state_root},
         "ports":{"http":23400,"auth":23500,"metrics":23600,"consensus":33400,"p2p":31400,"mobile":9840,"ingest":34400},
         "senders":args.senders,"recipients":args.recipients,"gas_limit":args.gas_limit,
-        "alt_sig_tx":args.alt_sig,"alt_sig_funded":alt_sig_funded,
+        "alt_sig_tx":args.alt_sig,"alt_sig_funded":alt_sig_funded,"extra_accounts":extra_accounts,
         "max_txs_per_block":args.max_txs_per_block,"build_budget_ms":args.slot_ms,"artifacts_sha256":artifact_hashes,"runtime_sha256":runtime_hashes,
         "source":"new genesis; no existing chain snapshot or signed roster was altered",
         "recipient_rule":"last20(keccak256(UTF8(n42-recipient-{decimal index})))",
