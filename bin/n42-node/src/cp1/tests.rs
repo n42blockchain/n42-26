@@ -843,8 +843,9 @@ fn review_the_streaming_check_refuses_the_same_way() {
 }
 
 /// Cutover gate: the export's counters in `bundle.json` must equal this
-/// init's accounts, slots, live keys and retained empty leaves; a counter the
-/// manifest lacks is reported as absent, not read as 0.
+/// init's accounts, slots and live keys; `retained_empty` counts only with
+/// `empty_counts_complete: true`. A counter the manifest lacks is reported,
+/// not read as 0.
 #[test]
 fn the_manifest_counters_must_equal_the_bundle() {
     let fixture = Fixture::new(3, 1);
@@ -854,21 +855,31 @@ fn the_manifest_counters_must_equal_the_bundle() {
         verified.slots,
         verified.tree.len() as u64,
     );
-    // An old manifest: no counters, accepted, each reported absent.
+    // A manifest without counters: accepted, each reported.
     let lines = check_manifest_counts(&verified.manifest, accounts, slots, live, 0).unwrap();
     assert!(
-        lines
+        lines[..3]
             .iter()
             .all(|line| line.contains("not in the manifest")),
         "{lines:?}"
     );
+    assert!(
+        lines[3].contains("not counted by the exporter"),
+        "{lines:?}"
+    );
 
-    let counters = |m: &mut Manifest, a: u64, s: u64, l: u64, r: u64| {
+    let counters = |m: &mut Manifest, a: u64, s: u64, l: u64, r: u64, complete: Option<bool>| {
         for (name, value) in MANIFEST_COUNTERS.into_iter().zip([a, s, l, r]) {
             m.extra.insert(name.to_owned(), serde_json::json!(value));
         }
+        if let Some(complete) = complete {
+            m.extra.insert(
+                EMPTY_COUNTS_COMPLETE.to_owned(),
+                serde_json::json!(complete),
+            );
+        }
     };
-    fixture.write_manifest(|m| counters(m, accounts, slots, live, 0));
+    fixture.write_manifest(|m| counters(m, accounts, slots, live, 0, Some(true)));
     fixture.verify().unwrap();
     for (a, s, l, r) in [
         (accounts + 1, slots, live, 0),
@@ -878,13 +889,33 @@ fn the_manifest_counters_must_equal_the_bundle() {
         // Swapped accounts and slots.
         (slots, accounts, live, 0),
     ] {
-        fixture.write_manifest(|m| counters(m, a, s, l, r));
-        let error = fixture.verify().unwrap_err().to_string();
-        assert!(error.contains("differ from its manifest"), "{error}");
+        for complete in [Some(true), Some(false), None] {
+            fixture.write_manifest(|m| counters(m, a, s, l, r, complete));
+            let outcome = fixture.verify();
+            // retained_empty differs only: refused only when it is counted.
+            if (a, s, l) == (accounts, slots, live) && complete != Some(true) {
+                outcome.unwrap();
+            } else {
+                let error = outcome.unwrap_err().to_string();
+                assert!(error.contains("differ from its manifest"), "{error}");
+            }
+        }
     }
     fixture.write_manifest(|m| {
         m.extra
             .insert("accounts".to_owned(), serde_json::json!("many"));
     });
     assert!(fixture.verify().is_err());
+    fixture.write_manifest(|m| {
+        m.extra
+            .insert(EMPTY_COUNTS_COMPLETE.to_owned(), serde_json::json!("yes"));
+    });
+    assert!(fixture.verify().is_err());
+    // The flag true with retained_empty missing: refused.
+    fixture.write_manifest(|m| {
+        counters(m, accounts, slots, live, 0, Some(true));
+        m.extra.remove("retained_empty");
+    });
+    let error = fixture.verify().unwrap_err().to_string();
+    assert!(error.contains("but no retained_empty"), "{error}");
 }
