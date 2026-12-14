@@ -108,6 +108,7 @@ fn main() -> eyre::Result<()> {
             .ok_or_else(|| eyre::eyre!("no hash 0"))?,
     );
 
+    drop(provider);
     let started = Instant::now();
     let (mut blocks, mut txs, mut mismatches) = (0u64, 0u64, 0u64);
     let env_u64 = |name: &str, default: u64| -> eyre::Result<u64> {
@@ -119,6 +120,9 @@ fn main() -> eyre::Result<()> {
         (u64::MAX, 0u64, 0u64, u64::MAX);
     let mut last_root = genesis_root;
     for number in from..=to {
+        // A fresh read transaction per block: MDBX times a read transaction
+        // out after a few minutes, and a full run takes much longer.
+        let provider = factory.provider()?;
         let block = provider
             .recovered_block(number.into(), TransactionVariant::WithHash)?
             .ok_or_else(|| eyre::eyre!("block {number} has no stored body"))?;
