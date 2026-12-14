@@ -763,6 +763,56 @@ pub fn load_durable_lock(vote_log_path: &Path) -> io::Result<Option<QuorumCertif
         .map_err(|e| invalid(&e.to_string()))
 }
 
+/// The lock a restart honours ([`higher_lock`] of the two copies), or why the
+/// start is refused (lock-journal guard).
+///
+/// The lock and the vote journal are separate files, each checked only for
+/// its own integrity. Every CommitVote path writes, in this order: the
+/// in-memory lock moved to the PrepareQC of the vote's view (`process_prepare_qc`,
+/// the leader's `try_form_prepare_qc`), then `locked_qc.bin` (temp file,
+/// fdatasync, rename, directory fsync), then the R2 watermark in the vote
+/// log, then the signature. A crash anywhere in that sequence leaves a lock
+/// at or above the journal's R2 watermark, and the snapshot is written from
+/// the in-memory state, whose lock is never below its own R2 watermark. So
+/// a lock below `last_commit_voted_view` only comes from a lowered copy (a
+/// partial restore from an old backup). Such a node would honour a lock
+/// older than the block it commit-voted and could sign a Round-1 vote for a
+/// sibling of it, so it does not start.
+///
+/// The two copies at the same view with different blocks cannot both be
+/// genuine (one view certifies one block), so that start is refused too. The
+/// vote journal records views only, not the commit-voted block, so the lock's
+/// block cannot be compared with the journal's.
+pub fn restart_lock(
+    snapshot_lock: QuorumCertificate,
+    durable_lock: Option<QuorumCertificate>,
+    last_commit_voted_view: u64,
+) -> Result<QuorumCertificate, String> {
+    const REBUILD: &str = "the consensus state was altered (a partial restore from a copy?); \
+        never restore consensus state from a backup: keep this validator down and rebuild it by sync from a peer";
+    if let Some(durable) = &durable_lock
+        && durable.view == snapshot_lock.view
+        && durable.view > 0
+        && durable.block_hash != snapshot_lock.block_hash
+    {
+        return Err(format!(
+            "refusing start: the snapshot lock and the durable lock (locked_qc.bin) are both at view {} \
+             but certify different blocks ({} and {}); {REBUILD}",
+            durable.view, snapshot_lock.block_hash, durable.block_hash
+        ));
+    }
+    let lock = higher_lock(snapshot_lock, durable_lock);
+    if lock.view < last_commit_voted_view {
+        return Err(format!(
+            "refusing start: the restored lock is at view {} (block {}) but the vote journal records a \
+             CommitVote in view {last_commit_voted_view}; a lock below the last CommitVote view is never \
+             written by this node; {REBUILD}",
+            lock.view, lock.block_hash
+        ));
+    }
+    Ok(lock)
+}
+
 /// Picks the lock a restart must honour.
 pub fn higher_lock(
     snapshot_lock: QuorumCertificate,
@@ -1243,6 +1293,48 @@ mod tests {
         assert_eq!(higher_lock(lock_at(5), durable.clone()).view, 9);
         assert_eq!(higher_lock(lock_at(12), durable).view, 12);
         assert_eq!(higher_lock(lock_at(5), None).view, 5);
+    }
+
+    /// Lock-journal guard: the lock a restart honours is never below the
+    /// journal's last CommitVote view, and two lock copies at one view must
+    /// name one block.
+    #[test]
+    fn restart_lock_refuses_a_lock_below_the_commit_watermark_or_split_copies() {
+        // At or above the watermark, from either copy: the higher one.
+        assert_eq!(
+            restart_lock(lock_at(9), Some(lock_at(7)), 9).unwrap().view,
+            9
+        );
+        assert_eq!(
+            restart_lock(lock_at(5), Some(lock_at(9)), 9).unwrap().view,
+            9
+        );
+        assert_eq!(restart_lock(lock_at(12), None, 9).unwrap().view, 12);
+        assert_eq!(
+            restart_lock(QuorumCertificate::genesis(), None, 0)
+                .unwrap()
+                .view,
+            0
+        );
+        // Both copies below the watermark: refused, naming both values.
+        let refusal = restart_lock(lock_at(5), Some(lock_at(7)), 9).unwrap_err();
+        assert!(
+            refusal.contains("view 7") && refusal.contains("view 9"),
+            "{refusal}"
+        );
+        assert!(restart_lock(QuorumCertificate::genesis(), None, 1).is_err());
+        // One view, two blocks: refused, even above the watermark.
+        let other = QuorumCertificate {
+            block_hash: B256::repeat_byte(0x3B),
+            ..lock_at(9)
+        };
+        let refusal = restart_lock(lock_at(9), Some(other.clone()), 4).unwrap_err();
+        assert!(
+            refusal.contains("view 9") && refusal.contains("different blocks"),
+            "{refusal}"
+        );
+        // The same block in both copies is not a split.
+        assert_eq!(restart_lock(other.clone(), Some(other), 9).unwrap().view, 9);
     }
 
     #[test]

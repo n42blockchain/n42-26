@@ -4601,6 +4601,11 @@ fn main() {
                             "durable vote log is ahead of the snapshot; retaining vote floors while waiting for a QC/TC view transition"
                         );
                     }
+                    // Lock-journal guard: a lock below the last CommitVote view
+                    // (or two lock copies disagreeing at one view) refuses the start.
+                    let restored_lock =
+                        persistence::restart_lock(snapshot.locked_qc, durable_lock, lcvv)
+                            .map_err(|refusal| eyre::eyre!(refusal))?;
                     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
                         my_index,
                         secret_key,
@@ -4609,7 +4614,7 @@ fn main() {
                         consensus_config.max_timeout_ms,
                         output_tx,
                         recovered_view,
-                        persistence::higher_lock(snapshot.locked_qc, durable_lock),
+                        restored_lock,
                         snapshot.last_committed_qc,
                         snapshot.consecutive_timeouts,
                         lvv,
