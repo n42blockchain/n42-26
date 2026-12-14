@@ -1083,6 +1083,12 @@ const K9_MARKER: &str = "paused";
 /// Child option: start on a snapshot alone (no vote log, no `locked_qc.bin`),
 /// the AM43 "missing journal" start, so the first vote is the CommitVote.
 const K9_FRESH: &str = "N42_REVIEW_K9_FRESH";
+/// review2 child option (with `K9_FRESH`): main.rs's order, the vote log
+/// opened (32 zero bytes) before the journal-open marker is written.
+const K9_MAIN_ORDER: &str = "N42_REVIEW2_K9_MAIN_ORDER";
+/// review2 child option (with `K9_MAIN_ORDER`): park just `before` or
+/// `after` `record_journal_open`.
+const K9_PARK_MARK: &str = "N42_REVIEW2_K9_PARK_MARK";
 
 /// The real file I/O, except that it can park the process inside the R2
 /// watermark write of one view: before the `pwrite` (the lock is already
@@ -1150,7 +1156,7 @@ async fn k9_child(dir: &Path) {
         seed[..8].copy_from_slice(&14u64.to_le_bytes());
         seed[8..16].copy_from_slice(&14u64.to_le_bytes());
         std::fs::write(&vote_log, seed).unwrap();
-    } else {
+    } else if std::env::var(K9_MAIN_ORDER).is_err() {
         // main.rs on a missing journal with plan `None`: the journal-open
         // marker, durable before consensus starts.
         assert_eq!(
@@ -1164,7 +1170,26 @@ async fn k9_child(dir: &Path) {
         after,
         marker: dir.join(K9_MARKER),
     });
-    let log = Arc::new(FileVoteLog::open_with_io(vote_log, io).unwrap());
+    let main_order = fresh && std::env::var(K9_MAIN_ORDER).is_ok();
+    if main_order {
+        // review2: main.rs's own order: classify (2950), FileVoteLog::open
+        // (2969, creates the 32-byte all-zero log), then the marker (4862).
+        assert_eq!(
+            persistence::classify_journal(&vote_log).unwrap(),
+            persistence::JournalState::Missing
+        );
+    }
+    let log = Arc::new(FileVoteLog::open_with_io(vote_log.clone(), io.clone()).unwrap());
+    if main_order {
+        let park_mark = std::env::var(K9_PARK_MARK).ok();
+        if park_mark.as_deref() == Some("before") {
+            io.park();
+        }
+        persistence::record_journal_open(&vote_log).unwrap();
+        if park_mark.as_deref() == Some("after") {
+            io.park();
+        }
+    }
     let (output_tx, rx) = mpsc::channel(256);
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         u32::from(ME),
@@ -1500,4 +1525,499 @@ async fn review_a_commit_without_a_vote_after_a_journal_free_start_restarts() {
         .unwrap_err()
         .to_string();
     assert!(refusal.contains("partial (AM43)"), "{refusal}");
+}
+
+// ── review2 (task 19): the journal-open marker inside vote_log.bin ──────────
+//
+// Tests written for the review of b1a4e950. They state the behaviour found,
+// not a requirement: where a test asserts that a start passes, that is the
+// finding, not an endorsement.
+
+const REVIEW2_K9_TEST: &str = "orchestrator::tests::r2_after_r1_restart::review_kill9_during_commit_votes_never_leaves_a_refused_start";
+
+/// Spawns the kill -9 child on a missing journal in main.rs's order
+/// (classify, open the vote log, write the marker, then consensus), with
+/// `envs`; waits for it to park (`sleep_ms` `None`) or sleeps `sleep_ms`,
+/// then SIGKILLs it and returns its data directory.
+fn review2_kill(envs: &[(&str, String)], sleep_ms: Option<u64>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        REVIEW2_K9_TEST,
+        "--exact",
+        "--nocapture",
+        "--test-threads",
+        "1",
+    ])
+    .env(K9_ROLE, dir.path())
+    .env(K9_FRESH, "1")
+    .env(K9_MAIN_ORDER, "1")
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.spawn().unwrap();
+    match sleep_ms {
+        Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+        None => {
+            let start = std::time::Instant::now();
+            while !dir.path().join(K9_MARKER).exists() {
+                assert!(start.elapsed().as_secs() < 120, "child never parked");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+    child.kill().unwrap(); // SIGKILL
+    child.wait().unwrap();
+    dir
+}
+
+/// What one start of main.rs does with the files: classify the journal
+/// (2950; an error is the refusal), open the vote log (2969), write the
+/// marker on a missing journal (plan `None`, 4862), then the restore branch
+/// when a snapshot exists (`k9_restart`: `restart_lock` and the harness's
+/// restart). Returns the classification, the vote log's length after the
+/// start and the restored (lock view, R2 watermark) when a snapshot exists.
+#[allow(clippy::type_complexity)]
+fn review2_start(
+    dir: &Path,
+) -> Result<(persistence::JournalState, u64, Option<(u64, u64)>), String> {
+    let vote_log = dir.join("vote_log.bin");
+    let journal = persistence::classify_journal(&vote_log).map_err(|e| e.to_string())?;
+    drop(FileVoteLog::open(vote_log.clone()).map_err(|e| e.to_string())?);
+    if journal == persistence::JournalState::Missing {
+        persistence::record_journal_open(&vote_log).map_err(|e| e.to_string())?;
+    }
+    let len = std::fs::metadata(&vote_log).unwrap().len();
+    let restored = match k9_restart(dir) {
+        None => None,
+        Some(result) => Some(result?),
+    };
+    Ok((journal, len, restored))
+}
+
+/// Task 19 question 2: a real kill -9 parked at each point from the marker
+/// to the first R2 record, in main.rs's order, then two starts each. No
+/// point is refused, every restart keeps the lock at or above the R2
+/// watermark, and the marker is never lost by a start.
+#[test]
+fn review2_kill9_at_each_point_from_the_marker_to_the_first_r2_record_restarts() {
+    use persistence::JournalState::{Missing, Present};
+    let lock_of = |dir: &Path| {
+        load_durable_lock(&dir.join("vote_log.bin"))
+            .unwrap()
+            .map(|qc| qc.view)
+    };
+    let open_of = |dir: &Path| persistence::load_journal_open(&dir.join("vote_log.bin")).unwrap();
+    let len_of = |dir: &Path| std::fs::metadata(dir.join("vote_log.bin")).unwrap().len();
+
+    // 1. Vote log opened (32 zero bytes), marker not yet written.
+    let d = review2_kill(&[(K9_PARK_MARK, "before".into())], None);
+    assert_eq!(
+        (len_of(d.path()), open_of(d.path()), lock_of(d.path())),
+        (32, false, None)
+    );
+    for _ in 0..2 {
+        assert_eq!(review2_start(d.path()).unwrap(), (Missing, 40, None));
+    }
+
+    // 2. Marker written and synced, nothing else yet.
+    let d = review2_kill(&[(K9_PARK_MARK, "after".into())], None);
+    assert_eq!(
+        (len_of(d.path()), open_of(d.path()), lock_of(d.path())),
+        (40, true, None)
+    );
+    for _ in 0..2 {
+        assert_eq!(review2_start(d.path()).unwrap(), (Missing, 40, None));
+    }
+
+    // 3. First CommitVote: lock QC(15) renamed into place, R2 record not
+    //    written (the former review-B window).
+    let d = review2_kill(
+        &[(K9_PAUSE_VIEW, "15".into()), (K9_PAUSE_AT, "before".into())],
+        None,
+    );
+    assert_eq!(
+        (len_of(d.path()), open_of(d.path()), lock_of(d.path())),
+        (40, true, Some(15))
+    );
+    assert!(
+        load_vote_log(&d.path().join("vote_log.bin"))
+            .unwrap()
+            .is_empty()
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            review2_start(d.path()).unwrap(),
+            (Missing, 40, Some((15, 14)))
+        );
+    }
+
+    // 4. First R2 record written and synced (not yet signed out).
+    let d = review2_kill(
+        &[(K9_PAUSE_VIEW, "15".into()), (K9_PAUSE_AT, "after".into())],
+        None,
+    );
+    assert_eq!(
+        (len_of(d.path()), open_of(d.path()), lock_of(d.path())),
+        (40, true, Some(15))
+    );
+    for _ in 0..2 {
+        let (journal, len, restored) = review2_start(d.path()).unwrap();
+        assert!(
+            matches!(journal, Present(r) if r.last_commit_voted_view == 15),
+            "{journal:?}"
+        );
+        assert_eq!((len, restored), (40, Some((15, 15))));
+    }
+
+    // 5. The second CommitVote's lock written, its R2 record not.
+    let d = review2_kill(
+        &[(K9_PAUSE_VIEW, "16".into()), (K9_PAUSE_AT, "before".into())],
+        None,
+    );
+    for _ in 0..2 {
+        let (journal, _, restored) = review2_start(d.path()).unwrap();
+        assert!(
+            matches!(journal, Present(r) if r.last_commit_voted_view == 15),
+            "{journal:?}"
+        );
+        assert_eq!(restored, Some((16, 15)));
+    }
+}
+
+/// Task 19 question 2, sweep: real kill -9 of a marked (plan `None`) start
+/// at random times and parked at random points (marker, R2 of views 15-20),
+/// each followed by two main.rs starts. `N42_REVIEW2_K9_ITERATIONS`
+/// (default 40).
+#[test]
+fn review2_kill9_sweep_on_a_marked_start_never_refuses() {
+    let iterations: u64 = std::env::var("N42_REVIEW2_K9_ITERATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40);
+    let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next = |bound: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % bound
+    };
+    // counts: unmarked 32-byte log, marked without lock, marked + lock with an
+    // empty log (the former B window), records present, no file at all.
+    let (mut unmarked, mut marked_bare, mut window, mut present, mut none) = (0, 0, 0, 0, 0);
+    let mut max_lcvv = 0u64;
+    for i in 0..iterations {
+        let mode = i % 4;
+        let view = 15 + next(6);
+        let d = match mode {
+            0 => review2_kill(&[], Some(next(900))),
+            1 => review2_kill(
+                &[
+                    (K9_PAUSE_VIEW, view.to_string()),
+                    (K9_PAUSE_AT, "before".into()),
+                ],
+                None,
+            ),
+            2 => review2_kill(
+                &[
+                    (K9_PAUSE_VIEW, view.to_string()),
+                    (K9_PAUSE_AT, "after".into()),
+                ],
+                None,
+            ),
+            _ => review2_kill(
+                &[(
+                    K9_PARK_MARK,
+                    if next(2) == 0 { "before" } else { "after" }.into(),
+                )],
+                None,
+            ),
+        };
+        let vote_log = d.path().join("vote_log.bin");
+        match std::fs::metadata(&vote_log).map(|m| m.len()) {
+            Err(_) => none += 1,
+            Ok(len) => {
+                let empty = load_vote_log(&vote_log).unwrap().is_empty();
+                let lock = load_durable_lock(&vote_log).unwrap().is_some();
+                match (len, empty, lock) {
+                    (40, true, false) => marked_bare += 1,
+                    (40, true, true) => window += 1,
+                    (_, false, _) => present += 1,
+                    _ => unmarked += 1,
+                }
+            }
+        }
+        for start in 0..2 {
+            match review2_start(d.path()) {
+                Err(refusal) => {
+                    panic!(
+                        "iteration {i} (mode {mode}, view {view}), start {start}: refused: {refusal}"
+                    )
+                }
+                Ok((_, len, restored)) => {
+                    assert_eq!(len, 40, "iteration {i}: the marker survives every start");
+                    if let Some((lock, lcvv)) = restored {
+                        assert!(lock >= lcvv, "iteration {i}: lock {lock} < R2 {lcvv}");
+                        max_lcvv = max_lcvv.max(lcvv);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "review2 kill -9: {iterations} kills; states: no log {none}, unmarked 32-byte {unmarked}, \
+         marked no lock {marked_bare}, marked+lock+empty {window}, records present {present}; \
+         highest R2 watermark {max_lcvv}; every state restarted twice"
+    );
+}
+
+/// Task 19 question 1: the vote log's damaged shapes, against a durable lock
+/// (and without one). Synthetic files, not produced by a kill: a torn marker
+/// (40 bytes, the mark zero) is what a power loss could leave if the size
+/// reached disk before the data; kill -9 cannot produce it.
+#[test]
+fn review2_damaged_truncated_and_lost_logs() {
+    use persistence::JournalState::{Missing, Present};
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let mut marked = [0u8; 40];
+    marked[32..].copy_from_slice(b"N42OPEN1");
+    // The bytes record_journal_open writes.
+    persistence::record_journal_open(&vote_log).unwrap();
+    assert_eq!(std::fs::read(&vote_log).unwrap(), marked);
+    std::fs::remove_file(&vote_log).unwrap();
+    let (engine, _rx) = engine_at(15, QuorumCertificate::genesis(), 0, 0, &vote_log);
+    let q15 = qc(&engine, 15, P14);
+    drop(engine);
+    let classify =
+        |bytes: Option<&[u8]>, lock: bool| -> Result<persistence::JournalState, String> {
+            let _ = std::fs::remove_file(&vote_log);
+            let _ = std::fs::remove_file(persistence::durable_lock_path(&vote_log));
+            if lock {
+                let log = FileVoteLog::open(vote_log.clone()).unwrap();
+                n42_consensus::VoteLogWriter::record_lock(&log, &q15).unwrap();
+                drop(log);
+                std::fs::remove_file(&vote_log).unwrap();
+            }
+            if let Some(bytes) = bytes {
+                std::fs::write(&vote_log, bytes).unwrap();
+            }
+            persistence::classify_journal(&vote_log).map_err(|e| e.to_string())
+        };
+    let voted = {
+        let mut b = marked;
+        b[..8].copy_from_slice(&18u64.to_le_bytes());
+        b[8..16].copy_from_slice(&18u64.to_le_bytes());
+        b
+    };
+    let mut torn = marked;
+    torn[32..].copy_from_slice(&[0u8; 8]);
+
+    // Lost.
+    assert!(classify(None, true).is_err(), "lost log + lock: refused");
+    assert_eq!(
+        classify(None, false).unwrap(),
+        Missing,
+        "lost log, no lock: missing (variant A)"
+    );
+    // Marker damaged or torn: refused with or without a lock.
+    assert!(classify(Some(&torn), true).is_err());
+    assert!(
+        classify(Some(&torn), false).is_err(),
+        "torn marker, nothing voted: refused"
+    );
+    // Truncated: to 32 the marker is lost (refused beside a lock); to 36 the
+    // length is invalid; to 0 the file reads as absent.
+    assert!(classify(Some(&marked[..32]), true).is_err());
+    assert!(classify(Some(&marked[..36]), true).is_err());
+    assert!(classify(Some(&[]), true).is_err());
+    // A voted, marked log truncated to an older format length loads as that
+    // format (fields beyond it read 0).
+    assert!(
+        matches!(classify(Some(&voted[..32]), true).unwrap(), Present(r) if r.last_commit_voted_view == 18)
+    );
+    assert!(
+        matches!(classify(Some(&voted[..16]), true).unwrap(), Present(r) if r.last_commit_voted_view == 18)
+    );
+    assert!(
+        matches!(classify(Some(&voted[..8]), true).unwrap(), Present(r) if r.last_commit_voted_view == 18)
+    );
+    // The finding: the records zeroed (or an older marked copy restored)
+    // with the marker intact beside the lock passes as a missing journal,
+    // where the same zero records without the marker (the pre-fix 32-byte
+    // log) are refused.
+    assert_eq!(classify(Some(&marked), true).unwrap(), Missing);
+    assert!(classify(Some(&[0u8; 32]), true).is_err());
+}
+
+/// main.rs's restore branch for a start whose journal classifies as
+/// missing (the vote log's records all zero): the vote clocks come from the
+/// snapshot alone, the lock is the higher copy, the view-entry record is
+/// restored with `Missing`, and the restart view is entered
+/// (`restore_restart_view`, main.rs 5476). As main.rs does, a marked log
+/// beside a durable lock then holds votes through the restart view
+/// (§5.1(b) ruling, `hold_votes_through`).
+fn review2_restart_missing(state_dir: &Path, vote_log: &Path) -> (ConsensusService, u64) {
+    let state = state_dir.join("consensus_state.json");
+    let snapshot = load_consensus_state(&state).unwrap().expect("snapshot");
+    let record = load_vote_log(vote_log).unwrap();
+    assert!(record.is_empty());
+    let durable = load_durable_lock(vote_log).unwrap();
+    let hold = durable.is_some() && persistence::load_journal_open(vote_log).unwrap();
+    let lvv = snapshot.last_voted_view.max(record.last_voted_view);
+    let lcvv = snapshot
+        .last_commit_voted_view
+        .max(record.last_commit_voted_view);
+    let lock = persistence::restart_lock(snapshot.locked_qc.clone(), durable, lcvv).unwrap();
+    let (mut engine, rx) = engine_at(snapshot.current_view, lock, lvv, lcvv, vote_log);
+    engine.set_proposal_floor(snapshot.current_view);
+    engine.set_timeout_floor(record.last_timeout_view);
+    let _ = crate::view_entry::restore_view_entry(
+        &mut engine,
+        vote_log,
+        persistence::JournalState::Missing,
+    );
+    let mut orch = service(engine, rx, &state);
+    let restart = orch.restore_restart_view().unwrap();
+    if hold {
+        assert!(orch.hold_votes_through(restart.view).unwrap() >= restart.view);
+    }
+    (orch, restart.view)
+}
+
+/// Task 19 questions 1 and 3: a plan-`None` member started with the marker,
+/// commit-voted in 15, moved by TC(15) and TC(16) into 17 and signed a
+/// Round-1 vote for X there (snapshot at 16). Its vote log is then replaced
+/// by the 40-byte marked log of its own first start (an older copy; the
+/// same bytes as its records zeroed, or any other plan-`None` member's
+/// fresh log), `locked_qc.bin` and `view_entry.bin` kept. The start passes
+/// as a missing journal, enters 17 again (from the view-entry record) with
+/// the Round-1 clock back at the snapshot's, and signs a second Round-1
+/// vote in 17, for Y. The pre-fix bytes (the 32-byte all-zero log beside
+/// the lock) are refused. With the untouched log the same start does not
+/// sign. Ruling (2026-12-14): the marked empty log beside the lock holds
+/// votes through the restart view, so the rolled-back start signs nothing
+/// in 17 either, and the floor is journalled.
+#[tokio::test]
+async fn review2_an_older_marked_log_beside_the_kept_lock_does_not_resign_round1() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let vote_log = log_dir.path().join("vote_log.bin");
+    let state = state_dir.path().join("consensus_state.json");
+    // The snapshot a member had at 15 (lock QC(14), R1/R2 14), no journal.
+    {
+        let (engine, rx) = engine_at(15, QuorumCertificate::genesis(), 14, 14, &vote_log);
+        let q14 = qc(&engine, 14, P14);
+        let orch = service(engine, rx, &state);
+        orch.save_consensus_state();
+        let mut snapshot = load_consensus_state(&state).unwrap().unwrap();
+        snapshot.locked_qc = q14;
+        persistence::save_consensus_state(&state, &snapshot).unwrap();
+    }
+    let _ = std::fs::remove_file(&vote_log);
+    let _ = std::fs::remove_file(persistence::durable_lock_path(&vote_log));
+    assert_eq!(
+        persistence::classify_journal(&vote_log).unwrap(),
+        persistence::JournalState::Missing
+    );
+    drop(FileVoteLog::open(vote_log.clone()).unwrap());
+    persistence::record_journal_open(&vote_log).unwrap();
+    let first_start_copy = std::fs::read(&vote_log).unwrap();
+    assert_eq!(first_start_copy.len(), 40);
+
+    let (mut orch, view) = review2_restart_missing(state_dir.path(), &vote_log);
+    assert_eq!(view, 15);
+    let b15 = B256::repeat_byte(0x15);
+    import(&mut orch, b15);
+    let q15 = qc(&orch.engine, 15, b15);
+    event(
+        &mut orch,
+        ConsensusMessage::PrepareQC(PrepareQC {
+            view: 15,
+            block_hash: b15,
+            qc: q15.clone(),
+        }),
+    );
+    assert_eq!(pump(&mut orch).await, vec![15], "CommitVote(15)");
+    let nv = new_view(&orch.engine, 15, q15.clone());
+    event(&mut orch, ConsensusMessage::NewView(nv));
+    pump(&mut orch).await;
+    assert_eq!(orch.engine.current_view(), 16);
+    orch.save_consensus_state();
+    let nv = new_view(&orch.engine, 16, q15.clone());
+    event(&mut orch, ConsensusMessage::NewView(nv));
+    pump(&mut orch).await;
+    assert_eq!(orch.engine.current_view(), 17);
+    let x = B256::repeat_byte(0x17);
+    let y = B256::repeat_byte(0x71);
+    let vote_17 = |orch: &mut ConsensusService, block: B256| {
+        let p = proposal(&orch.engine, 17, block, q15.clone());
+        let _ = orch
+            .engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: block,
+                parent_hash: b15,
+            });
+        event(orch, ConsensusMessage::Proposal(p));
+    };
+    vote_17(&mut orch, x);
+    let (votes, _) = pump_votes(&mut orch).await;
+    assert_eq!(votes, vec![17], "Round-1 vote for X in 17");
+    drop(orch);
+    let record = load_vote_log(&vote_log).unwrap();
+    assert_eq!(
+        (record.last_voted_view, record.last_commit_voted_view),
+        (17, 15)
+    );
+    let voted_log = std::fs::read(&vote_log).unwrap();
+    let snap = load_consensus_state(&state).unwrap().unwrap();
+    eprintln!(
+        "review2: snapshot view {} R1 {} R2 {}; journal R1 {} R2 {}",
+        snap.current_view, snap.last_voted_view, snap.last_commit_voted_view, 17, 15
+    );
+
+    // Control: the untouched log. The harness's Present restart; no second
+    // Round-1 vote in 17.
+    {
+        let mut orch = restart(state_dir.path(), &vote_log);
+        let _ = orch.restore_restart_view().unwrap();
+        let at = orch.engine.current_view();
+        vote_17(&mut orch, y);
+        let (votes, _) = pump_votes(&mut orch).await;
+        assert!(votes.is_empty(), "control at view {at}: {votes:?}");
+    }
+    std::fs::write(&vote_log, &voted_log).unwrap();
+
+    // Pre-fix bytes: the 32-byte all-zero log beside the lock is refused.
+    std::fs::write(&vote_log, [0u8; 32]).unwrap();
+    assert!(persistence::classify_journal(&vote_log).is_err());
+
+    // The finding: the older marked copy beside the kept lock.
+    std::fs::write(&vote_log, &first_start_copy).unwrap();
+    assert_eq!(
+        persistence::classify_journal(&vote_log).unwrap(),
+        persistence::JournalState::Missing
+    );
+    persistence::record_journal_open(&vote_log).unwrap(); // main.rs: a no-op
+    let (mut orch, view) = review2_restart_missing(state_dir.path(), &vote_log);
+    eprintln!(
+        "review2: restart view after the rollback {view}, lock {}",
+        orch.engine.locked_qc().view
+    );
+    assert_eq!(orch.engine.locked_qc().view, 15, "the lock is kept");
+    assert_eq!(view, 17, "back in 17");
+    vote_17(&mut orch, y);
+    let (votes, _) = pump_votes(&mut orch).await;
+    assert!(votes.is_empty(), "no second Round-1 vote in 17: {votes:?}");
+    drop(orch);
+    let record = load_vote_log(&vote_log).unwrap();
+    assert_eq!(record.vote_floor, 17, "the hold is journalled");
+    assert!(persistence::load_journal_open(&vote_log).unwrap());
+    // The next start reads the journal as present, with the floor.
+    assert!(matches!(
+        persistence::classify_journal(&vote_log).unwrap(),
+        persistence::JournalState::Present(_)
+    ));
 }

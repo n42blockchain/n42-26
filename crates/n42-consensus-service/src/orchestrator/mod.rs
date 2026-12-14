@@ -4514,6 +4514,15 @@ impl ConsensusService {
         self.engine.restore_restart_view()
     }
 
+    /// §5.1(b): see [`ConsensusEngine::hold_votes_through`]; called after
+    /// [`Self::restore_restart_view`], before the orchestrator runs.
+    pub fn hold_votes_through(
+        &mut self,
+        restart_view: u64,
+    ) -> Result<u64, n42_consensus::N42ConsensusError> {
+        self.engine.hold_votes_through(restart_view)
+    }
+
     /// AM50 1b: whether the durable lock record read at start marks its
     /// lock unverified at restore (the Profile-1 start guard).
     pub fn restored_lock_record_marked(&self) -> bool {
