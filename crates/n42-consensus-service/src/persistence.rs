@@ -1017,7 +1017,18 @@ fn decode_lock_ext(rest: &[u8]) -> n42_consensus::RestoredLockExt {
 /// fdatasync, rename, directory fsync), then the R2 watermark in the vote
 /// log, then the signature. A crash anywhere in that sequence leaves a lock
 /// at or above the journal's R2 watermark, and the snapshot is written from
-/// the in-memory state, whose lock is never below its own R2 watermark. So
+/// the in-memory state, whose lock is never below its own R2 watermark.
+///
+/// INVARIANT this guard relies on (coordinator 2026-12-14): the lock is
+/// durable before the R2 watermark, and the snapshot's clocks rise only
+/// after it. Both CommitVote paths, follower (`process_prepare_qc`) and
+/// leader (`try_form_prepare_qc` → `cast_leader_commit_self_vote`), and the
+/// held Profile-1 re-entry, go through `persist_before_commit_vote`
+/// (n42-consensus `state_machine.rs`), which writes `locked_qc.bin` before
+/// `record_commit_vote` on the engine thread. Any change to that order, a
+/// new CommitVote path that skips it, or a snapshot writer on another thread
+/// must redo the crash analysis (devlog-282), or this guard can refuse an
+/// honest member after a power loss. So
 /// a lock below `last_commit_voted_view` only comes from a lowered copy (a
 /// partial restore from an old backup). Such a node would honour a lock
 /// older than the block it commit-voted and could sign a Round-1 vote for a
