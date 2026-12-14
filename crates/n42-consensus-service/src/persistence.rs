@@ -939,14 +939,25 @@ fn decode_lock_ext(rest: &[u8]) -> n42_consensus::RestoredLockExt {
 /// The two copies at the same view with different blocks cannot both be
 /// genuine (one view certifies one block), so that start is refused too. The
 /// vote journal records views only, not the commit-voted block, so the lock's
-/// block cannot be compared with the journal's.
+/// block cannot be compared with the journal's (follow-up: journal the
+/// commit-voted block hash).
+///
+/// Starts that never reach this: a first start without a snapshot (fresh, or
+/// the CP1 cutover adopting its anchor QC through the engine's QC jump). Starts
+/// that pass it: a missing journal (watermarks 0; the operator floor is a
+/// separate vote floor and never enters `last_commit_voted_view`); a follower
+/// (it never signs, so its R2 watermark stays 0); a member rebuilt from a
+/// bootstrap bundle (`bootstrap.rs`: lock = the bundle's lock, R2 watermark =
+/// its view). A deleted `locked_qc.bin` under a journal with a CommitVote above
+/// the snapshot's lock is refused: the error tells the operator not to delete
+/// files or lower the floor, and to rebuild the member by sync from a peer.
 pub fn restart_lock(
     snapshot_lock: QuorumCertificate,
     durable_lock: Option<QuorumCertificate>,
     last_commit_voted_view: u64,
 ) -> Result<QuorumCertificate, String> {
-    const REBUILD: &str = "the consensus state was altered (a partial restore from a copy?); \
-        never restore consensus state from a backup: keep this validator down and rebuild it by sync from a peer";
+    const REBUILD: &str = "consensus state inconsistent — do not delete files or lower the floor; \
+        rebuild this member by sync from a peer";
     if let Some(durable) = &durable_lock
         && durable.view == snapshot_lock.view
         && durable.view > 0
@@ -1545,6 +1556,12 @@ mod tests {
         let refusal = restart_lock(lock_at(5), Some(lock_at(7)), 9).unwrap_err();
         assert!(
             refusal.contains("view 7") && refusal.contains("view 9"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("consensus state inconsistent")
+                && refusal.contains("do not delete files or lower the floor")
+                && refusal.contains("rebuild this member by sync from a peer"),
             "{refusal}"
         );
         assert!(restart_lock(QuorumCertificate::genesis(), None, 1).is_err());

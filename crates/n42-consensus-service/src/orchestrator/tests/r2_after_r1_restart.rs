@@ -801,3 +801,101 @@ async fn a_kill_restart_at_any_point_of_a_commit_vote_is_not_refused() {
         "journal ahead of the lock"
     );
 }
+
+/// A snapshot-only start with no vote journal and no `locked_qc.bin`: what
+/// a member holds after its first start from a snapshot or anchor (the CP1
+/// cutover's anchor QC as the lock, the operator floor applied as a vote
+/// floor, no vote signed yet). Not refused.
+#[tokio::test]
+async fn a_snapshot_only_start_without_journal_or_durable_lock_is_not_refused() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let vote_log = log_dir.path().join("vote_log.bin");
+    let state = state_dir.path().join("consensus_state.json");
+    let anchor = {
+        let (engine, _rx) = engine_at(41, QuorumCertificate::genesis(), 0, 0, &vote_log);
+        qc(&engine, 40, P14)
+    };
+    {
+        let (mut engine, rx) = engine_at(41, anchor, 0, 0, &vote_log);
+        engine.set_vote_floor(42);
+        service(engine, rx, &state).save_consensus_state();
+    }
+    let _ = std::fs::remove_file(&vote_log);
+    let _ = std::fs::remove_file(persistence::durable_lock_path(&vote_log));
+    let orch = try_restart(state_dir.path(), &vote_log).expect("not refused");
+    assert_eq!(orch.engine.locked_qc().view, 40);
+    assert_eq!(orch.engine.last_commit_voted_view(), 0);
+}
+
+/// A follower (no validator key, never signs) restarts: its R2 watermark is
+/// 0 whatever lock it learned. A member rebuilt by sync from a peer (a
+/// bootstrap bundle's snapshot: lock = the bundle's QC(60), both vote
+/// watermarks = 60, no `locked_qc.bin`) starts with a fresh journal and with
+/// its old journal kept (R2 watermark 16, below the bundle's lock). Only a
+/// kept journal above the bundle's lock is refused: that member would honour
+/// a lock below its own last CommitVote; it waits for a newer bundle.
+#[tokio::test]
+async fn follower_and_resynced_member_starts_are_not_refused() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let vote_log = log_dir.path().join("vote_log.bin");
+    let bundle_lock = {
+        let (engine, _rx) = engine_at(61, QuorumCertificate::genesis(), 0, 0, &vote_log);
+        qc(&engine, 60, P14)
+    };
+
+    // Follower: a snapshot whose lock is QC(60), no vote ever signed.
+    let follower_dir = tempfile::tempdir().unwrap();
+    {
+        let (engine, rx) = engine_at(61, bundle_lock.clone(), 0, 0, &vote_log);
+        service(
+            engine,
+            rx,
+            &follower_dir.path().join("consensus_state.json"),
+        )
+        .save_consensus_state();
+    }
+    assert!(
+        try_restart(follower_dir.path(), &vote_log).is_ok(),
+        "follower"
+    );
+
+    // Rebuilt member: the bundle's snapshot, no durable lock.
+    let state_dir = tempfile::tempdir().unwrap();
+    let state = state_dir.path().join("consensus_state.json");
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_log = fresh.path().join("vote_log.bin");
+    {
+        let (engine, rx) = engine_at(61, bundle_lock, 60, 60, &fresh_log);
+        service(engine, rx, &state).save_consensus_state();
+    }
+    let _ = std::fs::remove_file(&fresh_log);
+    assert!(
+        try_restart(state_dir.path(), &fresh_log).is_ok(),
+        "re-synced, fresh journal"
+    );
+
+    let journal_at = |view: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("vote_log.bin");
+        n42_consensus::VoteLogWriter::record_commit_vote(
+            &FileVoteLog::open(log.clone()).unwrap(),
+            view,
+        )
+        .unwrap();
+        (dir, log)
+    };
+    let (_kept, kept_log) = journal_at(16);
+    assert!(
+        try_restart(state_dir.path(), &kept_log).is_ok(),
+        "re-synced, old journal kept"
+    );
+    let (_ahead, ahead_log) = journal_at(70);
+    let refusal = try_restart(state_dir.path(), &ahead_log)
+        .err()
+        .expect("a kept journal above the bundle's lock");
+    assert!(
+        refusal.contains("view 60") && refusal.contains("view 70"),
+        "{refusal}"
+    );
+}
