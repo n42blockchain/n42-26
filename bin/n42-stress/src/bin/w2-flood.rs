@@ -1,0 +1,504 @@
+//! W2 contract workload: presigned secp256k1 ERC-20 `transfer` calls over the
+//! node's plain binary ingest batch.
+//!
+//! The transaction set follows `/data/n42-build/perf/W2/README.md`, section
+//! "Transaction rules (coordinator ruling 12-14, final)":
+//!
+//! - global tx index `g = sender_index * pertx + nonce`, set-wide;
+//! - sender key: `seed = keccak256("n42-txflood-sender-v1" ++ be64(offset + i + 1))`,
+//!   re-hashed while it is not a valid secp256k1 scalar;
+//! - token: `b = splitmix64(g) % 300`; token 0 if `b < 90`, else `1 + b % 15`;
+//!   token `t` lives at 18 bytes of 0x42 followed by `be16(t)`;
+//! - recipient: Knuth's scatter of `g` over `--recipients` slots;
+//! - EIP-1559, gas 60,000, value 0, calldata `transfer(recipient, 1)`.
+//!
+//! The chain id and the fee fields are this client's (the ruling leaves both
+//! to each client; state them with the base fee in every result).
+//!
+//!   w2-flood --vector /data/n42-build/perf/W2/vectors/w2rules.json
+//!   w2-flood --print-addresses --senders 18750
+//!   w2-flood --ingest 127.0.0.1:19900 --chain-id 4242 --senders 18750 --nonces 400
+//!
+//! Every transaction is signed before the clock starts. Batch `j` of group `k`
+//! carries nonce `j` of `--batch-size` consecutive senders; a group is pinned to
+//! one connection and sends one batch at a time, so a sender's nonces arrive
+//! in order. Wire (`crates/n42-node/src/ingest.rs`, legacy batch):
+//! `[u32 n] ([u16 len] tx [20-byte sender])*n`, ack `[u32 accepted][u32 pending]`.
+//! The node recovers or checks every sender under its `N42_INGEST_VERIFY` mode
+//! (default `all`); the wire's sender is only a claim.
+use alloy_consensus::{SignableTransaction, TxEip1559};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{Address, Bytes, TxKind, U256, hex, keccak256};
+use alloy_signer::SignerSync;
+use alloy_signer_local::PrivateKeySigner;
+use clap::Parser;
+use rayon::prelude::*;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io::{Read, Write},
+    net::TcpStream,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Parser, Debug)]
+#[command(about = "W2: presigned ERC-20 transfer calls over the binary ingest")]
+struct Args {
+    /// Comma-separated ingest endpoints (host:port).
+    #[arg(long)]
+    ingest: Option<String>,
+    /// This client's chain id (the rs set uses 1143; the vector check uses the file's).
+    #[arg(long, default_value_t = 4242)]
+    chain_id: u64,
+    /// Senders in the set (sender_index 0..senders).
+    #[arg(long, default_value_t = 18_750)]
+    senders: usize,
+    /// Key offset of sender_index 0.
+    #[arg(long, default_value_t = 900_000)]
+    offset: u64,
+    /// The `g` stride per sender (the rule's PERTX, 32,000 whatever `--nonces` is).
+    #[arg(long, default_value_t = 32_000)]
+    pertx: u64,
+    /// Transactions per sender sent in this run (nonces start_nonce..start_nonce+nonces).
+    #[arg(long, default_value_t = 100)]
+    nonces: u64,
+    /// First nonce of every sender.
+    #[arg(long, default_value_t = 0)]
+    start_nonce: u64,
+    /// Recipient slots (SPREAD).
+    #[arg(long, default_value_t = 2_000_000)]
+    recipients: u32,
+    /// max_fee_per_gas in wei (this client's value).
+    #[arg(long, default_value_t = 5_000_000_000)]
+    max_fee: u128,
+    /// max_priority_fee_per_gas in wei (this client's value).
+    #[arg(long, default_value_t = 1_000_000_000)]
+    priority_fee: u128,
+    /// Transactions per batch; must divide `--senders`.
+    #[arg(long, default_value_t = 1250)]
+    batch_size: usize,
+    /// Batches in flight per connection before waiting for an ack.
+    #[arg(long, default_value_t = 4)]
+    window: usize,
+    /// Connections per endpoint.
+    #[arg(long, default_value_t = 1)]
+    connections: usize,
+    /// Sends of one refused batch before it is given up on (20 ms apart); 0 = never.
+    #[arg(long, default_value_t = 500)]
+    max_attempts: u32,
+    /// Print the sender addresses (comma-separated), then exit.
+    #[arg(long)]
+    print_addresses: bool,
+    /// Check the rule against a w2rules.json vector (sender, nonce, token, recipient,
+    /// calldata, and the sender recovered from the signed transaction), then exit.
+    #[arg(long)]
+    vector: Option<String>,
+}
+
+const SENDER_DOMAIN: &[u8] = b"n42-txflood-sender-v1";
+const RECIPIENT_SPREAD: u32 = 2_654_435_761;
+const GAS_LIMIT: u64 = 60_000;
+const TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+
+fn splitmix64(g: u64) -> u64 {
+    let mut z = g.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn token_index(g: u64) -> u16 {
+    let bucket = splitmix64(g) % 300;
+    if bucket < 90 {
+        0
+    } else {
+        1 + (bucket % 15) as u16
+    }
+}
+
+fn token_address(token: u16) -> Address {
+    let mut bytes = [0x42u8; 20];
+    bytes[18..].copy_from_slice(&token.to_be_bytes());
+    Address::new(bytes)
+}
+
+fn recipient(spread: u32, g: u64) -> Address {
+    if spread <= 1 {
+        return Address::repeat_byte(0x42);
+    }
+    let slot = (g as u32).wrapping_mul(RECIPIENT_SPREAD) % spread;
+    let mut bytes = [0u8; 20];
+    bytes[..4].copy_from_slice(&slot.to_be_bytes());
+    bytes[4] = 0x42;
+    Address::new(bytes)
+}
+
+fn calldata(recipient: Address) -> Bytes {
+    let mut data = Vec::with_capacity(68);
+    data.extend_from_slice(&TRANSFER_SELECTOR);
+    data.extend_from_slice(&[0u8; 12]);
+    data.extend_from_slice(recipient.as_slice());
+    data.extend_from_slice(&U256::from(1).to_be_bytes::<32>());
+    data.into()
+}
+
+fn sender_key(offset: u64, index: u64) -> PrivateKeySigner {
+    let mut preimage = SENDER_DOMAIN.to_vec();
+    preimage.extend_from_slice(&(offset + index + 1).to_be_bytes());
+    let mut seed = keccak256(&preimage);
+    loop {
+        if let Ok(signer) = PrivateKeySigner::from_bytes(&seed) {
+            return signer;
+        }
+        seed = keccak256(seed);
+    }
+}
+
+struct Set {
+    chain_id: u64,
+    pertx: u64,
+    recipients: u32,
+    max_fee: u128,
+    priority_fee: u128,
+}
+
+impl Set {
+    /// The unsigned transaction of `g`.
+    fn transaction(&self, g: u64) -> TxEip1559 {
+        TxEip1559 {
+            chain_id: self.chain_id,
+            nonce: g % self.pertx,
+            gas_limit: GAS_LIMIT,
+            max_fee_per_gas: self.max_fee,
+            max_priority_fee_per_gas: self.priority_fee,
+            to: TxKind::Call(token_address(token_index(g))),
+            value: U256::ZERO,
+            input: calldata(recipient(self.recipients, g)),
+            access_list: Default::default(),
+        }
+    }
+
+    fn signed(&self, key: &PrivateKeySigner, g: u64) -> Vec<u8> {
+        let tx = self.transaction(g);
+        let signature = key.sign_hash_sync(&tx.signature_hash()).expect("sign");
+        let mut out = Vec::with_capacity(200);
+        tx.into_signed(signature).encode_2718(&mut out);
+        out
+    }
+}
+
+fn check_vector(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
+    use alloy_eips::eip2718::Decodable2718;
+    let raw = std::fs::read(path)?;
+    eprintln!("vector {path} sha256 {}", sha256_hex(&raw));
+    let file: serde_json::Value = serde_json::from_slice(&raw)?;
+    let set_json = &file["set"];
+    let field = |key: &str| set_json[key].as_u64().ok_or(format!("set.{key}"));
+    let (offset, pertx) = (field("offset")?, field("pertx")?);
+    let set = Set {
+        chain_id: field("chain_id")?,
+        pertx,
+        recipients: field("recipients")? as u32,
+        max_fee: 1,
+        priority_fee: 1,
+    };
+    let mut differ = 0;
+    let vectors = file["vectors"].as_array().ok_or("vectors")?;
+    for v in vectors {
+        let g = v["global_index"].as_u64().ok_or("global_index")?;
+        let sender_index = g / pertx;
+        let key = sender_key(offset, sender_index);
+        let encoded = set.signed(&key, g);
+        let envelope = TxEnvelope::decode_2718(&mut encoded.as_slice())?;
+        let recovered = envelope.recover_signer()?;
+        let TxEnvelope::Eip1559(signed) = &envelope else {
+            return Err("not EIP-1559".into());
+        };
+        let tx = signed.tx();
+        let to = tx.to.to().copied().ok_or("no to")?;
+        let ours = [
+            (
+                "sender",
+                key.address().to_string(),
+                v["sender"].as_str().unwrap_or("").to_owned(),
+            ),
+            (
+                "recovered sender",
+                recovered.to_string(),
+                v["sender"].as_str().unwrap_or("").to_owned(),
+            ),
+            (
+                "sender_index",
+                sender_index.to_string(),
+                v["sender_index"].to_string(),
+            ),
+            ("nonce", tx.nonce.to_string(), v["nonce"].to_string()),
+            (
+                "splitmix64",
+                format!("{:#018x}", splitmix64(g)),
+                v["splitmix64"].as_str().unwrap_or("").to_owned(),
+            ),
+            (
+                "bucket",
+                (splitmix64(g) % 300).to_string(),
+                v["bucket"].to_string(),
+            ),
+            ("token", token_index(g).to_string(), v["token"].to_string()),
+            (
+                "token_address",
+                to.to_string(),
+                v["token_address"].as_str().unwrap_or("").to_owned(),
+            ),
+            (
+                "recipient",
+                recipient(set.recipients, g).to_string(),
+                v["recipient"].as_str().unwrap_or("").to_owned(),
+            ),
+            (
+                "calldata",
+                tx.input.to_string(),
+                v["calldata"].as_str().unwrap_or("").to_owned(),
+            ),
+        ];
+        for (name, mine, theirs) in ours {
+            if !mine.eq_ignore_ascii_case(&theirs) {
+                differ += 1;
+                println!("DIFFER g={g} {name}: ours {mine} vector {theirs}");
+            }
+        }
+        println!(
+            "W2RULE g={g} sender_index={sender_index} sender={} nonce={} token={} recipient={}",
+            key.address(),
+            tx.nonce,
+            token_index(g),
+            recipient(set.recipients, g)
+        );
+    }
+    println!(
+        "vector: {} transactions, {differ} differing fields",
+        vectors.len()
+    );
+    if differ == 0 {
+        Ok(())
+    } else {
+        Err("vector differs".into())
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn encode_batch(transactions: &[(Vec<u8>, Address)]) -> Vec<u8> {
+    let body: usize = transactions.iter().map(|(tx, _)| 2 + tx.len() + 20).sum();
+    let mut out = Vec::with_capacity(4 + body);
+    out.extend_from_slice(&(transactions.len() as u32).to_le_bytes());
+    for (tx, sender) in transactions {
+        out.extend_from_slice(&u16::try_from(tx.len()).expect("tx fits u16").to_le_bytes());
+        out.extend_from_slice(tx);
+        out.extend_from_slice(sender.as_slice());
+    }
+    out
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    if let Some(path) = &args.vector {
+        return check_vector(path);
+    }
+    if args.batch_size == 0 || !args.senders.is_multiple_of(args.batch_size) {
+        return Err("--batch-size must be nonzero and divide --senders".into());
+    }
+    if args.start_nonce + args.nonces > args.pertx {
+        return Err("nonces past --pertx would reuse g".into());
+    }
+    let started = Instant::now();
+    let keys: Vec<PrivateKeySigner> = (0..args.senders as u64)
+        .into_par_iter()
+        .map(|i| sender_key(args.offset, i))
+        .collect();
+    if args.print_addresses {
+        let addresses: Vec<String> = keys.iter().map(|k| k.address().to_string()).collect();
+        println!("{}", addresses.join(","));
+        return Ok(());
+    }
+    let endpoints: Vec<String> = args
+        .ingest
+        .as_deref()
+        .ok_or("--ingest is required")?
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let set = Set {
+        chain_id: args.chain_id,
+        pertx: args.pertx,
+        recipients: args.recipients,
+        max_fee: args.max_fee,
+        priority_fee: args.priority_fee,
+    };
+    let groups = args.senders / args.batch_size;
+    let batches: Vec<Vec<u8>> = (args.start_nonce..args.start_nonce + args.nonces)
+        .flat_map(|nonce| (0..groups).map(move |group| (nonce, group)))
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(nonce, group)| {
+            let signed: Vec<(Vec<u8>, Address)> = (group * args.batch_size
+                ..(group + 1) * args.batch_size)
+                .map(|sender| {
+                    let g = sender as u64 * args.pertx + nonce;
+                    (set.signed(&keys[sender], g), keys[sender].address())
+                })
+                .collect();
+            encode_batch(&signed)
+        })
+        .collect();
+    let total_txs = batches.len() as u64 * args.batch_size as u64;
+    let mut tokens = [0u64; 16];
+    for sender in 0..args.senders as u64 {
+        for nonce in args.start_nonce..args.start_nonce + args.nonces {
+            tokens[token_index(sender * args.pertx + nonce) as usize] += 1;
+        }
+    }
+    eprintln!(
+        "presigned {} batches ({total_txs} txs) in {:.1}s; chain {} max_fee {} priority {} gas {GAS_LIMIT}; \
+         token 0 share {:.2}%",
+        batches.len(),
+        started.elapsed().as_secs_f64(),
+        args.chain_id,
+        args.max_fee,
+        args.priority_fee,
+        100.0 * tokens[0] as f64 / total_txs as f64
+    );
+
+    let batches = Arc::new(batches);
+    let connections: Vec<String> = endpoints
+        .iter()
+        .flat_map(|endpoint| std::iter::repeat_n(endpoint.clone(), args.connections))
+        .collect();
+    let count = connections.len();
+    let accepted = Arc::new(AtomicU64::new(0));
+    let deferred = Arc::new(AtomicU64::new(0));
+    let send_started = Instant::now();
+    let workers: Vec<_> = connections
+        .into_iter()
+        .enumerate()
+        .map(|(connection, endpoint)| {
+            let (batches, accepted, deferred) =
+                (batches.clone(), accepted.clone(), deferred.clone());
+            let mut queue: VecDeque<usize> = (0..args.nonces as usize)
+                .flat_map(|nonce| {
+                    (connection % count..groups)
+                        .step_by(count)
+                        .map(move |group| nonce * groups + group)
+                })
+                .collect();
+            let window = args.window.max(1);
+            let max_attempts = args.max_attempts;
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let mut stream = TcpStream::connect(&endpoint)?;
+                stream.set_nodelay(true)?;
+                let mut in_flight = VecDeque::new();
+                let mut retry = VecDeque::new();
+                let mut attempts = HashMap::<usize, u32>::new();
+                // One batch per group in flight, none past a refused one: a later nonce
+                // accepted first would leave a gap the pool cannot build from.
+                let mut blocked = HashSet::<usize>::new();
+                let mut held = VecDeque::<usize>::new();
+                loop {
+                    while in_flight.len() < window {
+                        let next = if let Some(index) = retry.pop_front() {
+                            Some(index)
+                        } else {
+                            let mut picked = None;
+                            while let Some(index) = queue.pop_front() {
+                                let group = index % groups;
+                                if blocked.contains(&group)
+                                    || in_flight.iter().any(|i: &usize| i % groups == group)
+                                {
+                                    held.push_back(index);
+                                } else {
+                                    picked = Some(index);
+                                    break;
+                                }
+                            }
+                            picked
+                        };
+                        let Some(index) = next else { break };
+                        stream.write_all(&batches[index])?;
+                        in_flight.push_back(index);
+                    }
+                    let Some(index) = in_flight.pop_front() else {
+                        if held.is_empty() {
+                            break;
+                        }
+                        blocked.clear();
+                        queue.extend(held.drain(..));
+                        continue;
+                    };
+                    let mut ack = [0u8; 8];
+                    stream.read_exact(&mut ack)?;
+                    let count = u32::from_le_bytes(ack[..4].try_into().unwrap()) as u64;
+                    let group = index % groups;
+                    if count == 0 {
+                        deferred.fetch_add(1, Ordering::Relaxed);
+                        let tries = attempts.entry(index).or_default();
+                        *tries += 1;
+                        if max_attempts == 0 || *tries < max_attempts {
+                            blocked.insert(group);
+                            retry.push_back(index);
+                        } else {
+                            eprintln!("batch {index} refused {tries} times; dropped");
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    } else {
+                        accepted.fetch_add(count, Ordering::Relaxed);
+                        blocked.remove(&group);
+                        if held.iter().any(|i| i % groups == group) {
+                            let (mine, others): (VecDeque<usize>, VecDeque<usize>) =
+                                held.drain(..).partition(|i| i % groups == group);
+                            held = others;
+                            for index in mine.into_iter().rev() {
+                                queue.push_front(index);
+                            }
+                        }
+                    }
+                }
+                stream.write_all(&0u32.to_le_bytes())?;
+                Ok(())
+            })
+        })
+        .collect();
+
+    let reporter_accepted = accepted.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let reporter_done = done.clone();
+    let reporter = std::thread::spawn(move || {
+        let mut last = 0;
+        while !reporter_done.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = reporter_accepted.load(Ordering::Relaxed);
+            eprintln!("accepted {now} (+{}/s)", now - last);
+            last = now;
+        }
+    });
+    for worker in workers {
+        if let Err(error) = worker.join().expect("worker thread panicked") {
+            eprintln!("connection error: {error}");
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = reporter.join();
+    let elapsed = send_started.elapsed().as_secs_f64();
+    let accepted = accepted.load(Ordering::Relaxed);
+    println!(
+        "accepted {accepted}/{total_txs} txs in {elapsed:.2}s ({:.0} tx/s ingest), deferred batches {}",
+        accepted as f64 / elapsed,
+        deferred.load(Ordering::Relaxed)
+    );
+    Ok(())
+}
