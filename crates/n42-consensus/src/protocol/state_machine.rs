@@ -493,6 +493,10 @@ pub struct ConsensusEngine {
     /// soon as a QC is seen, possibly onto a block no member journalled; the
     /// consensus snapshot stores this one instead.
     pub(super) durable_locked_qc: QuorumCertificate,
+    /// devlog-283: the view of the last committed-head marker this engine
+    /// wrote (0: none this run; the marker file's own writer keeps the
+    /// on-disk marker monotone across restarts).
+    pub(super) committed_head_view: ViewNumber,
     /// Profile 1, Phase B: the parent of every block that passed the
     /// deferred proposal check here, before its import.
     pub(super) checked_parents: BoundedFifoMap<B256, B256>,
@@ -631,6 +635,7 @@ impl ConsensusEngine {
             held_self_commit_vote: None,
             verified_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
+            committed_head_view: 0,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
             round1_check_required: false,
@@ -762,6 +767,7 @@ impl ConsensusEngine {
             held_self_commit_vote: None,
             verified_block_bindings: Vec::new(),
             durable_locked_qc,
+            committed_head_view: 0,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
             round1_check_required: false,
@@ -1386,6 +1392,7 @@ impl ConsensusEngine {
     /// at least 2f+1 members can re-import and serve it. `Round::commit`
     /// already treats the CommitQC as the in-memory lock.
     pub(super) fn advance_durable_lock_on_commit(&mut self, commit_qc: &QuorumCertificate) {
+        self.record_committed_head_on_commit(commit_qc);
         if commit_qc.view <= self.durable_locked_qc.view {
             return;
         }
@@ -1398,6 +1405,30 @@ impl ConsensusEngine {
                 %error,
                 "could not persist the CommitQC as the durable lock"
             ),
+        }
+    }
+
+    /// devlog-283: write the committed-head marker C for a CommitQC this
+    /// node commits. Monotone: a CommitQC at or below the last marker view
+    /// writes nothing. A failed write is fail-closed: the node stops voting
+    /// and proposing for good (it never continues on the old marker).
+    fn record_committed_head_on_commit(&mut self, commit_qc: &QuorumCertificate) {
+        if commit_qc.view <= self.committed_head_view {
+            return;
+        }
+        match self.vote_log.record_committed_head(commit_qc) {
+            Ok(()) => self.committed_head_view = commit_qc.view,
+            Err(error) => {
+                self.round_state.fail_commit_marker();
+                tracing::error!(
+                    target: "n42::cl::committed_head",
+                    view = commit_qc.view,
+                    block_hash = %commit_qc.block_hash,
+                    %error,
+                    "could not write the committed-head marker; this node signs no vote \
+                     and no proposal until restarted (devlog-283)"
+                );
+            }
         }
     }
 
@@ -5306,6 +5337,105 @@ mod tests {
         assert_eq!(engine.durable_locked_qc().block_hash, block_hash);
         // Persisted as the durable lock; no R2 was recorded for this node.
         assert_eq!(*log.0.lock().unwrap(), ["lock:1"]);
+    }
+
+    /// devlog-283: the committed-head marker journal of a test engine;
+    /// `fail` makes every marker write fail.
+    #[derive(Debug, Default)]
+    struct MarkerLog {
+        marks: std::sync::Mutex<Vec<(u64, B256)>>,
+        fail: bool,
+    }
+    impl VoteLogWriter for MarkerLog {
+        fn record_vote(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_commit_vote(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_timeout(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_vote_floor(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_committed_head(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {
+            if self.fail {
+                return Err(ConsensusError::VoteLogFsync("disk full".into()));
+            }
+            self.marks.lock().unwrap().push((qc.view, qc.block_hash));
+            Ok(())
+        }
+    }
+
+    fn follower_with(log: Arc<MarkerLog>) -> (ConsensusEngine, Vec<BlsSecretKey>, ValidatorSet) {
+        let (_fresh_engine, sks, vs, _fresh_rx) = make_engine(4, 0);
+        let (output_tx, output_rx) = mpsc::channel(64);
+        std::mem::forget(output_rx);
+        let engine = ConsensusEngine::with_recovered_state_and_vote_log(
+            3,
+            sks[3].clone(),
+            EpochManager::new(vs.clone()),
+            60_000,
+            120_000,
+            output_tx,
+            1,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            0,
+            0,
+            log,
+        );
+        (engine, sks, vs)
+    }
+
+    fn decide(engine: &mut ConsensusEngine, sks: &[BlsSecretKey], vs: &ValidatorSet, view: u64) {
+        let block_hash = B256::repeat_byte(view as u8);
+        let commit_qc = build_test_commit_qc(view, block_hash, sks, vs, &[0, 1, 2]);
+        let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(Decide {
+            view,
+            block_hash,
+            commit_qc,
+            validator_changes_hash: B256::ZERO,
+        })));
+    }
+
+    /// devlog-283: every commit writes the marker C, in view order; a
+    /// repeated Decide does not rewrite it.
+    #[test]
+    fn test_commit_writes_the_committed_head_marker() {
+        let log = Arc::new(MarkerLog::default());
+        let (mut engine, sks, vs) = follower_with(log.clone());
+        decide(&mut engine, &sks, &vs, 1);
+        decide(&mut engine, &sks, &vs, 1);
+        assert_eq!(engine.last_committed_qc().view, 1);
+        assert_eq!(*log.marks.lock().unwrap(), [(1, B256::repeat_byte(1))]);
+        assert!(!engine.round_state.commit_marker_failed());
+    }
+
+    /// devlog-283 point 2: a failed marker write is fail-closed: no Round-1
+    /// vote, no CommitVote and no proposal afterwards, in any later view.
+    #[test]
+    fn test_failed_committed_head_write_stops_votes_and_proposals() {
+        let log = Arc::new(MarkerLog {
+            fail: true,
+            ..Default::default()
+        });
+        let (mut engine, sks, vs) = follower_with(log);
+        decide(&mut engine, &sks, &vs, 1);
+        assert_eq!(engine.last_committed_qc().view, 1, "the view still follows");
+        assert!(engine.round_state.commit_marker_failed());
+        for view in [2, 3, 50] {
+            assert!(!engine.round_state.may_vote_in(view), "{view}");
+            assert!(!engine.round_state.may_commit_vote_in(view), "{view}");
+        }
+        // The proposal refusal is checked on a leader in propose_gate.rs.
+        engine.round_state.set_votes_suspended(false);
+        assert!(
+            !engine.round_state.may_vote_in(4),
+            "a rejoin does not clear it"
+        );
     }
 
     #[test]

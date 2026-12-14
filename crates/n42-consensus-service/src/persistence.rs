@@ -1373,6 +1373,32 @@ impl VoteLogWriter for FileVoteLog {
         n42_jmt::snapshot::sync_parent_directory(&path).map_err(map_io_err)
     }
 
+    fn record_committed_head(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {
+        let bytes = encode_committed_head(qc)
+            .map_err(|e| ConsensusError::VoteLogFsync(format!("encode committed head: {e}")))?;
+        // The vote-log mutex serializes it with the other journal writers.
+        let _guard = self
+            .file
+            .lock()
+            .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
+        let path = committed_head_path(&self.path);
+        // Monotone across restarts: never move the marker to a lower or
+        // equal view. An unreadable marker is replaced only by a commit, the
+        // only writer (the reader waits on it meanwhile).
+        if let Ok(Some(on_disk)) = load_committed_head(&self.path)
+            && on_disk.view >= qc.view
+        {
+            return Ok(());
+        }
+        let tmp_path = path.with_extension("bin.tmp");
+        let mut tmp = File::create(&tmp_path).map_err(map_io_err)?;
+        tmp.write_all(&bytes).map_err(map_io_err)?;
+        tmp.sync_data().map_err(map_io_err)?;
+        drop(tmp);
+        std::fs::rename(&tmp_path, &path).map_err(map_io_err)?;
+        n42_jmt::snapshot::sync_parent_directory(&path).map_err(map_io_err)
+    }
+
     fn record_restore_corruption(&self, view: u64, reason: &str) -> ConsensusResult<()> {
         // The vote-log mutex serializes it with the other journal writers.
         let _guard = self
@@ -1382,6 +1408,60 @@ impl VoteLogWriter for FileVoteLog {
         write_restore_corruption_marker(&restore_corruption_marker_path(&self.path), view, reason)
             .map_err(map_io_err)
     }
+}
+
+/// devlog-283: the committed-head marker C beside `vote_log.bin`. Consensus
+/// state like the vote log and `locked_qc.bin`: never restored, deleted or
+/// edited by an operator.
+pub const COMMITTED_HEAD_FILE: &str = "committed_head.bin";
+const COMMITTED_HEAD_MAGIC: &[u8; 4] = b"N42C";
+
+/// The committed-head marker path beside the vote log at `vote_log_path`.
+pub fn committed_head_path(vote_log_path: &Path) -> PathBuf {
+    vote_log_path.with_file_name(COMMITTED_HEAD_FILE)
+}
+
+/// `"N42C" | blake3(payload) | payload`, `payload = bincode(CommitQC)`. The
+/// block's height is not stored: a reader takes it from the block's header
+/// once the node holds the block, and waits until then.
+pub fn encode_committed_head(qc: &QuorumCertificate) -> Result<Vec<u8>, bincode::Error> {
+    let payload = bincode::serialize(qc)?;
+    let mut bytes = Vec::with_capacity(COMMITTED_HEAD_MAGIC.len() + 32 + payload.len());
+    bytes.extend_from_slice(COMMITTED_HEAD_MAGIC);
+    bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
+    bytes.extend_from_slice(&payload);
+    Ok(bytes)
+}
+
+/// The committed-head marker's CommitQC, unverified (the reader checks it
+/// against its epoch's validator set). `Ok(None)`: no marker. A damaged
+/// frame is an error, never a guess.
+pub fn load_committed_head(vote_log_path: &Path) -> io::Result<Option<QuorumCertificate>> {
+    let path = committed_head_path(vote_log_path);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let invalid = |reason: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("committed-head marker {}: {reason}", path.display()),
+        )
+    };
+    let body = bytes
+        .strip_prefix(COMMITTED_HEAD_MAGIC)
+        .ok_or_else(|| invalid("bad magic"))?;
+    if body.len() < 32 {
+        return Err(invalid("truncated"));
+    }
+    let (checksum, encoded) = body.split_at(32);
+    if blake3::hash(encoded).as_bytes() != checksum {
+        return Err(invalid("checksum mismatch"));
+    }
+    let qc: QuorumCertificate =
+        bincode::deserialize(encoded).map_err(|e| invalid(&e.to_string()))?;
+    Ok(Some(qc))
 }
 
 /// AM50 (PR #170 second review, LOW-A): the marker a node writes when a
@@ -1603,6 +1683,43 @@ mod tests {
 
         std::fs::write(&lock_file, b"N42").unwrap();
         assert!(load_durable_lock(&path).is_err());
+    }
+
+    /// devlog-283: the committed-head marker round-trips, stays monotone
+    /// across a reopen, and a damaged frame is an error.
+    #[test]
+    fn committed_head_marker_is_monotone_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        assert_eq!(load_committed_head(&path).unwrap(), None);
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_committed_head(&lock_at(7)).unwrap();
+        log.record_committed_head(&lock_at(9)).unwrap();
+        drop(log);
+        assert_eq!(load_committed_head(&path).unwrap(), Some(lock_at(9)));
+        // A reopened log (a restarted engine starts from view 0) never moves
+        // the marker down or rewrites it at the same view.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_committed_head(&lock_at(4)).unwrap();
+        let same_view = QuorumCertificate {
+            block_hash: B256::repeat_byte(0x3C),
+            ..lock_at(9)
+        };
+        log.record_committed_head(&same_view).unwrap();
+        assert_eq!(load_committed_head(&path).unwrap(), Some(lock_at(9)));
+        drop(log);
+
+        let marker = committed_head_path(&path);
+        let mut bytes = std::fs::read(&marker).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&marker, &bytes).unwrap();
+        assert!(load_committed_head(&path).is_err());
+        std::fs::write(&marker, b"N42").unwrap();
+        assert!(load_committed_head(&path).is_err());
+        // The lock file is a different frame and never reads as a marker.
+        std::fs::write(&marker, encode_durable_lock(&lock_at(9), None).unwrap()).unwrap();
+        assert!(load_committed_head(&path).is_err());
     }
 
     #[test]

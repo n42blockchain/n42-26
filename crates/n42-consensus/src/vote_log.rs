@@ -72,6 +72,16 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// devlog-283: durably record `qc`, a verified CommitQC this node just
+    /// committed, as the committed-head marker C (`committed_head.bin`).
+    /// Called by the engine's commit step only, with a view above the last
+    /// marker it wrote. MUST `fsync` (file and directory) before returning;
+    /// on `Err` the engine stops voting and proposing for good (fail-closed:
+    /// it never continues on the old marker).
+    fn record_committed_head(&self, _qc: &QuorumCertificate) -> ConsensusResult<()> {
+        Ok(())
+    }
+
     /// [`Self::record_lock`] with the AM50 1b lock extension (`None`: the
     /// plain record, byte for byte as before; always `None` off native).
     /// The default writes the plain record.
