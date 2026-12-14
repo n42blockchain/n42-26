@@ -1363,7 +1363,8 @@ fn k9_kill_parked(fresh: bool, view: u64, after: bool) -> tempfile::TempDir {
 /// into place before the R2 record (AM35), so a kill between the two leaves
 /// `locked_qc.bin` beside an all-zero vote log. With the journal-open marker
 /// that start wrote, the restart classifies as missing and keeps the lock
-/// (15); without the marker (a truly partial journal) it is still refused.
+/// (15); without the marker (a truly partial journal) it is still refused,
+/// and so it is when the vote log itself is gone (the marker goes with it).
 /// The same files a moment later (killed after the R2 write) start.
 #[test]
 fn review_kill9_between_the_lock_and_the_first_r2_record_restarts() {
@@ -1380,14 +1381,40 @@ fn review_kill9_between_the_lock_and_the_first_r2_record_restarts() {
     );
     assert_eq!(k9_restart(parked.path()).unwrap(), Ok((15, 14)));
 
-    std::fs::remove_file(persistence::journal_open_path(&vote_log)).unwrap();
+    // The marker lives in the vote log: the all-zero 32-byte log without it.
+    std::fs::write(&vote_log, [0u8; 32]).unwrap();
     let refusal = persistence::classify_journal(&vote_log)
         .unwrap_err()
         .to_string();
     assert!(refusal.contains("partial (AM43)"), "{refusal}");
 
+    std::fs::remove_file(&vote_log).unwrap();
+    assert!(persistence::classify_journal(&vote_log).is_err());
+
     let later = k9_kill_parked(true, 15, true);
     assert!(k9_restart(later.path()).unwrap().is_ok());
+}
+
+/// The marker cannot outlive the vote log: a plan-None member that started
+/// with the marker and then commit-voted (R2 watermark in the marked log,
+/// `locked_qc.bin` beside it) whose vote log is later lost or deleted is
+/// refused, as before the marker; it never starts again as "missing" and
+/// re-votes in views it voted in.
+#[test]
+fn a_voted_marked_member_whose_vote_log_is_removed_is_refused() {
+    let killed = k9_kill_parked(true, 17, true);
+    let vote_log = killed.path().join("vote_log.bin");
+    assert!(persistence::load_journal_open(&vote_log).unwrap());
+    let record = load_vote_log(&vote_log).unwrap();
+    assert_eq!(record.last_commit_voted_view, 17);
+    assert!(k9_restart(killed.path()).unwrap().is_ok());
+
+    std::fs::remove_file(&vote_log).unwrap();
+    assert!(!persistence::load_journal_open(&vote_log).unwrap());
+    let refusal = persistence::classify_journal(&vote_log)
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("partial (AM43)"), "{refusal}");
 }
 
 /// Formerly the same refusal without any crash: a snapshot-only start whose
@@ -1467,7 +1494,8 @@ async fn review_a_commit_without_a_vote_after_a_journal_free_start_restarts() {
     assert_eq!(orch.engine.locked_qc().view, 15, "the lock is kept");
     drop(orch);
 
-    std::fs::remove_file(persistence::journal_open_path(&vote_log)).unwrap();
+    // The marker lives in the vote log: the all-zero 32-byte log without it.
+    std::fs::write(&vote_log, [0u8; 32]).unwrap();
     let refusal = persistence::classify_journal(&vote_log)
         .unwrap_err()
         .to_string();
