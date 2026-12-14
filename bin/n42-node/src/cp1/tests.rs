@@ -49,6 +49,10 @@ fn a_valid_bundle_is_accepted_and_q_is_the_highest_verified_view() {
     assert_eq!(verified.slots, slots as u64);
     assert!(verified.slots >= 2);
     assert_eq!(verified.manifest.pivot_number, 3);
+    assert_eq!(
+        verified.empty_accounts,
+        fixture.state.retained_empty.len() as u64
+    );
 }
 
 #[test]

@@ -234,14 +234,15 @@ fn cp1_init(
         pivot.0, pivot.1, anchor.qc_view, anchor.qc_block.0, anchor.qc_block.1
     );
     println!(
-        "bundle: headers {}..={} linked, {} live QMDB keys ({} tombstones, {} dead twigs), {} accounts and {} slots each a leaf",
+        "bundle: headers {}..={} linked, {} live QMDB keys ({} tombstones, {} dead twigs), {} accounts and {} slots each a leaf, {} retained empty accounts",
         anchor.lowest,
         anchor.qc_block.0,
         verified.tree.len(),
         verified.counts.tombstones,
         verified.counts.dead_twigs,
         verified.accounts,
-        verified.slots
+        verified.slots,
+        verified.empty_accounts
     );
     println!(
         "q = {} (highest verified certificate view in the bundle; a vote floor must be >= {})",
@@ -394,7 +395,8 @@ fn cp1_init(
             args.chunk,
             |line| check.row(&line.address, &line.account),
         )?;
-        check.finish()?;
+        let (_, _, retained_empty) = check.finish()?;
+        println!("state: {retained_empty} retained empty accounts in the QMDB state");
         (accounts, slots)
     };
     println!("state: {accounts} accounts, {slots} slots written");

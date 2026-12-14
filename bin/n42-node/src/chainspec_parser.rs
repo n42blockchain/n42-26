@@ -143,13 +143,17 @@ mod tests {
         for value in ["dev", "mainnet"] {
             assert_eq!(
                 N42ChainSpecParser::parse(value).unwrap().genesis_hash(),
-                EthereumChainSpecParser::parse(value).unwrap().genesis_hash()
+                EthereumChainSpecParser::parse(value)
+                    .unwrap()
+                    .genesis_hash()
             );
         }
         let plain = r#"{"config":{"chainId":4242,"hotstuff":{"leaderTenure":8}},"alloc":{},"gasLimit":"0x1c9c380"}"#;
         assert_eq!(
             N42ChainSpecParser::parse(plain).unwrap().genesis_hash(),
-            EthereumChainSpecParser::parse(plain).unwrap().genesis_hash()
+            EthereumChainSpecParser::parse(plain)
+                .unwrap()
+                .genesis_hash()
         );
     }
 }

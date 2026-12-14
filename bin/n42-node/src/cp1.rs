@@ -645,8 +645,10 @@ impl<'a> DumpCheck<'a> {
     }
 
     /// Coverage: every live leaf was a row, but for the EIP-161 empty
-    /// accounts QMDB keeps and reth's plain state drops.
-    pub fn finish(self) -> eyre::Result<(u64, u64)> {
+    /// accounts QMDB keeps (leaf `[0]`) and reth's plain state drops; a row
+    /// for one is accepted. Returns (accounts, slots, retained empty
+    /// accounts).
+    pub fn finish(self) -> eyre::Result<(u64, u64, u64)> {
         let retained_empty = self
             .tree
             .live_values()
@@ -661,7 +663,7 @@ impl<'a> DumpCheck<'a> {
                 self.matched
             );
         }
-        Ok((self.accounts, self.slots))
+        Ok((self.accounts, self.slots, retained_empty))
     }
 }
 
@@ -700,8 +702,8 @@ pub fn read_dump(
     Ok(())
 }
 
-/// Section 4.3 over the whole dump; returns (accounts, slots).
-pub fn check_dump(path: &Path, tree: &QmdbLeafTree, root: B256) -> eyre::Result<(u64, u64)> {
+/// Section 4.3 over the whole dump; returns (accounts, slots, empty accounts).
+pub fn check_dump(path: &Path, tree: &QmdbLeafTree, root: B256) -> eyre::Result<(u64, u64, u64)> {
     let mut check = DumpCheck::new(tree);
     read_dump(path, root, |line| check.row(&line.address, &line.account))?;
     check.finish()
@@ -769,6 +771,9 @@ pub struct VerifiedBundle {
     pub counts: QmdbFmt03Counts,
     pub accounts: u64,
     pub slots: u64,
+    /// Empty-account leaves (`[0]`) the QMDB state retains, with or without
+    /// a dump row.
+    pub empty_accounts: u64,
 }
 
 impl std::fmt::Debug for VerifiedBundle {
@@ -793,7 +798,7 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
         root,
     )?;
     let next_block = check_next_block(dir, &manifest, &anchor)?;
-    let (accounts, slots) = check_dump(&dir.join(STATE), &tree, root)?;
+    let (accounts, slots, empty_accounts) = check_dump(&dir.join(STATE), &tree, root)?;
     Ok(VerifiedBundle {
         manifest,
         anchor,
@@ -802,6 +807,7 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
         counts,
         accounts,
         slots,
+        empty_accounts,
     })
 }
 

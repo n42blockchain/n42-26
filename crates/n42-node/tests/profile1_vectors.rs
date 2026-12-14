@@ -48,7 +48,9 @@ use evm2::{
 };
 use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, profile1_chain_spec};
 use n42_execution::{N42EvmConfig, restored_slots_for};
-use n42_node::qmdb_state::{gov5_block_operations, gov5_qmdb_genesis_tree, gov5_restored_slots_key};
+use n42_node::qmdb_state::{
+    gov5_block_operations, gov5_qmdb_genesis_tree, gov5_restored_slots_key,
+};
 use n42_tx_types::{Block, N42TxEnvelope};
 use reth_chainspec::ChainSpec;
 use reth_evm::{
@@ -79,7 +81,11 @@ fn b256(value: &Value) -> B256 {
 }
 
 fn address(value: &Value) -> Address {
-    value.as_str().expect("an address").parse().expect("address")
+    value
+        .as_str()
+        .expect("an address")
+        .parse()
+        .expect("address")
 }
 
 fn u64_of(value: &Value) -> u64 {
@@ -207,7 +213,10 @@ fn block_of(
         ommers: Vec::new(),
         withdrawals: Some(rewards(config, header.beneficiary).into()),
     };
-    Ok(RecoveredBlock::new_unhashed(Block { header, body }, senders))
+    Ok(RecoveredBlock::new_unhashed(
+        Block { header, body },
+        senders,
+    ))
 }
 
 /// Executes `block` on `db` as the node's import does; returns the bundle
@@ -218,7 +227,9 @@ fn execute(
     block: &RecoveredBlock<Block>,
 ) -> Result<(BundleState, Vec<n42_execution::RestoredSlot>), String> {
     let env_key = n42_execution::restored_slots_env_key(
-        &evm.evm_env(block.header()).map_err(|e| e.to_string())?.block,
+        &evm.evm_env(block.header())
+            .map_err(|e| e.to_string())?
+            .block,
     );
     let output = BasicBlockExecutor::new(evm.clone(), db)
         .execute(block)
@@ -262,7 +273,11 @@ struct V3Block {
 /// Runs a V3 file's blocks in order, each on the post-state of the one
 /// before (ours, so a difference carries forward and shows where it starts).
 fn run_v3(file: &str) -> (B256, B256, Vec<V3Block>) {
-    let vector = vector(file);
+    run_v3_on(&vector(file))
+}
+
+/// [`run_v3`] on a vector value (a test may change its alloc additions).
+fn run_v3_on(vector: &Value) -> (B256, B256, Vec<V3Block>) {
     let (spec, config) = chain(&vector["allocAdditions"]);
     let evm = N42EvmConfig::new(spec.clone());
     let blocks = vector["blocks"].as_array().expect("blocks");
@@ -295,7 +310,10 @@ fn run_v3(file: &str) -> (B256, B256, Vec<V3Block>) {
             .map(|op| (B256::from(op.key), op.value.clone()))
             .collect();
         ours.sort();
-        let our_root = B256::from(tree.apply_sorted_ops(operations).expect("the block applies"));
+        let our_root = B256::from(
+            tree.apply_sorted_ops(operations)
+                .expect("the block applies"),
+        );
         apply(&mut db, &state);
         let must_not_appear = block["mustNotAppear"]
             .as_array()
@@ -324,7 +342,9 @@ fn v3_differences(file: &str) -> Vec<String> {
     let (our_genesis, their_genesis, blocks) = run_v3(file);
     let mut differences = Vec::new();
     if our_genesis != their_genesis {
-        differences.push(format!("genesis root ours {our_genesis} gov5 {their_genesis}"));
+        differences.push(format!(
+            "genesis root ours {our_genesis} gov5 {their_genesis}"
+        ));
     }
     for block in &blocks {
         for (who, present) in &block.must_not_appear {
@@ -348,7 +368,12 @@ fn v3_differences(file: &str) -> Vec<String> {
                 block.case, block.our_root, block.their_root
             ));
         } else {
-            println!("{file} {}: equal ({} ops, root {})", block.case, block.ours.len(), block.our_root);
+            println!(
+                "{file} {}: equal ({} ops, root {})",
+                block.case,
+                block.ours.len(),
+                block.our_root
+            );
         }
     }
     differences
@@ -358,7 +383,11 @@ fn assert_v3(file: &str, cases: usize) {
     let vector = vector(file);
     assert_eq!(vector["blocks"].as_array().unwrap().len(), cases, "{file}");
     let differences = v3_differences(file);
-    assert!(differences.is_empty(), "{file}:\n{}", differences.join("\n"));
+    assert!(
+        differences.is_empty(),
+        "{file}:\n{}",
+        differences.join("\n")
+    );
 }
 
 /// The genesis header hash with the vector's alloc additions equals the one
@@ -380,6 +409,56 @@ fn v3_genesis_hash_equals_gov5() {
 #[test]
 fn v3_main_write_sets_and_roots_equal_gov5() {
     assert_v3("V3/main.json", 7);
+}
+
+/// An empty account that exists in the execution state (a CP1 dump row is
+/// written as an empty account) and is touched by a zero-value transfer is
+/// removed by EIP-161: its leaf gets a delete op, as gov5 deletes the leaf.
+/// V3 `empty-account-touch` with its recipient added to the genesis as an
+/// empty account.
+#[test]
+fn a_touched_existing_empty_account_gets_a_delete_op() {
+    use alloy_consensus::Transaction;
+    let mut vector = vector("V3/main.json");
+    let touch = vector["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["case"] == "empty-account-touch")
+        .expect("the empty-account-touch block")
+        .clone();
+    let tx = decode(&hex(&touch["transactions"][0])).expect("the touch transaction");
+    let target = tx.to().expect("a call");
+    assert!(tx.value().is_zero());
+    vector["allocAdditions"][target.to_string()] = serde_json::json!({ "balance": "0x0" });
+
+    let (spec, _) = chain(&vector["allocAdditions"]);
+    let tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
+    let key = n42_twig_core::qmdb_compat::gov5_account_key(&target.0.0);
+    assert_eq!(
+        tree.get(&key),
+        Some(&[0u8][..]),
+        "the empty account is a live empty leaf"
+    );
+
+    let (_, _, blocks) = run_v3_on(&vector);
+    let block = blocks
+        .iter()
+        .find(|block| block.case == "empty-account-touch")
+        .unwrap();
+    assert!(
+        block.ours.contains(&(B256::from(key), None)),
+        "the touched empty account must be deleted: {:?}",
+        block.ours
+    );
+    // The other ops are gov5's for the never-existing recipient (no op for it).
+    let rest: Vec<_> = block
+        .ours
+        .iter()
+        .filter(|op| op.0 != B256::from(key))
+        .cloned()
+        .collect();
+    assert_eq!(rest, block.theirs);
 }
 
 /// V3 `system_address_live.json`: `0xff..fe` exists (1 wei) and is never
@@ -404,7 +483,12 @@ enum Refused {
     Execution(String),
 }
 
-fn judge(spec: &Arc<ChainSpec>, config: &Profile1Config, block: &Value, raw: &[u8]) -> Result<(), Refused> {
+fn judge(
+    spec: &Arc<ChainSpec>,
+    config: &Profile1Config,
+    block: &Value,
+    raw: &[u8],
+) -> Result<(), Refused> {
     let tx = decode(raw).map_err(Refused::Decode)?;
     n42_chainspec::profile1::check_profile1_tx_type(tx.ty()).map_err(Refused::TypeRule)?;
     let gas_limit = alloy_consensus::Transaction::gas_limit(&tx);
@@ -471,7 +555,10 @@ fn v4_the_import_alone() {
         let name = case["case"].as_str().expect("case");
         let alone = decode(&hex(&case["raw"]))
             .and_then(|tx| import_alone(&spec, &config, &vector["block"], tx));
-        println!("{name:24} gov5 {:7} | import alone {alone:?}", case["verdict"].as_str().unwrap());
+        println!(
+            "{name:24} gov5 {:7} | import alone {alone:?}",
+            case["verdict"].as_str().unwrap()
+        );
     }
 }
 
@@ -506,8 +593,16 @@ fn deploy_eip8282_predeploys(db: &mut CacheDB<EmptyDB>) {
         BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_CODE,
     };
     for (who, code, entry_slots) in [
-        (BUILDER_DEPOSIT_CONTRACT_ADDRESS, &BUILDER_DEPOSIT_CONTRACT_CODE, 6u64),
-        (BUILDER_EXIT_CONTRACT_ADDRESS, &BUILDER_EXIT_CONTRACT_CODE, 3),
+        (
+            BUILDER_DEPOSIT_CONTRACT_ADDRESS,
+            &BUILDER_DEPOSIT_CONTRACT_CODE,
+            6u64,
+        ),
+        (
+            BUILDER_EXIT_CONTRACT_ADDRESS,
+            &BUILDER_EXIT_CONTRACT_CODE,
+            3,
+        ),
     ] {
         db.insert_account_info(
             &who,
@@ -555,7 +650,13 @@ fn run_eip8282_blocks(
     let mut tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
     let mut db = genesis_state(spec);
     let mut out = Vec::new();
-    for (index, block) in vector["blocks"].as_array().expect("blocks").iter().take(2).enumerate() {
+    for (index, block) in vector["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .take(2)
+        .enumerate()
+    {
         if deploy_before == Some(index) {
             deploy_eip8282_predeploys(&mut db);
         }
@@ -572,9 +673,10 @@ fn run_eip8282_blocks(
         let output = BasicBlockExecutor::new(evm.clone(), db.clone())
             .execute(&recovered)
             .expect("the block executes");
-        let restored = restored_slots_for(gov5_restored_slots_key(recovered.sealed_block(), env_key))
-            .map(|restored| restored.as_ref().clone())
-            .unwrap_or_default();
+        let restored =
+            restored_slots_for(gov5_restored_slots_key(recovered.sealed_block(), env_key))
+                .map(|restored| restored.as_ref().clone())
+                .unwrap_or_default();
         let operations =
             gov5_block_operations(&output.state, &restored, spec, recovered.header().timestamp);
         let mut ops: Vec<Op> = operations
@@ -582,7 +684,10 @@ fn run_eip8282_blocks(
             .map(|op| (B256::from(op.key), op.value.clone()))
             .collect();
         ops.sort();
-        let root = B256::from(tree.apply_sorted_ops(operations).expect("the block applies"));
+        let root = B256::from(
+            tree.apply_sorted_ops(operations)
+                .expect("the block applies"),
+        );
         apply(&mut db, &output.state);
         out.push(Eip8282Block {
             ops,
@@ -599,10 +704,16 @@ fn run_eip8282_blocks(
 fn assert_no_eip8282_calls(empty: &[Eip8282Block], deployed: &[Eip8282Block]) {
     for (block, (empty, deployed)) in empty.iter().zip(deployed).enumerate() {
         for who in EIP8282_ADDRESSES {
-            assert!(!deployed.state.state.contains_key(&who), "block {block}: {who} changed");
+            assert!(
+                !deployed.state.state.contains_key(&who),
+                "block {block}: {who} changed"
+            );
         }
         assert!(
-            deployed.requests.iter().all(|r| !matches!(r.first(), Some(0x03 | 0x04))),
+            deployed
+                .requests
+                .iter()
+                .all(|r| !matches!(r.first(), Some(0x03 | 0x04))),
             "block {block}: a builder request"
         );
         assert_eq!(deployed.requests, empty.requests, "block {block}: requests");
@@ -626,7 +737,9 @@ fn profile1_amsterdam_makes_no_eip8282_calls() {
         N42EvmConfig::new(spec.clone()).amsterdam_execution_active_at(timestamp),
         "the blocks run the Amsterdam rules"
     );
-    assert!(!n42_execution::eip8282_builder_requests_active(&spec.genesis));
+    assert!(!n42_execution::eip8282_builder_requests_active(
+        &spec.genesis
+    ));
 
     let empty = run_eip8282_blocks(&spec, &config, None);
     let deployed = run_eip8282_blocks(&spec, &config, Some(0));
@@ -665,20 +778,32 @@ fn non_native_amsterdam_chain_keeps_the_eip8282_calls() {
         .hardforks
         .insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(0));
     let spec = Arc::new(plain);
-    assert!(n42_execution::eip8282_builder_requests_active(&spec.genesis));
+    assert!(n42_execution::eip8282_builder_requests_active(
+        &spec.genesis
+    ));
     assert!(n42_execution::profile1_amsterdam_execution_at(spec.as_ref()).is_none());
 
     let deployed = run_eip8282_blocks(&spec, &config, Some(0));
     let first = &deployed[0];
     for who in EIP8282_ADDRESSES {
-        let account = first.state.state.get(&who).unwrap_or_else(|| panic!("{who} was not called"));
-        let excess = account.storage.get(&U256::ZERO).expect("the excess slot changed");
+        let account = first
+            .state
+            .state
+            .get(&who)
+            .unwrap_or_else(|| panic!("{who} was not called"));
+        let excess = account
+            .storage
+            .get(&U256::ZERO)
+            .expect("the excess slot changed");
         assert_eq!(excess.original_value(), U256::MAX, "{who}");
         assert_eq!(excess.present_value, U256::ZERO, "{who}");
     }
     for request_type in [0x03, 0x04] {
         assert!(
-            first.requests.iter().any(|r| r.first() == Some(&request_type) && r.len() > 1),
+            first
+                .requests
+                .iter()
+                .any(|r| r.first() == Some(&request_type) && r.len() > 1),
             "no {request_type:#04x} request"
         );
     }
@@ -716,7 +841,11 @@ fn base64(text: &str) -> Vec<u8> {
 /// hex our genesis parser reads (gov5 writes it as base64).
 fn v5_builder_alloc(vector: &Value) -> Value {
     let mut additions = vector["allocAdditions"].clone();
-    for account in additions.as_object_mut().expect("allocAdditions").values_mut() {
+    for account in additions
+        .as_object_mut()
+        .expect("allocAdditions")
+        .values_mut()
+    {
         if let Some(code) = account.get("code").and_then(Value::as_str) {
             let code = alloy_primitives::hex::encode_prefixed(base64(code));
             account["code"] = Value::String(code);
@@ -738,7 +867,12 @@ struct V5BuilderBlock {
 /// The block header gov5's V3 runner builds for the case's block: its
 /// number, time and parent, the first validator as coinbase, the genesis gas
 /// limit, base fee 1 gwei and parentBeaconBlockRoot 0x11..11.
-fn v5_builder_header(spec: &ChainSpec, config: &Profile1Config, block: &Value, parent: B256) -> Value {
+fn v5_builder_header(
+    spec: &ChainSpec,
+    config: &Profile1Config,
+    block: &Value,
+    parent: B256,
+) -> Value {
     serde_json::json!({
         "number": block["number"],
         "timestamp": block["timestamp"],
@@ -771,7 +905,11 @@ fn v5_builder_parents(spec: &ChainSpec, vector: &Value) -> Vec<B256> {
                 .map(|op| b256(&op["value"]))
                 .expect("the EIP-2935 parent-hash write");
             if u64_of(&block["number"]) == 1 {
-                assert_eq!(written, spec.genesis_hash(), "block 1's parent is this genesis");
+                assert_eq!(
+                    written,
+                    spec.genesis_hash(),
+                    "block 1's parent is this genesis"
+                );
             }
             written
         })
@@ -791,7 +929,12 @@ fn run_v5_builder(
     let mut db = genesis_state(rules);
     let parents = v5_builder_parents(rules, vector);
     let mut out = Vec::new();
-    for (block, parent) in vector["blocks"].as_array().expect("blocks").iter().zip(parents) {
+    for (block, parent) in vector["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .zip(parents)
+    {
         let txs = block["transactions"]
             .as_array()
             .expect("transactions")
@@ -800,19 +943,31 @@ fn run_v5_builder(
             .collect();
         let fields = v5_builder_header(rules, config, block, parent);
         let recovered = block_of(config, &fields, txs).expect("a V5 block");
-        let env_key =
-            n42_execution::restored_slots_env_key(&evm.evm_env(recovered.header()).expect("env").block);
+        let env_key = n42_execution::restored_slots_env_key(
+            &evm.evm_env(recovered.header()).expect("env").block,
+        );
         let output = BasicBlockExecutor::new(evm.clone(), db.clone())
             .execute(&recovered)
             .unwrap_or_else(|e| panic!("{}: execution: {e}", block["name"]));
-        let restored = restored_slots_for(gov5_restored_slots_key(recovered.sealed_block(), env_key))
-            .map(|restored| restored.as_ref().clone())
-            .unwrap_or_default();
-        let operations =
-            gov5_block_operations(&output.state, &restored, rules, recovered.header().timestamp);
-        let mut ops: Vec<Op> = operations.iter().map(|op| (B256::from(op.key), op.value.clone())).collect();
+        let restored =
+            restored_slots_for(gov5_restored_slots_key(recovered.sealed_block(), env_key))
+                .map(|restored| restored.as_ref().clone())
+                .unwrap_or_default();
+        let operations = gov5_block_operations(
+            &output.state,
+            &restored,
+            rules,
+            recovered.header().timestamp,
+        );
+        let mut ops: Vec<Op> = operations
+            .iter()
+            .map(|op| (B256::from(op.key), op.value.clone()))
+            .collect();
         ops.sort();
-        let root = B256::from(tree.apply_sorted_ops(operations).expect("the block applies"));
+        let root = B256::from(
+            tree.apply_sorted_ops(operations)
+                .expect("the block applies"),
+        );
         apply(&mut db, &output.state);
         out.push(V5BuilderBlock {
             ops,
@@ -828,7 +983,9 @@ fn run_v5_builder(
 
 /// QMDB key of slot 0 of `who`.
 fn slot0_key(who: Address) -> B256 {
-    B256::from(n42_twig_core::qmdb_compat::gov5_storage_key(&who.0.0, &[0u8; 32]))
+    B256::from(n42_twig_core::qmdb_compat::gov5_storage_key(
+        &who.0.0, &[0u8; 32],
+    ))
 }
 
 /// V5 `builder_request_contracts.json` (gov5 `TestProfile1VectorV5BuilderRequestContracts`):
@@ -842,7 +999,10 @@ fn v5_builder_request_contracts_equal_gov5_without_eip8282_calls() {
     let vector = vector("V5/builder_request_contracts.json");
     assert_eq!(vector["case"], "builder-request-contract-code-no-call");
     assert_eq!(
-        [address(&vector["builderDepositAddress"]), address(&vector["builderExitAddress"])],
+        [
+            address(&vector["builderDepositAddress"]),
+            address(&vector["builderExitAddress"])
+        ],
         EIP8282_ADDRESSES
     );
     let additions = v5_builder_alloc(&vector);
@@ -855,7 +1015,9 @@ fn v5_builder_request_contracts_equal_gov5_without_eip8282_calls() {
         assert_eq!(account["nonce"], 1, "{who}");
     }
     let (spec, config) = chain(&additions);
-    assert!(!n42_execution::eip8282_builder_requests_active(&spec.genesis));
+    assert!(!n42_execution::eip8282_builder_requests_active(
+        &spec.genesis
+    ));
     assert_eq!(
         B256::from(gov5_qmdb_genesis_tree(&spec.genesis).expect("tree").root()),
         b256(&vector["genesisQmdbStateRoot"]),
@@ -874,45 +1036,107 @@ fn v5_builder_request_contracts_equal_gov5_without_eip8282_calls() {
                 differences.push(format!("{name}: {field} ours {ours} gov5 {gov5}"));
             }
         };
-        differ("stateRoot", ours.root.to_string(), theirs["stateRoot"].as_str().unwrap().to_owned());
+        differ(
+            "stateRoot",
+            ours.root.to_string(),
+            theirs["stateRoot"].as_str().unwrap().to_owned(),
+        );
         differ(
             "receiptsRoot",
             ours.receipts_root.to_string(),
             theirs["receiptsRoot"].as_str().unwrap().to_owned(),
         );
-        differ("gasUsed", ours.gas_used.to_string(), u64_of(&theirs["gasUsed"]).to_string());
+        differ(
+            "gasUsed",
+            ours.gas_used.to_string(),
+            u64_of(&theirs["gasUsed"]).to_string(),
+        );
         differ(
             "requestsHash",
             ours.requests.requests_hash().to_string(),
             theirs["requestsHash"].as_str().unwrap().to_owned(),
         );
         let requests: Vec<Vec<u8>> = ours.requests.iter().map(|r| r.to_vec()).collect();
-        let gov5_requests: Vec<Vec<u8>> = theirs["requests"].as_array().unwrap().iter().map(hex).collect();
-        differ("requests", format!("{requests:02x?}"), format!("{gov5_requests:02x?}"));
-        differ("write set", format!("{:?}", ours.ops), format!("{:?}", expected_ops(theirs)));
-        println!("V5 8282 {name}: stateRoot {} receiptsRoot {} gasUsed {}", ours.root, ours.receipts_root, ours.gas_used);
+        let gov5_requests: Vec<Vec<u8>> = theirs["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(hex)
+            .collect();
+        differ(
+            "requests",
+            format!("{requests:02x?}"),
+            format!("{gov5_requests:02x?}"),
+        );
+        differ(
+            "write set",
+            format!("{:?}", ours.ops),
+            format!("{:?}", expected_ops(theirs)),
+        );
+        println!(
+            "V5 8282 {name}: stateRoot {} receiptsRoot {} gasUsed {}",
+            ours.root, ours.receipts_root, ours.gas_used
+        );
 
         assert!(
-            requests.iter().all(|r| matches!(r.first(), Some(0x01 | 0x02))),
+            requests
+                .iter()
+                .all(|r| matches!(r.first(), Some(0x01 | 0x02))),
             "{name}: only EIP-7002 / EIP-7251 requests"
         );
         for who in EIP8282_ADDRESSES {
-            assert!(!ours.state.state.contains_key(&who), "{name}: {who} changed");
+            assert!(
+                !ours.state.state.contains_key(&who),
+                "{name}: {who} changed"
+            );
             let account_key = B256::from(n42_twig_core::qmdb_compat::gov5_account_key(&who.0.0));
-            assert!(!ours.ops.iter().any(|(key, _)| *key == account_key || *key == slot0_key(who)), "{name}: {who}");
-            for op in theirs["accountOps"].as_array().unwrap().iter().chain(theirs["storageOps"].as_array().unwrap()) {
-                assert_ne!(address(&op["address"]), who, "{name}: gov5's write set names {who}");
+            assert!(
+                !ours
+                    .ops
+                    .iter()
+                    .any(|(key, _)| *key == account_key || *key == slot0_key(who)),
+                "{name}: {who}"
+            );
+            for op in theirs["accountOps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(theirs["storageOps"].as_array().unwrap())
+            {
+                assert_ne!(
+                    address(&op["address"]),
+                    who,
+                    "{name}: gov5's write set names {who}"
+                );
             }
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
-    assert_eq!(theirs[1]["requests"].as_array().map(Vec::len), Some(2), "both requests in block 2");
+    assert_eq!(
+        theirs[1]["requests"].as_array().map(Vec::len),
+        Some(2),
+        "both requests in block 2"
+    );
 
     // After every block: code, nonce and slot 0 of both as the genesis made them.
     for who in EIP8282_ADDRESSES {
-        let info = db.cache.accounts.get(&who).cloned().flatten().expect("in the state");
-        assert_eq!((info.nonce, info.code_hash, info.balance), (1, code_hash, U256::ZERO), "{who}");
-        let slot0 = db.cache.storage.get(&who).and_then(|storage| storage.slots.get(&U256::ZERO).copied());
+        let info = db
+            .cache
+            .accounts
+            .get(&who)
+            .cloned()
+            .flatten()
+            .expect("in the state");
+        assert_eq!(
+            (info.nonce, info.code_hash, info.balance),
+            (1, code_hash, U256::ZERO),
+            "{who}"
+        );
+        let slot0 = db
+            .cache
+            .storage
+            .get(&who)
+            .and_then(|storage| storage.slots.get(&U256::ZERO).copied());
         assert_eq!(slot0.unwrap_or_default(), U256::ZERO, "{who}: slot 0");
     }
 }
@@ -933,26 +1157,45 @@ fn v5_builder_request_contracts_with_eip8282_calls_write_the_slots() {
     for key in ["n42Profile", "consensus", "hotstuff"] {
         plain.genesis.config.extra_fields.remove(key);
     }
-    plain.hardforks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(0));
-    assert!(n42_execution::eip8282_builder_requests_active(&plain.genesis));
+    plain
+        .hardforks
+        .insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(0));
+    assert!(n42_execution::eip8282_builder_requests_active(
+        &plain.genesis
+    ));
     let flipped = N42EvmConfig::new(Arc::new(plain));
 
     let (blocks, _) = run_v5_builder(&vector, &spec, &config, &flipped);
-    for (index, (ours, theirs)) in blocks.iter().zip(vector["blocks"].as_array().unwrap()).enumerate() {
+    for (index, (ours, theirs)) in blocks
+        .iter()
+        .zip(vector["blocks"].as_array().unwrap())
+        .enumerate()
+    {
         let name = theirs["name"].as_str().unwrap();
         let calls = U256::from(index + 1);
         for who in EIP8282_ADDRESSES {
-            let account = ours.state.state.get(&who).unwrap_or_else(|| panic!("{name}: {who} not called"));
+            let account = ours
+                .state
+                .state
+                .get(&who)
+                .unwrap_or_else(|| panic!("{name}: {who} not called"));
             let slot = account.storage.get(&U256::ZERO).expect("slot 0 written");
             assert_eq!(slot.present_value, calls, "{name}: {who}");
             let written = ours.ops.iter().find(|(key, _)| *key == slot0_key(who));
-            assert!(written.is_some_and(|(_, value)| value.is_some()), "{name}: {who} slot 0 not in the write set");
+            assert!(
+                written.is_some_and(|(_, value)| value.is_some()),
+                "{name}: {who} slot 0 not in the write set"
+            );
         }
         assert_ne!(ours.root, b256(&theirs["stateRoot"]), "{name}: stateRoot");
         // The rest of the case is not the switch's: receipts, gas, requests as gov5's.
         assert_eq!(ours.receipts_root, b256(&theirs["receiptsRoot"]), "{name}");
         assert_eq!(ours.gas_used, u64_of(&theirs["gasUsed"]), "{name}");
-        assert_eq!(ours.requests.requests_hash(), b256(&theirs["requestsHash"]), "{name}");
+        assert_eq!(
+            ours.requests.requests_hash(),
+            b256(&theirs["requestsHash"]),
+            "{name}"
+        );
     }
 }
 
@@ -990,7 +1233,12 @@ fn v2_logs(receipt: &Value) -> Vec<alloy_primitives::Log> {
         .map(|log| {
             alloy_primitives::Log::new_unchecked(
                 address(&log["address"]),
-                log["topics"].as_array().expect("topics").iter().map(b256).collect(),
+                log["topics"]
+                    .as_array()
+                    .expect("topics")
+                    .iter()
+                    .map(b256)
+                    .collect(),
                 hex(&log["data"]).into(),
             )
         })
@@ -1022,7 +1270,11 @@ fn v2_receipts_and_receipts_roots_equal_gov5() {
     assert_eq!(ours.len(), theirs.len(), "receipt count");
     for (i, (our, their)) in ours.iter().zip(theirs).enumerate() {
         assert_eq!(u64_of(&their["txIndex"]), i as u64);
-        assert_eq!(u64::from(our.success), u64_of(&their["status"]), "receipt {i}: status");
+        assert_eq!(
+            u64::from(our.success),
+            u64_of(&their["status"]),
+            "receipt {i}: status"
+        );
         assert_eq!(
             our.cumulative_gas_used,
             u64_of(&their["cumulativeGasUsed"]),
@@ -1077,7 +1329,9 @@ fn v2_the_transfer_log_is_part_of_the_receipts_root() {
 #[test]
 fn v2_withdrawals_roots_equal_gov5() {
     let vector = v2();
-    let rows = vector["withdrawalsRoots"].as_array().expect("withdrawalsRoots");
+    let rows = vector["withdrawalsRoots"]
+        .as_array()
+        .expect("withdrawalsRoots");
     assert_eq!(rows.len(), 6);
     for row in rows {
         let name = &row["name"];
@@ -1103,7 +1357,11 @@ fn v2_withdrawals_roots_equal_gov5() {
             })
             .collect();
         let expected = b256(&row["withdrawalsRoot"]);
-        assert_eq!(n42_consensus::gov5_native_rewards_root(&rewards), expected, "{name}");
+        assert_eq!(
+            n42_consensus::gov5_native_rewards_root(&rewards),
+            expected,
+            "{name}"
+        );
         // Through the withdrawals a block carries them (the import path).
         let withdrawals = n42_consensus::gov5_rewards_to_withdrawals(&rewards).expect("whole gwei");
         assert_eq!(
@@ -1143,7 +1401,9 @@ fn v2_committee_evidence_equals_gov5() {
             .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
             .expect("a number")
     };
-    let rows = vector["committeeEvidence"].as_array().expect("committeeEvidence");
+    let rows = vector["committeeEvidence"]
+        .as_array()
+        .expect("committeeEvidence");
     assert_eq!(rows.len(), 10);
     for row in rows {
         let parent = number(&row["parentNumber"]);
@@ -1152,7 +1412,12 @@ fn v2_committee_evidence_equals_gov5() {
         let receipts_root = b256(&row["parentReceiptsRoot"]);
         let active = number(&row["activePoolSize"]) as usize;
         assert_eq!(
-            active_pool(parent, config.pool_size, config.committee_size, config.ramp_blocks),
+            active_pool(
+                parent,
+                config.pool_size,
+                config.committee_size,
+                config.ramp_blocks
+            ),
             active,
             "{name}: active pool"
         );
@@ -1162,16 +1427,34 @@ fn v2_committee_evidence_equals_gov5() {
             .iter()
             .map(|i| number(i) as usize)
             .collect();
-        assert_eq!(committee(parent, &hash, active, config.committee_size), members, "{name}: committee");
-        assert_eq!(pool.committee_at(parent, &hash), members, "{name}: committee");
+        assert_eq!(
+            committee(parent, &hash, active, config.committee_size),
+            members,
+            "{name}: committee"
+        );
+        assert_eq!(
+            pool.committee_at(parent, &hash),
+            members,
+            "{name}: committee"
+        );
         assert_eq!(
             signing_message(parent, &hash).as_slice(),
             hex(&row["signingMessage"]),
             "{name}: signing message"
         );
-        let evidence = pool.build_evidence(parent, &hash, &receipts_root).expect("evidence");
-        assert_eq!(u64::from(evidence.signer_count), number(&row["signerCount"]), "{name}: signers");
-        assert_eq!(evidence.signers_packed, hex(&row["signersPacked"]), "{name}: signer bitmap");
+        let evidence = pool
+            .build_evidence(parent, &hash, &receipts_root)
+            .expect("evidence");
+        assert_eq!(
+            u64::from(evidence.signer_count),
+            number(&row["signerCount"]),
+            "{name}: signers"
+        );
+        assert_eq!(
+            evidence.signers_packed,
+            hex(&row["signersPacked"]),
+            "{name}: signer bitmap"
+        );
         assert_eq!(
             evidence.aggregate_signature.as_slice(),
             hex(&row["aggregateSignature"]),
@@ -1183,14 +1466,16 @@ fn v2_committee_evidence_equals_gov5() {
         let root = b256(&row["parentBeaconRoot"]);
         assert_eq!(evidence.beacon_root(), root, "{name}: parentBeaconRoot");
         assert_eq!(
-            pool.parent_beacon_root(parent, &hash, &receipts_root).expect("root"),
+            pool.parent_beacon_root(parent, &hash, &receipts_root)
+                .expect("root"),
             Some(root),
             "{name}: parent_beacon_root"
         );
     }
     // B5: a child of genesis carries the zero root.
     assert_eq!(
-        pool.child_beacon_root(0, &B256::repeat_byte(1), &B256::ZERO).expect("root"),
+        pool.child_beacon_root(0, &B256::repeat_byte(1), &B256::ZERO)
+            .expect("root"),
         B256::ZERO
     );
 }
@@ -1209,9 +1494,18 @@ fn v2_committee_evidence_equals_gov5() {
 
 /// SHA-256 of the V10 files as gov5 published them.
 const V10_SHA256: [(&str, &str); 3] = [
-    ("V10/eip7708_transfer_logs.json", "bb935460b48c74594962fbeaf5aed13cce6e069611db348b3ecfe05c6b8930b5"),
-    ("V10/README.md", "f6bb6bdcd2b59cc10217c93e35995f7a850558b28516be0a6da47b78ecc0ef9c"),
-    ("V10/standard_genesis.json", "eb23413935174d45d5f7569abffd22c6bc8c57e342d9cccbc4f76dc21ffeed0e"),
+    (
+        "V10/eip7708_transfer_logs.json",
+        "bb935460b48c74594962fbeaf5aed13cce6e069611db348b3ecfe05c6b8930b5",
+    ),
+    (
+        "V10/README.md",
+        "f6bb6bdcd2b59cc10217c93e35995f7a850558b28516be0a6da47b78ecc0ef9c",
+    ),
+    (
+        "V10/standard_genesis.json",
+        "eb23413935174d45d5f7569abffd22c6bc8c57e342d9cccbc4f76dc21ffeed0e",
+    ),
 ];
 
 /// The V10 vector and the chain it runs on (the standard genesis plus the
@@ -1237,7 +1531,11 @@ fn v10() -> (Value, Arc<ChainSpec>, Profile1Config) {
 fn transfer_log(from: Address, to: Address, amount: U256) -> alloy_primitives::Log {
     alloy_primitives::Log::new_unchecked(
         evm2::evm::SYSTEM_ADDRESS,
-        vec![evm2::constants::EIP7708_TRANSFER_TOPIC, from.into_word(), to.into_word()],
+        vec![
+            evm2::constants::EIP7708_TRANSFER_TOPIC,
+            from.into_word(),
+            to.into_word(),
+        ],
         B256::from(amount).0.to_vec().into(),
     )
 }
@@ -1252,7 +1550,13 @@ fn v10_expected_logs(tx: &Value) -> Vec<alloy_primitives::Log> {
         .as_array()
         .expect("expectedTransferLogs")
         .iter()
-        .map(|log| transfer_log(address(&log["from"]), address(&log["to"]), wei(&log["amountWei"])))
+        .map(|log| {
+            transfer_log(
+                address(&log["from"]),
+                address(&log["to"]),
+                wei(&log["amountWei"]),
+            )
+        })
         .collect()
 }
 
@@ -1260,7 +1564,13 @@ fn v10_expected_logs(tx: &Value) -> Vec<alloy_primitives::Log> {
 /// fields gov5 lists, each a difference when ours is not the same.
 fn v10_post_state(case: &str, db: &CacheDB<EmptyDB>, entry: &Value, differences: &mut Vec<String>) {
     let who = address(&entry["address"]);
-    let ours = db.cache.accounts.get(&who).cloned().flatten().filter(|info| !info.is_empty());
+    let ours = db
+        .cache
+        .accounts
+        .get(&who)
+        .cloned()
+        .flatten()
+        .filter(|info| !info.is_empty());
     let exists = entry["exists"].as_bool().expect("exists");
     let Some(info) = ours else {
         if exists {
@@ -1280,17 +1590,27 @@ fn v10_post_state(case: &str, db: &CacheDB<EmptyDB>, entry: &Value, differences:
     if let Some(balance) = entry.get("balanceWei")
         && info.balance != wei(balance)
     {
-        differences.push(format!("{case}: postState {who}: balance ours {} gov5 {}", info.balance, wei(balance)));
+        differences.push(format!(
+            "{case}: postState {who}: balance ours {} gov5 {}",
+            info.balance,
+            wei(balance)
+        ));
     }
     if let Some(nonce) = entry.get("nonce")
         && info.nonce != u64_of(nonce)
     {
-        differences.push(format!("{case}: postState {who}: nonce ours {} gov5 {}", info.nonce, u64_of(nonce)));
+        differences.push(format!(
+            "{case}: postState {who}: nonce ours {} gov5 {}",
+            info.nonce,
+            u64_of(nonce)
+        ));
     }
     if let Some(has_code) = entry.get("hasCode") {
         let ours = !info.is_empty_code_hash();
         if ours != has_code.as_bool().expect("hasCode") {
-            differences.push(format!("{case}: postState {who}: hasCode ours {ours} gov5 {has_code}"));
+            differences.push(format!(
+                "{case}: postState {who}: hasCode ours {ours} gov5 {has_code}"
+            ));
         }
     }
     if let Some(code) = entry.get("code") {
@@ -1303,13 +1623,18 @@ fn v10_post_state(case: &str, db: &CacheDB<EmptyDB>, entry: &Value, differences:
             .map(|code| code.original_bytes())
             .unwrap_or_default();
         if ours.as_ref() != hex(code).as_slice() {
-            differences.push(format!("{case}: postState {who}: code ours {ours} gov5 {code}"));
+            differences.push(format!(
+                "{case}: postState {who}: code ours {ours} gov5 {code}"
+            ));
         }
     }
     if let Some(code_hash) = entry.get("codeHash")
         && info.code_hash != b256(code_hash)
     {
-        differences.push(format!("{case}: postState {who}: codeHash ours {} gov5 {code_hash}", info.code_hash));
+        differences.push(format!(
+            "{case}: postState {who}: codeHash ours {} gov5 {code_hash}",
+            info.code_hash
+        ));
     }
 }
 
@@ -1347,7 +1672,10 @@ fn transfer_log_differences(
         let txs = case["transactions"].as_array().expect("transactions");
         let decoded = txs
             .iter()
-            .map(|tx| decode(&hex(&tx["raw"])).unwrap_or_else(|e| panic!("a {label} transaction decodes: {e}")))
+            .map(|tx| {
+                decode(&hex(&tx["raw"]))
+                    .unwrap_or_else(|e| panic!("a {label} transaction decodes: {e}"))
+            })
             .collect();
         let block = block_of(config, &case["header"], decoded).expect("an EIP-7708 vector block");
         let env_key =
@@ -1365,7 +1693,10 @@ fn transfer_log_differences(
             .unwrap_or_default();
         let operations =
             gov5_block_operations(&output.state, &restored, spec, block.header().timestamp);
-        let root = B256::from(tree.apply_sorted_ops(operations).expect("the block applies"));
+        let root = B256::from(
+            tree.apply_sorted_ops(operations)
+                .expect("the block applies"),
+        );
         apply(&mut db, &output.state);
         let receipts = &output.result.receipts;
         let receipts_root = n42_consensus::gov5_native_receipts_root(receipts);
@@ -1395,7 +1726,10 @@ fn transfer_log_differences(
             let mut fields = Vec::new();
             let status = u64_of(&theirs["status"]);
             if u64::from(ours.success) != status {
-                fields.push(format!("status ours {} gov5 {status}", u64::from(ours.success)));
+                fields.push(format!(
+                    "status ours {} gov5 {status}",
+                    u64::from(ours.success)
+                ));
             }
             let gas_used = ours.cumulative_gas_used - previous;
             previous = ours.cumulative_gas_used;
@@ -1417,7 +1751,10 @@ fn transfer_log_differences(
             }
             let expected = v10_expected_logs(theirs);
             if ours.logs != expected {
-                fields.push(format!("logs ours {:?} expectedTransferLogs {expected:?}", ours.logs));
+                fields.push(format!(
+                    "logs ours {:?} expectedTransferLogs {expected:?}",
+                    ours.logs
+                ));
             }
             if their_logs != expected {
                 fields.push("gov5's own logs differ from its expectedTransferLogs".to_owned());
@@ -1445,7 +1782,10 @@ fn transfer_log_differences(
 #[test]
 fn v10_genesis_hash_equals_gov5() {
     let (vector, spec, _) = v10();
-    assert_eq!(spec.genesis_hash(), b256(&vector["cases"][0]["header"]["parentHash"]));
+    assert_eq!(
+        spec.genesis_hash(),
+        b256(&vector["cases"][0]["header"]["parentHash"])
+    );
 }
 
 /// V10 `eip7708_transfer_logs.json`: eight chained blocks; every receipts
@@ -1475,12 +1815,19 @@ fn v10_eip7708_transfer_logs_equal_gov5() {
 
 /// SHA-256 of the V11 files as gov5 published them.
 const V11_SHA256: [(&str, &str); 2] = [
-    ("V11/osaka_amsterdam.json", "7c82f7203ddac03531c6b6957406e83881cfc20d7991ac5e3a1f9a7ef6b4b111"),
-    ("V11/README.md", "15e93e2b1ff4d5df15e7f3195876a5ee61afdad9d6e14f7c2a36c96572cfa4ef"),
+    (
+        "V11/osaka_amsterdam.json",
+        "7c82f7203ddac03531c6b6957406e83881cfc20d7991ac5e3a1f9a7ef6b4b111",
+    ),
+    (
+        "V11/README.md",
+        "15e93e2b1ff4d5df15e7f3195876a5ee61afdad9d6e14f7c2a36c96572cfa4ef",
+    ),
 ];
 
 /// The EIP-6110 deposit contract (mainnet address) V11 puts code at.
-const V11_DEPOSIT_CONTRACT: Address = alloy_primitives::address!("0x00000000219ab540356cbb839cbe05303d7705fa");
+const V11_DEPOSIT_CONTRACT: Address =
+    alloy_primitives::address!("0x00000000219ab540356cbb839cbe05303d7705fa");
 
 /// The V11 vector and its chain (standard genesis plus `allocAdditions`).
 fn v11() -> (Value, Arc<ChainSpec>, Profile1Config) {
@@ -1495,7 +1842,10 @@ fn v11() -> (Value, Arc<ChainSpec>, Profile1Config) {
     }
     let vector = vector("V11/osaka_amsterdam.json");
     assert_eq!(vector["vector"], "V11");
-    assert_eq!(vector["genesis"], "internal/testdata/profile1/standard_genesis.json");
+    assert_eq!(
+        vector["genesis"],
+        "internal/testdata/profile1/standard_genesis.json"
+    );
     // The same file as V10's (SHA-256 asserted by `v10`).
     let _ = v10();
     let genesis = self::vector("V10/standard_genesis.json");
@@ -1506,7 +1856,10 @@ fn v11() -> (Value, Arc<ChainSpec>, Profile1Config) {
 /// A V11 header as `header` reads it: no `prevRandao` in V11 (zero), and
 /// `slotNumber` must be the block number (AM1).
 fn v11_header_fields(fields: &Value) -> Value {
-    assert_eq!(fields["slotNumber"], fields["number"], "AM1: slotNumber = number");
+    assert_eq!(
+        fields["slotNumber"], fields["number"],
+        "AM1: slotNumber = number"
+    );
     let mut fields = fields.clone();
     fields["prevRandao"] = Value::String(B256::ZERO.to_string());
     fields
@@ -1524,7 +1877,11 @@ fn word(data: &[u8], i: usize) -> U256 {
 /// expectations in `v11_fixed_expectations`.
 fn v11_expect(tx: &Value, receipt: &n42_tx_types::Receipt, gas_used: u64) -> Vec<String> {
     let prober: Address = alloy_primitives::address!("0x000000000000000000000000000000000000c101");
-    let probe = receipt.logs.iter().find(|log| log.address == prober).map(|log| log.data.data.clone());
+    let probe = receipt
+        .logs
+        .iter()
+        .find(|log| log.address == prober)
+        .map(|log| log.data.data.clone());
     let mut failed = Vec::new();
     for line in tx["expect"].as_array().expect("expect") {
         let line = line.as_str().expect("an expect line");
@@ -1540,8 +1897,11 @@ fn v11_expect(tx: &Value, receipt: &n42_tx_types::Receipt, gas_used: u64) -> Vec
                 Some(word(probe, 1) == U256::from(118 + gas.parse::<u64>().expect("gas")))
             } else if let Some(output) = line.strip_prefix("output ") {
                 let size = word(probe, 3).to::<usize>();
-                Some(probe.get(128..) == Some(&alloy_primitives::hex::decode(output).expect("output")[..])
-                    && size == probe.len() - 128)
+                Some(
+                    probe.get(128..)
+                        == Some(&alloy_primitives::hex::decode(output).expect("output")[..])
+                        && size == probe.len() - 128,
+                )
             } else if line == "the call consumes all gas forwarded to it" {
                 let avail = word(probe, 2) - U256::from(116);
                 Some(word(probe, 1) == U256::from(118) + avail - avail / U256::from(64))
@@ -1570,18 +1930,18 @@ fn v11_fixed_expectations() -> Vec<(&'static str, usize, usize, Vec<u64>)> {
             0,
             2,
             vec![
-                3000 + 7,                    // BALANCE cold
-                100 + 7,                     // BALANCE warm
-                3000 + 100 + 7,              // EXTCODESIZE cold
-                100 + 100 + 7,               // EXTCODESIZE warm
-                2100 + 7,                    // SLOAD cold
-                100 + 7,                     // SLOAD warm
-                2100 + 10000 + 8,            // SSTORE 5 -> 6 cold
-                100 + 8,                     // SSTORE 6 -> 7 warm
+                3000 + 7,                     // BALANCE cold
+                100 + 7,                      // BALANCE warm
+                3000 + 100 + 7,               // EXTCODESIZE cold
+                100 + 100 + 7,                // EXTCODESIZE warm
+                2100 + 7,                     // SLOAD cold
+                100 + 7,                      // SLOAD warm
+                2100 + 10000 + 8,             // SSTORE 5 -> 6 cold
+                100 + 8,                      // SSTORE 6 -> 7 warm
                 2100 + 10000 + 64 * 1530 + 8, // SSTORE 0 -> 1 new slot (EIP-8037)
-                3000 + 19,                   // CALL, no value, cold EOA
-                3000 + 11300 - 2300 + 20,    // CALL 1 wei, cold existing EOA
-                12000 + 120 * 1530 + 20,     // CALL 1 wei, empty account
+                3000 + 19,                    // CALL, no value, cold EOA
+                3000 + 11300 - 2300 + 20,     // CALL 1 wei, cold existing EOA
+                12000 + 120 * 1530 + 20,      // CALL 1 wei, empty account
             ],
         ),
     ]
@@ -1605,7 +1965,10 @@ fn run_v11() -> V11Run {
     let mut tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
     let genesis_root = B256::from(tree.root());
     if genesis_root != b256(&vector["genesisQmdbStateRoot"]) {
-        differences.push(format!("genesis root ours {genesis_root} gov5 {}", vector["genesisQmdbStateRoot"]));
+        differences.push(format!(
+            "genesis root ours {genesis_root} gov5 {}",
+            vector["genesisQmdbStateRoot"]
+        ));
     }
     let fixed = v11_fixed_expectations();
 
@@ -1618,7 +1981,8 @@ fn run_v11() -> V11Run {
             .iter()
             .map(|tx| decode(&hex(&tx["raw"])).expect("a V11 transaction decodes"))
             .collect();
-        let block = block_of(&config, &v11_header_fields(&case["header"]), decoded).expect("a V11 block");
+        let block =
+            block_of(&config, &v11_header_fields(&case["header"]), decoded).expect("a V11 block");
         let env_key =
             n42_execution::restored_slots_env_key(&evm.evm_env(block.header()).expect("env").block);
         let output = match BasicBlockExecutor::new(evm.clone(), db.clone()).execute(&block) {
@@ -1633,21 +1997,32 @@ fn run_v11() -> V11Run {
             .unwrap_or_default();
         let operations =
             gov5_block_operations(&output.state, &restored, &spec, block.header().timestamp);
-        let root = B256::from(tree.apply_sorted_ops(operations).expect("the block applies"));
+        let root = B256::from(
+            tree.apply_sorted_ops(operations)
+                .expect("the block applies"),
+        );
         apply(&mut db, &output.state);
         let receipts = &output.result.receipts;
         let receipts_root = n42_consensus::gov5_native_receipts_root(receipts);
         let mut block_differences = Vec::new();
 
         if receipts_root != b256(&case["receiptsRoot"]) {
-            block_differences.push(format!("{name}: receiptsRoot ours {receipts_root} gov5 {}", case["receiptsRoot"]));
+            block_differences.push(format!(
+                "{name}: receiptsRoot ours {receipts_root} gov5 {}",
+                case["receiptsRoot"]
+            ));
         }
         if root != b256(&case["qmdbStateRoot"]) {
-            block_differences.push(format!("{name}: qmdbStateRoot ours {root} gov5 {}", case["qmdbStateRoot"]));
+            block_differences.push(format!(
+                "{name}: qmdbStateRoot ours {root} gov5 {}",
+                case["qmdbStateRoot"]
+            ));
         }
         let requests = &output.result.requests;
-        let ours: Vec<String> =
-            requests.iter().map(alloy_primitives::hex::encode_prefixed).collect();
+        let ours: Vec<String> = requests
+            .iter()
+            .map(alloy_primitives::hex::encode_prefixed)
+            .collect();
         let theirs: Vec<String> = case["requests"]
             .as_array()
             .expect("requests")
@@ -1665,7 +2040,11 @@ fn run_v11() -> V11Run {
             ));
         }
         if receipts.len() != txs.len() {
-            block_differences.push(format!("{name}: {} receipts here, gov5 {}", receipts.len(), txs.len()));
+            block_differences.push(format!(
+                "{name}: {} receipts here, gov5 {}",
+                receipts.len(),
+                txs.len()
+            ));
         }
         let mut previous = 0;
         for (i, (ours, theirs)) in receipts.iter().zip(txs).enumerate() {
@@ -1674,14 +2053,23 @@ fn run_v11() -> V11Run {
             previous = ours.cumulative_gas_used;
             let status = u64_of(&theirs["status"]);
             if u64::from(ours.success) != status {
-                fields.push(format!("status ours {} gov5 {status}", u64::from(ours.success)));
+                fields.push(format!(
+                    "status ours {} gov5 {status}",
+                    u64::from(ours.success)
+                ));
             }
             if gas_used != u64_of(&theirs["gasUsed"]) {
-                fields.push(format!("gasUsed ours {gas_used} gov5 {}", theirs["gasUsed"]));
+                fields.push(format!(
+                    "gasUsed ours {gas_used} gov5 {}",
+                    theirs["gasUsed"]
+                ));
             }
             let cumulative = u64_of(&theirs["cumulativeGasUsed"]);
             if ours.cumulative_gas_used != cumulative {
-                fields.push(format!("cumulativeGasUsed ours {} gov5 {cumulative}", ours.cumulative_gas_used));
+                fields.push(format!(
+                    "cumulativeGasUsed ours {} gov5 {cumulative}",
+                    ours.cumulative_gas_used
+                ));
             }
             let their_logs = v2_logs(theirs);
             if ours.logs != their_logs {
@@ -1691,9 +2079,14 @@ fn run_v11() -> V11Run {
             if !failed.is_empty() {
                 fields.push(format!("expect lines failed: {failed:?}"));
             }
-            for (_, _, log, words) in fixed.iter().filter(|(case, tx, ..)| *case == name && *tx == i) {
+            for (_, _, log, words) in fixed
+                .iter()
+                .filter(|(case, tx, ..)| *case == name && *tx == i)
+            {
                 let got: Option<Vec<U256>> = ours.logs.get(*log).map(|log| {
-                    (0..log.data.data.len() / 32).map(|w| word(&log.data.data, w)).collect()
+                    (0..log.data.data.len() / 32)
+                        .map(|w| word(&log.data.data, w))
+                        .collect()
                 });
                 let want: Vec<U256> = words.iter().map(|w| U256::from(*w)).collect();
                 if got.as_ref() != Some(&want) {
@@ -1707,10 +2100,17 @@ fn run_v11() -> V11Run {
         for entry in case["postStorage"].as_array().into_iter().flatten() {
             let who = address(&entry["address"]);
             let slot = U256::from_be_bytes(b256(&entry["slot"]).0);
-            let ours = db.cache.storage.get(&who).and_then(|s| s.slots.get(&slot).copied()).unwrap_or_default();
+            let ours = db
+                .cache
+                .storage
+                .get(&who)
+                .and_then(|s| s.slots.get(&slot).copied())
+                .unwrap_or_default();
             let theirs = U256::from_be_bytes(b256(&entry["value"]).0);
             if ours != theirs {
-                block_differences.push(format!("{name}: postStorage {who}[{slot}] ours {ours} gov5 {theirs}"));
+                block_differences.push(format!(
+                    "{name}: postStorage {who}[{slot}] ours {ours} gov5 {theirs}"
+                ));
             }
         }
         for entry in case["postState"].as_array().into_iter().flatten() {
@@ -1725,7 +2125,11 @@ fn run_v11() -> V11Run {
         }
         differences.extend(block_differences);
     }
-    V11Run { differences, pre_states, last: db }
+    V11Run {
+        differences,
+        pre_states,
+        last: db,
+    }
 }
 
 /// The genesis header hash of the standard genesis plus V11's alloc
@@ -1733,7 +2137,10 @@ fn run_v11() -> V11Run {
 #[test]
 fn v11_genesis_hash_equals_gov5() {
     let (vector, spec, _) = v11();
-    assert_eq!(spec.genesis_hash(), b256(&vector["blocks"][0]["header"]["parentHash"]));
+    assert_eq!(
+        spec.genesis_hash(),
+        b256(&vector["blocks"][0]["header"]["parentHash"])
+    );
 }
 
 /// V11 `osaka_amsterdam.json`: ten chained blocks; every receipts root,
@@ -1762,11 +2169,23 @@ fn v11_refusals_are_refused() {
     fields["timestamp"] = (u64_of(&fields["timestamp"]) + 1).into();
     for refusal in vector["refusals"].as_array().expect("refusals") {
         let tx = decode(&hex(&refusal["raw"])).expect("a refusal decodes");
-        assert_eq!(alloy_consensus::Transaction::gas_limit(&tx), u64_of(&refusal["gas"]));
+        assert_eq!(
+            alloy_consensus::Transaction::gas_limit(&tx),
+            u64_of(&refusal["gas"])
+        );
         let block = block_of(&config, &fields, vec![tx]).expect("block 11");
-        let verdict = BasicBlockExecutor::new(evm.clone(), run.last.clone()).execute(&block).map(|_| ());
-        println!("V11 refusal {}: ours {verdict:?}; gov5 {}", refusal["case"], refusal["gov5Error"]);
-        assert!(verdict.is_err(), "{}: the import accepts it", refusal["case"]);
+        let verdict = BasicBlockExecutor::new(evm.clone(), run.last.clone())
+            .execute(&block)
+            .map(|_| ());
+        println!(
+            "V11 refusal {}: ours {verdict:?}; gov5 {}",
+            refusal["case"], refusal["gov5Error"]
+        );
+        assert!(
+            verdict.is_err(),
+            "{}: the import accepts it",
+            refusal["case"]
+        );
     }
 }
 
@@ -1784,9 +2203,9 @@ enum DepositVerdict {
 fn deposit_emitter(data: &[u8]) -> alloy_primitives::Bytes {
     let len = u16::try_from(data.len()).expect("short").to_be_bytes();
     let mut code = vec![0x61, len[0], len[1], 0x61, 0x00, 47, 0x5f, 0x39, 0x7f];
-    code.extend_from_slice(
-        &alloy_primitives::hex!("649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5"),
-    );
+    code.extend_from_slice(&alloy_primitives::hex!(
+        "649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5"
+    ));
     code.extend_from_slice(&[0x61, len[0], len[1], 0x5f, 0xa1, 0x00]);
     assert_eq!(code.len(), 47);
     code.extend_from_slice(data);
@@ -1796,7 +2215,13 @@ fn deposit_emitter(data: &[u8]) -> alloy_primitives::Bytes {
 /// Block 8 (`deposit-request`, whose transaction calls the deposit
 /// contract) on its own pre-state, with the deposit contract's code
 /// replaced by one emitting `data`: what the import makes of the log.
-fn deposit_verdict(run: &V11Run, vector: &Value, spec: &Arc<ChainSpec>, config: &Profile1Config, data: &[u8]) -> DepositVerdict {
+fn deposit_verdict(
+    run: &V11Run,
+    vector: &Value,
+    spec: &Arc<ChainSpec>,
+    config: &Profile1Config,
+    data: &[u8],
+) -> DepositVerdict {
     let case = &vector["blocks"][7];
     assert_eq!(case["case"], "deposit-request");
     let mut db = run.pre_states[7].clone();
@@ -1841,15 +2266,21 @@ fn v11_deposit_log_layouts_follow_eip6110() {
     let (vector, spec, config) = v11();
     let run = run_v11();
     assert!(run.differences.is_empty(), "the chain before block 8");
-    let block8_requests: Vec<alloy_primitives::Bytes> =
-        vector["blocks"][7]["requests"].as_array().unwrap().iter().map(|r| hex(r).into()).collect();
+    let block8_requests: Vec<alloy_primitives::Bytes> = vector["blocks"][7]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| hex(r).into())
+        .collect();
     let expected_errors = [
         None,
         Some("invalid offset for deposit field 0"),
         Some("invalid deposit event data length"),
         Some("invalid deposit event data length"),
     ];
-    let layouts = vector["depositLogLayouts"].as_array().expect("depositLogLayouts");
+    let layouts = vector["depositLogLayouts"]
+        .as_array()
+        .expect("depositLogLayouts");
     assert_eq!(layouts.len(), expected_errors.len());
     for (layout, expected) in layouts.iter().zip(expected_errors) {
         let verdict = deposit_verdict(&run, &vector, &spec, &config, &hex(&layout["data"]));
@@ -1859,14 +2290,30 @@ fn v11_deposit_log_layouts_follow_eip6110() {
             layout["case"], layout["eip6110Valid"], layout["gov5Result"]
         );
         match expected {
-            None => assert_eq!(verdict, DepositVerdict::Accepted(block8_requests.clone()), "{}", layout["case"]),
+            None => assert_eq!(
+                verdict,
+                DepositVerdict::Accepted(block8_requests.clone()),
+                "{}",
+                layout["case"]
+            ),
             Some(message) => match &verdict {
-                DepositVerdict::Invalid(e) => assert!(e.contains(message), "{}: {e}", layout["case"]),
+                DepositVerdict::Invalid(e) => {
+                    assert!(e.contains(message), "{}: {e}", layout["case"])
+                }
                 DepositVerdict::Accepted(_) => panic!("{}: accepted", layout["case"]),
             },
         }
-        assert_eq!(valid, layout["eip6110Valid"].as_bool().unwrap(), "{}: n42-26 vs EIP-6110", layout["case"]);
-        assert_eq!(layout["matchesEip"], true, "{}: gov5 vs EIP-6110", layout["case"]);
+        assert_eq!(
+            valid,
+            layout["eip6110Valid"].as_bool().unwrap(),
+            "{}: n42-26 vs EIP-6110",
+            layout["case"]
+        );
+        assert_eq!(
+            layout["matchesEip"], true,
+            "{}: gov5 vs EIP-6110",
+            layout["case"]
+        );
         let gov5_accepts = layout["gov5Result"].as_str().expect("gov5Result") == "accepted";
         assert_eq!(valid, gov5_accepts, "{}: n42-26 vs gov5", layout["case"]);
     }
@@ -1884,8 +2331,14 @@ fn v11_deposit_log_layouts_follow_eip6110() {
 
 /// SHA-256 of the V10b files as gov5 published them.
 const V10B_SHA256: [(&str, &str); 2] = [
-    ("V10b/eip7708_edge_cases.json", "5dd0cfacfc7b1f3640b7534ec7d1a977c077dca4f6b5d751bd14ba1c1011f87f"),
-    ("V10b/README.md", "6f5fef71f4bcdf62878fbf05e58ba66088e5790c1e186f8a5ea335c41d517a37"),
+    (
+        "V10b/eip7708_edge_cases.json",
+        "5dd0cfacfc7b1f3640b7534ec7d1a977c077dca4f6b5d751bd14ba1c1011f87f",
+    ),
+    (
+        "V10b/README.md",
+        "6f5fef71f4bcdf62878fbf05e58ba66088e5790c1e186f8a5ea335c41d517a37",
+    ),
 ];
 
 /// The V10b vector and the chain it runs on (V10's standard genesis plus the
@@ -1902,7 +2355,10 @@ fn v10b() -> (Value, Arc<ChainSpec>, Profile1Config) {
     }
     let vector = vector("V10b/eip7708_edge_cases.json");
     assert_eq!(vector["vector"], "V10b");
-    assert_eq!(vector["genesis"], "internal/testdata/profile1/standard_genesis.json");
+    assert_eq!(
+        vector["genesis"],
+        "internal/testdata/profile1/standard_genesis.json"
+    );
     // The same file as V10's (SHA-256 asserted by `v10`).
     let _ = v10();
     let genesis = self::vector("V10/standard_genesis.json");
@@ -1915,7 +2371,10 @@ fn v10b() -> (Value, Arc<ChainSpec>, Profile1Config) {
 #[test]
 fn v10b_genesis_hash_equals_gov5() {
     let (vector, spec, _) = v10b();
-    assert_eq!(spec.genesis_hash(), b256(&vector["cases"][0]["header"]["parentHash"]));
+    assert_eq!(
+        spec.genesis_hash(),
+        b256(&vector["cases"][0]["header"]["parentHash"])
+    );
 }
 
 /// V10b `eip7708_edge_cases.json`: five chained blocks; every receipts root,
