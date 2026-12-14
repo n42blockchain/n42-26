@@ -1191,6 +1191,11 @@ async fn k9_child(dir: &Path) {
         }
     }
     let (output_tx, rx) = mpsc::channel(256);
+    // A fresh member (no journal) has no vote clocks: a snapshot claiming
+    // CommitVote 14 beside the genesis lock is the state the lock-journal
+    // guard refuses, and a kill right after the first snapshot save left
+    // exactly that (CI e7f55387, sweep iteration 16).
+    let clocks = if fresh { 0 } else { 14 };
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         u32::from(ME),
         test_key(ME),
@@ -1202,8 +1207,8 @@ async fn k9_child(dir: &Path) {
         QuorumCertificate::genesis(),
         QuorumCertificate::genesis(),
         0,
-        14,
-        14,
+        clocks,
+        clocks,
         log.clone(),
     );
     engine.enable_h2_v4_signing(n42_primitives::consensus::H2V4ChainIdentity {
@@ -1404,7 +1409,7 @@ fn review_kill9_between_the_lock_and_the_first_r2_record_restarts() {
         persistence::classify_journal(&vote_log).unwrap(),
         persistence::JournalState::Missing
     );
-    assert_eq!(k9_restart(parked.path()).unwrap(), Ok((15, 14)));
+    assert_eq!(k9_restart(parked.path()).unwrap(), Ok((15, 0)));
 
     // The marker lives in the vote log: the all-zero 32-byte log without it.
     std::fs::write(&vote_log, [0u8; 32]).unwrap();
@@ -1650,7 +1655,7 @@ fn review2_kill9_at_each_point_from_the_marker_to_the_first_r2_record_restarts()
     for _ in 0..2 {
         assert_eq!(
             review2_start(d.path()).unwrap(),
-            (Missing, 40, Some((15, 14)))
+            (Missing, 40, Some((15, 0)))
         );
     }
 
