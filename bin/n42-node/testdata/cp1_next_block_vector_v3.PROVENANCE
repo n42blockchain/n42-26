@@ -1,0 +1,3 @@
+cp1_next_block_vector_v3.json: copied byte for byte from n42-gov5 a3f845273
+(feat/export-empty-account-count), internal/snapshotjoin/testdata/cp1_next_block_vector_v3.json,
+sha256 d39d234f468d3dabba6ae52012940079c702b8bf1650195f8d45917eae0c5015. v2's chain; bundle.json adds empty_counts_complete and the three empty-account counters (all 0).

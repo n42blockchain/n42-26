@@ -123,20 +123,32 @@ impl Fixture {
     /// As [`Self::new`]; `qc_identity` signs the anchor QC under another
     /// identity.
     pub(crate) fn with_identity(p: u64, k: u64, qc_identity: Option<H2V4ChainIdentity>) -> Self {
-        Self::build(p, k, qc_identity, false)
+        Self::build(p, k, qc_identity, false, &[])
     }
 
     /// As [`Self::new`], with an account touched to empty whose `[0]` leaf
     /// the QMDB state retains.
     pub(crate) fn with_retained_empty(p: u64, k: u64) -> Self {
-        Self::build(p, k, None, true)
+        Self::build(p, k, None, true, &[])
     }
 
-    fn build(p: u64, k: u64, qc_identity: Option<H2V4ChainIdentity>, retain_empty: bool) -> Self {
+    /// Review (task 14): as [`Self::with_retained_empty`], plus further
+    /// retained empty-account leaves `[0]`, each with the given storage.
+    pub(crate) fn with_extra_empties(p: u64, k: u64, extra: &[(Address, Vec<(u8, u8)>)]) -> Self {
+        Self::build(p, k, None, true, extra)
+    }
+
+    fn build(
+        p: u64,
+        k: u64,
+        qc_identity: Option<H2V4ChainIdentity>,
+        retain_empty: bool,
+        extra: &[(Address, Vec<(u8, u8)>)],
+    ) -> Self {
         let genesis = genesis(1144);
         let chain = Cp1Chain::from_genesis(&genesis).unwrap();
         let keys = keys();
-        let (tree, state) = build_state(&genesis, retain_empty);
+        let (tree, state) = build_state(&genesis, retain_empty, extra);
         let root = B256::from(tree.root());
         let headers = build_headers(&chain, &keys, p, k, root);
         let anchor = &headers[(p + k) as usize];
@@ -309,7 +321,12 @@ pub(crate) fn write_payload(fixture: &Fixture, qc: &H2QuorumCertificate, top: u6
     std::fs::write(fixture.path(COMMIT_QC), encode_payload(qc, &raws)).unwrap();
 }
 
-fn account(nonce: u64, balance: u64, code: Option<&[u8]>, storage: &[(u8, u8)]) -> GenesisAccount {
+pub(crate) fn account(
+    nonce: u64,
+    balance: u64,
+    code: Option<&[u8]>,
+    storage: &[(u8, u8)],
+) -> GenesisAccount {
     GenesisAccount {
         nonce: (nonce != 0).then_some(nonce),
         balance: U256::from(balance),
@@ -352,7 +369,11 @@ fn slot_op(address: &Address, slot: u8, value: Option<u8>) -> QmdbOperation {
 /// storage, a balance change (a dead slot), a slot written and then cleared
 /// (a dead slot and no key), and an account emptied: deleted, or with
 /// `retain_empty` touched to empty and kept as a `[0]` leaf.
-fn build_state(genesis: &Genesis, retain_empty: bool) -> (QmdbCompatTree, State) {
+fn build_state(
+    genesis: &Genesis,
+    retain_empty: bool,
+    extra: &[(Address, Vec<(u8, u8)>)],
+) -> (QmdbCompatTree, State) {
     let mut tree = n42_chainspec::profile1::qmdb_genesis_tree(genesis).unwrap();
     let mut state = State::default();
     for (address, account) in &genesis.alloc {
@@ -390,19 +411,28 @@ fn build_state(genesis: &Genesis, retain_empty: bool) -> (QmdbCompatTree, State)
         account_op(&emptied, Some(&account(1, 5, None, &[]))),
     ])
     .unwrap();
-    tree.apply_sorted_ops([
+    let mut ops = vec![
         slot_op(&contract, 3, None),
         account_op(
             &emptied,
             retain_empty.then(|| account(0, 0, None, &[])).as_ref(),
         ),
-    ])
-    .unwrap();
+    ];
+    for (address, storage) in extra {
+        ops.push(account_op(address, Some(&account(0, 0, None, &[]))));
+        for (slot, value) in storage {
+            ops.push(slot_op(address, *slot, Some(*value)));
+        }
+    }
+    tree.apply_sorted_ops(ops).unwrap();
     state.accounts.insert(contract, new_contract);
     state.accounts.insert(changed, changed_account);
     if retain_empty {
         state.retained_empty.push(emptied);
     }
+    state
+        .retained_empty
+        .extend(extra.iter().map(|(address, _)| *address));
     (tree, state)
 }
 
