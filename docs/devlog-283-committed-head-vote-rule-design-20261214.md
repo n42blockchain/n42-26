@@ -68,6 +68,37 @@ Ruling (coordinator, 2026-12-14), for main only; R5 covers the pin.
 - Local commit: a Decide or CommitQC whose block refuses against C is not committed locally (the view still
   follows). A verified conflicting CommitQC already goes to the safety halt.
 
+## Points added after the design review (coordinator, 2026-12-14)
+1. **First start after the upgrade, and a fleet-wide restart.** With no marker on a chain with blocks, the node
+   waits. Recovery from the node's own store works without the network.
+   - **Profile 1.** Every header may embed a CommitQC (B1, `profile1_header.rs:529`). It names an ancestor of that
+     header, not necessarily block n.
+   - **Seeding at start.** The node walks back from its stored head, through at most the imported window. It seeds
+     the marker from the highest embedded QC that meets three conditions:
+     - it verifies as a CommitQC (`verify_h2_v4_sync_anchor`: H2-v4 COMMIT message, zero changes hash, 2f+1 of the
+       QC epoch's set);
+     - it names a block the node holds;
+     - that block is canonical in the node's chain.
+   - **Other sources.** The snapshot's `last_committed_qc` and a commit-domain `locked_qc.bin` count too when they
+     verify the same way.
+   - **Never.** A PrepareQC (vote domain) never seeds, nor does a QC naming a block the node lacks.
+   - So a full-fleet restart on Profile 1 recovers.
+   - **Native / non-Profile-1 profiles.** Headers carry no CommitQC. Only the snapshot's committed QC can seed. If it
+     does not verify, the upgrade is **rolling-only** there: upgrade one member at a time and let each see a commit
+     before the next. The operator section must say so.
+2. **A marker write failure is fail-closed.** If the marker cannot be written at commit, the node stops voting, as
+   on a vote-journal write failure. It never continues on the old marker.
+3. **Same height, different hash.** A commit at h_C whose block is not C goes to the safety halt; it is not "lower or
+   equal, ignored". A lower commit is ignored only when it is the canonical block at its height. Otherwise it also
+   halts.
+4. **Validator set for re-verification at read.**
+   - Profile 1: the fixed genesis set (AM5), always available.
+   - Native: the epoch manager restored from the consensus snapshot and epoch schedule (`epoch_schedule.rs`),
+     resolved for the QC's epoch with no fallback.
+   - Set not available → wait.
+5. **"At or below h_C and canonical → allow"** uses reth's canonical hash only at heights at or below the marker,
+   never above it. Above h_C only the walk to C counts.
+
 ## What still trails (misfit 2)
 - With the marker written at commit time, C no longer waits for the off-loop finalize forkchoice update.
 - What still trails is execution. On Profile 1 the committed block's execution is deferred one block, and a
