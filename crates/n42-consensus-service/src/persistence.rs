@@ -951,6 +951,13 @@ fn decode_lock_ext(rest: &[u8]) -> n42_consensus::RestoredLockExt {
 /// its view). A deleted `locked_qc.bin` under a journal with a CommitVote above
 /// the snapshot's lock is refused: the error tells the operator not to delete
 /// files or lower the floor, and to rebuild the member by sync from a peer.
+///
+/// Unsupported: consensus state written before cacc66e9 (2026-11-02, the
+/// lock made durable before the R2 record) or migrated from a pre-v5
+/// snapshot or an 8-byte vote log. Those migrations set the R2 watermark to
+/// the R1 watermark, which is normally above the lock, and older binaries
+/// wrote the R2 record without `locked_qc.bin`; such a data directory can be
+/// refused with no tampering and is rebuilt by sync from a peer.
 pub fn restart_lock(
     snapshot_lock: QuorumCertificate,
     durable_lock: Option<QuorumCertificate>,
@@ -1402,8 +1409,8 @@ fn write_restore_corruption_marker(path: &Path, view: u64, reason: &str) -> io::
          The lock or last committed QC this node restored could not be checked at start and\n\
          FAILED its check later: the consensus state in this data directory is corrupt.\n\
          The node refuses to start while this file is here. To clear it: repair the consensus\n\
-         state first (restore consensus_state.json and locked_qc.bin from a known-good copy,\n\
-         or resync the node), then move this file out of the data directory.\n"
+         state by rebuilding this member by sync from a peer (never restore consensus state\n\
+         from a backup or copy, whole or in part), then move this file out of the data directory.\n"
     );
     let mut file = File::create(path)?;
     file.write_all(text.as_bytes())?;
@@ -1420,7 +1427,7 @@ pub fn refuse_restore_corruption_marker(vote_log_path: &Path) -> Result<(), Stri
     let path = restore_corruption_marker_path(vote_log_path);
     match std::fs::read_to_string(&path) {
         Ok(record) => Err(format!(
-            "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Repair the consensus state (restore consensus_state.json and locked_qc.bin from a known-good copy, or resync), then move the file out of the data directory to start. Record:\n{record}",
+            "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Repair the consensus state by rebuilding this member by sync from a peer (never restore consensus state from a backup or copy, whole or in part), then move the file out of the data directory to start. Record:\n{record}",
             path.display()
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

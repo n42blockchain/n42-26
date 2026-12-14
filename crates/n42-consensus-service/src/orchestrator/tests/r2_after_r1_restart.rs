@@ -735,14 +735,18 @@ async fn a_restart_with_both_lock_copies_lowered_under_an_intact_journal_is_refu
     );
 }
 
-/// A kill at any point of a CommitVote's writes restarts. The writes go in
+/// The disk state at each crash point of a CommitVote's writes restarts.
+/// The states are composed from the files captured before, during and after
+/// a live CommitVote(16), not produced by killing a process. The writes go in
 /// this order, each a whole file: `locked_qc.bin` (the PrepareQC(16) lock;
 /// temp file, fdatasync, rename), then the R2 watermark in the vote journal,
-/// then (later) the snapshot. Every crash point leaves the lock at or above
-/// the journal's R2 watermark. The reverse order -- the journal ahead of the
-/// lock -- is the one combination the guard refuses, and no crash produces it.
+/// then (later) the snapshot; that order is enforced in
+/// `persist_before_commit_vote` (state_machine.rs), not by this test. Every
+/// crash point leaves the lock at or above the journal's R2 watermark. The
+/// reverse order (the journal ahead of the lock) is the one combination the
+/// guard refuses, and no crash in that order produces it.
 #[tokio::test]
-async fn a_kill_restart_at_any_point_of_a_commit_vote_is_not_refused() {
+async fn the_disk_state_at_each_crash_point_of_a_commit_vote_is_not_refused() {
     let state_dir = tempfile::tempdir().unwrap();
     let log_dir = tempfile::tempdir().unwrap();
     let vote_log = log_dir.path().join("vote_log.bin");
