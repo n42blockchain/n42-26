@@ -407,6 +407,16 @@ fn cp1_init(
         (accounts, slots)
     };
     println!("state: {accounts} accounts, {slots} slots written");
+    // Cutover gate: what was written equals the export's counters.
+    for line in cp1::check_manifest_counts(
+        &verified.manifest,
+        accounts,
+        slots,
+        verified.tree.len() as u64,
+        verified.dump.retained_empty,
+    )? {
+        println!("state: manifest {line}");
+    }
 
     // Beside the execution layer, in the node's data directory.
     let base = n42_node::qmdb_state_root::base_file_path(&node_dir.join(QMDB_CHECKPOINT));

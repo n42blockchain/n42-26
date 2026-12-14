@@ -328,3 +328,20 @@ and a genesis of another chain id, and refuses before writing any gov5 state who
 R2 watermark: unsupported, rebuild the member by sync from a peer. The flow above is therefore no
 longer usable for v1 state. Tests: `a_profile1_genesis_or_another_chain_is_refused`,
 `state_the_lock_journal_guard_would_refuse_is_not_written` (bin/n42-node/src/bootstrap_main.rs).
+
+## Addendum 2026-12-14 (2): the genesis is bound to the chain
+
+The outside review of ce2aec0c found that `--genesis` was only a path: any non-Profile-1 file with the same chain id
+passed for a Profile-1 chain.
+- The mode now loads the file with the node's own `--chain` parser (`chainspec_parser::N42ChainSpecParser`).
+  A file the node refuses is refused here too, for example one with a duplicated `config` key whose second copy
+  hides `n42Profile`.
+- It requires the parsed chain id to equal `--chain-id` and the genesis hash to equal `--genesis-hash`, before
+  anything is written.
+- Test: `the_genesis_must_be_the_node_chain`.
+
+Command block correction: the `n42-bootstrap` line in the 2026-11 flow above predates `--genesis`; today it needs
+`--genesis $A/genesis.json` (the chain-94 reth genesis, `config.chainId` 94). gov5's own chainspec, which has
+`chainId` at the top level rather than under `config`, is refused ("the genesis has no config.chainId"); pass the
+reth genesis the node itself is started with. For v1 state the flow stays refused (lock below the R2 watermark, see
+the addendum above).

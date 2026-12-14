@@ -668,7 +668,9 @@ impl<'a> DumpCheck<'a> {
     /// refuses the bundle: the plain state does not carry it, and a client
     /// deletes its leaf only when the account is created in a block and ends
     /// empty, so clients may compute different roots when one is touched.
-    /// One with a row (an empty account with storage) is carried.
+    /// One with a row is carried as an empty account. (An empty account with
+    /// storage is not reachable on Profile 1: the genesis refuses one, rule
+    /// A7, and gov5's export fails on one.)
     pub fn finish(self) -> eyre::Result<DumpCounts> {
         let retained_empty = self
             .tree
@@ -818,6 +820,55 @@ impl std::fmt::Debug for VerifiedBundle {
 
 /// Every check of sections 2-5 on the bundle in `dir`, reading only; nothing
 /// is written.
+/// The export's counters in `bundle.json` (gov5 fa3327486, additive fields):
+/// `accounts`, `storage_slots`, `qmdb_live_leaves`, `retained_empty`.
+pub const MANIFEST_COUNTERS: [&str; 4] = [
+    "accounts",
+    "storage_slots",
+    "qmdb_live_leaves",
+    "retained_empty",
+];
+
+/// Cutover gate (coordinator 2026-12-14): this init's accounts, slots,
+/// live QMDB keys and retained empty-account leaves must each equal the
+/// manifest's counter when the manifest carries it; any mismatch refuses.
+/// A counter the manifest lacks (a bundle written before the counters) is
+/// reported as absent, never read as 0. Slots here are the non-zero storage
+/// rows (each a leaf); a zero-value slot row in the dump shows as a
+/// difference. Returns one line per counter for the log.
+pub fn check_manifest_counts(
+    manifest: &Manifest,
+    accounts: u64,
+    slots: u64,
+    live: u64,
+    retained_empty: u64,
+) -> eyre::Result<Vec<String>> {
+    let ours = [accounts, slots, live, retained_empty];
+    let mut lines = Vec::new();
+    let mut mismatches = Vec::new();
+    for (name, ours) in MANIFEST_COUNTERS.into_iter().zip(ours) {
+        match manifest.extra.get(name) {
+            None => lines.push(format!("{name}: {ours} (not in the manifest)")),
+            Some(value) => {
+                let theirs = value.as_u64().ok_or_else(|| {
+                    eyre::eyre!("manifest counter {name} is not an unsigned integer: {value}")
+                })?;
+                lines.push(format!("{name}: {ours}, manifest {theirs}"));
+                if theirs != ours {
+                    mismatches.push(format!("{name} {ours} != manifest {theirs}"));
+                }
+            }
+        }
+    }
+    if !mismatches.is_empty() {
+        eyre::bail!(
+            "the bundle's counts differ from its manifest ({}); do not start; call the coordinator",
+            mismatches.join(", ")
+        );
+    }
+    Ok(lines)
+}
+
 pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundle> {
     let manifest = check_manifest(dir, chain)?;
     let anchor = check_anchor(dir, chain, &manifest)?;
@@ -830,6 +881,13 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
     )?;
     let next_block = check_next_block(dir, &manifest, &anchor)?;
     let dump = check_dump(&dir.join(STATE), &tree, root)?;
+    check_manifest_counts(
+        &manifest,
+        dump.accounts,
+        dump.slots,
+        tree.len() as u64,
+        dump.retained_empty,
+    )?;
     Ok(VerifiedBundle {
         manifest,
         anchor,

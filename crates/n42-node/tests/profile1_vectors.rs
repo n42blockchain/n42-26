@@ -1998,3 +1998,64 @@ fn v10b_eip7708_edge_cases_equal_gov5() {
     let differences = transfer_log_differences("V10b", &vector, &spec, &config);
     assert!(differences.is_empty(), "V10b:\n{}", differences.join("\n"));
 }
+
+/// Review probe (task 14, 26-only, no cross-client reference). The branch
+/// test above adds the touched recipient to the genesis as an empty account
+/// and expects a live `[0]` leaf. Probes: (1) a Profile-1 genesis refuses an
+/// empty account with storage (A7); (2) for an empty account without storage
+/// the genesis tree holds no leaf, and this prints what 26 then writes for it
+/// when the zero-value transfer touches it, and whether 26's root for that
+/// block still equals gov5's root for the never-existing recipient.
+#[test]
+fn review_probe_a_touched_genesis_empty_account() {
+    use alloy_consensus::Transaction;
+    let vector = vector("V3/main.json");
+    let touch = vector["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["case"] == "empty-account-touch")
+        .expect("the empty-account-touch block")
+        .clone();
+    let tx = decode(&hex(&touch["transactions"][0])).expect("the touch transaction");
+    let target = tx.to().expect("a call");
+
+    // (1) With storage: refused by the Profile-1 genesis rules.
+    let mut with_storage = vector.clone();
+    with_storage["allocAdditions"][target.to_string()] = serde_json::json!({
+        "balance": "0x0",
+        "storage": { B256::with_last_byte(5).to_string(): B256::with_last_byte(6).to_string() }
+    });
+    let refused = std::panic::catch_unwind(|| chain(&with_storage["allocAdditions"])).is_err();
+    println!("probe: Profile-1 genesis with an empty account holding storage refused: {refused}");
+    assert!(refused);
+
+    // (2) Without storage.
+    let mut plain = vector.clone();
+    plain["allocAdditions"][target.to_string()] = serde_json::json!({ "balance": "0x0" });
+    let (spec, _) = chain(&plain["allocAdditions"]);
+    let tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
+    let key = B256::from(n42_twig_core::qmdb_compat::gov5_account_key(&target.0.0));
+    println!(
+        "probe: genesis leaf for the empty account: {:?}",
+        tree.get(&key.0)
+    );
+    let (_, _, blocks) = run_v3_on(&plain);
+    let block = blocks
+        .iter()
+        .find(|block| block.case == "empty-account-touch")
+        .unwrap();
+    let ours: Vec<_> = block.ours.iter().filter(|op| op.0 == key).collect();
+    println!(
+        "probe: 26 ops for the account: {ours:?}; ops other than it equal gov5's: {}; \
+         block root equals gov5's (never-existing recipient): {}",
+        block
+            .ours
+            .iter()
+            .filter(|op| op.0 != key)
+            .cloned()
+            .collect::<Vec<_>>()
+            == block.theirs,
+        block.our_root == block.their_root
+    );
+}

@@ -724,3 +724,167 @@ fn gov5_vector_v2_with_an_altered_transaction_is_refused() {
     let message = format!("{:#}", verify_bundle(&vector.bundle(), &chain).unwrap_err());
     assert!(message.contains(NEXT_BLOCK), "{message}");
 }
+
+// ── Review (task 14): empty-account leaves with and without storage ──────────
+
+fn empty_row(storage: &[(u8, u8)]) -> GenesisAccount {
+    fixture::account(0, 0, None, storage)
+}
+
+fn rewrite_dump(fixture: &Fixture, rows: &[(Address, GenesisAccount)]) {
+    let mut state = fixture.state.clone();
+    for (address, row) in rows {
+        state.accounts.insert(*address, row.clone());
+    }
+    fixture.write_dump(&state);
+    fixture.write_manifest(|_| {});
+}
+
+/// An empty account with storage and no dump row: its slot leaves are not
+/// covered either, so the coverage check refuses it (before the new count
+/// refusal, with the coverage message).
+#[test]
+fn review_retained_empty_with_storage_and_no_row_is_refused() {
+    let with_storage = Address::repeat_byte(0xe1);
+    let fixture = Fixture::with_extra_empties(3, 1, &[(with_storage, vec![(5, 6)])]);
+    // Neither empty account has a row.
+    assert_refused(&fixture, "does not cover the QMDB state");
+    // Only the storage-less one (0xe0) has a row.
+    rewrite_dump(&fixture, &[(Address::repeat_byte(0xe0), empty_row(&[]))]);
+    assert_refused(&fixture, "does not cover the QMDB state");
+}
+
+/// An empty account with storage and a row carrying that storage is
+/// accepted and counted once as an empty leaf; its slot is counted.
+#[test]
+fn review_retained_empty_with_storage_and_its_row_is_accepted() {
+    let with_storage = Address::repeat_byte(0xe1);
+    let fixture = Fixture::with_extra_empties(3, 1, &[(with_storage, vec![(5, 6)])]);
+    let base_slots = Fixture::new(3, 1).verify().unwrap().slots;
+    rewrite_dump(
+        &fixture,
+        &[
+            (Address::repeat_byte(0xe0), empty_row(&[])),
+            (with_storage, empty_row(&[(5, 6)])),
+        ],
+    );
+    let verified = fixture.verify().unwrap();
+    assert_eq!(
+        (
+            verified.dump.retained_empty,
+            verified.dump.empty_rows,
+            verified.dump.empty_without_row()
+        ),
+        (2, 2, 0)
+    );
+    assert_eq!(verified.slots, base_slots + 1);
+    // The same row without its storage leaves the slot uncovered.
+    rewrite_dump(
+        &fixture,
+        &[
+            (Address::repeat_byte(0xe0), empty_row(&[])),
+            (with_storage, empty_row(&[])),
+        ],
+    );
+    assert_refused(&fixture, "does not cover the QMDB state");
+    // A row whose storage value differs from the leaf.
+    rewrite_dump(
+        &fixture,
+        &[
+            (Address::repeat_byte(0xe0), empty_row(&[])),
+            (with_storage, empty_row(&[(5, 7)])),
+        ],
+    );
+    assert_refused(&fixture, "is not authenticated by the QMDB root");
+}
+
+/// Two storage-less empty leaves, one with a row: refused, counting one.
+#[test]
+fn review_two_retained_empties_one_row_counts_one() {
+    let second = Address::repeat_byte(0xe1);
+    let fixture = Fixture::with_extra_empties(3, 1, &[(second, vec![])]);
+    assert_refused(&fixture, "the snapshot holds 2 empty-account leaves");
+    rewrite_dump(&fixture, &[(second, empty_row(&[]))]);
+    assert_refused(&fixture, "the snapshot holds 1 empty-account leaves");
+    rewrite_dump(
+        &fixture,
+        &[
+            (Address::repeat_byte(0xe0), empty_row(&[])),
+            (second, empty_row(&[])),
+        ],
+    );
+    let counts = fixture.verify().unwrap().dump;
+    assert_eq!((counts.retained_empty, counts.empty_rows), (2, 2));
+}
+
+/// A row for an empty account the tree does not hold (deleted) is refused.
+#[test]
+fn review_an_empty_row_without_a_leaf_is_refused() {
+    let fixture = Fixture::new(3, 1);
+    rewrite_dump(&fixture, &[(Address::repeat_byte(0xe0), empty_row(&[]))]);
+    assert_refused(&fixture, "is not authenticated by the QMDB root");
+}
+
+/// The streaming path `n42-init-snapshot` uses ([`DumpCheck`] row by row,
+/// then `finish`) refuses the same bundle as [`verify_bundle`].
+#[test]
+fn review_the_streaming_check_refuses_the_same_way() {
+    let fixture = Fixture::with_retained_empty(3, 1);
+    let (tree, _, _) = QmdbLeafTree::read_fmt03(std::io::Cursor::new(&fixture.qmdb)).unwrap();
+    let mut check = DumpCheck::new(&tree);
+    for (address, account) in &fixture.state.accounts {
+        check.row(address, account).unwrap();
+    }
+    let error = format!("{:#}", check.finish().unwrap_err());
+    assert!(
+        error.contains("the snapshot holds 1 empty-account leaves"),
+        "{error}"
+    );
+}
+
+/// Cutover gate: the export's counters in `bundle.json` must equal this
+/// init's accounts, slots, live keys and retained empty leaves; a counter the
+/// manifest lacks is reported as absent, not read as 0.
+#[test]
+fn the_manifest_counters_must_equal_the_bundle() {
+    let fixture = Fixture::new(3, 1);
+    let verified = fixture.verify().unwrap();
+    let (accounts, slots, live) = (
+        verified.accounts,
+        verified.slots,
+        verified.tree.len() as u64,
+    );
+    // An old manifest: no counters, accepted, each reported absent.
+    let lines = check_manifest_counts(&verified.manifest, accounts, slots, live, 0).unwrap();
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("not in the manifest")),
+        "{lines:?}"
+    );
+
+    let counters = |m: &mut Manifest, a: u64, s: u64, l: u64, r: u64| {
+        for (name, value) in MANIFEST_COUNTERS.into_iter().zip([a, s, l, r]) {
+            m.extra.insert(name.to_owned(), serde_json::json!(value));
+        }
+    };
+    fixture.write_manifest(|m| counters(m, accounts, slots, live, 0));
+    fixture.verify().unwrap();
+    for (a, s, l, r) in [
+        (accounts + 1, slots, live, 0),
+        (accounts, slots + 1, live, 0),
+        (accounts, slots, live - 1, 0),
+        (accounts, slots, live, 1),
+        // Swapped accounts and slots.
+        (slots, accounts, live, 0),
+    ] {
+        fixture.write_manifest(|m| counters(m, a, s, l, r));
+        let error = fixture.verify().unwrap_err().to_string();
+        assert!(error.contains("differ from its manifest"), "{error}");
+    }
+    fixture.write_manifest(|m| {
+        m.extra
+            .insert("accounts".to_owned(), serde_json::json!("many"));
+    });
+    assert!(fixture.verify().is_err());
+}
