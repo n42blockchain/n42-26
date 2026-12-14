@@ -1,0 +1,86 @@
+# devlog-283: committed-head vote rule, n42-26 design note (2026-12-14, before code)
+
+Ruling (coordinator, 2026-12-14), for main only; R5 covers the pin.
+- **The rule.** Every vote must extend the committed head read from the chain's own QC-backed marker. This covers
+  Round-1, Round-2, a leader's proposal, and every held, deferred or re-sent form.
+- **Unresolved ancestry waits** and is re-checked. It never passes by default, and a wait never becomes an allow by
+  timer. Timeouts are not gated.
+- No wire change and no flag day. Client-neutral note: audit-notes/committed-head-vote-rule-gov5-29b7c270e.md.
+
+## Committed-head marker C (`committed_head.bin`, beside `vote_log.bin`)
+- **Content.** Block hash, height, view and the CommitQC itself (bincode), behind a magic and a blake3 checksum. A
+  reader re-verifies the QC against the validator set of its epoch.
+- **Write.** Temp file, fsync, rename, then directory fsync.
+- **Writers.** Only these two:
+  - The engine's commit step, at commit time, through the vote-log journal trait so the engine stays pure. That is
+    `advance_durable_lock_on_commit`, called from `process_decide` (decision.rs:231) and from the leader's own
+    CommitQC (voting.rs:437).
+  - CP1 init, from the verified anchor CommitQC.
+- **Never a writer.** reth's finalized tag is never copied into the marker. That tag has several writers: finalize,
+  the start-up forkchoice tags and the CP1 anchor.
+- **Height is monotone.** A lower or equal commit does not rewrite the marker.
+- **Ahead of the executed chain after a crash: fine.** The marker names a committed block, and ancestry below it
+  waits until the block is imported.
+- **Missing or unverifiable on a chain with blocks: wait.** It recovers only from a verified CommitQC for a block the
+  node holds (a network Decide, or the next header's embedded QC). It is allow only when the chain itself is at
+  genesis.
+- **Runbook.** The marker is consensus state: never restored, deleted or edited. It goes on the list beside
+  `vote_log.bin`, `locked_qc.bin` and `view_entry.bin`.
+
+## Verdict (resolver injected by the orchestrator; the engine stays pure)
+- `CommittedHeadResolver::verdict(block, parent) -> Allow | Refuse | Wait`. The orchestrator implements it over the
+  marker plus reth headers (provider reads) and the engine's imported/checked parent maps.
+- **Allow:**
+  - the block is C;
+  - or it is at or below h_C and is the canonical block at its height;
+  - or it is above h_C and its walk down to h_C reaches C.
+- **Refuse:**
+  - it is at or below h_C and not that canonical block;
+  - or the walk reaches another block at h_C.
+- **Wait:**
+  - any missing link;
+  - the walk is longer than the bound (the imported window);
+  - the marker is missing or unverifiable;
+  - "unknown".
+- **Counters.** `n42_committed_head_refuse_total` and `..._wait_total` are kept separately, with a log line per
+  refusal.
+- **Re-check.** A waiting vote is held (one per phase per view). It is re-checked on block imported, header known,
+  block checked and marker advanced. It is released only by running the full vote path again, and a view change
+  drops it. There is no timer release.
+
+## Gated sites
+- Round-1:
+  - `send_vote` (proposal.rs:763);
+  - the deferred vote (`deferred_vote_is_safe`, proposal.rs:989);
+  - rejoin's standing-proposal vote (rejoin.rs:159).
+- Round-2:
+  - the follower's CommitVote (proposal.rs:689);
+  - its held re-entry after own execution (~proposal.rs:891);
+  - the leader's self-commit vote (voting.rs:230).
+- Proposal:
+  - `on_block_ready` (proposal.rs:130);
+  - the reservation (propose_gate.rs:198, checked before the record is journalled).
+- Re-sent votes:
+  - 26 has no vote re-send from the journal after a restart: `vote_log.bin` holds watermarks only, never vote
+    bodies.
+  - The in-memory byte-identical re-send (`pending_vote_resend`, orchestrator mod.rs:2864) runs the verdict again
+    and is dropped on Refuse or Wait.
+- Local commit: a Decide or CommitQC whose block refuses against C is not committed locally (the view still
+  follows). A verified conflicting CommitQC already goes to the safety halt.
+
+## What still trails (misfit 2)
+- With the marker written at commit time, C no longer waits for the off-loop finalize forkchoice update.
+- What still trails is execution. On Profile 1 the committed block's execution is deferred one block, and a
+  marker-ahead-of-chain block may not be imported yet. Votes whose walk needs that block's header wait until it is
+  known. Its header is normally known from the proposal flow, so this is rare.
+
+## Tests planned
+- The R2 shape: record lost, operator floor, a sibling of C proposed. Expect no Round-1, Round-2 or proposal.
+- Refuse and wait counted apart.
+- A wait released by the import event, and no release by time.
+- A marker missing on a chain with blocks → wait; at genesis → allow.
+- A marker ahead of the executed chain.
+- Monotone writes.
+- The re-send dropped on refuse.
+- A 7-member cell with one member lagging by more than one block still commits every view.
+- Second review before merge (vote path).
