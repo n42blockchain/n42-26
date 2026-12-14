@@ -1172,6 +1172,114 @@ fn profile1_precompile_edge_cases() {
 }
 
 // ---------------------------------------------------------------------------
+// Cross-client ecrecover probes (coordinator 12-14): 15 inputs whose outputs
+// two independent implementations and gov5 agree on (high-s, r/s bounds,
+// v-word high bytes, short and long input). Every one returns success for
+// 3000 gas; the output is the recovered address word or empty.
+
+/// (probe, input hex, expected output hex).
+const ECRECOVER_PROBES: &[(&str, &str, &str)] = &[
+    (
+        "high_s (s'=N-s, v flipped)",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001bec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f9d9c70d7a4944886a26d664ead0eb34b4d04ff001c589cc2c228ecba1bb45c237",
+        "000000000000000000000000fd5de5cf1b54d7c844f7ece006b067c680f69e2c",
+    ),
+    (
+        "flip_last_byte_of_s",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0b",
+        "000000000000000000000000aedb8849fbf54e5a20f87c866d1a58f05741e91e",
+    ),
+    (
+        "flip_last_byte_of_r",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f82638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+        "000000000000000000000000e0ac534387114d07e87aa58076ecc94a74d5bf53",
+    ),
+    (
+        "flip_first_byte_of_hash",
+        "04051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+        "000000000000000000000000bdd44193bb2556f64d711edd7cf956c20f3be582",
+    ),
+    (
+        "r=0",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001c00000000000000000000000000000000000000000000000000000000000000002638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+        "",
+    ),
+    (
+        "s=0",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f90000000000000000000000000000000000000000000000000000000000000000",
+        "",
+    ),
+    (
+        "r=N",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd03641412638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+        "",
+    ),
+    (
+        "s=N",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f9fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+        "",
+    ),
+    (
+        "s=N-1",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f9fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+        "00000000000000000000000012914873ee24a0fbfc4e58750e5ae7d124d4ecd8",
+    ),
+    (
+        "v=27 with nonzero v-word high byte",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084010000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+        "",
+    ),
+    (
+        "v=0 (raw recid)",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d0840000000000000000000000000000000000000000000000000000000000000001ec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+        "",
+    ),
+    (
+        "v=1 (raw recid)",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d0840000000000000000000000000000000000000000000000000000000000000001ec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+        "",
+    ),
+    (
+        "truncated to 97 bytes",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f926",
+        "000000000000000000000000e61e1fc4574ee3890135a5632dd19d08d7d26e5b",
+    ),
+    (
+        "valid + 32 trailing bytes",
+        "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0aabababababababababababababababababababababababababababababababab",
+        "000000000000000000000000fd5de5cf1b54d7c844f7ece006b067c680f69e2c",
+    ),
+    ("empty input", "", ""),
+];
+
+#[test]
+fn profile1_ecrecover_cross_client_probes() {
+    let p1 = P1::new();
+    let cases: Vec<Case> = ECRECOVER_PROBES
+        .iter()
+        .map(|(name, input, output)| Case {
+            name: format!("ecrecover probe/{name}"),
+            to: ECRECOVER,
+            input: hex::decode(input).expect("hex").into(),
+            expect: Expect::Ok {
+                output: hex::decode(output).expect("hex").into(),
+                gas: 3000,
+            },
+        })
+        .collect();
+    assert_eq!(cases.len(), 15);
+    let tally = check(&p1, &cases, false);
+    assert_eq!(tally.cases, cases.len());
+    assert!(
+        tally.failures.is_empty(),
+        "{} of {} ecrecover probes differ:\n{}",
+        tally.failures.len(),
+        tally.cases,
+        tally.failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The downloaded suites.
 
 /// A vector directory with every file of its `MANIFEST.tsv` (`path`, `url`,
