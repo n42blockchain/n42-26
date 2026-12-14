@@ -920,6 +920,74 @@ fn decode_lock_ext(rest: &[u8]) -> n42_consensus::RestoredLockExt {
     }
 }
 
+/// The lock a restart honours ([`higher_lock`] of the two copies), or why the
+/// start is refused (lock-journal guard).
+///
+/// The lock and the vote journal are separate files, each checked only for
+/// its own integrity. Every CommitVote path writes, in this order: the
+/// in-memory lock moved to the PrepareQC of the vote's view (`process_prepare_qc`,
+/// the leader's `try_form_prepare_qc`), then `locked_qc.bin` (temp file,
+/// fdatasync, rename, directory fsync), then the R2 watermark in the vote
+/// log, then the signature. A crash anywhere in that sequence leaves a lock
+/// at or above the journal's R2 watermark, and the snapshot is written from
+/// the in-memory state, whose lock is never below its own R2 watermark. So
+/// a lock below `last_commit_voted_view` only comes from a lowered copy (a
+/// partial restore from an old backup). Such a node would honour a lock
+/// older than the block it commit-voted and could sign a Round-1 vote for a
+/// sibling of it, so it does not start.
+///
+/// The two copies at the same view with different blocks cannot both be
+/// genuine (one view certifies one block), so that start is refused too. The
+/// vote journal records views only, not the commit-voted block, so the lock's
+/// block cannot be compared with the journal's (follow-up: journal the
+/// commit-voted block hash).
+///
+/// Starts that never reach this: a first start without a snapshot (fresh, or
+/// the CP1 cutover adopting its anchor QC through the engine's QC jump). Starts
+/// that pass it: a missing journal (watermarks 0; the operator floor is a
+/// separate vote floor and never enters `last_commit_voted_view`); a follower
+/// (it never signs, so its R2 watermark stays 0); a member rebuilt from a
+/// bootstrap bundle (`bootstrap.rs`: lock = the bundle's lock, R2 watermark =
+/// its view). A deleted `locked_qc.bin` under a journal with a CommitVote above
+/// the snapshot's lock is refused: the error tells the operator not to delete
+/// files or lower the floor, and to rebuild the member by sync from a peer.
+///
+/// Unsupported: consensus state written before cacc66e9 (2026-11-02, the
+/// lock made durable before the R2 record) or migrated from a pre-v5
+/// snapshot or an 8-byte vote log. Those migrations set the R2 watermark to
+/// the R1 watermark, which is normally above the lock, and older binaries
+/// wrote the R2 record without `locked_qc.bin`; such a data directory can be
+/// refused with no tampering and is rebuilt by sync from a peer.
+pub fn restart_lock(
+    snapshot_lock: QuorumCertificate,
+    durable_lock: Option<QuorumCertificate>,
+    last_commit_voted_view: u64,
+) -> Result<QuorumCertificate, String> {
+    const REBUILD: &str = "consensus state inconsistent — do not delete files or lower the floor; \
+        rebuild this member by sync from a peer";
+    if let Some(durable) = &durable_lock
+        && durable.view == snapshot_lock.view
+        && durable.view > 0
+        && durable.block_hash != snapshot_lock.block_hash
+    {
+        return Err(format!(
+            "refusing start: the snapshot lock and the durable lock (locked_qc.bin) are both at view {} \
+             but certify different blocks ({} and {}); {REBUILD}",
+            durable.view, snapshot_lock.block_hash, durable.block_hash
+        ));
+    }
+    let lock = higher_lock(snapshot_lock, durable_lock);
+    if lock.view < last_commit_voted_view {
+        return Err(format!(
+            "refusing start: the restored lock is at view {} (block {}) but the vote journal records a \
+             CommitVote in view {last_commit_voted_view}; a lock below the last CommitVote view is never \
+             written by this node; {REBUILD}",
+            lock.view, lock.block_hash
+        ));
+    }
+    Ok(lock)
+}
+
 /// Picks the lock a restart must honour.
 pub fn higher_lock(
     snapshot_lock: QuorumCertificate,
@@ -1341,8 +1409,8 @@ fn write_restore_corruption_marker(path: &Path, view: u64, reason: &str) -> io::
          The lock or last committed QC this node restored could not be checked at start and\n\
          FAILED its check later: the consensus state in this data directory is corrupt.\n\
          The node refuses to start while this file is here. To clear it: repair the consensus\n\
-         state first (restore consensus_state.json and locked_qc.bin from a known-good copy,\n\
-         or resync the node), then move this file out of the data directory.\n"
+         state by rebuilding this member by sync from a peer (never restore consensus state\n\
+         from a backup or copy, whole or in part), then move this file out of the data directory.\n"
     );
     let mut file = File::create(path)?;
     file.write_all(text.as_bytes())?;
@@ -1359,7 +1427,7 @@ pub fn refuse_restore_corruption_marker(vote_log_path: &Path) -> Result<(), Stri
     let path = restore_corruption_marker_path(vote_log_path);
     match std::fs::read_to_string(&path) {
         Ok(record) => Err(format!(
-            "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Repair the consensus state (restore consensus_state.json and locked_qc.bin from a known-good copy, or resync), then move the file out of the data directory to start. Record:\n{record}",
+            "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Repair the consensus state by rebuilding this member by sync from a peer (never restore consensus state from a backup or copy, whole or in part), then move the file out of the data directory to start. Record:\n{record}",
             path.display()
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1468,6 +1536,54 @@ mod tests {
         assert_eq!(higher_lock(lock_at(5), durable.clone()).view, 9);
         assert_eq!(higher_lock(lock_at(12), durable).view, 12);
         assert_eq!(higher_lock(lock_at(5), None).view, 5);
+    }
+
+    /// Lock-journal guard: the lock a restart honours is never below the
+    /// journal's last CommitVote view, and two lock copies at one view must
+    /// name one block.
+    #[test]
+    fn restart_lock_refuses_a_lock_below_the_commit_watermark_or_split_copies() {
+        // At or above the watermark, from either copy: the higher one.
+        assert_eq!(
+            restart_lock(lock_at(9), Some(lock_at(7)), 9).unwrap().view,
+            9
+        );
+        assert_eq!(
+            restart_lock(lock_at(5), Some(lock_at(9)), 9).unwrap().view,
+            9
+        );
+        assert_eq!(restart_lock(lock_at(12), None, 9).unwrap().view, 12);
+        assert_eq!(
+            restart_lock(QuorumCertificate::genesis(), None, 0)
+                .unwrap()
+                .view,
+            0
+        );
+        // Both copies below the watermark: refused, naming both values.
+        let refusal = restart_lock(lock_at(5), Some(lock_at(7)), 9).unwrap_err();
+        assert!(
+            refusal.contains("view 7") && refusal.contains("view 9"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("consensus state inconsistent")
+                && refusal.contains("do not delete files or lower the floor")
+                && refusal.contains("rebuild this member by sync from a peer"),
+            "{refusal}"
+        );
+        assert!(restart_lock(QuorumCertificate::genesis(), None, 1).is_err());
+        // One view, two blocks: refused, even above the watermark.
+        let other = QuorumCertificate {
+            block_hash: B256::repeat_byte(0x3B),
+            ..lock_at(9)
+        };
+        let refusal = restart_lock(lock_at(9), Some(other.clone()), 4).unwrap_err();
+        assert!(
+            refusal.contains("view 9") && refusal.contains("different blocks"),
+            "{refusal}"
+        );
+        // The same block in both copies is not a split.
+        assert_eq!(restart_lock(other.clone(), Some(other), 9).unwrap().view, 9);
     }
 
     #[test]

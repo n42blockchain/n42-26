@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::persistence::{
-    self, FileVoteLog, higher_lock, load_consensus_state, load_durable_lock, load_vote_log,
+    self, FileVoteLog, load_consensus_state, load_durable_lock, load_vote_log,
 };
 use n42_consensus::ConsensusEvent;
 use n42_consensus::protocol::quorum::{TimeoutCollector, VoteCollector};
@@ -52,6 +52,7 @@ fn engine_at(
     vote_log: &Path,
 ) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
     let (output_tx, output_rx) = mpsc::channel(256);
+    let lock_view = lock.view;
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         u32::from(ME),
         test_key(ME),
@@ -72,6 +73,14 @@ fn engine_at(
         genesis_hash: B256::repeat_byte(0x42),
     });
     engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    // A node with a CommitVote in `last_commit_voted_view` wrote a lock of at
+    // least that view before it (the lock-journal guard relies on that order):
+    // the durable lock this history implies, unless one is on disk already.
+    if last_commit_voted_view > lock_view && load_durable_lock(vote_log).unwrap().is_none() {
+        let implied = qc(&engine, last_commit_voted_view, P14);
+        let log = FileVoteLog::open(vote_log.to_path_buf()).unwrap();
+        n42_consensus::VoteLogWriter::record_lock(&log, &implied).unwrap();
+    }
     (engine, output_rx)
 }
 
@@ -192,6 +201,26 @@ fn import(orch: &mut ConsensusService, block: B256) {
 /// The restore branch of the node's start sequence (main.rs), with the view
 /// taken from the snapshot.
 fn restart(state_dir: &Path, vote_log: &Path) -> ConsensusService {
+    try_restart(state_dir, vote_log).expect("the restart is not refused")
+}
+
+/// [`restart`], or the lock-journal guard's refusal of the start.
+fn try_restart(state_dir: &Path, vote_log: &Path) -> Result<ConsensusService, String> {
+    restart_with(state_dir, vote_log, true)
+}
+
+/// [`restart`] without the lock-journal guard (the lock is the higher copy,
+/// whatever the journal says): the vote rules alone, as defence in depth
+/// behind a refused start.
+fn restart_unguarded(state_dir: &Path, vote_log: &Path) -> ConsensusService {
+    restart_with(state_dir, vote_log, false).expect("unguarded")
+}
+
+fn restart_with(
+    state_dir: &Path,
+    vote_log: &Path,
+    guard: bool,
+) -> Result<ConsensusService, String> {
     let state = state_dir.join("consensus_state.json");
     let snapshot = load_consensus_state(&state).unwrap().expect("snapshot");
     let record = load_vote_log(vote_log).unwrap();
@@ -201,7 +230,11 @@ fn restart(state_dir: &Path, vote_log: &Path) -> ConsensusService {
         .last_commit_voted_view
         .max(record.last_commit_voted_view);
     let view = snapshot.current_view;
-    let lock = higher_lock(snapshot.locked_qc.clone(), durable);
+    let lock = if guard {
+        persistence::restart_lock(snapshot.locked_qc.clone(), durable, last_commit_voted_view)?
+    } else {
+        persistence::higher_lock(snapshot.locked_qc.clone(), durable)
+    };
     let (mut engine, rx) = engine_at(
         view,
         lock,
@@ -223,7 +256,7 @@ fn restart(state_dir: &Path, vote_log: &Path) -> ConsensusService {
         vote_log,
         persistence::JournalState::Present(record),
     );
-    service(engine, rx, &state)
+    Ok(service(engine, rx, &state))
 }
 
 /// Live run until the crash: an optional Round-1 vote for B in 15 (snapshot
@@ -470,7 +503,15 @@ async fn round1_after_stale_restart(logged_commit_view: u64) -> (Vec<u64>, Vec<u
         let (engine, rx) = engine_at(15, QuorumCertificate::genesis(), 14, 14, &vote_log);
         service(engine, rx, &state).save_consensus_state();
     }
-    let mut orch = restart(state_dir.path(), &vote_log);
+    // The journal's CommitVote above the lock (14) is not a state this node
+    // writes: the lock-journal guard refuses the start. Behind it, the vote
+    // rules alone still refuse every vote below the watermark.
+    assert_eq!(
+        try_restart(state_dir.path(), &vote_log).is_err(),
+        logged_commit_view > 14,
+        "the guard refuses exactly a journal above the lock"
+    );
+    let mut orch = restart_unguarded(state_dir.path(), &vote_log);
     assert_eq!(orch.engine.current_view(), 15);
     assert_eq!(
         orch.engine.last_commit_voted_view(),
@@ -535,8 +576,10 @@ async fn no_round1_vote_at_or_below_the_commit_watermark_after_a_stale_restart()
 /// 16, PrepareQC(16, C) without a Round-1 vote in 16 gives CommitVote(16)
 /// (vote log R2 16, durable lock QC(16)). Crash, restart at 15, then
 /// Proposal(15, B2) justified by QC(14) with B2 imported. `drop_lock`
-/// removes `locked_qc.bin` so the vote rule alone is tested (the lock check
-/// otherwise refuses the proposal first). Returns the Round-1 vote views.
+/// removes `locked_qc.bin`: the lock-journal guard then refuses the start,
+/// and behind it (an unguarded restart) the vote rule alone is tested (the
+/// lock check otherwise refuses the proposal first). Returns the Round-1
+/// vote views.
 async fn round1_below_live_commit_vote(drop_lock: bool) -> Vec<u64> {
     let state_dir = tempfile::tempdir().unwrap();
     let log_dir = tempfile::tempdir().unwrap();
@@ -565,8 +608,10 @@ async fn round1_below_live_commit_vote(drop_lock: bool) -> Vec<u64> {
     }
     if drop_lock {
         std::fs::remove_file(crate::persistence::durable_lock_path(&vote_log)).unwrap();
+        // The lock gone under an intact journal: the start is refused.
+        assert!(try_restart(state_dir.path(), &vote_log).is_err(), "guard");
     }
-    let mut orch = restart(state_dir.path(), &vote_log);
+    let mut orch = restart_unguarded(state_dir.path(), &vote_log);
     assert_eq!(orch.engine.current_view(), 15);
     assert_eq!(orch.engine.last_commit_voted_view(), 16);
     let q14 = qc(&orch.engine, 14, P14);
@@ -586,5 +631,300 @@ async fn no_round1_vote_below_a_live_commit_vote_after_a_stale_restart() {
     assert!(
         round1_below_live_commit_vote(true).await.is_empty(),
         "without locked_qc.bin only the vote rule stops the Round-1 vote"
+    );
+}
+
+// ── Lock-journal guard ──────────────────────────────────────────────────────
+
+/// The files a restart reads: the snapshot, the durable lock and the vote
+/// journal, as one crash point left them.
+struct Disk {
+    snapshot: Vec<u8>,
+    lock: Option<Vec<u8>>,
+    journal: Vec<u8>,
+}
+
+impl Disk {
+    fn read(state_dir: &Path, vote_log: &Path) -> Self {
+        Self {
+            snapshot: std::fs::read(state_dir.join("consensus_state.json")).unwrap(),
+            lock: std::fs::read(persistence::durable_lock_path(vote_log)).ok(),
+            journal: std::fs::read(vote_log).unwrap(),
+        }
+    }
+
+    fn write(
+        snapshot: &[u8],
+        lock: Option<&[u8]>,
+        journal: &[u8],
+        state_dir: &Path,
+        vote_log: &Path,
+    ) {
+        std::fs::write(state_dir.join("consensus_state.json"), snapshot).unwrap();
+        let lock_path = persistence::durable_lock_path(vote_log);
+        match lock {
+            Some(lock) => std::fs::write(&lock_path, lock).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&lock_path);
+            }
+        }
+        std::fs::write(vote_log, journal).unwrap();
+    }
+}
+
+/// Live from view 15 with an older valid durable lock QC(14): TC(15) moves
+/// the node to 16, it imports C and commit-votes PrepareQC(16, C). Returns
+/// the disk before the CommitVote (snapshot saved at 15), right after it
+/// (the snapshot not yet rewritten) and after the snapshot save.
+async fn commit_vote_in_16(state_dir: &Path, vote_log: &Path) -> (Disk, Disk, Disk) {
+    use n42_consensus::VoteLogWriter as _;
+    let state = state_dir.join("consensus_state.json");
+    let (engine, rx) = engine_at(15, QuorumCertificate::genesis(), 14, 14, vote_log);
+    let mut orch = service(engine, rx, &state);
+    let q14 = qc(&orch.engine, 14, P14);
+    FileVoteLog::open(vote_log.to_path_buf())
+        .unwrap()
+        .record_lock(&q14)
+        .unwrap();
+    orch.save_consensus_state();
+    let before = Disk::read(state_dir, vote_log);
+    let nv = new_view(&orch.engine, 15, q14);
+    event(&mut orch, ConsensusMessage::NewView(nv));
+    pump(&mut orch).await;
+    import(&mut orch, C);
+    let pqc = PrepareQC {
+        view: 16,
+        block_hash: C,
+        qc: qc(&orch.engine, 16, C),
+    };
+    event(&mut orch, ConsensusMessage::PrepareQC(pqc));
+    assert_eq!(pump(&mut orch).await, vec![16], "live CommitVote(16)");
+    let voted = Disk::read(state_dir, vote_log);
+    orch.save_consensus_state();
+    let saved = Disk::read(state_dir, vote_log);
+    (before, voted, saved)
+}
+
+/// Both lock copies lowered to an older valid QC (the snapshot and
+/// `locked_qc.bin` restored from a copy taken before view 16) under an intact
+/// vote journal that records CommitVote(16): the start is refused, naming the
+/// lock's view and the journal's. As written, the same files restart.
+#[tokio::test]
+async fn a_restart_with_both_lock_copies_lowered_under_an_intact_journal_is_refused() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let vote_log = log_dir.path().join("vote_log.bin");
+    let (old, _, saved) = commit_vote_in_16(state_dir.path(), &vote_log).await;
+
+    let orch = try_restart(state_dir.path(), &vote_log).expect("as written");
+    assert_eq!(orch.engine.locked_qc().view, 16);
+    assert_eq!(orch.engine.last_commit_voted_view(), 16);
+    drop(orch);
+
+    // Partial restore: both lock copies from the old copy, the journal kept.
+    Disk::write(
+        &old.snapshot,
+        old.lock.as_deref(),
+        &saved.journal,
+        state_dir.path(),
+        &vote_log,
+    );
+    assert_eq!(load_vote_log(&vote_log).unwrap().last_commit_voted_view, 16);
+    assert_eq!(
+        load_durable_lock(&vote_log).unwrap().map(|qc| qc.view),
+        Some(14)
+    );
+    let refusal = try_restart(state_dir.path(), &vote_log)
+        .err()
+        .expect("a lock below the last CommitVote view refuses the start");
+    assert!(
+        refusal.contains("view 14") && refusal.contains("view 16"),
+        "{refusal}"
+    );
+
+    // Only the durable lock lowered: the snapshot's lock (16) still holds it.
+    Disk::write(
+        &saved.snapshot,
+        old.lock.as_deref(),
+        &saved.journal,
+        state_dir.path(),
+        &vote_log,
+    );
+    assert_eq!(
+        try_restart(state_dir.path(), &vote_log)
+            .expect("snapshot lock")
+            .engine
+            .locked_qc()
+            .view,
+        16
+    );
+}
+
+/// The disk state at each crash point of a CommitVote's writes restarts.
+/// The states are composed from the files captured before, during and after
+/// a live CommitVote(16), not produced by killing a process. The writes go in
+/// this order, each a whole file: `locked_qc.bin` (the PrepareQC(16) lock;
+/// temp file, fdatasync, rename), then the R2 watermark in the vote journal,
+/// then (later) the snapshot; that order is enforced in
+/// `persist_before_commit_vote` (state_machine.rs), not by this test. Every
+/// crash point leaves the lock at or above the journal's R2 watermark. The
+/// reverse order (the journal ahead of the lock) is the one combination the
+/// guard refuses, and no crash in that order produces it.
+#[tokio::test]
+async fn the_disk_state_at_each_crash_point_of_a_commit_vote_is_not_refused() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let vote_log = log_dir.path().join("vote_log.bin");
+    let (before, voted, saved) = commit_vote_in_16(state_dir.path(), &vote_log).await;
+    let points = [
+        (
+            "before the lock write",
+            &before.snapshot,
+            &before.lock,
+            &before.journal,
+        ),
+        (
+            "lock written, R2 record not",
+            &before.snapshot,
+            &voted.lock,
+            &before.journal,
+        ),
+        (
+            "R2 recorded, snapshot not rewritten",
+            &voted.snapshot,
+            &voted.lock,
+            &voted.journal,
+        ),
+        (
+            "snapshot rewritten",
+            &saved.snapshot,
+            &saved.lock,
+            &saved.journal,
+        ),
+    ];
+    for (point, snapshot, lock, journal) in points {
+        Disk::write(
+            snapshot,
+            lock.as_deref(),
+            journal,
+            state_dir.path(),
+            &vote_log,
+        );
+        let orch = try_restart(state_dir.path(), &vote_log)
+            .unwrap_or_else(|refusal| panic!("{point}: refused: {refusal}"));
+        assert!(
+            orch.engine.locked_qc().view >= orch.engine.last_commit_voted_view(),
+            "{point}: lock below the R2 watermark"
+        );
+    }
+    // Not a crash point: the journal written before the lock.
+    Disk::write(
+        &before.snapshot,
+        before.lock.as_deref(),
+        &voted.journal,
+        state_dir.path(),
+        &vote_log,
+    );
+    assert!(
+        try_restart(state_dir.path(), &vote_log).is_err(),
+        "journal ahead of the lock"
+    );
+}
+
+/// A snapshot-only start with no vote journal and no `locked_qc.bin`: what
+/// a member holds after its first start from a snapshot or anchor (the CP1
+/// cutover's anchor QC as the lock, the operator floor applied as a vote
+/// floor, no vote signed yet). Not refused.
+#[tokio::test]
+async fn a_snapshot_only_start_without_journal_or_durable_lock_is_not_refused() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let vote_log = log_dir.path().join("vote_log.bin");
+    let state = state_dir.path().join("consensus_state.json");
+    let anchor = {
+        let (engine, _rx) = engine_at(41, QuorumCertificate::genesis(), 0, 0, &vote_log);
+        qc(&engine, 40, P14)
+    };
+    {
+        let (mut engine, rx) = engine_at(41, anchor, 0, 0, &vote_log);
+        engine.set_vote_floor(42);
+        service(engine, rx, &state).save_consensus_state();
+    }
+    let _ = std::fs::remove_file(&vote_log);
+    let _ = std::fs::remove_file(persistence::durable_lock_path(&vote_log));
+    let orch = try_restart(state_dir.path(), &vote_log).expect("not refused");
+    assert_eq!(orch.engine.locked_qc().view, 40);
+    assert_eq!(orch.engine.last_commit_voted_view(), 0);
+}
+
+/// A follower (no validator key, never signs) restarts: its R2 watermark is
+/// 0 whatever lock it learned. A member rebuilt by sync from a peer (a
+/// bootstrap bundle's snapshot: lock = the bundle's QC(60), both vote
+/// watermarks = 60, no `locked_qc.bin`) starts with a fresh journal and with
+/// its old journal kept (R2 watermark 16, below the bundle's lock). Only a
+/// kept journal above the bundle's lock is refused: that member would honour
+/// a lock below its own last CommitVote; it waits for a newer bundle.
+#[tokio::test]
+async fn follower_and_resynced_member_starts_are_not_refused() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let vote_log = log_dir.path().join("vote_log.bin");
+    let bundle_lock = {
+        let (engine, _rx) = engine_at(61, QuorumCertificate::genesis(), 0, 0, &vote_log);
+        qc(&engine, 60, P14)
+    };
+
+    // Follower: a snapshot whose lock is QC(60), no vote ever signed.
+    let follower_dir = tempfile::tempdir().unwrap();
+    {
+        let (engine, rx) = engine_at(61, bundle_lock.clone(), 0, 0, &vote_log);
+        service(
+            engine,
+            rx,
+            &follower_dir.path().join("consensus_state.json"),
+        )
+        .save_consensus_state();
+    }
+    assert!(
+        try_restart(follower_dir.path(), &vote_log).is_ok(),
+        "follower"
+    );
+
+    // Rebuilt member: the bundle's snapshot, no durable lock.
+    let state_dir = tempfile::tempdir().unwrap();
+    let state = state_dir.path().join("consensus_state.json");
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_log = fresh.path().join("vote_log.bin");
+    {
+        let (engine, rx) = engine_at(61, bundle_lock, 60, 60, &fresh_log);
+        service(engine, rx, &state).save_consensus_state();
+    }
+    let _ = std::fs::remove_file(&fresh_log);
+    assert!(
+        try_restart(state_dir.path(), &fresh_log).is_ok(),
+        "re-synced, fresh journal"
+    );
+
+    let journal_at = |view: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("vote_log.bin");
+        n42_consensus::VoteLogWriter::record_commit_vote(
+            &FileVoteLog::open(log.clone()).unwrap(),
+            view,
+        )
+        .unwrap();
+        (dir, log)
+    };
+    let (_kept, kept_log) = journal_at(16);
+    assert!(
+        try_restart(state_dir.path(), &kept_log).is_ok(),
+        "re-synced, old journal kept"
+    );
+    let (_ahead, ahead_log) = journal_at(70);
+    let refusal = try_restart(state_dir.path(), &ahead_log)
+        .err()
+        .expect("a kept journal above the bundle's lock");
+    assert!(
+        refusal.contains("view 60") && refusal.contains("view 70"),
+        "{refusal}"
     );
 }
