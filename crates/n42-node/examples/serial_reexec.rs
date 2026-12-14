@@ -12,8 +12,13 @@
 //! usage: serial_reexec <datadir> <genesis.json> [from] [to]
 //!
 //! Prints one line per mismatch and a final summary line
-//! `serial_reexec blocks=N txs=T mismatches=M first=.. last=.. root=..`;
-//! exits 1 on any mismatch.
+//! `serial_reexec blocks=N txs=T mismatches=M first=.. last=.. root=..`
+//! plus the load of the compared blocks: min / mean txs over all of them and
+//! over the loaded ones. A loaded block carries at least
+//! `N42_REEXEC_LOADED_MIN_TXS` transactions (default 1000). Exits 1 on any
+//! mismatch, and 2 (a void proof) when fewer than `N42_REEXEC_MIN_LOADED`
+//! (default 256) compared blocks are loaded: matching empty blocks proves
+//! nothing about the leg's load.
 
 use alloy_consensus::BlockHeader as _;
 use alloy_genesis::Genesis;
@@ -105,6 +110,13 @@ fn main() -> eyre::Result<()> {
 
     let started = Instant::now();
     let (mut blocks, mut txs, mut mismatches) = (0u64, 0u64, 0u64);
+    let env_u64 = |name: &str, default: u64| -> eyre::Result<u64> {
+        std::env::var(name).map_or(Ok(default), |v| Ok(v.parse()?))
+    };
+    let loaded_min_txs = env_u64("N42_REEXEC_LOADED_MIN_TXS", 1000)?;
+    let min_loaded = env_u64("N42_REEXEC_MIN_LOADED", 256)?;
+    let (mut min_txs, mut loaded, mut loaded_txs, mut loaded_min) =
+        (u64::MAX, 0u64, 0u64, u64::MAX);
     let mut last_root = genesis_root;
     for number in from..=to {
         let block = provider
@@ -185,7 +197,14 @@ fn main() -> eyre::Result<()> {
         }
         db.insert_block_hash(&U256::from(number), &block.hash());
         blocks += 1;
-        txs += block.body().transactions.len() as u64;
+        let count = block.body().transactions.len() as u64;
+        txs += count;
+        min_txs = min_txs.min(count);
+        if count >= loaded_min_txs {
+            loaded += 1;
+            loaded_txs += count;
+            loaded_min = loaded_min.min(count);
+        }
         last_root = root;
         if number % 50 == 0 {
             eprintln!(
@@ -198,8 +217,21 @@ fn main() -> eyre::Result<()> {
         "serial_reexec blocks={blocks} txs={txs} mismatches={mismatches} first={from} last={to} root={last_root} seconds={:.0}",
         started.elapsed().as_secs_f64()
     );
+    let mean = |sum: u64, n: u64| if n == 0 { 0.0 } else { sum as f64 / n as f64 };
+    println!(
+        "compared blocks: txs min {} mean {:.0}; loaded (>= {loaded_min_txs} txs) {loaded} blocks, \
+         txs min {} mean {:.0}, {loaded_txs} txs",
+        if blocks == 0 { 0 } else { min_txs },
+        mean(txs, blocks),
+        if loaded == 0 { 0 } else { loaded_min },
+        mean(loaded_txs, loaded),
+    );
     if mismatches > 0 {
         std::process::exit(1);
+    }
+    if loaded < min_loaded {
+        println!("VOID: {loaded} loaded blocks compared, fewer than {min_loaded}");
+        std::process::exit(2);
     }
     Ok(())
 }
