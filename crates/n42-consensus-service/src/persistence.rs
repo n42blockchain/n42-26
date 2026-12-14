@@ -1230,7 +1230,22 @@ impl FileVoteLog {
                 file.write_all(&vec![0u8; (VOTE_LOG_BYTES - len) as usize])?;
                 file.sync_all()?;
             }
-            VOTE_LOG_BYTES | VOTE_LOG_OPEN_BYTES => {}
+            VOTE_LOG_BYTES => {}
+            VOTE_LOG_OPEN_BYTES => {
+                // The journal-open marker: any other last 8 bytes are damage.
+                let mut mark = [0u8; 8];
+                file.seek(SeekFrom::Start(VOTE_LOG_BYTES))?;
+                file.read_exact(&mut mark)?;
+                if &mark != JOURNAL_OPEN_MARK {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "vote log {} has a damaged journal-open marker; refusing to guess (AM43)",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
             len => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2070,7 +2085,8 @@ mod tests {
     #[test]
     fn vote_log_rejects_corrupt_lengths() {
         let dir = tempfile::tempdir().unwrap();
-        for len in [1usize, 7, 9, 15, 17, 23, 25, 31, 33, 40] {
+        // 40 bytes is valid only with the journal-open mark; all zero is not.
+        for len in [1usize, 7, 9, 15, 17, 23, 25, 31, 33, 39, 40, 41] {
             let path = dir.path().join(format!("vote_log_{len}.bin"));
             std::fs::write(&path, vec![0u8; len]).unwrap();
             assert!(load_last_vote_views(&path).is_err());
