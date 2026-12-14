@@ -26,7 +26,6 @@ use reth_evm::{
     ConfigureEvm,
     execute::{BasicBlockExecutor, Executor},
 };
-use reth_primitives_traits::Block as _;
 use reth_provider::{
     BlockHashReader, BlockNumReader, BlockReader, HeaderProvider, TransactionVariant,
     providers::{ProviderFactoryBuilder, ReadOnlyConfig},
