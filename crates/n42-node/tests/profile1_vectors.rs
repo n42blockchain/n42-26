@@ -2040,7 +2040,7 @@ fn review_probe_a_touched_genesis_empty_account() {
         "probe: genesis leaf for the empty account: {:?}",
         tree.get(&key.0)
     );
-    let (_, _, blocks) = run_v3_on(&plain);
+    let (_, _, blocks) = run_v3_on(&plain, &[]);
     let block = blocks
         .iter()
         .find(|block| block.case == "empty-account-touch")
