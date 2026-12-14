@@ -123,10 +123,20 @@ impl Fixture {
     /// As [`Self::new`]; `qc_identity` signs the anchor QC under another
     /// identity.
     pub(crate) fn with_identity(p: u64, k: u64, qc_identity: Option<H2V4ChainIdentity>) -> Self {
+        Self::build(p, k, qc_identity, false)
+    }
+
+    /// As [`Self::new`], with an account touched to empty whose `[0]` leaf
+    /// the QMDB state retains.
+    pub(crate) fn with_retained_empty(p: u64, k: u64) -> Self {
+        Self::build(p, k, None, true)
+    }
+
+    fn build(p: u64, k: u64, qc_identity: Option<H2V4ChainIdentity>, retain_empty: bool) -> Self {
         let genesis = genesis(1144);
         let chain = Cp1Chain::from_genesis(&genesis).unwrap();
         let keys = keys();
-        let (tree, state) = build_state(&genesis);
+        let (tree, state) = build_state(&genesis, retain_empty);
         let root = B256::from(tree.root());
         let headers = build_headers(&chain, &keys, p, k, root);
         let anchor = &headers[(p + k) as usize];
@@ -340,8 +350,9 @@ fn slot_op(address: &Address, slot: u8, value: Option<u8>) -> QmdbOperation {
 
 /// The genesis state, then two blocks of changes: a new contract with
 /// storage, a balance change (a dead slot), a slot written and then cleared
-/// (a dead slot and no key), and an account touched to empty (`[0]`).
-fn build_state(genesis: &Genesis) -> (QmdbCompatTree, State) {
+/// (a dead slot and no key), and an account emptied: deleted, or with
+/// `retain_empty` touched to empty and kept as a `[0]` leaf.
+fn build_state(genesis: &Genesis, retain_empty: bool) -> (QmdbCompatTree, State) {
     let mut tree = n42_chainspec::profile1::qmdb_genesis_tree(genesis).unwrap();
     let mut state = State::default();
     for (address, account) in &genesis.alloc {
@@ -381,12 +392,17 @@ fn build_state(genesis: &Genesis) -> (QmdbCompatTree, State) {
     .unwrap();
     tree.apply_sorted_ops([
         slot_op(&contract, 3, None),
-        account_op(&emptied, Some(&account(0, 0, None, &[]))),
+        account_op(
+            &emptied,
+            retain_empty.then(|| account(0, 0, None, &[])).as_ref(),
+        ),
     ])
     .unwrap();
     state.accounts.insert(contract, new_contract);
     state.accounts.insert(changed, changed_account);
-    state.retained_empty.push(emptied);
+    if retain_empty {
+        state.retained_empty.push(emptied);
+    }
     (tree, state)
 }
 

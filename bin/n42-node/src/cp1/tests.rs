@@ -49,10 +49,7 @@ fn a_valid_bundle_is_accepted_and_q_is_the_highest_verified_view() {
     assert_eq!(verified.slots, slots as u64);
     assert!(verified.slots >= 2);
     assert_eq!(verified.manifest.pivot_number, 3);
-    assert_eq!(
-        verified.empty_accounts,
-        fixture.state.retained_empty.len() as u64
-    );
+    assert_eq!(verified.dump.retained_empty, 0);
 }
 
 #[test]
@@ -380,17 +377,6 @@ fn the_dump_must_be_exactly_the_tree() {
     fixture.write_manifest(|_| {});
     assert_refused(&fixture, "is not authenticated by the QMDB root");
 
-    // The retained empty account may be written as a row.
-    let mut with_empty = fixture.state.clone();
-    for address in &fixture.state.retained_empty {
-        with_empty
-            .accounts
-            .insert(*address, GenesisAccount::default());
-    }
-    fixture.write_dump(&with_empty);
-    fixture.write_manifest(|_| {});
-    fixture.verify().unwrap();
-
     // Rows out of order (a row repeated).
     fixture.write_dump(&fixture.state);
     let text = std::fs::read_to_string(fixture.path(STATE)).unwrap();
@@ -414,6 +400,36 @@ fn the_dump_must_be_exactly_the_tree() {
     assert_refused(&fixture, "state.jsonl's root");
 
     let _: State = fixture.state.clone();
+}
+
+/// A retained empty-account leaf (`[0]`) without a dump row is not carried
+/// by the plain state: clients may compute different roots when one is
+/// touched, so the bundle is refused. With a row it is carried (accepted).
+#[test]
+fn a_retained_empty_account_without_a_dump_row_is_refused() {
+    let fixture = Fixture::with_retained_empty(3, 1);
+    assert_eq!(fixture.state.retained_empty.len(), 1);
+    assert_refused(
+        &fixture,
+        "the snapshot holds 1 empty-account leaves that the plain state does not carry; clients may compute different roots when one is touched — do not start; call the coordinator",
+    );
+    let mut with_row = fixture.state.clone();
+    for address in &fixture.state.retained_empty {
+        with_row
+            .accounts
+            .insert(*address, GenesisAccount::default());
+    }
+    fixture.write_dump(&with_row);
+    fixture.write_manifest(|_| {});
+    let counts = fixture.verify().unwrap().dump;
+    assert_eq!(
+        (
+            counts.retained_empty,
+            counts.empty_rows,
+            counts.empty_without_row()
+        ),
+        (1, 1, 0)
+    );
 }
 
 #[test]
