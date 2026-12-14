@@ -262,18 +262,37 @@ struct V3Block {
 /// Runs a V3 file's blocks in order, each on the post-state of the one
 /// before (ours, so a difference carries forward and shows where it starts).
 fn run_v3(file: &str) -> (B256, B256, Vec<V3Block>) {
-    let vector = vector(file);
+    run_v3_on(&vector(file), &[])
+}
+
+/// [`run_v3`] on a vector value (a test may change its alloc additions).
+/// `empty_leaves`: accounts that hold gov5's empty-account leaf `[0]` before
+/// block 1 (the genesis tree keeps none), as a retained leaf of an earlier
+/// block would; the genesis-root check is then skipped.
+fn run_v3_on(vector: &Value, empty_leaves: &[Address]) -> (B256, B256, Vec<V3Block>) {
     let (spec, config) = chain(&vector["allocAdditions"]);
     let evm = N42EvmConfig::new(spec.clone());
     let blocks = vector["blocks"].as_array().expect("blocks");
 
     let mut tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
     let genesis_root = B256::from(tree.root());
-    assert_eq!(
-        spec.genesis_header().state_root,
-        genesis_root,
-        "the genesis header carries the QMDB root"
-    );
+    if empty_leaves.is_empty() {
+        assert_eq!(
+            spec.genesis_header().state_root,
+            genesis_root,
+            "the genesis header carries the QMDB root"
+        );
+    } else {
+        let mut seeds: Vec<_> = empty_leaves
+            .iter()
+            .map(|who| n42_twig_core::qmdb_compat::QmdbOperation {
+                key: n42_twig_core::qmdb_compat::gov5_account_key(&who.0.0),
+                value: Some(vec![0]),
+            })
+            .collect();
+        seeds.sort_by_key(|op| op.key);
+        tree.apply_sorted_ops(seeds).expect("the seeded empty leaves");
+    }
 
     let mut db = genesis_state(&spec);
     let mut out = Vec::new();
@@ -380,6 +399,56 @@ fn v3_genesis_hash_equals_gov5() {
 #[test]
 fn v3_main_write_sets_and_roots_equal_gov5() {
     assert_v3("V3/main.json", 7);
+}
+
+/// An empty account that exists in the execution state (a CP1 dump row is
+/// written as an empty account) and is touched by a zero-value transfer is
+/// removed by EIP-161: its leaf gets a delete op, as gov5 deletes the leaf.
+/// V3 `empty-account-touch` with its recipient added to the genesis as an
+/// empty account. 26-only, no cross-client reference: gov5 has not published
+/// ops or a root for this variant, so it checks the delete op and gov5's
+/// other ops only, and is not counted as a cross-client vector.
+#[test]
+fn a_touched_existing_empty_account_gets_a_delete_op() {
+    use alloy_consensus::Transaction;
+    let mut vector = vector("V3/main.json");
+    let touch = vector["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["case"] == "empty-account-touch")
+        .expect("the empty-account-touch block")
+        .clone();
+    let tx = decode(&hex(&touch["transactions"][0])).expect("the touch transaction");
+    let target = tx.to().expect("a call");
+    assert!(tx.value().is_zero());
+    vector["allocAdditions"][target.to_string()] = serde_json::json!({ "balance": "0x0" });
+
+    let (spec, _) = chain(&vector["allocAdditions"]);
+    let tree = gov5_qmdb_genesis_tree(&spec.genesis).expect("the genesis tree");
+    let key = n42_twig_core::qmdb_compat::gov5_account_key(&target.0.0);
+    // The Profile-1 genesis tree drops empty alloc accounts; the retained
+    // `[0]` leaf is seeded by `run_v3_on`.
+    assert_eq!(tree.get(&key), None);
+
+    let (_, _, blocks) = run_v3_on(&vector, &[target]);
+    let block = blocks
+        .iter()
+        .find(|block| block.case == "empty-account-touch")
+        .unwrap();
+    assert!(
+        block.ours.contains(&(B256::from(key), None)),
+        "the touched empty account must be deleted: {:?}",
+        block.ours
+    );
+    // The other ops are gov5's for the never-existing recipient (no op for it).
+    let rest: Vec<_> = block
+        .ours
+        .iter()
+        .filter(|op| op.0 != B256::from(key))
+        .cloned()
+        .collect();
+    assert_eq!(rest, block.theirs);
 }
 
 /// V3 `system_address_live.json`: `0xff..fe` exists (1 wei) and is never

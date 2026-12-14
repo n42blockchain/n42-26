@@ -580,6 +580,24 @@ struct RootLine {
     root: B256,
 }
 
+/// What [`DumpCheck::finish`] counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DumpCounts {
+    pub accounts: u64,
+    pub slots: u64,
+    /// Empty-account leaves (`[0]`) the QMDB state retains.
+    pub retained_empty: u64,
+    /// Of those, the ones with a dump row (all of them in an accepted dump).
+    pub empty_rows: u64,
+}
+
+impl DumpCounts {
+    /// Retained empty-account leaves without a dump row: 0 when accepted.
+    pub const fn empty_without_row(&self) -> u64 {
+        self.retained_empty - self.empty_rows
+    }
+}
+
 /// Section 4.3: each dump row authenticated against the rebuilt tree.
 pub struct DumpCheck<'a> {
     tree: &'a QmdbLeafTree,
@@ -645,8 +663,13 @@ impl<'a> DumpCheck<'a> {
     }
 
     /// Coverage: every live leaf was a row, but for the EIP-161 empty
-    /// accounts QMDB keeps and reth's plain state drops.
-    pub fn finish(self) -> eyre::Result<(u64, u64)> {
+    /// accounts QMDB keeps (leaf `[0]`) and reth's plain state drops; a row
+    /// for one is accepted. Then a retained empty account without a row
+    /// refuses the bundle: the plain state does not carry it, and a client
+    /// deletes its leaf only when the account is created in a block and ends
+    /// empty, so clients may compute different roots when one is touched.
+    /// One with a row (an empty account with storage) is carried.
+    pub fn finish(self) -> eyre::Result<DumpCounts> {
         let retained_empty = self
             .tree
             .live_values()
@@ -661,7 +684,19 @@ impl<'a> DumpCheck<'a> {
                 self.matched
             );
         }
-        Ok((self.accounts, self.slots))
+        let without_row = retained_empty - self.empty_rows;
+        if without_row > 0 {
+            eyre::bail!(
+                "the snapshot holds {without_row} empty-account leaves that the plain state does not carry; \
+                 clients may compute different roots when one is touched — do not start; call the coordinator"
+            );
+        }
+        Ok(DumpCounts {
+            accounts: self.accounts,
+            slots: self.slots,
+            retained_empty,
+            empty_rows: self.empty_rows,
+        })
     }
 }
 
@@ -700,8 +735,8 @@ pub fn read_dump(
     Ok(())
 }
 
-/// Section 4.3 over the whole dump; returns (accounts, slots).
-pub fn check_dump(path: &Path, tree: &QmdbLeafTree, root: B256) -> eyre::Result<(u64, u64)> {
+/// Section 4.3 over the whole dump.
+pub fn check_dump(path: &Path, tree: &QmdbLeafTree, root: B256) -> eyre::Result<DumpCounts> {
     let mut check = DumpCheck::new(tree);
     read_dump(path, root, |line| check.row(&line.address, &line.account))?;
     check.finish()
@@ -769,6 +804,7 @@ pub struct VerifiedBundle {
     pub counts: QmdbFmt03Counts,
     pub accounts: u64,
     pub slots: u64,
+    pub dump: DumpCounts,
 }
 
 impl std::fmt::Debug for VerifiedBundle {
@@ -793,15 +829,16 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
         root,
     )?;
     let next_block = check_next_block(dir, &manifest, &anchor)?;
-    let (accounts, slots) = check_dump(&dir.join(STATE), &tree, root)?;
+    let dump = check_dump(&dir.join(STATE), &tree, root)?;
     Ok(VerifiedBundle {
         manifest,
         anchor,
         next_block,
         tree,
         counts,
-        accounts,
-        slots,
+        accounts: dump.accounts,
+        slots: dump.slots,
+        dump,
     })
 }
 
