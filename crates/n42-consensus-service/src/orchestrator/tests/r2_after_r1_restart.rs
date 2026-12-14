@@ -2011,13 +2011,33 @@ async fn review2_an_older_marked_log_beside_the_kept_lock_does_not_resign_round1
     vote_17(&mut orch, y);
     let (votes, _) = pump_votes(&mut orch).await;
     assert!(votes.is_empty(), "no second Round-1 vote in 17: {votes:?}");
+    // No CommitVote in 17 either (a PrepareQC for Y), and no proposal.
+    let qy = qc(&orch.engine, 17, y);
+    event(
+        &mut orch,
+        ConsensusMessage::PrepareQC(PrepareQC {
+            view: 17,
+            block_hash: y,
+            qc: qy,
+        }),
+    );
+    let (votes, commit_votes) = pump_votes(&mut orch).await;
+    assert!(
+        votes.is_empty() && commit_votes.is_empty(),
+        "{votes:?} {commit_votes:?}"
+    );
+    assert!(orch.engine.vote_floor() >= 17);
+    assert!(orch.engine.may_propose(17).is_err());
     drop(orch);
+    // Journalled before consensus starts, and kept by the next start: the
+    // journal reads as present and main.rs's plan is the floor.
     let record = load_vote_log(&vote_log).unwrap();
     assert_eq!(record.vote_floor, 17, "the hold is journalled");
     assert!(persistence::load_journal_open(&vote_log).unwrap());
-    // The next start reads the journal as present, with the floor.
-    assert!(matches!(
-        persistence::classify_journal(&vote_log).unwrap(),
-        persistence::JournalState::Present(_)
-    ));
+    let journal = persistence::classify_journal(&vote_log).unwrap();
+    assert!(matches!(journal, persistence::JournalState::Present(_)));
+    assert_eq!(
+        persistence::plan_vote_floor(journal, None, false),
+        persistence::VoteFloorPlan::Floor(17)
+    );
 }
