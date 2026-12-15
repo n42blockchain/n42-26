@@ -107,6 +107,12 @@ struct Args {
     /// sender at ingest under N42_INGEST_VERIFY=all.
     #[arg(long)]
     plain_transfers: bool,
+    /// Recovery-rate probe (plan X1/P1.3): presign `--senders` x `--nonces` txs, then
+    /// decode each as the node's N42TxEnvelope and recover its sender (the node's
+    /// N42_INGEST_BATCH_VERIFY path) on rayon pools of these sizes, comma-separated;
+    /// print txs/s and µs per tx per thread for each, then exit.
+    #[arg(long)]
+    recover_bench: Option<String>,
 }
 
 const SENDER_DOMAIN: &[u8] = b"n42-txflood-sender-v1";
@@ -438,6 +444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let endpoints: Vec<String> = args
         .ingest
         .as_deref()
+        .or(args.recover_bench.as_ref().map(|_| "unused"))
         .ok_or("--ingest is required")?
         .split(',')
         .map(str::to_string)
@@ -467,6 +474,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let total_txs = batches.len() as u64 * args.batch_size as u64;
+    if let Some(sizes) = &args.recover_bench {
+        return recover_bench(&batches, total_txs, sizes);
+    }
     let mut tokens = [0u64; 16];
     for sender in 0..args.senders as u64 {
         for nonce in args.start_nonce..args.start_nonce + args.nonces {
@@ -618,5 +628,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         accepted as f64 / elapsed,
         deferred.load(Ordering::Relaxed)
     );
+    Ok(())
+}
+
+/// See `--recover-bench`. Each batch is `[u32 n] ([u16 len] tx [20-byte sender])*n`.
+fn recover_bench(
+    batches: &[Vec<u8>],
+    total_txs: u64,
+    sizes: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use alloy_consensus::transaction::SignerRecoverable;
+    let mut items: Vec<(&[u8], Address)> = Vec::with_capacity(total_txs as usize);
+    for batch in batches {
+        let n = u32::from_le_bytes(batch[..4].try_into()?) as usize;
+        let mut at = 4;
+        for _ in 0..n {
+            let len = u16::from_le_bytes(batch[at..at + 2].try_into()?) as usize;
+            at += 2;
+            let tx = &batch[at..at + len];
+            at += len;
+            let sender = Address::from_slice(&batch[at..at + 20]);
+            at += 20;
+            items.push((tx, sender));
+        }
+    }
+    for size in sizes.split(',') {
+        let threads: usize = size.trim().parse()?;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()?;
+        let started = Instant::now();
+        let wrong: usize = pool.install(|| {
+            items
+                .par_iter()
+                .filter(|(tx, sender)| {
+                    let tx: n42_tx_types::N42TxEnvelope =
+                        match alloy_eips::eip2718::Decodable2718::decode_2718(&mut &tx[..]) {
+                            Ok(tx) => tx,
+                            Err(_) => return true,
+                        };
+                    tx.recover_signer().ok() != Some(*sender)
+                })
+                .count()
+        });
+        let secs = started.elapsed().as_secs_f64();
+        println!(
+            "recover_bench threads={threads} txs={} seconds={secs:.3} rate={:.0} tx/s \
+             per_thread_us={:.2} wrong={wrong}",
+            items.len(),
+            items.len() as f64 / secs,
+            secs * 1e6 * threads as f64 / items.len() as f64
+        );
+    }
     Ok(())
 }
