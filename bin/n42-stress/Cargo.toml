@@ -33,6 +33,8 @@ rayon.workspace = true
 tempfile.workspace = true
 # native-flood: presigned 0x50 frames over the binary ingest.
 n42-tx-types.workspace = true
+# X1 recover bench only (perf branch), pinned to rs perf/secp-x8 dc93478e9.
+n42-secp256k1-x8 = { git = "file:///home/n42/src/n42/n42-rs", rev = "dc93478e983f59e8d454f94d9629e1238cbc9cb1" }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast"] }
 # w2-flood: the vector file's sha256.
 sha2.workspace = true

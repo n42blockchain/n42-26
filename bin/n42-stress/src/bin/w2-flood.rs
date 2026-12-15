@@ -657,6 +657,57 @@ fn recover_bench(
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()?;
+        // X1: rs's x8 batch kernel on the same items, in 64-lane chunks.
+        let started = Instant::now();
+        let wrong_x8: usize = pool.install(|| {
+            items
+                .par_chunks(n42_secp256k1_x8::KERNEL_BATCH)
+                .map(|chunk| {
+                    let txs: Vec<Option<n42_tx_types::N42TxEnvelope>> = chunk
+                        .iter()
+                        .map(|(tx, _)| {
+                            alloy_eips::eip2718::Decodable2718::decode_2718(&mut &tx[..]).ok()
+                        })
+                        .collect();
+                    let mut inputs = Vec::with_capacity(chunk.len());
+                    let mut senders = Vec::with_capacity(chunk.len());
+                    let mut wrong = 0;
+                    for (tx, (_, sender)) in txs.iter().zip(chunk) {
+                        match tx {
+                            Some(n42_tx_types::N42TxEnvelope::Eth(eth)) => {
+                                let sig = eth.signature();
+                                inputs.push(n42_secp256k1_x8::RecoverInput::new(
+                                    eth.signature_hash().0,
+                                    sig.r().to_be_bytes::<32>(),
+                                    sig.s().to_be_bytes::<32>(),
+                                    u8::from(sig.v()),
+                                ));
+                                senders.push(*sender);
+                            }
+                            Some(other) => {
+                                wrong += usize::from(other.recover_signer().ok() != Some(*sender))
+                            }
+                            None => wrong += 1,
+                        }
+                    }
+                    wrong
+                        + n42_secp256k1_x8::recover_addresses_eip2(&inputs)
+                            .into_iter()
+                            .zip(senders)
+                            .filter(|(got, sender)| got.as_ref().ok() != Some(sender))
+                            .count()
+                })
+                .sum()
+        });
+        let secs = started.elapsed().as_secs_f64();
+        println!(
+            "recover_bench x8=on threads={threads} txs={} seconds={secs:.3} rate={:.0} tx/s \
+             per_thread_us={:.2} wrong={wrong_x8} kernel={}",
+            items.len(),
+            items.len() as f64 / secs,
+            secs * 1e6 * threads as f64 / items.len() as f64,
+            n42_secp256k1_x8::x8_supported()
+        );
         let started = Instant::now();
         let wrong: usize = pool.install(|| {
             items
@@ -673,7 +724,7 @@ fn recover_bench(
         });
         let secs = started.elapsed().as_secs_f64();
         println!(
-            "recover_bench threads={threads} txs={} seconds={secs:.3} rate={:.0} tx/s \
+            "recover_bench x8=off threads={threads} txs={} seconds={secs:.3} rate={:.0} tx/s \
              per_thread_us={:.2} wrong={wrong}",
             items.len(),
             items.len() as f64 / secs,

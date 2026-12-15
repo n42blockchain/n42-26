@@ -411,6 +411,46 @@ pub fn batch_signatures_verified() -> bool {
     *ON.get_or_init(|| std::env::var("N42_INGEST_BATCH_VERIFY").is_ok_and(|v| v == "1"))
 }
 
+/// X1 (perf, default off): with `N42_SECP_X8=1` the batch-verify path recovers
+/// Ethereum senders with rs's batched AVX-512 IFMA kernel (`n42-secp256k1-x8`,
+/// EIP-2 rule applied, unhandled lanes on libsecp256k1) instead of one
+/// `recover_signer` per transaction. 0x50 senders are unchanged.
+pub fn secp_x8_enabled() -> bool {
+    n42_secp256k1_x8::knob_enabled()
+}
+
+/// The sender of each transaction as `recover_signer` defines it, `None` where
+/// it does not recover: Ethereum signatures through the x8 batch kernel, 0x50
+/// through its own `recover_signer`.
+pub fn recover_signers_x8(txs: &[N42TxEnvelope]) -> Vec<Option<Address>> {
+    use alloy_consensus::transaction::SignerRecoverable;
+    let mut out = vec![None; txs.len()];
+    let mut inputs = Vec::with_capacity(txs.len());
+    let mut slots = Vec::with_capacity(txs.len());
+    for (i, tx) in txs.iter().enumerate() {
+        match tx {
+            N42TxEnvelope::Eth(eth) => {
+                let sig = eth.signature();
+                inputs.push(n42_secp256k1_x8::RecoverInput::new(
+                    eth.signature_hash().0,
+                    sig.r().to_be_bytes::<32>(),
+                    sig.s().to_be_bytes::<32>(),
+                    u8::from(sig.v()),
+                ));
+                slots.push(i);
+            }
+            N42TxEnvelope::AltSig(_) => out[i] = tx.recover_signer().ok(),
+        }
+    }
+    for (slot, res) in slots
+        .into_iter()
+        .zip(n42_secp256k1_x8::recover_addresses_eip2(&inputs))
+    {
+        out[slot] = res.ok();
+    }
+    out
+}
+
 /// Batch transactions whose signature this node recovered at ingest.
 pub static BATCH_VERIFIED_TXS: AtomicU64 = AtomicU64::new(0);
 
@@ -1007,7 +1047,41 @@ where
             use alloy_consensus::transaction::SignerRecoverable;
             use rayon::prelude::*;
             let verify_start = Instant::now();
+            let x8 = secp_x8_enabled();
             let decoded: Vec<Option<N42PooledTransaction>> = tokio::task::block_in_place(|| {
+                if x8 {
+                    return raw_txs[..take_limit.min(raw_txs.len())]
+                        .par_chunks(n42_secp256k1_x8::KERNEL_BATCH)
+                        .flat_map_iter(|chunk| {
+                            let txs: Vec<Option<N42TxEnvelope>> = chunk
+                                .iter()
+                                .map(|(range, _)| {
+                                    alloy_eips::eip2718::Decodable2718::decode_2718(
+                                        &mut &batch_data[range.clone()][..],
+                                    )
+                                    .ok()
+                                })
+                                .collect();
+                            let ok: Vec<N42TxEnvelope> = txs.iter().flatten().cloned().collect();
+                            let mut signers = recover_signers_x8(&ok).into_iter();
+                            chunk
+                                .iter()
+                                .zip(txs)
+                                .map(|((_, sender), tx)| {
+                                    let tx = tx?;
+                                    let signer = signers.next().flatten()?;
+                                    if signer != *sender {
+                                        return None;
+                                    }
+                                    N42PooledTransaction::try_from_consensus(
+                                        Recovered::new_unchecked(tx, signer),
+                                    )
+                                    .ok()
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                }
                 raw_txs[..take_limit.min(raw_txs.len())]
                     .par_iter()
                     .map(|(range, sender)| {

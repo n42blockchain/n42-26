@@ -97,6 +97,9 @@ tracing.workspace = true
 metrics.workspace = true
 rayon.workspace = true
 rand.workspace = true
+# X1 (perf branch only): rs's batched secp256k1 recovery, pinned to rs perf/secp-x8 dc93478e9.
+# Used only by the batch-verify ingest when N42_SECP_X8=1 (default off).
+n42-secp256k1-x8 = { git = "file:///home/n42/src/n42/n42-rs", rev = "dc93478e983f59e8d454f94d9629e1238cbc9cb1" }
 
 [features]
 # serial_reexec negative controls only (perf branch, default off).
