@@ -603,11 +603,15 @@ impl ConsensusService {
         commit_qc: QuorumCertificate,
         validator_changes: Option<Vec<n42_primitives::consensus::ValidatorChange>>,
     ) {
+        // Perf (12-15, slow-period hunt): the commit entry's steps, logged
+        // as N42_COMMIT_ENTRY when they add up to 20 ms or more.
+        let entry_t0 = Instant::now();
         // E12: a commit that conflicts with this node's committed chain or
         // execution halts the node before anything acts on it.
         if self.profile1_check_committed(view, block_hash, Some(&commit_qc)) {
             return;
         }
+        let entry_checked = Instant::now();
         // Sync standard 5.2: `commit_qc/1` serves this as the persisted
         // committed QC, next to the QCs in committed headers.
         if self.h2_v4_identity.is_some()
@@ -621,10 +625,12 @@ impl ConsensusService {
         self.network.note_committed_block(block_hash);
         let commit_now = Instant::now();
         let pool_depth = self.pool_depth_snapshot();
+        let entry_pool = Instant::now();
         // The leader receives its own raw payload through a local feedback
         // channel rather than the network announcement path. Drain anything
         // already available before deriving the execution lineage.
         self.drain_leader_payload_rx(&[block_hash]);
+        let entry_drained = Instant::now();
         // Consensus output has higher select-loop priority than eager-import
         // completions. Drain completions here so already validated execution
         // metadata is reused instead of decompressing and parsing the same
@@ -664,6 +670,20 @@ impl ConsensusService {
         // cleared so block numbering and QMDB/Twig sidecars do not skip it.
         let execution_lineage = self.recent_execution_lineage(block_hash);
         let lineage_ready_at = Instant::now();
+        let entry_ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.0;
+        if entry_ms(entry_t0, lineage_ready_at) >= 20.0 {
+            info!(
+                target: "n42::cl::commit",
+                view,
+                %block_hash,
+                check_ms = entry_ms(entry_t0, entry_checked),
+                network_notes_ms = entry_ms(entry_checked, commit_now),
+                pool_depth_ms = entry_ms(commit_now, entry_pool),
+                drain_leader_payload_ms = entry_ms(entry_pool, entry_drained),
+                eager_drain_and_lineage_ms = entry_ms(entry_drained, lineage_ready_at),
+                "N42_COMMIT_ENTRY: slow commit entry"
+            );
+        }
         if let Some(prev_commit) = self.last_commit_instant {
             let inter_block_commit_ms = commit_now.duration_since(prev_commit).as_millis() as u64;
             histogram!("n42_inter_block_commit_ms").record(inter_block_commit_ms as f64);
