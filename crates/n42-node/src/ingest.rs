@@ -403,6 +403,17 @@ fn reserve_credit_probe_allowance(base_high_water: usize, pending: usize) -> (us
 
 /// Start the binary TCP ingest server.
 ///
+/// `N42_INGEST_BATCH_VERIFY=1` (perf, default off): the batch path recovers
+/// every sender from its signature instead of taking the wire's 20 bytes,
+/// and drops a transaction whose signature names another sender.
+pub fn batch_signatures_verified() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_INGEST_BATCH_VERIFY").is_ok_and(|v| v == "1"))
+}
+
+/// Batch transactions whose signature this node recovered at ingest.
+pub static BATCH_VERIFIED_TXS: AtomicU64 = AtomicU64::new(0);
+
 /// Reads port from `N42_INGEST_PORT` env var (default: 19900).
 /// Legacy fallback: `N42_INJECT_PORT`.
 /// Each node in testnet gets port = base + node_index.
@@ -494,6 +505,7 @@ where
                     credit_wait_ms = stats_clone.credit_wait_ms.load(Ordering::Relaxed),
                     partial_batches = stats_clone.partial_batches.load(Ordering::Relaxed),
                     deferred = stats_clone.deferred.load(Ordering::Relaxed),
+                    batch_sig_verified = BATCH_VERIFIED_TXS.load(Ordering::Relaxed),
                     "ingest stats"
                 );
                 if frame_timing::enabled() {
@@ -987,7 +999,48 @@ where
         let decode_start = Instant::now();
         let mut pooled_txs = Vec::with_capacity(take_limit);
         let mut batch_decode_errors = 0u64;
-        for (range, sender) in raw_txs.iter().take(take_limit) {
+        if batch_signatures_verified() {
+            // Perf switch (coordinator 12-15, comparable secp256k1 leg): recover
+            // every sender from its signature, in parallel, and drop a
+            // transaction whose wire sender differs. Nothing is taken from the
+            // wire's word.
+            use alloy_consensus::transaction::SignerRecoverable;
+            use rayon::prelude::*;
+            let verify_start = Instant::now();
+            let decoded: Vec<Option<N42PooledTransaction>> = tokio::task::block_in_place(|| {
+                raw_txs[..take_limit.min(raw_txs.len())]
+                    .par_iter()
+                    .map(|(range, sender)| {
+                        let tx: N42TxEnvelope = alloy_eips::eip2718::Decodable2718::decode_2718(
+                            &mut &batch_data[range.clone()][..],
+                        )
+                        .ok()?;
+                        let signer = tx.recover_signer().ok()?;
+                        if signer != *sender {
+                            return None;
+                        }
+                        N42PooledTransaction::try_from_consensus(Recovered::new_unchecked(
+                            tx, signer,
+                        ))
+                        .ok()
+                    })
+                    .collect()
+            });
+            for tx in decoded {
+                match tx {
+                    Some(tx) => pooled_txs.push(tx),
+                    None => batch_decode_errors += 1,
+                }
+            }
+            metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => "batch_verify")
+                .record(verify_start.elapsed().as_secs_f64() * 1_000.0);
+            BATCH_VERIFIED_TXS.fetch_add(take_limit as u64, Ordering::Relaxed);
+        }
+        for (range, sender) in raw_txs.iter().take(if batch_signatures_verified() {
+            0
+        } else {
+            take_limit
+        }) {
             let tx_bytes = &batch_data[range.clone()];
             let tx: N42TxEnvelope =
                 match alloy_eips::eip2718::Decodable2718::decode_2718(&mut &tx_bytes[..]) {

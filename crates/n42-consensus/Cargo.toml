@@ -38,6 +38,11 @@ eyre.workspace = true
 thiserror.workspace = true
 arc-swap.workspace = true
 
+[features]
+# serial_reexec negative control only (perf branch, default off):
+# N42_TEST_FAULT_SHARED_RECEIPTS=1 corrupts the shared receipts root.
+test-fault = []
+
 [dev-dependencies]
 tempfile.workspace = true
 n42-mobile = { workspace = true }

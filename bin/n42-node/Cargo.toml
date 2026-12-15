@@ -109,6 +109,8 @@ default = ["jemalloc", "asm-keccak"]
 asm-keccak = ["alloy-primitives/asm-keccak"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
 sp1 = ["n42-zkproof/sp1"]
+# serial_reexec negative controls only (perf branch, default off).
+test-fault = ["n42-execution/test-fault", "n42-consensus/test-fault"]
 # Unprivileged on-demand CPU profiles (`pprof_capture.rs`); build with `--profile profiling`.
 pprof = ["dep:pprof"]
 # Opt-in jemalloc heap profiling (`heap_profile.rs`): builds jemalloc with

@@ -45,6 +45,9 @@ tikv-jemallocator = { version = "0.7", optional = true }
 # (`leader_stages_of_a_full_block_of_transfers`): the system allocator
 # faults fresh pages where jemalloc reuses its own.
 bench-jemalloc = ["dep:tikv-jemallocator"]
+# serial_reexec negative control only (perf branch, default off):
+# N42_TEST_FAULT_DIRECT_TRANSFER=1 corrupts the parallel direct path.
+test-fault = []
 
 [dev-dependencies]
 ed25519-dalek = { version = "3.0", default-features = false }

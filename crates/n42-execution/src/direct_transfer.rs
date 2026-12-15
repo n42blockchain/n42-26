@@ -78,6 +78,47 @@ pub fn count(hits: u64, delegated: u64) {
     if delegated > 0 {
         DELEGATED.fetch_add(delegated, std::sync::atomic::Ordering::Relaxed);
     }
+    // serial_reexec proof rule: every quoted leg states how often the
+    // parallel direct path ran. A totals line at most once a second.
+    static LAST_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1000;
+    let last = LAST_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms >= last + 1000
+        && LAST_LOG_MS
+            .compare_exchange(
+                last,
+                now_ms,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        metrics::counter!("n42_direct_transfer_total", "path" => "direct").absolute(self::hits());
+        metrics::counter!("n42_direct_transfer_total", "path" => "delegated")
+            .absolute(self::delegated());
+        tracing::info!(
+            target: "n42::direct_transfer",
+            hits = self::hits(),
+            delegated = self::delegated(),
+            "direct transfer totals"
+        );
+    }
+}
+
+/// TEST ONLY: `N42_TEST_FAULT_DIRECT_TRANSFER=1` (see [`DirectTransfers::apply`]),
+/// compiled only with the default-off `test-fault` feature (perf branch).
+#[cfg(feature = "test-fault")]
+fn test_fault_direct_transfer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("N42_TEST_FAULT_DIRECT_TRANSFER").is_ok_and(|v| v == "1")
+            && std::env::var("N42_BENCH_UNSAFE").is_ok_and(|v| v == "1")
+    })
 }
 
 /// `N42_BATCH_DIRECT_TRANSFER` (default on).
@@ -480,6 +521,13 @@ impl<X> DirectTransfers<X> {
         sender_after.nonce += 1;
         let mut recipient_after = recipient.clone().unwrap_or_default();
         recipient_after.balance = recipient_after.balance.checked_add(tx.value)?;
+        // TEST ONLY (negative control for serial_reexec): a parallel-only
+        // fault. `N42_TEST_FAULT_DIRECT_TRANSFER=1` credits every directly
+        // applied transfer's recipient one wei too many.
+        #[cfg(feature = "test-fault")]
+        if test_fault_direct_transfer() {
+            recipient_after.balance = recipient_after.balance.checked_add(U256::from(1))?;
+        }
         let mut paid_after = paid.clone().unwrap_or_default();
         paid_after.balance = paid_after.balance.checked_add(reward)?;
         if !admit(sender.balance) {

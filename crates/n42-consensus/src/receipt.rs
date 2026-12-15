@@ -10,6 +10,17 @@ pub fn gov5_native_receipts_root<T>(receipts: &[EthereumReceipt<T>]) -> B256 {
     for receipt in receipts {
         encode_gov5_native_receipt(receipt, &mut encoded);
     }
+    // TEST ONLY (shows the shared-code blind spot): the node and
+    // serial_reexec both call this function, so with
+    // `N42_TEST_FAULT_SHARED_RECEIPTS=1` set on both they agree on a wrong root.
+    // Compiled only with the default-off `test-fault` feature (perf branch).
+    #[cfg(feature = "test-fault")]
+    if std::env::var("N42_TEST_FAULT_SHARED_RECEIPTS").is_ok_and(|v| v == "1")
+        && std::env::var("N42_BENCH_UNSAFE").is_ok_and(|v| v == "1")
+        && !receipts.is_empty()
+    {
+        encoded.push(0x00);
+    }
     keccak256(encoded)
 }
 

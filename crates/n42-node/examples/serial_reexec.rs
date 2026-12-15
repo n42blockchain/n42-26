@@ -9,6 +9,16 @@
 //! tree (`QmdbCompatTree`, not the node's leaf tree), and compares the root,
 //! the receipts root and the gas used with the stored header.
 //!
+//! Also checked per block (review 12-14): every sender recomputed from its
+//! signature (ECDSA recovery or the 0x50 Ed25519 verify) against the stored
+//! senders; the transactions root, withdrawals root, logs bloom and requests
+//! hash recomputed; the parent link and the block hash. With
+//! `N42_REEXEC_DEFERRED_DEPTH=d` (Profile 1: 1) the five execution fields of
+//! block n (state root, receipts root, bloom, gas, requests hash) are
+//! compared with header n+d instead of header n. A `from` above 1 executes
+//! blocks 1..from-1 first without comparing them (warm-up), since the state
+//! starts at genesis.
+//!
 //! usage: serial_reexec <datadir> <genesis.json> [from] [to]
 //!
 //! Prints one line per mismatch and a final summary line
@@ -59,9 +69,10 @@ fn main() -> eyre::Result<()> {
         .transpose()?
         .unwrap_or(last)
         .min(last);
-    if from != 1 {
-        eyre::bail!("the in-memory state starts at genesis: from must be 1");
+    if from == 0 {
+        eyre::bail!("from must be at least 1");
     }
+    let depth: u64 = std::env::var("N42_REEXEC_DEFERRED_DEPTH").map_or(Ok(0), |v| v.parse())?;
 
     // Stock executor: the node's configuration without the fast-transfer path.
     let config = N42EvmConfig::with_evm_factory(
@@ -119,7 +130,16 @@ fn main() -> eyre::Result<()> {
     let (mut min_txs, mut loaded, mut loaded_txs, mut loaded_min) =
         (u64::MAX, 0u64, 0u64, u64::MAX);
     let mut last_root = genesis_root;
-    for number in from..=to {
+    let mut pending: std::collections::VecDeque<(u64, Fields)> = Default::default();
+    let mut parent_hash = {
+        let provider = factory.provider()?;
+        provider
+            .block_hash(0)?
+            .ok_or_else(|| eyre::eyre!("no hash 0"))?
+    };
+    let (mut senders_checked, mut warm_up) = (0u64, 0u64);
+    for number in 1..=to {
+        let compare = number >= from;
         // A fresh read transaction per block: MDBX times a read transaction
         // out after a few minutes, and a full run takes much longer.
         let provider = factory.provider()?;
@@ -127,6 +147,64 @@ fn main() -> eyre::Result<()> {
             .recovered_block(number.into(), TransactionVariant::WithHash)?
             .ok_or_else(|| eyre::eyre!("block {number} has no stored body"))?;
         let header = block.header();
+        let mut bad = Vec::new();
+        if compare {
+            // Senders recomputed from the signatures, not read from the DB.
+            use alloy_consensus::transaction::SignerRecoverable;
+            use rayon::prelude::*;
+            let recovered: Vec<Option<alloy_primitives::Address>> = block
+                .body()
+                .transactions
+                .par_iter()
+                .map(|tx| tx.recover_signer().ok())
+                .collect();
+            let wrong = recovered
+                .iter()
+                .zip(block.senders())
+                .filter(|(signer, stored)| signer.as_ref() != Some(*stored))
+                .count();
+            senders_checked += recovered.len() as u64;
+            if wrong > 0 {
+                bad.push(format!("senders: {wrong} differ from the signatures"));
+            }
+            let tx_root =
+                alloy_consensus::proofs::calculate_transaction_root(&block.body().transactions);
+            if tx_root != header.transactions_root() {
+                bad.push(format!(
+                    "transactions_root serial={tx_root} header={}",
+                    header.transactions_root()
+                ));
+            }
+            if let Some(expected) = header.withdrawals_root() {
+                let root = alloy_consensus::proofs::calculate_withdrawals_root(
+                    block
+                        .body()
+                        .withdrawals
+                        .as_ref()
+                        .map_or(&[][..], |w| &w[..]),
+                );
+                if root != expected {
+                    bad.push(format!("withdrawals_root serial={root} header={expected}"));
+                }
+            }
+            if header.parent_hash() != parent_hash {
+                bad.push(format!(
+                    "parent_hash header={} stored parent={parent_hash}",
+                    header.parent_hash()
+                ));
+            }
+            let hash =
+                alloy_primitives::keccak256(alloy_rlp::encode(block.sealed_block().header()));
+            if hash != block.hash() {
+                bad.push(format!(
+                    "block hash recomputed={hash} stored={}",
+                    block.hash()
+                ));
+            }
+        } else {
+            warm_up += 1;
+        }
+        parent_hash = block.hash();
         let output = BasicBlockExecutor::new(config.clone(), &mut db)
             .execute(&block)
             .map_err(|error| eyre::eyre!("block {number}: execution failed: {error}"))?;
@@ -148,28 +226,28 @@ fn main() -> eyre::Result<()> {
             tree.apply_sorted_ops(operations)
                 .map_err(|error| eyre::eyre!("block {number}: operations: {error}"))?,
         );
-        let receipts_root = n42_consensus::gov5_native_receipts_root(&output.result.receipts);
-        let gas = output.result.gas_used;
-        let mut bad = Vec::new();
-        if root != header.state_root() {
-            bad.push(format!(
-                "state_root serial={root} header={}",
-                header.state_root()
-            ));
+        let fields = Fields {
+            state_root: root,
+            receipts_root: n42_consensus::gov5_native_receipts_root(&output.result.receipts),
+            logs_bloom: alloy_primitives::logs_bloom(
+                output
+                    .result
+                    .receipts
+                    .iter()
+                    .flat_map(|receipt| receipt.logs.iter()),
+            ),
+            gas_used: output.result.gas_used,
+            requests_hash: output.result.requests.requests_hash(),
+        };
+        pending.push_back((number, fields));
+        // The header that carries an executed block's fields: header n+depth.
+        if depth == 0 || number > depth {
+            let (executed, fields) = pending.pop_front().expect("pushed above");
+            if executed >= from {
+                fields.compare(header, &mut bad);
+            }
         }
-        if receipts_root != header.receipts_root() {
-            bad.push(format!(
-                "receipts_root serial={receipts_root} header={}",
-                header.receipts_root()
-            ));
-        }
-        if gas != header.gas_used() {
-            bad.push(format!(
-                "gas_used serial={gas} header={}",
-                header.gas_used()
-            ));
-        }
-        if !bad.is_empty() {
+        if compare && !bad.is_empty() {
             mismatches += 1;
             println!(
                 "MISMATCH block {number} ({} txs): {}",
@@ -200,6 +278,9 @@ fn main() -> eyre::Result<()> {
             }
         }
         db.insert_block_hash(&U256::from(number), &block.hash());
+        if !compare {
+            continue;
+        }
         blocks += 1;
         let count = block.body().transactions.len() as u64;
         txs += count;
@@ -221,6 +302,11 @@ fn main() -> eyre::Result<()> {
         "serial_reexec blocks={blocks} txs={txs} mismatches={mismatches} first={from} last={to} root={last_root} seconds={:.0}",
         started.elapsed().as_secs_f64()
     );
+    println!(
+        "checks: senders recomputed {senders_checked}; deferred depth {depth} (execution fields of the \
+         last {} blocks not compared: their carrying headers are past {to}); warm-up blocks {warm_up}",
+        pending.len()
+    );
     let mean = |sum: u64, n: u64| if n == 0 { 0.0 } else { sum as f64 / n as f64 };
     println!(
         "compared blocks: txs min {} mean {:.0}; loaded (>= {loaded_min_txs} txs) {loaded} blocks, \
@@ -238,4 +324,50 @@ fn main() -> eyre::Result<()> {
         std::process::exit(2);
     }
     Ok(())
+}
+
+/// The five execution fields a header carries for an executed block.
+struct Fields {
+    state_root: B256,
+    receipts_root: B256,
+    logs_bloom: alloy_primitives::Bloom,
+    gas_used: u64,
+    requests_hash: B256,
+}
+
+impl Fields {
+    fn compare<H: alloy_consensus::BlockHeader>(&self, header: &H, bad: &mut Vec<String>) {
+        if self.state_root != header.state_root() {
+            bad.push(format!(
+                "state_root serial={} header={}",
+                self.state_root,
+                header.state_root()
+            ));
+        }
+        if self.receipts_root != header.receipts_root() {
+            bad.push(format!(
+                "receipts_root serial={} header={}",
+                self.receipts_root,
+                header.receipts_root()
+            ));
+        }
+        if self.logs_bloom != header.logs_bloom() {
+            bad.push("logs_bloom differs".to_string());
+        }
+        if self.gas_used != header.gas_used() {
+            bad.push(format!(
+                "gas_used serial={} header={}",
+                self.gas_used,
+                header.gas_used()
+            ));
+        }
+        if let Some(expected) = header.requests_hash()
+            && self.requests_hash != expected
+        {
+            bad.push(format!(
+                "requests_hash serial={} header={expected}",
+                self.requests_hash
+            ));
+        }
+    }
 }

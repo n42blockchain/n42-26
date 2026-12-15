@@ -101,6 +101,12 @@ struct Args {
     /// with eth_sendRawTransaction, nonce round by nonce round, then exit.
     #[arg(long)]
     rpc_transfers: Option<String>,
+    /// Comparable secp256k1 leg (coordinator 12-15): plain 21,000-gas transfers of
+    /// 1 wei to the rule's recipient instead of ERC-20 calls (same senders, nonces,
+    /// fees and recipients), over the same batch wire. The node recovers every
+    /// sender at ingest under N42_INGEST_VERIFY=all.
+    #[arg(long)]
+    plain_transfers: bool,
 }
 
 const SENDER_DOMAIN: &[u8] = b"n42-txflood-sender-v1";
@@ -163,6 +169,7 @@ fn sender_key(offset: u64, index: u64) -> PrivateKeySigner {
 }
 
 struct Set {
+    plain_transfers: bool,
     chain_id: u64,
     pertx: u64,
     recipients: u32,
@@ -173,6 +180,19 @@ struct Set {
 impl Set {
     /// The unsigned transaction of `g`.
     fn transaction(&self, g: u64) -> TxEip1559 {
+        if self.plain_transfers {
+            return TxEip1559 {
+                chain_id: self.chain_id,
+                nonce: g % self.pertx,
+                gas_limit: 21_000,
+                max_fee_per_gas: self.max_fee,
+                max_priority_fee_per_gas: self.priority_fee,
+                to: TxKind::Call(recipient(self.recipients, g)),
+                value: U256::from(1),
+                input: Bytes::new(),
+                access_list: Default::default(),
+            };
+        }
         TxEip1559 {
             chain_id: self.chain_id,
             nonce: g % self.pertx,
@@ -205,6 +225,7 @@ fn check_vector(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let field = |key: &str| set_json[key].as_u64().ok_or(format!("set.{key}"));
     let (offset, pertx) = (field("offset")?, field("pertx")?);
     let set = Set {
+        plain_transfers: false,
         chain_id: field("chain_id")?,
         pertx,
         recipients: field("recipients")? as u32,
@@ -422,6 +443,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(str::to_string)
         .collect();
     let set = Set {
+        plain_transfers: args.plain_transfers,
         chain_id: args.chain_id,
         pertx: args.pertx,
         recipients: args.recipients,
@@ -452,14 +474,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     eprintln!(
-        "presigned {} batches ({total_txs} txs) in {:.1}s; chain {} max_fee {} priority {} gas {GAS_LIMIT}; \
+        "presigned {} batches ({total_txs} txs) in {:.1}s; chain {} max_fee {} priority {} gas {}; \
          token 0 share {:.2}%",
         batches.len(),
         started.elapsed().as_secs_f64(),
         args.chain_id,
         args.max_fee,
         args.priority_fee,
-        100.0 * tokens[0] as f64 / total_txs as f64
+        if args.plain_transfers {
+            21_000
+        } else {
+            GAS_LIMIT
+        },
+        if args.plain_transfers {
+            0.0
+        } else {
+            100.0 * tokens[0] as f64 / total_txs as f64
+        }
     );
 
     let batches = Arc::new(batches);

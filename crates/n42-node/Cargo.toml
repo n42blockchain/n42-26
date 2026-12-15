@@ -98,6 +98,10 @@ metrics.workspace = true
 rayon.workspace = true
 rand.workspace = true
 
+[features]
+# serial_reexec negative controls only (perf branch, default off).
+test-fault = ["n42-execution/test-fault", "n42-consensus/test-fault"]
+
 [dev-dependencies]
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
