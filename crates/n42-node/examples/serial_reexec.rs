@@ -176,12 +176,17 @@ fn main() -> eyre::Result<()> {
                 ));
             }
             if let Some(expected) = header.withdrawals_root() {
-                let root = alloy_consensus::proofs::calculate_withdrawals_root(
-                    block
-                        .body()
-                        .withdrawals
-                        .as_ref()
-                        .map_or(&[][..], |w| &w[..]),
+                // The header commits gov5's rewards root over the body's
+                // withdrawals (B6), not Ethereum's withdrawals trie; the
+                // encoding is shared code (n42-consensus gov5_rewards).
+                let root = n42_consensus::gov5_native_rewards_root(
+                    &n42_consensus::gov5_rewards::gov5_withdrawals_to_rewards(
+                        block
+                            .body()
+                            .withdrawals
+                            .as_ref()
+                            .map_or(&[][..], |w| &w[..]),
+                    ),
                 );
                 if root != expected {
                     bad.push(format!("withdrawals_root serial={root} header={expected}"));
