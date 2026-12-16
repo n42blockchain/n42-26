@@ -7961,6 +7961,223 @@ mod tests {
         );
     }
 
+    /// Sends each payload over the direct stream no earlier than its offset
+    /// from the first Identify, at most `cap` in flight; returns (answered,
+    /// failed, elapsed).
+    async fn direct_send_scheduled(
+        mut sender: libp2p::Swarm<crate::transport::N42Behaviour>,
+        target: PeerId,
+        addr: Multiaddr,
+        payloads: Vec<(Duration, Vec<u8>)>,
+        cap: usize,
+    ) -> (usize, usize, Duration) {
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+        sender.dial(addr).unwrap();
+        let total = payloads.len();
+        let mut queue = std::collections::VecDeque::from(payloads);
+        let (mut in_flight, mut answered, mut failed) = (0usize, 0usize, 0usize);
+        let mut started: Option<tokio::time::Instant> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        while answered + failed < total && tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                event = sender.select_next_some() => match event {
+                    SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Identify(
+                        libp2p::identify::Event::Received { peer_id, .. },
+                    )) if peer_id == target && started.is_none() => {
+                        started = Some(tokio::time::Instant::now());
+                    }
+                    SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                        libp2p::request_response::Event::Message {
+                            message: libp2p::request_response::Message::Response { .. },
+                            ..
+                        },
+                    )) => {
+                        answered += 1;
+                        in_flight -= 1;
+                    }
+                    SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                        libp2p::request_response::Event::OutboundFailure { .. },
+                    )) => {
+                        failed += 1;
+                        in_flight -= 1;
+                    }
+                    _ => {}
+                },
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            if let Some(start) = started {
+                while in_flight < cap
+                    && queue
+                        .front()
+                        .is_some_and(|(at, _)| tokio::time::Instant::now() >= start + *at)
+                {
+                    let (_, data) = queue.pop_front().unwrap();
+                    sender
+                        .behaviour_mut()
+                        .gov5_hotstuff_direct
+                        .send_request(&target, Gov5HotstuffDirectRequest { data });
+                    in_flight += 1;
+                }
+            }
+        }
+        (
+            answered,
+            failed,
+            started.map(|s| s.elapsed()).unwrap_or_default(),
+        )
+    }
+
+    /// Issue 15, draining consumer (measurement; `--ignored`): one peer floods
+    /// the direct stream for ~20 s while an honest peer sends one proposal
+    /// every 200 ms and the consumer drains, spending one BLS verification
+    /// per message (`ISSUE15_VERIFY=0`: no verification). Reports how many
+    /// honest messages were lost and the longest gap between delivered ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "measurement for issue 15; run with --ignored --nocapture"]
+    async fn issue15_flood_against_a_draining_consumer() {
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+
+        let flood: u64 = std::env::var("ISSUE15_FLOOD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        let verify = std::env::var("ISSUE15_VERIFY").map_or(true, |v| v != "0");
+        const HONEST: u64 = 100;
+        const HONEST_BASE: u64 = 9_000_000;
+        let (identity, _) = h2_v4_fixture_envelope();
+        let genesis = identity.genesis_hash;
+        let swarm = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            profile1_transport(),
+            3,
+            genesis,
+        )
+        .unwrap();
+        let (mut service, _handle, mut consensus_rx, _data_rx) =
+            NetworkService::new_profile1_participant(
+                swarm,
+                HashMap::new(),
+                false,
+                identity.chain_id,
+                genesis,
+                64 << 20,
+            )
+            .unwrap();
+        service
+            .trust_signed_messages_without_peer_bindings()
+            .unwrap();
+        let service_peer = *service.swarm.local_peer_id();
+        service
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let listen_addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    service.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        let service_task = tokio::spawn(service.run());
+
+        let mk = |transport_index| {
+            crate::transport::build_interop_participant_swarm(
+                libp2p::identity::Keypair::generate_ed25519(),
+                profile1_transport(),
+                transport_index,
+                genesis,
+            )
+            .unwrap()
+        };
+        let flooder = mk(0);
+        let honest = mk(1);
+        let honest_peer = *honest.local_peer_id();
+        let flood_payloads = (0..flood)
+            .map(|i| {
+                (
+                    Duration::ZERO,
+                    encode_gov5_gossip_message(&direct_test_proposal(1_000 + i, 999 + i)).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        // The honest peer starts 1 s in, then one message every 200 ms.
+        let honest_payloads = (0..HONEST)
+            .map(|i| {
+                (
+                    Duration::from_millis(1_000 + 200 * i),
+                    encode_gov5_gossip_message(&direct_test_proposal(
+                        HONEST_BASE + i,
+                        HONEST_BASE + i - 1,
+                    ))
+                    .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let flood_task = tokio::spawn(direct_send_scheduled(
+            flooder,
+            service_peer,
+            listen_addr.clone(),
+            flood_payloads,
+            16,
+        ));
+        let honest_task = tokio::spawn(direct_send_scheduled(
+            honest,
+            service_peer,
+            listen_addr,
+            honest_payloads,
+            4,
+        ));
+
+        let key = n42_primitives::BlsSecretKey::random().unwrap();
+        let public = key.public_key();
+        let started = std::time::Instant::now();
+        let (mut handled, mut honest_seen) = (0u64, Vec::new());
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(3), consensus_rx.recv()).await
+        {
+            if let NetworkEvent::Gov5H2Message { source, message } = event {
+                if verify && let H2Message::Proposal(p) = message.as_ref() {
+                    let _ = public.verify(b"issue15", &p.signature);
+                }
+                handled += 1;
+                let view = crate::gossipsub::profile1::h2_message_view(&message);
+                if source == honest_peer && view >= HONEST_BASE {
+                    honest_seen.push((view - HONEST_BASE, started.elapsed()));
+                }
+            }
+        }
+        let consume = started.elapsed();
+        let (f_ok, f_failed, f_took) = flood_task.await.unwrap();
+        let (h_ok, h_failed, _) = honest_task.await.unwrap();
+        service_task.abort();
+        let mut max_gap = Duration::ZERO;
+        let mut gap_end = 0u64;
+        for pair in honest_seen.windows(2) {
+            let gap = pair[1].1 - pair[0].1;
+            if gap > max_gap {
+                max_gap = gap;
+                gap_end = pair[1].0;
+            }
+        }
+        let first = honest_seen.first().map(|(i, t)| (*i, *t));
+        eprintln!(
+            "ISSUE15_DRAIN verify={verify} flood_sent={f_ok} flood_failed={f_failed} flood_ms={} \
+             handled={handled} consume_ms={} drain_rate_per_s={:.0} honest_sent={h_ok} honest_failed={h_failed} \
+             honest_delivered={} honest_lost={} first_delivered={first:?} max_gap_ms={} (ending at honest #{gap_end})",
+            f_took.as_millis(),
+            consume.as_millis(),
+            handled as f64 / consume.as_secs_f64(),
+            honest_seen.len(),
+            HONEST as usize - honest_seen.len(),
+            max_gap.as_millis(),
+        );
+    }
+
     /// A proposal whose justify QC is for its own view, one whose justify QC
     /// is for a later view, a Decide whose commit QC is for another view,
     /// and a proposal whose justify QC is for the view before.
