@@ -41,6 +41,27 @@ impl ConsensusEngine {
         self.round_state.vote_floor()
     }
 
+    /// §5.1(b) ruling (2026-12-14): a start whose vote log carries the
+    /// journal-open marker with all records zero, beside a durable lock, may
+    /// be a crash before the first vote record (legal) or a voted log
+    /// replaced by a marked empty one (a rollback). Either way the node signs
+    /// nothing at or below the highest view it can show it reached: the
+    /// floor becomes the max of `restart_view` (which covers the snapshot
+    /// view, the vote clocks, the view-entry record and a lock above the
+    /// view), the lock's view and both vote clocks. It is journalled before
+    /// the engine takes it. A legal crash loses at most the restart view's
+    /// participation. Returns the floor set.
+    pub fn hold_votes_through(&mut self, restart_view: ViewNumber) -> ConsensusResult<ViewNumber> {
+        let floor = restart_view
+            .max(self.round_state.locked_qc().view)
+            .max(self.round_state.last_voted_view())
+            .max(self.round_state.last_commit_voted_view())
+            .max(self.round_state.vote_floor());
+        self.vote_log.record_vote_floor(floor)?;
+        self.round_state.raise_vote_floor(floor);
+        Ok(floor)
+    }
+
     /// AM43 interim: the journal is absent and no operator floor is set.
     /// The node casts no vote and proposes nothing; Timeouts still go out.
     /// The caller has journalled [`crate::VOTE_FLOOR_UNKNOWN`].

@@ -567,12 +567,13 @@ pub fn load_vote_log(path: &Path) -> io::Result<VoteLogRecord> {
                 VOTE_LOG_V2_BYTES,
                 VOTE_LOG_V3_BYTES,
                 VOTE_LOG_BYTES,
+                VOTE_LOG_OPEN_BYTES,
             ]
             .contains(&len)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("invalid vote log length {len}; expected 8, 16, 24 or 32 bytes"),
+                    format!("invalid vote log length {len}; expected 8, 16, 24, 32 or 40 bytes"),
                 ));
             }
             let mut fields = [0u64; 4];
@@ -583,6 +584,19 @@ pub fn load_vote_log(path: &Path) -> io::Result<VoteLogRecord> {
                 let mut bytes = [0u8; 8];
                 f.read_exact(&mut bytes)?;
                 *field = u64::from_le_bytes(bytes);
+            }
+            if len == VOTE_LOG_OPEN_BYTES {
+                let mut mark = [0u8; 8];
+                f.read_exact(&mut mark)?;
+                if &mark != JOURNAL_OPEN_MARK {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "vote log {} has a damaged journal-open marker; refusing to guess (AM43)",
+                            path.display()
+                        ),
+                    ));
+                }
             }
             if len == VOTE_LOG_FIELD_BYTES {
                 fields[1] = fields[0];
@@ -612,8 +626,15 @@ pub enum JournalState {
 
 /// AM43 rule 5: classifies the journal beside `vote_log_path` before the
 /// vote log is opened (opening creates it). An unreadable or wrongly sized
-/// vote log, a damaged durable lock, or a durable lock without any vote
-/// record is refused rather than treated as missing.
+/// vote log, a damaged durable lock, a damaged journal-open marker, or a
+/// durable lock without any vote record is refused rather than treated as
+/// missing, unless the vote log's journal-open marker ([`record_journal_open`])
+/// shows that this data directory started without a journal and without a floor
+/// (plan `None`): such a node writes `locked_qc.bin` before its first R2
+/// record (AM35) and on a commit it never voted on (AM35
+/// `advance_durable_lock_on_commit`), with the vote log still all zero. That
+/// start classifies as missing again, as its first start did, and keeps the
+/// durable lock (`restart_lock` takes the higher copy).
 pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
     let empty_file = std::fs::metadata(vote_log_path).is_ok_and(|meta| meta.len() == 0);
     let record = if empty_file {
@@ -625,17 +646,83 @@ pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
     if !record.is_empty() {
         return Ok(JournalState::Present(record));
     }
-    if lock.is_some() {
+    if lock.is_some() && !load_journal_open(vote_log_path)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "durable lock {} exists but the vote log {} records nothing; the consensus journal is partial (AM43)",
+                "durable lock {} exists but the vote log {} records nothing and carries no journal-open marker; the consensus journal is partial (AM43)",
                 durable_lock_path(vote_log_path).display(),
                 vote_log_path.display()
             ),
         ));
     }
     Ok(JournalState::Missing)
+}
+
+// ── Journal-open marker: a start without a journal and without a floor ──────
+//
+// A fifth vote-log field, written once before consensus starts on a start
+// whose journal is missing and whose plan is `VoteFloorPlan::None`: the
+// 32-byte all-zero log grows to 40 bytes, bytes 32..40 = "N42OPEN1" (the
+// file is then fsync'd and its directory synced). Inside the vote log, it is
+// lost with the log: a lost or deleted log reads as absent with no marker, and
+// a lock beside it is still refused. It carries no view and no floor:
+// `load_vote_log` reads the four fields as before (the floor field, `Floor` or
+// the `VOTE_FLOOR_UNKNOWN` abstain sentinel, is unaffected) and no vote
+// decision changes; `FileVoteLog` writes only offsets 0..32 and keeps the
+// length. Pin 675a9448 refuses a 40-byte vote log cleanly ("invalid vote log
+// length 40"), so a member started this way does not run on that binary.
+
+const VOTE_LOG_OPEN_BYTES: u64 = 40;
+const JOURNAL_OPEN_MARK: &[u8; 8] = b"N42OPEN1";
+
+/// Whether the vote log carries the journal-open marker. An absent or 8- to
+/// 32-byte log has none; a 40-byte log whose last 8 bytes are not the mark is
+/// an error (refused, never guessed).
+pub fn load_journal_open(vote_log_path: &Path) -> io::Result<bool> {
+    let bytes = match std::fs::read(vote_log_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if bytes.len() as u64 != VOTE_LOG_OPEN_BYTES {
+        return Ok(false);
+    }
+    // The four fields and the mark are checked as every reader checks them.
+    load_vote_log(vote_log_path)?;
+    Ok(true)
+}
+
+/// Writes the journal-open marker into the vote log durably; a no-op when it
+/// is already there. Only an absent, empty or all-zero 32-byte log is marked
+/// (a log with any record refuses: the marker is for a start without a
+/// journal). Called before consensus starts, on a start whose journal is
+/// missing and whose plan is [`VoteFloorPlan::None`].
+pub fn record_journal_open(vote_log_path: &Path) -> io::Result<()> {
+    if load_journal_open(vote_log_path)? {
+        return Ok(());
+    }
+    if !load_vote_log(vote_log_path)?.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "vote log {} records votes; the journal-open marker is only for a start without a journal",
+                vote_log_path.display()
+            ),
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(vote_log_path)?;
+    let mut record = [0u8; VOTE_LOG_OPEN_BYTES as usize];
+    record[VOTE_LOG_BYTES as usize..].copy_from_slice(JOURNAL_OPEN_MARK);
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&record)?;
+    file.sync_all()?;
+    n42_jmt::snapshot::sync_parent_directory(vote_log_path)
 }
 
 /// AM43 rule 7: the operator floor knob. The name is shared with the test
@@ -930,7 +1017,18 @@ fn decode_lock_ext(rest: &[u8]) -> n42_consensus::RestoredLockExt {
 /// fdatasync, rename, directory fsync), then the R2 watermark in the vote
 /// log, then the signature. A crash anywhere in that sequence leaves a lock
 /// at or above the journal's R2 watermark, and the snapshot is written from
-/// the in-memory state, whose lock is never below its own R2 watermark. So
+/// the in-memory state, whose lock is never below its own R2 watermark.
+///
+/// INVARIANT this guard relies on (coordinator 2026-12-14): the lock is
+/// durable before the R2 watermark, and the snapshot's clocks rise only
+/// after it. Both CommitVote paths, follower (`process_prepare_qc`) and
+/// leader (`try_form_prepare_qc` → `cast_leader_commit_self_vote`), and the
+/// held Profile-1 re-entry, go through `persist_before_commit_vote`
+/// (n42-consensus `state_machine.rs`), which writes `locked_qc.bin` before
+/// `record_commit_vote` on the engine thread. Any change to that order, a
+/// new CommitVote path that skips it, or a snapshot writer on another thread
+/// must redo the crash analysis (devlog-282), or this guard can refuse an
+/// honest member after a power loss. So
 /// a lock below `last_commit_voted_view` only comes from a lowered copy (a
 /// partial restore from an old backup). Such a node would honour a lock
 /// older than the block it commit-voted and could sign a Round-1 vote for a
@@ -1144,10 +1242,25 @@ impl FileVoteLog {
                 file.sync_all()?;
             }
             VOTE_LOG_BYTES => {}
+            VOTE_LOG_OPEN_BYTES => {
+                // The journal-open marker: any other last 8 bytes are damage.
+                let mut mark = [0u8; 8];
+                file.seek(SeekFrom::Start(VOTE_LOG_BYTES))?;
+                file.read_exact(&mut mark)?;
+                if &mark != JOURNAL_OPEN_MARK {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "vote log {} has a damaged journal-open marker; refusing to guess (AM43)",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
             len => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("invalid vote log length {len}; expected 0, 8, 16, 24 or 32 bytes"),
+                    format!("invalid vote log length {len}; expected 0, 8, 16, 24, 32 or 40 bytes"),
                 ));
             }
         }
@@ -2000,6 +2113,76 @@ mod tests {
         assert!(classify_journal(&path).is_err());
     }
 
+    /// §5.1(b): a durable lock beside an all-zero vote log is a missing
+    /// journal only when the log carries the journal-open marker; without it
+    /// (a truly partial journal) or with the log gone it is refused, and a
+    /// damaged marker is refused. The marker changes no field, no floor and
+    /// no plan.
+    #[test]
+    fn am43_journal_open_marker_admits_a_lock_beside_an_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        assert!(!load_journal_open(&path).unwrap());
+        record_journal_open(&path).unwrap();
+        record_journal_open(&path).unwrap(); // idempotent
+        assert!(load_journal_open(&path).unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 40);
+        assert_eq!(&bytes[..32], &[0u8; 32]);
+        assert_eq!(&bytes[32..], b"N42OPEN1");
+        assert_eq!(load_vote_log(&path).unwrap(), VoteLogRecord::default());
+
+        // Lock beside the marked all-zero log: missing; plans unchanged.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_lock(&lock_at(4)).unwrap();
+        drop(log);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 40);
+        assert_eq!(classify_journal(&path).unwrap(), JournalState::Missing);
+        assert_eq!(
+            plan_vote_floor(classify_journal(&path).unwrap(), None, false),
+            VoteFloorPlan::None
+        );
+        assert_eq!(
+            plan_vote_floor(classify_journal(&path).unwrap(), None, true),
+            VoteFloorPlan::Abstain
+        );
+
+        // Records keep the marker and the length; the floor field is the floor.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote(5).unwrap();
+        log.record_vote_floor(7).unwrap();
+        drop(log);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 40);
+        assert!(load_journal_open(&path).unwrap());
+        assert!(matches!(
+            classify_journal(&path).unwrap(),
+            JournalState::Present(VoteLogRecord {
+                last_voted_view: 5,
+                vote_floor: 7,
+                ..
+            })
+        ));
+        // A log with records is never marked.
+        std::fs::write(&path, 5u64.to_le_bytes().repeat(4)).unwrap();
+        assert!(record_journal_open(&path).is_err());
+
+        // The log gone, or the unmarked all-zero log: refused.
+        std::fs::remove_file(&path).unwrap();
+        let error = classify_journal(&path).unwrap_err().to_string();
+        assert!(error.contains("partial (AM43)"), "{error}");
+        std::fs::write(&path, [0u8; 32]).unwrap();
+        assert!(classify_journal(&path).is_err());
+
+        // A damaged marker is refused by every reader.
+        let mut damaged = [0u8; 40];
+        damaged[32..].copy_from_slice(b"N42OPEN2");
+        std::fs::write(&path, damaged).unwrap();
+        assert!(load_vote_log(&path).is_err());
+        assert!(load_journal_open(&path).is_err());
+        assert!(classify_journal(&path).is_err());
+        assert!(record_journal_open(&path).is_err());
+    }
+
     #[test]
     fn am43_vote_floor_field_round_trips_and_older_files_load_without_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -2030,7 +2213,8 @@ mod tests {
     #[test]
     fn vote_log_rejects_corrupt_lengths() {
         let dir = tempfile::tempdir().unwrap();
-        for len in [1usize, 7, 9, 15, 17, 23, 25, 31, 33, 40] {
+        // 40 bytes is valid only with the journal-open mark; all zero is not.
+        for len in [1usize, 7, 9, 15, 17, 23, 25, 31, 33, 39, 40, 41] {
             let path = dir.path().join(format!("vote_log_{len}.bin"));
             std::fs::write(&path, vec![0u8; len]).unwrap();
             assert!(load_last_vote_views(&path).is_err());
