@@ -1604,6 +1604,41 @@ fn validator_index_for_expected_peer(
         .find_map(|(&index, &expected)| (expected == peer_id).then_some(index))
 }
 
+/// Test-build fault for the issue-15 restart check (compiled only with
+/// `RUSTFLAGS=--cfg n42_test_fault_lane`; no environment variable, so the
+/// Profile-1 allowlist is untouched and no shipped binary carries it). When a
+/// file `fault-drop-lane` holding a duration in ms appears in the process's
+/// working directory, every inbound consensus-lane event is dropped for that
+/// long, as a full lane drops them; the file is then renamed to
+/// `fault-drop-lane.done`. The directory is checked at most every 200 ms.
+#[cfg(n42_test_fault_lane)]
+fn fault_drop_lane_now() -> bool {
+    use std::sync::Mutex;
+    static STATE: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(end) = state.1 {
+        if now < end {
+            return true;
+        }
+        state.1 = None;
+    }
+    if state.0.is_some_and(|last| now.duration_since(last) < Duration::from_millis(200)) {
+        return false;
+    }
+    state.0 = Some(now);
+    let Ok(text) = std::fs::read_to_string("fault-drop-lane") else {
+        return false;
+    };
+    let _ = std::fs::rename("fault-drop-lane", "fault-drop-lane.done");
+    let Ok(ms) = text.trim().parse::<u64>() else {
+        return false;
+    };
+    tracing::warn!(ms, "test fault: dropping inbound consensus-lane events");
+    state.1 = Some(now + Duration::from_millis(ms));
+    true
+}
+
 fn push_bounded_backlog<T>(queue: &mut VecDeque<T>, max_len: usize, item: T, label: &'static str) {
     if queue.len() >= max_len {
         metrics::counter!("n42_network_event_drops_total").increment(1);
@@ -5610,6 +5645,12 @@ impl NetworkService {
         // remains unable to execute any of their bodies. Preserve observer
         // isolation by promoting these events only in participant mode.
         let reliable_consensus = event_uses_consensus_lane(&event, self.h2_v4_participant);
+        #[cfg(n42_test_fault_lane)]
+        if reliable_consensus && fault_drop_lane_now() {
+            metrics::counter!("n42_network_event_drops_total").increment(1);
+            tracing::warn!("test fault: dropping a consensus-lane event");
+            return;
+        }
         let reliable_data = event_uses_data_backlog(&event);
         let tx = if reliable_consensus {
             &self.consensus_event_tx

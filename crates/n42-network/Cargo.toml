@@ -66,3 +66,6 @@ metrics.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 ed25519-dalek = { version = "3.0", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(n42_test_fault_lane)"] }
