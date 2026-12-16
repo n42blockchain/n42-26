@@ -1248,6 +1248,7 @@ impl Gov5QmdbStateRootStore {
         expected_root: Option<B256>,
         source: Result<Vec<QmdbOperation>, B256>,
     ) -> Result<B256, Gov5QmdbStateRootError> {
+        let entered = std::time::Instant::now();
         let _commit = self
             .commit
             .lock()
@@ -1438,6 +1439,7 @@ impl Gov5QmdbStateRootStore {
                 expected: expected_root,
             });
         }
+        let candidate_done = std::time::Instant::now();
         let stored = StoredQmdbBlock {
             parent_hash,
             root,
@@ -1457,6 +1459,7 @@ impl Gov5QmdbStateRootStore {
                 return Err(error);
             }
         };
+        let read_view_done = std::time::Instant::now();
         // Frame the record while the operations are still ours to borrow, so
         // a record that cannot be encoded never enters `blocks`. The write and
         // fsync happen after the lock is released.
@@ -1556,6 +1559,27 @@ impl Gov5QmdbStateRootStore {
         metrics::counter!("n42_qmdb_commit_outcomes_total", "outcome" => "committed").increment(1);
         metrics::histogram!("n42_qmdb_lock_hold_ms", "operation" => "commit")
             .record(lock_hold.as_secs_f64() * 1_000.0);
+        // Perf (12-16, follower root): a loaded block's commit stages.
+        if operation_count >= 10_000 {
+            let ms = |a: std::time::Instant, b: std::time::Instant| {
+                b.saturating_duration_since(a).as_secs_f64() * 1_000.0
+            };
+            let done = std::time::Instant::now();
+            tracing::info!(
+                target: "n42::qmdb",
+                %block_hash,
+                operations = operation_count,
+                bound,
+                commit_lock_wait_ms = ms(entered, lock_started),
+                state_lock_wait_ms = ms(lock_started, lock_acquired),
+                compute_ms = ms(compute_started, candidate_done),
+                read_view_ms = ms(candidate_done, read_view_done),
+                frame_ms = ms(read_view_done, wal_started),
+                wal_ms = ms(wal_started, publish_started),
+                publish_ms = ms(publish_started, done),
+                "N42_QMDB_COMMIT_STAGES: loaded block committed"
+            );
+        }
         self.maybe_rebase_in_background();
         Ok(root)
     }
@@ -2765,6 +2789,17 @@ impl Gov5QmdbStateRootJob {
         );
         metrics::histogram!("n42_qmdb_root_job_ms", "stage" => "sort")
             .record(sort_started.elapsed().as_secs_f64() * 1000.0);
+        // Perf (12-16, follower root): a loaded block's derive and sort.
+        if operations.len() >= 10_000 {
+            tracing::info!(
+                target: "n42::qmdb",
+                block = block.number,
+                operations = operations.len(),
+                derive_ms = sort_started.duration_since(derive_started).as_secs_f64() * 1000.0,
+                sort_ms = sort_started.elapsed().as_secs_f64() * 1000.0,
+                "N42_QMDB_JOB_STAGES: operations derived"
+            );
+        }
         operations
     }
 
