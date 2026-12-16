@@ -7517,6 +7517,74 @@ mod tests {
         assert_eq!(stats.accepted(), 1);
     }
 
+    /// Flood ruling point 8, manual (ignored): floods a running Profile-1
+    /// node (a relay) with well-formed H2 Decide messages carrying forged
+    /// certificates, for views just above the committed one, at
+    /// `FLOOD_RATE` messages per second (default 5000) for `FLOOD_SECONDS`.
+    /// `FLOOD_TARGET` is the relay's multiaddr, `FLOOD_GENESIS` the genesis
+    /// hash, `FLOOD_VIEW` the committed view to start above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "manual: needs a running node"]
+    async fn allowlist_flood_at_a_relay() {
+        use crate::h2_wire::{H2Decide, H2QuorumCertificate};
+        use futures::StreamExt;
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} unset"));
+        let target: Multiaddr = env("FLOOD_TARGET").parse().unwrap();
+        let genesis: B256 = env("FLOOD_GENESIS").parse().unwrap();
+        let view: u64 = env("FLOOD_VIEW").parse().unwrap();
+        let rate: u64 = std::env::var("FLOOD_RATE").map_or(5000, |v| v.parse().unwrap());
+        let seconds: u64 = std::env::var("FLOOD_SECONDS").map_or(60, |v| v.parse().unwrap());
+        let topic = gov5_h2_topic(genesis);
+        let mut swarm = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            profile1_transport(),
+            1,
+            genesis,
+        )
+        .unwrap();
+        for g2 in crate::gossipsub::profile1::g2_topics(genesis, true) {
+            swarm.behaviour_mut().gossipsub.subscribe(&g2).unwrap();
+        }
+        swarm.dial(target).unwrap();
+        let start = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        let per_tick = (rate / 100).max(1);
+        let (mut sent, mut failed, mut n) = (0u64, 0u64, 0u64);
+        while start.elapsed() < Duration::from_secs(seconds + 3) {
+            tokio::select! {
+                _ = swarm.select_next_some() => {}
+                _ = tick.tick() => {
+                    if start.elapsed() < Duration::from_secs(3) {
+                        continue;
+                    }
+                    for _ in 0..per_tick {
+                        n += 1;
+                        let mut hash = [0u8; 32];
+                        hash[..8].copy_from_slice(&n.to_be_bytes());
+                        let v = view + 1 + n % 32;
+                        let data = encode_gov5_gossip_message(&H2Message::Decide(H2Decide {
+                            view: v,
+                            block_hash: B256::from(hash),
+                            commit_qc: H2QuorumCertificate {
+                                view: v,
+                                block_hash: B256::from(hash),
+                                aggregate_signature: vec![0xaa; 96],
+                                signers_bitmap: vec![7, 0, 0x1f],
+                            },
+                        }))
+                        .unwrap();
+                        match swarm.behaviour_mut().gossipsub.publish(topic.clone(), data) {
+                            Ok(_) => sent += 1,
+                            Err(_) => failed += 1,
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("FLOOD sent={sent} failed={failed} seconds={seconds} rate={rate}");
+        assert!(sent > 0, "the flood never reached the relay");
+    }
+
     /// A profile-1 swarm needs the gov5 transport (anonymous envelope).
     #[test]
     fn profile1_swarm_needs_the_gov5_transport() {

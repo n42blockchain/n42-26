@@ -289,6 +289,7 @@ Persistent recovery payload for:
 - room for scaling through background tasks, channel splits, and direct paths
 - test harnesses exist at both crate and end-to-end levels
 
+17. **gossipsub sends IDONTWANT before the blacklist check (flood ruling 2026-12-16; phase 1 on `feat/p1-connection-allowlist`).** In gossipsub 0.50 (rust-libp2p 6348a0be) an arriving message first goes into the duplicate cache (`behaviour.rs:1984`, never removed) and, when larger than 1024 B (n42 Profile-1 config), triggers an IDONTWANT broadcast (`:1952-1974`), both before the blacklist check (`message_is_valid`, `:1848`, called at `:1978`; unscored, `peer_score.rs:735`). A blacklisted peer can therefore still make honest peers suppress their copies of a message it sent first. Phase 1 does not rely on the blacklist: a Profile-1 validator refuses non-configured peers at the connection (`allow_block_list`, devlog-284), so they get no stream at all. Open (phase 2, one cross-client spec): a configured peer (byzantine member or compromised relay) flooding; carried certificate fields outside the signing root; a signed hello. Relays forward forged-signature messages until relay verify-before-forward lands (devlog-284 cell: ~72k/min reached a validator at 5000 msg/s, commit times unchanged).
 ## Architectural friction points
 
 - multiple optional subsystems are wired through one bootstrap path, making startup dense
