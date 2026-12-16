@@ -7761,6 +7761,206 @@ mod tests {
         handed_up
     }
 
+    /// Issue 15 reachability (records the current behaviour; a fix flips
+    /// it): ONE authorized peer floods the direct consensus stream of a
+    /// Profile 1 member whose consumer is not draining, with garbage and then
+    /// with decodable proposals for future views whose signatures are not the
+    /// proposer's. Garbage is refused at decode; the proposals are queued with
+    /// no signature check and no per-peer limit, the lane (channel 2048 +
+    /// backlog 2048) fills, and a later message from a second, honest peer is
+    /// dropped as the newest. A block body (`Gov5Block`) takes the same lane.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_peer_fills_the_consensus_lane_and_a_later_honest_message_is_dropped() {
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+
+        const FLOOD: u64 = 6_000;
+        const GARBAGE: usize = 500;
+        const MARKER_VIEW: u64 = 9_000_000;
+        let (identity, _) = h2_v4_fixture_envelope();
+        let genesis = identity.genesis_hash;
+        let swarm = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            profile1_transport(),
+            3,
+            genesis,
+        )
+        .unwrap();
+        let (mut service, _handle, mut consensus_rx, _data_rx) =
+            NetworkService::new_profile1_participant(
+                swarm,
+                HashMap::new(),
+                false,
+                identity.chain_id,
+                genesis,
+                64 << 20,
+            )
+            .unwrap();
+        service
+            .trust_signed_messages_without_peer_bindings()
+            .unwrap();
+        let service_peer = *service.swarm.local_peer_id();
+        service
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let listen_addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    service.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        let service_task = tokio::spawn(service.run());
+
+        // Sends every payload over the direct stream, 256 in flight, and
+        // returns once each is answered (the member answers after handling).
+        async fn send_all(
+            mut sender: libp2p::Swarm<crate::transport::N42Behaviour>,
+            target: PeerId,
+            addr: Multiaddr,
+            mut payloads: std::collections::VecDeque<Vec<u8>>,
+        ) -> (usize, usize, Duration) {
+            sender.dial(addr).unwrap();
+            let total = payloads.len();
+            let (mut in_flight, mut answered, mut failed) = (0usize, 0usize, 0usize);
+            let mut started = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            let in_flight_cap = || {
+                std::env::var("ISSUE15_IN_FLIGHT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(16usize)
+            };
+            while answered + failed < total && tokio::time::Instant::now() < deadline {
+                tokio::select! {
+                    event = sender.select_next_some() => match event {
+                        SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Identify(
+                            libp2p::identify::Event::Received { peer_id, .. },
+                        )) if peer_id == target && started.is_none() => {
+                            started = Some(std::time::Instant::now());
+                        }
+                        SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                            libp2p::request_response::Event::Message {
+                                message: libp2p::request_response::Message::Response { .. },
+                                ..
+                            },
+                        )) => {
+                            answered += 1;
+                            in_flight -= 1;
+                        }
+                        SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                            libp2p::request_response::Event::OutboundFailure { error, .. },
+                        )) => {
+                            if failed < 3 {
+                                eprintln!("ISSUE15_REACH outbound failure: {error:?}");
+                            }
+                            failed += 1;
+                            in_flight -= 1;
+                        }
+                        _ => {}
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                if started.is_some() {
+                    while in_flight < in_flight_cap()
+                        && let Some(data) = payloads.pop_front()
+                    {
+                        sender
+                            .behaviour_mut()
+                            .gov5_hotstuff_direct
+                            .send_request(&target, Gov5HotstuffDirectRequest { data });
+                        in_flight += 1;
+                    }
+                }
+            }
+            (
+                answered,
+                failed,
+                started.map(|s| s.elapsed()).unwrap_or_default(),
+            )
+        }
+
+        let flooder = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            profile1_transport(),
+            0,
+            genesis,
+        )
+        .unwrap();
+        let flooder_peer = *flooder.local_peer_id();
+        let mut payloads = (0..GARBAGE)
+            .map(|i| vec![0xff, (i % 251) as u8, 0x13, 0x37])
+            .collect::<std::collections::VecDeque<_>>();
+        payloads.extend((0..FLOOD).map(|i| {
+            encode_gov5_gossip_message(&direct_test_proposal(1_000 + i, 999 + i)).unwrap()
+        }));
+        let (answered, failed, took) = send_all(flooder, service_peer, listen_addr.clone(), payloads).await;
+        eprintln!("ISSUE15_REACH flood sender: answered={answered} failed={failed}");
+        // 16 in flight stays under the member's sub-stream limit: every
+        // message is delivered and answered (handled) by the member.
+        assert_eq!((answered, failed), (GARBAGE + FLOOD as usize, 0));
+
+        let honest = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            profile1_transport(),
+            1,
+            genesis,
+        )
+        .unwrap();
+        let honest_peer = *honest.local_peer_id();
+        let marker =
+            encode_gov5_gossip_message(&direct_test_proposal(MARKER_VIEW, MARKER_VIEW - 1))
+                .unwrap();
+        let (marker_answered, marker_failed, _) =
+            send_all(honest, service_peer, listen_addr, [marker].into()).await;
+        eprintln!("ISSUE15_REACH honest sender: answered={marker_answered} failed={marker_failed}");
+        assert_eq!((marker_answered, marker_failed), (1, 0));
+
+        // Now drain: the channel empties, the backlog refills it.
+        let (mut from_flooder, mut marker_seen, mut other) = (0usize, false, 0usize);
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(3), consensus_rx.recv()).await
+        {
+            match event {
+                NetworkEvent::Gov5H2Message { source, message } => {
+                    let view = crate::gossipsub::profile1::h2_message_view(&message);
+                    if source == honest_peer && view == MARKER_VIEW {
+                        marker_seen = true;
+                    } else if source == flooder_peer {
+                        from_flooder += 1;
+                    } else {
+                        other += 1;
+                    }
+                }
+                _ => other += 1,
+            }
+        }
+        service_task.abort();
+        eprintln!(
+            "ISSUE15_REACH flood={FLOOD} garbage={GARBAGE} sent_in_ms={} handed_up_from_flooder={from_flooder} \
+             dropped={} marker_from_honest_peer_handed_up={marker_seen} other_events={other}",
+            took.as_millis(),
+            FLOOD as usize - from_flooder,
+        );
+        assert_eq!(
+            from_flooder,
+            2 * MAX_PENDING_RELIABLE_EVENTS,
+            "the lane (channel + backlog) is filled by the one peer"
+        );
+        assert!(
+            from_flooder < FLOOD as usize,
+            "one peer overflowed the lane"
+        );
+        assert!(
+            !marker_seen,
+            "the honest peer's later message was dropped as the newest"
+        );
+    }
+
     /// A proposal whose justify QC is for its own view, one whose justify QC
     /// is for a later view, a Decide whose commit QC is for another view,
     /// and a proposal whose justify QC is for the view before.
