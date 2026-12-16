@@ -6354,7 +6354,7 @@ mod tests {
         }
     }
 
-    fn direct_test_proposal(view: u64, justify_view: u64) -> H2Message {
+    pub(super) fn direct_test_proposal(view: u64, justify_view: u64) -> H2Message {
         H2Message::Proposal(crate::h2_wire::H2Proposal {
             view,
             block_hash: B256::repeat_byte(0x45),
@@ -6631,7 +6631,7 @@ mod tests {
         .unwrap()
     }
 
-    fn profile1_transport() -> crate::transport::TransportConfig {
+    pub(super) fn profile1_transport() -> crate::transport::TransportConfig {
         let mut config = crate::transport::TransportConfig::for_network_size(4);
         config.profile1_max_block_bytes = Some(64 << 20);
         config
@@ -8699,5 +8699,150 @@ mod view_report_tests {
         assert!(outcome.is_err(), "a rate-limited request gets no reply");
         server_task.abort();
         client_task.abort();
+    }
+
+    /// Issue 15, in-window flood against a RUNNING member (manual, ignored):
+    /// one peer with a fresh identity dials `ISSUE15_TARGET` (a
+    /// `/ip4/../udp/../quic-v1/p2p/..` address of a test member) on the chain
+    /// `ISSUE15_GENESIS` and, for `ISSUE15_SECONDS` (60), sends proposals for
+    /// the views just above the committed view read from `ISSUE15_VIEW_LOG`
+    /// (a member's log), inside the 50-view window, with signatures that are
+    /// not the proposer's. The member's own log and the chain's heads give the
+    /// effect; this only reports what it sent. Test chains only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "manual: needs a running test member"]
+    async fn issue15_in_window_flood_against_a_live_member() {
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} unset"));
+        let target_addr: Multiaddr = env("ISSUE15_TARGET").parse().unwrap();
+        let Some(libp2p::multiaddr::Protocol::P2p(target)) = target_addr.iter().last() else {
+            panic!("ISSUE15_TARGET needs /p2p/<peer id>");
+        };
+        let genesis: B256 = env("ISSUE15_GENESIS").parse().unwrap();
+        let view_log = env("ISSUE15_VIEW_LOG");
+        let seconds: u64 = std::env::var("ISSUE15_SECONDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+        let in_flight_cap: usize = std::env::var("ISSUE15_IN_FLIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        let ahead: u64 = std::env::var("ISSUE15_AHEAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        let wellformed = std::env::var("ISSUE15_WELLFORMED").is_ok_and(|v| v == "1");
+        let committed_view = || -> Option<u64> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&view_log).ok()?;
+            let len = file.metadata().ok()?.len();
+            file.seek(SeekFrom::Start(len.saturating_sub(256 << 10))).ok()?;
+            let mut tail = Vec::new();
+            file.read_to_end(&mut tail).ok()?;
+            let tail = String::from_utf8_lossy(&tail);
+            tail.rmatch_indices("view committed view=")
+                .next()
+                .and_then(|(at, key)| {
+                    tail[at + key.len()..]
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+        };
+
+        let mut sender = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            super::tests::profile1_transport(),
+            7,
+            genesis,
+        )
+        .unwrap();
+        sender.dial(target_addr).unwrap();
+        let (mut in_flight, mut sent, mut answered, mut failed) = (0usize, 0u64, 0u64, 0u64);
+        let (mut started, mut ends) = (None, None);
+        let mut base = committed_view().expect("a committed view in ISSUE15_VIEW_LOG");
+        let mut next = 0u64;
+        let mut last_read = std::time::Instant::now();
+        let give_up = tokio::time::Instant::now() + Duration::from_secs(seconds + 60);
+        loop {
+            tokio::select! {
+                event = sender.select_next_some() => match event {
+                    SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Identify(
+                        libp2p::identify::Event::Received { peer_id, .. },
+                    )) if peer_id == target && started.is_none() => {
+                        let now = std::time::Instant::now();
+                        started = Some(now);
+                        ends = Some(now + Duration::from_secs(seconds));
+                        eprintln!("ISSUE15_WINDOW connected; committed view {base}");
+                    }
+                    SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                        libp2p::request_response::Event::Message {
+                            message: libp2p::request_response::Message::Response { .. },
+                            ..
+                        },
+                    )) => {
+                        answered += 1;
+                        in_flight -= 1;
+                    }
+                    SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                        libp2p::request_response::Event::OutboundFailure { error, .. },
+                    )) => {
+                        if failed < 3 {
+                            eprintln!("ISSUE15_WINDOW outbound failure: {error:?}");
+                        }
+                        failed += 1;
+                        in_flight -= 1;
+                    }
+                    _ => {}
+                },
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            if tokio::time::Instant::now() > give_up {
+                break;
+            }
+            let Some(end) = ends else { continue };
+            let now = std::time::Instant::now();
+            if now >= end {
+                if in_flight == 0 {
+                    break;
+                }
+                continue;
+            }
+            if last_read.elapsed() > Duration::from_millis(250) {
+                base = committed_view().unwrap_or(base);
+                last_read = now;
+            }
+            while in_flight < in_flight_cap {
+                let view = base + 1 + next % ahead;
+                next += 1;
+                let mut proposal = super::tests::direct_test_proposal(view, base);
+                // ISSUE15_WELLFORMED=1: the QC carries a valid curve point, so
+                // decoding passes and only signature verification refuses it.
+                if wellformed && let H2Message::Proposal(p) = &mut proposal {
+                    p.justify_qc.aggregate_signature = n42_primitives::BlsSecretKey::random()
+                        .unwrap()
+                        .sign(b"issue15")
+                        .to_bytes()
+                        .to_vec();
+                }
+                let data = encode_gov5_gossip_message(&proposal).unwrap();
+                sender
+                    .behaviour_mut()
+                    .gov5_hotstuff_direct
+                    .send_request(&target, Gov5HotstuffDirectRequest { data });
+                in_flight += 1;
+                sent += 1;
+            }
+        }
+        let took = started.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+        eprintln!(
+            "ISSUE15_WINDOW sent={sent} answered={answered} failed={failed} seconds={took:.1} rate={:.0}/s last_committed_view={base}",
+            answered as f64 / took.max(0.001)
+        );
+        assert!(started.is_some(), "never connected to the target");
     }
 }
