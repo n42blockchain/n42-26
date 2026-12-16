@@ -204,6 +204,40 @@ impl FrameStore {
             .copied()
     }
 
+    /// [`Self::sender_of`] for a whole block under one read lock: one
+    /// acquisition instead of one per transaction (24 import threads taking a
+    /// shared lock per transaction contend on its counter), split over
+    /// `threads` scoped threads for a large block.
+    pub fn senders_of_all(&self, hashes: &[B256], threads: usize) -> Vec<Option<Address>> {
+        const SPLIT_AT: usize = 8_192;
+        let inner = self.read();
+        let inner = &*inner;
+        let one = |hash: &B256| {
+            let (root, position) = inner.by_transaction.get(hash)?;
+            inner
+                .frames
+                .get(root)?
+                .senders
+                .get(*position as usize)
+                .copied()
+        };
+        if hashes.len() < SPLIT_AT || threads <= 1 {
+            return hashes.iter().map(one).collect();
+        }
+        let chunk = hashes.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = hashes
+                .chunks(chunk)
+                .map(|part| scope.spawn(move || part.iter().map(one).collect::<Vec<_>>()))
+                .collect();
+            let mut senders = Vec::with_capacity(hashes.len());
+            for part in parts {
+                senders.extend(part.join().expect("frame sender lookup thread panicked"));
+            }
+            senders
+        })
+    }
+
     /// The frame with this root, if held.
     pub fn get(&self, root: &B256) -> Option<Arc<StoredFrame>> {
         self.read().frames.get(root).cloned()
@@ -337,6 +371,42 @@ mod tests {
         expected.insert(5_000, None);
         assert!(asked.len() > 8_192);
         assert_eq!(store.locate_all(&asked), expected);
+    }
+
+    /// The per-block lookup answers what `sender_of` answers for each hash,
+    /// in order, split or not; unknown hashes answer None in place.
+    #[test]
+    fn senders_of_all_matches_sender_of_in_order() {
+        let store = FrameStore::new(64);
+        let mut asked = Vec::new();
+        for frame_index in 0u32..12 {
+            let hashes: Vec<B256> = (0u32..1_000)
+                .map(|i| alloy_primitives::keccak256((frame_index * 1_000 + i).to_be_bytes()))
+                .collect();
+            let senders = hashes
+                .iter()
+                .map(|h| Address::from_slice(&h[12..]))
+                .collect();
+            let transactions = hashes
+                .iter()
+                .map(|h| Bytes::copy_from_slice(h.as_slice()))
+                .collect();
+            assert!(store.insert_with_senders(
+                crate::frame_root(&hashes),
+                transactions,
+                hashes.clone(),
+                senders
+            ));
+            asked.extend(hashes);
+        }
+        asked.insert(7_000, B256::repeat_byte(0xee));
+        let expected: Vec<_> = asked.iter().map(|h| store.sender_of(h)).collect();
+        assert_eq!(expected[7_000], None);
+        assert!(expected.iter().filter(|s| s.is_some()).count() == 12_000);
+        for threads in [1, 3, 16] {
+            assert_eq!(store.senders_of_all(&asked, threads), expected);
+        }
+        assert_eq!(store.senders_of_all(&asked[..100], 16), expected[..100]);
     }
 
     #[test]

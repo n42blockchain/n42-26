@@ -442,26 +442,55 @@ fn recover_payload_transactions_x8(
     use rayon::prelude::*;
     // Decoded once; 0x50 transactions are handled whole by the existing path.
     // `None` for 0x50; an Ethereum transaction with its cached sender, if any.
-    type Decoded =
-        Result<Option<(N42TxEnvelope, Option<(alloy_primitives::Address, SenderSource)>)>, AnyError>;
-    let decoded: Vec<Decoded> =
-        raw.par_iter()
-            .map(|bytes| {
-                let tx = N42TxEnvelope::decode_2718_exact(bytes).map_err(AnyError::new)?;
-                Ok(match &tx {
-                    N42TxEnvelope::Eth(_) if let Some(sender) = held_eth_sender(&tx) => {
-                        Some((tx, Some((sender, SenderSource::EthFrame))))
-                    }
-                    N42TxEnvelope::Eth(_) => {
-                        let hit = cache.and_then(|cache| {
-                            cache.get(alloy_consensus::transaction::TxHashRef::tx_hash(&tx))
-                        });
-                        Some((tx, hit.map(|sender| (sender, SenderSource::EthHit))))
-                    }
-                    N42TxEnvelope::AltSig(_) => None,
-                })
+    type Decoded = Result<
+        Option<(
+            N42TxEnvelope,
+            Option<(alloy_primitives::Address, SenderSource)>,
+        )>,
+        AnyError,
+    >;
+    let mut decoded: Vec<Decoded> = raw
+        .par_iter()
+        .map(|bytes| {
+            let tx = N42TxEnvelope::decode_2718_exact(bytes).map_err(AnyError::new)?;
+            Ok(match &tx {
+                N42TxEnvelope::Eth(_) => Some((tx, None)),
+                N42TxEnvelope::AltSig(_) => None,
             })
-            .collect();
+        })
+        .collect();
+    // Senders of transactions in frames this node holds: one store lookup
+    // for the block (one lock), not one per transaction.
+    if n42_tx_types::frame_ref_blocks_enabled() {
+        use alloy_consensus::transaction::TxHashRef;
+        // Parallel: the hash is computed on first use (keccak of each
+        // transaction), ~0.5 us each, ~95 ms for a full block on one thread.
+        let (indices, hashes): (Vec<usize>, Vec<alloy_primitives::B256>) = decoded
+            .par_iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match entry {
+                Ok(Some((tx, None))) => Some((index, *tx.tx_hash())),
+                _ => None,
+            })
+            .unzip();
+        let held = n42_tx_types::FrameStore::global()
+            .senders_of_all(&hashes, rayon::current_num_threads().clamp(1, 16));
+        for (index, sender) in indices.into_iter().zip(held) {
+            if let (Some(sender), Ok(Some((_, found)))) = (sender, &mut decoded[index]) {
+                *found = Some((sender, SenderSource::EthFrame));
+            }
+        }
+    }
+    if let Some(cache) = cache {
+        decoded.par_iter_mut().for_each(|entry| {
+            if let Ok(Some((tx, found @ None))) = entry
+                && let Some(sender) =
+                    cache.get(alloy_consensus::transaction::TxHashRef::tx_hash(tx))
+            {
+                *found = Some((sender, SenderSource::EthHit));
+            }
+        });
+    }
     let misses: Vec<usize> = decoded
         .iter()
         .enumerate()
@@ -511,16 +540,33 @@ fn recover_payload_transactions_x8(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut recovered = recovered.into_iter().peekable();
+    if recovered.is_empty() {
+        // Every Ethereum sender was held or cached (the data-ahead case).
+        return decoded
+            .into_par_iter()
+            .enumerate()
+            .map(|(index, entry)| match entry? {
+                Some((tx, Some((sender, source)))) => Ok((tx.with_signer(sender), Some(source))),
+                Some((_, None)) => unreachable!("no misses"),
+                None => recover_payload_transaction(cache, &raw[index]),
+            })
+            .collect();
+    }
+    // Each miss's result at its own place, so the assembly runs in parallel.
+    let mut by_index: Vec<Option<Result<alloy_primitives::Address, AnyError>>> =
+        (0..decoded.len()).map(|_| None).collect();
+    for (index, sender) in recovered {
+        by_index[index] = Some(sender);
+    }
     decoded
-        .into_iter()
+        .into_par_iter()
+        .zip(by_index)
         .enumerate()
-        .map(|(index, entry)| match entry? {
+        .map(|(index, (entry, miss))| match entry? {
             Some((tx, Some((sender, source)))) => Ok((tx.with_signer(sender), Some(source))),
             Some((tx, None)) => {
-                let (at, sender) = recovered.next().expect("one result per miss");
-                debug_assert_eq!(at, index);
-                Ok((tx.with_signer(sender?), Some(SenderSource::EthMiss)))
+                let sender = miss.expect("one result per miss")?;
+                Ok((tx.with_signer(sender), Some(SenderSource::EthMiss)))
             }
             None => recover_payload_transaction(cache, &raw[index]),
         })
@@ -781,6 +827,204 @@ mod tests {
             }
             assert_eq!(cache.get(tx.tx_hash()), Some(expected));
         }
+    }
+
+    /// Data-ahead (b) follower cost, timed (perf branch): a block of
+    /// `N42_BENCH_TXS` (190,476) Ethereum transactions whose senders a full
+    /// frame store (4,096 frames of 1,250) holds; on 24 threads: decode only,
+    /// the per-transaction lookup (one shared lock each), the per-block lookup
+    /// (`FrameStore::senders_of_all`), and the whole x8 payload path; each
+    /// without and with a writer filing a frame every 7 ms.
+    ///
+    /// `cargo test --profile profiling -p n42-execution --lib frame_sender_lookup_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing run, not a check"]
+    fn frame_sender_lookup_cost() {
+        use alloy_consensus::transaction::TxHashRef;
+        use alloy_eips::eip2718::Encodable2718;
+        use rayon::prelude::*;
+        // SAFETY: set before any thread of this test reads them; the test runs alone (ignored, by name).
+        unsafe {
+            std::env::set_var("N42_FRAME_REF_BLOCKS", "1");
+        }
+        const FRAME: usize = 1_250;
+        let n: usize = std::env::var("N42_BENCH_TXS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(190_476);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut word = || {
+            let mut out = [0u8; 32];
+            for chunk in out.chunks_mut(8) {
+                chunk.copy_from_slice(&next().to_be_bytes());
+            }
+            out
+        };
+        let raw: Vec<Bytes> = (0..n as u64)
+            .map(|i| {
+                let tx = TransactionSigned::new_unhashed(
+                    Transaction::Legacy(TxLegacy {
+                        nonce: i,
+                        gas_limit: 21_000,
+                        gas_price: 1_000_000_000,
+                        ..Default::default()
+                    }),
+                    Signature::new(U256::from(i + 1), U256::from(i + 7), i % 2 == 0),
+                );
+                Bytes::from(N42TxEnvelope::Eth(tx).encoded_2718())
+            })
+            .collect();
+        let hashes: Vec<B256> = raw
+            .par_iter()
+            .map(|bytes| *N42TxEnvelope::decode_2718_exact(bytes).unwrap().tx_hash())
+            .collect();
+        let store = n42_tx_types::FrameStore::global();
+        let block_frames = n.div_ceil(FRAME);
+        let filler = 4_096usize.saturating_sub(block_frames);
+        let dummy = Bytes::from_static(&[0]);
+        for _ in 0..filler {
+            let hs: Vec<B256> = (0..FRAME).map(|_| B256::from(word())).collect();
+            let ss: Vec<alloy_primitives::Address> = hs
+                .iter()
+                .map(|h| alloy_primitives::Address::from_slice(&h[..20]))
+                .collect();
+            assert!(store.insert_with_senders(
+                B256::from(word()),
+                vec![dummy.clone(); FRAME],
+                hs,
+                ss
+            ));
+        }
+        for (part_raw, part_hash) in raw.chunks(FRAME).zip(hashes.chunks(FRAME)) {
+            let ss = part_hash
+                .iter()
+                .map(|h| alloy_primitives::Address::from_slice(&h[12..]))
+                .collect();
+            assert!(store.insert_with_senders(
+                B256::from(word()),
+                part_raw.to_vec(),
+                part_hash.to_vec(),
+                ss
+            ));
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(24)
+            .build()
+            .unwrap();
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let time = |f: &(dyn Fn() + Sync)| {
+            median(
+                (0..7)
+                    .map(|_| {
+                        let started = std::time::Instant::now();
+                        pool.install(f);
+                        started.elapsed().as_secs_f64() * 1_000.0
+                    })
+                    .collect(),
+            )
+        };
+        let run = |label: &str| {
+            let decode = time(&|| {
+                let _: Vec<_> = raw
+                    .par_iter()
+                    .map(|b| N42TxEnvelope::decode_2718_exact(b).unwrap())
+                    .collect();
+            });
+            let decode_hash = time(&|| {
+                let v: Vec<_> = raw
+                    .par_iter()
+                    .map(|b| {
+                        let tx = N42TxEnvelope::decode_2718_exact(b).unwrap();
+                        let _ = tx.tx_hash();
+                        tx
+                    })
+                    .collect();
+                drop(v);
+            });
+            let whole_kept = {
+                let mut samples = Vec::new();
+                for _ in 0..7 {
+                    let started = std::time::Instant::now();
+                    let out = pool.install(|| recover_payload_transactions_x8(None, &raw));
+                    samples.push(started.elapsed().as_secs_f64() * 1_000.0);
+                    drop(out);
+                }
+                median(samples)
+            };
+            eprintln!(
+                "FRAME_SENDER_LOOKUP {label}: decode_and_hash_ms={decode_hash:.1} x8_path_without_drop_ms={whole_kept:.1}"
+            );
+            let per_tx = time(&|| {
+                let found = hashes
+                    .par_iter()
+                    .filter(|h| store.sender_of(h).is_some())
+                    .count();
+                assert_eq!(found, n);
+            });
+            let per_block = time(&|| {
+                let found = store
+                    .senders_of_all(&hashes, 16)
+                    .iter()
+                    .filter(|s| s.is_some())
+                    .count();
+                assert_eq!(found, n);
+            });
+            let whole = time(&|| {
+                let out = recover_payload_transactions_x8(None, &raw);
+                assert!(
+                    out.iter()
+                        .all(|r| matches!(r, Ok((_, Some(SenderSource::EthFrame)))))
+                );
+            });
+            eprintln!(
+                "FRAME_SENDER_LOOKUP {label}: txs={n} store_frames={} decode_ms={decode:.1} \
+                 per_tx_lookup_ms={per_tx:.1} per_block_lookup_ms={per_block:.1} x8_path_ms={whole:.1}",
+                filler + block_frames
+            );
+        };
+        run("no writer");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            std::thread::spawn(move || {
+                let mut n = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let hs: Vec<B256> = (0..FRAME)
+                        .map(|i| {
+                            seed = seed
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(i as u64);
+                            B256::from(U256::from(seed) << 64 | U256::from(n))
+                        })
+                        .collect();
+                    let ss = hs
+                        .iter()
+                        .map(|h| alloy_primitives::Address::from_slice(&h[..20]))
+                        .collect();
+                    let root = B256::from(U256::from(seed ^ 0x5555) << 128 | U256::from(n));
+                    store.insert_with_senders(root, vec![Bytes::from_static(&[0]); FRAME], hs, ss);
+                    n += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(7));
+                }
+                n
+            })
+        };
+        run("writer every 7 ms");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "FRAME_SENDER_LOOKUP writer filed {} frames",
+            writer.join().unwrap()
+        );
     }
 
     /// X1: the batched path gives every transaction the same sender, or the
