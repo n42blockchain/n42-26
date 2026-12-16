@@ -184,3 +184,76 @@ Ruling (coordinator, 2026-12-14), for main only; R5 covers the pin.
 - **Not yet wired:**
   - seeding at start from the highest embedded CommitQC (point 1; step 2c);
   - the engine hook and gated sites (step 3).
+
+### Before 2c: what verified C a member holds when it has no marker (coordinator question, 2026-12-16)
+
+**Rule for 2c.** C = the highest of the candidates below that verifies as a
+CommitQC: commit domain, zero changes hash, a quorum of the genesis set (P1,
+AM5), checked with `verify_h2_v4_sync_anchor` (h2_finality.rs:148). Never from
+a height, the applied head, reth's finalized tag, or a vote-domain QC. The
+seed is written as the marker, and the first commit after start moves it on.
+Candidates:
+1. The marker (`committed_head.bin`).
+2. The consensus snapshot's `last_committed_qc` (persistence.rs:147, written
+   by `save_consensus_state`/`save_shutdown_state`, state_mgmt.rs:162/178/199).
+3. `locked_qc.bin` (persistence.rs:902-911), only when it verifies in the
+   commit domain. After a commit the durable lock advances to that CommitQC
+   (`advance_durable_lock_on_commit`, state_machine.rs:1394); a PrepareQC lock
+   is vote domain and is skipped.
+4. CP1 start: `cp1-anchor.json` `anchor_qc` (cp1_anchor.rs:56). It was
+   verified by the init (`check_anchor`, cp1.rs:328: commit domain, zero
+   changes hash, genesis set, names P+1 or later, headers linked). At start
+   it is read only when bound to the node's snapshot
+   (`read_bound_anchor_qc`, cp1_anchor.rs:168; main.rs:4915-4931), and is
+   re-verified before use.
+5. The CommitQC embedded in stored Profile-1 headers (B1). It was checked at
+   intake (profile1_header.rs:529-556, commit domain against the genesis set)
+   and is re-verified at seed time. Only headers reached by a hash-linked walk
+   from the stored head within `MAX_WALK` count. Sources:
+   - the durable native header store (native_header_store.rs: every canonical
+     block, plus the bundle's P-255..P written by the init,
+     init_snapshot_main.rs:433-441).
+
+**Bundle-imported member (chain 94, pivot P ≥ 14,741,720), first start, no
+journal.** It holds:
+- candidate 4, if its record carries `anchor_qc`; records written before that
+  rule do not;
+- always candidate 5: the CommitQCs embedded in headers P-255..P, i.e.
+  committed ancestors of P.
+
+So C is the anchor block Q (P+1 or later), or at worst the highest committed
+block named inside the bundle's headers.
+- **Caveat.** The init stores headers above P only in memory
+  (init_snapshot_main.rs:733). If C = Q, Q's header is durable only after
+  import. With Q = P+1 that is the CP1 next-block import at start (rule 4,
+  before anything else uses the head), so it resolves at start.
+- **Q > P+1.** If the chain-94 bundle's anchor names a block above P+1, 2c
+  appends the bundle-verified headers P+1..Q to the native store at seed time;
+  otherwise votes wait for them (range pull).
+- **Open for the coordinator:** Q of the chain-94 bundle (I do not open
+  t-final).
+
+**Upgrade in place (ran the pin for N blocks, restarts on the new binary).**
+It holds:
+- candidate 2: the snapshot is written at shutdown and periodically;
+- candidate 3 when its last R2 followed a commit;
+- always candidate 5: every block it made canonical has its header in the
+  durable store, and most embed a CommitQC.
+
+So C is at most a few views behind its last commit. A fleet-wide restart
+therefore has a verified C on every member: no deadlock. Members may hold
+different Cs; all are committed blocks of one chain, so a proposal extending
+the highest QC passes on each (lagging headers wait for a range pull).
+
+**What still waits forever** (excluded only by the operator runbook): a
+Profile-1 member with no marker, snapshot, lock, anchor record or stored
+headers but with blocks in reth (consensus files deleted). On native profiles
+only candidate 2 exists, hence rolling upgrade only (point 1).
+
+**2c tests:**
+- seed from each candidate;
+- a vote-domain lock is skipped;
+- an unverifiable candidate is skipped and the next highest wins;
+- a bundle-start datadir with only embedded QCs seeds;
+- a pin datadir (no marker) seeds from its snapshot or headers and commits
+  in a 7-member cell after a full restart.
