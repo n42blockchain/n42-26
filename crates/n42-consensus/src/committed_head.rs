@@ -1,0 +1,365 @@
+//! devlog-283: the committed-head vote rule. Every vote and proposal must
+//! extend the committed head C, the block named by the node's own
+//! QC-backed marker (`committed_head.bin`).
+//!
+//! This module holds the verdict, a pure function over a read-only view of
+//! the chain, and the resolver trait the engine consults. The orchestrator
+//! implements the resolver over the marker and reth headers; the engine
+//! stays free of I/O of its own.
+
+use alloy_primitives::B256;
+
+/// The marker as the resolver sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marker {
+    /// The chain holds no block above genesis: nothing to extend yet.
+    Genesis,
+    /// C: the committed block and its view. Its height comes from its
+    /// header (the marker file does not store it).
+    Committed { hash: B256, view: u64 },
+    /// Missing on a chain with blocks, unreadable, or its CommitQC does not
+    /// verify against its epoch's set: every gated vote waits.
+    Unavailable,
+}
+
+/// A block's header as far as the verdict needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub parent: B256,
+    pub height: u64,
+}
+
+/// Read-only chain lookups for the verdict.
+pub trait ChainView {
+    /// The parent and height of a block the node knows (stored, imported
+    /// or checked); `None` when the node does not know the block.
+    fn link(&self, block: B256) -> Option<Link>;
+    /// The canonical block at `height`, asked only at or below the height
+    /// of C (devlog-283 point 5); `None` when the node has none there.
+    fn canonical(&self, height: u64) -> Option<B256>;
+}
+
+/// Why a vote is refused for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refuse {
+    /// The block is at or below C's height and is not the canonical block
+    /// there.
+    NotCanonicalBelowHead,
+    /// The walk from the block down to C's height reached another block.
+    ConflictsWithHead,
+}
+
+/// Why a vote waits (re-checked on import, header, check and marker
+/// events; never released by a timer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    MarkerUnavailable,
+    /// C's own header is not known yet (the marker may be ahead of the
+    /// executed chain after a crash).
+    HeadUnknown,
+    /// A link on the walk from the block down to C's height is missing.
+    MissingLink,
+    /// No canonical block at a height at or below C's.
+    CanonicalUnknown,
+    /// The walk is longer than the bound.
+    WalkTooLong,
+}
+
+/// The verdict for one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Refuse(Refuse),
+    Wait(Wait),
+}
+
+impl Verdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            Verdict::Allow => "allow",
+            Verdict::Refuse(Refuse::NotCanonicalBelowHead) => "not_canonical_below_head",
+            Verdict::Refuse(Refuse::ConflictsWithHead) => "conflicts_with_head",
+            Verdict::Wait(Wait::MarkerUnavailable) => "marker_unavailable",
+            Verdict::Wait(Wait::HeadUnknown) => "head_unknown",
+            Verdict::Wait(Wait::MissingLink) => "missing_link",
+            Verdict::Wait(Wait::CanonicalUnknown) => "canonical_unknown",
+            Verdict::Wait(Wait::WalkTooLong) => "walk_too_long",
+        }
+    }
+}
+
+/// The verdict for `block`, whose parent the caller may already know
+/// (`parent`: a proposal names it before the block is stored).
+///
+/// - allow: `block` is C; or it is at or below C's height and canonical
+///   there; or it is above and its ancestor at C's height is C.
+/// - refuse: at or below C's height and not canonical there; or the walk
+///   reaches another block at C's height.
+/// - wait: everything else that cannot be decided (see [`Wait`]).
+pub fn verdict(
+    marker: Marker,
+    chain: &dyn ChainView,
+    block: B256,
+    parent: Option<B256>,
+    max_walk: u64,
+) -> Verdict {
+    let head = match marker {
+        Marker::Genesis => return Verdict::Allow,
+        Marker::Unavailable => return Verdict::Wait(Wait::MarkerUnavailable),
+        Marker::Committed { hash, .. } => hash,
+    };
+    if block == head {
+        return Verdict::Allow;
+    }
+    let Some(head_height) = chain.link(head).map(|link| link.height) else {
+        return Verdict::Wait(Wait::HeadUnknown);
+    };
+    // The block's own link: from the chain, or from the parent the caller
+    // knows (its height is then the parent's plus one).
+    let link = match chain.link(block) {
+        Some(link) => link,
+        None => {
+            let Some(parent) = parent else {
+                return Verdict::Wait(Wait::MissingLink);
+            };
+            if parent == head {
+                return Verdict::Allow;
+            }
+            let Some(parent_link) = chain.link(parent) else {
+                return Verdict::Wait(Wait::MissingLink);
+            };
+            Link {
+                parent,
+                height: parent_link.height + 1,
+            }
+        }
+    };
+    if link.height <= head_height {
+        return match chain.canonical(link.height) {
+            Some(canonical) if canonical == block => Verdict::Allow,
+            Some(_) => Verdict::Refuse(Refuse::NotCanonicalBelowHead),
+            None => Verdict::Wait(Wait::CanonicalUnknown),
+        };
+    }
+    // Above C: walk parents down to C's height.
+    let (mut current, mut height) = (link.parent, link.height - 1);
+    let mut steps = 0u64;
+    loop {
+        if height == head_height {
+            return if current == head {
+                Verdict::Allow
+            } else {
+                Verdict::Refuse(Refuse::ConflictsWithHead)
+            };
+        }
+        steps += 1;
+        if steps > max_walk {
+            return Verdict::Wait(Wait::WalkTooLong);
+        }
+        let Some(next) = chain.link(current) else {
+            return Verdict::Wait(Wait::MissingLink);
+        };
+        if next.height != height {
+            // A header whose height disagrees with its child's is not a
+            // link the walk can trust: wait rather than guess.
+            return Verdict::Wait(Wait::MissingLink);
+        }
+        current = next.parent;
+        height -= 1;
+    }
+}
+
+/// What the engine consults at every gated vote and proposal site.
+pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
+    fn verdict(&self, block: B256, parent: Option<B256>) -> Verdict;
+}
+
+/// The resolver of an engine with no committed-head rule (tests, and
+/// profiles that have not enabled it): always allow.
+#[derive(Debug, Default)]
+pub struct AllowAll;
+
+impl CommittedHeadResolver for AllowAll {
+    fn verdict(&self, _block: B256, _parent: Option<B256>) -> Verdict {
+        Verdict::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Blocks `b(n)`: a canonical chain 0..=20 and a fork `f(n)` off height 9.
+    fn b(n: u64) -> B256 {
+        B256::with_last_byte(n as u8)
+    }
+    fn f(n: u64) -> B256 {
+        B256::left_padding_from(&[0xF0, n as u8])
+    }
+
+    #[derive(Default)]
+    struct Chain {
+        links: HashMap<B256, Link>,
+        canonical: HashMap<u64, B256>,
+    }
+
+    impl ChainView for Chain {
+        fn link(&self, block: B256) -> Option<Link> {
+            self.links.get(&block).copied()
+        }
+        fn canonical(&self, height: u64) -> Option<B256> {
+            self.canonical.get(&height).copied()
+        }
+    }
+
+    fn sample() -> Chain {
+        let mut chain = Chain::default();
+        for n in 1..=20 {
+            chain.links.insert(
+                b(n),
+                Link {
+                    parent: b(n - 1),
+                    height: n,
+                },
+            );
+            chain.canonical.insert(n, b(n));
+        }
+        chain.links.insert(
+            f(10),
+            Link {
+                parent: b(9),
+                height: 10,
+            },
+        );
+        for n in 11..=14 {
+            chain.links.insert(
+                f(n),
+                Link {
+                    parent: f(n - 1),
+                    height: n,
+                },
+            );
+        }
+        chain
+    }
+
+    fn at(n: u64) -> Marker {
+        Marker::Committed {
+            hash: b(n),
+            view: n,
+        }
+    }
+
+    #[test]
+    fn genesis_allows_and_an_unavailable_marker_waits() {
+        let chain = sample();
+        assert_eq!(
+            verdict(Marker::Genesis, &chain, f(12), None, 64),
+            Verdict::Allow
+        );
+        assert_eq!(
+            verdict(Marker::Unavailable, &chain, b(12), None, 64),
+            Verdict::Wait(Wait::MarkerUnavailable)
+        );
+    }
+
+    #[test]
+    fn descendants_of_the_head_are_allowed_and_a_fork_is_refused() {
+        let chain = sample();
+        assert_eq!(verdict(at(10), &chain, b(10), None, 64), Verdict::Allow);
+        assert_eq!(verdict(at(10), &chain, b(15), None, 64), Verdict::Allow);
+        assert_eq!(
+            verdict(at(10), &chain, f(13), None, 64),
+            Verdict::Refuse(Refuse::ConflictsWithHead)
+        );
+        // The R2 shape: a sibling of C proposed (its parent is C's parent).
+        assert_eq!(
+            verdict(at(10), &chain, f(10), None, 64),
+            Verdict::Refuse(Refuse::NotCanonicalBelowHead)
+        );
+    }
+
+    #[test]
+    fn at_or_below_the_head_only_the_canonical_block_is_allowed() {
+        let chain = sample();
+        assert_eq!(verdict(at(12), &chain, b(7), None, 64), Verdict::Allow);
+        assert_eq!(
+            verdict(at(12), &chain, f(11), None, 64),
+            Verdict::Refuse(Refuse::NotCanonicalBelowHead)
+        );
+        let mut lagging = sample();
+        lagging.canonical.remove(&7);
+        assert_eq!(
+            verdict(at(12), &lagging, b(7), None, 64),
+            Verdict::Wait(Wait::CanonicalUnknown)
+        );
+    }
+
+    #[test]
+    fn a_new_proposal_is_placed_by_its_parent() {
+        let chain = sample();
+        let new = B256::repeat_byte(0xAB);
+        assert_eq!(
+            verdict(at(20), &chain, new, Some(b(20)), 64),
+            Verdict::Allow
+        );
+        assert_eq!(
+            verdict(at(18), &chain, new, Some(b(20)), 64),
+            Verdict::Allow
+        );
+        assert_eq!(
+            verdict(at(12), &chain, new, Some(f(14)), 64),
+            Verdict::Refuse(Refuse::ConflictsWithHead)
+        );
+        assert_eq!(
+            verdict(at(12), &chain, new, Some(B256::repeat_byte(0xCD)), 64),
+            Verdict::Wait(Wait::MissingLink)
+        );
+        assert_eq!(
+            verdict(at(12), &chain, new, None, 64),
+            Verdict::Wait(Wait::MissingLink)
+        );
+    }
+
+    #[test]
+    fn missing_links_unknown_heads_and_long_walks_wait() {
+        let mut chain = sample();
+        chain.links.remove(&b(16));
+        assert_eq!(
+            verdict(at(12), &chain, b(19), None, 64),
+            Verdict::Wait(Wait::MissingLink)
+        );
+        let chain = sample();
+        // The marker is ahead of the executed chain: C's header is unknown.
+        let ahead = Marker::Committed {
+            hash: B256::repeat_byte(0x77),
+            view: 30,
+        };
+        assert_eq!(
+            verdict(ahead, &chain, b(20), None, 64),
+            Verdict::Wait(Wait::HeadUnknown)
+        );
+        assert_eq!(
+            verdict(at(2), &chain, b(20), None, 5),
+            Verdict::Wait(Wait::WalkTooLong)
+        );
+        assert_eq!(verdict(at(2), &chain, b(20), None, 17), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_link_whose_height_disagrees_waits() {
+        let mut chain = sample();
+        chain.links.insert(
+            b(15),
+            Link {
+                parent: b(14),
+                height: 99,
+            },
+        );
+        assert_eq!(
+            verdict(at(12), &chain, b(17), None, 64),
+            Verdict::Wait(Wait::MissingLink)
+        );
+    }
+}
