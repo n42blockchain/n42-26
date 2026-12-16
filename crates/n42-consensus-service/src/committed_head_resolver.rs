@@ -28,8 +28,8 @@ use n42_primitives::consensus::QuorumCertificate;
 pub const MAX_WALK: u64 = 1024;
 
 /// Header links from raw header encodings looked up by hash; a header is a
-/// link only when its encoding hashes to the hash asked for and decodes as
-/// a gov5 native header.
+/// link only when its encoding hashes to the hash asked for and decodes as a
+/// Profile-1 header (24 elements) or a gov5 native header.
 pub struct HashBoundLinks<F> {
     load: F,
 }
@@ -58,11 +58,16 @@ where
         if keccak256(&raw) != block {
             return None;
         }
-        let header = n42_consensus::Gov5NativeHeader::decode(&raw).ok()?;
-        Some(Link {
-            parent: header.header.parent_hash,
-            height: header.header.number,
-        })
+        // Profile 1 first (the cell found that the gov5 decoder refuses its
+        // 24-element headers, which left C's height unknown).
+        let (parent, height) = match n42_chainspec::profile1::Profile1Header::decode(&raw) {
+            Ok(header) => (header.header.parent_hash, header.header.number),
+            Err(_) => {
+                let header = n42_consensus::Gov5NativeHeader::decode(&raw).ok()?;
+                (header.header.parent_hash, header.header.number)
+            }
+        };
+        Some(Link { parent, height })
     }
 }
 
@@ -803,5 +808,30 @@ mod tests {
                 Verdict::Allow
             );
         }
+    }
+
+    /// Real Profile-1 headers (the V1 vector) are links, and an embedded QC
+    /// is read from them.
+    #[test]
+    fn profile1_headers_are_links() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../n42-chainspec/testdata/profile1/V1/header_profile_v1.json");
+        let vector: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let store = Arc::new(Store::default());
+        let mut hashes = Vec::new();
+        for entry in vector["headers"].as_array().unwrap() {
+            let raw = alloy_primitives::hex::decode(entry["rlp"].as_str().unwrap()).unwrap();
+            let hash = keccak256(&raw);
+            store.put(hash, raw);
+            hashes.push(hash);
+        }
+        assert!(hashes.len() >= 2);
+        let links =
+            HashBoundLinks::new(move |hash: &B256| store.0.lock().unwrap().get(hash).cloned());
+        let first = links.link(hashes[0]).expect("a Profile-1 header is a link");
+        let second = links.link(hashes[1]).expect("a Profile-1 header is a link");
+        assert_eq!(second.parent, hashes[0]);
+        assert_eq!(second.height, first.height + 1);
     }
 }

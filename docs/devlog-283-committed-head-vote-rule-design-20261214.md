@@ -353,3 +353,23 @@ only candidate 2 exists, hence rolling upgrade only (point 1).
   data (no marker, so the upgrade-in-place seed) must commit every view; one
   member lagging by more than one block must not stall it. Then CI and the
   second review.
+
+### Step 3 cell (2026-12-16): 7-member Profile-1 cell, pin-era data with no marker
+Script: /data/n42-build/perf/n42-26/p1restart/chv-cell.sh.
+- **First run (cde2ea04): stalled.**
+  - Every Round-1 vote waited with `head_unknown` (m0: 230 holds in 60 s);
+    heads stayed at 2214.
+  - Cause: `HashBoundLinks` decoded only gov5 native headers. Profile-1
+    headers have 24 elements and failed that decode, so C's header (seeded
+    from the snapshot CommitQC, view 2391) never resolved. For the same
+    reason the embedded-QC walk found nothing.
+  - Fix: decode as a Profile-1 header first, then as a gov5 header. Test
+    `profile1_headers_are_links` on the V1 vector.
+- **After the fix**, 0 ERROR, 0 refused and 0 held in every phase:
+  1. Upgrade in place (seed source `snapshot_last_committed_qc`, view 2391):
+     2214 → 2273 in 60 s.
+  2. Full restart, 7 markers written by commits (source `marker`, view
+     2539): → 2321.
+  3. m6 stopped for 40 s, then restarted (lagging about 35 blocks): the cell
+     kept committing (2354 → 2413) and m6 rejoined at 2414 (its seed: marker,
+     view 2591).
