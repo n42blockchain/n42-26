@@ -373,3 +373,64 @@ Script: /data/n42-build/perf/n42-26/p1restart/chv-cell.sh.
   3. m6 stopped for 40 s, then restarted (lagging about 35 blocks): the cell
      kept committing (2354 → 2413) and m6 rejoined at 2414 (its seed: marker,
      view 2591).
+
+### Second review fixes (2026-12-16, 641b6576)
+Review note: `/data/n42-build/audit-notes/n42-26-committed-head-vote-rule-review-opus-2026-12-16.md`.
+
+1. **Finding 1 (coordinator blocker): a rebuilt node.**
+   - `Marker::Genesis` allows only a first block: height 1, or a child of
+     the genesis lock (`B256::ZERO`). Anything higher waits
+     (`no_commit_yet`).
+   - A block above height 1 that becomes known (engine import or check
+     event, `note_block`) closes Genesis to Unavailable.
+   - While the resolver has no C, every newly known block re-seeds it from
+     the commit-domain-verified CommitQCs embedded on the walk down from
+     that block (`embedded_commit`, shared with the start seed).
+   - A verified Decide sets C through `advance`.
+2. **Finding 4: divergence halt.** `advance` checks that the new commit
+   extends C (the same verdict function).
+   - Refuse: `Marker::Diverged`, an ERROR line, gauge
+     `n42_committed_head_diverged`; every gated vote and proposal is refused
+     until a restart.
+   - Missing links: the quorum-verified commit is taken, with a WARN.
+3. **Finding 3: the built block.** `on_block_ready` checks the built block
+   against C on the lock's block before the reservation.
+4. **Finding 5: waits that return.**
+   - A vote re-send whose verdict waits stays queued for the next re-send
+     time; a refusal still drops it.
+   - The Profile-1 held vote (import-gated release, rejoin revisit) is
+     released by the re-check: test added.
+   - Unavailable re-seeds on new blocks (item 1).
+5. **Tests.**
+   - Real engine with the real resolver
+     (`orchestrator/tests/committed_head_engine.rs`): empty datadir, 50
+     synced blocks; a proposal for a sibling of block 40 gets no vote before
+     a verified C. After a verified CommitQC, a block off the committed
+     chain is refused and block 46 gets the vote. Negative control: without
+     the resolver the sibling gets the vote.
+   - Conflicting commit → Diverged.
+   - Re-seed and Genesis close.
+   - Profile-1 held vote via import-gated release and rejoin.
+   - Leader commit-vote gate.
+
+### Cells (2026-12-16, 641b6576)
+Cell scripts: `/data/n42-build/perf/n42-26/p1fresh/`.
+
+- **Fresh genesis** (`chv-cell2.sh`): 7 members from empty datadirs, chain
+  4391, test keys.
+  1. Start: 36 blocks in 60 s, 0 ERROR, 0 held, 0 refused.
+  2. m6 stopped, datadir wiped, restarted. It adopted a verified commit at
+     start (view 52), which gave it C, and cast its first vote at view 57.
+     The cell kept committing (105).
+  3. m4, m5 and m6 down for 45 s (no quorum, repeated view timeouts; 6
+     timeouts on m0), then restarted: the cell recovered (180). 0 ERROR,
+     0 diverged.
+- **CP1 bundle start** (`cp1-cell.sh`; gov5's export `bundle-q1` of this
+  chain: P=112, Q=113, anchor view 135).
+  - m6 was wiped and initialised with `n42-init-snapshot --bundle` (rc 0).
+  - It started beside m0-m5 (head ~188) and seeded C from `cp1_anchor_qc`
+    (block 113, view 135).
+  - In 90 s: 72 votes, 90 commits, 0 held, 0 refused, 0 ERROR, 0 timeouts.
+    The first commit wrote `committed_head.bin`.
+  - Q > P+1: gov5's exporter cannot produce it (P is the applied head,
+    depth 1). The importer side is covered by the fixture test at Q=P+7.
