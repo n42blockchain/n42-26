@@ -1634,6 +1634,9 @@ pub struct NetworkService {
     /// Flood ruling phase 1: the allowlist's ERROR conditions (Profile-1
     /// validators only; set before `run`).
     peer_allowlist_watch: Option<crate::peer_allowlist::AllowlistWatch>,
+    /// Refused connections since the last WARN line: (direction, peer) -> count.
+    peer_allowlist_refused: HashMap<(&'static str, Option<PeerId>), u64>,
+    peer_allowlist_refused_warned_at: Option<std::time::Instant>,
     /// Recently broadcast canonical Gov5 blocks, retained so followers that
     /// receive the proposal before the block can recover through Gov5's native
     /// block-by-hash RPC.
@@ -2194,6 +2197,8 @@ impl NetworkService {
             block_direct_peers: HashSet::new(),
             tuned_quic_udp_ports: HashSet::new(),
             peer_allowlist_watch: None,
+            peer_allowlist_refused: HashMap::new(),
+            peer_allowlist_refused_warned_at: None,
             gov5_served_blocks: HashMap::new(),
             gov5_served_block_order: VecDeque::new(),
             sync_request_windows: HashMap::new(),
@@ -2464,6 +2469,7 @@ impl NetworkService {
     }
 
     fn check_peer_allowlist(&mut self) {
+        self.warn_allowlist_refusals();
         let Some(watch) = self.peer_allowlist_watch.as_mut() else {
             return;
         };
@@ -2484,9 +2490,14 @@ impl NetworkService {
                     extra_env = crate::peer_allowlist::EXTRA_ENV,
                     "Profile-1 validator without a peer allowlist: any peer can connect (flood ruling phase 1)"
                 ),
-                crate::peer_allowlist::Alarm::MemberUnconnected { peer, for_secs } => {
+                crate::peer_allowlist::Alarm::MemberUnconnected {
+                    peer,
+                    index,
+                    for_secs,
+                } => {
                     tracing::error!(
                         target: "n42::net::allowlist",
+                        validator_index = index.map_or_else(|| "-".to_string(), |i| i.to_string()),
                         %peer,
                         for_secs,
                         "configured member unconnected for over a minute (stale peer id in the allowlist?)"
@@ -2496,8 +2507,47 @@ impl NetworkService {
         }
     }
 
+    /// One WARN line per minute at most for the connections the allowlist
+    /// refused (count and up to 8 peers), never one line per connection.
+    fn warn_allowlist_refusals(&mut self) {
+        if self.peer_allowlist_refused.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .peer_allowlist_refused_warned_at
+            .is_some_and(|at| now.duration_since(at) < crate::peer_allowlist::EMPTY_ERROR_EVERY)
+        {
+            return;
+        }
+        self.peer_allowlist_refused_warned_at = Some(now);
+        let refused = std::mem::take(&mut self.peer_allowlist_refused);
+        let total: u64 = refused.values().sum();
+        let mut top: Vec<_> = refused.into_iter().collect();
+        top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let peers = top
+            .iter()
+            .take(8)
+            .map(|((direction, peer), count)| {
+                format!(
+                    "{direction}:{}x{count}",
+                    peer.map_or_else(|| "?".to_string(), |p| p.to_string())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        tracing::warn!(
+            target: "n42::net::allowlist",
+            total,
+            distinct = top.len(),
+            peers,
+            "connections refused by the peer allowlist since the last report"
+        );
+    }
+
     /// Counts a connection the allowlist refused.
     fn count_allowlist_refusal(
+        &mut self,
         direction: &'static str,
         peer: Option<PeerId>,
         cause: &libp2p::swarm::ConnectionDenied,
@@ -2508,6 +2558,10 @@ impl NetworkService {
         {
             metrics::counter!("n42_peer_allowlist_refused_total", "direction" => direction)
                 .increment(1);
+            *self
+                .peer_allowlist_refused
+                .entry((direction, peer))
+                .or_default() += 1;
             tracing::debug!(target: "n42::net::allowlist", ?peer, direction, "connection refused: peer not on the allowlist");
         }
     }
@@ -2736,7 +2790,7 @@ impl NetworkService {
                 ..
             } => {
                 if let libp2p::swarm::DialError::Denied { cause } = &error {
-                    Self::count_allowlist_refusal("outbound", Some(peer_id), cause);
+                    self.count_allowlist_refusal("outbound", Some(peer_id), cause);
                 }
                 tracing::debug!(%peer_id, "outgoing connection error");
                 self.reconnection.on_dial_failure(&peer_id);
@@ -2746,7 +2800,7 @@ impl NetworkService {
                 error: libp2p::swarm::ListenError::Denied { cause },
                 ..
             } => {
-                Self::count_allowlist_refusal("inbound", peer_id, &cause);
+                self.count_allowlist_refusal("inbound", peer_id, &cause);
             }
             SwarmEvent::NewListenAddr { address, .. } => {
                 let local_peer_id = *self.swarm.local_peer_id();

@@ -4339,6 +4339,14 @@ fn main() {
                 let peer_allowlist = n42_network::peer_allowlist::PeerAllowlist::from_env()
                     .map_err(|e| eyre::eyre!("peer allowlist: {e}"))?;
                 if profile1_validator {
+                    // Peers pin this node's peer id; a random identity
+                    // (no N42_P2P_KEY) would be refused by every list after
+                    // each restart.
+                    if !peer_allowlist.is_empty() && std::env::var_os("N42_P2P_KEY").is_none() {
+                        return Err(eyre::eyre!(
+                            "peer allowlist configured without N42_P2P_KEY: the peer id would change at every start"
+                        ));
+                    }
                     if !peer_allowlist.is_empty() {
                         let allowed = peer_allowlist.allowed(&local_peer_id);
                         for dialed in trusted_peer_ids() {

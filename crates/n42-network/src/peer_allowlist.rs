@@ -9,8 +9,9 @@
 //! duplicate-cache entry, no request-response, no direct stream.
 //!
 //! The list comes from static config, by peer id, never by IP:
-//! - `N42_PEER_ALLOWLIST_MEMBERS`: the validator members' peer ids (comma
-//!   separated). A member unconnected for more than
+//! - `N42_PEER_ALLOWLIST_MEMBERS`: the validator members, comma separated,
+//!   each `<validator index>=<peer id>` (or a bare peer id, logged with no
+//!   index). A member unconnected for more than
 //!   [`MEMBER_UNCONNECTED_AFTER`] is an ERROR line (a stale peer id is the
 //!   expected operator mistake).
 //! - `N42_PEER_ALLOWLIST_EXTRA`: the operator's relays, followers and
@@ -45,6 +46,8 @@ pub const EMPTY_ERROR_EVERY: Duration = Duration::from_secs(60);
 pub struct PeerAllowlist {
     /// Validator members (watched for connection).
     pub members: Vec<PeerId>,
+    /// The validator index given for a member (`<index>=<peer id>`).
+    pub member_index: HashMap<PeerId, u32>,
     /// The operator's relays, followers and observers.
     pub extra: Vec<PeerId>,
 }
@@ -53,8 +56,36 @@ impl PeerAllowlist {
     /// Parses the two comma-separated lists. An entry that is not a peer id is
     /// an error: a node must not start with a list it did not read in full.
     pub fn parse(members: &str, extra: &str) -> Result<Self, String> {
+        let mut member_index = HashMap::new();
+        let mut ids = Vec::new();
+        for entry in members.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (index, id) = match entry.split_once('=') {
+                Some((index, id)) => {
+                    let index = index.trim().parse::<u32>().map_err(|error| {
+                        format!("{MEMBERS_ENV}: `{entry}`: bad validator index: {error}")
+                    })?;
+                    (Some(index), id.trim())
+                }
+                None => (None, entry),
+            };
+            let peer = parse_ids(MEMBERS_ENV, id)?;
+            let Some(peer) = peer.first().copied() else {
+                return Err(format!("{MEMBERS_ENV}: `{entry}` names no peer id"));
+            };
+            if let Some(index) = index
+                && member_index
+                    .insert(peer, index)
+                    .is_some_and(|old| old != index)
+            {
+                return Err(format!("{MEMBERS_ENV}: {peer} given two validator indices"));
+            }
+            if !ids.contains(&peer) {
+                ids.push(peer);
+            }
+        }
         Ok(Self {
-            members: parse_ids(MEMBERS_ENV, members)?,
+            members: ids,
+            member_index,
             extra: parse_ids(EXTRA_ENV, extra)?,
         })
     }
@@ -103,7 +134,11 @@ pub enum Alarm {
     /// No list configured on a Profile-1 validator.
     NoList,
     /// A configured member unconnected for at least the given time.
-    MemberUnconnected { peer: PeerId, for_secs: u64 },
+    MemberUnconnected {
+        peer: PeerId,
+        index: Option<u32>,
+        for_secs: u64,
+    },
 }
 
 /// The ERROR conditions of ruling point 3, as a pure tick over "is this peer
@@ -114,6 +149,7 @@ pub struct AllowlistWatch {
     last_no_list: Option<Instant>,
     /// Per member: unconnected since, and the last ERROR line.
     members: HashMap<PeerId, (Option<Instant>, Option<Instant>)>,
+    member_index: HashMap<PeerId, u32>,
 }
 
 impl AllowlistWatch {
@@ -128,6 +164,7 @@ impl AllowlistWatch {
                 .filter(|peer| *peer != local)
                 .map(|peer| (*peer, (Some(now), None)))
                 .collect(),
+            member_index: list.member_index.clone(),
         }
     }
 
@@ -174,6 +211,7 @@ impl AllowlistWatch {
                 entry.1 = Some(now);
                 alarms.push(Alarm::MemberUnconnected {
                     peer,
+                    index: self.member_index.get(&peer).copied(),
                     for_secs: down.as_secs(),
                 });
             }
@@ -200,6 +238,11 @@ mod tests {
         assert!(PeerAllowlist::parse("", " , ").unwrap().is_empty());
         let error = PeerAllowlist::parse(&format!("{a},not-a-peer"), "").unwrap_err();
         assert!(error.contains(MEMBERS_ENV) && error.contains("not-a-peer"));
+        let indexed = PeerAllowlist::parse(&format!("3={a}, {b}"), "").unwrap();
+        assert_eq!(indexed.members, vec![a, b]);
+        assert_eq!(indexed.member_index, HashMap::from([(a, 3)]));
+        assert!(PeerAllowlist::parse(&format!("x={a}"), "").is_err());
+        assert!(PeerAllowlist::parse(&format!("1={a},2={a}"), "").is_err());
     }
 
     #[test]
@@ -221,10 +264,9 @@ mod tests {
     #[test]
     fn a_member_unconnected_past_a_minute_alarms_and_clears_on_connect() {
         let (local, up, stale) = (peer(), peer(), peer());
-        let list = PeerAllowlist {
-            members: vec![local, up, stale],
-            extra: vec![peer()],
-        };
+        let list =
+            PeerAllowlist::parse(&format!("0={local},1={up},2={stale}"), &peer().to_string())
+                .unwrap();
         let t0 = Instant::now();
         let mut watch = AllowlistWatch::new(&list, &local, t0);
         let connected = |p: &PeerId| *p == up;
@@ -238,6 +280,7 @@ mod tests {
             watch.tick(t0 + Duration::from_secs(61), connected),
             vec![Alarm::MemberUnconnected {
                 peer: stale,
+                index: Some(2),
                 for_secs: 61
             }]
         );
