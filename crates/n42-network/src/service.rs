@@ -1722,6 +1722,27 @@ fn validator_index_for_expected_peer(
         .find_map(|(&index, &expected)| (expected == peer_id).then_some(index))
 }
 
+/// Perf branch bench fault (`N42_TEST_FAULT_DROP_LANE=<start_s>:<duration_ms>`
+/// with `N42_BENCH_UNSAFE=1`; the Profile-1 environment allowlist refuses it):
+/// every inbound consensus-lane event is dropped from `start_s` seconds after
+/// the first call for `duration_ms`, as a full lane drops them (issue 15).
+fn fault_drop_lane_now() -> bool {
+    static WINDOW: std::sync::OnceLock<Option<(Instant, Instant)>> = std::sync::OnceLock::new();
+    let window = WINDOW.get_or_init(|| {
+        if !std::env::var("N42_BENCH_UNSAFE").is_ok_and(|v| v == "1") {
+            return None;
+        }
+        let spec = std::env::var("N42_TEST_FAULT_DROP_LANE").ok()?;
+        let (start, duration) = spec.split_once(':')?;
+        let begin = Instant::now() + Duration::from_secs(start.parse().ok()?);
+        Some((begin, begin + Duration::from_millis(duration.parse().ok()?)))
+    });
+    window.is_some_and(|(begin, end)| {
+        let now = Instant::now();
+        now >= begin && now < end
+    })
+}
+
 fn push_bounded_backlog<T>(queue: &mut VecDeque<T>, max_len: usize, item: T, label: &'static str) {
     if queue.len() >= max_len {
         metrics::counter!("n42_network_event_drops_total").increment(1);
@@ -6036,6 +6057,13 @@ impl NetworkService {
         // remains unable to execute any of their bodies. Preserve observer
         // isolation by promoting these events only in participant mode.
         let reliable_consensus = event_uses_consensus_lane(&event, self.h2_v4_participant);
+        if reliable_consensus && fault_drop_lane_now() {
+            // Bench fault (issue 15 restart step): the lane drops what it
+            // would drop when full, for one window.
+            metrics::counter!("n42_network_event_drops_total").increment(1);
+            tracing::warn!("N42_TEST_FAULT_DROP_LANE: dropping a consensus-lane event");
+            return;
+        }
         let reliable_data = event_uses_data_backlog(&event);
         let tx = if reliable_consensus {
             &self.consensus_event_tx
