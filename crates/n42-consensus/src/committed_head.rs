@@ -25,7 +25,9 @@ pub enum Marker {
     /// verify against its epoch's set: every gated vote waits.
     Unavailable,
     /// A verified commit did not extend C: divergence evidence. Every gated
-    /// vote and proposal is refused until the operator restarts the node.
+    /// vote and proposal is refused. The resolver records it in a persistent
+    /// flag beside the marker (the marker keeps C); a start that finds the
+    /// flag comes up in this state until an operator removes the flag.
     Diverged { head: B256, commit: B256 },
 }
 
@@ -259,12 +261,31 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     fn verdict(&self, block: B256, parent: Option<B256>) -> Verdict;
     /// The verdict for proposing a new block on `parent`.
     fn child_verdict(&self, parent: B256) -> Verdict;
+    /// Asked before the marker is written for a verified commit: whether the
+    /// commit extends C (design point 3). On [`CommitAdmission::Conflict`]
+    /// the marker is not written (C stays) and the resolver has recorded the
+    /// divergence.
+    fn admit_commit(&self, _qc: &n42_primitives::consensus::QuorumCertificate) -> CommitAdmission {
+        CommitAdmission::Extends
+    }
     /// C moved to a block this node committed (after the marker write).
     fn advance(&self, _hash: B256, _view: u64) {}
     /// A block became known (imported or checked): a [`Marker::Genesis`] or
     /// [`Marker::Unavailable`] resolver may find a verified C on the walk
     /// down from it.
     fn note_block(&self, _hash: B256) {}
+}
+
+/// The resolver's answer before a verified commit becomes C.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitAdmission {
+    /// The commit extends C (or there is no C yet): write the marker.
+    Extends,
+    /// The links to decide it are missing: the quorum-verified commit is
+    /// taken (logged at ERROR and counted; not routine).
+    Undecidable,
+    /// The commit conflicts with C: divergence. The marker is not written.
+    Conflict,
 }
 
 /// The resolver of an engine with no committed-head rule (tests, and

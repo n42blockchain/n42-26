@@ -5267,9 +5267,38 @@ fn main() {
                             identity,
                             &initial_validator_set,
                         );
+                        // Delta review B: a recorded divergence survives a
+                        // restart; voting stays halted until an operator
+                        // removes the flag.
+                        let divergence_flag = vote_log_path.with_file_name(
+                            n42_consensus_service::committed_head_resolver::DIVERGENCE_FLAG_FILE,
+                        );
+                        let start_marker = match n42_consensus_service::committed_head_resolver::load_divergence_flag(&divergence_flag) {
+                            Some((marker, flag)) => {
+                                tracing::error!(
+                                    target: "n42::cl::committed_head",
+                                    flag = %divergence_flag.display(),
+                                    recorded = ?flag,
+                                    "divergence flag present at start: this node signs no vote and \
+                                     no proposal until an operator removes it (devlog-283)"
+                                );
+                                marker
+                            }
+                            None => seed.marker,
+                        };
+                        // Delta review A: Genesis asks the execution store.
+                        let store = full_node.provider.clone();
+                        let store_head: n42_consensus_service::committed_head_resolver::StoreHead =
+                            Box::new(move || {
+                                let height = store.best_block_number().ok()?;
+                                let hash = store.block_hash(height).ok()??;
+                                Some((height, hash))
+                            });
                         orchestrator = orchestrator.with_committed_head_resolver(Arc::new(
-                            MarkerResolver::new(seed.marker, native_header_links())
-                                .with_reseed(identity, initial_validator_set.clone()),
+                            MarkerResolver::new(start_marker, native_header_links())
+                                .with_reseed(identity, initial_validator_set.clone())
+                                .with_store_head(store_head)
+                                .with_divergence_flag(divergence_flag),
                         ));
                     }
                     if let Some(qc) = cp1_anchor_qc.clone() {

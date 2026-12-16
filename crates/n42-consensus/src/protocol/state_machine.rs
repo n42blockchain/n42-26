@@ -1443,6 +1443,20 @@ impl ConsensusEngine {
         if commit_qc.view <= self.committed_head_view {
             return;
         }
+        // devlog-283 point 3: a verified commit that does not extend C never
+        // overwrites the marker; the resolver has recorded the divergence.
+        if self.committed_head.admit_commit(commit_qc)
+            == crate::committed_head::CommitAdmission::Conflict
+        {
+            tracing::error!(
+                target: "n42::cl::committed_head",
+                view = commit_qc.view,
+                block_hash = %commit_qc.block_hash,
+                "verified commit conflicts with the committed head: marker kept, voting halted \
+                 (devlog-283)"
+            );
+            return;
+        }
         match self.vote_log.record_committed_head(commit_qc) {
             Ok(()) => {
                 self.committed_head_view = commit_qc.view;

@@ -231,6 +231,174 @@ fn a_rebuilt_validator_votes_only_on_the_committed_chain() {
     assert_eq!(round1_votes(&mut rx), vec![(62, main[46])]);
 }
 
+fn engine_at(
+    view: u64,
+    vote_log: std::path::PathBuf,
+    resolver: Arc<dyn CommittedHeadResolver>,
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+    let (output_tx, rx) = mpsc::channel(256);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        u32::from(ME),
+        test_key(ME),
+        EpochManager::new(vset()),
+        60_000,
+        120_000,
+        output_tx,
+        view,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        0,
+        0,
+        Arc::new(FileVoteLog::open(vote_log).unwrap()),
+    );
+    engine.enable_h2_v4_signing(identity());
+    engine.set_committed_head_resolver(resolver);
+    (engine, rx)
+}
+
+fn links_of(
+    store: &Store,
+) -> HashBoundLinks<impl Fn(&B256) -> Option<Arc<[u8]>> + Send + Sync + use<>> {
+    let store = Arc::clone(store);
+    HashBoundLinks::new(move |hash: &B256| store.lock().unwrap().get(hash).cloned())
+}
+
+/// Delta review A: an empty-datadir start (Genesis marker) whose store was
+/// then filled by a path that sends the engine no import event (range
+/// sync) is asked for a sibling of committed block 1. The verdict asks the
+/// store: its head is above 0, so Genesis closes and the vote waits.
+/// Negative control: the same run without the store check is the old
+/// Genesis rule (height 1 allowed) and votes for the sibling.
+#[test]
+fn a_height_one_sibling_gets_no_vote_while_the_store_has_blocks() {
+    fn run(store_check: bool) -> Vec<(u64, B256)> {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Store = Arc::default();
+        let mut main = vec![B256::repeat_byte(0x01)];
+        for height in 1..=50 {
+            main.push(put(&store, main[height - 1], height as u64, 0));
+        }
+        let sibling1 = put(&store, main[0], 1, 7);
+        let mut resolver =
+            MarkerResolver::new(Marker::Genesis, links_of(&store)).with_reseed(identity(), vset());
+        if store_check {
+            let head = main[50];
+            resolver = resolver.with_store_head(Box::new(move || Some((50, head))));
+        }
+        let resolver = Arc::new(resolver);
+        let (mut engine, mut rx) = engine_at(60, dir.path().join("vote_log.bin"), resolver.clone());
+        let justify = qc(&engine, 59, main[0], false);
+        let message = proposal(&engine, 60, sibling1, justify);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(message)))
+            .unwrap();
+        // The import of the height-1 sibling itself does not close Genesis.
+        import(&mut engine, sibling1, main[0]);
+        engine.recheck_committed_head().unwrap();
+        if store_check {
+            assert_eq!(resolver.marker(), Marker::Unavailable);
+            assert!(engine.committed_head_holding(), "the vote waits");
+        }
+        round1_votes(&mut rx)
+    }
+    assert!(run(true).is_empty(), "no vote while the store has blocks");
+    assert_eq!(
+        run(false).len(),
+        1,
+        "negative control: the old Genesis rule votes for the sibling"
+    );
+}
+
+/// Delta review B: a verified commit that conflicts with C halts voting,
+/// does not overwrite the marker, and writes the divergence flag; a restart
+/// that finds the flag stays halted until the flag is removed.
+#[test]
+fn a_divergence_survives_a_restart() {
+    use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, load_divergence_flag};
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let flag_path = dir.path().join(DIVERGENCE_FLAG_FILE);
+    let store: Store = Arc::default();
+    let mut main = vec![B256::repeat_byte(0x01)];
+    for height in 1..=50 {
+        main.push(put(&store, main[height - 1], height as u64, 0));
+    }
+    let fork44 = put(&store, main[43], 44, 9);
+    let resolver = Arc::new(
+        MarkerResolver::new(Marker::Unavailable, links_of(&store))
+            .with_divergence_flag(flag_path.clone()),
+    );
+    let (mut engine, _rx) = engine_at(60, vote_log.clone(), resolver.clone());
+    let decide = |engine: &ConsensusEngine, view: u64, block: B256| Decide {
+        view,
+        block_hash: block,
+        commit_qc: qc(engine, view, block, true),
+        validator_changes_hash: B256::ZERO,
+    };
+    let message = decide(&engine, 60, main[45]);
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(message)))
+        .unwrap();
+    assert_eq!(
+        resolver.marker(),
+        Marker::Committed {
+            hash: main[45],
+            view: 60
+        }
+    );
+    assert!(!flag_path.exists());
+
+    // A verified commit of a sibling of block 44: divergence.
+    let message = decide(&engine, 61, fork44);
+    let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(message)));
+    assert_eq!(
+        resolver.marker(),
+        Marker::Diverged {
+            head: main[45],
+            commit: fork44
+        }
+    );
+    let marker = crate::persistence::load_committed_head(&vote_log)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (marker.view, marker.block_hash),
+        (60, main[45]),
+        "the marker keeps C"
+    );
+    assert_eq!(resolver.verdict(main[46], None).label(), "diverged");
+    assert_eq!(resolver.child_verdict(main[45]).label(), "diverged");
+
+    // A later commit does not lift the halt.
+    let message = decide(&engine, 62, main[47]);
+    let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(message)));
+    assert!(matches!(resolver.marker(), Marker::Diverged { .. }));
+
+    // Restart: the flag records both sides and the start marker is Diverged.
+    let (start, flag) = load_divergence_flag(&flag_path).expect("flag present");
+    let flag = flag.expect("flag parses");
+    assert_eq!(
+        (flag.head, flag.head_height, flag.head_view),
+        (main[45], Some(45), 60)
+    );
+    assert_eq!(
+        (flag.commit, flag.commit_height, flag.commit_view),
+        (fork44, Some(44), 61)
+    );
+    assert!(!flag.commit_qc_bincode_hex.is_empty());
+    let restarted = MarkerResolver::new(start, links_of(&store));
+    assert_eq!(restarted.verdict(main[46], None).label(), "diverged");
+    // A damaged flag still halts; only removing it lifts the halt.
+    std::fs::write(&flag_path, b"not json").unwrap();
+    assert!(matches!(
+        load_divergence_flag(&flag_path),
+        Some((Marker::Diverged { .. }, None))
+    ));
+    std::fs::remove_file(&flag_path).unwrap();
+    assert!(load_divergence_flag(&flag_path).is_none());
+}
+
 /// Design point 3: a verified commit that does not extend C halts voting.
 #[test]
 fn a_commit_that_conflicts_with_the_head_halts_voting() {
@@ -240,6 +408,11 @@ fn a_commit_that_conflicts_with_the_head_halts_voting() {
         main.push(put(&store, main[height - 1], height as u64, 0));
     }
     let fork12 = put(&store, main[11], 12, 5);
+    let qc_for = |view: u64, block: B256| QuorumCertificate {
+        view,
+        block_hash: block,
+        ..QuorumCertificate::genesis()
+    };
     let links = {
         let store = Arc::clone(&store);
         HashBoundLinks::new(move |hash: &B256| store.lock().unwrap().get(hash).cloned())
@@ -259,7 +432,10 @@ fn a_commit_that_conflicts_with_the_head_halts_voting() {
             view: 15
         }
     );
-    resolver.advance(fork12, 16);
+    assert_eq!(
+        resolver.admit_commit(&qc_for(16, fork12)),
+        n42_consensus::committed_head::CommitAdmission::Conflict
+    );
     assert_eq!(
         resolver.marker(),
         Marker::Diverged {
@@ -269,6 +445,10 @@ fn a_commit_that_conflicts_with_the_head_halts_voting() {
     );
     assert_eq!(resolver.verdict(main[16], None).label(), "diverged");
     assert_eq!(resolver.child_verdict(main[15]).label(), "diverged");
+    assert_eq!(
+        resolver.admit_commit(&qc_for(17, main[17])),
+        n42_consensus::committed_head::CommitAdmission::Conflict
+    );
     resolver.advance(main[17], 17);
     assert!(
         matches!(resolver.marker(), Marker::Diverged { .. }),

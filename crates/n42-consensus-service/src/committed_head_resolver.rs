@@ -19,7 +19,9 @@ use std::sync::Arc;
 use alloy_primitives::{B256, keccak256};
 use arc_swap::ArcSwap;
 use n42_consensus::ValidatorSet;
-use n42_consensus::committed_head::{ChainView, CommittedHeadResolver, Link, Marker, Verdict};
+use n42_consensus::committed_head::{
+    ChainView, CommitAdmission, CommittedHeadResolver, Link, Marker, Verdict,
+};
 use n42_consensus::protocol::quorum::{ConsensusSigningProfile, verify_commit_qc_with_profile};
 use n42_primitives::consensus::QuorumCertificate;
 
@@ -133,33 +135,53 @@ pub struct MarkerResolver<L> {
     /// The identity and set embedded CommitQCs are verified against when
     /// the resolver re-seeds after start (second review, findings 1 and 5).
     reseed: Option<(n42_network::h2_v4::H2V4ChainIdentity, ValidatorSet)>,
+    /// The execution store's head (height, hash). Under [`Marker::Genesis`]
+    /// a store above height 0 closes Genesis at the next verdict, whatever
+    /// path filled the store (delta review A: the rule does not depend on
+    /// import events reaching the engine).
+    store_head: Option<StoreHead>,
+    /// Where a divergence is recorded so that it survives a restart.
+    divergence_flag: Option<std::path::PathBuf>,
+    /// Unix seconds of the last per-minute divergence ERROR.
+    diverged_logged_at: std::sync::atomic::AtomicU64,
 }
+
+/// The execution store's head: `(height, hash)`, `None` when unreadable.
+pub type StoreHead = Box<dyn Fn() -> Option<(u64, B256)> + Send + Sync>;
 
 impl<L: ChainView + Send + Sync> MarkerResolver<L> {
     pub fn new(marker: Marker, links: L) -> Self {
-        Self {
+        let resolver = Self {
             marker: ArcSwap::from_pointee(marker),
             links,
             max_walk: MAX_WALK,
             reseed: None,
-        }
+            store_head: None,
+            divergence_flag: None,
+            diverged_logged_at: std::sync::atomic::AtomicU64::new(0),
+        };
+        // The gauges reflect the start marker (a start from the divergence
+        // flag is Diverged from the first scrape).
+        resolver.set(marker);
+        resolver
     }
 
-    /// Re-seeds from the CommitQCs embedded in headers when a block becomes
-    /// known while the marker is [`Marker::Genesis`] or
-    /// [`Marker::Unavailable`].
-    pub fn with_reseed(
-        mut self,
-        identity: n42_network::h2_v4::H2V4ChainIdentity,
-        validator_set: ValidatorSet,
-    ) -> Self {
-        self.reseed = Some((identity, validator_set));
+    /// The execution store's head, asked under [`Marker::Genesis`].
+    pub fn with_store_head(mut self, store_head: StoreHead) -> Self {
+        self.store_head = Some(store_head);
+        self
+    }
+
+    /// The persistent divergence flag (beside the marker file).
+    pub fn with_divergence_flag(mut self, path: std::path::PathBuf) -> Self {
+        self.divergence_flag = Some(path);
         self
     }
 
     fn set(&self, marker: Marker) {
-        // One writer: the engine's thread (advance after the marker write,
-        // note_block on import/check events).
+        // Writers run on the orchestrator task that owns the engine: advance
+        // after the marker write, admit_commit, note_block on import/check
+        // events, and the Genesis close at a verdict.
         self.marker.store(Arc::new(marker));
         metrics::gauge!("n42_committed_head_seed_unavailable").set(
             if marker == Marker::Unavailable {
@@ -182,6 +204,100 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
     }
 }
 
+impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
+    /// While Diverged: one ERROR a minute at the gated sites (also after a
+    /// start that found the flag).
+    fn log_divergence_each_minute(&self) {
+        let Marker::Diverged { head, commit } = self.marker() else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let last = self
+            .diverged_logged_at
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now < last.saturating_add(60)
+            || self
+                .diverged_logged_at
+                .compare_exchange(
+                    last,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_err()
+        {
+            return;
+        }
+        tracing::error!(
+            target: "n42::cl::committed_head",
+            %head,
+            %commit,
+            flag = ?self.divergence_flag,
+            "voting halted: a verified commit conflicted with the committed head; an operator \
+             must investigate and remove the divergence flag (devlog-283)"
+        );
+    }
+
+    /// Delta review A: Genesis is decidable only while the store holds no
+    /// block above 0. A store head above 0 re-seeds from it (embedded
+    /// CommitQCs) or closes Genesis to Unavailable.
+    fn close_genesis_if_store_has_blocks(&self) {
+        if self.marker() != Marker::Genesis {
+            return;
+        }
+        let Some(store_head) = &self.store_head else {
+            return;
+        };
+        let Some((height, hash)) = store_head() else {
+            return;
+        };
+        if height == 0 {
+            return;
+        }
+        if let Some((identity, set)) = &self.reseed
+            && self.links.link(hash).is_some()
+        {
+            let mut skipped = Vec::new();
+            if let Some((view, block)) =
+                embedded_commit(&self.links, hash, *identity, set, &mut skipped)
+            {
+                self.set(Marker::Committed { hash: block, view });
+                tracing::info!(
+                    target: "n42::cl::committed_head",
+                    %block,
+                    view,
+                    from = %hash,
+                    "committed head found on the walk from the store head (devlog-283)"
+                );
+                return;
+            }
+        }
+        self.set(Marker::Unavailable);
+        tracing::warn!(
+            target: "n42::cl::committed_head",
+            store_head = %hash,
+            height,
+            "the store holds blocks above genesis and no verified commit: votes wait for one \
+             (devlog-283)"
+        );
+    }
+
+    /// Re-seeds from the CommitQCs embedded in headers when a block becomes
+    /// known while the marker is [`Marker::Genesis`] or
+    /// [`Marker::Unavailable`].
+    pub fn with_reseed(
+        mut self,
+        identity: n42_network::h2_v4::H2V4ChainIdentity,
+        validator_set: ValidatorSet,
+    ) -> Self {
+        self.reseed = Some((identity, validator_set));
+        self
+    }
+}
+
 impl<L> std::fmt::Debug for MarkerResolver<L> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MarkerResolver")
@@ -193,6 +309,8 @@ impl<L> std::fmt::Debug for MarkerResolver<L> {
 
 impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerResolver<L> {
     fn verdict(&self, block: B256, parent: Option<B256>) -> Verdict {
+        self.close_genesis_if_store_has_blocks();
+        self.log_divergence_each_minute();
         n42_consensus::committed_head::verdict(
             self.marker(),
             &self.links,
@@ -203,6 +321,8 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
     }
 
     fn child_verdict(&self, parent: B256) -> Verdict {
+        self.close_genesis_if_store_has_blocks();
+        self.log_divergence_each_minute();
         n42_consensus::committed_head::child_verdict(
             self.marker(),
             &self.links,
@@ -211,60 +331,105 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         )
     }
 
-    /// C advanced to a block this node committed (its CommitQC was verified
-    /// on the commit path and the marker written). Monotone by view; an
-    /// unavailable or genesis marker is replaced by the first commit.
+    /// Before the marker is written for a verified commit: does it extend C
+    /// (design point 3)?
     ///
-    /// The new commit must extend C (design point 3). A verified commit that
-    /// conflicts with C (another block at C's height, or not C's
-    /// descendant) is divergence evidence: the marker becomes
-    /// [`Marker::Diverged`], every gated vote and proposal is refused, and an
-    /// ERROR is logged. When the links to decide it are missing, the commit
-    /// (verified by a quorum) is taken with a WARN.
-    fn advance(&self, hash: B256, view: u64) {
+    /// - Extends (or no C yet): the marker is written, then [`Self::advance`].
+    /// - Conflict (another block at C's height, or not C's descendant):
+    ///   divergence evidence. The persistent flag is written first (both
+    ///   hashes, heights, views and the CommitQC); the marker is NOT
+    ///   overwritten, so C stays; the resolver turns [`Marker::Diverged`].
+    ///   A start that finds the flag comes up Diverged until an operator
+    ///   removes it (delta review B).
+    /// - Undecidable (links missing): the quorum-verified commit is taken,
+    ///   logged at ERROR and counted; it is not routine.
+    fn admit_commit(&self, qc: &QuorumCertificate) -> CommitAdmission {
         let current = self.marker();
         let head = match current {
-            Marker::Diverged { .. } => return,
-            Marker::Committed { view: at, .. } if at >= view => return,
-            Marker::Committed { hash: head, .. } => head,
-            Marker::Genesis | Marker::Unavailable => {
-                self.set(Marker::Committed { hash, view });
-                return;
+            Marker::Diverged { .. } => return CommitAdmission::Conflict,
+            Marker::Committed { view: at, .. } if at >= qc.view => {
+                return CommitAdmission::Extends;
             }
+            Marker::Committed { hash, .. } => hash,
+            Marker::Genesis | Marker::Unavailable => return CommitAdmission::Extends,
         };
+        let height = |hash| self.links.link(hash).map(|link| link.height);
         match n42_consensus::committed_head::verdict(
             current,
             &self.links,
-            hash,
+            qc.block_hash,
             None,
             self.max_walk,
         ) {
-            Verdict::Allow => self.set(Marker::Committed { hash, view }),
+            Verdict::Allow => CommitAdmission::Extends,
             Verdict::Refuse(reason) => {
-                self.set(Marker::Diverged { head, commit: hash });
+                let flag = DivergenceFlag {
+                    head,
+                    head_height: height(head),
+                    head_view: match current {
+                        Marker::Committed { view, .. } => view,
+                        _ => 0,
+                    },
+                    commit: qc.block_hash,
+                    commit_height: height(qc.block_hash),
+                    commit_view: qc.view,
+                    reason: Verdict::Refuse(reason).label().to_string(),
+                    commit_qc_bincode_hex: bincode::serialize(qc)
+                        .map(hex::encode)
+                        .unwrap_or_default(),
+                };
+                let written = self
+                    .divergence_flag
+                    .as_deref()
+                    .map(|path| write_divergence_flag(path, &flag));
+                self.set(Marker::Diverged {
+                    head,
+                    commit: qc.block_hash,
+                });
                 tracing::error!(
                     target: "n42::cl::committed_head",
                     %head,
-                    commit = %hash,
-                    view,
-                    reason = Verdict::Refuse(reason).label(),
+                    head_height = ?flag.head_height,
+                    head_view = flag.head_view,
+                    commit = %qc.block_hash,
+                    commit_height = ?flag.commit_height,
+                    commit_view = qc.view,
+                    reason = flag.reason,
+                    flag = ?self.divergence_flag,
+                    flag_written = ?written.as_ref().map(|r| r.as_ref().map_err(|e| e.to_string())),
                     "a verified commit does not extend the committed head: divergence \
-                     evidence; this node refuses every vote and proposal until restarted \
-                     (devlog-283 point 3)"
+                     evidence; the marker is kept and this node refuses every vote and \
+                     proposal until an operator removes the divergence flag (devlog-283 \
+                     point 3)"
                 );
+                CommitAdmission::Conflict
             }
             Verdict::Wait(reason) => {
-                tracing::warn!(
+                metrics::counter!("n42_committed_head_undecidable_commits_total").increment(1);
+                tracing::error!(
                     target: "n42::cl::committed_head",
                     %head,
-                    commit = %hash,
-                    view,
+                    head_height = ?height(head),
+                    commit = %qc.block_hash,
+                    commit_height = ?height(qc.block_hash),
+                    commit_view = qc.view,
                     reason = Verdict::Wait(reason).label(),
                     "commit taken as the committed head without the links to check that it \
-                     extends the previous one"
+                     extends the previous one (undecidable; not routine)"
                 );
-                self.set(Marker::Committed { hash, view });
+                CommitAdmission::Undecidable
             }
+        }
+    }
+
+    /// C advanced to a block this node committed: [`Self::admit_commit`]
+    /// admitted it and the marker was written. Monotone by view; Diverged
+    /// stays.
+    fn advance(&self, hash: B256, view: u64) {
+        match self.marker() {
+            Marker::Diverged { .. } => {}
+            Marker::Committed { view: at, .. } if at >= view => {}
+            _ => self.set(Marker::Committed { hash, view }),
         }
     }
 
@@ -309,6 +474,70 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
                  (devlog-283)"
             );
         }
+    }
+}
+
+/// The divergence flag file beside the marker (delta review B).
+pub const DIVERGENCE_FLAG_FILE: &str = "committed_head.DIVERGED.json";
+
+/// What the divergence flag records.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DivergenceFlag {
+    pub head: B256,
+    pub head_height: Option<u64>,
+    pub head_view: u64,
+    pub commit: B256,
+    pub commit_height: Option<u64>,
+    pub commit_view: u64,
+    pub reason: String,
+    pub commit_qc_bincode_hex: String,
+}
+
+/// Writes the flag durably (temp file, fsync, rename, directory fsync).
+pub fn write_divergence_flag(path: &std::path::Path, flag: &DivergenceFlag) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(flag).map_err(std::io::Error::other)?)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The marker a start takes from the flag: `None` without a flag; a flag
+/// that cannot be read or parsed still halts (`B256::ZERO` hashes).
+pub fn load_divergence_flag(path: &std::path::Path) -> Option<(Marker, Option<DivergenceFlag>)> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            return Some((
+                Marker::Diverged {
+                    head: B256::ZERO,
+                    commit: B256::ZERO,
+                },
+                None,
+            ));
+        }
+    };
+    match serde_json::from_slice::<DivergenceFlag>(&bytes) {
+        Ok(flag) => Some((
+            Marker::Diverged {
+                head: flag.head,
+                commit: flag.commit,
+            },
+            Some(flag),
+        )),
+        Err(_) => Some((
+            Marker::Diverged {
+                head: B256::ZERO,
+                commit: B256::ZERO,
+            },
+            None,
+        )),
     }
 }
 
@@ -638,6 +867,24 @@ mod tests {
         );
         resolver.advance(main[40], 40);
         assert_eq!(resolver.verdict(main[top], None), Verdict::Allow);
+    }
+
+    /// Delta review (4a): a commit whose relation to C cannot be decided
+    /// (links missing) is taken, but as Undecidable (ERROR and counter).
+    #[test]
+    fn an_undecidable_commit_is_taken_and_reported() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 20, 1);
+        let resolver = resolver(store, at(&main, 10));
+        let unknown = B256::repeat_byte(0x77);
+        assert_eq!(
+            resolver.admit_commit(&commit_qc(30, unknown)),
+            CommitAdmission::Undecidable
+        );
+        assert_eq!(
+            resolver.admit_commit(&commit_qc(31, main[15])),
+            CommitAdmission::Extends
+        );
     }
 
     #[test]

@@ -440,3 +440,66 @@ Cell scripts: `/data/n42-build/perf/n42-26/p1fresh/`.
   - Init rc 0; C was seeded from `cp1_anchor_qc` (view 740).
   - In 90 s: 70 votes, 91 commits, 0 held, 0 refused, 0 ERROR; the marker
     was written.
+
+### Delta review fixes (2026-12-16)
+Delta review of 9ec3a915..641b6576: OK to merge with notes. Two fixes came
+before the sha request, on one theme: the rule's guarantee must not depend
+on anything outside the rule.
+
+**A. Genesis is not decidable while the store has blocks.**
+- Before: Genesis closed only on the engine's import and check events.
+- Range sync sends the engine no import event. `range_block_imported`
+  (`orchestrator/range_import.rs:468`) only updates the catch-up state and
+  `note_committed_block`, so a store filled by range sync left Genesis
+  open. A rebuilt node whose lock is the genesis QC could then vote for a
+  sibling of committed block 1.
+- Now `MarkerResolver::with_store_head` gets the execution store's head
+  (`best_block_number`, `block_hash`; wired in `main.rs`). At every verdict
+  under Genesis, a store head above 0 does one of two things:
+  - it re-seeds from the CommitQCs embedded on the walk down from the head;
+  - with none found, it closes Genesis to Unavailable (WARN).
+- Test `a_height_one_sibling_gets_no_vote_while_the_store_has_blocks`
+  uses the real engine and resolver.
+  - The store holds 50 blocks; the engine got no import event for them.
+  - A proposal and import arrive for a height-1 sibling: no vote, the vote
+    is held.
+  - Negative control: the same run without the store check votes once
+    (the old Genesis rule).
+
+**B. A divergence survives a restart.**
+- New `CommittedHeadResolver::admit_commit` (default `Extends`) runs
+  before the engine writes the marker for a verified commit.
+- Conflict, in this order:
+  1. The resolver writes `committed_head.DIVERGED.json` beside the marker
+     (temp file, fsync, rename, directory fsync). It records both hashes,
+     heights and views, the reason, and the CommitQC as bincode hex.
+  2. The marker becomes `Diverged` and an ERROR is logged.
+  3. The engine does not write the marker, so C stays on disk.
+- A start that finds the flag comes up Diverged:
+  - ERROR at start, then one ERROR a minute at the gated sites;
+  - gauge `n42_committed_head_diverged` = 1 from the first scrape;
+  - this lasts until an operator removes the flag;
+  - an unreadable or damaged flag still halts.
+- Undecidable (links missing): the quorum-verified commit is taken, now
+  at ERROR with both heights and counted in
+  `n42_committed_head_undecidable_commits_total`.
+- `advance` no longer decides anything; it only moves C up after the
+  marker write.
+- Tests:
+  - `a_divergence_survives_a_restart` (real engine, FileVoteLog). Decide 60
+    on block 45, then a verified Decide 61 on a sibling of block 44. The
+    marker file stays (60, block 45) and the flag holds both sides. A later
+    commit does not lift the halt. A restart from the flag refuses; a
+    damaged flag halts; only removing the flag lifts the halt.
+  - `an_undecidable_commit_is_taken_and_reported`.
+
+**Recorded, not changed now:** re-seeding (start seed, `note_block`, store
+head) verifies embedded CommitQCs against the initial validator set only.
+After an epoch change with a new set, those QCs fail verification and the
+node waits for a live verified Decide instead (fail-closed). A set
+resolved by epoch is the follow-up.
+
+Checks:
+- n42-consensus-service lib: 610 passed, 7 ignored;
+- n42-consensus: all pass;
+- clippy (three crates, all targets): clean.
