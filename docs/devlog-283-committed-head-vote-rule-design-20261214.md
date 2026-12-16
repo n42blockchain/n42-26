@@ -155,3 +155,32 @@ Ruling (coordinator, 2026-12-14), for main only; R5 covers the pin.
   - `marker advanced` events.
 - **Step 3.** The gated sites, the held waiting vote with its re-check
   events, and the counters.
+
+### Step 2b (2026-12-16): the resolver (consensus-service `committed_head_resolver`)
+- **Marker load.** `load_marker` and `verified_marker` read the marker file and
+  verify its CommitQC against the set (zero changes hash, under the node's
+  signing profile).
+  - Missing on a chain with blocks, unreadable, or not verifying →
+    `Unavailable` (wait).
+  - Missing at genesis → `Genesis` (allow).
+- **Links.** `HashBoundLinks` looks headers up by hash only. A header is a link
+  only if its encoding hashes to the hash asked for and decodes as a native
+  header. Production source: `gov5_native_header_rlp` (registry, then the
+  durable store).
+  - Coordinator condition (2): every link is hash-bound to its child, and
+    every walk is hash-linked to C's block hash. A header written under a
+    foreign key, as an unverified import could, is a miss, not a link (test
+    `links_are_hash_bound_to_the_hash_asked_for`).
+- **Bound.** `MAX_WALK` = 1024 blocks. That is 64 imported blocks above C plus a
+  lagging member's ancestry.
+  - Coordinator condition (1): a missing header or a longer walk is a wait,
+    never an allow or a refuse.
+  - It resolves when the header arrives (proposal flow, import, or a range
+    pull; all land in the same registry/store) or when C advances and
+    shortens the walk (test
+    `missing_headers_and_long_walks_wait_and_resolve_later`).
+- **Monotone.** `MarkerResolver::advance(hash, view)` only moves up; the first
+  commit replaces an unavailable marker.
+- **Not yet wired:**
+  - seeding at start from the highest embedded CommitQC (point 1; step 2c);
+  - the engine hook and gated sites (step 3).
