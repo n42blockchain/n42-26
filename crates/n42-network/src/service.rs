@@ -1631,6 +1631,9 @@ pub struct NetworkService {
     block_direct_peers: HashSet<PeerId>,
     /// QUIC listener ports whose kernel UDP buffers were successfully tuned.
     tuned_quic_udp_ports: HashSet<u16>,
+    /// Flood ruling phase 1: the allowlist's ERROR conditions (Profile-1
+    /// validators only; set before `run`).
+    peer_allowlist_watch: Option<crate::peer_allowlist::AllowlistWatch>,
     /// Recently broadcast canonical Gov5 blocks, retained so followers that
     /// receive the proposal before the block can recover through Gov5's native
     /// block-by-hash RPC.
@@ -2190,6 +2193,7 @@ impl NetworkService {
             state_sync_peers: HashSet::new(),
             block_direct_peers: HashSet::new(),
             tuned_quic_udp_ports: HashSet::new(),
+            peer_allowlist_watch: None,
             gov5_served_blocks: HashMap::new(),
             gov5_served_block_order: VecDeque::new(),
             sync_request_windows: HashMap::new(),
@@ -2438,6 +2442,7 @@ impl NetworkService {
                     #[cfg(feature = "test-hooks")]
                     self.maybe_publish_gossip_oversize();
                     self.reconnect_due_peers();
+                    self.check_peer_allowlist();
                 }
                 _ = dht_refresh_interval.tick() => {
                     if let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut() {
@@ -2451,6 +2456,62 @@ impl NetworkService {
 
     /// Dials every registered peer whose reconnect backoff has expired, at the
     /// address the reconnection manager holds for it.
+    /// Flood ruling phase 1: watches the configured list (empty list, a
+    /// member unconnected for more than a minute) on the 5 s tick.
+    pub fn set_peer_allowlist_watch(&mut self, watch: crate::peer_allowlist::AllowlistWatch) {
+        self.peer_allowlist_watch = Some(watch);
+        self.check_peer_allowlist();
+    }
+
+    fn check_peer_allowlist(&mut self) {
+        let Some(watch) = self.peer_allowlist_watch.as_mut() else {
+            return;
+        };
+        let swarm = &self.swarm;
+        let alarms = watch.tick(std::time::Instant::now(), |peer| swarm.is_connected(peer));
+        let allowed = swarm
+            .behaviour()
+            .peer_allowlist
+            .as_ref()
+            .map_or(0, |list| list.allowed_peers().len());
+        metrics::gauge!("n42_peer_allowlist_peers").set(allowed as f64);
+        metrics::gauge!("n42_peer_allowlist_members_unconnected").set(watch.unconnected() as f64);
+        for alarm in alarms {
+            match alarm {
+                crate::peer_allowlist::Alarm::NoList => tracing::error!(
+                    target: "n42::net::allowlist",
+                    members_env = crate::peer_allowlist::MEMBERS_ENV,
+                    extra_env = crate::peer_allowlist::EXTRA_ENV,
+                    "Profile-1 validator without a peer allowlist: any peer can connect (flood ruling phase 1)"
+                ),
+                crate::peer_allowlist::Alarm::MemberUnconnected { peer, for_secs } => {
+                    tracing::error!(
+                        target: "n42::net::allowlist",
+                        %peer,
+                        for_secs,
+                        "configured member unconnected for over a minute (stale peer id in the allowlist?)"
+                    )
+                }
+            }
+        }
+    }
+
+    /// Counts a connection the allowlist refused.
+    fn count_allowlist_refusal(
+        direction: &'static str,
+        peer: Option<PeerId>,
+        cause: &libp2p::swarm::ConnectionDenied,
+    ) {
+        if cause
+            .downcast_ref::<libp2p::allow_block_list::NotAllowed>()
+            .is_some()
+        {
+            metrics::counter!("n42_peer_allowlist_refused_total", "direction" => direction)
+                .increment(1);
+            tracing::debug!(target: "n42::net::allowlist", ?peer, direction, "connection refused: peer not on the allowlist");
+        }
+    }
+
     fn reconnect_due_peers(&mut self) {
         let to_reconnect = self.reconnection.peers_to_reconnect();
         for (peer_id, addr) in to_reconnect {
@@ -2592,6 +2653,7 @@ impl NetworkService {
                 self.handle_kademlia_event(event);
             }
             SwarmEvent::Behaviour(N42BehaviourEvent::ConnectionLimits(event)) => match event {},
+            SwarmEvent::Behaviour(N42BehaviourEvent::PeerAllowlist(event)) => match event {},
             SwarmEvent::Behaviour(N42BehaviourEvent::Mdns(event)) => {
                 self.handle_mdns_event(event);
             }
@@ -2670,10 +2732,21 @@ impl NetworkService {
             }
             SwarmEvent::OutgoingConnectionError {
                 peer_id: Some(peer_id),
+                error,
                 ..
             } => {
+                if let libp2p::swarm::DialError::Denied { cause } = &error {
+                    Self::count_allowlist_refusal("outbound", Some(peer_id), cause);
+                }
                 tracing::debug!(%peer_id, "outgoing connection error");
                 self.reconnection.on_dial_failure(&peer_id);
+            }
+            SwarmEvent::IncomingConnectionError {
+                peer_id,
+                error: libp2p::swarm::ListenError::Denied { cause },
+                ..
+            } => {
+                Self::count_allowlist_refusal("inbound", peer_id, &cause);
             }
             SwarmEvent::NewListenAddr { address, .. } => {
                 let local_peer_id = *self.swarm.local_peer_id();
@@ -7301,6 +7374,147 @@ mod tests {
             heard, expected,
             "the observer hears the valid messages only"
         );
+    }
+
+    /// Flood ruling phase 1, test 1: a peer not on a Profile-1 validator's
+    /// allowlist cannot connect, and nothing it sends reaches the validator's
+    /// gossip (so not its duplicate cache either): the same valid message it
+    /// tried first is delivered when a member sends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile1_allowlist_refuses_an_outsider_before_any_stream() {
+        use crate::h2_wire::{H2Decide, H2QuorumCertificate};
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+
+        let (identity, _) = h2_v4_fixture_envelope();
+        let genesis = identity.genesis_hash;
+        let qc = |view| H2QuorumCertificate {
+            view,
+            block_hash: B256::repeat_byte(0x44),
+            aggregate_signature: vec![0xaa; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+        };
+        let message = encode_gov5_gossip_message(&H2Message::Decide(H2Decide {
+            view: 100,
+            block_hash: B256::repeat_byte(0x44),
+            commit_qc: qc(100),
+        }))
+        .unwrap();
+        let topic = gov5_h2_topic(genesis);
+
+        let member_key = libp2p::identity::Keypair::generate_ed25519();
+        let outsider_key = libp2p::identity::Keypair::generate_ed25519();
+        let mut config = profile1_transport();
+        config.peer_allowlist = Some(HashSet::from([member_key.public().to_peer_id()]));
+        let swarm = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            config,
+            0,
+            genesis,
+        )
+        .unwrap();
+        let (mut service, handle, mut consensus_rx, _data_rx) =
+            NetworkService::new_profile1_participant(
+                swarm,
+                HashMap::new(),
+                false,
+                identity.chain_id,
+                genesis,
+                64 << 20,
+            )
+            .unwrap();
+        let validator = *service.swarm.local_peer_id();
+        let stats = service.gossip_validation_stats();
+        service
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let listen_addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    service.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        let service_task = tokio::spawn(service.run());
+        handle
+            .note_committed_qc(crate::h2_wire::encode_h2_qc(&qc(50)).unwrap())
+            .unwrap();
+
+        let g2 = crate::gossipsub::profile1::g2_topics(genesis, true);
+        let peer = |key| {
+            let mut swarm = crate::transport::build_interop_participant_swarm(
+                key,
+                profile1_transport(),
+                1,
+                genesis,
+            )
+            .unwrap();
+            for topic in &g2 {
+                swarm.behaviour_mut().gossipsub.subscribe(topic).unwrap();
+            }
+            swarm.dial(listen_addr.clone()).unwrap();
+            swarm
+        };
+
+        // The outsider dials and keeps trying to publish for 4 s.
+        let mut outsider = peer(outsider_key);
+        let start = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut outsider_published = 0usize;
+        while start.elapsed() < Duration::from_secs(4) {
+            tokio::select! {
+                _ = outsider.select_next_some() => {}
+                _ = tick.tick() => {
+                    if outsider.behaviour_mut().gossipsub.publish(topic.clone(), message.clone()).is_ok() {
+                        outsider_published += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            stats.received(),
+            0,
+            "nothing of the outsider reached gossip"
+        );
+        assert!(
+            !outsider.is_connected(&validator),
+            "the outsider holds no connection (published {outsider_published} times)"
+        );
+        drop(outsider);
+
+        // A member sends the same message: delivered.
+        let mut member = peer(member_key);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut published = false;
+        let mut delivered = false;
+        while !delivered && tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                _ = member.select_next_some() => {}
+                Some(event) = consensus_rx.recv() => {
+                    if let NetworkEvent::Gov5H2Message { message, .. } = event {
+                        delivered = crate::gossipsub::profile1::h2_message_view(&message) == 100;
+                    }
+                }
+                _ = tick.tick() => {
+                    if !published && start.elapsed() > Duration::from_secs(6) {
+                        published = member
+                            .behaviour_mut()
+                            .gossipsub
+                            .publish(topic.clone(), message.clone())
+                            .is_ok();
+                    }
+                }
+            }
+        }
+        service_task.abort();
+        assert!(member.is_connected(&validator), "a member connects");
+        assert!(delivered, "the member's copy is delivered");
+        assert_eq!(stats.received(), 1);
+        assert_eq!(stats.accepted(), 1);
     }
 
     /// A profile-1 swarm needs the gov5 transport (anonymous envelope).

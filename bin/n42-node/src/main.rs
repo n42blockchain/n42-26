@@ -71,7 +71,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, atomic::AtomicBool};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// E14 fork-choice tags of a Profile-1 node over reth: block links from the
 /// Profile-1 header registry (the block being committed may not be canonical
@@ -1399,6 +1399,21 @@ fn override_timeout_from_env(name: &str, target: &mut u64) {
     } else if std::env::var(name).is_ok() {
         warn!(target: "n42::cli", env = name, "env var is not a valid u64, ignoring");
     }
+}
+
+/// The peer ids named in `N42_TRUSTED_PEERS` (entries with `/p2p/<id>`).
+fn trusted_peer_ids() -> Vec<libp2p::PeerId> {
+    std::env::var("N42_TRUSTED_PEERS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|entry| entry.trim().parse::<libp2p::Multiaddr>().ok())
+        .filter_map(|addr| {
+            addr.iter().find_map(|proto| match proto {
+                libp2p::multiaddr::Protocol::P2p(peer_id) => Some(peer_id),
+                _ => None,
+            })
+        })
+        .collect()
 }
 
 /// Connects to trusted peers specified in the `N42_TRUSTED_PEERS` environment variable.
@@ -4317,6 +4332,30 @@ fn main() {
                     genesis_hash,
                     std::env::var("N42_INTEROP_GENESIS_HASH").ok().as_deref(),
                 )?;
+                // Flood ruling phase 1: a Profile-1 validator accepts and dials
+                // only the configured peer ids. Relays, followers and other
+                // profiles run without the list.
+                let profile1_validator = profile1_max_block_bytes.is_some() && !follower_mode;
+                let peer_allowlist = n42_network::peer_allowlist::PeerAllowlist::from_env()
+                    .map_err(|e| eyre::eyre!("peer allowlist: {e}"))?;
+                if profile1_validator {
+                    if !peer_allowlist.is_empty() {
+                        let allowed = peer_allowlist.allowed(&local_peer_id);
+                        for dialed in trusted_peer_ids() {
+                            if !allowed.contains(&dialed) {
+                                error!(target: "n42::net::allowlist", peer = %dialed,
+                                    "N42_TRUSTED_PEERS names a peer the allowlist refuses; it will not be dialed");
+                            }
+                        }
+                        info!(target: "n42::net::allowlist",
+                            members = peer_allowlist.members.len(), extra = peer_allowlist.extra.len(),
+                            "peer allowlist configured");
+                        transport_config.peer_allowlist = Some(allowed);
+                    }
+                } else if !peer_allowlist.is_empty() {
+                    warn!(target: "n42::net::allowlist",
+                        "peer allowlist set on a node that is not a Profile-1 validator; ignored");
+                }
                 // AM42: the receiver's backstop follows the swarm's own limit.
                 let max_established_total = transport_config.max_established_total;
                 let swarm = if follower_mode {
@@ -4366,6 +4405,15 @@ fn main() {
                     }
                         .map_err(|e| eyre::eyre!("failed to create consensus network service: {e}"))?;
                 net_service.set_consensus_msg_peer_limit(max_established_total);
+                if profile1_validator {
+                    net_service.set_peer_allowlist_watch(
+                        n42_network::peer_allowlist::AllowlistWatch::new(
+                            &peer_allowlist,
+                            &local_peer_id,
+                            std::time::Instant::now(),
+                        ),
+                    );
+                }
                 // AM42: a validator answers 2 ("not accepted now") until its
                 // consensus loop is up; a follower or observer never serves.
                 net_service.set_consensus_msg_member(consensus_msg_member(
