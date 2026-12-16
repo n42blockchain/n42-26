@@ -9,6 +9,8 @@ description = "N42 EVM execution layer wrapping reth EthEvmConfig"
 [dependencies]
 n42-chainspec.workspace = true
 n42-tx-types.workspace = true
+# X1 (perf, default off): batched secp256k1 recovery, see `recover_payload_transactions`.
+n42-secp256k1-x8 = { git = "file:///home/n42/src/n42/n42-rs", rev = "dc93478e983f59e8d454f94d9629e1238cbc9cb1" }
 
 reth-chainspec.workspace = true
 reth-ethereum-primitives.workspace = true

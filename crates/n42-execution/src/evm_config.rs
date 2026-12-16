@@ -386,8 +386,11 @@ impl N42EvmConfig {
         // worker at once. Each lands in its own place of the result, and the
         // senders' sources are counted once for the payload, not once per
         // transaction on counters every worker writes.
-        let recovered: Vec<_> =
-            raw.par_iter().map(|tx| recover_payload_transaction(cache, tx)).collect();
+        let recovered: Vec<_> = if n42_secp256k1_x8::knob_enabled() {
+            recover_payload_transactions_x8(cache, raw)
+        } else {
+            raw.par_iter().map(|tx| recover_payload_transaction(cache, tx)).collect()
+        };
         let (mut transactions, mut senders) =
             (Vec::with_capacity(raw.len()), Vec::with_capacity(raw.len()));
         let mut sources = [0u64; 5];
@@ -416,6 +419,103 @@ impl N42EvmConfig {
         }
         Ok((transactions, senders))
     }
+}
+
+/// One payload transaction with its sender and the sender's source.
+type RecoveredPayloadTx = Result<(Recovered<N42TxEnvelope>, Option<SenderSource>), AnyError>;
+
+/// X1 (perf, `N42_SECP_X8=1`, default off): the payload's transactions with
+/// their senders, as `recover_payload_transaction` gives them, but Ethereum
+/// senders missing from the cache are recovered in batches by rs's AVX-512
+/// IFMA kernel (EIP-2 rule applied). A lane the kernel rejects is recovered
+/// again by `try_recover`, so a failure carries the same error. 0x50
+/// transactions keep their own path.
+fn recover_payload_transactions_x8(
+    cache: Option<&SenderRecoveryCache>,
+    raw: &[Bytes],
+) -> Vec<RecoveredPayloadTx> {
+    use rayon::prelude::*;
+    // Decoded once; 0x50 transactions are handled whole by the existing path.
+    // `None` for 0x50; an Ethereum transaction with its cached sender, if any.
+    type Decoded = Result<Option<(N42TxEnvelope, Option<alloy_primitives::Address>)>, AnyError>;
+    let decoded: Vec<Decoded> =
+        raw.par_iter()
+            .map(|bytes| {
+                let tx = N42TxEnvelope::decode_2718_exact(bytes).map_err(AnyError::new)?;
+                Ok(match &tx {
+                    N42TxEnvelope::Eth(_) => {
+                        let hit = cache.and_then(|cache| {
+                            cache.get(alloy_consensus::transaction::TxHashRef::tx_hash(&tx))
+                        });
+                        Some((tx, hit))
+                    }
+                    N42TxEnvelope::AltSig(_) => None,
+                })
+            })
+            .collect();
+    let misses: Vec<usize> = decoded
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| matches!(entry, Ok(Some((_, None)))).then_some(index))
+        .collect();
+    let recovered: Vec<(usize, Result<alloy_primitives::Address, AnyError>)> = misses
+        .par_chunks(n42_secp256k1_x8::KERNEL_BATCH)
+        .flat_map_iter(|chunk| {
+            let txs: Vec<&N42TxEnvelope> = chunk
+                .iter()
+                .map(|&index| match &decoded[index] {
+                    Ok(Some((tx, _))) => tx,
+                    _ => unreachable!("misses are decoded Ethereum transactions"),
+                })
+                .collect();
+            let inputs: Vec<_> = txs
+                .iter()
+                .map(|tx| {
+                    let N42TxEnvelope::Eth(eth) = tx else {
+                        unreachable!("misses are Ethereum transactions")
+                    };
+                    let sig = eth.signature();
+                    n42_secp256k1_x8::RecoverInput::new(
+                        eth.signature_hash().0,
+                        sig.r().to_be_bytes::<32>(),
+                        sig.s().to_be_bytes::<32>(),
+                        u8::from(sig.v()),
+                    )
+                })
+                .collect();
+            let results = n42_secp256k1_x8::recover_addresses_eip2(&inputs);
+            chunk
+                .iter()
+                .zip(txs)
+                .zip(results)
+                .map(|((&index, tx), result)| {
+                    let sender = match result {
+                        Ok(sender) => Ok(sender),
+                        Err(_) => tx.try_recover().map_err(AnyError::new),
+                    };
+                    if let (Ok(sender), Some(cache)) = (&sender, cache) {
+                        let sender = *sender;
+                        let _ = cache.recover_with(tx, |_| Ok(sender));
+                    }
+                    (index, sender)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut recovered = recovered.into_iter().peekable();
+    decoded
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| match entry? {
+            Some((tx, Some(sender))) => Ok((tx.with_signer(sender), Some(SenderSource::EthHit))),
+            Some((tx, None)) => {
+                let (at, sender) = recovered.next().expect("one result per miss");
+                debug_assert_eq!(at, index);
+                Ok((tx.with_signer(sender?), Some(SenderSource::EthMiss)))
+            }
+            None => recover_payload_transaction(cache, &raw[index]),
+        })
+        .collect()
 }
 
 /// Where a payload transaction's sender came from.
@@ -643,6 +743,65 @@ mod tests {
                 assert!(convert.convert(tx).is_ok());
             }
             assert_eq!(cache.get(tx.tx_hash()), Some(expected));
+        }
+    }
+
+    /// X1: the batched path gives every transaction the same sender, or the
+    /// same failure, as the per-transaction path; with and without a cache.
+    /// Random signatures (most recover, some do not), high-s, zero and
+    /// out-of-range values.
+    #[test]
+    fn payload_recovery_x8_matches_per_transaction_recovery() {
+        use alloy_eips::eip2718::Encodable2718;
+        use alloy_consensus::transaction::TxHashRef;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut word = || {
+            let mut out = [0u8; 32];
+            for chunk in out.chunks_mut(8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                chunk.copy_from_slice(&state.to_be_bytes());
+            }
+            U256::from_be_bytes(out)
+        };
+        let half_n = U256::from_be_slice(&alloy_primitives::hex!(
+            "7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0"
+        ));
+        let mut raw = Vec::new();
+        for i in 0..3_000u64 {
+            let (r, s) = match i % 50 {
+                0 => (U256::ZERO, U256::ZERO),
+                1 => (U256::MAX, word()),
+                2 => (word(), half_n + U256::from(1)),
+                3 => (word(), half_n),
+                _ => (word(), word() >> 1),
+            };
+            let tx = TransactionSigned::new_unhashed(
+                Transaction::Legacy(TxLegacy { nonce: i, gas_limit: 21_000, ..Default::default() }),
+                Signature::new(r, s, i % 3 == 0),
+            );
+            raw.push(Bytes::from(N42TxEnvelope::Eth(tx).encoded_2718()));
+        }
+        let cache = SenderRecoveryCache::new(8_192);
+        for cache in [None, Some(&cache), Some(&cache)] {
+            let batched = recover_payload_transactions_x8(cache, &raw);
+            let (mut ok, mut failed) = (0, 0);
+            for (tx, batched) in raw.iter().zip(batched) {
+                let single = recover_payload_transaction(None, tx);
+                match (single, batched) {
+                    (Ok((a, _)), Ok((b, _))) => {
+                        assert_eq!(a.signer(), b.signer());
+                        assert_eq!(TxHashRef::tx_hash(a.inner()), TxHashRef::tx_hash(b.inner()));
+                        ok += 1;
+                    }
+                    (Err(_), Err(_)) => failed += 1,
+                    (single, batched) => {
+                        panic!("differ: single ok {} batched ok {}", single.is_ok(), batched.is_ok())
+                    }
+                }
+            }
+            assert!(ok > 1_000 && failed > 60, "ok {ok} failed {failed}");
         }
     }
 

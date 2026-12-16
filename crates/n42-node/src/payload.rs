@@ -762,6 +762,12 @@ where
             backlog_wait_ms,
             "N42_BUILD_ENTRY: payload builder entered"
         );
+        // Perf (`N42_BUILD_SKIP_PARENT_TXS=1`): on a sealed own parent the
+        // pool still holds that parent's transactions.
+        let sealed_parent = (crate::build_on_output::skip_parent_txs()
+            && crate::build_on_output::enabled())
+        .then(|| crate::build_on_output::sealed(args.config.parent_header.hash()))
+        .flatten();
         let result = crate::parallel_payload::build_with_parallel(
             self.evm_config.clone(),
             self.client.clone(),
@@ -770,14 +776,21 @@ where
             args,
             |attributes| {
                 let pool = self.pool.clone();
+                let sealed_parent = sealed_parent.clone();
                 let ordinary = move || {
-                    if sender_sharded_drain_enabled() {
+                    let best = if sender_sharded_drain_enabled() {
                         Box::new(sender_sharded_transactions(
                             pool.pending_transactions(),
                             attributes,
                         )) as Box<_>
                     } else {
                         pool.best_transactions_with_attributes(attributes)
+                    };
+                    match sealed_parent.clone() {
+                        Some(parent) => Box::new(crate::build_on_output::PastSealedParent::new(
+                            best, parent,
+                        )) as Box<_>,
+                        None => best,
                     }
                 };
                 let best = if let Some(queue) = frame_queue {

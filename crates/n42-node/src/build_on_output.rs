@@ -222,6 +222,89 @@ pub fn forget(hash: B256) {
     registry.blocks.retain(|(held, _)| *held != hash);
 }
 
+/// `N42_BUILD_SKIP_PARENT_TXS=1` (perf, off by default): a build on an own
+/// block that is sealed but not yet canonical passes over the pool's
+/// transactions that block already holds. The pool removes them only once the
+/// block is canonical; until then its best order hands them out first, each
+/// fails on the parent's state as nonce-too-low, and the child comes out
+/// empty (track B: every other block was empty).
+pub fn skip_parent_txs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_BUILD_SKIP_PARENT_TXS").is_ok_and(|v| v == "1"))
+}
+
+/// The pool's best transactions without those whose nonce is below the
+/// sender's nonce after the sealed own `parent` (already in it or before it).
+/// A sender's later transactions follow as the pool unlocks them.
+pub struct PastSealedParent<T: reth_transaction_pool::PoolTransaction> {
+    inner: Box<
+        dyn reth_transaction_pool::BestTransactions<
+                Item = Arc<reth_transaction_pool::ValidPoolTransaction<T>>,
+            >,
+    >,
+    parent: Arc<SealedOutput>,
+    skipped: u64,
+}
+
+impl<T: reth_transaction_pool::PoolTransaction> PastSealedParent<T> {
+    pub fn new(
+        inner: Box<
+            dyn reth_transaction_pool::BestTransactions<
+                    Item = Arc<reth_transaction_pool::ValidPoolTransaction<T>>,
+                >,
+        >,
+        parent: Arc<SealedOutput>,
+    ) -> Self {
+        Self { inner, parent, skipped: 0 }
+    }
+}
+
+impl<T: reth_transaction_pool::PoolTransaction> Iterator for PastSealedParent<T> {
+    type Item = Arc<reth_transaction_pool::ValidPoolTransaction<T>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let tx = self.inner.next()?;
+            let stale = self
+                .parent
+                .state
+                .account(&tx.sender())
+                .and_then(|account| account.info.as_ref())
+                .is_some_and(|info| tx.nonce() < info.nonce);
+            if !stale {
+                return Some(tx);
+            }
+            self.skipped += 1;
+        }
+    }
+}
+
+impl<T: reth_transaction_pool::PoolTransaction> reth_transaction_pool::BestTransactions
+    for PastSealedParent<T>
+{
+    fn mark_invalid(
+        &mut self,
+        tx: &Self::Item,
+        kind: reth_transaction_pool::error::InvalidPoolTransactionError,
+    ) {
+        self.inner.mark_invalid(tx, kind);
+    }
+    fn no_updates(&mut self) {
+        self.inner.no_updates();
+    }
+    fn set_skip_blobs(&mut self, skip_blobs: bool) {
+        self.inner.set_skip_blobs(skip_blobs);
+    }
+}
+
+impl<T: reth_transaction_pool::PoolTransaction> Drop for PastSealedParent<T> {
+    fn drop(&mut self) {
+        if self.skipped > 0 {
+            tracing::info!(target: "n42::payload", parent = %self.parent.header.hash(),
+                skipped = self.skipped, "N42_BUILD_SKIP_PARENT_TXS: passed over the sealed parent's transactions");
+        }
+    }
+}
+
 /// The published own block `hash`.
 pub fn sealed(hash: B256) -> Option<Arc<SealedOutput>> {
     let (lock, _) = registry();
