@@ -251,7 +251,15 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
         let Some(store_head) = &self.store_head else {
             return;
         };
+        // An unreadable store fails closed: Genesis is decidable only on a
+        // store known to be empty (an empty store reads Some((0, hash))).
         let Some((height, hash)) = store_head() else {
+            self.set(Marker::Unavailable);
+            tracing::warn!(
+                target: "n42::cl::committed_head",
+                "the execution store head could not be read: votes wait for a verified commit \
+                 (devlog-283)"
+            );
             return;
         };
         if height == 0 {
@@ -885,6 +893,24 @@ mod tests {
             resolver.admit_commit(&commit_qc(31, main[15])),
             CommitAdmission::Extends
         );
+    }
+
+    /// Follow-up to the approval of f6925084: under Genesis, an unreadable
+    /// store head fails closed (Unavailable); an empty store keeps Genesis.
+    #[test]
+    fn an_unreadable_store_head_closes_genesis() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 3, 1);
+        let empty = resolver(store.clone(), Marker::Genesis)
+            .with_store_head(Box::new(|| Some((0, B256::repeat_byte(0x42)))));
+        assert_eq!(empty.verdict(main[1], None), Verdict::Allow);
+        assert_eq!(empty.marker(), Marker::Genesis);
+        let unreadable = resolver(store, Marker::Genesis).with_store_head(Box::new(|| None));
+        assert_eq!(
+            unreadable.verdict(main[1], None),
+            Verdict::Wait(Wait::MarkerUnavailable)
+        );
+        assert_eq!(unreadable.marker(), Marker::Unavailable);
     }
 
     #[test]
