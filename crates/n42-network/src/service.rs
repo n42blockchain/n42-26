@@ -1637,6 +1637,8 @@ pub struct NetworkService {
     /// Refused connections since the last WARN line: (direction, peer) -> count.
     peer_allowlist_refused: HashMap<(&'static str, Option<PeerId>), u64>,
     peer_allowlist_refused_warned_at: Option<std::time::Instant>,
+    /// Refusals past [`crate::peer_allowlist::REFUSED_TRACKED_MAX`] peers.
+    peer_allowlist_refused_others: u64,
     /// Recently broadcast canonical Gov5 blocks, retained so followers that
     /// receive the proposal before the block can recover through Gov5's native
     /// block-by-hash RPC.
@@ -2199,6 +2201,7 @@ impl NetworkService {
             peer_allowlist_watch: None,
             peer_allowlist_refused: HashMap::new(),
             peer_allowlist_refused_warned_at: None,
+            peer_allowlist_refused_others: 0,
             gov5_served_blocks: HashMap::new(),
             gov5_served_block_order: VecDeque::new(),
             sync_request_windows: HashMap::new(),
@@ -2510,7 +2513,7 @@ impl NetworkService {
     /// One WARN line per minute at most for the connections the allowlist
     /// refused (count and up to 8 peers), never one line per connection.
     fn warn_allowlist_refusals(&mut self) {
-        if self.peer_allowlist_refused.is_empty() {
+        if self.peer_allowlist_refused.is_empty() && self.peer_allowlist_refused_others == 0 {
             return;
         }
         let now = std::time::Instant::now();
@@ -2522,7 +2525,8 @@ impl NetworkService {
         }
         self.peer_allowlist_refused_warned_at = Some(now);
         let refused = std::mem::take(&mut self.peer_allowlist_refused);
-        let total: u64 = refused.values().sum();
+        let others = std::mem::take(&mut self.peer_allowlist_refused_others);
+        let total: u64 = refused.values().sum::<u64>() + others;
         let mut top: Vec<_> = refused.into_iter().collect();
         top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         let peers = top
@@ -2540,6 +2544,7 @@ impl NetworkService {
             target: "n42::net::allowlist",
             total,
             distinct = top.len(),
+            others,
             peers,
             "connections refused by the peer allowlist since the last report"
         );
@@ -2558,10 +2563,16 @@ impl NetworkService {
         {
             metrics::counter!("n42_peer_allowlist_refused_total", "direction" => direction)
                 .increment(1);
-            *self
-                .peer_allowlist_refused
-                .entry((direction, peer))
-                .or_default() += 1;
+            // Second review point 3: a fresh key per handshake adds an entry
+            // per handshake; past the cap the rest is one "others" count.
+            let key = (direction, peer);
+            if self.peer_allowlist_refused.len() < crate::peer_allowlist::REFUSED_TRACKED_MAX
+                || self.peer_allowlist_refused.contains_key(&key)
+            {
+                *self.peer_allowlist_refused.entry(key).or_default() += 1;
+            } else {
+                self.peer_allowlist_refused_others += 1;
+            }
             tracing::debug!(target: "n42::net::allowlist", ?peer, direction, "connection refused: peer not on the allowlist");
         }
     }
@@ -7455,6 +7466,18 @@ mod tests {
         }))
         .unwrap();
         let topic = gov5_h2_topic(genesis);
+        // An honest vote (a validator's, view 100) that the outsider copies
+        // first; a member relays it later (second review point 4).
+        let vote = encode_gov5_gossip_message(&H2Message::Vote(crate::h2_wire::H2Vote {
+            view: 100,
+            block_hash: B256::repeat_byte(0x44),
+            voter: 2,
+            signature: n42_primitives::BlsSecretKey::random()
+                .unwrap()
+                .sign(b"honest vote"),
+            high_tc: None,
+        }))
+        .unwrap();
 
         let member_key = libp2p::identity::Keypair::generate_ed25519();
         let outsider_key = libp2p::identity::Keypair::generate_ed25519();
@@ -7523,8 +7546,10 @@ mod tests {
             tokio::select! {
                 _ = outsider.select_next_some() => {}
                 _ = tick.tick() => {
-                    if outsider.behaviour_mut().gossipsub.publish(topic.clone(), message.clone()).is_ok() {
-                        outsider_published += 1;
+                    for data in [&message, &vote] {
+                        if outsider.behaviour_mut().gossipsub.publish(topic.clone(), data.clone()).is_ok() {
+                            outsider_published += 1;
+                        }
                     }
                 }
             }
@@ -7540,37 +7565,329 @@ mod tests {
         );
         drop(outsider);
 
-        // A member sends the same message: delivered.
+        // A member relays the same Decide and the honest vote the outsider
+        // tried: both delivered (the outsider's attempts left nothing that
+        // suppresses them, such as a seen-cache entry).
         let mut member = peer(member_key);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        let mut published = false;
-        let mut delivered = false;
-        while !delivered && tokio::time::Instant::now() < deadline {
+        let (mut published_decide, mut published_vote) = (false, false);
+        let (mut decide_delivered, mut vote_delivered) = (false, false);
+        while !(decide_delivered && vote_delivered) && tokio::time::Instant::now() < deadline {
             tokio::select! {
                 _ = member.select_next_some() => {}
                 Some(event) = consensus_rx.recv() => {
                     if let NetworkEvent::Gov5H2Message { message, .. } = event {
-                        delivered = crate::gossipsub::profile1::h2_message_view(&message) == 100;
+                        match *message {
+                            H2Message::Decide(ref decide) if decide.view == 100 => decide_delivered = true,
+                            H2Message::Vote(ref vote) if vote.view == 100 && vote.voter == 2 => vote_delivered = true,
+                            _ => {}
+                        }
                     }
                 }
                 _ = tick.tick() => {
-                    if !published && start.elapsed() > Duration::from_secs(6) {
-                        published = member
-                            .behaviour_mut()
-                            .gossipsub
-                            .publish(topic.clone(), message.clone())
-                            .is_ok();
+                    if start.elapsed() > Duration::from_secs(6) {
+                        let gossip = &mut member.behaviour_mut().gossipsub;
+                        if !published_decide {
+                            published_decide = gossip.publish(topic.clone(), message.clone()).is_ok();
+                        } else if !published_vote {
+                            published_vote = gossip.publish(topic.clone(), vote.clone()).is_ok();
+                        }
                     }
                 }
             }
         }
         service_task.abort();
         assert!(member.is_connected(&validator), "a member connects");
-        assert!(delivered, "the member's copy is delivered");
-        assert_eq!(stats.received(), 1);
-        assert_eq!(stats.accepted(), 1);
+        assert!(
+            decide_delivered,
+            "the member's copy of the Decide is delivered"
+        );
+        assert!(
+            vote_delivered,
+            "the honest vote relayed by a member is delivered"
+        );
+        assert_eq!(stats.received(), 2);
+        assert_eq!(stats.accepted(), 2);
     }
 
+    /// A Profile-1 participant service with a peer allowlist, listening on
+    /// QUIC; returns its handle, events and listen address.
+    async fn allowlisted_member(
+        key: libp2p::identity::Keypair,
+        index: u32,
+        allowed: HashSet<PeerId>,
+        identity: H2V4ChainIdentity,
+    ) -> (
+        NetworkService,
+        NetworkHandle,
+        mpsc::Receiver<NetworkEvent>,
+        mpsc::Receiver<NetworkEvent>,
+        Multiaddr,
+    ) {
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+        let mut config = profile1_transport();
+        config.peer_allowlist = Some(allowed);
+        let swarm = crate::transport::build_interop_participant_swarm(
+            key,
+            config,
+            index,
+            identity.genesis_hash,
+        )
+        .unwrap();
+        let (mut service, handle, consensus_rx, data_rx) =
+            NetworkService::new_profile1_participant(
+                swarm,
+                HashMap::new(),
+                false,
+                identity.chain_id,
+                identity.genesis_hash,
+                64 << 20,
+            )
+            .unwrap();
+        service
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    service.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        (service, handle, consensus_rx, data_rx, addr)
+    }
+
+    /// Runs a 7-member fleet whose lists come from `lists[i]` (member i's
+    /// view of the members' ids). Every member publishes an H2 Decide for
+    /// view 100 + i (real wire encoding, through the real gossip and direct
+    /// stream paths and their validation; BLS is the orchestrator's, not
+    /// exercised here) until each member got what it can get or 30 s pass.
+    /// Returns, per member, the views delivered and the peers connected at
+    /// the end (`PeerConnected` minus `PeerDisconnected`; one dial per pair,
+    /// so no duplicate connection closes under a live one).
+    async fn allowlisted_fleet(
+        keys: Vec<libp2p::identity::Keypair>,
+        lists: Vec<crate::peer_allowlist::PeerAllowlist>,
+        expect: impl Fn(usize) -> HashSet<u64>,
+    ) -> Vec<(HashSet<u64>, HashSet<PeerId>)> {
+        use crate::h2_wire::{H2Decide, H2QuorumCertificate};
+        let (identity, _) = h2_v4_fixture_envelope();
+        let qc = |view, block| H2QuorumCertificate {
+            view,
+            block_hash: block,
+            aggregate_signature: vec![0xaa; 96],
+            signers_bitmap: vec![7, 0, 0x1f],
+        };
+        let n = keys.len();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(usize, NetworkEvent)>();
+        let mut handles = Vec::new();
+        let mut addrs = Vec::new();
+        let mut tasks = Vec::new();
+        for (i, key) in keys.into_iter().enumerate() {
+            let local = key.public().to_peer_id();
+            let allowed = lists[i].allowed(&local);
+            let (service, handle, mut consensus_rx, mut data_rx, addr) =
+                allowlisted_member(key, i as u32, allowed, identity).await;
+            handle
+                .note_committed_qc(
+                    crate::h2_wire::encode_h2_qc(&qc(50, B256::repeat_byte(0x50))).unwrap(),
+                )
+                .unwrap();
+            tasks.push(tokio::spawn(service.run()));
+            for mut rx in [
+                std::mem::replace(&mut consensus_rx, mpsc::channel(1).1),
+                std::mem::replace(&mut data_rx, mpsc::channel(1).1),
+            ] {
+                let tx = event_tx.clone();
+                tasks.push(tokio::spawn(async move {
+                    while let Some(event) = rx.recv().await {
+                        if tx.send((i, event)).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            handles.push(handle);
+            addrs.push(addr);
+        }
+        // One dial per pair (no simultaneous-dial duplicates).
+        for (i, handle) in handles.iter().enumerate() {
+            for addr in addrs.iter().skip(i + 1) {
+                let _ = handle.dial(addr.clone());
+            }
+        }
+        let mut got: Vec<(HashSet<u64>, HashSet<PeerId>)> = vec![Default::default(); n];
+        let done = |got: &Vec<(HashSet<u64>, HashSet<PeerId>)>| {
+            // Each expected message comes from a distinct connected peer.
+            (0..n).all(|i| expect(i).is_subset(&got[i].0) && got[i].1.len() >= expect(i).len())
+        };
+        let start = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        while start.elapsed() < Duration::from_secs(30) && !done(&got) {
+            tokio::select! {
+                Some((i, event)) = event_rx.recv() => match event {
+                    NetworkEvent::Gov5H2Message { message, .. } => {
+                        got[i].0.insert(crate::gossipsub::profile1::h2_message_view(&message));
+                    }
+                    NetworkEvent::H2V4Message { envelope, .. } => {
+                        got[i].0.insert(crate::gossipsub::profile1::h2_message_view(&envelope.message));
+                    }
+                    NetworkEvent::PeerConnected(peer) => {
+                        got[i].1.insert(peer);
+                    }
+                    NetworkEvent::PeerDisconnected(peer) => {
+                        got[i].1.remove(&peer);
+                    }
+                    _ => {}
+                },
+                _ = tick.tick() => {
+                    if start.elapsed() < Duration::from_secs(2) {
+                        continue;
+                    }
+                    for (i, handle) in handles.iter().enumerate() {
+                        let view = 100 + i as u64;
+                        let _ = handle.broadcast_h2_v4(H2V4Envelope {
+                            identity,
+                            changes_hash: B256::ZERO,
+                            message: H2Message::Decide(H2Decide {
+                                view,
+                                block_hash: B256::repeat_byte(i as u8 + 1),
+                                commit_qc: qc(view, B256::repeat_byte(i as u8 + 1)),
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+        // Let a stray message arrive before the result is read.
+        let settle = tokio::time::Instant::now();
+        while settle.elapsed() < Duration::from_secs(2) {
+            tokio::select! {
+                Some((i, event)) = event_rx.recv() => match event {
+                    NetworkEvent::Gov5H2Message { message, .. } => {
+                        got[i].0.insert(crate::gossipsub::profile1::h2_message_view(&message));
+                    }
+                    NetworkEvent::H2V4Message { envelope, .. } => {
+                        got[i].0.insert(crate::gossipsub::profile1::h2_message_view(&envelope.message));
+                    }
+                    NetworkEvent::PeerConnected(peer) => {
+                        got[i].1.insert(peer);
+                    }
+                    NetworkEvent::PeerDisconnected(peer) => {
+                        got[i].1.remove(&peer);
+                    }
+                    _ => {}
+                },
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+        for task in tasks {
+            task.abort();
+        }
+        got
+    }
+
+    fn fleet_list(ids: &[PeerId]) -> crate::peer_allowlist::PeerAllowlist {
+        let members = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| format!("{i}={id}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        crate::peer_allowlist::PeerAllowlist::parse(&members, "").unwrap()
+    }
+
+    /// Second review point 4: seven members, each with the full list, connect
+    /// to each other and every member's consensus message reaches every
+    /// other member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_seven_member_fleet_with_lists_delivers_every_message() {
+        let keys: Vec<_> = (0..7)
+            .map(|_| libp2p::identity::Keypair::generate_ed25519())
+            .collect();
+        let ids: Vec<_> = keys.iter().map(|k| k.public().to_peer_id()).collect();
+        let list = fleet_list(&ids);
+        let expect = |i: usize| {
+            (0..7u64)
+                .filter(|j| *j != i as u64)
+                .map(|j| 100 + j)
+                .collect()
+        };
+        let got = allowlisted_fleet(keys, vec![list; 7], expect).await;
+        for (i, (views, peers)) in got.iter().enumerate() {
+            let want: HashSet<u64> = expect(i);
+            assert!(want.is_subset(views), "member {i}: views {views:?}");
+            assert_eq!(peers.len(), 6, "member {i} connects to the six others");
+        }
+    }
+
+    /// Second review point 4: a stale peer id for validator 6 in the lists of
+    /// members 0-5. The six deliver every message among themselves; validator
+    /// 6 is refused (none of its messages arrive, it connects to nobody);
+    /// the watch of every other member names index 6, and only it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stale_member_id_isolates_that_member_and_the_watch_names_its_index() {
+        let keys: Vec<_> = (0..7)
+            .map(|_| libp2p::identity::Keypair::generate_ed25519())
+            .collect();
+        let ids: Vec<_> = keys.iter().map(|k| k.public().to_peer_id()).collect();
+        let mut stale_ids = ids.clone();
+        stale_ids[6] = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let stale = fleet_list(&stale_ids);
+        let mut lists = vec![stale.clone(); 6];
+        lists.push(fleet_list(&ids));
+        let expect = |i: usize| {
+            if i == 6 {
+                HashSet::new()
+            } else {
+                (0..6u64)
+                    .filter(|j| *j != i as u64)
+                    .map(|j| 100 + j)
+                    .collect()
+            }
+        };
+        let started = std::time::Instant::now();
+        let got = allowlisted_fleet(keys, lists, expect).await;
+        for (i, (views, peers)) in got.iter().enumerate().take(6) {
+            assert!(expect(i).is_subset(views), "member {i}: views {views:?}");
+            assert!(
+                !views.contains(&106),
+                "member {i} got validator 6's message"
+            );
+            assert_eq!(peers.len(), 5, "member {i} connects to the five others");
+            let mut watch = crate::peer_allowlist::AllowlistWatch::new(&stale, &ids[i], started);
+            let alarms = watch.tick(
+                started + crate::peer_allowlist::MEMBER_UNCONNECTED_AFTER + Duration::from_secs(1),
+                |peer| peers.contains(peer),
+            );
+            assert_eq!(alarms.len(), 1, "member {i}: {alarms:?}");
+            assert!(
+                matches!(
+                    alarms[0],
+                    crate::peer_allowlist::Alarm::MemberUnconnected { index: Some(6), peer, .. }
+                        if peer == stale_ids[6]
+                ),
+                "member {i}: {alarms:?}"
+            );
+        }
+        let (views, peers) = &got[6];
+        assert!(views.is_empty(), "validator 6 is refused: {views:?}");
+        assert!(
+            peers.is_empty(),
+            "validator 6 holds no connection: {peers:?}"
+        );
+    }
+
+    /// A TOOL, not a test (second review point 4): it asserts only that it
+    /// sent something; the measurement is the target's metrics and logs.
+    ///
     /// Flood ruling point 8, manual (ignored): floods a running Profile-1
     /// node (a relay) with well-formed H2 Decide messages carrying forged
     /// certificates, for views just above the committed one, at

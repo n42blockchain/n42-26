@@ -1577,6 +1577,42 @@ fn refuse_profile1_unverified_restart(
     Ok(())
 }
 
+/// Whether the connection allowlist runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowlistGate {
+    /// No list configured.
+    Off,
+    /// A list on a node that is not a Profile-1 validator (WARN).
+    Ignored,
+    /// The list runs.
+    On,
+}
+
+/// A list on a Profile-1 validator runs; it requires `N42_P2P_KEY` (peers
+/// pin this node's peer id; a random identity would be refused by every
+/// list after each restart).
+fn allowlist_gate(
+    profile1_validator: bool,
+    list_empty: bool,
+    p2p_key_set: bool,
+) -> eyre::Result<AllowlistGate> {
+    match (profile1_validator, list_empty) {
+        (_, true) => Ok(AllowlistGate::Off),
+        (false, false) => Ok(AllowlistGate::Ignored),
+        (true, false) if !p2p_key_set => Err(eyre::eyre!(
+            "peer allowlist configured without N42_P2P_KEY: the peer id would change at every start"
+        )),
+        (true, false) => Ok(AllowlistGate::On),
+    }
+}
+
+/// Second review point 1: behind the allowlist, the mobile StarHub (a
+/// second, unfiltered endpoint) starts only when `N42_STARHUB_PORT` is set
+/// explicitly.
+fn starhub_off_behind_allowlist(allowlist_on: bool, port_set: bool) -> bool {
+    allowlist_on && !port_set
+}
+
 fn starhub_disabled(profile1_node: bool, starhub_port: u16) -> bool {
     profile1_node && starhub_port == 0
 }
@@ -4335,34 +4371,69 @@ fn main() {
                 // Flood ruling phase 1: a Profile-1 validator accepts and dials
                 // only the configured peer ids. Relays, followers and other
                 // profiles run without the list.
-                let profile1_validator = profile1_max_block_bytes.is_some() && !follower_mode;
+                // The same role decision as the consensus_msg member flag.
+                let profile1_validator = consensus_msg_member(
+                    profile1_max_block_bytes.is_some(),
+                    observer_mode,
+                    follower_mode,
+                );
                 let peer_allowlist = n42_network::peer_allowlist::PeerAllowlist::from_env()
                     .map_err(|e| eyre::eyre!("peer allowlist: {e}"))?;
-                if profile1_validator {
-                    // Peers pin this node's peer id; a random identity
-                    // (no N42_P2P_KEY) would be refused by every list after
-                    // each restart.
-                    if !peer_allowlist.is_empty() && std::env::var_os("N42_P2P_KEY").is_none() {
-                        return Err(eyre::eyre!(
-                            "peer allowlist configured without N42_P2P_KEY: the peer id would change at every start"
-                        ));
-                    }
-                    if !peer_allowlist.is_empty() {
+                let allowlist_gate = allowlist_gate(
+                    profile1_validator,
+                    peer_allowlist.is_empty(),
+                    std::env::var_os("N42_P2P_KEY").is_some(),
+                )?;
+                let allowlist_on = allowlist_gate == AllowlistGate::On;
+                match allowlist_gate {
+                    AllowlistGate::On => {
                         let allowed = peer_allowlist.allowed(&local_peer_id);
-                        for dialed in trusted_peer_ids() {
-                            if !allowed.contains(&dialed) {
-                                error!(target: "n42::net::allowlist", peer = %dialed,
+                        let dialed: std::collections::HashSet<_> =
+                            trusted_peer_ids().into_iter().collect();
+                        for peer in &dialed {
+                            if !allowed.contains(peer) {
+                                error!(target: "n42::net::allowlist", %peer,
                                     "N42_TRUSTED_PEERS names a peer the allowlist refuses; it will not be dialed");
                             }
                         }
+                        // Second review point 2: an omitted or unreachable
+                        // member is loud at start.
+                        let validator_count = startup_validator_set.len();
+                        for finding in peer_allowlist.start_findings(
+                            &local_peer_id,
+                            validator_count,
+                            &expected_validator_peer_ids,
+                            &dialed,
+                        ) {
+                            use n42_network::peer_allowlist::StartFinding;
+                            match finding {
+                                StartFinding::IndexWithoutEntry(index) => error!(
+                                    target: "n42::net::allowlist", validator_index = index,
+                                    "validator has no entry in the peer allowlist: it is refused"),
+                                StartFinding::IndexMismatch { index, listed, expected } => error!(
+                                    target: "n42::net::allowlist", validator_index = index, %listed, %expected,
+                                    "allowlist entry differs from the validator's configured peer id"),
+                                StartFinding::MemberWithoutAddress { peer, index } => error!(
+                                    target: "n42::net::allowlist", %peer,
+                                    validator_index = index.map_or_else(|| "-".to_string(), |i| i.to_string()),
+                                    "allowlist member has no dial address in N42_TRUSTED_PEERS"),
+                            }
+                        }
+                        // Discovery would only learn peers the list refuses.
+                        if transport_config.enable_mdns || transport_config.enable_kademlia {
+                            warn!(target: "n42::net::allowlist",
+                                "mDNS/DHT discovery switched off: the peer allowlist is on");
+                        }
+                        transport_config.enable_mdns = false;
+                        transport_config.enable_kademlia = false;
                         info!(target: "n42::net::allowlist",
                             members = peer_allowlist.members.len(), extra = peer_allowlist.extra.len(),
                             "peer allowlist configured");
                         transport_config.peer_allowlist = Some(allowed);
                     }
-                } else if !peer_allowlist.is_empty() {
-                    warn!(target: "n42::net::allowlist",
-                        "peer allowlist set on a node that is not a Profile-1 validator; ignored");
+                    AllowlistGate::Ignored => warn!(target: "n42::net::allowlist",
+                        "peer allowlist set on a node that is not a Profile-1 validator; ignored"),
+                    AllowlistGate::Off => {}
                 }
                 // AM42: the receiver's backstop follows the swarm's own limit.
                 let max_established_total = transport_config.max_established_total;
@@ -4542,7 +4613,18 @@ fn main() {
                 // No shard is created, so no QUIC socket is bound and no
                 // certificate is written; the mobile tasks below still run and
                 // see a hub with no phones.
-                let hub_off = starhub_disabled(profile1_node, starhub_port);
+                let hub_off = starhub_disabled(profile1_node, starhub_port)
+                    || starhub_off_behind_allowlist(
+                        allowlist_on,
+                        std::env::var_os("N42_STARHUB_PORT").is_some(),
+                    );
+                if allowlist_on && !hub_off {
+                    error!(target: "n42::net::allowlist", port = starhub_port,
+                        "public endpoint on a validator: the mobile StarHub accepts any phone beside the peer allowlist (phones belong on relays)");
+                } else if allowlist_on && starhub_port != 0 {
+                    info!(target: "n42::cli",
+                        "mobile StarHub off: the peer allowlist is on and N42_STARHUB_PORT is not set");
+                }
                 let (star_hub_handle, hub_event_rx) = if hub_off {
                     info!(target: "n42::cli", "mobile StarHub disabled (N42_STARHUB_PORT=0): no listener bound");
                     ShardedStarHub::disabled()
@@ -5679,6 +5761,65 @@ mod consensus_msg_member_tests {
             1,
             "the member flag is wired once"
         );
+    }
+}
+
+#[cfg(test)]
+mod allowlist_gate_tests {
+    use super::{AllowlistGate, allowlist_gate, starhub_off_behind_allowlist};
+
+    /// Second review point 4: the list runs on a Profile-1 validator only
+    /// (the role is `consensus_msg_member`, tested above); a list there
+    /// without `N42_P2P_KEY` refuses the start; elsewhere it is ignored.
+    #[test]
+    fn the_list_runs_on_a_profile1_validator_with_a_fixed_identity_only() {
+        assert_eq!(
+            allowlist_gate(true, false, true).unwrap(),
+            AllowlistGate::On
+        );
+        let refused = allowlist_gate(true, false, false).unwrap_err().to_string();
+        assert!(refused.contains("N42_P2P_KEY"), "{refused}");
+        assert_eq!(
+            allowlist_gate(false, false, true).unwrap(),
+            AllowlistGate::Ignored
+        );
+        assert_eq!(
+            allowlist_gate(false, false, false).unwrap(),
+            AllowlistGate::Ignored
+        );
+        for validator in [false, true] {
+            for key in [false, true] {
+                assert_eq!(
+                    allowlist_gate(validator, true, key).unwrap(),
+                    AllowlistGate::Off
+                );
+            }
+        }
+        let source = include_str!("main.rs");
+        assert_eq!(
+            source
+                .matches("let profile1_validator = consensus_msg_member(\n                    profile1_max_block_bytes.is_some(),\n                    observer_mode,\n                    follower_mode,\n                );")
+                .count(),
+            1,
+            "the gate takes the validator role from consensus_msg_member"
+        );
+        assert_eq!(
+            source
+                .matches("std::env::var_os(\"N42_P2P_KEY\").is_some(),\n                )?;")
+                .count(),
+            1,
+            "the gate's refusal stops the start"
+        );
+    }
+
+    /// Second review point 1: behind the list the StarHub needs an explicit
+    /// `N42_STARHUB_PORT`.
+    #[test]
+    fn the_starhub_needs_an_explicit_port_behind_the_list() {
+        assert!(starhub_off_behind_allowlist(true, false));
+        assert!(!starhub_off_behind_allowlist(true, true));
+        assert!(!starhub_off_behind_allowlist(false, false));
+        assert!(!starhub_off_behind_allowlist(false, true));
     }
 }
 

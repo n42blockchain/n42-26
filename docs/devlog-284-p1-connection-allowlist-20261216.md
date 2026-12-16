@@ -132,3 +132,59 @@ Branch `feat/p1-connection-allowlist`, from main.
   canonical Gov5 participant message", "rejected H2-v4 participant
   message") is now at most one line per 10 s per kind, carrying the count
   suppressed since the last line.
+
+## Second review (2026-12-16, f680e26e: OK with notes)
+Review note: `/data/n42-build/audit-notes/n42-26-p1-connection-allowlist-review-opus-2026-12-16.md`.
+
+1. **StarHub behind the list.**
+   - The mobile StarHub is a second, unfiltered endpoint: its own quinn
+     endpoint, on by default, port 9443, up to 10k connections per shard.
+   - With the list on, it starts only when `N42_STARHUB_PORT` is set
+     explicitly (`starhub_off_behind_allowlist`). When set, an ERROR "public
+     endpoint on a validator" is logged at start.
+   - Runbook (for the version that carries this; nothing changes for the
+     pin): the cutover's StarHub `$P_HUB` under R7 must not be exported on
+     validators with a list, since phones belong on relays. A validator that
+     must keep its hub exports it and accepts the ERROR line.
+2. **Loud at start.** `PeerAllowlist::start_findings` compares the list with
+   the validator set and the dial addresses. Each finding is one ERROR with
+   the validator index:
+   - a validator index without an entry;
+   - an entry whose id differs from the configured `p2p_peer_id`;
+   - a member with no dial address in `N42_TRUSTED_PEERS`.
+3. **Refusal map capped.** At most `REFUSED_TRACKED_MAX` (256)
+   (direction, peer) pairs are tracked per WARN interval; the rest is one
+   `others` count. A fresh key per handshake costs no more memory, and the
+   sort stays bounded.
+4. **Tests in the repo** (`n42-network` service tests, real QUIC swarms,
+   real wire-encoded H2 messages through the real gossip and direct-stream
+   paths; BLS is checked by the orchestrator, not here):
+   - `a_seven_member_fleet_with_lists_delivers_every_message`: 7 members
+     with lists; each connects to the 6 others and gets every other
+     member's Decide.
+   - `a_stale_member_id_isolates_that_member_and_the_watch_names_its_index`:
+     members 0-5 hold a stale id for validator 6. The six deliver among
+     themselves; validator 6 gets nothing and holds no connection. The watch
+     of each of the six names index 6 and only it.
+   - `profile1_allowlist_refuses_an_outsider_before_any_stream` now also has
+     the outsider copy an honest vote first. A member relays it later and it
+     is delivered, as is the member's copy of the Decide.
+   - Gating: `allowlist_gate` (On / Ignored / Off; a list without
+     `N42_P2P_KEY` refuses the start). The validator role is
+     `consensus_msg_member`, so observers no longer run the list. Source
+     checks pin the wiring.
+   - `allowlist_flood_at_a_relay` is marked as a tool, not a test.
+   - The full fleet with real consensus (commits) remains the cell
+     (`allow-cell.sh`).
+5. **Discovery off.** With the list on, mDNS and the DHT are switched off
+   (WARN if they were requested).
+6. **Recorded in docs/01 item 17, no code:**
+   - pending inbound connections are unbounded (no safe number for
+     `with_max_pending_incoming` yet; phase 2);
+   - `N42_P2P_KEY` is checked only as "set" (the inline-hex WARN stays; the
+     runbook says @file).
+
+Checks:
+- n42-network lib: 367 passed, 2 ignored (the flood tool and a bench);
+- n42-node gate tests pass;
+- clippy (n42-network, n42-node-bin, all targets): clean.

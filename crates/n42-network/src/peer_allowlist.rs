@@ -41,6 +41,11 @@ pub const MEMBER_UNCONNECTED_AFTER: Duration = Duration::from_secs(60);
 /// is repeated.
 pub const EMPTY_ERROR_EVERY: Duration = Duration::from_secs(60);
 
+/// The refused (direction, peer) pairs tracked between two WARN lines; the
+/// rest is counted as "others" (bounded memory and a bounded sort on the
+/// swarm task under a handshake flood with fresh keys).
+pub const REFUSED_TRACKED_MAX: usize = 256;
+
 /// The configured allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerAllowlist {
@@ -112,6 +117,74 @@ impl PeerAllowlist {
             .filter(|peer| *peer != local)
             .copied()
             .collect()
+    }
+}
+
+/// A problem with the list found at start (second review point 2): each one
+/// is logged at ERROR before the network starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartFinding {
+    /// A validator index of the set has no member entry: that validator is
+    /// refused.
+    IndexWithoutEntry(u32),
+    /// The entry for an index names another peer id than the validator's
+    /// configured one (genesis `p2p_peer_id`).
+    IndexMismatch {
+        index: u32,
+        listed: PeerId,
+        expected: PeerId,
+    },
+    /// A member with no dial address in `N42_TRUSTED_PEERS`: two members
+    /// without each other's address never connect.
+    MemberWithoutAddress { peer: PeerId, index: Option<u32> },
+}
+
+impl PeerAllowlist {
+    /// Compares the list with the validator set (`validator_count` indices,
+    /// `expected` the configured peer ids by index, possibly empty) and with
+    /// the dial addresses (`dialed`, the peer ids of `N42_TRUSTED_PEERS`).
+    pub fn start_findings(
+        &self,
+        local: &PeerId,
+        validator_count: u32,
+        expected: &HashMap<u32, PeerId>,
+        dialed: &HashSet<PeerId>,
+    ) -> Vec<StartFinding> {
+        let mut by_index: HashMap<u32, PeerId> = HashMap::new();
+        for (peer, index) in &self.member_index {
+            by_index.insert(*index, *peer);
+        }
+        let mut findings = Vec::new();
+        for index in 0..validator_count {
+            match (by_index.get(&index), expected.get(&index)) {
+                (None, _) => {
+                    // A bare (unindexed) entry may be this validator's id.
+                    let covered = expected
+                        .get(&index)
+                        .is_some_and(|peer| self.members.contains(peer));
+                    if !covered {
+                        findings.push(StartFinding::IndexWithoutEntry(index));
+                    }
+                }
+                (Some(listed), Some(expected)) if listed != expected => {
+                    findings.push(StartFinding::IndexMismatch {
+                        index,
+                        listed: *listed,
+                        expected: *expected,
+                    });
+                }
+                _ => {}
+            }
+        }
+        for peer in self.members.iter().filter(|peer| *peer != local) {
+            if !dialed.contains(peer) {
+                findings.push(StartFinding::MemberWithoutAddress {
+                    peer: *peer,
+                    index: self.member_index.get(peer).copied(),
+                });
+            }
+        }
+        findings
     }
 }
 
@@ -243,6 +316,62 @@ mod tests {
         assert_eq!(indexed.member_index, HashMap::from([(a, 3)]));
         assert!(PeerAllowlist::parse(&format!("x={a}"), "").is_err());
         assert!(PeerAllowlist::parse(&format!("1={a},2={a}"), "").is_err());
+    }
+
+    /// Second review point 2: an omitted validator, a wrong id for an
+    /// index, and a member nobody dials are each named at start.
+    #[test]
+    fn start_findings_name_omitted_wrong_and_unreachable_members() {
+        let ids: Vec<_> = (0..4).map(|_| peer()).collect();
+        let me = ids[0];
+        let expected: HashMap<u32, PeerId> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i as u32, *p))
+            .collect();
+        let all_dialed: HashSet<_> = ids[1..].iter().copied().collect();
+        // Complete, consistent, everyone dialed: nothing to report.
+        let full = format!("0={},1={},2={},3={}", ids[0], ids[1], ids[2], ids[3]);
+        let list = PeerAllowlist::parse(&full, "").unwrap();
+        assert!(
+            list.start_findings(&me, 4, &expected, &all_dialed)
+                .is_empty()
+        );
+        // Index 3 omitted; a stale id at index 2; member 1 not dialed.
+        let stale = peer();
+        let list =
+            PeerAllowlist::parse(&format!("0={},1={},2={stale}", ids[0], ids[1]), "").unwrap();
+        let dialed: HashSet<_> = [stale, ids[3]].into_iter().collect();
+        let findings = list.start_findings(&me, 4, &expected, &dialed);
+        assert!(
+            findings.contains(&StartFinding::IndexWithoutEntry(3)),
+            "{findings:?}"
+        );
+        assert!(
+            findings.contains(&StartFinding::IndexMismatch {
+                index: 2,
+                listed: stale,
+                expected: ids[2]
+            }),
+            "{findings:?}"
+        );
+        assert!(
+            findings.contains(&StartFinding::MemberWithoutAddress {
+                peer: ids[1],
+                index: Some(1)
+            }),
+            "{findings:?}"
+        );
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        // Without configured ids (unbound Profile-1 set), coverage by index.
+        let findings = list.start_findings(&me, 4, &HashMap::new(), &dialed);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| matches!(f, StartFinding::IndexWithoutEntry(_)))
+                .collect::<Vec<_>>(),
+            vec![&StartFinding::IndexWithoutEntry(3)]
+        );
     }
 
     #[test]
