@@ -107,3 +107,28 @@ Branch `feat/p1-connection-allowlist`, from main.
 - Second review; CI on the branch head.
 - Point 7: R7 stays until every validator runs a version with the list and its
   list is recorded.
+
+## Second round (2026-12-16, coordinator and gov5 checks)
+- **Stale-member ERROR.** It names the validator index and the peer id. The
+  members list takes `<index>=<peer id>` entries; a bare id logs index `-`.
+- **Refused connections.** They are tallied per (direction, peer) and
+  reported in at most one WARN line per minute, never one line per
+  connection.
+- **Stable identity.** A list without `N42_P2P_KEY` stops the start: an
+  unbound Profile-1 validator would otherwise take a random peer id at every
+  start, and every list would refuse it. The key is a file outside the
+  datadir, so a wiped or rebuilt datadir keeps the peer id.
+- **Validator gossip path.** Unchanged; the branch touches only the
+  connection layer.
+- **Flood sweep.** Forged H2 at the relay, 2.5k-40k/s offered
+  (`/data/n42-build/perf/n42-26/ALLOWLIST-FLOOD-SWEEP-20261216.md`):
+  - the relay passes at most about 3.6-3.9k/s;
+  - each validator spends about 0.55 core per 1k/s forwarded;
+  - the lane never overflowed;
+  - the first slow view came at about 3k/s, single view timeouts at
+    3.6-3.9k/s, and nothing moved at 1.6k/s.
+  Recorded in docs/01 item 17.
+- **Rejection WARN.** The validators' per-message rejection WARN ("rejected
+  canonical Gov5 participant message", "rejected H2-v4 participant
+  message") is now at most one line per 10 s per kind, carrying the count
+  suppressed since the last line.

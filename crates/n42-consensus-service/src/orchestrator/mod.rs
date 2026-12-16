@@ -58,6 +58,37 @@ const MAX_DECOMPRESSED_BLOCK_COMPONENT_SIZE: usize = 512 * 1024 * 1024;
 const TX_FORWARD_BATCH_TARGET: usize = 512;
 /// AM35: how often a held R2 (commit) vote is retried while held.
 const HELD_COMMIT_VOTE_RETRY: Duration = Duration::from_millis(200);
+
+/// Rejected participant messages are logged at most once per this interval
+/// per kind, with the count suppressed since (the flood sweep of 2026-12-16
+/// wrote one WARN per forged message: 363 MB on one validator).
+const REJECTED_MESSAGE_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether a WARN line for a rejected participant message of `kind` is due;
+/// returns the number of lines suppressed since the last one.
+fn rejected_message_log_due(kind: &'static str) -> Option<u64> {
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<HashMap<&'static str, (Instant, u64)>>> = OnceLock::new();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    match last.get_mut(kind) {
+        Some((at, suppressed)) if now.duration_since(*at) < REJECTED_MESSAGE_LOG_EVERY => {
+            *suppressed += 1;
+            None
+        }
+        Some((at, suppressed)) => {
+            *at = now;
+            Some(std::mem::take(suppressed))
+        }
+        None => {
+            last.insert(kind, (now, 0));
+            Some(0)
+        }
+    }
+}
 // Gov5 serves block-by-hash from its local database. A healthy local validator
 // responds well inside this deadline; waiting for the ten-second transport
 // timeout makes a long reverse ancestry effectively serial at one block per
@@ -6280,7 +6311,10 @@ impl ConsensusService {
                                 "reason" => "gov5_conversion"
                             )
                             .increment(1);
-                            warn!(target: "n42::interop::h2v4", %source, %error, "rejected canonical Gov5 participant message");
+                            if let Some(suppressed) = rejected_message_log_due("gov5_conversion") {
+                                warn!(target: "n42::interop::h2v4", %source, %error, suppressed,
+                                    "rejected canonical Gov5 participant message (at most one line per 10 s; suppressed = lines skipped since the last)");
+                            }
                             None
                         }
                     }
@@ -6305,7 +6339,10 @@ impl ConsensusService {
                         Err(error) => {
                             counter!("n42_h2_v4_participant_rejected_total", "reason" => "conversion")
                                 .increment(1);
-                            warn!(target: "n42::interop::h2v4", %source, %error, "rejected H2-v4 participant message");
+                            if let Some(suppressed) = rejected_message_log_due("conversion") {
+                                warn!(target: "n42::interop::h2v4", %source, %error, suppressed,
+                                    "rejected H2-v4 participant message (at most one line per 10 s; suppressed = lines skipped since the last)");
+                            }
                             None
                         }
                     }
@@ -14862,4 +14899,17 @@ mod tests {
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
     /// start through the catch-up import, then its stored copy is removed.
     mod cp1_next_block;
+}
+
+#[cfg(test)]
+mod rejected_message_log_tests {
+    use super::rejected_message_log_due;
+
+    #[test]
+    fn a_rejected_message_is_logged_once_per_interval() {
+        assert_eq!(rejected_message_log_due("test_kind"), Some(0));
+        assert_eq!(rejected_message_log_due("test_kind"), None);
+        assert_eq!(rejected_message_log_due("test_kind"), None);
+        assert_eq!(rejected_message_log_due("test_other_kind"), Some(0));
+    }
 }
