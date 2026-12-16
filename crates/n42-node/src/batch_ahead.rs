@@ -60,7 +60,19 @@ fn discard_every() -> u64 {
     })
 }
 
-/// The counters as one log line (every 500 batches and at the end).
+/// Logs the counters at most every 5 seconds.
+fn maybe_log_totals() {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::now_unix_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 5_000
+        && LAST_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        log_totals("periodic");
+    }
+}
+
+/// The counters as one log line.
 pub fn log_totals(reason: &str) {
     tracing::info!(
         target: "n42::ingest",
@@ -103,6 +115,7 @@ pub fn hold_batch(data: &[u8], ranges: &[(Range<usize>, Address)], peer: &str) -
         + DISCARDED_BATCHES.load(Ordering::Relaxed)
         + DUPLICATE_BATCHES.load(Ordering::Relaxed)
         + 1;
+    maybe_log_totals();
     if discard_every() > 0 && seen.is_multiple_of(discard_every()) {
         DISCARDED_BATCHES.fetch_add(1, Ordering::Relaxed);
         return 0;
@@ -122,9 +135,6 @@ pub fn hold_batch(data: &[u8], ranges: &[(Range<usize>, Address)], peer: &str) -
         HELD_TXS.fetch_add(count as u64, Ordering::Relaxed);
     } else {
         DUPLICATE_BATCHES.fetch_add(1, Ordering::Relaxed);
-    }
-    if seen.is_multiple_of(500) {
-        log_totals("periodic");
     }
     count
 }
@@ -148,11 +158,9 @@ pub fn keep_admitted(
     let transactions =
         ranges.iter().map(|(range, _)| Bytes::copy_from_slice(&data[range.clone()])).collect();
     if n42_tx_types::FrameStore::global().insert_with_senders(root, transactions, hashes, senders) {
-        let kept = KEPT_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
-        if kept.is_multiple_of(500) {
-            log_totals("periodic");
-        }
+        KEPT_BATCHES.fetch_add(1, Ordering::Relaxed);
     }
+    maybe_log_totals();
 }
 
 #[cfg(test)]
