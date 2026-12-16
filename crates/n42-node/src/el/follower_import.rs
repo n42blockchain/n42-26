@@ -195,6 +195,22 @@ impl FollowerImport {
                     metrics::histogram!("n42_parallel_import_batch_stage_ms", "stage" => stage)
                         .record(ms);
                 }
+                // Perf (12-15, track-B follower import): loaded blocks log at info.
+                if stats.txs >= 10_000 {
+                    tracing::info!(
+                        target: "n42::el",
+                        %hash,
+                        txs = stats.txs,
+                        recover_ms,
+                        parent_wait_ms,
+                        partition_ms = stats.phases.partition_ms,
+                        execute_ms = stats.phases.groups_ms,
+                        collect_ms = stats.phases.collect_ms,
+                        finish_ms = stats.finish_us as f64 / 1_000.0,
+                        batch_ms,
+                        "N42_FOLLOWER_IMPORT_STAGES: parallel import executed"
+                    );
+                }
                 tracing::debug!(
                     target: "n42::el",
                     %hash,
