@@ -503,3 +503,26 @@ Checks:
 - n42-consensus-service lib: 610 passed, 7 ignored;
 - n42-consensus: all pass;
 - clippy (three crates, all targets): clean.
+
+### On main, and the fail-closed store read (2026-12-16)
+- f6925084 was fast-forwarded to main on the coordinator's approval:
+  Profile 1 only, and in no pin set until the real-data baseline. Code
+  commits in the range: c7f1f34b, 3771779f, a7c5abfb, 6428040a, ddd2f9a6,
+  cde2ea04, 9ec3a915, 641b6576, f6925084.
+- Follow-up fix: in `close_genesis_if_store_has_blocks`, a store head that
+  cannot be read (`None`) left the marker at Genesis, which failed open. It
+  now goes to Unavailable with a WARN. A truly empty store reads `Some((0,
+  hash))` and keeps Genesis. Test: `an_unreadable_store_head_closes_genesis`.
+- Runbook draft line (for the version that carries the rule; the
+  coordinator rules on it): "`committed_head.DIVERGED.json` beside
+  `committed_head.bin` means this validator saw a verified commit that
+  conflicts with its committed head and has stopped voting. Do not delete
+  it to restart voting. Only the coordinator may authorise removing it, and
+  only after three checks:
+  1. the flag's two blocks and the CommitQC are compared with the canonical
+     chain of at least f+1 other validators;
+  2. the cause is identified (this node's store or marker, or real
+     divergence);
+  3. a copy of the flag and the node's log is kept.
+  If this node's own data is wrong, rebuild the datadir and remove the flag;
+  if the divergence is real, keep every validator halted and escalate."
