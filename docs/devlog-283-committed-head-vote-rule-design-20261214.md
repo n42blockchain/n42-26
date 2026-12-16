@@ -434,3 +434,9 @@ Cell scripts: `/data/n42-build/perf/n42-26/p1fresh/`.
     The first commit wrote `committed_head.bin`.
   - Q > P+1: gov5's exporter cannot produce it (P is the applied head,
     depth 1). The importer side is covered by the fixture test at Q=P+7.
+- **CP1 bundle start, pin-tool shape** (gov5 `bundle-pin`, written by the
+  pin exporter `n42-reth-state-dump-3fc75ccb`, no `next-block.rlp`: the
+  chain-94 G4 shape; P=698, Q=699, anchor view 740).
+  - Init rc 0; C was seeded from `cp1_anchor_qc` (view 740).
+  - In 90 s: 70 votes, 91 commits, 0 held, 0 refused, 0 ERROR; the marker
+    was written.
