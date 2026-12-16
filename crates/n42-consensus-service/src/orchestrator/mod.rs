@@ -14958,6 +14958,7 @@ mod tests {
     mod p1_no_seal_before_propose;
 
     /// A staged direct successor of the head does not bound range catch-up.
+    mod range_short_replies_live_commits;
     mod range_staged_head_successor;
 
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
