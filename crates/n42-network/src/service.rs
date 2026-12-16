@@ -384,6 +384,9 @@ struct GossipVerifyState {
     queue: crate::gossip_verify::VerifyQueue<GossipVerifyItem>,
     held: crate::gossip_verify::HoldTable<GossipVerifyItem>,
     failures: crate::gossip_verify::FailureBudget,
+    forwarded: crate::gossip_verify::Forwarded,
+    /// Last ERROR per paused member hop (one per minute).
+    member_pause_logged: HashMap<PeerId, Instant>,
     /// Peers already cut (bounded; one cut each).
     cut: HashSet<PeerId>,
     /// Verifications running; at most `VERIFY_WORKERS`, which also bounds
@@ -3707,11 +3710,7 @@ impl NetworkService {
         &mut self,
         verifier: std::sync::Arc<dyn crate::gossip_verify::GossipVerifier>,
     ) -> eyre::Result<()> {
-        self.set_gossip_verifier_with_caps(
-            verifier,
-            crate::gossip_verify::NON_MEMBER_HOP_CAP,
-            crate::gossip_verify::GLOBAL_QUEUE,
-        )
+        self.set_gossip_verifier_with_caps(verifier, crate::gossip_verify::QueueCaps::default())
     }
 
     /// [`Self::set_gossip_verifier`] with explicit queue caps (tests).
@@ -3719,8 +3718,7 @@ impl NetworkService {
     pub fn set_gossip_verifier_with_caps(
         &mut self,
         verifier: std::sync::Arc<dyn crate::gossip_verify::GossipVerifier>,
-        non_member_hop_cap: usize,
-        global_cap: usize,
+        caps: crate::gossip_verify::QueueCaps,
     ) -> eyre::Result<()> {
         if self.profile1.is_none() || self.h2_v4_identity.is_none() {
             return Err(eyre::eyre!(
@@ -3733,7 +3731,9 @@ impl NetworkService {
         self.gossip_verify = Some(GossipVerifyState {
             generation: verifier.generation(),
             verifier,
-            queue: crate::gossip_verify::VerifyQueue::with_caps(non_member_hop_cap, global_cap),
+            queue: crate::gossip_verify::VerifyQueue::new(caps),
+            forwarded: crate::gossip_verify::Forwarded::default(),
+            member_pause_logged: HashMap::new(),
             held: crate::gossip_verify::HoldTable::default(),
             failures: crate::gossip_verify::FailureBudget::default(),
             cut: HashSet::new(),
@@ -3774,22 +3774,14 @@ impl NetworkService {
         );
         let signer = crate::gossip_verify::claimed_signer(&envelope.message);
         let view = crate::gossipsub::profile1::h2_message_view(&envelope.message);
-        let eligible = self.gossip_verify.as_ref().is_some_and(|state| {
-            signer.is_none_or(|index| {
-                state
-                    .verifier
-                    .signer_count(view)
-                    .is_some_and(|count| index < count)
-            })
-        });
         let entry = crate::gossip_verify::Pending::new(
             source,
             member,
             signer,
             view,
             // The same message travels on both the gov5 and the H2-v4 topic
-            // (different ids); each topic forwards its own first copy, so the
-            // topic is part of the (signer, view, kind) key.
+            // (different ids); each topic forwards its own copy, so the topic
+            // is part of the variant key.
             envelope.message.kind() as u8 | if gov5 { 0x80 } else { 0 },
             GossipVerifyItem {
                 message_id,
@@ -3797,39 +3789,44 @@ impl NetworkService {
                 gov5,
                 stale: verdict == gossipsub::MessageAcceptance::Ignore,
             },
-        )
-        .with_eligible(eligible);
+        );
         self.push_gossip_verify(entry);
         self.pump_gossip_verify();
         None
     }
 
-    /// Queues an entry. Nothing is dropped unverified except what the queue
-    /// evicts at its global cap (ordinary entries first, never a protected
-    /// entry of a member hop); a non-member reaching its cap is cut.
+    /// Queues an entry; nothing is dropped unverified. A hop over its cap is
+    /// paused (blacklisted until its backlog halves: its further messages are
+    /// refused before the duplicate cache) or, a non-member at its own cap,
+    /// cut.
     fn push_gossip_verify(&mut self, entry: crate::gossip_verify::Pending<GossipVerifyItem>) {
-        let committed = self.profile1_committed_view;
+        use crate::gossip_verify::Admit;
         let Some(state) = self.gossip_verify.as_mut() else {
             return;
         };
-        if let Some(view) = committed {
-            state.queue.set_current_view(view.saturating_add(1));
-        }
-        let hop = entry.hop;
-        let pushed = state.queue.push(entry);
-        if pushed.cut_hop {
-            self.cut_gossip_peer(hop, "non-member reached its unverified gossip cap");
-        }
-        if let Some(entry) = pushed.evicted {
-            let lane = if entry.protected() {
-                "protected_non_member"
-            } else {
-                "ordinary"
-            };
-            metrics::counter!("n42_gossip_verify_evicted_total", "lane" => lane).increment(1);
-            self.refusals
-                .record(entry.hop, "gossip_verify_evicted", entry.view);
-            self.report_gossip_verdict(&entry, gossipsub::MessageAcceptance::Ignore);
+        let (hop, member) = (entry.hop, entry.member);
+        match state.queue.push(entry) {
+            Admit::Queued => {}
+            Admit::Cut => self.cut_gossip_peer(hop, "non-member reached its unverified gossip cap"),
+            Admit::Pause => {
+                metrics::counter!(
+                    "n42_gossip_verify_paused_total",
+                    "hop" => if member { "member" } else { "non_member" }
+                )
+                .increment(1);
+                if member {
+                    let now = Instant::now();
+                    let last = state.member_pause_logged.insert(hop, now);
+                    if last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60)) {
+                        tracing::error!(
+                            target: "n42::net::refused",
+                            peer = %hop,
+                            "consensus member relays more unverified gossip than it can be served; its gossip is paused until its backlog halves (a broken or byzantine member; issue 15 phase 2)"
+                        );
+                    }
+                }
+                self.swarm.behaviour_mut().gossipsub.blacklist_peer(&hop);
+            }
         }
     }
 
@@ -3862,6 +3859,14 @@ impl NetworkService {
             let Some(entry) = state.queue.pop() else {
                 break;
             };
+            for hop in state.queue.resumed() {
+                if !state.cut.contains(&hop) {
+                    self.swarm
+                        .behaviour_mut()
+                        .gossipsub
+                        .remove_blacklisted_peer(&hop);
+                }
+            }
             state.in_flight += 1;
             let verifier = state.verifier.clone();
             let done = state.done_tx.clone();
@@ -3871,6 +3876,7 @@ impl NetworkService {
             });
         }
         metrics::gauge!("n42_gossip_verify_queue").set(state.queue.len() as f64);
+        metrics::gauge!("n42_gossip_verify_paused_hops").set(state.queue.paused() as f64);
         metrics::gauge!("n42_gossip_verify_held").set(state.held.len() as f64);
     }
 
@@ -3892,18 +3898,20 @@ impl NetworkService {
         metrics::counter!("n42_gossip_verify_total", "result" => label).increment(1);
         match checked {
             Checked::Valid => {
-                // Only the first valid message per (signer, view, kind) is
-                // forwarded: a later variant (a real signed message
-                // re-wrapped with another genuine certificate in an unsigned
-                // field) reaches the node but not the mesh. A stale message
-                // is not forwarded but still reaches the node (AM36 rule 3).
-                let first = state
-                    .queue
-                    .note_verified(entry.signer, entry.view, entry.kind);
-                if !first {
+                // A re-wrap of a forwarded message (same signature, no newer
+                // certificate in an unsigned field) reaches the node but not
+                // the mesh. A stale message is not forwarded but still
+                // reaches the node (AM36 rule 3).
+                let forward = state.forwarded.admit(
+                    entry.kind,
+                    entry.signer,
+                    entry.view,
+                    &entry.item.envelope.message,
+                );
+                if !forward {
                     metrics::counter!("n42_gossip_verify_variant_total").increment(1);
                 }
-                let verdict = if entry.item.stale || !first {
+                let verdict = if entry.item.stale || !forward {
                     gossipsub::MessageAcceptance::Ignore
                 } else {
                     gossipsub::MessageAcceptance::Accept
@@ -3969,7 +3977,7 @@ impl NetworkService {
                 .increment(expired as u64);
         }
         if let Some(view) = self.profile1_committed_view {
-            state.queue.prune_below(view.saturating_sub(16));
+            state.forwarded.prune_below(view.saturating_sub(16));
         }
         let generation = state.verifier.generation();
         if generation != state.generation {
@@ -7545,9 +7553,6 @@ mod tests {
         }
         fn generation(&self) -> u64 {
             self.generation.load(std::sync::atomic::Ordering::Acquire)
-        }
-        fn signer_count(&self, _view: u64) -> Option<u32> {
-            Some(7)
         }
     }
 

@@ -16,11 +16,15 @@ use libp2p::{Multiaddr, PeerId, Swarm, gossipsub};
 use n42_chainspec::ValidatorInfo;
 use n42_consensus::ValidatorSet;
 use n42_consensus_service::gossip_verifier::{SetSnapshot, SetSnapshotVerifier};
-use n42_network::h2_v4::{H2V4ChainIdentity, vote_signing_message};
-use n42_network::h2_wire::{H2Message, H2Vote, encode_gov5_gossip_message};
+use n42_network::gossip_verify::QueueCaps;
+use n42_network::h2_v4::{H2V4ChainIdentity, timeout_signing_message, vote_signing_message};
+use n42_network::h2_wire::{
+    H2Message, H2QuorumCertificate, H2Timeout, H2Vote, encode_gov5_gossip_message,
+};
 use n42_network::transport::{N42Behaviour, N42BehaviourEvent, TransportConfig};
 use n42_network::{NetworkEvent, NetworkService};
 use n42_primitives::BlsSecretKey;
+use n42_primitives::bls::AggregateSignature;
 use tokio::sync::mpsc;
 
 const IDENTITY: H2V4ChainIdentity = H2V4ChainIdentity {
@@ -39,6 +43,10 @@ fn snapshotter() -> &'static metrics_util::debugging::Snapshotter {
         snapshotter
     })
 }
+
+/// The recorder is process-global: tests run one at a time so each reads
+/// its own counters.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Counter totals over all label sets, from ONE snapshot (taking a
 /// snapshot resets the recorder's counters).
@@ -117,9 +125,6 @@ impl n42_network::gossip_verify::GossipVerifier for Slow {
     fn generation(&self) -> u64 {
         self.0.generation()
     }
-    fn signer_count(&self, view: u64) -> Option<u32> {
-        self.0.signer_count(view)
-    }
 }
 
 struct Target {
@@ -128,13 +133,13 @@ struct Target {
     rx: mpsc::Receiver<NetworkEvent>,
     task: tokio::task::JoinHandle<()>,
     /// Dropping the handle closes the command channel and stops the service.
-    handle: n42_network::NetworkHandle,
+    _handle: n42_network::NetworkHandle,
 }
 
 async fn start_target(
     members: &[PeerId],
     set: ValidatorSet,
-    caps: Option<(usize, usize, Duration)>,
+    caps: Option<(QueueCaps, Duration)>,
 ) -> Target {
     let (mut service, handle, rx, _data) = NetworkService::new_profile1_participant(
         swarm(6),
@@ -153,8 +158,8 @@ async fn start_target(
         .unwrap();
     let verifier = SetSnapshotVerifier::new(SetSnapshot::fixed(set, 0));
     match caps {
-        Some((hop, global, delay)) => {
-            service.set_gossip_verifier_with_caps(Arc::new(Slow(verifier, delay)), hop, global)
+        Some((caps, delay)) => {
+            service.set_gossip_verifier_with_caps(Arc::new(Slow(verifier, delay)), caps)
         }
         None => service.set_gossip_verifier(Arc::new(verifier)),
     }
@@ -173,7 +178,7 @@ async fn start_target(
         addr,
         rx,
         task,
-        handle,
+        _handle: handle,
     }
 }
 
@@ -225,25 +230,70 @@ async fn drive(peer: &mut Swarm<N42Behaviour>, time: Duration) {
     .await;
 }
 
-/// Votes handed to the node: (voter, view).
-async fn delivered(rx: &mut mpsc::Receiver<NetworkEvent>, wait: Duration) -> Vec<(u32, u64)> {
+/// H2 messages handed to the node: (kind, signer, view).
+async fn delivered(rx: &mut mpsc::Receiver<NetworkEvent>, wait: Duration) -> Vec<(char, u32, u64)> {
     let mut out = Vec::new();
     while let Ok(Some(event)) = tokio::time::timeout(wait, rx.recv()).await {
-        if let NetworkEvent::Gov5H2Message { message, .. } = event
-            && let H2Message::Vote(v) = *message
-        {
-            out.push((v.voter, v.view));
+        if let NetworkEvent::Gov5H2Message { message, .. } = event {
+            match *message {
+                H2Message::Vote(v) => out.push(('v', v.voter, v.view)),
+                H2Message::Timeout(t) => out.push(('t', t.sender, t.view)),
+                _ => {}
+            }
         }
     }
     out
 }
 
-/// H1 regression: a non-member relays an honest vote first, a member relays
-/// the same bytes second (a duplicate for gossipsub); the vote is delivered.
-/// Then a non-member that floods forgeries first: it is cut below
-/// gossipsub, and the member's copy of the next honest vote is delivered.
+/// A real QC for view 39 signed by validators 0..5 (7-validator bitmap).
+fn high_qc(keys: &[BlsSecretKey]) -> H2QuorumCertificate {
+    let block_hash = B256::repeat_byte(0x39);
+    let message = vote_signing_message(IDENTITY, 39, block_hash);
+    let signatures: Vec<_> = keys[..5].iter().map(|k| k.sign_h2_v4(&message)).collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    H2QuorumCertificate {
+        view: 39,
+        block_hash,
+        aggregate_signature: AggregateSignature::aggregate(&refs)
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+        // count = 7 (little endian), then signers 0..5.
+        signers_bitmap: vec![7, 0, 0b0001_1111],
+    }
+}
+
+fn timeout(keys: &[BlsSecretKey], sender: u32, view: u64) -> Vec<u8> {
+    encode_gov5_gossip_message(&H2Message::Timeout(H2Timeout {
+        view,
+        high_qc: high_qc(keys),
+        sender,
+        signature: keys[sender as usize].sign_h2_v4(&timeout_signing_message(IDENTITY, view)),
+        high_tc: None,
+    }))
+    .unwrap()
+}
+
+fn caps(member_hop: usize, non_member_hop: usize, non_member_total: usize) -> QueueCaps {
+    QueueCaps {
+        member_hop,
+        non_member_hop,
+        non_member_total,
+    }
+}
+
+fn counter(totals: &HashMap<String, u64>, name: &str) -> u64 {
+    totals.get(name).copied().unwrap_or(0)
+}
+
+/// H1 regression: a non-member relays an honest vote first and a member
+/// relays the same bytes second (a duplicate for gossipsub): delivered. A
+/// non-member then floods forgeries until it is cut and only AFTER that
+/// relays an honest vote, which the member also relays: delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_honest_vote_relayed_first_by_a_non_member_is_still_delivered() {
+    let _serial = SERIAL.lock().await;
+    let _ = counter_totals();
     let (keys, set) = validators();
     let mut member = swarm(1);
     let mut outsider = swarm(0);
@@ -263,31 +313,34 @@ async fn an_honest_vote_relayed_first_by_a_non_member_is_still_delivered() {
     publish(&mut member, vec![honest], Duration::from_millis(500)).await;
     assert_eq!(
         delivered(&mut target.rx, Duration::from_secs(2)).await,
-        vec![(3, 10)]
+        vec![('v', 3, 10)]
     );
 
     let forger = BlsSecretKey::key_gen(&[99; 32]).unwrap();
-    let junk: Vec<Vec<u8>> = (0..200u64)
+    let honest = vote(&keys[4], 4, 12, 0x44);
+    let mut messages: Vec<Vec<u8>> = (0..200u64)
         .map(|i| vote(&forger, 3, 11 + i, 0x40))
         .collect();
-    publish(&mut flooder, junk, Duration::from_secs(2)).await;
+    messages.push(honest.clone());
+    publish(&mut flooder, messages, Duration::from_secs(2)).await;
     assert!(
         !flooder.is_connected(&target.peer),
         "a non-member flooding forgeries is cut"
     );
-    let honest = vote(&keys[4], 4, 12, 0x44);
     publish(&mut member, vec![honest], Duration::from_millis(500)).await;
     assert_eq!(
         delivered(&mut target.rx, Duration::from_secs(2)).await,
-        vec![(4, 12)]
+        vec![('v', 4, 12)]
     );
     target.task.abort();
 }
 
-/// A member relaying forgeries (an older release that does not verify) stays
-/// connected and unpenalised; its valid vote is delivered.
+/// A member relaying forgeries stays connected and unpenalised; its valid
+/// vote is delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_relaying_forgeries_stays_connected() {
+    let _serial = SERIAL.lock().await;
+    let _ = counter_totals();
     let (keys, set) = validators();
     let mut member = swarm(1);
     let mut target = start_target(&[*member.local_peer_id()], set, None).await;
@@ -304,20 +357,68 @@ async fn a_member_relaying_forgeries_stays_connected() {
     );
     assert_eq!(
         delivered(&mut target.rx, Duration::from_secs(2)).await,
-        vec![(5, 30)]
+        vec![('v', 5, 30)]
     );
     target.task.abort();
 }
 
-/// Cap flood: the global queue is small (32) and each verification takes 20 ms
-/// more than the real check (so the flood outruns it). Three MEMBER hops (older
-/// releases relaying without verifying: never cut) flood forgeries that copy
-/// real validator indices in the live view and invent far views; six other
-/// members relay the seven real votes of view 40. The flood reaches the cap
-/// (entries are evicted) and all seven real votes are delivered.
+/// The shared non-member pool is full (cap 8) from three sybils that keep
+/// flooding; then a fresh non-member relays an honest vote first and a
+/// member relays it second. The vote is delivered (the pool never evicts).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cap_flood_through_gossipsub_keeps_every_real_vote() {
-    let _ = snapshotter();
+async fn a_full_non_member_pool_loses_no_honest_vote() {
+    let _serial = SERIAL.lock().await;
+    let _ = counter_totals();
+    let (keys, set) = validators();
+    let mut member = swarm(1);
+    let mut outsider = swarm(0);
+    let mut sybils: Vec<Swarm<N42Behaviour>> = (0..3).map(|_| swarm(0)).collect();
+    let mut target = start_target(
+        &[*member.local_peer_id()],
+        set,
+        Some((caps(1024, 10_000, 8), Duration::from_millis(20))),
+    )
+    .await;
+    for peer in sybils.iter_mut().chain([&mut member, &mut outsider]) {
+        join(peer, &target).await;
+    }
+    let forger = BlsSecretKey::key_gen(&[96; 32]).unwrap();
+    let floods = sybils.iter_mut().enumerate().map(|(s, sybil)| {
+        let junk: Vec<Vec<u8>> = (0..300u64)
+            .map(|i| vote(&forger, 1, 100 + i, 0x80 + s as u8))
+            .collect();
+        publish(sybil, junk, Duration::from_secs(1))
+    });
+    let _ = libp2p::futures::future::join_all(floods).await;
+    let honest = vote(&keys[2], 2, 50, 0x22);
+    publish(
+        &mut outsider,
+        vec![honest.clone()],
+        Duration::from_millis(300),
+    )
+    .await;
+    publish(&mut member, vec![honest], Duration::from_secs(4)).await;
+    let got = delivered(&mut target.rx, Duration::from_secs(4)).await;
+    assert!(got.contains(&('v', 2, 50)), "{got:?}");
+    let totals = counter_totals();
+    eprintln!(
+        "GVR pool: paused {}",
+        counter(&totals, "n42_gossip_verify_paused_total")
+    );
+    target.task.abort();
+}
+
+/// Restart under flood (the target knows no committed view) and a six-view
+/// timeout run under flood. Member caps are 64 and verification is slowed
+/// by 20 ms (real content check unchanged); three member hops (older
+/// releases relaying without verifying, never cut) flood forgeries. Six
+/// other members relay every validator's vote for view 40 and Timeouts for
+/// views 41..=46. Every one is verified and delivered; the flooding members
+/// are paused, not disconnected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn under_a_member_flood_every_honest_vote_and_timeout_is_delivered() {
+    let _serial = SERIAL.lock().await;
+    let _ = counter_totals();
     let (keys, set) = validators();
     let mut members: Vec<Swarm<N42Behaviour>> = (0..6).map(swarm).collect();
     let mut flooders: Vec<Swarm<N42Behaviour>> = (0..3).map(|_| swarm(0)).collect();
@@ -326,67 +427,76 @@ async fn a_cap_flood_through_gossipsub_keeps_every_real_vote() {
         .chain(flooders.iter())
         .map(|m| *m.local_peer_id())
         .collect();
-    let mut target =
-        start_target(&member_ids, set, Some((64, 32, Duration::from_millis(20)))).await;
+    let mut target = start_target(
+        &member_ids,
+        set,
+        Some((caps(64, 64, 256), Duration::from_millis(20))),
+    )
+    .await;
     for peer in members.iter_mut().chain(flooders.iter_mut()) {
         join(peer, &target).await;
     }
-    // The target's committed view is 39: views 39..=43 can be protected.
-    let qc = n42_network::h2_wire::encode_h2_qc(&n42_network::h2_wire::H2QuorumCertificate {
-        view: 39,
-        block_hash: B256::repeat_byte(0x39),
-        aggregate_signature: vec![0; 96],
-        signers_bitmap: vec![7, 0, 0x7f],
-    })
-    .unwrap();
-    target.handle.note_committed_qc(qc).unwrap();
     let _ = counter_totals();
     let forger = BlsSecretKey::key_gen(&[97; 32]).unwrap();
     let floods = flooders.iter_mut().enumerate().map(|(s, flooder)| {
         let junk: Vec<Vec<u8>> = (0..1500u64)
             .map(|i| {
-                let view = if i.is_multiple_of(2) { 40 } else { 5_000 + i };
+                let view = if i.is_multiple_of(2) {
+                    40 + i % 7
+                } else {
+                    5_000 + i
+                };
                 vote(&forger, (i % 7) as u32, view, 0x60 + s as u8)
             })
             .collect();
-        publish(flooder, junk, Duration::from_secs(4))
+        publish(flooder, junk, Duration::from_secs(6))
     });
     let reals = members.iter_mut().enumerate().map(|(m, member)| {
-        let mut votes = vec![vote(&keys[m], m as u32, 40, 0x77)];
-        if m == 0 {
-            votes.push(vote(&keys[6], 6, 40, 0x77));
+        let mut messages = Vec::new();
+        let mine: Vec<usize> = if m == 0 { vec![0, 6] } else { vec![m] };
+        for v in &mine {
+            messages.push(vote(&keys[*v], *v as u32, 40, 0x77));
+        }
+        for view in 41..=46 {
+            for v in &mine {
+                messages.push(timeout(&keys, *v as u32, view));
+            }
         }
         async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            publish(member, votes, Duration::from_secs(4)).await;
+            publish(member, messages, Duration::from_secs(6)).await;
         }
     });
     let _ = tokio::join!(
         libp2p::futures::future::join_all(floods),
         libp2p::futures::future::join_all(reals)
     );
-    let mut got: Vec<(u32, u64)> = delivered(&mut target.rx, Duration::from_secs(3))
-        .await
-        .into_iter()
-        .filter(|(_, view)| *view == 40)
-        .collect();
+    let mut got = delivered(&mut target.rx, Duration::from_secs(5)).await;
     got.sort_unstable();
     got.dedup();
+    let mut want: Vec<(char, u32, u64)> = (0..7).map(|v| ('v', v, 40)).collect();
+    for view in 41..=46 {
+        want.extend((0..7).map(|v| ('t', v, view)));
+    }
+    want.sort_unstable();
     let totals = counter_totals();
-    let get = |name: &str| totals.get(name).copied().unwrap_or(0);
     eprintln!(
-        "GVR cap flood: evicted {}, verified {}, cut {}",
-        get("n42_gossip_verify_evicted_total"),
-        get("n42_gossip_verify_total"),
-        get("n42_gossip_verify_peer_cut_total")
+        "GVR member flood: paused {}, verified {}, delivered {} of {}",
+        counter(&totals, "n42_gossip_verify_paused_total"),
+        counter(&totals, "n42_gossip_verify_total"),
+        got.iter().filter(|m| want.contains(m)).count(),
+        want.len()
     );
-    assert_eq!(got, (0..7).map(|v| (v, 40)).collect::<Vec<_>>());
+    assert_eq!(got, want);
     assert!(
-        get("n42_gossip_verify_evicted_total") > 0,
-        "the flood reached the global cap"
+        counter(&totals, "n42_gossip_verify_paused_total") > 0,
+        "a member hop reached its cap"
     );
     for flooder in &flooders {
-        assert!(flooder.is_connected(&target.peer));
+        assert!(
+            flooder.is_connected(&target.peer),
+            "a member is paused, never cut"
+        );
     }
     target.task.abort();
 }
