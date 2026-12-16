@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod am48_adoption_tests;
 mod bounded_fifo;
+mod committed_head_gate;
 mod decision;
 pub mod failed_aggregate_cache;
 mod late_evidence;

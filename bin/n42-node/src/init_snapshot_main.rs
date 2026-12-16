@@ -433,11 +433,15 @@ fn cp1_init(
     let (store, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(
         node_dir.join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
     )?;
+    // devlog-283: the certified headers P+2..=Q too, so a node seeding its
+    // committed head from an anchor QC above P+1 knows Q at start (P+1 is
+    // stored by its import at start, as before).
     store.append_batch(
         anchor
             .ancestors
             .iter()
             .chain(std::iter::once(&anchor.pivot))
+            .chain(anchor.above_next.iter())
             .map(|header| (header.number(), header.raw.as_slice())),
     )?;
 

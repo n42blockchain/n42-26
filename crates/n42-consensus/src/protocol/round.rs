@@ -61,6 +61,9 @@ pub struct RoundState {
     abstaining: bool,
     /// AM42: the node is in catch-up and casts no votes.
     votes_suspended: bool,
+    /// devlog-283: the committed-head marker could not be written at a
+    /// commit; sticky, the node signs no vote and no proposal again.
+    commit_marker_failed: bool,
 }
 
 impl RoundState {
@@ -80,6 +83,7 @@ impl RoundState {
             vote_floor: 0,
             abstaining: false,
             votes_suspended: false,
+            commit_marker_failed: false,
         }
     }
 
@@ -109,6 +113,7 @@ impl RoundState {
             vote_floor: 0,
             abstaining: false,
             votes_suspended: false,
+            commit_marker_failed: false,
         }
     }
 
@@ -212,8 +217,19 @@ impl RoundState {
     /// The vote-wide conditions shared by both phases: not in catch-up
     /// (AM42), not abstaining and `view` above the AM43 floor, and no Timeout
     /// sent in `view` (E7a).
+    /// devlog-283: the committed-head marker write failed (sticky).
+    pub fn commit_marker_failed(&self) -> bool {
+        self.commit_marker_failed
+    }
+
+    /// devlog-283: stop every vote for good after a failed marker write.
+    pub fn fail_commit_marker(&mut self) {
+        self.commit_marker_failed = true;
+    }
+
     fn vote_permitted(&self, view: ViewNumber) -> bool {
         !self.votes_suspended
+            && !self.commit_marker_failed
             && !self.abstaining
             && view > self.vote_floor
             && !self.timed_out_in(view)

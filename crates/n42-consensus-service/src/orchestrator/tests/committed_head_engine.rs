@@ -1,0 +1,457 @@
+//! devlog-283, second review finding 1, through the real engine and the real
+//! resolver (no scripted verdicts): a validator rebuilt from an empty
+//! datadir (no journal, no lock, no marker) whose chain was filled by sync
+//! must not vote on a sibling of a committed block before it holds a
+//! verified C; after a verified CommitQC it votes only on the committed
+//! chain.
+
+use super::*;
+use crate::committed_head_resolver::{HashBoundLinks, MarkerResolver, SeedInputs, seed_marker};
+use crate::persistence::FileVoteLog;
+use alloy_consensus::Header;
+use n42_consensus::ConsensusEvent;
+use n42_consensus::committed_head::{CommittedHeadResolver, Marker};
+use n42_consensus::protocol::quorum::VoteCollector;
+use n42_primitives::consensus::{Decide, Proposal};
+
+const N: u8 = 7;
+const ME: u8 = 3;
+
+fn vset() -> ValidatorSet {
+    let validators: Vec<_> = (0..N)
+        .map(|i| ValidatorInfo {
+            address: Address::with_last_byte(i),
+            bls_public_key: test_key(i).public_key(),
+            p2p_peer_id: None,
+        })
+        .collect();
+    ValidatorSet::new(&validators, 2)
+}
+
+fn identity() -> n42_primitives::consensus::H2V4ChainIdentity {
+    n42_primitives::consensus::H2V4ChainIdentity {
+        chain_id: 1143,
+        genesis_hash: B256::repeat_byte(0x42),
+    }
+}
+
+type Store = Arc<Mutex<HashMap<B256, Arc<[u8]>>>>;
+
+fn put(store: &Store, parent: B256, number: u64, salt: u64) -> B256 {
+    let raw = n42_consensus::Gov5NativeHeader::from_header(Header {
+        parent_hash: parent,
+        number,
+        timestamp: salt,
+        ..Default::default()
+    })
+    .encode();
+    let hash = alloy_primitives::keccak256(&raw);
+    store.lock().unwrap().insert(hash, Arc::from(raw));
+    hash
+}
+
+/// A Round-1 QC (members 0, 1, 2, 4, 5) or, with `commit`, a CommitQC.
+fn qc(engine: &ConsensusEngine, view: u64, block: B256, commit: bool) -> QuorumCertificate {
+    let profile = engine.signing_profile();
+    let message = if commit {
+        profile.commit_message(view, block, B256::ZERO)
+    } else {
+        profile.vote_message(view, block)
+    };
+    let mut collector = VoteCollector::new(view, block, u32::from(N));
+    for i in [0u8, 1, 2, 4, 5] {
+        collector
+            .add_vote(u32::from(i), profile.sign(&test_key(i), &message))
+            .unwrap();
+    }
+    collector
+        .build_qc_with_profile_message(&vset(), &message, profile)
+        .unwrap()
+}
+
+fn proposal(
+    engine: &ConsensusEngine,
+    view: u64,
+    block: B256,
+    justify: QuorumCertificate,
+) -> Proposal {
+    let profile = engine.signing_profile();
+    let leader = (view % u64::from(N)) as u32;
+    let message = profile.proposal_message(view, block, &None);
+    Proposal {
+        view,
+        block_hash: block,
+        justify_qc: justify,
+        proposer: leader,
+        signature: profile.sign(&test_key(leader as u8), &message),
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    }
+}
+
+fn import(engine: &mut ConsensusEngine, block_hash: B256, parent_hash: B256) {
+    engine
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash,
+            parent_hash,
+        })
+        .unwrap();
+}
+
+fn round1_votes(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<(u64, B256)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|output| match output {
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(vote))
+            | EngineOutput::BroadcastMessage(ConsensusMessage::Vote(vote)) => {
+                Some((vote.view, vote.block_hash))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_rebuilt_validator_votes_only_on_the_committed_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+
+    // Sync filled the chain: blocks 1..=50, and a sibling of block 40.
+    let store: Store = Arc::default();
+    let mut main = vec![B256::repeat_byte(0x01)];
+    for height in 1..=50 {
+        main.push(put(&store, main[height - 1], height as u64, 0));
+    }
+    let sibling40 = put(&store, main[39], 40, 7);
+    let sibling44 = put(&store, main[43], 44, 9);
+    let links = {
+        let store = Arc::clone(&store);
+        HashBoundLinks::new(move |hash: &B256| store.lock().unwrap().get(hash).cloned())
+    };
+
+    // Empty datadir: no marker, no snapshot, no lock, no anchor, and the
+    // start saw an empty chain (sync ran afterwards).
+    let seed = seed_marker(&SeedInputs::default(), &links, identity(), &vset());
+    assert_eq!(seed.marker, Marker::Genesis);
+    let resolver =
+        Arc::new(MarkerResolver::new(seed.marker, links).with_reseed(identity(), vset()));
+
+    let (output_tx, mut rx) = mpsc::channel(256);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        u32::from(ME),
+        test_key(ME),
+        EpochManager::new(vset()),
+        60_000,
+        120_000,
+        output_tx,
+        60,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        0,
+        0,
+        Arc::new(FileVoteLog::open(vote_log).unwrap()),
+    );
+    engine.enable_h2_v4_signing(identity());
+    engine.set_committed_head_resolver(resolver.clone());
+
+    // A proposal for the sibling of block 40 arrives before any Decide.
+    let justify = qc(&engine, 59, main[39], false);
+    let message = proposal(&engine, 60, sibling40, justify);
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(message)))
+        .unwrap();
+    // The import gate (devlog-276) releases the vote once the block is
+    // imported on its justify block; the committed-head gate then holds it.
+    import(&mut engine, sibling40, main[39]);
+    assert!(
+        round1_votes(&mut rx).is_empty(),
+        "no vote before a verified C"
+    );
+    assert!(engine.committed_head_holding(), "the vote waits");
+    // The import of a block above height 1, with no verified QC on its
+    // walk, closed the Genesis marker: votes wait for a verified commit.
+    assert_eq!(resolver.marker(), Marker::Unavailable);
+    assert_eq!(
+        resolver.verdict(sibling40, None).label(),
+        "marker_unavailable"
+    );
+    engine.recheck_committed_head().unwrap();
+    assert!(round1_votes(&mut rx).is_empty(), "still no vote");
+
+    // A verified CommitQC for block 45 (Decide of view 60): C = block 45.
+    let commit = qc(&engine, 60, main[45], true);
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(Decide {
+            view: 60,
+            block_hash: main[45],
+            commit_qc: commit,
+            validator_changes_hash: B256::ZERO,
+        })))
+        .unwrap();
+    assert_eq!(
+        resolver.marker(),
+        Marker::Committed {
+            hash: main[45],
+            view: 60
+        }
+    );
+    assert!(
+        !engine.committed_head_holding(),
+        "the view change dropped the held vote"
+    );
+    assert!(round1_votes(&mut rx).is_empty());
+
+    // View 61: a block whose header puts it at height 44 off the committed
+    // chain is refused, whatever its proposal's justify says.
+    let justify = qc(&engine, 60, main[45], false);
+    let message = proposal(&engine, 61, sibling44, justify);
+    let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(message)));
+    import(&mut engine, sibling44, main[45]);
+    assert!(
+        round1_votes(&mut rx).is_empty(),
+        "a block off the committed chain gets no vote"
+    );
+    assert!(!engine.committed_head_holding(), "a refusal is not held");
+
+    // View 62: block 46 extends C and gets the vote.
+    let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(Decide {
+        view: 61,
+        block_hash: main[45],
+        commit_qc: qc(&engine, 61, main[45], true),
+        validator_changes_hash: B256::ZERO,
+    })));
+    let _ = round1_votes(&mut rx);
+    let justify = qc(&engine, 61, main[45], false);
+    let message = proposal(&engine, 62, main[46], justify);
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(message)))
+        .unwrap();
+    import(&mut engine, main[46], main[45]);
+    assert_eq!(round1_votes(&mut rx), vec![(62, main[46])]);
+}
+
+fn engine_at(
+    view: u64,
+    vote_log: std::path::PathBuf,
+    resolver: Arc<dyn CommittedHeadResolver>,
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+    let (output_tx, rx) = mpsc::channel(256);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        u32::from(ME),
+        test_key(ME),
+        EpochManager::new(vset()),
+        60_000,
+        120_000,
+        output_tx,
+        view,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        0,
+        0,
+        Arc::new(FileVoteLog::open(vote_log).unwrap()),
+    );
+    engine.enable_h2_v4_signing(identity());
+    engine.set_committed_head_resolver(resolver);
+    (engine, rx)
+}
+
+fn links_of(
+    store: &Store,
+) -> HashBoundLinks<impl Fn(&B256) -> Option<Arc<[u8]>> + Send + Sync + use<>> {
+    let store = Arc::clone(store);
+    HashBoundLinks::new(move |hash: &B256| store.lock().unwrap().get(hash).cloned())
+}
+
+/// Delta review A: an empty-datadir start (Genesis marker) whose store was
+/// then filled by a path that sends the engine no import event (range
+/// sync) is asked for a sibling of committed block 1. The verdict asks the
+/// store: its head is above 0, so Genesis closes and the vote waits.
+/// Negative control: the same run without the store check is the old
+/// Genesis rule (height 1 allowed) and votes for the sibling.
+#[test]
+fn a_height_one_sibling_gets_no_vote_while_the_store_has_blocks() {
+    fn run(store_check: bool) -> Vec<(u64, B256)> {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Store = Arc::default();
+        let mut main = vec![B256::repeat_byte(0x01)];
+        for height in 1..=50 {
+            main.push(put(&store, main[height - 1], height as u64, 0));
+        }
+        let sibling1 = put(&store, main[0], 1, 7);
+        let mut resolver =
+            MarkerResolver::new(Marker::Genesis, links_of(&store)).with_reseed(identity(), vset());
+        if store_check {
+            let head = main[50];
+            resolver = resolver.with_store_head(Box::new(move || Some((50, head))));
+        }
+        let resolver = Arc::new(resolver);
+        let (mut engine, mut rx) = engine_at(60, dir.path().join("vote_log.bin"), resolver.clone());
+        let justify = qc(&engine, 59, main[0], false);
+        let message = proposal(&engine, 60, sibling1, justify);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(message)))
+            .unwrap();
+        // The import of the height-1 sibling itself does not close Genesis.
+        import(&mut engine, sibling1, main[0]);
+        engine.recheck_committed_head().unwrap();
+        if store_check {
+            assert_eq!(resolver.marker(), Marker::Unavailable);
+            assert!(engine.committed_head_holding(), "the vote waits");
+        }
+        round1_votes(&mut rx)
+    }
+    assert!(run(true).is_empty(), "no vote while the store has blocks");
+    assert_eq!(
+        run(false).len(),
+        1,
+        "negative control: the old Genesis rule votes for the sibling"
+    );
+}
+
+/// Delta review B: a verified commit that conflicts with C halts voting,
+/// does not overwrite the marker, and writes the divergence flag; a restart
+/// that finds the flag stays halted until the flag is removed.
+#[test]
+fn a_divergence_survives_a_restart() {
+    use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, load_divergence_flag};
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let flag_path = dir.path().join(DIVERGENCE_FLAG_FILE);
+    let store: Store = Arc::default();
+    let mut main = vec![B256::repeat_byte(0x01)];
+    for height in 1..=50 {
+        main.push(put(&store, main[height - 1], height as u64, 0));
+    }
+    let fork44 = put(&store, main[43], 44, 9);
+    let resolver = Arc::new(
+        MarkerResolver::new(Marker::Unavailable, links_of(&store))
+            .with_divergence_flag(flag_path.clone()),
+    );
+    let (mut engine, _rx) = engine_at(60, vote_log.clone(), resolver.clone());
+    let decide = |engine: &ConsensusEngine, view: u64, block: B256| Decide {
+        view,
+        block_hash: block,
+        commit_qc: qc(engine, view, block, true),
+        validator_changes_hash: B256::ZERO,
+    };
+    let message = decide(&engine, 60, main[45]);
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(message)))
+        .unwrap();
+    assert_eq!(
+        resolver.marker(),
+        Marker::Committed {
+            hash: main[45],
+            view: 60
+        }
+    );
+    assert!(!flag_path.exists());
+
+    // A verified commit of a sibling of block 44: divergence.
+    let message = decide(&engine, 61, fork44);
+    let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(message)));
+    assert_eq!(
+        resolver.marker(),
+        Marker::Diverged {
+            head: main[45],
+            commit: fork44
+        }
+    );
+    let marker = crate::persistence::load_committed_head(&vote_log)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (marker.view, marker.block_hash),
+        (60, main[45]),
+        "the marker keeps C"
+    );
+    assert_eq!(resolver.verdict(main[46], None).label(), "diverged");
+    assert_eq!(resolver.child_verdict(main[45]).label(), "diverged");
+
+    // A later commit does not lift the halt.
+    let message = decide(&engine, 62, main[47]);
+    let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(message)));
+    assert!(matches!(resolver.marker(), Marker::Diverged { .. }));
+
+    // Restart: the flag records both sides and the start marker is Diverged.
+    let (start, flag) = load_divergence_flag(&flag_path).expect("flag present");
+    let flag = flag.expect("flag parses");
+    assert_eq!(
+        (flag.head, flag.head_height, flag.head_view),
+        (main[45], Some(45), 60)
+    );
+    assert_eq!(
+        (flag.commit, flag.commit_height, flag.commit_view),
+        (fork44, Some(44), 61)
+    );
+    assert!(!flag.commit_qc_bincode_hex.is_empty());
+    let restarted = MarkerResolver::new(start, links_of(&store));
+    assert_eq!(restarted.verdict(main[46], None).label(), "diverged");
+    // A damaged flag still halts; only removing it lifts the halt.
+    std::fs::write(&flag_path, b"not json").unwrap();
+    assert!(matches!(
+        load_divergence_flag(&flag_path),
+        Some((Marker::Diverged { .. }, None))
+    ));
+    std::fs::remove_file(&flag_path).unwrap();
+    assert!(load_divergence_flag(&flag_path).is_none());
+}
+
+/// Design point 3: a verified commit that does not extend C halts voting.
+#[test]
+fn a_commit_that_conflicts_with_the_head_halts_voting() {
+    let store: Store = Arc::default();
+    let mut main = vec![B256::repeat_byte(0x01)];
+    for height in 1..=20 {
+        main.push(put(&store, main[height - 1], height as u64, 0));
+    }
+    let fork12 = put(&store, main[11], 12, 5);
+    let qc_for = |view: u64, block: B256| QuorumCertificate {
+        view,
+        block_hash: block,
+        ..QuorumCertificate::genesis()
+    };
+    let links = {
+        let store = Arc::clone(&store);
+        HashBoundLinks::new(move |hash: &B256| store.lock().unwrap().get(hash).cloned())
+    };
+    let resolver = MarkerResolver::new(
+        Marker::Committed {
+            hash: main[10],
+            view: 10,
+        },
+        links,
+    );
+    resolver.advance(main[15], 15);
+    assert_eq!(
+        resolver.marker(),
+        Marker::Committed {
+            hash: main[15],
+            view: 15
+        }
+    );
+    assert_eq!(
+        resolver.admit_commit(&qc_for(16, fork12)),
+        n42_consensus::committed_head::CommitAdmission::Conflict
+    );
+    assert_eq!(
+        resolver.marker(),
+        Marker::Diverged {
+            head: main[15],
+            commit: fork12
+        }
+    );
+    assert_eq!(resolver.verdict(main[16], None).label(), "diverged");
+    assert_eq!(resolver.child_verdict(main[15]).label(), "diverged");
+    assert_eq!(
+        resolver.admit_commit(&qc_for(17, main[17])),
+        n42_consensus::committed_head::CommitAdmission::Conflict
+    );
+    resolver.advance(main[17], 17);
+    assert!(
+        matches!(resolver.marker(), Marker::Diverged { .. }),
+        "a halt is not lifted by a later commit"
+    );
+}

@@ -58,6 +58,10 @@ const MAX_DECOMPRESSED_BLOCK_COMPONENT_SIZE: usize = 512 * 1024 * 1024;
 const TX_FORWARD_BATCH_TARGET: usize = 512;
 /// AM35: how often a held R2 (commit) vote is retried while held.
 const HELD_COMMIT_VOTE_RETRY: Duration = Duration::from_millis(200);
+/// devlog-283: how often a vote held by the committed-head rule is
+/// re-checked (headers can land on paths that send the engine no event).
+/// A re-check only re-evaluates the verdict; time never releases a vote.
+const COMMITTED_HEAD_RECHECK: Duration = Duration::from_millis(200);
 
 /// Rejected participant messages are logged at most once per this interval
 /// per kind, with the count suppressed since (the flood sweep of 2026-12-16
@@ -2901,6 +2905,36 @@ impl ConsensusService {
             self.pending_vote_resend = None;
             return;
         }
+        // devlog-283: a re-send runs the committed-head verdict again. A
+        // refusal drops it; a wait keeps it queued and asks again at the
+        // next re-send time (second review, finding 5).
+        let voted_block = match &pending.message {
+            n42_primitives::ConsensusMessage::Vote(vote) => Some(vote.block_hash),
+            n42_primitives::ConsensusMessage::CommitVote(vote) => Some(vote.block_hash),
+            _ => None,
+        };
+        if let Some(block) = voted_block {
+            let verdict = self.engine.committed_head_verdict(block);
+            match verdict {
+                n42_consensus::committed_head::Verdict::Allow => {}
+                n42_consensus::committed_head::Verdict::Wait(_) => {
+                    counter!("n42_committed_head_resend_waiting_total", "reason" => verdict.label())
+                        .increment(1);
+                    if let Some(next) = self.pending_vote_resend.as_mut() {
+                        next.next_at = Instant::now() + Self::vote_resend_delay();
+                    }
+                    return;
+                }
+                n42_consensus::committed_head::Verdict::Refuse(_) => {
+                    counter!("n42_committed_head_resend_dropped_total", "reason" => verdict.label())
+                        .increment(1);
+                    warn!(target: "n42::cl::committed_head", view = pending.view, %block,
+                        reason = verdict.label(), "vote re-send dropped: the committed-head rule refuses it");
+                    self.pending_vote_resend = None;
+                    return;
+                }
+            }
+        }
 
         let mut delivered_directly = false;
         if self.h2_v4_identity.is_none()
@@ -4688,6 +4722,16 @@ impl ConsensusService {
 
     /// Enables the complete H2-v4 participant profile: chain-bound POP BLS
     /// signatures in the engine plus bidirectional network conversion.
+    /// devlog-283: installs the committed-head rule's resolver in the
+    /// engine (Profile 1: seeded at start from the highest verified source).
+    pub fn with_committed_head_resolver(
+        mut self,
+        resolver: Arc<dyn n42_consensus::committed_head::CommittedHeadResolver>,
+    ) -> Self {
+        self.engine.set_committed_head_resolver(resolver);
+        self
+    }
+
     pub fn with_h2_v4_participant(
         mut self,
         identity: n42_network::h2_v4::H2V4ChainIdentity,
@@ -5557,6 +5601,16 @@ impl ConsensusService {
             };
             tokio::pin!(held_commit_retry_timer);
 
+            let committed_head_holding = self.engine.committed_head_holding();
+            let committed_head_timer = async {
+                if committed_head_holding {
+                    tokio::time::sleep(COMMITTED_HEAD_RECHECK).await
+                } else {
+                    std::future::pending::<()>().await
+                }
+            };
+            tokio::pin!(committed_head_timer);
+
             let sync_request_deadline = self
                 .sync_started_at
                 .map(|started| started + state_mgmt::sync_request_timeout());
@@ -5675,6 +5729,13 @@ impl ConsensusService {
 
                 _ = &mut held_commit_retry_timer => {
                     self.retry_held_commit_vote();
+                }
+
+                _ = &mut committed_head_timer => {
+                    if let Err(error) = self.engine.recheck_committed_head() {
+                        warn!(target: "n42::cl::committed_head", %error,
+                            "re-check of the vote held by the committed-head rule failed");
+                    }
                 }
 
                 // Recovery deadlines are independent of new consensus/network
@@ -14880,6 +14941,9 @@ mod tests {
 
     /// No CommitVote below the Round-1 watermark after a stale restart.
     mod r2_after_r1_restart;
+
+    /// devlog-283 second review: real engine + real resolver, rebuilt node.
+    mod committed_head_engine;
 
     /// Adopting a verified QC advances the view (CP1 anchor at start, a
     /// fetched commit QC); a peer's Status head starts range catch-up.

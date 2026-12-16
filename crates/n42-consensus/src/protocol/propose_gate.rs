@@ -41,6 +41,12 @@ pub enum ProposeRefusal {
     TimedOut { timeout_view: ViewNumber },
     /// AM42: catching up; votes are suspended, so no self-vote either.
     CatchingUp,
+    /// devlog-283: the committed-head marker could not be written at a
+    /// commit; the node proposes and votes no more.
+    CommitMarkerFailed,
+    /// devlog-283: a block on the lock's block would not extend the
+    /// committed head (refuse) or its ancestry is not resolved yet (wait).
+    CommittedHead(crate::committed_head::Verdict),
     /// The journal records a vote or a proposal reservation in the view
     /// (before a restart, or the view was already voted in).
     AlreadyVoted { last_voted: ViewNumber },
@@ -71,6 +77,11 @@ impl ProposeRefusal {
             Self::BelowVoteFloor { .. } => "vote_floor_am43",
             Self::TimedOut { .. } => "timed_out_e7a",
             Self::CatchingUp => "catching_up_am42",
+            Self::CommitMarkerFailed => "commit_marker_failed_dl283",
+            Self::CommittedHead(crate::committed_head::Verdict::Refuse(_)) => {
+                "committed_head_refuse_dl283"
+            }
+            Self::CommittedHead(_) => "committed_head_wait_dl283",
             Self::AlreadyVoted { .. } => "already_voted",
             Self::NotWaitingForProposal { .. } => "not_waiting_for_proposal",
             Self::NotReserved => "not_reserved",
@@ -96,6 +107,15 @@ impl std::fmt::Display for ProposeRefusal {
                 write!(f, "a Timeout was sent in view {timeout_view} (E7a)")
             }
             Self::CatchingUp => write!(f, "catching up (AM42)"),
+            Self::CommitMarkerFailed => write!(
+                f,
+                "the committed-head marker could not be written (devlog-283)"
+            ),
+            Self::CommittedHead(verdict) => write!(
+                f,
+                "the block would not be known to extend the committed head: {} (devlog-283)",
+                verdict.label()
+            ),
             Self::AlreadyVoted { last_voted } => {
                 write!(
                     f,
@@ -158,6 +178,18 @@ impl ConsensusEngine {
         }
         if self.round_state.votes_suspended() {
             return Err(ProposeRefusal::CatchingUp);
+        }
+        if self.round_state.commit_marker_failed() {
+            return Err(ProposeRefusal::CommitMarkerFailed);
+        }
+        // devlog-283: the new block (on the lock's block) must extend the
+        // committed head; a wait proposes nothing now, the next build
+        // attempt asks again.
+        let head = self
+            .committed_head
+            .child_verdict(self.round_state.locked_qc().block_hash);
+        if head != crate::committed_head::Verdict::Allow {
+            return Err(ProposeRefusal::CommittedHead(head));
         }
         if view <= self.round_state.last_voted_view() {
             return Err(ProposeRefusal::AlreadyVoted {
@@ -308,6 +340,15 @@ impl ConsensusEngine {
             ProposeRefusal::CatchingUp => {
                 tracing::warn!(target: "n42::cl::proposal", view, %block_hash, kind,
                     "not proposing while catching up (AM42)");
+            }
+            ProposeRefusal::CommitMarkerFailed => {
+                tracing::error!(target: "n42::cl::proposal", view, %block_hash, kind,
+                    "not proposing: the committed-head marker write failed (devlog-283)");
+            }
+            ProposeRefusal::CommittedHead(verdict) => {
+                tracing::warn!(target: "n42::cl::proposal", view, %block_hash, kind,
+                    reason = verdict.label(),
+                    "not proposing: the block would not be known to extend the committed head (devlog-283)");
             }
             ProposeRefusal::AlreadyVoted { last_voted } => {
                 tracing::warn!(target: "n42::cl::proposal", view, last_voted, %block_hash, kind,
@@ -490,6 +531,13 @@ mod tests {
         let (mut engine, _rx, _) = leader();
         engine.set_catching_up(true);
         assert_eq!(engine.may_propose(5), Err(ProposeRefusal::CatchingUp));
+        // devlog-283: a failed committed-head marker write.
+        let (mut engine, _rx, _) = leader();
+        engine.round_state.fail_commit_marker();
+        assert_eq!(
+            engine.may_propose(5),
+            Err(ProposeRefusal::CommitMarkerFailed)
+        );
         // A journalled vote or reservation in the view (restart).
         let (engine, _rx, _) = engine_at(1, 5, 5);
         assert_eq!(
