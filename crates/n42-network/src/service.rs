@@ -355,6 +355,18 @@ fn gov5_direct_source_authorized(
     trusted || routed_validators.contains_key(&peer) || authenticated_validators.contains_key(&peer)
 }
 
+/// Issue 15 phase 1 (see `NetworkService::consensus_members`): outside
+/// unbound mode the transport bindings decide, so everything passes here; in
+/// unbound mode an empty member set keeps the open behaviour, a non-empty one
+/// admits only its members.
+fn consensus_source_admitted(
+    unbound_signed_validators: bool,
+    members: &HashSet<PeerId>,
+    peer: &PeerId,
+) -> bool {
+    !unbound_signed_validators || members.is_empty() || members.contains(peer)
+}
+
 /// Peers that receive this node's direct H2-v4 fan-out (hotstuff_direct
 /// messages or block pushes). With validator PeerId bindings these are the
 /// routed validators; a Profile-1 node without bindings cannot tell which
@@ -1683,6 +1695,15 @@ pub struct NetworkService {
     /// transport id. Direct H2-v4 traffic is accepted from any connected peer
     /// and this node's direct fan-out goes to every capable peer.
     unbound_signed_validators: bool,
+    /// Issue 15 phase 1: in unbound mode, the PeerIds configured as the other
+    /// members (`N42_TRUSTED_PEERS`, by id). When non-empty, consensus traffic
+    /// (direct `hotstuff_direct` / `block_push`, and gossip on the consensus,
+    /// H2-v4 and Gov5 block topics by propagation source) from any other peer
+    /// is refused before decoding. Empty keeps the open behaviour (the node
+    /// logs an ERROR at start). Fixed at start; never grown from traffic.
+    consensus_members: HashSet<PeerId>,
+    /// Rate-limited log of refused inbound messages (issue 15 item 6).
+    refusals: crate::refusal_log::RefusalLog,
     /// Connected peers that advertised Gov5 `hotstuff_direct` in Identify.
     gov5_hotstuff_direct_peers: HashSet<PeerId>,
     /// Connected peers that advertised Gov5 `block_push` in Identify.
@@ -2210,6 +2231,11 @@ impl NetworkService {
             my_validator_index: None,
             validator_count: 0,
             unbound_signed_validators: false,
+            consensus_members: HashSet::new(),
+            refusals: crate::refusal_log::RefusalLog::new(
+                "network",
+                crate::refusal_log::DEFAULT_WINDOW,
+            ),
             gov5_hotstuff_direct_peers: HashSet::new(),
             gov5_block_push_peers: HashSet::new(),
         };
@@ -2268,9 +2294,41 @@ impl NetworkService {
         self.unbound_signed_validators
     }
 
+    /// Issue 15 phase 1: sets the member PeerIds of an unbound Profile-1 node
+    /// (see `consensus_members`). Only after
+    /// [`Self::trust_signed_messages_without_peer_bindings`]; this node's own
+    /// id is ignored.
+    pub fn set_consensus_members(
+        &mut self,
+        members: impl IntoIterator<Item = PeerId>,
+    ) -> eyre::Result<()> {
+        if !self.unbound_signed_validators {
+            return Err(eyre::eyre!(
+                "a consensus member set is only for an unbound Profile-1 node"
+            ));
+        }
+        let me = *self.swarm.local_peer_id();
+        self.consensus_members = members.into_iter().filter(|peer| *peer != me).collect();
+        metrics::gauge!("n42_consensus_member_set_size").set(self.consensus_members.len() as f64);
+        Ok(())
+    }
+
+    /// Whether consensus traffic from `peer` may enter: always outside
+    /// unbound mode (bindings decide there), else when no member set is
+    /// configured or `peer` is in it.
+    fn consensus_source_admitted(&self, peer: &PeerId) -> bool {
+        consensus_source_admitted(
+            self.unbound_signed_validators,
+            &self.consensus_members,
+            peer,
+        )
+    }
+
     fn gov5_direct_inbound_authorized(&self, peer: PeerId) -> bool {
-        self.unbound_signed_validators
-            || gov5_direct_source_authorized(
+        if self.unbound_signed_validators {
+            return self.consensus_source_admitted(&peer);
+        }
+        gov5_direct_source_authorized(
                 peer,
                 self.reconnection.is_trusted(&peer),
                 &self.peer_validator_map,
@@ -2438,6 +2496,7 @@ impl NetworkService {
                     #[cfg(feature = "test-hooks")]
                     self.maybe_publish_gossip_oversize();
                     self.reconnect_due_peers();
+                    self.refusals.flush();
                 }
                 _ = dht_refresh_interval.tick() => {
                     if let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut() {
@@ -3117,6 +3176,14 @@ impl NetworkService {
         )
     }
 
+    /// Topics whose messages feed consensus: the native consensus topic, the
+    /// H2-v4 topic and the Gov5 block topic.
+    fn is_consensus_bearing_topic(&self, topic: &gossipsub::TopicHash) -> bool {
+        *topic == self.consensus_topic_hash
+            || self.h2_v4_topic_hash.as_ref() == Some(topic)
+            || self.gov5_block_topic_hash.as_ref() == Some(topic)
+    }
+
     fn handle_gossipsub_message(
         &mut self,
         source: PeerId,
@@ -3124,6 +3191,24 @@ impl NetworkService {
         message: gossipsub::Message,
     ) {
         metrics::counter!("n42_gossipsub_messages_received").increment(1);
+        // Issue 15 phase 1: consensus-bearing topics from a non-member
+        // relay are ignored before decoding (no forward, no event). Members
+        // relay each other's messages, so the propagation source of honest
+        // consensus traffic is always a member.
+        if self.profile1.is_some()
+            && !self.consensus_source_admitted(&source)
+            && self.is_consensus_bearing_topic(&message.topic)
+        {
+            metrics::counter!("n42_consensus_non_member_refused_total", "path" => "gossip")
+                .increment(1);
+            self.refusals.record(source, "gossip_non_member", &message.topic);
+            self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
+                &message_id,
+                &source,
+                gossipsub::MessageAcceptance::Ignore,
+            );
+            return;
+        }
         tracing::info!(target: "n42::net", %source, topic = %message.topic, bytes = message.data.len(), "gossipsub message received");
         // The topic hash string is bounded by the subscribed set (G2 only on
         // Profile 1), so it is safe as a metric label.
@@ -3194,7 +3279,7 @@ impl NetworkService {
         );
 
         if !matches!(acceptance, Accept) {
-            tracing::warn!(%source, "rejected invalid gossipsub message");
+            self.refusals.record(source, "gossip_invalid", &message.topic);
             return (acceptance, None);
         }
 
@@ -4269,11 +4354,10 @@ impl NetworkService {
                         "reason" => "unauthorized"
                     )
                     .increment(1);
-                    tracing::warn!(
-                        target: "n42::interop::block",
-                        %peer,
-                        bytes = request.rlp.len(),
-                        "rejected Gov5 direct block push from an unbound peer"
+                    self.refusals.record(
+                        peer,
+                        "direct_block_push_unauthorized",
+                        format_args!("{} bytes", request.rlp.len()),
                     );
                     let _ = self
                         .swarm
@@ -4344,11 +4428,10 @@ impl NetworkService {
                 if !self.gov5_direct_inbound_authorized(peer) {
                     metrics::counter!("n42_gov5_h2_direct_rejected_total", "reason" => "unauthorized")
                         .increment(1);
-                    tracing::warn!(
-                        target: "n42::interop::h2v4",
-                        %peer,
-                        bytes = request.data.len(),
-                        "rejected Gov5 direct consensus message from an unbound peer"
+                    self.refusals.record(
+                        peer,
+                        "direct_consensus_unauthorized",
+                        format_args!("{} bytes", request.data.len()),
                     );
                     let _ = self
                         .swarm
