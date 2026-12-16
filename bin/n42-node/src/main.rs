@@ -3021,6 +3021,13 @@ fn main() {
         let durable_lock_record = persistence::load_durable_lock_record(&vote_log_path)
             .map_err(|e| eyre::eyre!("failed to read durable consensus lock: {e}"))?;
         let durable_lock = durable_lock_record.as_ref().map(|(qc, _)| qc.clone());
+        // §5.1(b) ruling: a marked all-zero vote log beside a durable lock
+        // (a crash before the first vote record, or a voted log replaced by
+        // a marked empty one) signs nothing at or below the restart view.
+        let hold_votes_through_restart = journal_state == persistence::JournalState::Missing
+            && durable_lock.is_some()
+            && persistence::load_journal_open(&vote_log_path)
+                .map_err(|e| eyre::eyre!("failed to read the journal-open marker: {e}"))?;
 
         let initial_validator_infos = initial_validator_set.validator_infos();
         let startup_epoch_manager = build_epoch_manager(
@@ -4913,6 +4920,14 @@ fn main() {
                         consensus_engine.abstain_without_vote_floor();
                     }
                     persistence::VoteFloorPlan::None => {
+                        // A start without a journal and a floor writes the lock
+                        // before any vote record (AM35); the marker lets the next
+                        // start tell that from a partial journal (AM43 rule 5).
+                        if journal_state == persistence::JournalState::Missing {
+                            persistence::record_journal_open(&vote_log_path).map_err(|e| {
+                                eyre::eyre!("failed to journal the journal-open marker: {e}")
+                            })?;
+                        }
                         info!(target: "n42::cli", journal = ?journal_state, "AM43: effective vote floor 0 (journal vote clocks only)");
                     }
                 }
@@ -5526,6 +5541,12 @@ fn main() {
                     eyre::eyre!("refusing to start: AM48 1.5b restart view: {e}")
                 })?;
                 info!(target: "n42::cli", persisted_view = restart.persisted, restart_view = restart.view, source = ?restart.source, unverified_lock = ?restart.unverified_lock, unverified_committed = ?restart.unverified_committed, "AM48 1.5b restart view");
+                if hold_votes_through_restart {
+                    let floor = orchestrator.hold_votes_through(restart.view).map_err(|e| {
+                        eyre::eyre!("refusing to start: failed to journal the vote floor: {e}")
+                    })?;
+                    warn!(target: "n42::cli", floor, restart_view = restart.view, "§5.1(b): marked empty vote log beside a durable lock; no vote at or below view {floor}");
+                }
                 refuse_profile1_unverified_restart(
                     profile1_node,
                     &restart,
