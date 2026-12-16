@@ -130,6 +130,9 @@ pub struct MarkerResolver<L> {
     marker: ArcSwap<Marker>,
     links: L,
     max_walk: u64,
+    /// The identity and set embedded CommitQCs are verified against when
+    /// the resolver re-seeds after start (second review, findings 1 and 5).
+    reseed: Option<(n42_network::h2_v4::H2V4ChainIdentity, ValidatorSet)>,
 }
 
 impl<L: ChainView + Send + Sync> MarkerResolver<L> {
@@ -138,7 +141,40 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             marker: ArcSwap::from_pointee(marker),
             links,
             max_walk: MAX_WALK,
+            reseed: None,
         }
+    }
+
+    /// Re-seeds from the CommitQCs embedded in headers when a block becomes
+    /// known while the marker is [`Marker::Genesis`] or
+    /// [`Marker::Unavailable`].
+    pub fn with_reseed(
+        mut self,
+        identity: n42_network::h2_v4::H2V4ChainIdentity,
+        validator_set: ValidatorSet,
+    ) -> Self {
+        self.reseed = Some((identity, validator_set));
+        self
+    }
+
+    fn set(&self, marker: Marker) {
+        // One writer: the engine's thread (advance after the marker write,
+        // note_block on import/check events).
+        self.marker.store(Arc::new(marker));
+        metrics::gauge!("n42_committed_head_seed_unavailable").set(
+            if marker == Marker::Unavailable {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        metrics::gauge!("n42_committed_head_diverged").set(
+            if matches!(marker, Marker::Diverged { .. }) {
+                1.0
+            } else {
+                0.0
+            },
+        );
     }
 
     pub fn marker(&self) -> Marker {
@@ -155,7 +191,7 @@ impl<L> std::fmt::Debug for MarkerResolver<L> {
     }
 }
 
-impl<L: ChainView + Send + Sync> CommittedHeadResolver for MarkerResolver<L> {
+impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerResolver<L> {
     fn verdict(&self, block: B256, parent: Option<B256>) -> Verdict {
         n42_consensus::committed_head::verdict(
             self.marker(),
@@ -177,12 +213,102 @@ impl<L: ChainView + Send + Sync> CommittedHeadResolver for MarkerResolver<L> {
 
     /// C advanced to a block this node committed (its CommitQC was verified
     /// on the commit path and the marker written). Monotone by view; an
-    /// unavailable marker is replaced by the first commit.
+    /// unavailable or genesis marker is replaced by the first commit.
+    ///
+    /// The new commit must extend C (design point 3). A verified commit that
+    /// conflicts with C (another block at C's height, or not C's
+    /// descendant) is divergence evidence: the marker becomes
+    /// [`Marker::Diverged`], every gated vote and proposal is refused, and an
+    /// ERROR is logged. When the links to decide it are missing, the commit
+    /// (verified by a quorum) is taken with a WARN.
     fn advance(&self, hash: B256, view: u64) {
-        self.marker.rcu(|current| match **current {
-            Marker::Committed { view: at, .. } if at >= view => Arc::clone(current),
-            _ => Arc::new(Marker::Committed { hash, view }),
-        });
+        let current = self.marker();
+        let head = match current {
+            Marker::Diverged { .. } => return,
+            Marker::Committed { view: at, .. } if at >= view => return,
+            Marker::Committed { hash: head, .. } => head,
+            Marker::Genesis | Marker::Unavailable => {
+                self.set(Marker::Committed { hash, view });
+                return;
+            }
+        };
+        match n42_consensus::committed_head::verdict(
+            current,
+            &self.links,
+            hash,
+            None,
+            self.max_walk,
+        ) {
+            Verdict::Allow => self.set(Marker::Committed { hash, view }),
+            Verdict::Refuse(reason) => {
+                self.set(Marker::Diverged { head, commit: hash });
+                tracing::error!(
+                    target: "n42::cl::committed_head",
+                    %head,
+                    commit = %hash,
+                    view,
+                    reason = Verdict::Refuse(reason).label(),
+                    "a verified commit does not extend the committed head: divergence \
+                     evidence; this node refuses every vote and proposal until restarted \
+                     (devlog-283 point 3)"
+                );
+            }
+            Verdict::Wait(reason) => {
+                tracing::warn!(
+                    target: "n42::cl::committed_head",
+                    %head,
+                    commit = %hash,
+                    view,
+                    reason = Verdict::Wait(reason).label(),
+                    "commit taken as the committed head without the links to check that it \
+                     extends the previous one"
+                );
+                self.set(Marker::Committed { hash, view });
+            }
+        }
+    }
+
+    /// Second review, findings 1 and 5: with no verified C, a newly known
+    /// block is a chance to find one on the walk down from it. A Genesis
+    /// marker closes once a block above height 1 is known (from then on
+    /// only a verified commit opens voting).
+    fn note_block(&self, hash: B256) {
+        let marker = self.marker();
+        if !matches!(marker, Marker::Genesis | Marker::Unavailable) {
+            return;
+        }
+        let Some(link) = self.links.link(hash) else {
+            return;
+        };
+        if marker == Marker::Genesis && link.height < 2 {
+            return;
+        }
+        if let Some((identity, set)) = &self.reseed {
+            let mut skipped = Vec::new();
+            if let Some((view, block)) =
+                embedded_commit(&self.links, hash, *identity, set, &mut skipped)
+            {
+                self.set(Marker::Committed { hash: block, view });
+                tracing::info!(
+                    target: "n42::cl::committed_head",
+                    %block,
+                    view,
+                    from = %hash,
+                    "committed head found on the walk from a new block (devlog-283)"
+                );
+                return;
+            }
+        }
+        if marker == Marker::Genesis {
+            self.set(Marker::Unavailable);
+            tracing::warn!(
+                target: "n42::cl::committed_head",
+                block = %hash,
+                height = link.height,
+                "a block above height 1 is known and no verified commit: votes wait for one \
+                 (devlog-283)"
+            );
+        }
     }
 }
 
@@ -261,6 +387,46 @@ pub struct Seed {
     pub skipped: Vec<(SeedSource, String)>,
 }
 
+/// The highest commit-domain-verified CommitQC embedded in a header on the
+/// hash-linked walk down from `head` (at most [`MAX_WALK`] headers) whose
+/// certified block is itself on that walk: `(view, certified block)`, never
+/// the header carrying it. Lower ones cost no BLS work.
+fn embedded_commit<C: ChainView + EmbeddedQcs + ?Sized>(
+    chain: &C,
+    head: B256,
+    identity: n42_network::h2_v4::H2V4ChainIdentity,
+    validator_set: &ValidatorSet,
+    skipped: &mut Vec<(SeedSource, String)>,
+) -> Option<(u64, B256)> {
+    let mut on_walk = std::collections::HashSet::new();
+    let mut carried = Vec::new();
+    let mut block = head;
+    for _ in 0..=MAX_WALK {
+        let Some(link) = chain.link(block) else { break };
+        on_walk.insert(block);
+        if let Some(qc) = chain.embedded_qc(block) {
+            carried.push(qc);
+        }
+        if link.height == 0 {
+            break;
+        }
+        block = link.parent;
+    }
+    carried.sort_by_key(|qc| std::cmp::Reverse(qc.view));
+    for qc in carried {
+        if !on_walk.contains(&qc.block_hash) {
+            continue;
+        }
+        match crate::h2_finality::verify_h2_v4_sync_anchor(&qc, identity, validator_set) {
+            crate::h2_finality::H2V4AnchorVerdict::Verified => {
+                return Some((qc.view, qc.block_hash));
+            }
+            verdict => skipped.push((SeedSource::EmbeddedHeaderQc, format!("{verdict:?}"))),
+        }
+    }
+    None
+}
+
 /// devlog-283 step 2c: C at start, read-only (the marker file is written by
 /// the first commit of this run, never by the seed).
 ///
@@ -307,38 +473,11 @@ pub fn seed_marker<C: ChainView + EmbeddedQcs>(
             check(source, qc, &mut skipped);
         }
     }
-    if let Some(head) = inputs.head {
-        // The hash-linked walk down from the head: every header on it is
-        // bound to its child by hash.
-        let mut on_walk = std::collections::HashSet::new();
-        let mut carried = Vec::new();
-        let mut block = head;
-        for _ in 0..=MAX_WALK {
-            let Some(link) = chain.link(block) else { break };
-            on_walk.insert(block);
-            if let Some(qc) = chain.embedded_qc(block) {
-                carried.push(qc);
-            }
-            if link.height == 0 {
-                break;
-            }
-            block = link.parent;
-        }
-        // Highest first; the first that verifies and certifies a block on
-        // the walk wins (no BLS work for lower ones).
-        carried.sort_by_key(|qc| std::cmp::Reverse(qc.view));
-        for qc in carried {
-            if !on_walk.contains(&qc.block_hash) {
-                continue;
-            }
-            match crate::h2_finality::verify_h2_v4_sync_anchor(&qc, identity, validator_set) {
-                crate::h2_finality::H2V4AnchorVerdict::Verified => {
-                    offer(SeedSource::EmbeddedHeaderQc, qc.view, qc.block_hash);
-                    break;
-                }
-                verdict => skipped.push((SeedSource::EmbeddedHeaderQc, format!("{verdict:?}"))),
-            }
-        }
+    if let Some(head) = inputs.head
+        && let Some((view, block)) =
+            embedded_commit(chain, head, identity, validator_set, &mut skipped)
+    {
+        offer(SeedSource::EmbeddedHeaderQc, view, block);
     }
     let seed = match best {
         Some((view, hash, source)) => Seed {
@@ -428,7 +567,10 @@ mod tests {
         hashes
     }
 
-    fn resolver(store: Arc<Store>, marker: Marker) -> MarkerResolver<impl ChainView + Send + Sync> {
+    fn resolver(
+        store: Arc<Store>,
+        marker: Marker,
+    ) -> MarkerResolver<impl ChainView + EmbeddedQcs + Send + Sync> {
         MarkerResolver::new(
             marker,
             HashBoundLinks::new(move |hash: &B256| store.0.lock().unwrap().get(hash).cloned()),
@@ -745,6 +887,35 @@ mod tests {
         let got = seed(&inputs, &chain);
         assert_eq!(got.marker, at(&main, 15));
         assert_eq!(got.skipped[0].0, SeedSource::EmbeddedHeaderQc);
+    }
+
+    /// Second review, findings 1 and 5: after start, a newly known block
+    /// re-seeds a Genesis or Unavailable resolver from the verified CommitQCs
+    /// on the walk down from it; without one, Genesis closes to Unavailable.
+    #[test]
+    fn a_new_block_reseeds_or_closes_genesis() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 20, 1);
+        let mut chain = seed_chain(Arc::clone(&store));
+        let resolver = MarkerResolver::new(Marker::Genesis, seed_chain(Arc::clone(&store)))
+            .with_reseed(identity(), set());
+        resolver.note_block(main[1]);
+        assert_eq!(resolver.marker(), Marker::Genesis, "height 1 keeps genesis");
+        resolver.note_block(main[20]);
+        assert_eq!(
+            resolver.marker(),
+            Marker::Unavailable,
+            "a block above height 1 with nothing verified on its walk"
+        );
+        // A header carrying a verified CommitQC for main[15] arrives.
+        chain.embedded.insert(main[16], h2_commit_qc(15, main[15]));
+        let resolver =
+            MarkerResolver::new(Marker::Unavailable, chain).with_reseed(identity(), set());
+        resolver.note_block(main[20]);
+        assert_eq!(resolver.marker(), at(&main, 15));
+        // Committed: a note changes nothing.
+        resolver.note_block(main[3]);
+        assert_eq!(resolver.marker(), at(&main, 15));
     }
 
     /// Coordinator condition (4) and genesis: nothing verified on a chain

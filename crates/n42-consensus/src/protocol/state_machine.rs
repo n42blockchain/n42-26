@@ -5612,6 +5612,84 @@ mod tests {
         assert_eq!(commit_votes(&mut rx), 1);
     }
 
+    /// Profile 1 (execution-gated Round 1): a vote held by the rule at the
+    /// import-gated release, or again at the rejoin's standing-proposal
+    /// revisit, is released by the re-check through
+    /// `release_import_gated_vote` (second review, finding 5).
+    #[test]
+    fn test_committed_head_held_profile1_vote_is_released_by_the_recheck() {
+        let (mut engine, _sks, _vs, mut rx) = make_engine(4, 3);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        let resolver = Scripted::new(WAIT);
+        engine.set_committed_head_resolver(resolver.clone());
+        let parent = B256::repeat_byte(0x60);
+        let block = B256::repeat_byte(0x61);
+        engine.pending_proposal = Some(PendingProposal {
+            view: 1,
+            block_hash: block,
+            justify_block: parent,
+            justify_view: 0,
+            alt_justifies: Vec::new(),
+        });
+        engine.on_block_imported(block, Some(parent)).unwrap();
+        engine.on_block_checked(block, parent).unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+        assert!(
+            matches!(
+                engine.committed_head_held,
+                Some(HeadHeld::Round1 { view: 1, block: b }) if b == block
+            ),
+            "the import-gated vote is held"
+        );
+        // The rejoin's revisit reaches the gate again and holds it again.
+        engine.revisit_standing_proposal().unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+        assert!(engine.committed_head_held.is_some());
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert_eq!(votes_out(&mut rx), vec![(1, block)]);
+        assert!(engine.committed_head_held.is_none());
+    }
+
+    /// The leader's own CommitVote: refused is not held and leaves no R2
+    /// watermark; a wait is held and the re-check passes the gate.
+    #[test]
+    fn test_committed_head_gates_the_leader_commit_vote() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 0);
+        let view = (1..20).find(|v| engine.is_leader_for_view(*v)).unwrap();
+        if view > 1 {
+            engine.advance_to_view(view).unwrap();
+        }
+        let block = B256::repeat_byte(0x62);
+        engine.prepare_qc = Some(build_test_prepare_qc(view, block, &sks, &vs, &[0, 1, 2]));
+        let resolver = Scripted::new(REFUSE);
+        engine.set_committed_head_resolver(resolver.clone());
+        engine.cast_leader_commit_self_vote(view, block).unwrap();
+        assert!(
+            engine.committed_head_held.is_none(),
+            "a refusal is not held"
+        );
+        assert_eq!(engine.round_state.last_commit_voted_view(), 0);
+        assert!(engine.held_self_commit_vote.is_none());
+
+        resolver.set(WAIT);
+        engine.cast_leader_commit_self_vote(view, block).unwrap();
+        assert!(matches!(
+            engine.committed_head_held,
+            Some(HeadHeld::LeaderCommit { view: v, block: b }) if v == view && b == block
+        ));
+        assert_eq!(engine.round_state.last_commit_voted_view(), 0);
+
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert!(engine.committed_head_held.is_none());
+        assert!(
+            engine.round_state.last_commit_voted_view() == view
+                || engine.held_self_commit_vote == Some((view, block)),
+            "past the gate: commit-voted, or held for the block data (AM35)"
+        );
+    }
+
     /// A leader proposes no block that would not extend C (refuse or wait).
     #[test]
     fn test_committed_head_gates_the_proposal() {

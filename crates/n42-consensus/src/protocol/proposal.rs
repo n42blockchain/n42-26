@@ -142,6 +142,17 @@ impl ConsensusEngine {
             self.log_propose_refusal(view, block_hash, refusal);
             return Ok(());
         }
+        // devlog-283 (second review, finding 3): the built block itself must
+        // extend C on its parent, the lock's block, without relying on the
+        // orchestrator's payload filter.
+        let verdict = self
+            .committed_head
+            .verdict(block_hash, Some(self.round_state.locked_qc().block_hash));
+        if verdict != crate::committed_head::Verdict::Allow {
+            let refusal = super::propose_gate::ProposeRefusal::CommittedHead(verdict);
+            self.log_propose_refusal(view, block_hash, refusal);
+            return Ok(());
+        }
         // The view's durable reservation (Round-1 watermark, fsync) precedes
         // the signature. The orchestrator reserved it before the build; a
         // caller that did not is reserved here.
@@ -888,7 +899,9 @@ impl ConsensusEngine {
             tracing::info!(target: "n42::interop::h2v4", view = held.view, %block_hash, "block executed, casting the held commit vote");
             self.process_prepare_qc(held)?;
         }
-        // devlog-283: an import can resolve a held vote's ancestry.
+        // devlog-283: an import can resolve a held vote's ancestry, and a
+        // resolver with no verified C may find one on the walk from it.
+        self.committed_head.note_block(block_hash);
         self.recheck_committed_head()
     }
 
@@ -966,6 +979,7 @@ impl ConsensusEngine {
         self.checked_parents.insert(block_hash, parent_hash);
         self.release_import_gated_vote(block_hash)?;
         // devlog-283: a checked parent can resolve a held vote's ancestry.
+        self.committed_head.note_block(block_hash);
         self.recheck_committed_head()
     }
 

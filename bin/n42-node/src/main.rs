@@ -5268,7 +5268,8 @@ fn main() {
                             &initial_validator_set,
                         );
                         orchestrator = orchestrator.with_committed_head_resolver(Arc::new(
-                            MarkerResolver::new(seed.marker, native_header_links()),
+                            MarkerResolver::new(seed.marker, native_header_links())
+                                .with_reseed(identity, initial_validator_set.clone()),
                         ));
                     }
                     if let Some(qc) = cp1_anchor_qc.clone() {

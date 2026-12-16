@@ -2874,8 +2874,9 @@ impl ConsensusService {
             self.pending_vote_resend = None;
             return;
         }
-        // devlog-283: a re-send runs the committed-head verdict again and is
-        // dropped unless it still allows.
+        // devlog-283: a re-send runs the committed-head verdict again. A
+        // refusal drops it; a wait keeps it queued and asks again at the
+        // next re-send time (second review, finding 5).
         let voted_block = match &pending.message {
             n42_primitives::ConsensusMessage::Vote(vote) => Some(vote.block_hash),
             n42_primitives::ConsensusMessage::CommitVote(vote) => Some(vote.block_hash),
@@ -2883,13 +2884,24 @@ impl ConsensusService {
         };
         if let Some(block) = voted_block {
             let verdict = self.engine.committed_head_verdict(block);
-            if verdict != n42_consensus::committed_head::Verdict::Allow {
-                counter!("n42_committed_head_resend_dropped_total", "reason" => verdict.label())
-                    .increment(1);
-                warn!(target: "n42::cl::committed_head", view = pending.view, %block,
-                    reason = verdict.label(), "vote re-send dropped: the committed-head rule no longer allows it");
-                self.pending_vote_resend = None;
-                return;
+            match verdict {
+                n42_consensus::committed_head::Verdict::Allow => {}
+                n42_consensus::committed_head::Verdict::Wait(_) => {
+                    counter!("n42_committed_head_resend_waiting_total", "reason" => verdict.label())
+                        .increment(1);
+                    if let Some(next) = self.pending_vote_resend.as_mut() {
+                        next.next_at = Instant::now() + Self::vote_resend_delay();
+                    }
+                    return;
+                }
+                n42_consensus::committed_head::Verdict::Refuse(_) => {
+                    counter!("n42_committed_head_resend_dropped_total", "reason" => verdict.label())
+                        .increment(1);
+                    warn!(target: "n42::cl::committed_head", view = pending.view, %block,
+                        reason = verdict.label(), "vote re-send dropped: the committed-head rule refuses it");
+                    self.pending_vote_resend = None;
+                    return;
+                }
             }
         }
 
@@ -14892,6 +14904,9 @@ mod tests {
 
     /// No CommitVote below the Round-1 watermark after a stale restart.
     mod r2_after_r1_restart;
+
+    /// devlog-283 second review: real engine + real resolver, rebuilt node.
+    mod committed_head_engine;
 
     /// Adopting a verified QC advances the view (CP1 anchor at start, a
     /// fetched commit QC); a peer's Status head starts range catch-up.
