@@ -295,6 +295,12 @@ pub struct VerifiedAnchor {
     pub next: RawHeader,
     /// Headers max(P-255, 1)..P-1, ascending.
     pub ancestors: Vec<RawHeader>,
+    /// Headers P+2..=Q (Q: the anchor QC's block; empty when Q = P+1),
+    /// ascending; each links to its parent and Q is certified by the anchor
+    /// QC. devlog-283: the init stores them so a committed head seeded at Q
+    /// is known at start; P+1 itself is stored by its import at start
+    /// (`next`, next-block amendment rule 4), as before.
+    pub above_next: Vec<RawHeader>,
     /// The anchor QC's view.
     pub qc_view: u64,
     /// The anchor Commit QC itself (verified above).
@@ -493,11 +499,13 @@ pub fn check_anchor(
         );
     }
 
+    let above_next = headers.split_off(at(p + 2).min(headers.len()));
     headers.truncate(at(p));
     Ok(VerifiedAnchor {
         pivot,
         next,
         ancestors: headers,
+        above_next,
         qc_view: qc.view,
         qc,
         qc_block,

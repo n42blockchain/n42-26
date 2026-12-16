@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use alloy_primitives::{B256, keccak256};
 use arc_swap::ArcSwap;
-use n42_consensus::committed_head::{ChainView, CommittedHeadResolver, Link, Marker, Verdict};
 use n42_consensus::ValidatorSet;
+use n42_consensus::committed_head::{ChainView, CommittedHeadResolver, Link, Marker, Verdict};
 use n42_consensus::protocol::quorum::{ConsensusSigningProfile, verify_commit_qc_with_profile};
 use n42_primitives::consensus::QuorumCertificate;
 
@@ -170,6 +170,203 @@ impl<L: ChainView + Send + Sync> CommittedHeadResolver for MarkerResolver<L> {
             self.max_walk,
         )
     }
+}
+
+/// devlog-283 step 2c: where a seeded C came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedSource {
+    Marker,
+    SnapshotCommit,
+    CommitDomainLock,
+    Cp1Anchor,
+    EmbeddedHeaderQc,
+}
+
+impl SeedSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            SeedSource::Marker => "marker",
+            SeedSource::SnapshotCommit => "snapshot_last_committed_qc",
+            SeedSource::CommitDomainLock => "locked_qc_commit_domain",
+            SeedSource::Cp1Anchor => "cp1_anchor_qc",
+            SeedSource::EmbeddedHeaderQc => "embedded_header_qc",
+        }
+    }
+}
+
+/// The certificate a stored Profile-1 header embeds (B1), read through a
+/// hash-bound lookup; `None` when the header is unknown or carries none.
+pub trait EmbeddedQcs {
+    fn embedded_qc(&self, block: B256) -> Option<n42_network::h2_wire::H2QuorumCertificate>;
+}
+
+impl<F> EmbeddedQcs for HashBoundLinks<F>
+where
+    F: Fn(&B256) -> Option<Arc<[u8]>> + Send + Sync,
+{
+    fn embedded_qc(&self, block: B256) -> Option<n42_network::h2_wire::H2QuorumCertificate> {
+        let raw = (self.load)(&block)?;
+        if keccak256(&raw) != block {
+            return None;
+        }
+        let header = n42_chainspec::profile1::Profile1Header::decode(&raw).ok()?;
+        if header.header.number == 0 {
+            return None;
+        }
+        let extra = header.extra().ok()?;
+        if extra.qc.is_empty() {
+            return None;
+        }
+        n42_network::h2_wire::decode_h2_qc(extra.qc).ok()
+    }
+}
+
+/// What a start knows before C is seeded. Every certificate is unverified
+/// here; [`seed_marker`] verifies each one.
+#[derive(Debug, Default)]
+pub struct SeedInputs {
+    /// `committed_head.bin`: `Err` when unreadable.
+    pub marker: Option<Result<QuorumCertificate, String>>,
+    /// The consensus snapshot's `last_committed_qc`.
+    pub snapshot_commit: Option<QuorumCertificate>,
+    /// `locked_qc.bin`; counts only when it verifies in the commit domain.
+    pub lock: Option<QuorumCertificate>,
+    /// The CP1 anchor Commit QC bound to this datadir.
+    pub cp1_anchor: Option<QuorumCertificate>,
+    /// The stored head, where the embedded-QC walk starts.
+    pub head: Option<B256>,
+    /// Whether the chain holds any block above genesis.
+    pub chain_has_blocks: bool,
+}
+
+/// The seeded marker, where it came from, and the candidates skipped.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Seed {
+    pub marker: Marker,
+    pub source: Option<SeedSource>,
+    pub skipped: Vec<(SeedSource, String)>,
+}
+
+/// devlog-283 step 2c: C at start, read-only (the marker file is written by
+/// the first commit of this run, never by the seed).
+///
+/// C is the highest candidate that verifies as a CommitQC: commit domain,
+/// zero changes hash, a quorum of `validator_set` (Profile 1: the genesis
+/// set). Candidates: the marker, the snapshot's last CommitQC, the lock
+/// (only in the commit domain: a Round-1 lock never stands in), the CP1
+/// anchor, and the QCs embedded in headers on the hash-linked walk down from
+/// the stored head (at most [`MAX_WALK`] headers). An embedded QC counts
+/// only when the block it certifies is itself on that walk, and C is then
+/// that certified block, never the header carrying it. No candidate on a
+/// chain with blocks: unavailable (votes wait), with an ERROR line.
+pub fn seed_marker<C: ChainView + EmbeddedQcs>(
+    inputs: &SeedInputs,
+    chain: &C,
+    identity: n42_network::h2_v4::H2V4ChainIdentity,
+    validator_set: &ValidatorSet,
+) -> Seed {
+    let profile = ConsensusSigningProfile::H2V4(identity);
+    let mut best: Option<(u64, B256, SeedSource)> = None;
+    let mut skipped = Vec::new();
+    let mut offer = |source: SeedSource, view: u64, block: B256| {
+        if best.is_none_or(|(at, _, _)| view > at) {
+            best = Some((view, block, source));
+        }
+    };
+    let mut check = |source: SeedSource, qc: &QuorumCertificate, skipped: &mut Vec<_>| {
+        match verify_commit_qc_with_profile(qc, validator_set, &B256::ZERO, profile) {
+            Ok(()) => offer(source, qc.view, qc.block_hash),
+            Err(error) => skipped.push((source, error.to_string())),
+        }
+    };
+    match &inputs.marker {
+        Some(Ok(qc)) => check(SeedSource::Marker, qc, &mut skipped),
+        Some(Err(error)) => skipped.push((SeedSource::Marker, error.clone())),
+        None => {}
+    }
+    for (source, qc) in [
+        (SeedSource::SnapshotCommit, &inputs.snapshot_commit),
+        (SeedSource::CommitDomainLock, &inputs.lock),
+        (SeedSource::Cp1Anchor, &inputs.cp1_anchor),
+    ] {
+        if let Some(qc) = qc {
+            check(source, qc, &mut skipped);
+        }
+    }
+    if let Some(head) = inputs.head {
+        // The hash-linked walk down from the head: every header on it is
+        // bound to its child by hash.
+        let mut on_walk = std::collections::HashSet::new();
+        let mut carried = Vec::new();
+        let mut block = head;
+        for _ in 0..=MAX_WALK {
+            let Some(link) = chain.link(block) else { break };
+            on_walk.insert(block);
+            if let Some(qc) = chain.embedded_qc(block) {
+                carried.push(qc);
+            }
+            if link.height == 0 {
+                break;
+            }
+            block = link.parent;
+        }
+        // Highest first; the first that verifies and certifies a block on
+        // the walk wins (no BLS work for lower ones).
+        carried.sort_by_key(|qc| std::cmp::Reverse(qc.view));
+        for qc in carried {
+            if !on_walk.contains(&qc.block_hash) {
+                continue;
+            }
+            match crate::h2_finality::verify_h2_v4_sync_anchor(&qc, identity, validator_set) {
+                crate::h2_finality::H2V4AnchorVerdict::Verified => {
+                    offer(SeedSource::EmbeddedHeaderQc, qc.view, qc.block_hash);
+                    break;
+                }
+                verdict => skipped.push((SeedSource::EmbeddedHeaderQc, format!("{verdict:?}"))),
+            }
+        }
+    }
+    let seed = match best {
+        Some((view, hash, source)) => Seed {
+            marker: Marker::Committed { hash, view },
+            source: Some(source),
+            skipped,
+        },
+        None if !inputs.chain_has_blocks => Seed {
+            marker: Marker::Genesis,
+            source: None,
+            skipped,
+        },
+        None => Seed {
+            marker: Marker::Unavailable,
+            source: None,
+            skipped,
+        },
+    };
+    metrics::gauge!("n42_committed_head_seed_unavailable").set(
+        if seed.marker == Marker::Unavailable {
+            1.0
+        } else {
+            0.0
+        },
+    );
+    match (&seed.marker, seed.source) {
+        (Marker::Committed { hash, view }, Some(source)) => tracing::info!(
+            target: "n42::cl::committed_head",
+            %hash,
+            view,
+            source = source.label(),
+            skipped = seed.skipped.len(),
+            "committed head seeded at start (devlog-283)"
+        ),
+        (Marker::Unavailable, _) => tracing::error!(
+            target: "n42::cl::committed_head",
+            skipped = ?seed.skipped,
+            "no verified committed head on a chain with blocks: every vote and proposal waits until a commit is seen (devlog-283)"
+        ),
+        _ => {}
+    }
+    seed
 }
 
 #[cfg(test)]
@@ -379,5 +576,223 @@ mod tests {
             load_marker(&path, &set, profile, false),
             Marker::Unavailable
         );
+    }
+
+    // ---- step 2c: seeding ----
+
+    fn vote_domain_qc(view: u64, block: B256) -> QuorumCertificate {
+        let message =
+            n42_primitives::consensus::h2_v4_vote_signing_message(identity(), view, block);
+        let signatures: Vec<_> = (1..4).map(|i| key(i).sign_h2_v4(&message)).collect();
+        let refs: Vec<_> = signatures.iter().collect();
+        QuorumCertificate {
+            view,
+            block_hash: block,
+            aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap(),
+            signers: (0..4).map(|i| i != 0).collect(),
+        }
+    }
+
+    /// The wire form of a commit-domain QC by members 1..4.
+    fn h2_commit_qc(view: u64, block: B256) -> n42_network::h2_wire::H2QuorumCertificate {
+        let qc = commit_qc(view, block);
+        n42_network::h2_wire::H2QuorumCertificate {
+            view,
+            block_hash: block,
+            aggregate_signature: qc.aggregate_signature.to_bytes().to_vec(),
+            signers_bitmap: vec![4, 0, 0b1110],
+        }
+    }
+
+    type Loader = Box<dyn Fn(&B256) -> Option<Arc<[u8]>> + Send + Sync>;
+
+    /// Hash-bound links plus the QCs headers embed (by carrying block).
+    struct SeedChain {
+        links: HashBoundLinks<Loader>,
+        embedded: HashMap<B256, n42_network::h2_wire::H2QuorumCertificate>,
+    }
+
+    impl ChainView for SeedChain {
+        fn link(&self, block: B256) -> Option<Link> {
+            self.links.link(block)
+        }
+    }
+
+    impl EmbeddedQcs for SeedChain {
+        fn embedded_qc(&self, block: B256) -> Option<n42_network::h2_wire::H2QuorumCertificate> {
+            self.embedded.get(&block).cloned()
+        }
+    }
+
+    fn seed_chain(store: Arc<Store>) -> SeedChain {
+        SeedChain {
+            links: HashBoundLinks::new(Box::new(move |hash: &B256| {
+                store.0.lock().unwrap().get(hash).cloned()
+            })),
+            embedded: HashMap::new(),
+        }
+    }
+
+    fn seed(inputs: &SeedInputs, chain: &SeedChain) -> Seed {
+        seed_marker(inputs, chain, identity(), &set())
+    }
+
+    /// Coordinator condition (1): a Round-1 (vote-domain) lock never stands
+    /// in for C; with no other source the result is wait, else the next.
+    #[test]
+    fn a_vote_domain_lock_never_stands_in_for_c() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 20, 1);
+        let mut chain = seed_chain(store);
+        let inputs = SeedInputs {
+            lock: Some(vote_domain_qc(19, main[19])),
+            head: Some(main[20]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let got = seed(&inputs, &chain);
+        assert_eq!(got.marker, Marker::Unavailable);
+        assert_eq!(got.skipped[0].0, SeedSource::CommitDomainLock);
+
+        chain.embedded.insert(main[12], h2_commit_qc(11, main[11]));
+        let got = seed(&inputs, &chain);
+        assert_eq!(got.marker, at(&main, 11));
+        assert_eq!(got.source, Some(SeedSource::EmbeddedHeaderQc));
+
+        let commit_lock = SeedInputs {
+            lock: Some(commit_qc(18, main[18])),
+            ..inputs
+        };
+        assert_eq!(
+            seed(&commit_lock, &chain).source,
+            Some(SeedSource::CommitDomainLock)
+        );
+    }
+
+    /// The highest candidate that verifies wins; an unverifiable or
+    /// unreadable one is skipped, never taken.
+    #[test]
+    fn the_highest_verified_candidate_wins() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 30, 1);
+        let chain = seed_chain(store);
+        let mut forged = commit_qc(29, main[29]);
+        forged.block_hash = main[28];
+        let inputs = SeedInputs {
+            marker: Some(Ok(forged)),
+            snapshot_commit: Some(commit_qc(20, main[20])),
+            lock: Some(commit_qc(24, main[24])),
+            head: Some(main[30]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let got = seed(&inputs, &chain);
+        assert_eq!(got.marker, at(&main, 24));
+        assert_eq!(got.source, Some(SeedSource::CommitDomainLock));
+        assert_eq!(got.skipped.len(), 1);
+
+        let unreadable = SeedInputs {
+            marker: Some(Err("checksum mismatch".into())),
+            ..inputs
+        };
+        assert_eq!(seed(&unreadable, &chain).marker, at(&main, 24));
+    }
+
+    /// Coordinator condition (2): an embedded QC counts only when the block
+    /// it certifies is on the hash-linked walk from the head, and C is that
+    /// certified block, not the header carrying it.
+    #[test]
+    fn an_embedded_qc_seeds_the_block_it_certifies_on_the_walk() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 20, 1);
+        let fork = build(&store, 20, 2);
+        let mut chain = seed_chain(store);
+        // A valid QC for a fork block carried by a main header: not on the
+        // walk, ignored.
+        chain.embedded.insert(main[19], h2_commit_qc(18, fork[18]));
+        chain.embedded.insert(main[16], h2_commit_qc(15, main[15]));
+        // A fork header's QC is not on the walk from the main head.
+        chain.embedded.insert(fork[20], h2_commit_qc(19, fork[19]));
+        let inputs = SeedInputs {
+            head: Some(main[20]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let got = seed(&inputs, &chain);
+        assert_eq!(
+            got.marker,
+            at(&main, 15),
+            "the certified block, not its carrier main[16]"
+        );
+        // A QC whose signature fails is skipped and the next one is used.
+        let mut bad = h2_commit_qc(17, main[17]);
+        bad.aggregate_signature = h2_commit_qc(17, main[16]).aggregate_signature;
+        chain.embedded.insert(main[18], bad);
+        let got = seed(&inputs, &chain);
+        assert_eq!(got.marker, at(&main, 15));
+        assert_eq!(got.skipped[0].0, SeedSource::EmbeddedHeaderQc);
+    }
+
+    /// Coordinator condition (4) and genesis: nothing verified on a chain
+    /// with blocks waits (never genesis); an empty chain is genesis.
+    #[test]
+    fn no_verified_source_on_a_chain_with_blocks_waits() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 5, 1);
+        let chain = seed_chain(store);
+        let with_blocks = SeedInputs {
+            head: Some(main[5]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        assert_eq!(seed(&with_blocks, &chain).marker, Marker::Unavailable);
+        assert_eq!(seed(&SeedInputs::default(), &chain).marker, Marker::Genesis);
+    }
+
+    /// CP1 start with the anchor QC on Q = P+1 and on Q = P+k: C is Q. With
+    /// the verified headers P+1..Q stored (the init appends them), a child
+    /// of Q is allowed; without them votes wait, never allow.
+    #[test]
+    fn a_cp1_anchor_seeds_q_at_p_plus_one_and_at_p_plus_k() {
+        for k in [1u64, 7] {
+            let store = Arc::new(Store::default());
+            let p = 40u64;
+            let main = build(&store, p + k + 1, 1);
+            let q = main[(p + k) as usize];
+            let above: Vec<_> = ((p + 1)..=(p + k + 1))
+                .map(|n| (main[n as usize], store.remove(&main[n as usize]).unwrap()))
+                .collect();
+            let chain = seed_chain(store.clone());
+            let inputs = SeedInputs {
+                cp1_anchor: Some(commit_qc(1000 + k, q)),
+                head: Some(main[p as usize]),
+                chain_has_blocks: true,
+                ..Default::default()
+            };
+            let got = seed(&inputs, &chain);
+            assert_eq!(
+                got.marker,
+                Marker::Committed {
+                    hash: q,
+                    view: 1000 + k
+                }
+            );
+            assert_eq!(got.source, Some(SeedSource::Cp1Anchor));
+            let resolver = MarkerResolver::new(got.marker, seed_chain(store.clone()).links);
+            let child = main[(p + k + 1) as usize];
+            assert_eq!(
+                resolver.verdict(child, Some(q)),
+                Verdict::Wait(Wait::HeadUnknown),
+                "k = {k}: Q's header not stored yet"
+            );
+            for (hash, raw) in above {
+                store.put(hash, raw.to_vec());
+            }
+            assert_eq!(resolver.verdict(child, None), Verdict::Allow, "k = {k}");
+            assert_eq!(
+                resolver.verdict(main[(p + 1) as usize], None),
+                Verdict::Allow
+            );
+        }
     }
 }

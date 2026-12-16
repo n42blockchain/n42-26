@@ -59,6 +59,18 @@ fn a_qc_on_a_later_block_with_the_chain_down_to_p_plus_1_is_accepted() {
     assert_eq!(verified.anchor.qc_block.0, 6);
     assert_eq!(verified.anchor.next.number(), 4);
     assert_eq!(verified.anchor.q, 6);
+    // devlog-283: the init stores P+2..=Q, so Q is known at start.
+    let above: Vec<u64> = verified
+        .anchor
+        .above_next
+        .iter()
+        .map(|h| h.number())
+        .collect();
+    assert_eq!(above, vec![5, 6]);
+    assert_eq!(
+        verified.anchor.above_next.last().unwrap().hash,
+        verified.anchor.qc_block.1
+    );
 }
 
 #[test]
@@ -67,6 +79,10 @@ fn a_pivot_above_255_carries_exactly_255_ancestors() {
     let verified = fixture.verify().unwrap();
     assert_eq!(verified.anchor.lowest, 5);
     assert_eq!(verified.anchor.ancestors.len(), 255);
+    assert!(
+        verified.anchor.above_next.is_empty(),
+        "Q = P+1: nothing above P+1"
+    );
     // 257 headers: more than the network's 256, within the CP1 bound.
     let payload = CommitQcPayload::decode_bounded(
         &std::fs::read(fixture.path(COMMIT_QC)).unwrap(),

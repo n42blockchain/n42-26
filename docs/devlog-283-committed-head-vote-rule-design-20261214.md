@@ -257,3 +257,42 @@ only candidate 2 exists, hence rolling upgrade only (point 1).
 - a bundle-start datadir with only embedded QCs seeds;
 - a pin datadir (no marker) seeds from its snapshot or headers and commits
   in a 7-member cell after a full restart.
+
+### Step 2c (2026-12-16): the seed at start (`committed_head_resolver::seed_marker`)
+- **Read-only (coordinator condition 3).** The seed reads its inputs and
+  writes nothing. The marker file is written by the first commit of this run
+  (step 1's writer; the engine's marker view starts at 0, so that commit
+  writes).
+- **Candidates**, as listed in "Before 2c":
+  - marker (unreadable → skipped);
+  - snapshot `last_committed_qc`;
+  - `locked_qc.bin`;
+  - CP1 `anchor_qc`;
+  - embedded header QCs.
+  Engine-form QCs are checked with `verify_commit_qc_with_profile(.., ZERO,
+  H2V4(identity))`. A vote-domain lock fails that check and is skipped
+  (condition 1; test `a_vote_domain_lock_never_stands_in_for_c`).
+- **Embedded QCs (condition 2).** The walk goes down from the stored head
+  over hash-bound links, at most `MAX_WALK` headers. A carried QC counts only
+  if the block it certifies is on that walk. It is verified with
+  `verify_h2_v4_sync_anchor` (highest view first; stop at the first that
+  verifies). C is the certified block, not the carrier (test
+  `an_embedded_qc_seeds_the_block_it_certifies_on_the_walk`).
+- **Choice.** C is the highest verified candidate (test
+  `the_highest_verified_candidate_wins`).
+- **Nothing verified (condition 4).** On a chain with blocks: `Unavailable`
+  (wait), an ERROR line and gauge `n42_committed_head_seed_unavailable` = 1.
+  Never genesis. An empty chain is `Genesis` (test
+  `no_verified_source_on_a_chain_with_blocks_waits`).
+- **CP1, Q = P+1 or P+k.** gov5 export: Q in P+1..P+256
+  (snapshotjoin/export.go:344, anchor.go:44/63); mxpin2-N7 had Q = P+1.
+  - `VerifiedAnchor::above_next` keeps the verified headers P+2..=Q. The init
+    appends them to the durable native header store with the pivot and its
+    ancestors.
+  - P+1 is still stored by its import at start, as before; the CP1 restart
+    test that relies on P+1 being absent after init is unchanged.
+  - Tests: `a_cp1_anchor_seeds_q_at_p_plus_one_and_at_p_plus_k` (k = 1 and 7:
+    C = Q; until Q's header is held, votes wait; then a child of Q is
+    allowed); cp1 `above_next` = [5, 6] for Q = P+3 and empty for Q = P+1.
+- **Not yet wired.** Gathering the inputs at start (main.rs) and installing the
+  resolver in the engine are step 3, with the gated sites.
