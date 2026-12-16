@@ -117,7 +117,8 @@ pub struct Pending<T> {
     pub member: bool,
     pub signer: Option<u32>,
     pub view: u64,
-    /// `H2MessageKind` as a byte.
+    /// `H2MessageKind` as a byte; the caller sets the high bit for the gov5
+    /// topic, so each topic keeps its own first copy.
     pub kind: u8,
     pub arrived: Instant,
     pub item: T,

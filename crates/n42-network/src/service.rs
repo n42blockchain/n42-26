@@ -3787,7 +3787,10 @@ impl NetworkService {
             member,
             signer,
             view,
-            envelope.message.kind() as u8,
+            // The same message travels on both the gov5 and the H2-v4 topic
+            // (different ids); each topic forwards its own first copy, so the
+            // topic is part of the (signer, view, kind) key.
+            envelope.message.kind() as u8 | if gov5 { 0x80 } else { 0 },
             GossipVerifyItem {
                 message_id,
                 envelope,
