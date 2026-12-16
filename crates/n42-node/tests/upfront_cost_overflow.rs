@@ -31,7 +31,7 @@ use evm2::{
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use n42_chainspec::profile1::profile1_chain_spec;
 use n42_execution::{N42EvmConfig, N42EvmFactory};
-use n42_node::ingest::DirectPoolIngest;
+use n42_node::ingest::PrevalidatedPool;
 use n42_node::native_payload::default_n42_payload;
 use n42_node::native_pool::{N42PooledTransaction, UpfrontCostOverflow, check_upfront_cost};
 use n42_tx_types::{Block, N42Primitives, N42TxEnvelope};
@@ -419,7 +419,13 @@ fn the_pool_does_not_admit_it() {
     assert!(check_upfront_cost(&ordinary).is_ok());
 
     let pool = pool();
-    let results = pool.add_prevalidated(vec![overflow.clone(), ordinary.clone()]);
+    // Both senders at state nonce 0 (the ingest reads it from state).
+    let nonces = [&overflow, &ordinary]
+        .iter()
+        .map(|tx| (reth_transaction_pool::PoolTransaction::sender(*tx), 0))
+        .collect();
+    let results =
+        pool.add_prevalidated_with_nonces(vec![overflow.clone(), ordinary.clone()], &nonces);
     assert!(results[0].is_err(), "{:?}", results[0]);
     assert!(results[1].is_ok(), "{:?}", results[1]);
     assert!(!pool.contains(overflow.hash()));

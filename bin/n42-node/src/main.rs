@@ -5146,7 +5146,13 @@ fn main() {
                 // Binary TCP ingest server for high-speed local TX submission.
                 // Enable with N42_INGEST_PORT=19900. Legacy fallback: N42_INJECT_PORT.
                 if std::env::var("N42_INGEST_PORT").is_ok() || std::env::var("N42_INJECT_PORT").is_ok() {
-                    let inject_pool = full_node.pool.clone();
+                    // Pool wedge fix (12-16): ingest files every transaction
+                    // against its sender's state nonce, read from the node's
+                    // latest canonical state.
+                    let inject_pool = n42_node::ingest::StateNoncePool::new(
+                        full_node.pool.clone(),
+                        full_node.provider.clone(),
+                    );
                     let ingest_chain_id = full_node.chain_spec().chain().id();
                     task_executor.spawn_critical_task(
                         "n42-ingest-server",

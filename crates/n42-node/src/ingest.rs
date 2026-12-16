@@ -50,6 +50,7 @@ use reth_transaction_pool::{
     identifier::{SenderId, TransactionId},
     validate::ValidTransaction,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::RwLock;
@@ -168,15 +169,124 @@ pub trait DirectPoolIngest: Send + Sync + 'static {
     fn pending_count(&self) -> usize;
 }
 
-/// Implement DirectPoolIngest for any reth Pool with N42PooledTransaction.
-impl<V, S> DirectPoolIngest for Pool<V, CoinbaseTipOrdering<N42PooledTransaction>, S>
+/// The senders' account nonces in the latest canonical state (a missing
+/// account is nonce 0). An error refuses the whole batch: ingest never files
+/// a transaction against a guessed nonce.
+pub trait StateNonces: Send + Sync + 'static {
+    fn state_nonces(&self, senders: &[Address]) -> Result<HashMap<Address, u64>, String>;
+}
+
+impl<F> StateNonces for F
 where
-    V: TransactionValidator<Transaction = N42PooledTransaction> + 'static,
-    S: BlobStore + Clone + 'static,
+    F: reth_storage_api::StateProviderFactory + Send + Sync + 'static,
+{
+    fn state_nonces(&self, senders: &[Address]) -> Result<HashMap<Address, u64>, String> {
+        let state = self.latest().map_err(|error| error.to_string())?;
+        senders
+            .iter()
+            .map(|sender| {
+                state
+                    .account_nonce(sender)
+                    .map(|nonce| (*sender, nonce.unwrap_or(0)))
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    }
+}
+
+/// A reth pool that files pre-validated transactions against given state
+/// nonces (the ingest path's only way into the pool).
+pub trait PrevalidatedPool: Send + Sync + 'static {
+    /// Files `txs` with each sender's state nonce from `nonces`.
+    ///
+    /// Pool wedge fix (12-16): reth decides pending vs queued from the state
+    /// nonce. With the real one, a transaction above a hole goes to queued
+    /// (where queued limits and lifetime clear it), never to pending; the
+    /// old filing (`state_nonce = tx nonce`) put it in pending, where no
+    /// block ever re-evaluates a sender it cannot include. A sender missing
+    /// from `nonces`, or a nonce below the state nonce, is refused here
+    /// (reth's `insert_tx` asserts `state_nonce <= nonce`).
+    fn add_prevalidated_with_nonces(
+        &self,
+        txs: Vec<N42PooledTransaction>,
+        nonces: &HashMap<Address, u64>,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>>;
+
+    fn pending_count(&self) -> usize;
+}
+
+/// The ingest pool: a reth pool plus the state the nonces are read from.
+#[derive(Clone)]
+pub struct StateNoncePool<P, N> {
+    pool: P,
+    nonces: Arc<N>,
+}
+
+impl<P, N> StateNoncePool<P, N> {
+    pub fn new(pool: P, nonces: N) -> Self {
+        Self {
+            pool,
+            nonces: Arc::new(nonces),
+        }
+    }
+}
+
+/// Unix seconds of the last "state nonces unreadable" ERROR line.
+static NONCE_READ_ERROR_LOGGED_AT: AtomicU64 = AtomicU64::new(0);
+
+impl<P, N> DirectPoolIngest for StateNoncePool<P, N>
+where
+    P: PrevalidatedPool + Clone,
+    N: StateNonces,
 {
     fn add_prevalidated(
         &self,
         txs: Vec<N42PooledTransaction>,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        let mut senders: Vec<Address> = txs.iter().map(|tx| tx.sender()).collect();
+        senders.sort_unstable();
+        senders.dedup();
+        let nonces = match self.nonces.state_nonces(&senders) {
+            Ok(nonces) => nonces,
+            Err(error) => {
+                metrics::counter!("n42_ingest_state_nonce_errors_total").increment(1);
+                let now = now_unix_ms() / 1000;
+                let last = NONCE_READ_ERROR_LOGGED_AT.load(Ordering::Relaxed);
+                if now >= last.saturating_add(60)
+                    && NONCE_READ_ERROR_LOGGED_AT
+                        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    error!(
+                        target: "n42::ingest",
+                        %error,
+                        senders = senders.len(),
+                        transactions = txs.len(),
+                        "state nonces unreadable: the ingest batch is refused (at most one line a minute)"
+                    );
+                }
+                // Refused, never filed against a guessed nonce.
+                HashMap::new()
+            }
+        };
+        self.pool.add_prevalidated_with_nonces(txs, &nonces)
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pool.pending_count()
+    }
+}
+
+/// The reth pool's filing.
+impl<V, S> PrevalidatedPool for Pool<V, CoinbaseTipOrdering<N42PooledTransaction>, S>
+where
+    V: TransactionValidator<Transaction = N42PooledTransaction> + 'static,
+    S: BlobStore + Clone + 'static,
+{
+    fn add_prevalidated_with_nonces(
+        &self,
+        txs: Vec<N42PooledTransaction>,
+        nonces: &HashMap<Address, u64>,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let outcomes = txs.into_iter().map(|tx| {
             // Trusted, but an overflowing up-front cost is invalid on every
@@ -189,12 +299,29 @@ where
             if let Err(error) = crate::p1_admission::installed().check(&tx) {
                 return TransactionValidationOutcome::Invalid(tx, error);
             }
-            // Use tx nonce as state_nonce so the pool sees NO nonce gap.
-            // ancestor(tx_nonce, state_nonce) returns None when equal → NO_NONCE_GAPS → Pending.
+            // The sender's real state nonce: reth files a transaction above
+            // a hole as queued, not pending (pool wedge fix, 12-16).
             let nonce = tx.transaction().nonce();
+            let Some(&state_nonce) = nonces.get(&tx.sender()) else {
+                return TransactionValidationOutcome::Error(
+                    *tx.hash(),
+                    "ingest: the sender's state nonce could not be read".into(),
+                );
+            };
+            if nonce < state_nonce {
+                return TransactionValidationOutcome::Invalid(
+                    tx,
+                    reth_transaction_pool::error::InvalidPoolTransactionError::Consensus(
+                        reth_primitives_traits::transaction::error::InvalidTransactionError::NonceNotConsistent {
+                            tx: nonce,
+                            state: state_nonce,
+                        },
+                    ),
+                );
+            }
             TransactionValidationOutcome::Valid {
                 balance: U256::MAX,
-                state_nonce: nonce,
+                state_nonce,
                 bytecode_hash: None,
                 transaction: ValidTransaction::Valid(tx),
                 propagate: false,
