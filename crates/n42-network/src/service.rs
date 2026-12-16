@@ -355,6 +355,21 @@ fn gov5_direct_source_authorized(
     trusted || routed_validators.contains_key(&peer) || authenticated_validators.contains_key(&peer)
 }
 
+/// Grace before [`NetworkService::check_member_set`] reports, and its
+/// repeat interval.
+const MEMBER_WATCH_GRACE: Duration = Duration::from_secs(60);
+/// Bound on the non-member peers tracked by the member watch.
+const MEMBER_WATCH_MAX_TRACKED: usize = 1024;
+
+#[derive(Default)]
+struct MemberWatch {
+    /// When the member set was configured; `None` = no set, nothing to watch.
+    since: Option<std::time::Instant>,
+    last_error: Option<std::time::Instant>,
+    /// First refusal of direct consensus traffic per connected non-member.
+    refused_since: HashMap<PeerId, std::time::Instant>,
+}
+
 /// Issue 15 phase 1 (see `NetworkService::consensus_members`): outside
 /// unbound mode the transport bindings decide, so everything passes here; in
 /// unbound mode an empty member set keeps the open behaviour, a non-empty one
@@ -1697,13 +1712,18 @@ pub struct NetworkService {
     unbound_signed_validators: bool,
     /// Issue 15 phase 1: in unbound mode, the PeerIds configured as the other
     /// members (`N42_TRUSTED_PEERS`, by id). When non-empty, consensus traffic
-    /// (direct `hotstuff_direct` / `block_push`, and gossip on the consensus,
-    /// H2-v4 and Gov5 block topics by propagation source) from any other peer
-    /// is refused before decoding. Empty keeps the open behaviour (the node
+    /// (direct `hotstuff_direct` / `block_push`) from any other peer is
+    /// refused before decoding. Gossip is not gated by last hop: gossipsub
+    /// puts a message id in its duplicate cache before validation, so an
+    /// Ignore by relay would drop the same honest message arriving later
+    /// from a member. Empty keeps the open behaviour (the node
     /// logs an ERROR at start). Fixed at start; never grown from traffic.
     consensus_members: HashSet<PeerId>,
     /// Rate-limited log of refused inbound messages (issue 15 item 6).
     refusals: crate::refusal_log::RefusalLog,
+    /// Watches for a stale or wrong member set (a validator silenced by a
+    /// wrong PeerId in `N42_TRUSTED_PEERS`).
+    member_watch: MemberWatch,
     /// Connected peers that advertised Gov5 `hotstuff_direct` in Identify.
     gov5_hotstuff_direct_peers: HashSet<PeerId>,
     /// Connected peers that advertised Gov5 `block_push` in Identify.
@@ -2232,6 +2252,7 @@ impl NetworkService {
             validator_count: 0,
             unbound_signed_validators: false,
             consensus_members: HashSet::new(),
+            member_watch: MemberWatch::default(),
             refusals: crate::refusal_log::RefusalLog::new(
                 "network",
                 crate::refusal_log::DEFAULT_WINDOW,
@@ -2310,7 +2331,61 @@ impl NetworkService {
         let me = *self.swarm.local_peer_id();
         self.consensus_members = members.into_iter().filter(|peer| *peer != me).collect();
         metrics::gauge!("n42_consensus_member_set_size").set(self.consensus_members.len() as f64);
+        self.member_watch = MemberWatch {
+            since: Some(std::time::Instant::now()),
+            ..MemberWatch::default()
+        };
         Ok(())
+    }
+
+    /// Logs one ERROR per [`MEMBER_WATCH_GRACE`] while, past that grace,
+    /// configured members are not connected or a connected non-member keeps
+    /// sending consensus traffic: both are what a stale or wrong PeerId in
+    /// `N42_TRUSTED_PEERS` looks like, and either silences a validator.
+    fn check_member_set(&mut self) {
+        let now = std::time::Instant::now();
+        let connected: HashSet<PeerId> = self.swarm.connected_peers().copied().collect();
+        self.member_watch
+            .refused_since
+            .retain(|peer, _| connected.contains(peer));
+        let Some(since) = self.member_watch.since else {
+            return;
+        };
+        if now.duration_since(since) < MEMBER_WATCH_GRACE
+            || self
+                .member_watch
+                .last_error
+                .is_some_and(|at| now.duration_since(at) < MEMBER_WATCH_GRACE)
+        {
+            return;
+        }
+        let mut absent: Vec<String> = self
+            .consensus_members
+            .iter()
+            .filter(|peer| !connected.contains(peer))
+            .map(ToString::to_string)
+            .collect();
+        let mut refused: Vec<String> = self
+            .member_watch
+            .refused_since
+            .iter()
+            .filter(|(_, at)| now.duration_since(**at) >= MEMBER_WATCH_GRACE)
+            .map(|(peer, _)| peer.to_string())
+            .collect();
+        if absent.is_empty() && refused.is_empty() {
+            return;
+        }
+        absent.sort_unstable();
+        refused.sort_unstable();
+        absent.truncate(8);
+        refused.truncate(8);
+        self.member_watch.last_error = Some(now);
+        tracing::error!(
+            target: "n42::net::refused",
+            ?absent,
+            ?refused,
+            "consensus member set looks wrong: members listed in N42_TRUSTED_PEERS are not connected, or a connected peer not in it keeps sending consensus traffic (refused for over a minute); check the /p2p/<id> of each entry"
+        );
     }
 
     /// Whether consensus traffic from `peer` may enter: always outside
@@ -2497,6 +2572,7 @@ impl NetworkService {
                     self.maybe_publish_gossip_oversize();
                     self.reconnect_due_peers();
                     self.refusals.flush();
+                    self.check_member_set();
                 }
                 _ = dht_refresh_interval.tick() => {
                     if let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut() {
@@ -3176,14 +3252,6 @@ impl NetworkService {
         )
     }
 
-    /// Topics whose messages feed consensus: the native consensus topic, the
-    /// H2-v4 topic and the Gov5 block topic.
-    fn is_consensus_bearing_topic(&self, topic: &gossipsub::TopicHash) -> bool {
-        *topic == self.consensus_topic_hash
-            || self.h2_v4_topic_hash.as_ref() == Some(topic)
-            || self.gov5_block_topic_hash.as_ref() == Some(topic)
-    }
-
     fn handle_gossipsub_message(
         &mut self,
         source: PeerId,
@@ -3191,28 +3259,6 @@ impl NetworkService {
         message: gossipsub::Message,
     ) {
         metrics::counter!("n42_gossipsub_messages_received").increment(1);
-        // Issue 15 phase 1: consensus-bearing topics from a non-member
-        // relay are ignored before decoding (no forward, no event). Members
-        // relay each other's messages, so the propagation source of honest
-        // consensus traffic is always a member.
-        if self.profile1.is_some()
-            && !self.consensus_source_admitted(&source)
-            && self.is_consensus_bearing_topic(&message.topic)
-        {
-            metrics::counter!("n42_consensus_non_member_refused_total", "path" => "gossip")
-                .increment(1);
-            self.refusals
-                .record(source, "gossip_non_member", &message.topic);
-            self.swarm
-                .behaviour_mut()
-                .gossipsub
-                .report_message_validation_result(
-                    &message_id,
-                    &source,
-                    gossipsub::MessageAcceptance::Ignore,
-                );
-            return;
-        }
         tracing::info!(target: "n42::net", %source, topic = %message.topic, bytes = message.data.len(), "gossipsub message received");
         // The topic hash string is bounded by the subscribed set (G2 only on
         // Profile 1), so it is safe as a metric label.
@@ -4433,6 +4479,12 @@ impl NetworkService {
                 if !self.gov5_direct_inbound_authorized(peer) {
                     metrics::counter!("n42_gov5_h2_direct_rejected_total", "reason" => "unauthorized")
                         .increment(1);
+                    if self.member_watch.refused_since.len() < MEMBER_WATCH_MAX_TRACKED {
+                        self.member_watch
+                            .refused_since
+                            .entry(peer)
+                            .or_insert_with(std::time::Instant::now);
+                    }
                     self.refusals.record(
                         peer,
                         "direct_consensus_unauthorized",
