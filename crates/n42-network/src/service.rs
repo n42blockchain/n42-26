@@ -405,6 +405,8 @@ struct MemberWatch {
     last_error: Option<std::time::Instant>,
     /// First refusal of direct consensus traffic per connected non-member.
     refused_since: HashMap<PeerId, std::time::Instant>,
+    /// Since when each configured member has been unconnected.
+    absent_since: HashMap<PeerId, std::time::Instant>,
 }
 
 /// Issue 15 phase 1 (see `NetworkService::consensus_members`): outside
@@ -2389,6 +2391,13 @@ impl NetworkService {
         self.member_watch
             .refused_since
             .retain(|peer, _| connected.contains(peer));
+        for member in &self.consensus_members {
+            if connected.contains(member) {
+                self.member_watch.absent_since.remove(member);
+            } else {
+                self.member_watch.absent_since.entry(*member).or_insert(now);
+            }
+        }
         let Some(since) = self.member_watch.since else {
             return;
         };
@@ -2401,10 +2410,11 @@ impl NetworkService {
             return;
         }
         let mut absent: Vec<String> = self
-            .consensus_members
+            .member_watch
+            .absent_since
             .iter()
-            .filter(|peer| !connected.contains(peer))
-            .map(ToString::to_string)
+            .filter(|(_, at)| now.duration_since(**at) >= MEMBER_WATCH_GRACE)
+            .map(|(peer, _)| peer.to_string())
             .collect();
         let mut refused: Vec<String> = self
             .member_watch
@@ -2425,7 +2435,7 @@ impl NetworkService {
             target: "n42::net::refused",
             ?absent,
             ?refused,
-            "consensus member set looks wrong: members listed in N42_TRUSTED_PEERS are not connected, or a connected peer not in it keeps sending consensus traffic (refused for over a minute); check the /p2p/<id> of each entry"
+            "consensus member set looks wrong: members listed in N42_TRUSTED_PEERS have not been connected for over a minute, or a connected peer not in it keeps sending consensus traffic (refused for over a minute); check the /p2p/<id> of each entry"
         );
     }
 
