@@ -242,6 +242,16 @@ impl ConsensusEngine {
                 "leader already commit-voted or timed out in this view (E7a); suppressing R2 self-vote");
             return Ok(());
         }
+        // devlog-283: the leader's own commit vote must extend the committed
+        // head too.
+        if !self.committed_head_gate("leader_commit_vote", view, block_hash, || {
+            super::state_machine::HeadHeld::LeaderCommit {
+                view,
+                block: block_hash,
+            }
+        }) {
+            return Ok(());
+        }
         if let Some(missing) = self.persist_before_commit_vote(view, block_hash, "leader")? {
             tracing::info!(target: "n42::cl::voting", view, %block_hash, %missing, "holding the leader commit self-vote until the block can be made durable");
             self.held_self_commit_vote = Some((view, block_hash));

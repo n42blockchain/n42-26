@@ -148,6 +148,40 @@ pub fn verdict(
     }
 }
 
+/// The verdict for a block not built yet on `parent` (a leader's next
+/// proposal): allowed only when the new block would extend C.
+pub fn child_verdict(
+    marker: Marker,
+    chain: &dyn ChainView,
+    parent: B256,
+    max_walk: u64,
+) -> Verdict {
+    let head = match marker {
+        Marker::Genesis => return Verdict::Allow,
+        Marker::Unavailable => return Verdict::Wait(Wait::MarkerUnavailable),
+        Marker::Committed { hash, .. } => hash,
+    };
+    if parent == head {
+        return Verdict::Allow;
+    }
+    let Some(head_height) = chain.link(head).map(|link| link.height) else {
+        return Verdict::Wait(Wait::HeadUnknown);
+    };
+    let Some(parent_link) = chain.link(parent) else {
+        return Verdict::Wait(Wait::MissingLink);
+    };
+    if parent_link.height < head_height {
+        // The child would sit at or below C's height and is not C's
+        // ancestor (it does not exist yet).
+        return Verdict::Refuse(Refuse::NotAncestorOfHead);
+    }
+    match ancestor_at(chain, parent, parent_link.height, head_height, max_walk) {
+        Ok(ancestor) if ancestor == head => Verdict::Allow,
+        Ok(_) => Verdict::Refuse(Refuse::ConflictsWithHead),
+        Err(wait) => Verdict::Wait(wait),
+    }
+}
+
 /// The ancestor at `target` of `block` (at `height >= target`), walking
 /// parent links.
 fn ancestor_at(
@@ -175,7 +209,13 @@ fn ancestor_at(
 
 /// What the engine consults at every gated vote and proposal site.
 pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
+    /// The verdict for voting on `block` (its parent when the caller knows
+    /// it and the block may not be stored yet).
     fn verdict(&self, block: B256, parent: Option<B256>) -> Verdict;
+    /// The verdict for proposing a new block on `parent`.
+    fn child_verdict(&self, parent: B256) -> Verdict;
+    /// C moved to a block this node committed (after the marker write).
+    fn advance(&self, _hash: B256, _view: u64) {}
 }
 
 /// The resolver of an engine with no committed-head rule (tests, and
@@ -185,6 +225,9 @@ pub struct AllowAll;
 
 impl CommittedHeadResolver for AllowAll {
     fn verdict(&self, _block: B256, _parent: Option<B256>) -> Verdict {
+        Verdict::Allow
+    }
+    fn child_verdict(&self, _parent: B256) -> Verdict {
         Verdict::Allow
     }
 }
@@ -363,6 +406,34 @@ mod tests {
         assert_eq!(
             verdict(at(12), &chain, b(17), None, 64),
             Verdict::Wait(Wait::MissingLink)
+        );
+    }
+
+    #[test]
+    fn a_new_block_must_extend_the_head() {
+        let chain = sample();
+        assert_eq!(child_verdict(at(12), &chain, b(12), 64), Verdict::Allow);
+        assert_eq!(child_verdict(at(12), &chain, b(20), 64), Verdict::Allow);
+        // The R2 shape: a leader building on C's parent proposes a sibling.
+        assert_eq!(
+            child_verdict(at(12), &chain, b(11), 64),
+            Verdict::Refuse(Refuse::NotAncestorOfHead)
+        );
+        assert_eq!(
+            child_verdict(at(12), &chain, f(14), 64),
+            Verdict::Refuse(Refuse::ConflictsWithHead)
+        );
+        assert_eq!(
+            child_verdict(at(12), &chain, B256::repeat_byte(0x99), 64),
+            Verdict::Wait(Wait::MissingLink)
+        );
+        assert_eq!(
+            child_verdict(Marker::Genesis, &chain, f(14), 64),
+            Verdict::Allow
+        );
+        assert_eq!(
+            child_verdict(Marker::Unavailable, &chain, b(12), 64),
+            Verdict::Wait(Wait::MarkerUnavailable)
         );
     }
 }

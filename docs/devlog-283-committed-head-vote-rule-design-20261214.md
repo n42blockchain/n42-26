@@ -134,10 +134,14 @@ Ruling (coordinator, 2026-12-14), for main only; R5 covers the pin.
 - **Deviation from point 5.** "At or below h_C and canonical" became "at or
   below h_C and an ancestor of C", found by walking parent links down from C.
   - The ancestry of C is the committed chain by definition.
-  - A Profile-1 hash is the keccak of the native header, not reth's hash (see
-    `native_header_store.rs`), so reth's canonical index cannot be asked by
-    height. Only links are needed. Their source is the native header registry
-    and its durable store (`remembered_gov5_native_header`).
+  - Only links are needed. Their source is the native header registry and its
+    durable store (`remembered_gov5_native_header`).
+  - Correction (step 3). I first wrote that reth's canonical index cannot be
+    asked by height because a Profile-1 hash is not reth's hash. That is
+    wrong: reth's canonical hash index carries the Profile-1 hashes, which the
+    start-up header sweep in main.rs looks up in the native registry. The
+    deviation stands on the coordinator's condition (2) instead: no link is
+    looked up by height in a store an unverified import could have written.
 - A block not stored yet is placed by the parent its proposal names.
 - A link whose height disagrees with its child's waits; it is never taken.
 - Every walk is bounded by `max_walk` (over the bound: wait).
@@ -296,3 +300,56 @@ only candidate 2 exists, hence rolling upgrade only (point 1).
     allowed); cp1 `above_next` = [5, 6] for Q = P+3 and empty for Q = P+1.
 - **Not yet wired.** Gathering the inputs at start (main.rs) and installing the
   resolver in the engine are step 3, with the gated sites.
+
+### Step 3 (2026-12-16): the gated sites (engine) and the start-up wiring
+- **Engine** (`protocol/committed_head_gate.rs`).
+  - `committed_head: Arc<dyn CommittedHeadResolver>` (default `AllowAll`),
+    set with `set_committed_head_resolver`.
+  - `committed_head_gate(site, view, block, held)` returns allow / refuse
+    (counted in `n42_committed_head_refuse_total{site,reason}`, WARN line) or
+    wait (`n42_committed_head_wait_total{site,reason}`, the vote held).
+- **Sites:**
+  - `send_vote`: every Round-1 path ends there (immediate, import-gated
+    release, rejoin). The gate sits after the existing checks and before the
+    vote-log record, so a refused or waiting vote leaves no watermark.
+  - `process_prepare_qc`: the follower's CommitVote, after the
+    own-execution/durability holds, so their re-entry is gated too.
+  - `cast_leader_commit_self_vote`: the leader's own CommitVote.
+  - `may_propose`: the pre-build query, the reservation and the seal
+    permit. It uses `child_verdict(lock block)`, since a leader's block
+    extends its lock's block. A refusal or a wait proposes nothing in that
+    attempt (`ProposeRefusal::CommittedHead`); the next build attempt asks
+    again.
+  - The orchestrator's in-memory vote re-send runs the verdict again and is
+    dropped unless it allows (`n42_committed_head_resend_dropped_total`).
+- **Held wait.** One vote is held at a time; a view change drops it.
+  `recheck_committed_head` runs its vote path again, with every other check.
+  It is called after an import and after a check (engine). The orchestrator
+  also calls it on a 200 ms tick while a vote is held, because headers can
+  land on paths that send the engine no event. A re-check only re-evaluates
+  the verdict; time never releases a vote.
+- **Marker advance.** After a successful marker write, the engine calls
+  `resolver.advance` (monotone).
+- **Start (main.rs, Profile-1 H2-v4 participants).** `SeedInputs` is filled
+  from:
+  - `committed_head.bin`;
+  - the snapshot's last CommitQC (view > 0);
+  - `locked_qc.bin`;
+  - the bound CP1 anchor QC;
+  - the durable head `(consensus_head_number, consensus_head_hash)`.
+  Then `seed_marker` → `MarkerResolver` over `native_header_links()` →
+  `with_committed_head_resolver`. Other profiles keep `AllowAll` (native:
+  rolling upgrade only, point 1; not wired yet).
+- **Not done.** Local-commit refusal of a Decide whose block refuses against
+  C: a verified CommitQC conflicting with C already goes to the safety halt,
+  so it is left as is.
+- **Tests:**
+  - engine: `test_committed_head_refuse_withholds_the_round1_vote_for_good`,
+    `test_committed_head_wait_holds_the_round1_vote_until_the_verdict_allows`
+    (also: a view change drops it), `test_committed_head_gates_the_commit_vote`,
+    `test_committed_head_gates_the_proposal`;
+  - verdict: `a_new_block_must_extend_the_head`.
+- **Next.** A 7-member Profile-1 cell restarted on this build over pin-era
+  data (no marker, so the upgrade-in-place seed) must commit every view; one
+  member lagging by more than one block must not stall it. Then CI and the
+  second review.

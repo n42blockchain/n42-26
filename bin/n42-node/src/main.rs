@@ -2994,6 +2994,12 @@ fn main() {
         let durable_lock_record = persistence::load_durable_lock_record(&vote_log_path)
             .map_err(|e| eyre::eyre!("failed to read durable consensus lock: {e}"))?;
         let durable_lock = durable_lock_record.as_ref().map(|(qc, _)| qc.clone());
+        // devlog-283: the snapshot's last CommitQC, a seed candidate for the
+        // committed head (genesis is no candidate).
+        let seed_snapshot_commit = snapshot
+            .as_ref()
+            .map(|snap| snap.last_committed_qc.clone())
+            .filter(|qc| qc.view > 0);
         // §5.1(b) ruling: a marked all-zero vote log beside a durable lock
         // (a crash before the first vote record, or a voted log replaced by
         // a marked empty one) signs nothing at or below the restart view.
@@ -5237,6 +5243,34 @@ fn main() {
                         genesis_hash: interop_genesis_hash,
                     };
                     orchestrator = orchestrator.with_h2_v4_participant(identity);
+                    if profile1.is_some() {
+                        // devlog-283: the committed head C, seeded read-only
+                        // from the highest verified source; votes and
+                        // proposals must extend it.
+                        use n42_consensus_service::committed_head_resolver::{
+                            MarkerResolver, SeedInputs, native_header_links, seed_marker,
+                        };
+                        let inputs = SeedInputs {
+                            marker: match persistence::load_committed_head(&vote_log_path) {
+                                Ok(qc) => qc.map(Ok),
+                                Err(error) => Some(Err(error.to_string())),
+                            },
+                            snapshot_commit: seed_snapshot_commit.clone(),
+                            lock: durable_lock_record.as_ref().map(|(qc, _)| qc.clone()),
+                            cp1_anchor: cp1_anchor_qc.clone(),
+                            head: (consensus_head_number > 0).then_some(consensus_head_hash),
+                            chain_has_blocks: consensus_head_number > 0,
+                        };
+                        let seed = seed_marker(
+                            &inputs,
+                            &native_header_links(),
+                            identity,
+                            &initial_validator_set,
+                        );
+                        orchestrator = orchestrator.with_committed_head_resolver(Arc::new(
+                            MarkerResolver::new(seed.marker, native_header_links()),
+                        ));
+                    }
                     if let Some(qc) = cp1_anchor_qc.clone() {
                         orchestrator = orchestrator.with_cp1_anchor_qc(qc);
                     }

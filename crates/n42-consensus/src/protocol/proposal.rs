@@ -657,6 +657,13 @@ impl ConsensusEngine {
 
         tracing::debug!(target: "n42::cl::proposal", view, block_hash = %pqc.block_hash, "received valid PrepareQC, sending commit vote");
 
+        // devlog-283: the commit vote must extend the committed head.
+        if !self.committed_head_gate("commit_vote", view, pqc.block_hash, || {
+            super::state_machine::HeadHeld::Commit(Box::new(pqc.clone()))
+        }) {
+            return Ok(());
+        }
+
         if !self.round_state.may_commit_vote_in(view) {
             tracing::warn!(target: "n42::cl::proposal", view,
                 last_commit_voted = self.round_state.last_commit_voted_view(),
@@ -788,6 +795,15 @@ impl ConsensusEngine {
             );
             return Ok(());
         }
+        // devlog-283: the vote must extend the committed head.
+        if !self.committed_head_gate("round1", view, block_hash, || {
+            super::state_machine::HeadHeld::Round1 {
+                view,
+                block: block_hash,
+            }
+        }) {
+            return Ok(());
+        }
         // Record BEFORE signing/sending so a crash between record and send is safe
         // (we err on the side of not voting rather than double-voting). The
         // vote_log fsync MUST succeed before we sign — otherwise a crash after
@@ -872,7 +888,8 @@ impl ConsensusEngine {
             tracing::info!(target: "n42::interop::h2v4", view = held.view, %block_hash, "block executed, casting the held commit vote");
             self.process_prepare_qc(held)?;
         }
-        Ok(())
+        // devlog-283: an import can resolve a held vote's ancestry.
+        self.recheck_committed_head()
     }
 
     /// AM35: the data of `block_hash` is now staged where the vote log can
@@ -907,7 +924,7 @@ impl ConsensusEngine {
     /// `block_hash`, once [`Self::round1_vote_evidence`] holds (execution-
     /// gated profiles: gov5 H2 and Profile 1). The one place this vote is
     /// released after the proposal arrived.
-    fn release_import_gated_vote(&mut self, block_hash: B256) -> ConsensusResult<()> {
+    pub(super) fn release_import_gated_vote(&mut self, block_hash: B256) -> ConsensusResult<()> {
         if self.refused_blocks.get(&block_hash).is_none()
             && self.round1_vote_evidence(block_hash)
             && let Some(pending) = self.pending_proposal.as_ref()
@@ -947,7 +964,9 @@ impl ConsensusEngine {
             return Ok(());
         }
         self.checked_parents.insert(block_hash, parent_hash);
-        self.release_import_gated_vote(block_hash)
+        self.release_import_gated_vote(block_hash)?;
+        // devlog-283: a checked parent can resolve a held vote's ancestry.
+        self.recheck_committed_head()
     }
 
     /// Whether this node holds the evidence a Round-1 vote on `block_hash`

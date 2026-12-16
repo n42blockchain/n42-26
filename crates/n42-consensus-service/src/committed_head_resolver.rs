@@ -139,16 +139,6 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
     pub fn marker(&self) -> Marker {
         **self.marker.load()
     }
-
-    /// C advanced to a block this node committed (its CommitQC was verified
-    /// on the commit path). Monotone by view; an unavailable marker is
-    /// replaced by the first commit.
-    pub fn advance(&self, hash: B256, view: u64) {
-        self.marker.rcu(|current| match **current {
-            Marker::Committed { view: at, .. } if at >= view => Arc::clone(current),
-            _ => Arc::new(Marker::Committed { hash, view }),
-        });
-    }
 }
 
 impl<L> std::fmt::Debug for MarkerResolver<L> {
@@ -169,6 +159,25 @@ impl<L: ChainView + Send + Sync> CommittedHeadResolver for MarkerResolver<L> {
             parent,
             self.max_walk,
         )
+    }
+
+    fn child_verdict(&self, parent: B256) -> Verdict {
+        n42_consensus::committed_head::child_verdict(
+            self.marker(),
+            &self.links,
+            parent,
+            self.max_walk,
+        )
+    }
+
+    /// C advanced to a block this node committed (its CommitQC was verified
+    /// on the commit path and the marker written). Monotone by view; an
+    /// unavailable marker is replaced by the first commit.
+    fn advance(&self, hash: B256, view: u64) {
+        self.marker.rcu(|current| match **current {
+            Marker::Committed { view: at, .. } if at >= view => Arc::clone(current),
+            _ => Arc::new(Marker::Committed { hash, view }),
+        });
     }
 }
 

@@ -497,6 +497,12 @@ pub struct ConsensusEngine {
     /// wrote (0: none this run; the marker file's own writer keeps the
     /// on-disk marker monotone across restarts).
     pub(super) committed_head_view: ViewNumber,
+    /// devlog-283: the committed-head rule's resolver (allow-all until the
+    /// node installs its own).
+    pub(super) committed_head: Arc<dyn crate::committed_head::CommittedHeadResolver>,
+    /// devlog-283: the one vote held while the rule waits; re-checked by
+    /// running its vote path again, dropped on a view change.
+    pub(super) committed_head_held: Option<HeadHeld>,
     /// Profile 1, Phase B: the parent of every block that passed the
     /// deferred proposal check here, before its import.
     pub(super) checked_parents: BoundedFifoMap<B256, B256>,
@@ -543,6 +549,14 @@ pub struct ConsensusEngine {
     /// AM46: the slot grid the view timer anchors on (Profile 1); `None`
     /// arms every timer from now.
     pub(super) view_timer_anchor: Option<super::view_timer_anchor::ViewTimerAnchor>,
+}
+
+/// devlog-283: a vote the committed-head rule holds while it waits.
+#[derive(Debug, Clone)]
+pub(super) enum HeadHeld {
+    Round1 { view: ViewNumber, block: B256 },
+    Commit(Box<n42_primitives::consensus::PrepareQC>),
+    LeaderCommit { view: ViewNumber, block: B256 },
 }
 
 impl ConsensusEngine {
@@ -636,6 +650,8 @@ impl ConsensusEngine {
             verified_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
             committed_head_view: 0,
+            committed_head: Arc::new(crate::committed_head::AllowAll),
+            committed_head_held: None,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
             round1_check_required: false,
@@ -768,6 +784,8 @@ impl ConsensusEngine {
             verified_block_bindings: Vec::new(),
             durable_locked_qc,
             committed_head_view: 0,
+            committed_head: Arc::new(crate::committed_head::AllowAll),
+            committed_head_held: None,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
             round1_check_required: false,
@@ -811,6 +829,15 @@ impl ConsensusEngine {
     /// first event (tests that build an engine with [`Self::new`]).
     pub fn set_vote_log(&mut self, vote_log: Arc<dyn VoteLogWriter>) {
         self.vote_log = vote_log;
+    }
+
+    /// devlog-283: installs the committed-head resolver. Call before the
+    /// engine processes its first event.
+    pub fn set_committed_head_resolver(
+        &mut self,
+        resolver: Arc<dyn crate::committed_head::CommittedHeadResolver>,
+    ) {
+        self.committed_head = resolver;
     }
 
     /// Replaces the vote rules. A chain constant: call before the engine
@@ -1417,7 +1444,11 @@ impl ConsensusEngine {
             return;
         }
         match self.vote_log.record_committed_head(commit_qc) {
-            Ok(()) => self.committed_head_view = commit_qc.view,
+            Ok(()) => {
+                self.committed_head_view = commit_qc.view;
+                self.committed_head
+                    .advance(commit_qc.block_hash, commit_qc.view);
+            }
             Err(error) => {
                 self.round_state.fail_commit_marker();
                 tracing::error!(
@@ -2732,6 +2763,7 @@ impl ConsensusEngine {
         // being left.
         self.held_prepare_qc = None;
         self.held_self_commit_vote = None;
+        self.committed_head_held = None;
 
         let epoch_transition = self.advance_epochs_through_view(new_view);
 
@@ -5436,6 +5468,172 @@ mod tests {
             !engine.round_state.may_vote_in(4),
             "a rejoin does not clear it"
         );
+    }
+
+    /// devlog-283 step 3: a resolver whose verdicts the test sets.
+    #[derive(Debug)]
+    struct Scripted {
+        vote: std::sync::Mutex<crate::committed_head::Verdict>,
+        child: std::sync::Mutex<crate::committed_head::Verdict>,
+    }
+
+    impl Scripted {
+        fn new(verdict: crate::committed_head::Verdict) -> Arc<Self> {
+            Arc::new(Self {
+                vote: std::sync::Mutex::new(verdict),
+                child: std::sync::Mutex::new(verdict),
+            })
+        }
+        fn set(&self, verdict: crate::committed_head::Verdict) {
+            *self.vote.lock().unwrap() = verdict;
+            *self.child.lock().unwrap() = verdict;
+        }
+    }
+
+    impl crate::committed_head::CommittedHeadResolver for Scripted {
+        fn verdict(&self, _block: B256, _parent: Option<B256>) -> crate::committed_head::Verdict {
+            *self.vote.lock().unwrap()
+        }
+        fn child_verdict(&self, _parent: B256) -> crate::committed_head::Verdict {
+            *self.child.lock().unwrap()
+        }
+    }
+
+    const REFUSE: crate::committed_head::Verdict =
+        crate::committed_head::Verdict::Refuse(crate::committed_head::Refuse::ConflictsWithHead);
+    const WAIT: crate::committed_head::Verdict =
+        crate::committed_head::Verdict::Wait(crate::committed_head::Wait::MissingLink);
+    const ALLOW: crate::committed_head::Verdict = crate::committed_head::Verdict::Allow;
+
+    fn votes_out(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<(u64, B256)> {
+        let mut out = Vec::new();
+        while let Ok(output) = rx.try_recv() {
+            if let EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) = output {
+                out.push((v.view, v.block_hash));
+            }
+        }
+        out
+    }
+
+    /// The R2 shape at Round 1: a refused block gets no vote, now or later.
+    #[test]
+    fn test_committed_head_refuse_withholds_the_round1_vote_for_good() {
+        let (mut engine, _sks, _vs, mut rx) = make_engine(4, 3);
+        let resolver = Scripted::new(REFUSE);
+        engine.set_committed_head_resolver(resolver.clone());
+        let block = B256::repeat_byte(0x51);
+        engine.send_vote(1, block).unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+        assert!(
+            engine.committed_head_held.is_none(),
+            "a refusal is not held"
+        );
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert!(votes_out(&mut rx).is_empty(), "nothing to re-check");
+        assert_eq!(
+            engine.round_state.last_voted_view(),
+            0,
+            "no watermark either"
+        );
+    }
+
+    /// A wait holds the vote; only the verdict releases it, through the
+    /// vote path again; a view change drops it.
+    #[test]
+    fn test_committed_head_wait_holds_the_round1_vote_until_the_verdict_allows() {
+        let (mut engine, _sks, _vs, mut rx) = make_engine(4, 3);
+        let resolver = Scripted::new(WAIT);
+        engine.set_committed_head_resolver(resolver.clone());
+        let block = B256::repeat_byte(0x52);
+        engine.pending_proposal = Some(PendingProposal {
+            view: 1,
+            block_hash: block,
+            justify_block: B256::ZERO,
+            justify_view: 0,
+            alt_justifies: Vec::new(),
+        });
+        engine.send_vote(1, block).unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+        engine.recheck_committed_head().unwrap();
+        assert!(votes_out(&mut rx).is_empty(), "still waiting: still held");
+        assert!(engine.committed_head_held.is_some());
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert_eq!(votes_out(&mut rx), vec![(1, block)]);
+        assert!(engine.committed_head_held.is_none());
+
+        // A wait in view 2 is dropped by the move to view 3.
+        resolver.set(WAIT);
+        engine.advance_to_view(2).unwrap();
+        let block2 = B256::repeat_byte(0x53);
+        engine.send_vote(2, block2).unwrap();
+        assert!(engine.committed_head_held.is_some());
+        engine.advance_to_view(3).unwrap();
+        assert!(engine.committed_head_held.is_none());
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+    }
+
+    /// Round 2: a follower's CommitVote on a refused block is not sent; a
+    /// wait holds the PrepareQC and the re-check sends it.
+    #[test]
+    fn test_committed_head_gates_the_commit_vote() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
+        let resolver = Scripted::new(REFUSE);
+        engine.set_committed_head_resolver(resolver.clone());
+        let block = B256::repeat_byte(0x54);
+        let pqc = PrepareQC {
+            view: 1,
+            block_hash: block,
+            qc: build_test_prepare_qc(1, block, &sks, &vs, &[0, 1, 2]),
+        };
+        let commit_votes = |rx: &mut mpsc::Receiver<EngineOutput>| {
+            let mut n = 0;
+            while let Ok(output) = rx.try_recv() {
+                if matches!(
+                    output,
+                    EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(_))
+                ) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        engine.process_prepare_qc(pqc.clone()).unwrap();
+        assert_eq!(commit_votes(&mut rx), 0);
+        assert!(engine.committed_head_held.is_none());
+        resolver.set(WAIT);
+        engine.process_prepare_qc(pqc).unwrap();
+        assert_eq!(commit_votes(&mut rx), 0);
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert_eq!(commit_votes(&mut rx), 1);
+    }
+
+    /// A leader proposes no block that would not extend C (refuse or wait).
+    #[test]
+    fn test_committed_head_gates_the_proposal() {
+        let (mut engine, _sks, _vs, _rx) = make_engine(4, 0);
+        let view = (1..20).find(|v| engine.is_leader_for_view(*v)).unwrap();
+        if view > 1 {
+            engine.advance_to_view(view).unwrap();
+        }
+        assert_eq!(engine.may_propose(view), Ok(()));
+        let resolver = Scripted::new(REFUSE);
+        engine.set_committed_head_resolver(resolver.clone());
+        assert_eq!(
+            engine.may_propose(view),
+            Err(crate::protocol::propose_gate::ProposeRefusal::CommittedHead(REFUSE))
+        );
+        resolver.set(WAIT);
+        assert_eq!(
+            engine.may_propose(view).map_err(|r| r.kind()),
+            Err("committed_head_wait_dl283")
+        );
+        resolver.set(ALLOW);
+        assert_eq!(engine.may_propose(view), Ok(()));
     }
 
     #[test]
