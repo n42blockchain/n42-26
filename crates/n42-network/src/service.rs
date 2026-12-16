@@ -384,6 +384,8 @@ struct GossipVerifyState {
     queue: crate::gossip_verify::VerifyQueue<GossipVerifyItem>,
     held: crate::gossip_verify::HoldTable<GossipVerifyItem>,
     failures: crate::gossip_verify::FailureBudget,
+    /// Peers already cut (bounded; one cut each).
+    cut: HashSet<PeerId>,
     /// Verifications running; at most `VERIFY_WORKERS`, which also bounds
     /// `done_rx`.
     in_flight: usize,
@@ -2500,6 +2502,29 @@ impl NetworkService {
             .map_err(|e| NetworkError::Listen(e.to_string()))
     }
 
+    /// This node's PeerId.
+    pub fn local_peer_id(&self) -> PeerId {
+        *self.swarm.local_peer_id()
+    }
+
+    /// Drives the swarm until a listen address is ready (tests; before
+    /// [`Self::run`]).
+    #[doc(hidden)]
+    pub async fn wait_for_listen_addr(&mut self, timeout: Duration) -> Option<Multiaddr> {
+        use futures::StreamExt;
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                    self.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
     pub fn dial(&mut self, addr: Multiaddr) -> Result<(), NetworkError> {
         self.swarm
             .dial(addr)
@@ -3322,7 +3347,12 @@ impl NetworkService {
         message: gossipsub::Message,
     ) {
         metrics::counter!("n42_gossipsub_messages_received").increment(1);
-        tracing::info!(target: "n42::net", %source, topic = %message.topic, bytes = message.data.len(), "gossipsub message received");
+        if self.profile1.is_some() {
+            // Per message: debug only on Profile 1 (issue 15 item 6).
+            tracing::debug!(target: "n42::net", %source, topic = %message.topic, bytes = message.data.len(), "gossipsub message received");
+        } else {
+            tracing::info!(target: "n42::net", %source, topic = %message.topic, bytes = message.data.len(), "gossipsub message received");
+        }
         // The topic hash string is bounded by the subscribed set (G2 only on
         // Profile 1), so it is safe as a metric label.
         let topic = message.topic.to_string();
@@ -3677,6 +3707,21 @@ impl NetworkService {
         &mut self,
         verifier: std::sync::Arc<dyn crate::gossip_verify::GossipVerifier>,
     ) -> eyre::Result<()> {
+        self.set_gossip_verifier_with_caps(
+            verifier,
+            crate::gossip_verify::NON_MEMBER_HOP_CAP,
+            crate::gossip_verify::GLOBAL_QUEUE,
+        )
+    }
+
+    /// [`Self::set_gossip_verifier`] with explicit queue caps (tests).
+    #[doc(hidden)]
+    pub fn set_gossip_verifier_with_caps(
+        &mut self,
+        verifier: std::sync::Arc<dyn crate::gossip_verify::GossipVerifier>,
+        non_member_hop_cap: usize,
+        global_cap: usize,
+    ) -> eyre::Result<()> {
         if self.profile1.is_none() || self.h2_v4_identity.is_none() {
             return Err(eyre::eyre!(
                 "gossip verification is for a Profile-1 node with an H2-v4 identity"
@@ -3688,9 +3733,10 @@ impl NetworkService {
         self.gossip_verify = Some(GossipVerifyState {
             generation: verifier.generation(),
             verifier,
-            queue: crate::gossip_verify::VerifyQueue::default(),
+            queue: crate::gossip_verify::VerifyQueue::with_caps(non_member_hop_cap, global_cap),
             held: crate::gossip_verify::HoldTable::default(),
             failures: crate::gossip_verify::FailureBudget::default(),
+            cut: HashSet::new(),
             in_flight: 0,
             done_tx,
             done_rx,
@@ -3721,45 +3767,87 @@ impl NetworkService {
             ),
             other => return Some(other),
         };
-        let entry = crate::gossip_verify::Pending {
-            hop: source,
-            signer: crate::gossip_verify::claimed_signer(&envelope.message),
-            view: crate::gossipsub::profile1::h2_message_view(&envelope.message),
-            arrived: Instant::now(),
-            item: GossipVerifyItem {
+        let member = !gossip_failure_cuts(
+            self.unbound_signed_validators,
+            &self.consensus_members,
+            &source,
+        );
+        let signer = crate::gossip_verify::claimed_signer(&envelope.message);
+        let view = crate::gossipsub::profile1::h2_message_view(&envelope.message);
+        let eligible = self.gossip_verify.as_ref().is_some_and(|state| {
+            signer.is_none_or(|index| {
+                state
+                    .verifier
+                    .signer_count(view)
+                    .is_some_and(|count| index < count)
+            })
+        });
+        let entry = crate::gossip_verify::Pending::new(
+            source,
+            member,
+            signer,
+            view,
+            envelope.message.kind() as u8,
+            GossipVerifyItem {
                 message_id,
                 envelope,
                 gov5,
                 stale: verdict == gossipsub::MessageAcceptance::Ignore,
             },
-        };
+        )
+        .with_eligible(eligible);
         self.push_gossip_verify(entry);
         self.pump_gossip_verify();
         None
     }
 
+    /// Queues an entry. Nothing is dropped unverified except what the queue
+    /// evicts at its global cap (ordinary entries first, never a protected
+    /// entry of a member hop); a non-member reaching its cap is cut.
     fn push_gossip_verify(&mut self, entry: crate::gossip_verify::Pending<GossipVerifyItem>) {
+        let committed = self.profile1_committed_view;
         let Some(state) = self.gossip_verify.as_mut() else {
             return;
         };
-        let mut evicted = Vec::new();
-        let dropped = match state.queue.push(entry, &mut evicted) {
-            Ok(_) => None,
-            Err((_, entry)) => {
-                metrics::counter!("n42_gossip_verify_dropped_total", "reason" => "hop_full")
-                    .increment(1);
-                Some(entry)
-            }
-        };
-        if !evicted.is_empty() {
-            metrics::counter!("n42_gossip_verify_dropped_total", "reason" => "global_full")
-                .increment(evicted.len() as u64);
+        if let Some(view) = committed {
+            state.queue.set_current_view(view.saturating_add(1));
         }
-        for entry in evicted.into_iter().chain(dropped) {
+        let hop = entry.hop;
+        let pushed = state.queue.push(entry);
+        if pushed.cut_hop {
+            self.cut_gossip_peer(hop, "non-member reached its unverified gossip cap");
+        }
+        if let Some(entry) = pushed.evicted {
+            let lane = if entry.protected() {
+                "protected_non_member"
+            } else {
+                "ordinary"
+            };
+            metrics::counter!("n42_gossip_verify_evicted_total", "lane" => lane).increment(1);
             self.refusals
-                .record(entry.hop, "gossip_verify_queue_full", entry.view);
+                .record(entry.hop, "gossip_verify_evicted", entry.view);
             self.report_gossip_verdict(&entry, gossipsub::MessageAcceptance::Ignore);
         }
+    }
+
+    /// Blocks a non-member below gossipsub (its relays no longer reach the
+    /// duplicate cache) and disconnects it.
+    fn cut_gossip_peer(&mut self, peer: PeerId, reason: &'static str) {
+        if let Some(state) = self.gossip_verify.as_mut() {
+            if state.cut.len() >= 4096 {
+                state.cut.clear();
+            }
+            if !state.cut.insert(peer) {
+                return;
+            }
+        }
+        metrics::counter!("n42_gossip_verify_peer_cut_total", "reason" => reason).increment(1);
+        tracing::warn!(target: "n42::net::refused", %peer, reason, "gossip peer blocked below gossipsub and disconnected");
+        if let Some(state) = self.gossip_verify.as_mut() {
+            state.failures.forget(&peer);
+        }
+        self.swarm.behaviour_mut().gossipsub.blacklist_peer(&peer);
+        let _ = self.swarm.disconnect_peer_id(peer);
     }
 
     /// Starts verifications up to the worker count.
@@ -3801,10 +3889,18 @@ impl NetworkService {
         metrics::counter!("n42_gossip_verify_total", "result" => label).increment(1);
         match checked {
             Checked::Valid => {
-                state.queue.note_verified(entry.signer, entry.view);
-                // A stale message is not forwarded but still reaches the node
-                // (AM36 rule 3).
-                let verdict = if entry.item.stale {
+                // Only the first valid message per (signer, view, kind) is
+                // forwarded: a later variant (a real signed message
+                // re-wrapped with another genuine certificate in an unsigned
+                // field) reaches the node but not the mesh. A stale message
+                // is not forwarded but still reaches the node (AM36 rule 3).
+                let first = state
+                    .queue
+                    .note_verified(entry.signer, entry.view, entry.kind);
+                if !first {
+                    metrics::counter!("n42_gossip_verify_variant_total").increment(1);
+                }
+                let verdict = if entry.item.stale || !first {
                     gossipsub::MessageAcceptance::Ignore
                 } else {
                     gossipsub::MessageAcceptance::Accept
@@ -3838,20 +3934,10 @@ impl NetworkService {
                         &entry.hop,
                     );
                 if cut {
-                    metrics::counter!("n42_gossip_verify_peer_cut_total").increment(1);
-                    tracing::warn!(
-                        target: "n42::net::refused",
-                        peer = %entry.hop,
-                        "non-member over its gossip verification failure budget; blocked below gossipsub and disconnected"
+                    self.cut_gossip_peer(
+                        entry.hop,
+                        "non-member over its verification failure budget",
                     );
-                    if let Some(state) = self.gossip_verify.as_mut() {
-                        state.failures.forget(&entry.hop);
-                    }
-                    self.swarm
-                        .behaviour_mut()
-                        .gossipsub
-                        .blacklist_peer(&entry.hop);
-                    let _ = self.swarm.disconnect_peer_id(entry.hop);
                 }
             }
             Checked::NotYet => {
@@ -7456,6 +7542,9 @@ mod tests {
         }
         fn generation(&self) -> u64 {
             self.generation.load(std::sync::atomic::Ordering::Acquire)
+        }
+        fn signer_count(&self, _view: u64) -> Option<u32> {
+            Some(7)
         }
     }
 

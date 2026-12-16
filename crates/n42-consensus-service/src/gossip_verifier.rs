@@ -101,4 +101,8 @@ impl GossipVerifier for SetSnapshotVerifier {
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+
+    fn signer_count(&self, view: u64) -> Option<u32> {
+        self.snapshot.load().set_for(view).map(ValidatorSet::len)
+    }
 }

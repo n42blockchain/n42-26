@@ -1,32 +1,48 @@
 //! Verify-before-forward for Profile-1 consensus gossip (issue 15 phase 1,
 //! item 4).
 //!
-//! gossipsub puts a message id into its duplicate cache before the
-//! application verdict, so a verdict must depend on the message content, never
-//! on who relayed it: an `Ignore` because of the last hop would drop the same
-//! honest message relayed later by a member. The network service therefore
-//! withholds the verdict of an H2 consensus message until its signatures are
-//! checked against the validator set:
+//! gossipsub puts a message id into its duplicate cache when the message
+//! arrives, before the application verdict, and offers no way to take it out
+//! again (rust-libp2p 6348a0be, `behaviour.rs` 1984; the cache is private).
+//! So a message must leave this queue with a verdict from its CONTENT: any
+//! drop before verification loses that message for the cache lifetime, even
+//! when a member relays it later. The network service withholds the verdict
+//! of an H2 consensus message until its signatures are checked:
 //!
-//! - valid: `Accept` (forwarded) and handed to the node;
+//! - valid: `Accept` (forwarded) and handed to the node, for the first
+//!   message per (signer, view, kind); a later valid variant (a real signed
+//!   message re-wrapped with another genuine certificate in an unsigned
+//!   field) is handed to the node but not forwarded;
 //! - invalid: `Ignore` (never `Reject`: peer scoring is on, and a member that
 //!   relays without verifying, e.g. an older release during a rolling upgrade,
 //!   must not be penalised for a forgery it relayed); counted per last hop;
-//! - not verifiable yet (validator set for its epoch unknown): held, bounded
-//!   per (claimed signer, epoch), in count and in time, and retried when the
-//!   verifier learns new sets.
+//! - not verifiable yet (no validator set for the view): held, bounded per
+//!   (claimed signer, epoch), in count and in time. Profile 1 has one fixed
+//!   set, so this path does not occur there.
 //!
-//! Verification runs on its own worker pool against the verifier's snapshot
-//! of validator sets, never on the consensus loop.
+//! Before verification:
+//! - a non-member hop reaching [`NON_MEMBER_HOP_CAP`] unverified entries is
+//!   cut by the caller (blocked below gossipsub, so its further relays never
+//!   reach the duplicate cache); the entry that reached the cap is still
+//!   verified. Members have no per-hop cap.
+//! - an entry is PROTECTED when it is the first from its hop for its
+//!   (claimed signer, view, kind), its claimed signer is inside the view's
+//!   validator set, its view lies in the window around the node's current
+//!   view (none before the current view is known), at most
+//!   [`PROTECTED_MAX`] are protected, and no message of that (signer, view,
+//!   kind) has verified yet. Honest traffic is always protected (one message per
+//!   signer, view and kind). The claimed signer is the sender's choice, but a
+//!   hop can protect at most one entry per (signer, view, kind), so copying a
+//!   validator's index takes nothing from other hops.
+//! - at [`GLOBAL_QUEUE`] the oldest ORDINARY entry is evicted (non-member
+//!   hops first), then the oldest protected entry of a non-member hop. A
+//!   protected entry of a member hop is never evicted: there are at most
+//!   members x (validators + 1) x window views x kinds of them, below the cap.
+//! - verification order: protected (member hops first), then ordinary.
 //!
-//! Bounds before verification are per last hop (in-flight cap) and global.
-//! The claimed signer index is read before verification, so it is the
-//! attacker's choice: the eviction order protects at most
-//! [`PROTECTED_PER_SIGNER_VIEW`] entries per (claimed signer, view), and an
-//! entry of a signer with nothing queued or verified yet in that view is
-//! evicted last.
+//! All bookkeeping is O(1) per message.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
@@ -34,14 +50,14 @@ use libp2p::PeerId;
 use crate::h2_v4::H2V4Envelope;
 use crate::h2_wire::H2Message;
 
-/// At most this many unverified entries per last hop.
-pub const PER_HOP_IN_FLIGHT: usize = 64;
-/// At most this many unverified entries in total.
+/// Unverified entries of a non-member hop at which the hop is cut.
+pub const NON_MEMBER_HOP_CAP: usize = 64;
+/// Unverified entries in total before ordinary entries are evicted.
 pub const GLOBAL_QUEUE: usize = 4096;
-/// Entries per (claimed signer, view) that count as protected from eviction.
-/// An honest validator sends a handful per view: proposal, R1, R2,
-/// timeout / new-view, decide.
-pub const PROTECTED_PER_SIGNER_VIEW: usize = 6;
+/// Views around the node's current view whose messages can be protected:
+/// `current - WINDOW_BEHIND ..= current + WINDOW_AHEAD`.
+pub const WINDOW_BEHIND: u64 = 1;
+pub const WINDOW_AHEAD: u64 = 3;
 /// Held entries per (claimed signer, epoch).
 pub const HELD_PER_SIGNER_EPOCH: usize = 6;
 /// Held entries in total.
@@ -52,6 +68,10 @@ pub const HELD_MAX_AGE: Duration = Duration::from_secs(60);
 pub const FAILURE_BUDGET: u32 = 32;
 /// Window of [`FAILURE_BUDGET`].
 pub const FAILURE_WINDOW: Duration = Duration::from_secs(10);
+/// At most this many protected entries in total; beyond, entries are
+/// ordinary. With n7's 7 validators and 6 members the protected entries of
+/// member hops stay far below it: 6 x 8 signers x 6 views x 7 kinds = 2016.
+pub const PROTECTED_MAX: usize = GLOBAL_QUEUE / 2;
 /// Concurrent verifications.
 pub const VERIFY_WORKERS: usize = 4;
 
@@ -60,7 +80,7 @@ pub const VERIFY_WORKERS: usize = 4;
 pub enum Checked {
     Valid,
     Invalid,
-    /// The validator set of the message's epoch is not known yet.
+    /// No validator set is known for the message's view yet.
     NotYet,
 }
 
@@ -73,6 +93,9 @@ pub trait GossipVerifier: Send + Sync + 'static {
     /// Bumps whenever the verifier learns new validator sets; held entries
     /// are retried when it changes.
     fn generation(&self) -> u64;
+    /// Size of the validator set of a view, if known: a claimed signer at or
+    /// above it cannot be protected.
+    fn signer_count(&self, view: u64) -> Option<u32>;
 }
 
 /// The signer an H2 message claims (`None` for certificate-only kinds).
@@ -90,167 +113,206 @@ pub fn claimed_signer(message: &H2Message) -> Option<u32> {
 #[derive(Debug)]
 pub struct Pending<T> {
     pub hop: PeerId,
+    /// The hop is a consensus member (or no member set is configured).
+    pub member: bool,
     pub signer: Option<u32>,
     pub view: u64,
+    /// `H2MessageKind` as a byte.
+    pub kind: u8,
     pub arrived: Instant,
     pub item: T,
+    /// The claimed signer is inside the view's validator set (or the kind
+    /// has no single signer); only such entries can be protected.
+    pub eligible: bool,
+    /// Set by the queue.
+    protected: bool,
 }
 
-type Key = (Option<u32>, u64);
+impl<T> Pending<T> {
+    pub fn new(
+        hop: PeerId,
+        member: bool,
+        signer: Option<u32>,
+        view: u64,
+        kind: u8,
+        item: T,
+    ) -> Self {
+        Self {
+            hop,
+            member,
+            signer,
+            view,
+            kind,
+            arrived: Instant::now(),
+            item,
+            eligible: true,
+            protected: false,
+        }
+    }
 
-/// Why an entry left the queue unverified.
-#[derive(Debug, PartialEq, Eq)]
-pub enum PushOutcome {
-    Queued,
-    /// The last hop is at [`PER_HOP_IN_FLIGHT`]; the new entry was dropped.
-    HopFull,
-    /// The global queue was full; one entry (maybe the new one's hop's) was
-    /// evicted to make room.
-    QueuedEvicted,
+    /// Marks whether the claimed signer is inside the validator set.
+    pub const fn with_eligible(mut self, eligible: bool) -> Self {
+        self.eligible = eligible;
+        self
+    }
+
+    pub const fn protected(&self) -> bool {
+        self.protected
+    }
 }
 
-/// Bounded queue of unverified messages with the eviction order above.
+/// (signer, view, kind).
+type MessageKey = (Option<u32>, u64, u8);
+
+/// What [`VerifyQueue::push`] did.
+#[derive(Debug)]
+pub struct Pushed<T> {
+    /// The hop is a non-member that reached [`NON_MEMBER_HOP_CAP`]: cut it.
+    pub cut_hop: bool,
+    /// An entry evicted to stay within [`GLOBAL_QUEUE`] (never a protected
+    /// entry of a member hop).
+    pub evicted: Option<Pending<T>>,
+}
+
+const PROTECTED_MEMBER: usize = 0;
+const PROTECTED_OTHER: usize = 1;
+const ORDINARY_MEMBER: usize = 2;
+const ORDINARY_OTHER: usize = 3;
+
+/// Bounded queue of unverified messages (see the module docs).
 pub struct VerifyQueue<T> {
-    entries: VecDeque<Pending<T>>,
+    lanes: [VecDeque<Pending<T>>; 4],
     per_hop: HashMap<PeerId, usize>,
-    queued_per_key: HashMap<Key, usize>,
-    verified_per_key: HashMap<Key, usize>,
-    per_hop_cap: usize,
+    protected_keys: HashSet<(PeerId, MessageKey)>,
+    verified: HashSet<MessageKey>,
+    protected_count: usize,
+    /// Protected views; `None` (current view not known yet) protects none.
+    window: Option<(u64, u64)>,
+    non_member_hop_cap: usize,
     global_cap: usize,
 }
 
 impl<T> Default for VerifyQueue<T> {
     fn default() -> Self {
-        Self::with_caps(PER_HOP_IN_FLIGHT, GLOBAL_QUEUE)
+        Self::with_caps(NON_MEMBER_HOP_CAP, GLOBAL_QUEUE)
     }
 }
 
 impl<T> VerifyQueue<T> {
-    pub fn with_caps(per_hop_cap: usize, global_cap: usize) -> Self {
+    pub fn with_caps(non_member_hop_cap: usize, global_cap: usize) -> Self {
         Self {
-            entries: VecDeque::new(),
+            lanes: Default::default(),
             per_hop: HashMap::new(),
-            queued_per_key: HashMap::new(),
-            verified_per_key: HashMap::new(),
-            per_hop_cap,
+            protected_keys: HashSet::new(),
+            verified: HashSet::new(),
+            protected_count: 0,
+            window: None,
+            non_member_hop_cap,
             global_cap,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.lanes.iter().map(VecDeque::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.lanes.iter().all(VecDeque::is_empty)
     }
 
-    /// Queues `entry`, or returns it with the reason it was not queued.
-    /// Evicted entries are returned through `evicted`.
-    pub fn push(
-        &mut self,
-        entry: Pending<T>,
-        evicted: &mut Vec<Pending<T>>,
-    ) -> Result<PushOutcome, (PushOutcome, Pending<T>)> {
-        if self.per_hop.get(&entry.hop).copied().unwrap_or(0) >= self.per_hop_cap {
-            return Err((PushOutcome::HopFull, entry));
-        }
-        let mut outcome = PushOutcome::Queued;
-        if self.entries.len() >= self.global_cap {
-            if let Some(victim) = self.evict_one() {
-                evicted.push(victim);
-            }
-            outcome = PushOutcome::QueuedEvicted;
-        }
-        *self.per_hop.entry(entry.hop).or_default() += 1;
-        *self
-            .queued_per_key
-            .entry((entry.signer, entry.view))
-            .or_default() += 1;
-        self.entries.push_back(entry);
-        Ok(outcome)
+    /// Sets the protected window around the node's current view.
+    pub fn set_current_view(&mut self, current: u64) {
+        self.window = Some((
+            current.saturating_sub(WINDOW_BEHIND),
+            current.saturating_add(WINDOW_AHEAD),
+        ));
     }
 
-    /// Next entry to verify: the oldest protected one, else the oldest.
+    fn in_window(&self, view: u64) -> bool {
+        self.window
+            .is_some_and(|(low, high)| (low..=high).contains(&view))
+    }
+
+    /// Queues `entry`. Never drops it; may evict an older ordinary entry
+    /// (or, with no ordinary entry left, a protected entry of a non-member
+    /// hop).
+    pub fn push(&mut self, mut entry: Pending<T>) -> Pushed<T> {
+        let in_hop = self.per_hop.entry(entry.hop).or_default();
+        *in_hop += 1;
+        let cut_hop = !entry.member && *in_hop >= self.non_member_hop_cap;
+        let key = (entry.signer, entry.view, entry.kind);
+        entry.protected = entry.eligible
+            && self.protected_count < PROTECTED_MAX
+            && self.in_window(entry.view)
+            && !self.verified.contains(&key)
+            && self.protected_keys.insert((entry.hop, key));
+        if entry.protected {
+            self.protected_count += 1;
+        }
+        let evicted = if self.len() >= self.global_cap {
+            self.evict()
+        } else {
+            None
+        };
+        let lane = match (entry.protected, entry.member) {
+            (true, true) => PROTECTED_MEMBER,
+            (true, false) => PROTECTED_OTHER,
+            (false, true) => ORDINARY_MEMBER,
+            (false, false) => ORDINARY_OTHER,
+        };
+        self.lanes[lane].push_back(entry);
+        Pushed { cut_hop, evicted }
+    }
+
+    /// Next entry to verify: protected (member hops first), then ordinary.
     pub fn pop(&mut self) -> Option<Pending<T>> {
-        let index = self.protection().iter().position(|p| *p).unwrap_or(0);
-        self.remove_at(index)
+        let lane = (0..4).find(|lane| !self.lanes[*lane].is_empty())?;
+        let entry = self.lanes[lane].pop_front()?;
+        self.forget(&entry);
+        Some(entry)
     }
 
-    /// Records a verified message for the protection accounting.
-    pub fn note_verified(&mut self, signer: Option<u32>, view: u64) {
-        *self.verified_per_key.entry((signer, view)).or_default() += 1;
+    /// Records a verified message; true when it is the first of its
+    /// (signer, view, kind), the only one that is forwarded.
+    pub fn note_verified(&mut self, signer: Option<u32>, view: u64, kind: u8) -> bool {
+        self.verified.insert((signer, view, kind))
     }
 
-    /// Forgets verified counts of views below `view`.
+    /// Forgets verified keys of views below `view`.
     pub fn prune_below(&mut self, view: u64) {
-        self.verified_per_key.retain(|(_, v), _| *v >= view);
+        self.verified.retain(|(_, v, _)| *v >= view);
     }
 
-    /// Per entry: protected (among the first [`PROTECTED_PER_SIGNER_VIEW`] of
-    /// its (claimed signer, view), counting verified ones first).
-    fn protection(&self) -> Vec<bool> {
-        let mut seen: HashMap<Key, usize> = HashMap::new();
-        self.entries
-            .iter()
-            .map(|e| {
-                let key = (e.signer, e.view);
-                let rank = seen
-                    .entry(key)
-                    .or_insert_with(|| self.verified_per_key.get(&key).copied().unwrap_or(0));
-                *rank += 1;
-                *rank <= PROTECTED_PER_SIGNER_VIEW
-            })
-            .collect()
+    fn evict(&mut self) -> Option<Pending<T>> {
+        let lane = [ORDINARY_OTHER, ORDINARY_MEMBER, PROTECTED_OTHER]
+            .into_iter()
+            .find(|lane| !self.lanes[*lane].is_empty())?;
+        let entry = self.lanes[lane].pop_front()?;
+        self.forget(&entry);
+        Some(entry)
     }
 
-    /// Evicts from the hop with the most entries: its oldest unprotected
-    /// entry; else the protected entry whose (signer, view) has the most
-    /// queued + verified messages, oldest first.
-    fn evict_one(&mut self) -> Option<Pending<T>> {
-        let hop = *self.per_hop.iter().max_by_key(|(_, n)| **n)?.0;
-        let protection = self.protection();
-        let mut best: Option<(usize, (bool, usize))> = None;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if entry.hop != hop {
-                continue;
-            }
-            let key = (entry.signer, entry.view);
-            let weight = self.queued_per_key.get(&key).copied().unwrap_or(0)
-                + self.verified_per_key.get(&key).copied().unwrap_or(0);
-            // Lower sorts first: unprotected before protected; then the
-            // heaviest key; ties keep the oldest (first seen).
-            let rank = (protection[index], usize::MAX - weight);
-            if best.is_none_or(|(_, r)| rank < r) {
-                best = Some((index, rank));
-            }
-        }
-        self.remove_at(best?.0)
-    }
-
-    fn remove_at(&mut self, index: usize) -> Option<Pending<T>> {
-        let entry = self.entries.remove(index)?;
+    fn forget(&mut self, entry: &Pending<T>) {
         if let Some(n) = self.per_hop.get_mut(&entry.hop) {
             *n -= 1;
             if *n == 0 {
                 self.per_hop.remove(&entry.hop);
             }
         }
-        let key = (entry.signer, entry.view);
-        if let Some(n) = self.queued_per_key.get_mut(&key) {
-            *n -= 1;
-            if *n == 0 {
-                self.queued_per_key.remove(&key);
-            }
+        if entry.protected {
+            self.protected_count -= 1;
+            self.protected_keys
+                .remove(&(entry.hop, (entry.signer, entry.view, entry.kind)));
         }
-        Some(entry)
     }
 }
 
+type HoldKey = (Option<u32>, u64);
+
 /// Messages whose validator set is not known yet.
 pub struct HoldTable<T> {
-    entries: VecDeque<(Key, Pending<T>)>,
-    per_key: HashMap<Key, usize>,
+    entries: VecDeque<(HoldKey, Pending<T>)>,
+    per_key: HashMap<HoldKey, usize>,
 }
 
 impl<T> Default for HoldTable<T> {
@@ -303,7 +365,7 @@ impl<T> HoldTable<T> {
         self.entries.drain(..).map(|(_, e)| e).collect()
     }
 
-    fn release_key(&mut self, key: Key) {
+    fn release_key(&mut self, key: HoldKey) {
         if let Some(n) = self.per_key.get_mut(&key) {
             *n -= 1;
             if *n == 0 {
@@ -344,111 +406,150 @@ impl FailureBudget {
 mod tests {
     use super::*;
 
-    fn pending(hop: PeerId, signer: Option<u32>, view: u64, item: u32) -> Pending<u32> {
-        Pending {
-            hop,
-            signer,
-            view,
-            arrived: Instant::now(),
-            item,
-        }
+    const VOTE: u8 = 2;
+
+    fn pending(
+        hop: PeerId,
+        member: bool,
+        signer: Option<u32>,
+        view: u64,
+        item: u32,
+    ) -> Pending<u32> {
+        Pending::new(hop, member, signer, view, VOTE, item)
     }
 
     #[test]
-    fn a_hop_over_its_in_flight_cap_loses_only_its_own_new_entries() {
+    fn a_non_member_reaching_its_cap_is_cut_and_its_entry_still_queued() {
         let mut queue = VerifyQueue::with_caps(2, 100);
-        let (flooder, member) = (PeerId::random(), PeerId::random());
-        let mut evicted = Vec::new();
-        assert!(
-            queue
-                .push(pending(flooder, Some(1), 5, 0), &mut evicted)
-                .is_ok()
-        );
-        assert!(
-            queue
-                .push(pending(flooder, Some(1), 5, 1), &mut evicted)
-                .is_ok()
-        );
-        let (outcome, back) = queue
-            .push(pending(flooder, Some(1), 5, 2), &mut evicted)
-            .unwrap_err();
-        assert_eq!((outcome, back.item), (PushOutcome::HopFull, 2));
-        assert!(
-            queue
-                .push(pending(member, Some(2), 5, 3), &mut evicted)
-                .is_ok()
-        );
-        assert_eq!(queue.len(), 3);
-        assert!(evicted.is_empty());
+        let (sybil, member) = (PeerId::random(), PeerId::random());
+        assert!(!queue.push(pending(sybil, false, Some(1), 5, 0)).cut_hop);
+        let pushed = queue.push(pending(sybil, false, Some(1), 6, 1));
+        assert!(pushed.cut_hop && pushed.evicted.is_none());
+        for i in 0..10 {
+            assert!(
+                !queue
+                    .push(pending(member, true, Some(2), 5 + i, 10 + i as u32))
+                    .cut_hop
+            );
+        }
+        assert_eq!(queue.len(), 12, "nothing dropped");
     }
 
-    /// Coordinator condition: a flood at the global cap that copies the
-    /// index of an already verified validator must not evict the first
-    /// messages of the other validators; all seven real votes get verified.
+    /// Coordinator item 1 + 2: a flood at the global cap from sybil hops,
+    /// copying a verified validator's index and spreading made-up views,
+    /// evicts no real vote; all seven are verified first.
     #[test]
-    fn a_flood_copying_a_verified_signer_index_keeps_every_real_vote() {
+    fn a_cap_flood_with_copied_indices_and_made_up_views_keeps_every_real_vote() {
         const VIEW: u64 = 42;
         const REAL: u32 = 1_000_000;
         let mut queue = VerifyQueue::with_caps(64, 256);
-        let mut evicted = Vec::new();
-        // Validator 0's vote already verified in this view.
-        queue.note_verified(Some(0), VIEW);
+        queue.set_current_view(VIEW);
+        assert!(queue.note_verified(Some(0), VIEW, VOTE));
         let members: Vec<PeerId> = (0..7).map(|_| PeerId::random()).collect();
-        // Real votes of validators 1..=6 arrive first, one per member hop.
+        let mut evicted = Vec::new();
         for v in 1..7u32 {
-            queue
-                .push(
-                    pending(members[v as usize], Some(v), VIEW, REAL + v),
-                    &mut evicted,
-                )
-                .unwrap();
+            evicted.extend(
+                queue
+                    .push(pending(members[v as usize], true, Some(v), VIEW, REAL + v))
+                    .evicted,
+            );
         }
-        // Sybil hops flood forgeries claiming validator 0, far past the cap.
         let sybils: Vec<PeerId> = (0..40).map(|_| PeerId::random()).collect();
-        let mut n = 0;
-        for _round in 0..64 {
+        let mut n = 0u32;
+        for _ in 0..64 {
             for sybil in &sybils {
-                let _ = queue.push(pending(*sybil, Some(0), VIEW, n), &mut evicted);
+                // Half copy a verified index in-window, half invent views.
+                let view = if n.is_multiple_of(2) {
+                    VIEW
+                } else {
+                    1_000 + u64::from(n)
+                };
+                evicted.extend(queue.push(pending(*sybil, false, Some(0), view, n)).evicted);
                 n += 1;
             }
         }
-        // Validator 0's real vote arrives late, through a member.
-        let _ = queue.push(pending(members[0], Some(0), VIEW, REAL), &mut evicted);
-        assert!(queue.len() <= 256);
+        // Validator 0's real vote arrives late, through a member, and is not
+        // protected (its key verified already): it may wait, never vanish
+        // while sybil entries remain.
+        evicted.extend(
+            queue
+                .push(pending(members[0], true, Some(0), VIEW, REAL))
+                .evicted,
+        );
+        assert!(queue.len() <= 257);
         assert!(!evicted.is_empty(), "the flood reached the cap");
         assert!(
             evicted.iter().all(|e| e.item < REAL),
             "no real vote evicted"
         );
-        // Verification order: the real first messages come out first.
-        let mut out = Vec::new();
-        while let Some(e) = queue.pop() {
-            out.push(e.item);
-        }
-        let real: Vec<u32> = out.iter().copied().filter(|i| *i >= REAL).collect();
-        assert_eq!(real.len(), 7, "all seven real votes still queued");
+        let order: Vec<u32> = std::iter::from_fn(|| queue.pop()).map(|e| e.item).collect();
         assert!(
-            out[..6].iter().all(|i| *i > REAL),
-            "the six not-yet-heard validators are verified first: {:?}",
-            &out[..8]
+            order[..6].iter().all(|i| *i > REAL),
+            "real first messages verified first: {:?}",
+            &order[..8]
+        );
+        assert_eq!(order.iter().filter(|i| **i >= REAL).count(), 7);
+    }
+
+    #[test]
+    fn protection_needs_the_window_and_is_one_per_hop_and_key() {
+        let mut queue = VerifyQueue::with_caps(1000, 1000);
+        queue.set_current_view(100);
+        let hop = PeerId::random();
+        for view in [98, 99, 100, 101, 102, 103] {
+            queue.push(pending(hop, true, Some(3), view, view as u32));
+        }
+        queue.push(pending(hop, true, Some(3), 100, 7));
+        let other = PeerId::random();
+        queue.push(pending(other, true, Some(3), 100, 8));
+        let protected: Vec<u32> = queue.lanes[PROTECTED_MEMBER]
+            .iter()
+            .map(|e| e.item)
+            .collect();
+        assert_eq!(protected, vec![99, 100, 101, 102, 103, 8]);
+        assert!(queue.note_verified(Some(3), 101, VOTE));
+        queue.push(pending(PeerId::random(), true, Some(3), 101, 9));
+        assert_eq!(queue.lanes[ORDINARY_MEMBER].back().map(|e| e.item), Some(9));
+        assert!(
+            !queue.note_verified(Some(3), 101, VOTE),
+            "a second variant is not first"
         );
     }
 
     #[test]
-    fn protection_is_bounded_per_signer_and_view() {
-        let mut queue = VerifyQueue::with_caps(1000, 1000);
-        let hop = PeerId::random();
-        let mut evicted = Vec::new();
-        for i in 0..10 {
-            queue
-                .push(pending(hop, Some(3), 7, i), &mut evicted)
-                .unwrap();
+    fn nothing_is_protected_before_the_current_view_or_outside_the_set() {
+        let mut queue = VerifyQueue::with_caps(1000, 3);
+        let member = PeerId::random();
+        for view in 0..3u32 {
+            queue.push(pending(member, true, Some(1), u64::from(view), view));
         }
-        let protected = queue.protection().iter().filter(|p| **p).count();
-        assert_eq!(protected, PROTECTED_PER_SIGNER_VIEW);
-        queue.note_verified(Some(3), 7);
-        let protected = queue.protection().iter().filter(|p| **p).count();
-        assert_eq!(protected, PROTECTED_PER_SIGNER_VIEW - 1);
+        assert!(queue.lanes[PROTECTED_MEMBER].is_empty());
+        let pushed = queue.push(pending(member, true, Some(1), 9, 9));
+        assert_eq!(
+            pushed.evicted.map(|e| e.item),
+            Some(0),
+            "bounded with no window"
+        );
+        queue.set_current_view(50);
+        queue.push(pending(member, true, Some(1), 50, 50).with_eligible(false));
+        assert!(queue.lanes[PROTECTED_MEMBER].is_empty());
+    }
+
+    #[test]
+    fn eviction_never_takes_a_protected_member_entry() {
+        let mut queue = VerifyQueue::with_caps(1000, 4);
+        queue.set_current_view(10);
+        let member = PeerId::random();
+        for v in 0..4u32 {
+            queue.push(pending(member, true, Some(v), 10, v));
+        }
+        let pushed = queue.push(pending(PeerId::random(), false, Some(9), 10, 99));
+        assert!(
+            pushed.evicted.is_none(),
+            "nothing evictable; over the cap instead"
+        );
+        let pushed = queue.push(pending(PeerId::random(), false, Some(9), 5_000, 100));
+        assert_eq!(pushed.evicted.map(|e| e.item), Some(99));
     }
 
     #[test]
@@ -456,18 +557,17 @@ mod tests {
         let mut held = HoldTable::default();
         let hop = PeerId::random();
         for i in 0..HELD_PER_SIGNER_EPOCH as u32 {
-            held.hold(9, pending(hop, Some(1), 1800, i)).unwrap();
+            held.hold(9, pending(hop, true, Some(1), 1800, i)).unwrap();
         }
-        assert!(held.hold(9, pending(hop, Some(1), 1801, 99)).is_err());
-        assert!(held.hold(9, pending(hop, Some(2), 1801, 99)).is_ok());
-        assert!(held.hold(10, pending(hop, Some(1), 2001, 99)).is_ok());
+        assert!(held.hold(9, pending(hop, true, Some(1), 1801, 99)).is_err());
+        assert!(held.hold(9, pending(hop, true, Some(2), 1801, 99)).is_ok());
+        assert!(held.hold(10, pending(hop, true, Some(1), 2001, 99)).is_ok());
         assert_eq!(held.expire(Instant::now()), 0);
         assert_eq!(
             held.expire(Instant::now() + HELD_MAX_AGE),
             HELD_PER_SIGNER_EPOCH + 2
         );
         assert!(held.is_empty());
-        assert!(held.hold(9, pending(hop, Some(1), 1800, 0)).is_ok());
     }
 
     #[test]
@@ -481,5 +581,44 @@ mod tests {
         assert!(budget.fail(a, t));
         assert!(!budget.fail(b, t));
         assert!(!budget.fail(a, t + FAILURE_WINDOW));
+    }
+
+    /// Coordinator item 3: per-message cost of the queue at the global cap
+    /// (push with eviction + pop), on the network task.
+    #[test]
+    #[ignore = "timing; run with --ignored --nocapture"]
+    fn queue_cost_under_a_cap_flood() {
+        let mut queue = VerifyQueue::<u32>::default();
+        queue.set_current_view(1_000);
+        let hops: Vec<PeerId> = (0..100).map(|_| PeerId::random()).collect();
+        for i in 0..GLOBAL_QUEUE as u32 {
+            queue.push(pending(
+                hops[i as usize % 100],
+                false,
+                Some(i % 7),
+                1_000 + u64::from(i % 3),
+                i,
+            ));
+        }
+        let rounds = 1_000_000u32;
+        let start = Instant::now();
+        for i in 0..rounds {
+            let _ = queue.push(pending(
+                hops[i as usize % 100],
+                false,
+                Some(i % 7),
+                1_000 + u64::from(i % 3),
+                i,
+            ));
+            if i % 2 == 0 {
+                let _ = queue.pop();
+            }
+        }
+        let per = start.elapsed() / rounds;
+        println!(
+            "QUEUE_COST per push(+evict) and half a pop at {} entries: {per:?}",
+            queue.len()
+        );
+        assert!(per < Duration::from_micros(5));
     }
 }
