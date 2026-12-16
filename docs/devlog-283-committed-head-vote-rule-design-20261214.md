@@ -115,3 +115,43 @@ Ruling (coordinator, 2026-12-14), for main only; R5 covers the pin.
 - The re-send dropped on refuse.
 - A 7-member cell with one member lagging by more than one block still commits every view.
 - Second review before merge (vote path).
+
+## Implementation log
+
+### Step 1 (c7f1f34b, 2026-12-14)
+- The marker is written at every commit through
+  `VoteLogWriter::record_committed_head`, as `committed_head.bin`:
+  - format: `"N42C" | blake3 | bincode(CommitQC)`;
+  - write: tmp file, fdatasync, rename, directory fsync.
+- Monotone by view, in the engine and on disk.
+- A failed write sets a sticky flag: no Round-1 vote, no CommitVote and no
+  proposal afterwards.
+
+### Step 2a (2026-12-16): the verdict
+- `n42_consensus::committed_head::verdict(marker, chain, block, parent,
+  max_walk)` is a pure function over `ChainView::link(hash) -> (parent,
+  height)`.
+- **Deviation from point 5.** "At or below h_C and canonical" became "at or
+  below h_C and an ancestor of C", found by walking parent links down from C.
+  - The ancestry of C is the committed chain by definition.
+  - A Profile-1 hash is the keccak of the native header, not reth's hash (see
+    `native_header_store.rs`), so reth's canonical index cannot be asked by
+    height. Only links are needed. Their source is the native header registry
+    and its durable store (`remembered_gov5_native_header`).
+- A block not stored yet is placed by the parent its proposal names.
+- A link whose height disagrees with its child's waits; it is never taken.
+- Every walk is bounded by `max_walk` (over the bound: wait).
+- `CommittedHeadResolver` is the engine trait; `AllowAll` is the resolver of
+  an engine without the rule.
+
+### Next
+- **Step 2b.** The orchestrator's resolver:
+  - links from the native header registry/store, plus the engine's
+    checked/imported parents for blocks not yet stored;
+  - marker load and verification of the CommitQC against the set of its epoch
+    (Profile 1: the fixed set);
+  - seeding at start from the highest embedded CommitQC on the stored chain
+    (point 1);
+  - `marker advanced` events.
+- **Step 3.** The gated sites, the held waiting vote with its re-check
+  events, and the counters.

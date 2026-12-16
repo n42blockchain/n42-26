@@ -34,17 +34,13 @@ pub trait ChainView {
     /// The parent and height of a block the node knows (stored, imported
     /// or checked); `None` when the node does not know the block.
     fn link(&self, block: B256) -> Option<Link>;
-    /// The canonical block at `height`, asked only at or below the height
-    /// of C (devlog-283 point 5); `None` when the node has none there.
-    fn canonical(&self, height: u64) -> Option<B256>;
 }
 
 /// Why a vote is refused for good.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refuse {
-    /// The block is at or below C's height and is not the canonical block
-    /// there.
-    NotCanonicalBelowHead,
+    /// The block is at or below C's height and is not an ancestor of C.
+    NotAncestorOfHead,
     /// The walk from the block down to C's height reached another block.
     ConflictsWithHead,
 }
@@ -59,8 +55,6 @@ pub enum Wait {
     HeadUnknown,
     /// A link on the walk from the block down to C's height is missing.
     MissingLink,
-    /// No canonical block at a height at or below C's.
-    CanonicalUnknown,
     /// The walk is longer than the bound.
     WalkTooLong,
 }
@@ -77,12 +71,11 @@ impl Verdict {
     pub fn label(self) -> &'static str {
         match self {
             Verdict::Allow => "allow",
-            Verdict::Refuse(Refuse::NotCanonicalBelowHead) => "not_canonical_below_head",
+            Verdict::Refuse(Refuse::NotAncestorOfHead) => "not_ancestor_of_head",
             Verdict::Refuse(Refuse::ConflictsWithHead) => "conflicts_with_head",
             Verdict::Wait(Wait::MarkerUnavailable) => "marker_unavailable",
             Verdict::Wait(Wait::HeadUnknown) => "head_unknown",
             Verdict::Wait(Wait::MissingLink) => "missing_link",
-            Verdict::Wait(Wait::CanonicalUnknown) => "canonical_unknown",
             Verdict::Wait(Wait::WalkTooLong) => "walk_too_long",
         }
     }
@@ -91,11 +84,16 @@ impl Verdict {
 /// The verdict for `block`, whose parent the caller may already know
 /// (`parent`: a proposal names it before the block is stored).
 ///
-/// - allow: `block` is C; or it is at or below C's height and canonical
-///   there; or it is above and its ancestor at C's height is C.
-/// - refuse: at or below C's height and not canonical there; or the walk
+/// - allow: `block` is C; or it is at or below C's height and an ancestor
+///   of C; or it is above and its ancestor at C's height is C.
+/// - refuse: at or below C's height and not an ancestor of C; or the walk
 ///   reaches another block at C's height.
 /// - wait: everything else that cannot be decided (see [`Wait`]).
+///
+/// devlog-283 point 5 asked for "canonical at its height" below C. The
+/// ancestry of C is that chain by definition and needs only parent links: a
+/// Profile-1 hash is not reth's hash, so reth's canonical index cannot be
+/// asked by height.
 pub fn verdict(
     marker: Marker,
     chain: &dyn ChainView,
@@ -135,38 +133,44 @@ pub fn verdict(
         }
     };
     if link.height <= head_height {
-        return match chain.canonical(link.height) {
-            Some(canonical) if canonical == block => Verdict::Allow,
-            Some(_) => Verdict::Refuse(Refuse::NotCanonicalBelowHead),
-            None => Verdict::Wait(Wait::CanonicalUnknown),
+        // At or below C: allowed only as C's ancestor.
+        return match ancestor_at(chain, head, head_height, link.height, max_walk) {
+            Ok(ancestor) if ancestor == block => Verdict::Allow,
+            Ok(_) => Verdict::Refuse(Refuse::NotAncestorOfHead),
+            Err(wait) => Verdict::Wait(wait),
         };
     }
-    // Above C: walk parents down to C's height.
-    let (mut current, mut height) = (link.parent, link.height - 1);
-    let mut steps = 0u64;
-    loop {
-        if height == head_height {
-            return if current == head {
-                Verdict::Allow
-            } else {
-                Verdict::Refuse(Refuse::ConflictsWithHead)
-            };
+    // Above C: the block's ancestor at C's height must be C.
+    match ancestor_at(chain, link.parent, link.height - 1, head_height, max_walk) {
+        Ok(ancestor) if ancestor == head => Verdict::Allow,
+        Ok(_) => Verdict::Refuse(Refuse::ConflictsWithHead),
+        Err(wait) => Verdict::Wait(wait),
+    }
+}
+
+/// The ancestor at `target` of `block` (at `height >= target`), walking
+/// parent links.
+fn ancestor_at(
+    chain: &dyn ChainView,
+    mut block: B256,
+    mut height: u64,
+    target: u64,
+    max_walk: u64,
+) -> Result<B256, Wait> {
+    if height - target > max_walk {
+        return Err(Wait::WalkTooLong);
+    }
+    while height > target {
+        let link = chain.link(block).ok_or(Wait::MissingLink)?;
+        if link.height != height {
+            // A header whose height disagrees with its child's is not a link
+            // the walk can trust: wait rather than guess.
+            return Err(Wait::MissingLink);
         }
-        steps += 1;
-        if steps > max_walk {
-            return Verdict::Wait(Wait::WalkTooLong);
-        }
-        let Some(next) = chain.link(current) else {
-            return Verdict::Wait(Wait::MissingLink);
-        };
-        if next.height != height {
-            // A header whose height disagrees with its child's is not a
-            // link the walk can trust: wait rather than guess.
-            return Verdict::Wait(Wait::MissingLink);
-        }
-        current = next.parent;
+        block = link.parent;
         height -= 1;
     }
+    Ok(block)
 }
 
 /// What the engine consults at every gated vote and proposal site.
@@ -201,15 +205,11 @@ mod tests {
     #[derive(Default)]
     struct Chain {
         links: HashMap<B256, Link>,
-        canonical: HashMap<u64, B256>,
     }
 
     impl ChainView for Chain {
         fn link(&self, block: B256) -> Option<Link> {
             self.links.get(&block).copied()
-        }
-        fn canonical(&self, height: u64) -> Option<B256> {
-            self.canonical.get(&height).copied()
         }
     }
 
@@ -223,7 +223,6 @@ mod tests {
                     height: n,
                 },
             );
-            chain.canonical.insert(n, b(n));
         }
         chain.links.insert(
             f(10),
@@ -276,23 +275,27 @@ mod tests {
         // The R2 shape: a sibling of C proposed (its parent is C's parent).
         assert_eq!(
             verdict(at(10), &chain, f(10), None, 64),
-            Verdict::Refuse(Refuse::NotCanonicalBelowHead)
+            Verdict::Refuse(Refuse::NotAncestorOfHead)
         );
     }
 
     #[test]
-    fn at_or_below_the_head_only_the_canonical_block_is_allowed() {
+    fn at_or_below_the_head_only_an_ancestor_of_the_head_is_allowed() {
         let chain = sample();
         assert_eq!(verdict(at(12), &chain, b(7), None, 64), Verdict::Allow);
         assert_eq!(
             verdict(at(12), &chain, f(11), None, 64),
-            Verdict::Refuse(Refuse::NotCanonicalBelowHead)
+            Verdict::Refuse(Refuse::NotAncestorOfHead)
         );
-        let mut lagging = sample();
-        lagging.canonical.remove(&7);
+        let mut gap = sample();
+        gap.links.remove(&b(10));
         assert_eq!(
-            verdict(at(12), &lagging, b(7), None, 64),
-            Verdict::Wait(Wait::CanonicalUnknown)
+            verdict(at(12), &gap, b(7), None, 64),
+            Verdict::Wait(Wait::MissingLink)
+        );
+        assert_eq!(
+            verdict(at(12), &sample(), b(7), None, 4),
+            Verdict::Wait(Wait::WalkTooLong)
         );
     }
 
