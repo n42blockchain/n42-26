@@ -344,7 +344,11 @@ impl ConfigureEngineEvm<ExecutionData> for N42EvmConfig {
             metrics::counter!("n42_alt_sig_payload_sender_total", "cache" => outcome)
                 .absolute(count.load(Ordering::Relaxed));
         }
-        for (outcome, count) in [("hit", &ETH_SENDER_HIT), ("miss", &ETH_SENDER_MISS)] {
+        for (outcome, count) in [
+            ("hit", &ETH_SENDER_HIT),
+            ("miss", &ETH_SENDER_MISS),
+            ("frame", &ETH_SENDER_FRAME),
+        ] {
             metrics::counter!("n42_secp256k1_payload_sender_total", "cache" => outcome)
                 .absolute(count.load(Ordering::Relaxed));
         }
@@ -393,7 +397,7 @@ impl N42EvmConfig {
         };
         let (mut transactions, mut senders) =
             (Vec::with_capacity(raw.len()), Vec::with_capacity(raw.len()));
-        let mut sources = [0u64; 5];
+        let mut sources = [0u64; 6];
         for recovered in recovered {
             let (tx, source) = recovered?;
             if let Some(source) = source {
@@ -409,6 +413,7 @@ impl N42EvmConfig {
             SenderSource::Miss,
             SenderSource::EthHit,
             SenderSource::EthMiss,
+            SenderSource::EthFrame,
         ]
         .into_iter()
         .zip(sources)
@@ -437,17 +442,21 @@ fn recover_payload_transactions_x8(
     use rayon::prelude::*;
     // Decoded once; 0x50 transactions are handled whole by the existing path.
     // `None` for 0x50; an Ethereum transaction with its cached sender, if any.
-    type Decoded = Result<Option<(N42TxEnvelope, Option<alloy_primitives::Address>)>, AnyError>;
+    type Decoded =
+        Result<Option<(N42TxEnvelope, Option<(alloy_primitives::Address, SenderSource)>)>, AnyError>;
     let decoded: Vec<Decoded> =
         raw.par_iter()
             .map(|bytes| {
                 let tx = N42TxEnvelope::decode_2718_exact(bytes).map_err(AnyError::new)?;
                 Ok(match &tx {
+                    N42TxEnvelope::Eth(_) if let Some(sender) = held_eth_sender(&tx) => {
+                        Some((tx, Some((sender, SenderSource::EthFrame))))
+                    }
                     N42TxEnvelope::Eth(_) => {
                         let hit = cache.and_then(|cache| {
                             cache.get(alloy_consensus::transaction::TxHashRef::tx_hash(&tx))
                         });
-                        Some((tx, hit))
+                        Some((tx, hit.map(|sender| (sender, SenderSource::EthHit))))
                     }
                     N42TxEnvelope::AltSig(_) => None,
                 })
@@ -507,7 +516,7 @@ fn recover_payload_transactions_x8(
         .into_iter()
         .enumerate()
         .map(|(index, entry)| match entry? {
-            Some((tx, Some(sender))) => Ok((tx.with_signer(sender), Some(SenderSource::EthHit))),
+            Some((tx, Some((sender, source)))) => Ok((tx.with_signer(sender), Some(source))),
             Some((tx, None)) => {
                 let (at, sender) = recovered.next().expect("one result per miss");
                 debug_assert_eq!(at, index);
@@ -516,6 +525,17 @@ fn recover_payload_transactions_x8(
             None => recover_payload_transaction(cache, &raw[index]),
         })
         .collect()
+}
+
+/// A secp256k1 transaction's sender from a frame this node holds, when
+/// blocks travel as frame references (track B data ahead): only this node's
+/// own recovery files senders there, under the hash it computed.
+fn held_eth_sender(tx: &N42TxEnvelope) -> Option<alloy_primitives::Address> {
+    use alloy_consensus::transaction::TxHashRef;
+    if !n42_tx_types::frame_ref_blocks_enabled() {
+        return None;
+    }
+    n42_tx_types::FrameStore::global().sender_of(tx.tx_hash())
 }
 
 /// Where a payload transaction's sender came from.
@@ -531,6 +551,8 @@ enum SenderSource {
     EthHit = 3,
     /// secp256k1: recovered here.
     EthMiss = 4,
+    /// secp256k1: a frame this node recovered at receipt.
+    EthFrame = 5,
 }
 
 impl SenderSource {
@@ -541,6 +563,7 @@ impl SenderSource {
             Self::Miss => &SENDER_MISS,
             Self::EthHit => &ETH_SENDER_HIT,
             Self::EthMiss => &ETH_SENDER_MISS,
+            Self::EthFrame => &ETH_SENDER_FRAME,
         }
     }
 }
@@ -576,6 +599,11 @@ fn recover_payload_transaction(
                 }
             }
         }
+        // Track B data ahead: a frame this node recovered at receipt files
+        // the sender under the hash it computed itself.
+        N42TxEnvelope::Eth(_) if let Some(sender) = held_eth_sender(&tx) => {
+            (Ok(sender), Some(SenderSource::EthFrame))
+        }
         N42TxEnvelope::Eth(_) => match sender_recovery_cache {
             Some(cache) => {
                 // The closure runs only on a miss.
@@ -601,6 +629,14 @@ static SENDER_MISS: AtomicU64 = AtomicU64::new(0);
 /// Where the senders of secp256k1 payload transactions came from, since start.
 static ETH_SENDER_HIT: AtomicU64 = AtomicU64::new(0);
 static ETH_SENDER_MISS: AtomicU64 = AtomicU64::new(0);
+/// secp256k1 senders taken from a frame this node recovered at receipt.
+static ETH_SENDER_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// secp256k1 payload senders taken from held frames since start (track B
+/// data ahead).
+pub fn eth_frame_senders() -> u64 {
+    ETH_SENDER_FRAME.load(Ordering::Relaxed)
+}
 
 /// Process-wide counts of where payload conversion (the engine's, and the
 /// follower import's) found transaction senders, since start.
@@ -618,6 +654,7 @@ impl PayloadSenderCounts {
     pub fn now() -> Self {
         Self {
             hits: ETH_SENDER_HIT.load(Ordering::Relaxed)
+                + ETH_SENDER_FRAME.load(Ordering::Relaxed)
                 + SENDER_HIT.load(Ordering::Relaxed)
                 + SENDER_FRAME.load(Ordering::Relaxed),
             misses: ETH_SENDER_MISS.load(Ordering::Relaxed) + SENDER_MISS.load(Ordering::Relaxed),

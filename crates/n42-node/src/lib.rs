@@ -1,5 +1,6 @@
 pub mod attestation_store;
 pub mod blob_port;
+pub mod batch_ahead;
 pub mod build_on_output;
 pub mod sharded_block;
 mod components;

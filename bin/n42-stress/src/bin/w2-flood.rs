@@ -113,6 +113,55 @@ struct Args {
     /// print txs/s and µs per tx per thread for each, then exit.
     #[arg(long)]
     recover_bench: Option<String>,
+    /// Track B data ahead, form (b) (coordinator 12-16): comma-separated ingest
+    /// endpoints that receive every batch once more, marked as a hold batch
+    /// (header bit 0x2000_0000), as it is first sent to `--ingest`. The node
+    /// (N42_TB_BATCH_AHEAD=1) recovers every sender itself and keeps the batch
+    /// for blocks that refer to it, without pooling it.
+    #[arg(long)]
+    hold_ingest: Option<String>,
+}
+
+/// Header bit of a hold batch (see `--hold-ingest`).
+const HOLD_BATCH: u32 = 0x2000_0000;
+
+/// Sends each batch index it receives to `endpoint` as a hold batch, `window`
+/// in flight, reading the acks; ends when the channel closes.
+fn hold_sender(
+    endpoint: String,
+    batches: Arc<Vec<Vec<u8>>>,
+    receiver: std::sync::mpsc::Receiver<usize>,
+    window: usize,
+    held: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<std::io::Result<()>> {
+    std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(&endpoint)?;
+        stream.set_nodelay(true)?;
+        let mut in_flight = 0usize;
+        let read_ack = |stream: &mut TcpStream| -> std::io::Result<()> {
+            let mut ack = [0u8; 8];
+            stream.read_exact(&mut ack)?;
+            held.fetch_add(u32::from_le_bytes(ack[..4].try_into().unwrap()) as u64, Ordering::Relaxed);
+            Ok(())
+        };
+        for index in receiver {
+            let batch = &batches[index];
+            let header = u32::from_le_bytes(batch[..4].try_into().unwrap()) | HOLD_BATCH;
+            stream.write_all(&header.to_le_bytes())?;
+            stream.write_all(&batch[4..])?;
+            in_flight += 1;
+            while in_flight >= window {
+                read_ack(&mut stream)?;
+                in_flight -= 1;
+            }
+        }
+        while in_flight > 0 {
+            read_ack(&mut stream)?;
+            in_flight -= 1;
+        }
+        stream.write_all(&0u32.to_le_bytes())?;
+        Ok(())
+    })
 }
 
 const SENDER_DOMAIN: &[u8] = b"n42-txflood-sender-v1";
@@ -504,6 +553,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let batches = Arc::new(batches);
+    // `--hold-ingest`: one sender per endpoint; each batch goes to every one of
+    // them once, when it is first sent to `--ingest`.
+    let held = Arc::new(AtomicU64::new(0));
+    let mut hold_threads = Vec::new();
+    let mut hold_channels = Vec::new();
+    // `host:first-last` names a port range (the leg runner splits its own
+    // lists on commas).
+    let hold_endpoints: Vec<String> = args
+        .hold_ingest
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|e| !e.is_empty())
+        .flat_map(|endpoint| {
+            let range = endpoint.rsplit_once(':').and_then(|(host, ports)| {
+                let (first, last) = ports.split_once('-')?;
+                Some((host.to_string(), first.parse::<u16>().ok()?, last.parse::<u16>().ok()?))
+            });
+            match range {
+                Some((host, first, last)) => (first..=last).map(|port| format!("{host}:{port}")).collect(),
+                None => vec![endpoint.to_string()],
+            }
+        })
+        .collect();
+    for endpoint in hold_endpoints {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hold_channels.push(sender);
+        hold_threads.push(hold_sender(
+            endpoint,
+            batches.clone(),
+            receiver,
+            args.window.max(1) * 4,
+            held.clone(),
+        ));
+    }
+    let hold_channels = Arc::new(std::sync::Mutex::new(hold_channels));
+    let forwarded: Arc<Vec<AtomicBool>> =
+        Arc::new((0..batches.len()).map(|_| AtomicBool::new(false)).collect());
     let connections: Vec<String> = endpoints
         .iter()
         .flat_map(|endpoint| std::iter::repeat_n(endpoint.clone(), args.connections))
@@ -518,6 +605,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(connection, endpoint)| {
             let (batches, accepted, deferred) =
                 (batches.clone(), accepted.clone(), deferred.clone());
+            let (hold_channels, forwarded) = (hold_channels.clone(), forwarded.clone());
             let mut queue: VecDeque<usize> = (0..args.nonces as usize)
                 .flat_map(|nonce| {
                     (connection % count..groups)
@@ -557,6 +645,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             picked
                         };
                         let Some(index) = next else { break };
+                        if !forwarded[index].swap(true, Ordering::Relaxed) {
+                            for channel in hold_channels.lock().unwrap().iter() {
+                                let _ = channel.send(index);
+                            }
+                        }
                         stream.write_all(&batches[index])?;
                         in_flight.push_back(index);
                     }
@@ -619,6 +712,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("connection error: {error}");
         }
     }
+    hold_channels.lock().unwrap().clear();
+    for thread in hold_threads {
+        if let Err(error) = thread.join().expect("hold thread panicked") {
+            eprintln!("hold connection error: {error}");
+        }
+    }
     done.store(true, Ordering::Relaxed);
     let _ = reporter.join();
     let elapsed = send_started.elapsed().as_secs_f64();
@@ -628,6 +727,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         accepted as f64 / elapsed,
         deferred.load(Ordering::Relaxed)
     );
+    if args.hold_ingest.is_some() {
+        println!("hold: {} txs acked as held across the hold endpoints", held.load(Ordering::Relaxed));
+    }
     Ok(())
 }
 

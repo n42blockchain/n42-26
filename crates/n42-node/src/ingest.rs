@@ -95,12 +95,19 @@ const NATIVE_TX_FRAME_OVERHEAD: usize = 4;
 
 const _: () = assert!(MAX_INGEST_BATCH_TXS < NATIVE_FRAME as usize);
 
+/// Header bit marking a plain batch this node holds for blocks that refer to
+/// it, without pooling it (track B data ahead, `N42_TB_BATCH_AHEAD=1`).
+const HOLD_BATCH: u32 = 0x2000_0000;
+const _: () = assert!(MAX_INGEST_BATCH_TXS < HOLD_BATCH as usize);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IngestFrameHeader {
     Close,
     CreditProbe,
     Batch(usize),
     Native(usize),
+    /// A plain batch to hold (see [`HOLD_BATCH`]).
+    HoldBatch(usize),
     Oversized,
 }
 
@@ -113,6 +120,11 @@ fn classify_ingest_header(header: u32) -> IngestFrameHeader {
             0 => IngestFrameHeader::Oversized,
             count if count > MAX_INGEST_BATCH_TXS => IngestFrameHeader::Oversized,
             count => IngestFrameHeader::Native(count),
+        },
+        header if header & HOLD_BATCH != 0 => match (header & !HOLD_BATCH) as usize {
+            0 => IngestFrameHeader::Oversized,
+            count if count > MAX_INGEST_BATCH_TXS => IngestFrameHeader::Oversized,
+            count => IngestFrameHeader::HoldBatch(count),
         },
         count if count as usize > MAX_INGEST_BATCH_TXS => IngestFrameHeader::Oversized,
         count => IngestFrameHeader::Batch(count as usize),
@@ -779,6 +791,7 @@ where
 {
     // Set TCP_NODELAY for low latency
     stream.set_nodelay(true)?;
+    let peer = stream.peer_addr().map(|addr| addr.to_string()).unwrap_or_default();
 
     // Reuse one contiguous batch buffer and transaction offsets per connection.
     // A credit-gated batch still has to be drained to preserve wire framing.
@@ -901,7 +914,14 @@ where
             .await?;
             continue;
         }
-        let IngestFrameHeader::Batch(num_txs) = frame_header else {
+        let (num_txs, hold) = match frame_header {
+            IngestFrameHeader::Batch(num_txs) => (num_txs, false),
+            IngestFrameHeader::HoldBatch(num_txs) if crate::batch_ahead::enabled() => {
+                (num_txs, true)
+            }
+            _ => (0, false),
+        };
+        if num_txs == 0 {
             warn!(
                 target: "n42::ingest",
                 num_txs = header_value,
@@ -960,6 +980,24 @@ where
             .record(read_start.elapsed().as_secs_f64() * 1_000.0);
         metrics::histogram!("n42_ingest_batch_bytes").record(batch_bytes as f64);
         metrics::histogram!("n42_ingest_batch_transactions").record(num_txs as f64);
+
+        if hold {
+            // Track B data ahead: recovered and kept, never pooled.
+            let held = tokio::task::block_in_place(|| {
+                crate::batch_ahead::hold_batch(&batch_data, &raw_txs, &peer)
+            });
+            write_ack(
+                &mut stream,
+                held,
+                pool.pending_count(),
+                num_txs,
+                leased_credit_remaining,
+                extended_ack_enabled,
+                credit_probe_enabled,
+            )
+            .await?;
+            continue;
+        }
 
         let pending_before = pool.pending_count();
         metrics::histogram!("n42_ingest_pending_at_admission").record(pending_before as f64);
@@ -1100,6 +1138,14 @@ where
                     })
                     .collect()
             });
+            // Track B data ahead: a whole batch whose every sender this node
+            // recovered is kept as a frame, for blocks that refer to it.
+            if crate::batch_ahead::enabled()
+                && take_limit == raw_txs.len()
+                && decoded.iter().all(Option::is_some)
+            {
+                crate::batch_ahead::keep_admitted(&batch_data, &raw_txs, &decoded);
+            }
             for tx in decoded {
                 match tx {
                     Some(tx) => pooled_txs.push(tx),
