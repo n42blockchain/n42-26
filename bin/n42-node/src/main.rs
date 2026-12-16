@@ -4431,6 +4431,22 @@ fn main() {
                         .set_consensus_members(members)
                         .map_err(|e| eyre::eyre!("Profile-1 consensus member set: {e}"))?;
                 }
+                if profile1_node && h2_v4_participant {
+                    // Issue 15 item 4: H2 consensus gossip is forwarded only
+                    // after its signatures verified against the (fixed,
+                    // Profile 1 refuses an epoch schedule) validator set.
+                    net_service
+                        .set_gossip_verifier(std::sync::Arc::new(
+                            n42_consensus_service::gossip_verifier::SetSnapshotVerifier::new(
+                                n42_consensus_service::gossip_verifier::SetSnapshot::fixed(
+                                    initial_validator_set.clone(),
+                                    consensus_config.epoch_length,
+                                ),
+                            ),
+                        ))
+                        .map_err(|e| eyre::eyre!("Profile-1 gossip verification: {e}"))?;
+                    info!(target: "n42::cli", "H2 consensus gossip is verified before it is forwarded (issue 15 item 4)");
+                }
 
                 let consensus_port: u16 = env_parse("N42_CONSENSUS_PORT").unwrap_or(9400);
                 let listen_addr: libp2p::Multiaddr = format!(

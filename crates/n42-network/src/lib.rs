@@ -16,6 +16,7 @@ pub mod h2_v4;
 pub mod h2_wire;
 pub mod mobile;
 pub mod reconnection;
+pub mod gossip_verify;
 pub mod refusal_log;
 pub mod service;
 pub mod snappy_pool;

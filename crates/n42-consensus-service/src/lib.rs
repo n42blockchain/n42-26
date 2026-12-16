@@ -22,6 +22,7 @@ pub mod halt;
 pub mod fetch_backoff;
 pub mod mem_stats;
 pub mod native_header_store;
+pub mod gossip_verifier;
 pub mod h2_finality;
 pub mod ingest;
 pub mod net_port;

@@ -355,6 +355,43 @@ fn gov5_direct_source_authorized(
     trusted || routed_validators.contains_key(&peer) || authenticated_validators.contains_key(&peer)
 }
 
+/// Whether a last hop over its verification failure budget is cut: only a
+/// non-member of a configured member set. A member (which may relay without
+/// verifying, e.g. an older release) is only counted.
+fn gossip_failure_cuts(unbound: bool, members: &HashSet<PeerId>, hop: &PeerId) -> bool {
+    unbound && !members.is_empty() && !members.contains(hop)
+}
+
+/// One H2 consensus gossip message awaiting verification.
+struct GossipVerifyItem {
+    message_id: gossipsub::MessageId,
+    envelope: H2V4Envelope,
+    /// Arrived on the gov5 `hotstuff_consensus` topic (wrapped with a zero
+    /// changes hash, as the orchestrator does); else on H2-v4.
+    gov5: bool,
+    /// Its view was already left: verified, handed up, never forwarded.
+    stale: bool,
+}
+
+type GossipVerifyDone = (
+    crate::gossip_verify::Pending<GossipVerifyItem>,
+    crate::gossip_verify::Checked,
+);
+
+struct GossipVerifyState {
+    verifier: std::sync::Arc<dyn crate::gossip_verify::GossipVerifier>,
+    generation: u64,
+    queue: crate::gossip_verify::VerifyQueue<GossipVerifyItem>,
+    held: crate::gossip_verify::HoldTable<GossipVerifyItem>,
+    failures: crate::gossip_verify::FailureBudget,
+    /// Verifications running; at most `VERIFY_WORKERS`, which also bounds
+    /// `done_rx`.
+    in_flight: usize,
+    done_tx: mpsc::UnboundedSender<GossipVerifyDone>,
+    done_rx: mpsc::UnboundedReceiver<GossipVerifyDone>,
+    tick: tokio::time::Interval,
+}
+
 /// Grace before [`NetworkService::check_member_set`] reports, and its
 /// repeat interval.
 const MEMBER_WATCH_GRACE: Duration = Duration::from_secs(60);
@@ -1606,6 +1643,9 @@ pub struct NetworkService {
     consensus_msg_slots: Arc<tokio::sync::Semaphore>,
     /// Signature checks finished on the blocking pool, back to this task.
     consensus_msg_checked_tx: mpsc::UnboundedSender<ConsensusMsgChecked>,
+    /// Profile-1 verify-before-forward of H2 consensus gossip (issue 15
+    /// item 4); `None` keeps the verdict-at-decode behaviour.
+    gossip_verify: Option<GossipVerifyState>,
     consensus_msg_checked_rx: mpsc::UnboundedReceiver<ConsensusMsgChecked>,
     /// Outbound requests and the peer each went to.
     pending_consensus_msg_sends: HashMap<libp2p::request_response::OutboundRequestId, PeerId>,
@@ -2212,6 +2252,7 @@ impl NetworkService {
             consensus_msg_slots: crate::consensus_msg::verify_slots(),
             consensus_msg_checked_tx,
             consensus_msg_checked_rx,
+            gossip_verify: None,
             pending_consensus_msg_sends: HashMap::new(),
             block_announce_topic_hash,
             mempool_topic_hash,
@@ -2567,6 +2608,18 @@ impl NetworkService {
                 Some(checked) = self.consensus_msg_checked_rx.recv() => {
                     self.finish_consensus_msg(checked);
                 }
+                step = async {
+                    match self.gossip_verify.as_mut() {
+                        Some(state) => tokio::select! {
+                            Some(done) = state.done_rx.recv() => Some(done),
+                            _ = state.tick.tick() => None,
+                        },
+                        None => std::future::pending().await,
+                    }
+                } => match step {
+                    Some((entry, checked)) => self.finish_gossip_verify(entry, checked),
+                    None => self.gossip_verify_tick(),
+                },
                 _ = reconnect_interval.tick() => {
                     #[cfg(feature = "test-hooks")]
                     self.maybe_publish_gossip_oversize();
@@ -3264,6 +3317,19 @@ impl NetworkService {
         // Profile 1), so it is safe as a metric label.
         let topic = message.topic.to_string();
         let (verdict, event) = self.classify_gossipsub_message(source, message);
+        let (verdict, event) = match event {
+            Some(event)
+                if self.gossip_verify.is_some()
+                    && verdict != gossipsub::MessageAcceptance::Reject =>
+            {
+                match self.queue_gossip_verify(source, message_id.clone(), verdict, event) {
+                    // Verdict and event follow the verification.
+                    None => return,
+                    Some(event) => (verdict, Some(event)),
+                }
+            }
+            other => (verdict, other),
+        };
         if self.profile1.is_none() {
             // Other lines: the router forwarded the message already
             // (Permissive, no validate_messages); the event goes up as before.
@@ -3594,6 +3660,255 @@ impl NetworkService {
     /// a field is out of range, `Ignore` if it is for a view this member has
     /// left (strictly below the latest commit QC's view, item 6; it is still
     /// handed to the handler), `Accept` otherwise, future views included.
+    /// Turns on verify-before-forward for H2 consensus gossip (Profile 1
+    /// only). `verifier` checks content against its own snapshot of the
+    /// validator sets and runs on a worker pool, not on the consensus loop.
+    pub fn set_gossip_verifier(
+        &mut self,
+        verifier: std::sync::Arc<dyn crate::gossip_verify::GossipVerifier>,
+    ) -> eyre::Result<()> {
+        if self.profile1.is_none() || self.h2_v4_identity.is_none() {
+            return Err(eyre::eyre!(
+                "gossip verification is for a Profile-1 node with an H2-v4 identity"
+            ));
+        }
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        let mut tick = interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        self.gossip_verify = Some(GossipVerifyState {
+            generation: verifier.generation(),
+            verifier,
+            queue: crate::gossip_verify::VerifyQueue::default(),
+            held: crate::gossip_verify::HoldTable::default(),
+            failures: crate::gossip_verify::FailureBudget::default(),
+            in_flight: 0,
+            done_tx,
+            done_rx,
+            tick,
+        });
+        Ok(())
+    }
+
+    /// Queues an H2 consensus message for verification; returns the event
+    /// back when it is not one (it then takes the verdict-at-decode path).
+    fn queue_gossip_verify(
+        &mut self,
+        source: PeerId,
+        message_id: gossipsub::MessageId,
+        verdict: gossipsub::MessageAcceptance,
+        event: NetworkEvent,
+    ) -> Option<NetworkEvent> {
+        let identity = self.h2_v4_identity?;
+        let (envelope, gov5) = match event {
+            NetworkEvent::H2V4Message { envelope, .. } => (*envelope, false),
+            NetworkEvent::Gov5H2Message { message, .. } => (
+                H2V4Envelope {
+                    identity,
+                    changes_hash: B256::ZERO,
+                    message: *message,
+                },
+                true,
+            ),
+            other => return Some(other),
+        };
+        let entry = crate::gossip_verify::Pending {
+            hop: source,
+            signer: crate::gossip_verify::claimed_signer(&envelope.message),
+            view: crate::gossipsub::profile1::h2_message_view(&envelope.message),
+            arrived: Instant::now(),
+            item: GossipVerifyItem {
+                message_id,
+                envelope,
+                gov5,
+                stale: verdict == gossipsub::MessageAcceptance::Ignore,
+            },
+        };
+        self.push_gossip_verify(entry);
+        self.pump_gossip_verify();
+        None
+    }
+
+    fn push_gossip_verify(&mut self, entry: crate::gossip_verify::Pending<GossipVerifyItem>) {
+        let Some(state) = self.gossip_verify.as_mut() else {
+            return;
+        };
+        let mut evicted = Vec::new();
+        let dropped = match state.queue.push(entry, &mut evicted) {
+            Ok(_) => None,
+            Err((_, entry)) => {
+                metrics::counter!("n42_gossip_verify_dropped_total", "reason" => "hop_full")
+                    .increment(1);
+                Some(entry)
+            }
+        };
+        if !evicted.is_empty() {
+            metrics::counter!("n42_gossip_verify_dropped_total", "reason" => "global_full")
+                .increment(evicted.len() as u64);
+        }
+        for entry in evicted.into_iter().chain(dropped) {
+            self.refusals
+                .record(entry.hop, "gossip_verify_queue_full", entry.view);
+            self.report_gossip_verdict(&entry, gossipsub::MessageAcceptance::Ignore);
+        }
+    }
+
+    /// Starts verifications up to the worker count.
+    fn pump_gossip_verify(&mut self) {
+        let Some(state) = self.gossip_verify.as_mut() else {
+            return;
+        };
+        while state.in_flight < crate::gossip_verify::VERIFY_WORKERS {
+            let Some(entry) = state.queue.pop() else {
+                break;
+            };
+            state.in_flight += 1;
+            let verifier = state.verifier.clone();
+            let done = state.done_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let checked = verifier.verify(&entry.item.envelope);
+                let _ = done.send((entry, checked));
+            });
+        }
+        metrics::gauge!("n42_gossip_verify_queue").set(state.queue.len() as f64);
+        metrics::gauge!("n42_gossip_verify_held").set(state.held.len() as f64);
+    }
+
+    fn finish_gossip_verify(
+        &mut self,
+        entry: crate::gossip_verify::Pending<GossipVerifyItem>,
+        checked: crate::gossip_verify::Checked,
+    ) {
+        use crate::gossip_verify::Checked;
+        let Some(state) = self.gossip_verify.as_mut() else {
+            return;
+        };
+        state.in_flight -= 1;
+        let label = match checked {
+            Checked::Valid => "valid",
+            Checked::Invalid => "invalid",
+            Checked::NotYet => "not_yet",
+        };
+        metrics::counter!("n42_gossip_verify_total", "result" => label).increment(1);
+        match checked {
+            Checked::Valid => {
+                state.queue.note_verified(entry.signer, entry.view);
+                // A stale message is not forwarded but still reaches the node
+                // (AM36 rule 3).
+                let verdict = if entry.item.stale {
+                    gossipsub::MessageAcceptance::Ignore
+                } else {
+                    gossipsub::MessageAcceptance::Accept
+                };
+                self.report_gossip_verdict(&entry, verdict);
+                let item = entry.item;
+                let event = if item.gov5 {
+                    NetworkEvent::Gov5H2Message {
+                        source: entry.hop,
+                        message: Box::new(item.envelope.message),
+                    }
+                } else {
+                    NetworkEvent::H2V4Message {
+                        source: entry.hop,
+                        envelope: Box::new(item.envelope),
+                    }
+                };
+                self.emit_event(event);
+            }
+            Checked::Invalid => {
+                let over = state.failures.fail(entry.hop, Instant::now());
+                // Ignore, never Reject: a member that relayed without
+                // verifying (an older release) must not lose peer score.
+                self.report_gossip_verdict(&entry, gossipsub::MessageAcceptance::Ignore);
+                self.refusals
+                    .record(entry.hop, "gossip_verify_failed", entry.view);
+                let cut = over
+                    && gossip_failure_cuts(
+                        self.unbound_signed_validators,
+                        &self.consensus_members,
+                        &entry.hop,
+                    );
+                if cut {
+                    metrics::counter!("n42_gossip_verify_peer_cut_total").increment(1);
+                    tracing::warn!(
+                        target: "n42::net::refused",
+                        peer = %entry.hop,
+                        "non-member over its gossip verification failure budget; blocked below gossipsub and disconnected"
+                    );
+                    if let Some(state) = self.gossip_verify.as_mut() {
+                        state.failures.forget(&entry.hop);
+                    }
+                    self.swarm
+                        .behaviour_mut()
+                        .gossipsub
+                        .blacklist_peer(&entry.hop);
+                    let _ = self.swarm.disconnect_peer_id(entry.hop);
+                }
+            }
+            Checked::NotYet => {
+                let epoch = state.verifier.epoch_of(entry.view);
+                if let Err(entry) = state.held.hold(epoch, entry) {
+                    metrics::counter!("n42_gossip_verify_dropped_total", "reason" => "hold_full")
+                        .increment(1);
+                    self.refusals
+                        .record(entry.hop, "gossip_verify_hold_full", entry.view);
+                    self.report_gossip_verdict(&entry, gossipsub::MessageAcceptance::Ignore);
+                }
+            }
+        }
+        self.pump_gossip_verify();
+    }
+
+    /// Expires held messages; retries them when the verifier learned new
+    /// validator sets.
+    fn gossip_verify_tick(&mut self) {
+        let Some(state) = self.gossip_verify.as_mut() else {
+            return;
+        };
+        let expired = state.held.expire(Instant::now());
+        if expired > 0 {
+            metrics::counter!("n42_gossip_verify_dropped_total", "reason" => "hold_expired")
+                .increment(expired as u64);
+        }
+        if let Some(view) = self.profile1_committed_view {
+            state.queue.prune_below(view.saturating_sub(16));
+        }
+        let generation = state.verifier.generation();
+        if generation != state.generation {
+            state.generation = generation;
+            let retry = state.held.take_all();
+            for entry in retry {
+                self.push_gossip_verify(entry);
+            }
+        }
+        self.pump_gossip_verify();
+    }
+
+    /// Reports a verdict; a message that outlived the router's cache window
+    /// is no longer forwarded (the report returns false), but a valid one
+    /// still reaches the node.
+    fn report_gossip_verdict(
+        &mut self,
+        entry: &crate::gossip_verify::Pending<GossipVerifyItem>,
+        verdict: gossipsub::MessageAcceptance,
+    ) {
+        let label = match verdict {
+            gossipsub::MessageAcceptance::Accept => "accept",
+            gossipsub::MessageAcceptance::Reject => "reject",
+            gossipsub::MessageAcceptance::Ignore => "ignore",
+        };
+        self.gossip_validation.record(verdict);
+        metrics::counter!("n42_profile1_gossip_validation_total", "verdict" => label, "topic" => "h2_verified")
+            .increment(1);
+        let in_cache = self
+            .swarm
+            .behaviour_mut()
+            .gossipsub
+            .report_message_validation_result(&entry.item.message_id, &entry.hop, verdict);
+        if !in_cache && verdict == gossipsub::MessageAcceptance::Accept {
+            metrics::counter!("n42_gossip_verify_late_verdict_total").increment(1);
+        }
+    }
+
     fn profile1_h2_verdict(
         &self,
         source: PeerId,
@@ -7100,6 +7415,196 @@ mod tests {
             "only the member's message is handed up"
         );
         service_task.abort();
+    }
+
+    /// Mock content check for the verify-before-forward tests: a vote is
+    /// valid iff its signature verifies under `key`; views above
+    /// `known_through` are not verifiable yet.
+    struct MockVerifier {
+        key: n42_primitives::BlsPublicKey,
+        known_through: std::sync::atomic::AtomicU64,
+        generation: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::gossip_verify::GossipVerifier for MockVerifier {
+        fn verify(&self, envelope: &H2V4Envelope) -> crate::gossip_verify::Checked {
+            use crate::gossip_verify::Checked;
+            use std::sync::atomic::Ordering;
+            let H2Message::Vote(vote) = &envelope.message else {
+                return Checked::Invalid;
+            };
+            if vote.view > self.known_through.load(Ordering::Acquire) {
+                return Checked::NotYet;
+            }
+            match self.key.verify(vote.block_hash.as_slice(), &vote.signature) {
+                Ok(()) => Checked::Valid,
+                Err(_) => Checked::Invalid,
+            }
+        }
+        fn epoch_of(&self, view: u64) -> u64 {
+            view / 100
+        }
+        fn generation(&self) -> u64 {
+            self.generation.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    fn verify_test_vote(key: &n42_primitives::BlsSecretKey, view: u64, hash: u8) -> NetworkEvent {
+        let block_hash = B256::repeat_byte(hash);
+        NetworkEvent::Gov5H2Message {
+            source: PeerId::random(),
+            message: Box::new(H2Message::Vote(crate::h2_wire::H2Vote {
+                view,
+                block_hash,
+                voter: 1,
+                signature: key.sign(block_hash.as_slice()),
+                high_tc: None,
+            })),
+        }
+    }
+
+    async fn verify_test_service() -> (
+        NetworkService,
+        mpsc::Receiver<NetworkEvent>,
+        std::sync::Arc<MockVerifier>,
+        n42_primitives::BlsSecretKey,
+        PeerId,
+    ) {
+        let (identity, _) = h2_v4_fixture_envelope();
+        let swarm = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            profile1_transport(),
+            3,
+            identity.genesis_hash,
+        )
+        .unwrap();
+        let (mut service, _handle, consensus_rx, _data_rx) =
+            NetworkService::new_profile1_participant(
+                swarm,
+                HashMap::new(),
+                false,
+                identity.chain_id,
+                identity.genesis_hash,
+                64 << 20,
+            )
+            .unwrap();
+        service
+            .trust_signed_messages_without_peer_bindings()
+            .unwrap();
+        let member = PeerId::random();
+        service.set_consensus_members([member]).unwrap();
+        let key = n42_primitives::BlsSecretKey::random().unwrap();
+        let verifier = std::sync::Arc::new(MockVerifier {
+            key: key.public_key(),
+            known_through: std::sync::atomic::AtomicU64::new(u64::MAX),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        });
+        service.set_gossip_verifier(verifier.clone()).unwrap();
+        (service, consensus_rx, verifier, key, member)
+    }
+
+    /// Feeds one message from `hop` and completes its verification.
+    async fn verify_one(service: &mut NetworkService, hop: PeerId, event: NetworkEvent) {
+        let id = gossipsub::MessageId::new(&rand::random::<[u8; 8]>());
+        assert!(
+            service
+                .queue_gossip_verify(hop, id, gossipsub::MessageAcceptance::Accept, event)
+                .is_none()
+        );
+        let (entry, checked) = service
+            .gossip_verify
+            .as_mut()
+            .unwrap()
+            .done_rx
+            .recv()
+            .await
+            .unwrap();
+        service.finish_gossip_verify(entry, checked);
+    }
+
+    fn h2_votes_handed_up(rx: &mut mpsc::Receiver<NetworkEvent>) -> Vec<u64> {
+        let mut views = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let NetworkEvent::Gov5H2Message { message, .. } = event
+                && let H2Message::Vote(vote) = *message
+            {
+                views.push(vote.view);
+            }
+        }
+        views
+    }
+
+    /// Coordinator condition (1): a member that relays forgeries (an older
+    /// release that does not verify) is counted, never cut; a non-member
+    /// over the budget is cut. Forgeries never reach the node; the valid
+    /// message relayed by the same member does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_relaying_forgeries_is_counted_not_cut() {
+        let (mut service, mut rx, _verifier, key, member) = verify_test_service().await;
+        let forger = n42_primitives::BlsSecretKey::random().unwrap();
+        for i in 0..(crate::gossip_verify::FAILURE_BUDGET + 8) {
+            verify_one(
+                &mut service,
+                member,
+                verify_test_vote(&forger, 10 + u64::from(i), 1),
+            )
+            .await;
+        }
+        verify_one(&mut service, member, verify_test_vote(&key, 50, 2)).await;
+        assert_eq!(
+            h2_votes_handed_up(&mut rx),
+            vec![50],
+            "only the valid vote goes up"
+        );
+        assert!(!gossip_failure_cuts(
+            true,
+            &service.consensus_members,
+            &member
+        ));
+        assert!(gossip_failure_cuts(
+            true,
+            &service.consensus_members,
+            &PeerId::random()
+        ));
+        assert!(!gossip_failure_cuts(
+            false,
+            &service.consensus_members,
+            &PeerId::random()
+        ));
+        assert!(!gossip_failure_cuts(
+            true,
+            &HashSet::new(),
+            &PeerId::random()
+        ));
+    }
+
+    /// Coordinator condition (2): a message whose set is not known yet is
+    /// held, and delivered once the verifier learns the set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_future_epoch_message_is_delivered_once_its_set_is_known() {
+        use std::sync::atomic::Ordering;
+        let (mut service, mut rx, verifier, key, member) = verify_test_service().await;
+        verifier.known_through.store(199, Ordering::Release);
+        verify_one(&mut service, member, verify_test_vote(&key, 250, 3)).await;
+        assert!(h2_votes_handed_up(&mut rx).is_empty());
+        assert_eq!(service.gossip_verify.as_ref().unwrap().held.len(), 1);
+        // Same generation: the tick keeps it held.
+        service.gossip_verify_tick();
+        assert_eq!(service.gossip_verify.as_ref().unwrap().held.len(), 1);
+        verifier.known_through.store(299, Ordering::Release);
+        verifier.generation.fetch_add(1, Ordering::AcqRel);
+        service.gossip_verify_tick();
+        let (entry, checked) = service
+            .gossip_verify
+            .as_mut()
+            .unwrap()
+            .done_rx
+            .recv()
+            .await
+            .unwrap();
+        service.finish_gossip_verify(entry, checked);
+        assert_eq!(h2_votes_handed_up(&mut rx), vec![250]);
+        assert!(service.gossip_verify.as_ref().unwrap().held.is_empty());
     }
 
     fn profile1_transport() -> crate::transport::TransportConfig {
