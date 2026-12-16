@@ -172,6 +172,10 @@ mod tests {
         }
         assert_eq!(log.entries.len(), MAX_TRACKED);
         assert_eq!(log.untracked, 10);
-        assert!(log.entries.values().all(|entry| entry.first.len() <= MAX_DETAIL));
+        assert!(
+            log.entries
+                .values()
+                .all(|entry| entry.first.len() <= MAX_DETAIL)
+        );
     }
 }

@@ -1279,6 +1279,9 @@ struct RecentBlockData {
 /// pacemaker timeouts, and BlockReady signals.
 pub struct ConsensusService {
     engine: ConsensusEngine,
+    /// Rate-limited log of refused consensus messages (issue 15 item 6): one
+    /// line per (peer, kind) per window, not one per message.
+    refusals: n42_network::refusal_log::RefusalLog,
     /// Enables bidirectional H2-v4 consensus conversion. `None` preserves the
     /// native network and observer behavior exactly.
     h2_v4_identity: Option<n42_network::h2_v4::H2V4ChainIdentity>,
@@ -4011,6 +4014,10 @@ impl ConsensusService {
         let (state_diff_ready_tx, state_diff_ready_rx) = mpsc::channel(256);
         let (build_complete_tx, build_complete_rx) = mpsc::channel(256);
         Self {
+            refusals: n42_network::refusal_log::RefusalLog::new(
+                "orchestrator",
+                n42_network::refusal_log::DEFAULT_WINDOW,
+            ),
             engine,
             h2_v4_identity: None,
             profile1: None,
@@ -4320,6 +4327,10 @@ impl ConsensusService {
         }
 
         Self {
+            refusals: n42_network::refusal_log::RefusalLog::new(
+                "orchestrator",
+                n42_network::refusal_log::DEFAULT_WINDOW,
+            ),
             engine,
             h2_v4_identity: None,
             profile1: None,
@@ -6271,7 +6282,8 @@ impl ConsensusService {
                                 "reason" => "gov5_conversion"
                             )
                             .increment(1);
-                            warn!(target: "n42::interop::h2v4", %source, %error, "rejected canonical Gov5 participant message");
+                            self.refusals
+                                .record(source, "gov5_participant_conversion", &error);
                             None
                         }
                     }
@@ -6508,7 +6520,7 @@ impl ConsensusService {
                 if matches!(e, n42_consensus::N42ConsensusError::SafetyViolation { .. }) {
                     debug!(target: "n42::cl::orchestrator", error = %e, "benign safety check (QC ordering race)");
                 } else {
-                    warn!(target: "n42::cl::orchestrator", error = %e, "error processing consensus message");
+                    self.refusals.record(source, "consensus_message_error", e);
                     // Bitmap length mismatch means the peer used a different epoch's
                     // validator set to sign the QC/TC — our epoch state has diverged.
                     // Trigger sync so we can recover the missing epoch transition.

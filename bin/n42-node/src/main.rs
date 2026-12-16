@@ -71,7 +71,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, atomic::AtomicBool};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// E14 fork-choice tags of a Profile-1 node over reth: block links from the
 /// Profile-1 header registry (the block being committed may not be canonical
@@ -1399,6 +1399,33 @@ fn override_timeout_from_env(name: &str, target: &mut u64) {
     } else if std::env::var(name).is_ok() {
         warn!(target: "n42::cli", env = name, "env var is not a valid u64, ignoring");
     }
+}
+
+/// Issue 15 phase 1: the member PeerIds named in an `N42_TRUSTED_PEERS`
+/// value (comma-separated multiaddrs ending in `/p2p/<id>`). An entry without
+/// a PeerId, or that does not parse, names no member and is logged as an
+/// ERROR: the gate would refuse that member's consensus traffic.
+fn consensus_member_peer_ids(value: &str) -> Vec<libp2p::PeerId> {
+    let mut members = Vec::new();
+    for entry in value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let peer = entry.parse::<libp2p::Multiaddr>().ok().and_then(|addr| {
+            addr.iter().find_map(|protocol| match protocol {
+                libp2p::multiaddr::Protocol::P2p(peer) => Some(peer),
+                _ => None,
+            })
+        });
+        match peer {
+            Some(peer) => members.push(peer),
+            None => {
+                error!(target: "n42::cli", entry, "N42_TRUSTED_PEERS entry without /p2p/<id> names no consensus member; its consensus traffic will be refused")
+            }
+        }
+    }
+    members
 }
 
 /// Connects to trusted peers specified in the `N42_TRUSTED_PEERS` environment variable.
@@ -4389,6 +4416,20 @@ fn main() {
                     net_service
                         .trust_signed_messages_without_peer_bindings()
                         .map_err(|e| eyre::eyre!("Profile-1 unbound validator network: {e}"))?;
+                    // Issue 15 phase 1: the members are the PeerIds of
+                    // N42_TRUSTED_PEERS; consensus traffic from any other
+                    // peer is refused before decoding.
+                    let members = consensus_member_peer_ids(
+                        &std::env::var("N42_TRUSTED_PEERS").unwrap_or_default(),
+                    );
+                    if members.is_empty() {
+                        error!(target: "n42::cli", "N42_TRUSTED_PEERS names no member PeerId (/p2p/<id>): any peer that reaches the consensus port can feed this node's consensus lane and silence it while it floods (issue 15); list every other member with its /p2p/<id>");
+                    } else {
+                        info!(target: "n42::cli", members = members.len(), "consensus traffic admitted only from the N42_TRUSTED_PEERS member PeerIds (issue 15 phase 1)");
+                    }
+                    net_service
+                        .set_consensus_members(members)
+                        .map_err(|e| eyre::eyre!("Profile-1 consensus member set: {e}"))?;
                 }
 
                 let consensus_port: u16 = env_parse("N42_CONSENSUS_PORT").unwrap_or(9400);
@@ -5602,6 +5643,25 @@ mod consensus_msg_member_tests {
             1,
             "the member flag is wired once"
         );
+    }
+}
+
+#[cfg(test)]
+mod consensus_member_peer_ids_tests {
+    use super::consensus_member_peer_ids;
+
+    /// Issue 15 phase 1: the n7 PEERS_FILE line (comma-separated, TCP and
+    /// QUIC forms, `/p2p/<id>` on each) names one member per entry; an entry
+    /// without a PeerId or that does not parse names none.
+    #[test]
+    fn member_ids_come_from_the_p2p_part_of_each_entry() {
+        let a = libp2p::PeerId::random();
+        let b = libp2p::PeerId::random();
+        let value = format!(
+            " /ip4/10.0.0.1/tcp/30740/p2p/{a}, /ip4/10.0.0.2/udp/30745/quic-v1/p2p/{b},/ip4/10.0.0.3/tcp/30746,not-an-addr,, "
+        );
+        assert_eq!(consensus_member_peer_ids(&value), vec![a, b]);
+        assert!(consensus_member_peer_ids("").is_empty());
     }
 }
 

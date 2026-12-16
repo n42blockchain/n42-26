@@ -2329,11 +2329,11 @@ impl NetworkService {
             return self.consensus_source_admitted(&peer);
         }
         gov5_direct_source_authorized(
-                peer,
-                self.reconnection.is_trusted(&peer),
-                &self.peer_validator_map,
-                &self.authenticated_peer_validator_map,
-            )
+            peer,
+            self.reconnection.is_trusted(&peer),
+            &self.peer_validator_map,
+            &self.authenticated_peer_validator_map,
+        )
     }
 
     fn h2_v4_direct_peers(&self, protocol_peers: &HashSet<PeerId>) -> Vec<PeerId> {
@@ -3201,12 +3201,16 @@ impl NetworkService {
         {
             metrics::counter!("n42_consensus_non_member_refused_total", "path" => "gossip")
                 .increment(1);
-            self.refusals.record(source, "gossip_non_member", &message.topic);
-            self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
-                &message_id,
-                &source,
-                gossipsub::MessageAcceptance::Ignore,
-            );
+            self.refusals
+                .record(source, "gossip_non_member", &message.topic);
+            self.swarm
+                .behaviour_mut()
+                .gossipsub
+                .report_message_validation_result(
+                    &message_id,
+                    &source,
+                    gossipsub::MessageAcceptance::Ignore,
+                );
             return;
         }
         tracing::info!(target: "n42::net", %source, topic = %message.topic, bytes = message.data.len(), "gossipsub message received");
@@ -3279,7 +3283,8 @@ impl NetworkService {
         );
 
         if !matches!(acceptance, Accept) {
-            self.refusals.record(source, "gossip_invalid", &message.topic);
+            self.refusals
+                .record(source, "gossip_invalid", &message.topic);
             return (acceptance, None);
         }
 
@@ -4455,11 +4460,10 @@ impl NetworkService {
                         metrics::counter!("n42_profile1_h2_out_of_range_total").increment(1);
                         metrics::counter!("n42_gov5_h2_direct_rejected_total", "reason" => "out_of_range")
                             .increment(1);
-                        tracing::warn!(
-                            target: "n42::interop::h2v4",
-                            %peer,
-                            kind = message.kind().as_str(),
-                            "rejected Gov5 direct consensus message with a field out of range"
+                        self.refusals.record(
+                            peer,
+                            "direct_consensus_out_of_range",
+                            message.kind().as_str(),
                         );
                     }
                     Ok(message) => {
@@ -4475,12 +4479,8 @@ impl NetworkService {
                     }
                     Err(error) => {
                         metrics::counter!("n42_gov5_h2_direct_rejected_total").increment(1);
-                        tracing::warn!(
-                            target: "n42::interop::h2v4",
-                            %peer,
-                            %error,
-                            "rejected malformed Gov5 direct consensus message"
-                        );
+                        self.refusals
+                            .record(peer, "direct_consensus_malformed", &error);
                     }
                 }
                 let _ = self
@@ -6917,6 +6917,137 @@ mod tests {
             identity.genesis_hash,
         )
         .unwrap()
+    }
+
+    /// Issue 15 phase 1: an unbound Profile-1 member with a member set hands
+    /// up a direct consensus message from a member and refuses one from any
+    /// other peer before decoding; both senders get the protocol's reply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unbound_member_admits_direct_consensus_only_from_its_member_set() {
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+
+        let (identity, _) = h2_v4_fixture_envelope();
+        let genesis = identity.genesis_hash;
+        let build = |index| {
+            crate::transport::build_interop_participant_swarm(
+                libp2p::identity::Keypair::generate_ed25519(),
+                profile1_transport(),
+                index,
+                genesis,
+            )
+            .unwrap()
+        };
+        let (mut service, _handle, mut consensus_rx, _data_rx) =
+            NetworkService::new_profile1_participant(
+                build(3),
+                HashMap::new(),
+                false,
+                identity.chain_id,
+                genesis,
+                64 << 20,
+            )
+            .unwrap();
+        service
+            .trust_signed_messages_without_peer_bindings()
+            .unwrap();
+        let member = build(1);
+        let outsider = build(0);
+        let (member_peer, outsider_peer) = (*member.local_peer_id(), *outsider.local_peer_id());
+        service.set_consensus_members([member_peer]).unwrap();
+        assert!(service.consensus_source_admitted(&member_peer));
+        assert!(!service.consensus_source_admitted(&outsider_peer));
+        let target = *service.swarm.local_peer_id();
+        service
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    service.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("listener ready");
+        let service_task = tokio::spawn(service.run());
+
+        // One direct proposal; true once the member answered it.
+        async fn send_one(
+            mut sender: libp2p::Swarm<crate::transport::N42Behaviour>,
+            target: PeerId,
+            addr: Multiaddr,
+            data: Vec<u8>,
+        ) -> bool {
+            sender.dial(addr).unwrap();
+            let mut data = Some(data);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while tokio::time::Instant::now() < deadline {
+                tokio::select! {
+                    event = sender.select_next_some() => match event {
+                        SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Identify(
+                            libp2p::identify::Event::Received { peer_id, .. },
+                        )) if peer_id == target => {
+                            if let Some(data) = data.take() {
+                                sender
+                                    .behaviour_mut()
+                                    .gov5_hotstuff_direct
+                                    .send_request(&target, Gov5HotstuffDirectRequest { data });
+                            }
+                        }
+                        SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                            libp2p::request_response::Event::Message {
+                                message: libp2p::request_response::Message::Response { .. },
+                                ..
+                            },
+                        )) => return true,
+                        SwarmEvent::Behaviour(crate::transport::N42BehaviourEvent::Gov5HotstuffDirect(
+                            libp2p::request_response::Event::OutboundFailure { .. },
+                        )) => return false,
+                        _ => {}
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+            false
+        }
+        let proposal = |view| {
+            encode_gov5_gossip_message(&H2Message::Proposal(crate::h2_wire::H2Proposal {
+                view,
+                block_hash: B256::repeat_byte(0x45),
+                justify_qc: crate::h2_wire::H2QuorumCertificate {
+                    view: view - 1,
+                    block_hash: B256::repeat_byte(0x44),
+                    aggregate_signature: vec![0xaa; 96],
+                    signers_bitmap: vec![4, 0, 0x0f],
+                },
+                proposer: 0,
+                signature: n42_primitives::BlsSecretKey::random()
+                    .unwrap()
+                    .sign(b"member-gate"),
+                prepare_qc: None,
+                tx_root_hash: B256::ZERO,
+            }))
+            .unwrap()
+        };
+        assert!(send_one(outsider, target, addr.clone(), proposal(1_001)).await);
+        assert!(send_one(member, target, addr, proposal(2_001)).await);
+        let mut sources = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(2), consensus_rx.recv()).await
+        {
+            if let NetworkEvent::Gov5H2Message { source, .. } = event {
+                sources.push(source);
+            }
+        }
+        assert_eq!(
+            sources,
+            vec![member_peer],
+            "only the member's message is handed up"
+        );
+        service_task.abort();
     }
 
     fn profile1_transport() -> crate::transport::TransportConfig {
