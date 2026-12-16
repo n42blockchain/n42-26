@@ -370,6 +370,18 @@ fn gov5_copy_late() -> bool {
     *ON.get_or_init(|| std::env::var("N42_GOV5_COPY_LATE").is_ok_and(|value| value == "1"))
 }
 
+/// Whether `N42_LEADER_VALIDATE_ALONGSIDE=1` is set (perf, off by default):
+/// the leader asks for the proposal and broadcasts its block while its own
+/// validation of the normalized payload runs, instead of before. The leader's
+/// import report (and so its own vote) still waits for that validation; if it
+/// fails the leader does not vote for the block and logs it.
+fn leader_validate_alongside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("N42_LEADER_VALIDATE_ALONGSIDE").is_ok_and(|value| value == "1")
+    })
+}
+
 /// Whether `N42_COLOCATED_VOTE=1` is set (see `handle_block_data`).
 fn colocated_vote_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2905,13 +2917,17 @@ pub(super) async fn handle_built_payload(
 
     // H2 participants ask for the proposal only after new_payload(Valid)
     // of the normalized block. The insert does not make it canonical.
-    let mut h2_validated = false;
-    if let Some((import_start, task)) = leader_validation {
+    // `Some(validated)`, or `None` when the block must not be released (or,
+    // validated alongside, voted for).
+    let validate = async {
+        let Some((import_start, task)) = leader_validation else {
+            return Some(false);
+        };
         let outcome = match task.await {
             Ok(outcome) => outcome,
             Err(join_error) => {
                 error!(target: "n42::interop::h2v4", %hash, block_number, %join_error, "Gov5 leader validation task failed");
-                return;
+                return None;
             }
         };
         match outcome {
@@ -2923,7 +2939,7 @@ pub(super) async fn handle_built_payload(
                     elapsed_ms = import_start.elapsed().as_millis() as u64,
                     "validated normalized Gov5 leader payload before proposal release"
                 );
-                h2_validated = true;
+                Some(true)
             }
             Ok(status) => {
                 if let Some(ref cache) = exec_output_cache {
@@ -2937,7 +2953,7 @@ pub(super) async fn handle_built_payload(
                     status = ?status.status,
                     "refusing to release Gov5 leader proposal before new_payload(Valid)"
                 );
-                return;
+                None
             }
             Err(error) => {
                 if let Some(ref cache) = exec_output_cache {
@@ -2950,8 +2966,19 @@ pub(super) async fn handle_built_payload(
                     %error,
                     "refusing to release Gov5 leader proposal after new_payload failure"
                 );
-                return;
+                None
             }
+        }
+    };
+    let alongside = leader_validate_alongside() && !e1_early_permit;
+    let mut h2_validated = false;
+    let mut pending_validation = None;
+    if alongside {
+        pending_validation = Some(validate);
+    } else {
+        match validate.await {
+            Some(validated) => h2_validated = validated,
+            None => return,
         }
     }
 
@@ -2977,6 +3004,39 @@ pub(super) async fn handle_built_payload(
     }
     if let Some(seal) = withheld_seal.take() {
         seal.release();
+    }
+    // 2. Broadcast block data to followers (created here, awaited below, or
+    //    alongside the leader's own validation).
+    let mut broadcast = Some(broadcast_block_data(
+        network.clone(),
+        &leader_payload_tx,
+        hash,
+        current_view,
+        &payload_wire,
+        block_timestamp,
+        execution_output_bytes,
+        leader_ready_unix_ms,
+        native_header_rlp,
+        build_start,
+        // Only where a full copy of the block also travels (the Gov5 body):
+        // a follower missing a frame falls back to it.
+        h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled(),
+    ));
+    if let Some(validate) = pending_validation {
+        let broadcast_now = broadcast.take();
+        let (validated, ()) = tokio::join!(validate, async {
+            if let Some(broadcast_now) = broadcast_now {
+                broadcast_now.await;
+            }
+        });
+        match validated {
+            Some(validated) => h2_validated = validated,
+            None => {
+                // Already broadcast: this leader casts no vote for it.
+                error!(target: "n42::interop::h2v4", %hash, block_number, "leader validation alongside the release failed; the leader does not vote for its block");
+                return;
+            }
+        }
     }
     // The leader's own records of the block follow the permit too: the
     // local insert is reported (eager import completion, which files the
@@ -3016,23 +3076,10 @@ pub(super) async fn handle_built_payload(
         }
     }
 
-    // 2. Broadcast block data + blob sidecars to followers.
-    broadcast_block_data(
-        network.clone(),
-        &leader_payload_tx,
-        hash,
-        current_view,
-        &payload_wire,
-        block_timestamp,
-        execution_output_bytes,
-        leader_ready_unix_ms,
-        native_header_rlp,
-        build_start,
-        // Only where a full copy of the block also travels (the Gov5 body):
-        // a follower missing a frame falls back to it.
-        h2_v4_participant && n42_tx_types::frame_ref_blocks_enabled(),
-    )
-    .await;
+    // Blob sidecars after the block data.
+    if let Some(broadcast) = broadcast {
+        broadcast.await;
+    }
     broadcast_blob_sidecars(
         network.as_ref(),
         blob_tx_hashes,
