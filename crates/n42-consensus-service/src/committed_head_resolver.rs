@@ -1377,6 +1377,64 @@ mod tests {
         assert_eq!(resolver.verdict(main[top], None), Verdict::Allow);
     }
 
+    /// The cost of one re-decide at the read budget, measured on the real
+    /// durable native header store (headers padded to ~0.6 KiB, page cache
+    /// warm): one re-decide walks [`WALK_BUDGET`] hash-checked headers.
+    /// Measured 12-17 (release, CPUs 160-191): 6.3 ms for 1024 reads
+    /// (~6 us a header), 71 us for the 16-read remainder.
+    #[test]
+    fn redecide_cost_at_the_read_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (headers, _) =
+            crate::native_header_store::NativeHeaderStore::open(dir.path().join("h.store"))
+                .unwrap();
+        let headers = Arc::new(headers);
+        let top = 2 * WALK_BUDGET as usize + 20;
+        let mut chain = vec![B256::repeat_byte(0x01)];
+        for height in 1..=top {
+            let raw = n42_consensus::Gov5NativeHeader::from_header(Header {
+                parent_hash: chain[height - 1],
+                number: height as u64,
+                extra_data: vec![7u8; 480].into(),
+                ..Default::default()
+            })
+            .encode();
+            headers.append(height as u64, &raw).unwrap();
+            chain.push(alloy_primitives::keccak256(&raw));
+        }
+        let loader = Arc::clone(&headers);
+        let resolver = MarkerResolver::new(
+            Marker::Committed {
+                hash: chain[10],
+                view: 10,
+            },
+            HashBoundLinks::new(move |hash: &B256| loader.get(hash).map(Arc::from)),
+        );
+        let commit = commit_qc(top as u64 + 5, chain[top]);
+        // admit spends one budget; each re-decide spends at most one more.
+        assert_eq!(resolver.admit_commit(&commit), CommitAdmission::Pending);
+        let mut runs = Vec::new();
+        loop {
+            let started = std::time::Instant::now();
+            let ready = resolver.redecide_pending();
+            runs.push(started.elapsed());
+            if !ready.is_empty() {
+                break;
+            }
+        }
+        let worst = runs.iter().max().copied().unwrap();
+        println!(
+            "redecide at WALK_BUDGET={WALK_BUDGET}: runs {:?}, worst {worst:?}",
+            runs
+        );
+        assert_eq!(runs.len(), 2, "1 admit + 2 re-decides for {top} heights");
+        // Timing is asserted only in an optimised build (a debug build's
+        // keccak is ~70x slower; the quoted number is the release one).
+        if !cfg!(debug_assertions) {
+            assert!(worst < std::time::Duration::from_millis(50), "{worst:?}");
+        }
+    }
+
     /// 12-17 ruling: a pending commit whose block turns out to be on another
     /// chain is a decided conflict: the divergence is recorded then.
     #[test]

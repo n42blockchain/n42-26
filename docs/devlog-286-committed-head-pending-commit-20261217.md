@@ -62,7 +62,10 @@ Results: n42-consensus-service lib 621 passed, 7 ignored; n42-consensus all pass
      - Each re-decide walks at most `WALK_BUDGET` = 1024 headers in total, across all pending entries, and keeps a cursor per entry (valid while C is the same block). A long gap is decided over several re-decides.
      - A re-decide runs only while something is pending, at most once per 100 ms (`REDECIDE_EVERY`).
      - An entry found to extend C is remembered, so the engine's marker write admits it without a new walk.
-   - Cost: at most 1024 hash-bound header reads per re-decide, about 1-5 ms by estimate (each read is an indexed native-store lookup plus one keccak of about 0.6 KiB); not measured. So the consensus loop spends at most about 1024 header reads per 100 ms on it and cannot be starved.
+   - Cost, measured (test `redecide_cost_at_the_read_budget`): a re-decide at the 1024-read budget takes 6.3-6.4 ms. The test ran twice in a release build on CPUs 160-191, against the real durable native header store with warm page cache and headers padded to about 0.6 KiB, so about 6 µs per header.
+     - The 16-read remainder took about 70 µs.
+     - A debug build is about 75 times slower (464-488 ms), and the test asserts timing only in release.
+     - Re-decides run at most every 100 ms and only while a commit is pending, so they take at most about 6% of the loop's time.
      - The first draft (583e1ee8) used one walk of up to 2^20 headers and could hold the loop for seconds; it was replaced before merge.
    - Test: `a_pending_commit_beyond_the_vote_walk_bound_is_decided`. A gap of 1113 headers is decided on the second re-decide, and the test fails with the vote bound.
 2. **MEDIUM: a lower pending entry whose block is on another fork and never reaches this node** stays pending: votes wait (fail-closed) and the 60 s ERROR names it, but no flag is written.
