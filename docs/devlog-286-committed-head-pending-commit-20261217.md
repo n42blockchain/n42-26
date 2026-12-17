@@ -1,0 +1,61 @@
+# devlog-286: an undecidable commit is held pending, not taken as C (2026-12-17)
+
+## Why
+In rehearsal B (12-17), m5 was upgraded from the pin to main ed33797d. Its first commit QC after the restart (view 14,744,235) arrived before its block. The resolver took that commit as C and logged "undecidable; not routine" at ERROR.
+
+The coordinator ruled that this is the normal case after every restart. So "taken when undecidable" skips the divergence check in exactly that window, and an ERROR that fires on every routine restart teaches operators to ignore it. The fix is required before this rule enters any pin set.
+
+The target behaviour is rs main bcb94e5e7, review items (a) and (c): tests `ch_an_undecided_commit_keeps_the_marker_and_a_restart_still_halts_on_its_conflict` and `ch_a_long_wait_on_the_committed_head_is_reported_once_a_minute`. Design note: /data/n42-build/perf/n42-26/CH-PENDING-COMMIT-DESIGN-20261217.md, approved with three conditions (below).
+
+## Behaviour
+- **Admission.** `CommitAdmission::Undecidable` is replaced by `Pending`. The resolver holds the verified CommitQC in a map keyed by view, capped at `PENDING_COMMITS_MAX` = 64.
+  - The marker is not written and C does not move.
+  - It is logged at INFO, not ERROR.
+  - The gauge `n42_committed_head_pending_commits` shows the count.
+- **Votes and proposals.** While any commit is pending, every Allow from `verdict` or `child_verdict` becomes `Wait::PendingCommit`. A Refuse stays a Refuse.
+- **Re-deciding.** `redecide_pending` runs before every gated vote verdict, on the re-check tick (now armed while a commit is pending, not only while a vote is held), and after every import or check. For each pending commit, lowest view first:
+  - at or below C's view, it must be an ancestor of C: decided means dropped; a conflict records the divergence;
+  - above C, it must extend C: decided means the engine writes the marker through `admit_commit`, then `advance`; a conflict records the divergence.
+  - Only a decided relation moves C. Only a decided conflict writes `committed_head.DIVERGED.json`.
+- **Alarm.** A commit pending for more than 60 s gives an ERROR at most once a minute, naming its view and hash.
+- **At the bound.** A further undecided commit is not tracked. It is logged at ERROR once a minute and votes keep waiting: never a silent drop. A later commit, or the next start's snapshot QC, is checked against C again.
+- **Seed (condition 1).**
+  - A verified marker is the decided head and stays C.
+  - Every other verified source goes to `MarkerResolver::with_seed_sources`. Sources above C are held pending and decided at once from the node's own store. Sources at or below C are checked; a decidable conflict records the divergence, and an undecidable older source is only logged, so it never holds votes.
+  - With no marker (a member upgraded from the pin, as m5 was; a fresh CP1 start), the highest verified source seeds C as before. The other verified sources are checked against it the same way.
+  - The seed line now names every skipped source and its reason (m5's `skipped=1` was the pin's Round-1 `locked_qc.bin`).
+
+## Conditions
+1. **No-marker start.** Covered by the tests listed below.
+2. **Fleet liveness.** Suppose all seven members restart, each with a snapshot QC above its marker.
+   - The block of a commit QC is held durably by its R2 voters: AM35 makes the block durable before the R2 vote is signed (`persist_before_commit_vote`, state_machine.rs).
+   - At start, the AM35 journal replay makes it canonical again. The native header store (`native_header_store.rs`) appends the native header of every canonical block, journal replay included. It is the store the resolver's links read.
+   - So the pending entry is decided from the node's own store: at construction when the header is already on disk, otherwise at the first re-check after the replay, before anything is asked of a peer.
+   - A member without the block gets it by range sync or catch-up.
+   - The resolver gates only votes and proposals. No sync, serving or fetching path consults it, so a pending entry never blocks serving or fetching blocks.
+3. **What goes on while C waits, and what is irreversible.** The engine's commit proceeds unchanged: execution of the committed block, the finalize FCU, the snapshot's `last_committed_qc` and the durable lock.
+   - The finalize FCU is not undone by the node itself. That is the one step a later conflict flag cannot reverse.
+   - It is the same as before this change, where the undecidable commit was taken.
+   - A later decided conflict writes the flag, which stops every vote and proposal (Refuse `diverged`). Recovery is the operator rebuild by sync (runbook R5).
+   - The marker file never records an undecided commit.
+
+## Tests
+Resolver unit tests:
+- `an_undecided_commit_is_held_until_its_block_arrives`
+- `a_pending_commit_on_another_chain_turns_diverged_when_its_block_arrives`
+- `a_long_pending_commit_is_reported_once_a_minute`
+- `pending_commits_are_bounded_and_votes_wait_at_the_bound`
+- `with_no_marker_the_highest_verified_source_seeds_c_and_votes_go`
+- `with_no_marker_two_verified_sources_in_conflict_record_the_divergence`
+- `with_a_marker_a_higher_source_is_decided_from_the_own_store_at_start`
+
+Engine test:
+- `after_an_upgrade_restart_a_commit_before_its_block_is_pending_then_written`: the rehearsal-B shape. No marker, a Round-1 lock, C from the snapshot; the commit QC arrives before its block; the marker is not written and the vote waits; the header lands; the marker is written and the vote goes.
+
+The old test `an_undecidable_commit_is_taken_and_reported` is removed, since that behaviour was ruled out.
+
+Results: n42-consensus-service lib 621 passed, 7 ignored; n42-consensus all pass; clippy `-D warnings` clean.
+
+## Next
+- Second review (opus, commit/vote path) before merge.
+- The rehearsal end-state numbers go to manual-inputs only after the coordinator confirms them.

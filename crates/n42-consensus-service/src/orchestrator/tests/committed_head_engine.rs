@@ -455,3 +455,105 @@ fn a_commit_that_conflicts_with_the_head_halts_voting() {
         "a halt is not lifted by a later commit"
     );
 }
+
+/// 12-17 ruling, the rehearsal-B shape: a member upgraded from the pin (no
+/// marker; a Round-1 lock; the snapshot's last CommitQC) seeds C from the
+/// snapshot and restarts. The first commit QC arrives before its block: it
+/// is held pending, the marker is not written and C does not move. The
+/// next proposal's vote waits. When the block's header lands, the re-check
+/// decides the commit (marker written) and the held vote goes. Votes are
+/// above the journal; nothing waits once the block is here.
+#[test]
+fn after_an_upgrade_restart_a_commit_before_its_block_is_pending_then_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let store: Store = Arc::default();
+    let mut main = vec![B256::repeat_byte(0x01)];
+    for height in 1..=50 {
+        main.push(put(&store, main[height - 1], height as u64, 0));
+    }
+    let raw46 = store.lock().unwrap().remove(&main[46]).unwrap();
+
+    // The seed: no marker, the snapshot's CommitQC at block 45 (view 60),
+    // the pin's Round-1 lock (skipped).
+    let (signer, _) = engine_at(
+        60,
+        dir.path().join("signer.bin"),
+        Arc::new(n42_consensus::committed_head::AllowAll),
+    );
+    let inputs = SeedInputs {
+        snapshot_commit: Some(qc(&signer, 60, main[45], true)),
+        lock: Some(qc(&signer, 60, main[45], false)),
+        head: Some(main[45]),
+        chain_has_blocks: true,
+        ..Default::default()
+    };
+    let seed = seed_marker(&inputs, &links_of(&store), identity(), &vset());
+    assert_eq!(
+        seed.marker,
+        Marker::Committed {
+            hash: main[45],
+            view: 60
+        }
+    );
+    assert_eq!(seed.skipped.len(), 1, "the Round-1 lock");
+    let resolver =
+        Arc::new(MarkerResolver::new(seed.marker, links_of(&store)).with_seed_sources(seed.others));
+    let (mut engine, mut rx) = engine_at(61, vote_log.clone(), resolver.clone());
+
+    // The first commit after the restart: block 46, not here yet.
+    let commit = qc(&engine, 61, main[46], true);
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(Decide {
+            view: 61,
+            block_hash: main[46],
+            commit_qc: commit,
+            validator_changes_hash: B256::ZERO,
+        })))
+        .unwrap();
+    assert_eq!(resolver.pending(), vec![(61, main[46])]);
+    assert_eq!(
+        resolver.marker(),
+        Marker::Committed {
+            hash: main[45],
+            view: 60
+        },
+        "C does not move on an undecided commit"
+    );
+    assert!(
+        crate::persistence::load_committed_head(&vote_log)
+            .unwrap()
+            .is_none(),
+        "no marker written"
+    );
+
+    // View 62 proposes block 47 on block 46: the vote waits.
+    let justify = qc(&engine, 61, main[46], false);
+    let message = proposal(&engine, 62, main[47], justify);
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(message)))
+        .unwrap();
+    import(&mut engine, main[47], main[46]);
+    assert!(round1_votes(&mut rx).is_empty());
+    assert!(engine.committed_head_holding());
+    engine.recheck_committed_head().unwrap();
+    assert!(round1_votes(&mut rx).is_empty(), "still undecided");
+
+    // Block 46's header lands (range sync or the leader's block): the
+    // re-check decides the commit, writes the marker, and the vote goes.
+    store.lock().unwrap().insert(main[46], raw46);
+    engine.recheck_committed_head().unwrap();
+    assert!(resolver.pending().is_empty());
+    assert_eq!(
+        resolver.marker(),
+        Marker::Committed {
+            hash: main[46],
+            view: 61
+        }
+    );
+    let written = crate::persistence::load_committed_head(&vote_log)
+        .unwrap()
+        .unwrap();
+    assert_eq!((written.view, written.block_hash), (61, main[46]));
+    assert_eq!(round1_votes(&mut rx), vec![(62, main[47])]);
+}

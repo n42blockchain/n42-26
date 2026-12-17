@@ -32,6 +32,7 @@ impl ConsensusEngine {
         block: B256,
         held: impl FnOnce() -> HeadHeld,
     ) -> bool {
+        self.retry_pending_committed_heads();
         let verdict = self.committed_head.verdict(block, self.known_parent(block));
         match verdict {
             Verdict::Allow => true,
@@ -58,7 +59,7 @@ impl ConsensusEngine {
     /// Whether a vote is held for the committed-head rule (the node then
     /// re-checks it on a tick: a re-evaluation, never a release by time).
     pub fn committed_head_holding(&self) -> bool {
-        self.committed_head_held.is_some()
+        self.committed_head_held.is_some() || self.committed_head.pending_commits() > 0
     }
 
     /// The verdict for a vote on `block` now (the node's re-send of a vote
@@ -70,6 +71,7 @@ impl ConsensusEngine {
     /// Runs the held vote's path again (its every other check included).
     /// A held vote of an earlier view is dropped.
     pub fn recheck_committed_head(&mut self) -> ConsensusResult<()> {
+        self.retry_pending_committed_heads();
         let Some(held) = self.committed_head_held.take() else {
             return Ok(());
         };

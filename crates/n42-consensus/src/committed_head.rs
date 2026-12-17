@@ -71,6 +71,10 @@ pub enum Wait {
     /// Marker [`Marker::Genesis`] and the block is above height 1: no
     /// verified commit yet.
     NoCommitYet,
+    /// A verified commit whose relation to C is not decided yet (its block's
+    /// links have not reached this node) is pending: votes and proposals wait
+    /// until it is decided (12-17 ruling).
+    PendingCommit,
 }
 
 /// The verdict for one block.
@@ -93,6 +97,7 @@ impl Verdict {
             Verdict::Wait(Wait::MissingLink) => "missing_link",
             Verdict::Wait(Wait::WalkTooLong) => "walk_too_long",
             Verdict::Wait(Wait::NoCommitYet) => "no_commit_yet",
+            Verdict::Wait(Wait::PendingCommit) => "pending_commit",
         }
     }
 }
@@ -270,6 +275,17 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     }
     /// C moved to a block this node committed (after the marker write).
     fn advance(&self, _hash: B256, _view: u64) {}
+    /// Decides the pending commits again from the links known now. Returns,
+    /// lowest view first, the pending commits that now extend C: the engine
+    /// writes the marker for each (through [`Self::admit_commit`] again). A
+    /// pending commit that now conflicts records the divergence here.
+    fn redecide_pending(&self) -> Vec<n42_primitives::consensus::QuorumCertificate> {
+        Vec::new()
+    }
+    /// How many verified commits are pending (undecided relation to C).
+    fn pending_commits(&self) -> usize {
+        0
+    }
     /// A block became known (imported or checked): a [`Marker::Genesis`] or
     /// [`Marker::Unavailable`] resolver may find a verified C on the walk
     /// down from it.
@@ -281,9 +297,12 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
 pub enum CommitAdmission {
     /// The commit extends C (or there is no C yet): write the marker.
     Extends,
-    /// The links to decide it are missing: the quorum-verified commit is
-    /// taken (logged at ERROR and counted; not routine).
-    Undecidable,
+    /// The links to decide it are missing (the normal case right after a
+    /// restart: the CommitQC arrives before its block). The commit is held
+    /// pending: the marker is NOT written and C does not move; votes and
+    /// proposals wait until [`CommittedHeadResolver::redecide_pending`]
+    /// decides it (12-17 ruling, replacing "taken when undecidable").
+    Pending,
     /// The commit conflicts with C: divergence. The marker is not written.
     Conflict,
 }

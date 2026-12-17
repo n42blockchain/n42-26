@@ -1445,17 +1445,22 @@ impl ConsensusEngine {
         }
         // devlog-283 point 3: a verified commit that does not extend C never
         // overwrites the marker; the resolver has recorded the divergence.
-        if self.committed_head.admit_commit(commit_qc)
-            == crate::committed_head::CommitAdmission::Conflict
-        {
-            tracing::error!(
-                target: "n42::cl::committed_head",
-                view = commit_qc.view,
-                block_hash = %commit_qc.block_hash,
-                "verified commit conflicts with the committed head: marker kept, voting halted \
-                 (devlog-283)"
-            );
-            return;
+        // 12-17 ruling: one whose relation to C is not decided yet is held
+        // pending by the resolver; the marker is not written and C does not
+        // move until it is decided (`retry_pending_committed_heads`).
+        match self.committed_head.admit_commit(commit_qc) {
+            crate::committed_head::CommitAdmission::Extends => {}
+            crate::committed_head::CommitAdmission::Conflict => {
+                tracing::error!(
+                    target: "n42::cl::committed_head",
+                    view = commit_qc.view,
+                    block_hash = %commit_qc.block_hash,
+                    "verified commit conflicts with the committed head: marker kept, voting \
+                     halted (devlog-283)"
+                );
+                return;
+            }
+            crate::committed_head::CommitAdmission::Pending => return,
         }
         match self.vote_log.record_committed_head(commit_qc) {
             Ok(()) => {
@@ -1474,6 +1479,16 @@ impl ConsensusEngine {
                      and no proposal until restarted (devlog-283)"
                 );
             }
+        }
+    }
+
+    /// 12-17 ruling: decide the pending commits again from the links known
+    /// now and write the marker for each one that extends C (lowest view
+    /// first). Runs before every committed-head verdict at a vote site, on
+    /// the re-check tick and after an import or check.
+    pub(super) fn retry_pending_committed_heads(&mut self) {
+        for commit_qc in self.committed_head.redecide_pending() {
+            self.record_committed_head_on_commit(&commit_qc);
         }
     }
 

@@ -144,6 +144,55 @@ pub struct MarkerResolver<L> {
     divergence_flag: Option<std::path::PathBuf>,
     /// Unix seconds of the last per-minute divergence ERROR.
     diverged_logged_at: std::sync::atomic::AtomicU64,
+    /// 12-17 ruling: verified commits whose relation to C is not decided
+    /// yet, by view. Only quorum-verified CommitQCs enter (the engine's
+    /// commits and the start's verified sources); at most
+    /// [`PENDING_COMMITS_MAX`].
+    pending: std::sync::Mutex<std::collections::BTreeMap<u64, PendingCommit>>,
+    /// Unix seconds of the last per-minute "pending too long" ERROR.
+    pending_logged_at: std::sync::atomic::AtomicU64,
+    /// Unix seconds of the last per-minute "pending map full" ERROR.
+    pending_full_logged_at: std::sync::atomic::AtomicU64,
+}
+
+/// A verified commit held until its relation to C is decided.
+#[derive(Debug, Clone)]
+struct PendingCommit {
+    qc: QuorumCertificate,
+    since: std::time::Instant,
+}
+
+/// The bound on pending commits (64 views: about 8.5 min at 8 s). At the
+/// bound a further undecided commit is not tracked: it is logged at ERROR
+/// once a minute and votes wait, as for every pending commit (never a
+/// silent drop; a later commit, or the next start's snapshot QC, is checked
+/// against C again).
+pub const PENDING_COMMITS_MAX: usize = 64;
+
+/// A pending commit older than this is reported at ERROR once a minute.
+pub const PENDING_ALERT_SECS: u64 = 60;
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// True at most once per minute per `slot` (a compare-and-swap on the last
+/// unix second it returned true).
+fn once_a_minute(slot: &std::sync::atomic::AtomicU64) -> bool {
+    let now = unix_secs();
+    let last = slot.load(std::sync::atomic::Ordering::Relaxed);
+    now >= last.saturating_add(60)
+        && slot
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
 }
 
 /// The execution store's head: `(height, hash)`, `None` when unreadable.
@@ -159,6 +208,9 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             store_head: None,
             divergence_flag: None,
             diverged_logged_at: std::sync::atomic::AtomicU64::new(0),
+            pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            pending_logged_at: std::sync::atomic::AtomicU64::new(0),
+            pending_full_logged_at: std::sync::atomic::AtomicU64::new(0),
         };
         // The gauges reflect the start marker (a start from the divergence
         // flag is Diverged from the first scrape).
@@ -201,6 +253,140 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
 
     pub fn marker(&self) -> Marker {
         **self.marker.load()
+    }
+
+    /// The pending commits as `(view, block)`, lowest view first.
+    pub fn pending(&self) -> Vec<(u64, B256)> {
+        self.pending_map()
+            .values()
+            .map(|p| (p.qc.view, p.qc.block_hash))
+            .collect()
+    }
+
+    fn pending_map(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, PendingCommit>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_pending_gauge(&self, len: usize) {
+        metrics::gauge!("n42_committed_head_pending_commits").set(len as f64);
+    }
+
+    /// Holds a verified commit until its relation to C is decided. At the
+    /// bound it is not tracked (ERROR once a minute); votes wait either way.
+    fn hold_pending(&self, qc: &QuorumCertificate, reason: &'static str) {
+        let mut pending = self.pending_map();
+        if pending.contains_key(&qc.view) {
+            return;
+        }
+        if pending.len() >= PENDING_COMMITS_MAX {
+            if once_a_minute(&self.pending_full_logged_at) {
+                tracing::error!(
+                    target: "n42::cl::committed_head",
+                    view = qc.view,
+                    block_hash = %qc.block_hash,
+                    max = PENDING_COMMITS_MAX,
+                    "pending commits at their bound: this verified commit is not tracked; votes \
+                     and proposals wait until the pending ones are decided (12-17 ruling)"
+                );
+            }
+            return;
+        }
+        pending.insert(
+            qc.view,
+            PendingCommit {
+                qc: qc.clone(),
+                since: std::time::Instant::now(),
+            },
+        );
+        self.set_pending_gauge(pending.len());
+        tracing::info!(
+            target: "n42::cl::committed_head",
+            view = qc.view,
+            block_hash = %qc.block_hash,
+            reason,
+            pending = pending.len(),
+            "verified commit held pending: its link to the committed head is not here yet; \
+             votes wait until it is decided (12-17 ruling)"
+        );
+    }
+
+    /// Records a divergence: writes the flag (both sides and the CommitQC),
+    /// turns [`Marker::Diverged`] and logs an ERROR. The marker file is not
+    /// touched (C stays).
+    fn record_divergence(&self, qc: &QuorumCertificate, reason: &'static str) {
+        let current = self.marker();
+        let (head, head_view) = match current {
+            Marker::Committed { hash, view } => (hash, view),
+            Marker::Diverged { .. } => return,
+            Marker::Genesis | Marker::Unavailable => return,
+        };
+        let height = |hash| self.links.link(hash).map(|link| link.height);
+        let flag = DivergenceFlag {
+            head,
+            head_height: height(head),
+            head_view,
+            commit: qc.block_hash,
+            commit_height: height(qc.block_hash),
+            commit_view: qc.view,
+            reason: reason.to_string(),
+            commit_qc_bincode_hex: bincode::serialize(qc).map(hex::encode).unwrap_or_default(),
+        };
+        let written = self
+            .divergence_flag
+            .as_deref()
+            .map(|path| write_divergence_flag(path, &flag));
+        self.set(Marker::Diverged {
+            head,
+            commit: qc.block_hash,
+        });
+        tracing::error!(
+            target: "n42::cl::committed_head",
+            %head,
+            head_height = ?flag.head_height,
+            head_view = flag.head_view,
+            commit = %qc.block_hash,
+            commit_height = ?flag.commit_height,
+            commit_view = qc.view,
+            reason = flag.reason,
+            flag = ?self.divergence_flag,
+            flag_written = ?written.as_ref().map(|r| r.as_ref().map_err(|e| e.to_string())),
+            "a verified commit does not extend the committed head: divergence \
+             evidence; the marker is kept and this node refuses every vote and \
+             proposal until an operator removes the divergence flag (devlog-283 \
+             point 3)"
+        );
+    }
+
+    /// ERROR once a minute while a pending commit is older than
+    /// [`PENDING_ALERT_SECS`], naming the oldest one.
+    fn log_long_pending_each_minute(&self) -> bool {
+        let oldest = {
+            let pending = self.pending_map();
+            pending
+                .values()
+                .min_by_key(|p| p.since)
+                .map(|p| (p.qc.view, p.qc.block_hash, p.since.elapsed(), pending.len()))
+        };
+        let Some((view, block, waited, len)) = oldest else {
+            return false;
+        };
+        if waited.as_secs() < PENDING_ALERT_SECS || !once_a_minute(&self.pending_logged_at) {
+            return false;
+        }
+        tracing::error!(
+            target: "n42::cl::committed_head",
+            view,
+            block_hash = %block,
+            waited_s = waited.as_secs(),
+            pending = len,
+            "a verified commit is pending for over a minute: its block's links have not \
+             reached this node; votes and proposals wait (12-17 ruling)"
+        );
+        true
     }
 }
 
@@ -315,28 +501,98 @@ impl<L> std::fmt::Debug for MarkerResolver<L> {
     }
 }
 
+impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
+    /// While a commit is pending, an Allow becomes a wait: C may be about
+    /// to move (or to turn Diverged). A refusal stays a refusal.
+    fn hold_while_pending(&self, verdict: Verdict) -> Verdict {
+        if verdict != Verdict::Allow || self.pending_map().is_empty() {
+            return verdict;
+        }
+        self.log_long_pending_each_minute();
+        Verdict::Wait(n42_consensus::committed_head::Wait::PendingCommit)
+    }
+
+    /// The relation of a verified commit to C now.
+    fn relation(&self, qc: &QuorumCertificate) -> Verdict {
+        n42_consensus::committed_head::verdict(
+            self.marker(),
+            &self.links,
+            qc.block_hash,
+            None,
+            self.max_walk,
+        )
+    }
+
+    /// 12-17 ruling, condition 1: the start's verified sources other than C.
+    /// Those above C's view (possible only when the marker was C) are held
+    /// pending and decided at once from this node's own store; those at or
+    /// below are checked against C, and a decidable conflict records the
+    /// divergence (an undecidable older source is only logged: it never
+    /// holds votes).
+    pub fn with_seed_sources(self, sources: Vec<(SeedSource, QuorumCertificate)>) -> Self {
+        let Marker::Committed { view: c_view, .. } = self.marker() else {
+            return self;
+        };
+        for (source, qc) in sources {
+            if qc.view > c_view {
+                self.hold_pending(&qc, source.label());
+                continue;
+            }
+            match self.relation(&qc) {
+                Verdict::Refuse(reason) => {
+                    self.record_divergence(&qc, Verdict::Refuse(reason).label());
+                }
+                Verdict::Allow => {}
+                Verdict::Wait(reason) => tracing::info!(
+                    target: "n42::cl::committed_head",
+                    source = source.label(),
+                    view = qc.view,
+                    block_hash = %qc.block_hash,
+                    reason = Verdict::Wait(reason).label(),
+                    "an older verified source could not be placed against the committed head \
+                     (not used)"
+                ),
+            }
+        }
+        // Decided from this node's own store before anything is asked of a
+        // peer; at start the marker file is not written (the next commit
+        // writes it), so a decided one moves C in memory only.
+        for qc in self.redecide_pending() {
+            self.advance(qc.block_hash, qc.view);
+            self.drop_pending_up_to(qc.view);
+        }
+        self
+    }
+
+    fn drop_pending_up_to(&self, view: u64) {
+        let mut pending = self.pending_map();
+        pending.retain(|at, _| *at > view);
+        self.set_pending_gauge(pending.len());
+    }
+}
+
 impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerResolver<L> {
     fn verdict(&self, block: B256, parent: Option<B256>) -> Verdict {
         self.close_genesis_if_store_has_blocks();
         self.log_divergence_each_minute();
-        n42_consensus::committed_head::verdict(
+        self.hold_while_pending(n42_consensus::committed_head::verdict(
             self.marker(),
             &self.links,
             block,
             parent,
             self.max_walk,
-        )
+        ))
     }
 
     fn child_verdict(&self, parent: B256) -> Verdict {
         self.close_genesis_if_store_has_blocks();
         self.log_divergence_each_minute();
-        n42_consensus::committed_head::child_verdict(
+        self.hold_while_pending(n42_consensus::committed_head::child_verdict(
             self.marker(),
             &self.links,
             parent,
             self.max_walk,
-        )
+        ))
     }
 
     /// Before the marker is written for a verified commit: does it extend C
@@ -349,85 +605,70 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
     ///   overwritten, so C stays; the resolver turns [`Marker::Diverged`].
     ///   A start that finds the flag comes up Diverged until an operator
     ///   removes it (delta review B).
-    /// - Undecidable (links missing): the quorum-verified commit is taken,
-    ///   logged at ERROR and counted; it is not routine.
+    /// - Pending (links missing; the normal case right after a restart): the
+    ///   commit is held; the marker is not written and C does not move until
+    ///   [`Self::redecide_pending`] decides it (12-17 ruling). Only a decided
+    ///   relation moves C; only a decided conflict writes the flag.
     fn admit_commit(&self, qc: &QuorumCertificate) -> CommitAdmission {
-        let current = self.marker();
-        let head = match current {
+        match self.marker() {
             Marker::Diverged { .. } => return CommitAdmission::Conflict,
             Marker::Committed { view: at, .. } if at >= qc.view => {
                 return CommitAdmission::Extends;
             }
-            Marker::Committed { hash, .. } => hash,
+            Marker::Committed { .. } => {}
             Marker::Genesis | Marker::Unavailable => return CommitAdmission::Extends,
-        };
-        let height = |hash| self.links.link(hash).map(|link| link.height);
-        match n42_consensus::committed_head::verdict(
-            current,
-            &self.links,
-            qc.block_hash,
-            None,
-            self.max_walk,
-        ) {
+        }
+        match self.relation(qc) {
             Verdict::Allow => CommitAdmission::Extends,
             Verdict::Refuse(reason) => {
-                let flag = DivergenceFlag {
-                    head,
-                    head_height: height(head),
-                    head_view: match current {
-                        Marker::Committed { view, .. } => view,
-                        _ => 0,
-                    },
-                    commit: qc.block_hash,
-                    commit_height: height(qc.block_hash),
-                    commit_view: qc.view,
-                    reason: Verdict::Refuse(reason).label().to_string(),
-                    commit_qc_bincode_hex: bincode::serialize(qc)
-                        .map(hex::encode)
-                        .unwrap_or_default(),
-                };
-                let written = self
-                    .divergence_flag
-                    .as_deref()
-                    .map(|path| write_divergence_flag(path, &flag));
-                self.set(Marker::Diverged {
-                    head,
-                    commit: qc.block_hash,
-                });
-                tracing::error!(
-                    target: "n42::cl::committed_head",
-                    %head,
-                    head_height = ?flag.head_height,
-                    head_view = flag.head_view,
-                    commit = %qc.block_hash,
-                    commit_height = ?flag.commit_height,
-                    commit_view = qc.view,
-                    reason = flag.reason,
-                    flag = ?self.divergence_flag,
-                    flag_written = ?written.as_ref().map(|r| r.as_ref().map_err(|e| e.to_string())),
-                    "a verified commit does not extend the committed head: divergence \
-                     evidence; the marker is kept and this node refuses every vote and \
-                     proposal until an operator removes the divergence flag (devlog-283 \
-                     point 3)"
-                );
+                self.record_divergence(qc, Verdict::Refuse(reason).label());
                 CommitAdmission::Conflict
             }
             Verdict::Wait(reason) => {
-                metrics::counter!("n42_committed_head_undecidable_commits_total").increment(1);
-                tracing::error!(
-                    target: "n42::cl::committed_head",
-                    %head,
-                    head_height = ?height(head),
-                    commit = %qc.block_hash,
-                    commit_height = ?height(qc.block_hash),
-                    commit_view = qc.view,
-                    reason = Verdict::Wait(reason).label(),
-                    "commit taken as the committed head without the links to check that it \
-                     extends the previous one (undecidable; not routine)"
-                );
-                CommitAdmission::Undecidable
+                self.hold_pending(qc, Verdict::Wait(reason).label());
+                CommitAdmission::Pending
             }
         }
+    }
+
+    /// Decides each pending commit, lowest view first, against C now: at or
+    /// below C's view it must be C's ancestor (decided: dropped; conflict:
+    /// divergence); above, it must extend C (decided: returned for the
+    /// marker write; conflict: divergence). Undecided ones stay.
+    fn redecide_pending(&self) -> Vec<QuorumCertificate> {
+        let entries: Vec<QuorumCertificate> =
+            self.pending_map().values().map(|p| p.qc.clone()).collect();
+        let mut ready = Vec::new();
+        for qc in entries {
+            let c_view = match self.marker() {
+                Marker::Committed { view, .. } => view,
+                Marker::Diverged { .. } => break,
+                // No decided head: nothing to decide against (votes wait on
+                // the marker itself).
+                Marker::Genesis | Marker::Unavailable => break,
+            };
+            match self.relation(&qc) {
+                Verdict::Allow if qc.view <= c_view => {
+                    let mut pending = self.pending_map();
+                    pending.remove(&qc.view);
+                    self.set_pending_gauge(pending.len());
+                }
+                Verdict::Allow => ready.push(qc),
+                Verdict::Refuse(reason) => {
+                    self.record_divergence(&qc, Verdict::Refuse(reason).label());
+                    let mut pending = self.pending_map();
+                    pending.remove(&qc.view);
+                    self.set_pending_gauge(pending.len());
+                    break;
+                }
+                Verdict::Wait(_) => {}
+            }
+        }
+        ready
+    }
+
+    fn pending_commits(&self) -> usize {
+        self.pending_map().len()
     }
 
     /// C advanced to a block this node committed: [`Self::admit_commit`]
@@ -438,6 +679,12 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
             Marker::Diverged { .. } => {}
             Marker::Committed { view: at, .. } if at >= view => {}
             _ => self.set(Marker::Committed { hash, view }),
+        }
+        // The commit written at `view` is decided; lower pending ones are
+        // decided against the new C by the next redecide (ancestors of C).
+        let mut pending = self.pending_map();
+        if pending.remove(&view).is_some() {
+            self.set_pending_gauge(pending.len());
         }
     }
 
@@ -622,6 +869,9 @@ pub struct Seed {
     pub marker: Marker,
     pub source: Option<SeedSource>,
     pub skipped: Vec<(SeedSource, String)>,
+    /// The verified CommitQC sources other than C, for
+    /// [`MarkerResolver::with_seed_sources`] (12-17 ruling, condition 1).
+    pub others: Vec<(SeedSource, QuorumCertificate)>,
 }
 
 /// The highest commit-domain-verified CommitQC embedded in a header on the
@@ -683,16 +933,11 @@ pub fn seed_marker<C: ChainView + EmbeddedQcs>(
     validator_set: &ValidatorSet,
 ) -> Seed {
     let profile = ConsensusSigningProfile::H2V4(identity);
-    let mut best: Option<(u64, B256, SeedSource)> = None;
     let mut skipped = Vec::new();
-    let mut offer = |source: SeedSource, view: u64, block: B256| {
-        if best.is_none_or(|(at, _, _)| view > at) {
-            best = Some((view, block, source));
-        }
-    };
+    let mut verified: Vec<(SeedSource, QuorumCertificate)> = Vec::new();
     let mut check = |source: SeedSource, qc: &QuorumCertificate, skipped: &mut Vec<_>| {
         match verify_commit_qc_with_profile(qc, validator_set, &B256::ZERO, profile) {
-            Ok(()) => offer(source, qc.view, qc.block_hash),
+            Ok(()) => verified.push((source, qc.clone())),
             Err(error) => skipped.push((source, error.to_string())),
         }
     };
@@ -710,27 +955,58 @@ pub fn seed_marker<C: ChainView + EmbeddedQcs>(
             check(source, qc, &mut skipped);
         }
     }
-    if let Some(head) = inputs.head
-        && let Some((view, block)) =
-            embedded_commit(chain, head, identity, validator_set, &mut skipped)
-    {
-        offer(SeedSource::EmbeddedHeaderQc, view, block);
+    // 12-17 ruling, condition 1: a verified marker is the decided head and
+    // stays C; every other verified source goes to the resolver (above C:
+    // pending; at or below: checked for a decidable conflict). With no
+    // marker (a member upgraded from the pin, a fresh CP1 start) the highest
+    // verified source seeds C as before.
+    let marker_qc = verified
+        .iter()
+        .position(|(source, _)| *source == SeedSource::Marker)
+        .map(|at| verified.remove(at).1);
+    let mut best: Option<(u64, B256, SeedSource)> = marker_qc
+        .as_ref()
+        .map(|qc| (qc.view, qc.block_hash, SeedSource::Marker));
+    if best.is_none() {
+        for (source, qc) in &verified {
+            if best.is_none_or(|(at, _, _)| qc.view > at) {
+                best = Some((qc.view, qc.block_hash, *source));
+            }
+        }
+        if let Some(head) = inputs.head
+            && let Some((view, block)) =
+                embedded_commit(chain, head, identity, validator_set, &mut skipped)
+            && best.is_none_or(|(at, _, _)| view > at)
+        {
+            best = Some((view, block, SeedSource::EmbeddedHeaderQc));
+        }
     }
+    let others: Vec<(SeedSource, QuorumCertificate)> = verified
+        .into_iter()
+        .filter(|(source, qc)| {
+            best.is_none_or(|(view, block, chosen)| {
+                !(*source == chosen && qc.view == view && qc.block_hash == block)
+            })
+        })
+        .collect();
     let seed = match best {
         Some((view, hash, source)) => Seed {
             marker: Marker::Committed { hash, view },
             source: Some(source),
             skipped,
+            others,
         },
         None if !inputs.chain_has_blocks => Seed {
             marker: Marker::Genesis,
             source: None,
             skipped,
+            others,
         },
         None => Seed {
             marker: Marker::Unavailable,
             source: None,
             skipped,
+            others,
         },
     };
     metrics::gauge!("n42_committed_head_seed_unavailable").set(
@@ -747,6 +1023,8 @@ pub fn seed_marker<C: ChainView + EmbeddedQcs>(
             view,
             source = source.label(),
             skipped = seed.skipped.len(),
+            skipped_sources = ?seed.skipped.iter().map(|(source, why)| format!("{}: {why}", source.label())).collect::<Vec<_>>(),
+            others = seed.others.len(),
             "committed head seeded at start (devlog-283)"
         ),
         (Marker::Unavailable, _) => tracing::error!(
@@ -877,22 +1155,99 @@ mod tests {
         assert_eq!(resolver.verdict(main[top], None), Verdict::Allow);
     }
 
-    /// Delta review (4a): a commit whose relation to C cannot be decided
-    /// (links missing) is taken, but as Undecidable (ERROR and counter).
+    /// 12-17 ruling: a commit whose relation to C cannot be decided yet
+    /// (its block's links missing) is held pending: C does not move, every
+    /// allow turns into a wait, and when the block's header arrives the
+    /// commit is decided and handed back for the marker write.
     #[test]
-    fn an_undecidable_commit_is_taken_and_reported() {
+    fn an_undecided_commit_is_held_until_its_block_arrives() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 20, 1);
+        let raw = store.remove(&main[18]).unwrap();
+        let resolver = resolver(store.clone(), at(&main, 10));
+        let commit = commit_qc(30, main[20]);
+        assert_eq!(resolver.admit_commit(&commit), CommitAdmission::Pending);
+        assert_eq!(resolver.marker(), at(&main, 10), "C does not move");
+        assert_eq!(resolver.pending(), vec![(30, main[20])]);
+        assert_eq!(
+            resolver.verdict(main[12], None),
+            Verdict::Wait(Wait::PendingCommit),
+            "an allow waits while a commit is pending"
+        );
+        assert!(resolver.redecide_pending().is_empty(), "still undecided");
+        store.put(main[18], raw.to_vec());
+        let ready = resolver.redecide_pending();
+        assert_eq!(ready, vec![commit.clone()], "decided: extends C");
+        // The engine writes the marker through admit_commit, then advance.
+        assert_eq!(resolver.admit_commit(&commit), CommitAdmission::Extends);
+        resolver.advance(main[20], 30);
+        assert!(resolver.pending().is_empty());
+        assert_eq!(resolver.verdict(main[20], None), Verdict::Allow);
+    }
+
+    /// 12-17 ruling: a pending commit whose block turns out to be on another
+    /// chain is a decided conflict: the divergence is recorded then.
+    #[test]
+    fn a_pending_commit_on_another_chain_turns_diverged_when_its_block_arrives() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 20, 1);
+        let fork = build(&store, 20, 2);
+        let raw = store.remove(&fork[15]).unwrap();
+        let resolver = resolver(store.clone(), at(&main, 10));
+        assert_eq!(
+            resolver.admit_commit(&commit_qc(30, fork[20])),
+            CommitAdmission::Pending
+        );
+        assert_eq!(resolver.marker(), at(&main, 10));
+        store.put(fork[15], raw.to_vec());
+        assert!(resolver.redecide_pending().is_empty());
+        assert!(matches!(resolver.marker(), Marker::Diverged { .. }));
+        assert!(resolver.pending().is_empty());
+        assert_eq!(resolver.verdict(main[12], None).label(), "diverged");
+    }
+
+    /// 12-17 ruling: a pending commit older than a minute is an ERROR, at
+    /// most once a minute; a younger one is not.
+    #[test]
+    fn a_long_pending_commit_is_reported_once_a_minute() {
         let store = Arc::new(Store::default());
         let main = build(&store, 20, 1);
         let resolver = resolver(store, at(&main, 10));
-        let unknown = B256::repeat_byte(0x77);
+        let never = B256::repeat_byte(0x71);
         assert_eq!(
-            resolver.admit_commit(&commit_qc(30, unknown)),
-            CommitAdmission::Undecidable
+            resolver.admit_commit(&commit_qc(30, never)),
+            CommitAdmission::Pending
         );
+        assert!(
+            !resolver.log_long_pending_each_minute(),
+            "not before the bound"
+        );
+        if let Some(entry) = resolver.pending_map().get_mut(&30) {
+            entry.since -= std::time::Duration::from_secs(PENDING_ALERT_SECS + 1);
+        }
+        assert!(resolver.log_long_pending_each_minute(), "past the bound");
+        assert!(!resolver.log_long_pending_each_minute(), "once a minute");
+    }
+
+    /// 12-17 ruling, the bound: at most [`PENDING_COMMITS_MAX`] commits are
+    /// held; a further one is not tracked (ERROR) and votes keep waiting.
+    #[test]
+    fn pending_commits_are_bounded_and_votes_wait_at_the_bound() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 20, 1);
+        let resolver = resolver(store, at(&main, 10));
+        for i in 0..(PENDING_COMMITS_MAX as u64 + 5) {
+            assert_eq!(
+                resolver.admit_commit(&commit_qc(100 + i, B256::repeat_byte(0x70))),
+                CommitAdmission::Pending
+            );
+        }
+        assert_eq!(resolver.pending_commits(), PENDING_COMMITS_MAX);
         assert_eq!(
-            resolver.admit_commit(&commit_qc(31, main[15])),
-            CommitAdmission::Extends
+            resolver.verdict(main[12], None),
+            Verdict::Wait(Wait::PendingCommit)
         );
+        assert_eq!(resolver.marker(), at(&main, 10), "never taken as C");
     }
 
     /// Follow-up to the approval of f6925084: under Genesis, an unreadable
@@ -1125,6 +1480,117 @@ mod tests {
             ..inputs
         };
         assert_eq!(seed(&unreadable, &chain).marker, at(&main, 24));
+    }
+
+    /// 12-17 ruling, condition 1, the rehearsal-B shape: a member upgraded
+    /// from the pin has no marker; its Round-1 lock is skipped and the
+    /// highest verified source (the snapshot's last CommitQC) seeds C. The
+    /// lower CP1 anchor, on C's chain, is checked and accepted; nothing is
+    /// pending and votes on C's chain are allowed.
+    #[test]
+    fn with_no_marker_the_highest_verified_source_seeds_c_and_votes_go() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 30, 1);
+        let mut round1_lock = commit_qc(28, main[28]);
+        round1_lock.block_hash = main[27];
+        let inputs = SeedInputs {
+            marker: None,
+            snapshot_commit: Some(commit_qc(28, main[28])),
+            lock: Some(round1_lock),
+            cp1_anchor: Some(commit_qc(12, main[12])),
+            head: Some(main[28]),
+            chain_has_blocks: true,
+        };
+        let got = seed(&inputs, &seed_chain(store.clone()));
+        assert_eq!(got.marker, at(&main, 28));
+        assert_eq!(got.source, Some(SeedSource::SnapshotCommit));
+        assert_eq!(got.skipped.len(), 1, "the Round-1 lock");
+        assert_eq!(got.skipped[0].0, SeedSource::CommitDomainLock);
+        let resolver =
+            MarkerResolver::new(got.marker, seed_chain(store)).with_seed_sources(got.others);
+        assert_eq!(resolver.pending_commits(), 0);
+        assert_eq!(resolver.verdict(main[29], None), Verdict::Allow);
+    }
+
+    /// 12-17 ruling, condition 1: with no marker, two verified sources with
+    /// a decidable conflict (the CP1 anchor on another chain than the
+    /// snapshot's commit) record the divergence at start.
+    #[test]
+    fn with_no_marker_two_verified_sources_in_conflict_record_the_divergence() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 30, 1);
+        let fork = build(&store, 30, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join(DIVERGENCE_FLAG_FILE);
+        let inputs = SeedInputs {
+            snapshot_commit: Some(commit_qc(28, main[28])),
+            cp1_anchor: Some(commit_qc(12, fork[12])),
+            head: Some(main[28]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let got = seed(&inputs, &seed_chain(store.clone()));
+        assert_eq!(got.marker, at(&main, 28));
+        let resolver = MarkerResolver::new(got.marker, seed_chain(store))
+            .with_divergence_flag(flag.clone())
+            .with_seed_sources(got.others);
+        assert!(matches!(resolver.marker(), Marker::Diverged { .. }));
+        assert!(flag.exists());
+    }
+
+    /// 12-17 ruling, conditions 1 and 2: with a marker, the marker is C; a
+    /// verified source above it (the snapshot's last CommitQC after a crash
+    /// between commit and marker write) is pending and decided at once from
+    /// the node's own store: its block is there, so C moves and nothing
+    /// waits. When the block is not there it stays pending, and a header
+    /// that shows another chain records the divergence.
+    #[test]
+    fn with_a_marker_a_higher_source_is_decided_from_the_own_store_at_start() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 30, 1);
+        let inputs = SeedInputs {
+            marker: Some(Ok(commit_qc(20, main[20]))),
+            snapshot_commit: Some(commit_qc(25, main[25])),
+            head: Some(main[25]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let got = seed(&inputs, &seed_chain(store.clone()));
+        assert_eq!(got.marker, at(&main, 20), "the marker is C");
+        assert_eq!(got.source, Some(SeedSource::Marker));
+        let resolver = MarkerResolver::new(got.marker, seed_chain(store.clone()))
+            .with_seed_sources(got.others);
+        assert_eq!(
+            resolver.marker(),
+            at(&main, 25),
+            "decided from the own store"
+        );
+        assert_eq!(resolver.pending_commits(), 0);
+        assert_eq!(resolver.verdict(main[26], None), Verdict::Allow);
+
+        // The same start whose snapshot commit certifies a block it does not
+        // hold yet: pending, votes wait; the block's header shows a fork.
+        let fork = build(&store, 30, 3);
+        let raw = store.remove(&fork[22]).unwrap();
+        let inputs = SeedInputs {
+            marker: Some(Ok(commit_qc(20, main[20]))),
+            snapshot_commit: Some(commit_qc(26, fork[26])),
+            head: Some(main[25]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let got = seed(&inputs, &seed_chain(store.clone()));
+        let resolver = MarkerResolver::new(got.marker, seed_chain(store.clone()))
+            .with_seed_sources(got.others);
+        assert_eq!(resolver.marker(), at(&main, 20));
+        assert_eq!(resolver.pending_commits(), 1);
+        assert_eq!(
+            resolver.verdict(main[21], None),
+            Verdict::Wait(Wait::PendingCommit)
+        );
+        store.put(fork[22], raw.to_vec());
+        assert!(resolver.redecide_pending().is_empty());
+        assert!(matches!(resolver.marker(), Marker::Diverged { .. }));
     }
 
     /// Coordinator condition (2): an embedded QC counts only when the block

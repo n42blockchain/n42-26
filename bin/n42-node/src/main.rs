@@ -5442,7 +5442,11 @@ fn main() {
                             MarkerResolver::new(start_marker, native_header_links())
                                 .with_reseed(identity, initial_validator_set.clone())
                                 .with_store_head(store_head)
-                                .with_divergence_flag(divergence_flag),
+                                .with_divergence_flag(divergence_flag)
+                                // 12-17 ruling: the other verified sources
+                                // (above C: pending, decided from the own
+                                // store at once; below: conflict check).
+                                .with_seed_sources(seed.others),
                         ));
                     }
                     if let Some(qc) = cp1_anchor_qc.clone() {

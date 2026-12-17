@@ -902,6 +902,7 @@ impl ConsensusEngine {
         // devlog-283: an import can resolve a held vote's ancestry, and a
         // resolver with no verified C may find one on the walk from it.
         self.committed_head.note_block(block_hash);
+        self.retry_pending_committed_heads();
         self.recheck_committed_head()
     }
 
@@ -980,6 +981,7 @@ impl ConsensusEngine {
         self.release_import_gated_vote(block_hash)?;
         // devlog-283: a checked parent can resolve a held vote's ancestry.
         self.committed_head.note_block(block_hash);
+        self.retry_pending_committed_heads();
         self.recheck_committed_head()
     }
 
