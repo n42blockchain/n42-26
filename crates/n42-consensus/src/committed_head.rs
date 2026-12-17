@@ -286,6 +286,11 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     fn pending_commits(&self) -> usize {
         0
     }
+    /// C's view, when C is a committed block (the engine never writes the
+    /// marker file at or below it: a start may place C above the file).
+    fn committed_view(&self) -> Option<u64> {
+        None
+    }
     /// A block became known (imported or checked): a [`Marker::Genesis`] or
     /// [`Marker::Unavailable`] resolver may find a verified C on the walk
     /// down from it.

@@ -11,7 +11,9 @@
 //!   and never a refuse. A wait resolves later when:
 //!   - the missing header arrives (proposal flow, import, or a range pull,
 //!     which lands headers in the same registry/store);
-//!   - or C advances, which shortens the walk.
+//!   - or C advances, which shortens the walk (votes; a pending commit is
+//!     decided by a walk bounded by [`COMMIT_WALK_MAX`] instead, since C
+//!     does not move while it waits).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -28,6 +30,22 @@ use n42_primitives::consensus::QuorumCertificate;
 /// The longest walk a verdict takes. It covers 64 imported blocks above C
 /// and a lagging member's ancestry well beyond that; past it, wait.
 pub const MAX_WALK: u64 = 1024;
+
+/// The walk bound for deciding a pending or start-source commit against C
+/// (second review 12-17, finding 1). C does not move while a commit is
+/// pending, so the vote bound [`MAX_WALK`] would leave a commit more than
+/// 1024 heights above C undecidable for good (a member back from a long
+/// outage; ~6 min of blocks at the native-port cycle). Runs only while a
+/// commit is pending, at most once per [`REDECIDE_EVERY`].
+pub const COMMIT_WALK_MAX: u64 = 1 << 20;
+
+/// The least interval between two re-decides (each may walk up to
+/// [`COMMIT_WALK_MAX`] headers); a newly held commit is decided at once.
+const REDECIDE_EVERY: std::time::Duration = if cfg!(test) {
+    std::time::Duration::ZERO
+} else {
+    std::time::Duration::from_millis(100)
+};
 
 /// Header links from raw header encodings looked up by hash; a header is a
 /// link only when its encoding hashes to the hash asked for and decodes as a
@@ -153,6 +171,8 @@ pub struct MarkerResolver<L> {
     pending_logged_at: std::sync::atomic::AtomicU64,
     /// Unix seconds of the last per-minute "pending map full" ERROR.
     pending_full_logged_at: std::sync::atomic::AtomicU64,
+    /// When the last re-decide ran (see [`REDECIDE_EVERY`]).
+    redecided_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// A verified commit held until its relation to C is decided.
@@ -211,6 +231,7 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             pending_logged_at: std::sync::atomic::AtomicU64::new(0),
             pending_full_logged_at: std::sync::atomic::AtomicU64::new(0),
+            redecided_at: std::sync::Mutex::new(None),
         };
         // The gauges reflect the start marker (a start from the divergence
         // flag is Diverged from the first scrape).
@@ -512,14 +533,15 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
         Verdict::Wait(n42_consensus::committed_head::Wait::PendingCommit)
     }
 
-    /// The relation of a verified commit to C now.
+    /// The relation of a verified commit to C now (walk bound
+    /// [`COMMIT_WALK_MAX`]).
     fn relation(&self, qc: &QuorumCertificate) -> Verdict {
         n42_consensus::committed_head::verdict(
             self.marker(),
             &self.links,
             qc.block_hash,
             None,
-            self.max_walk,
+            COMMIT_WALK_MAX.max(self.max_walk),
         )
     }
 
@@ -636,6 +658,19 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
     /// divergence); above, it must extend C (decided: returned for the
     /// marker write; conflict: divergence). Undecided ones stay.
     fn redecide_pending(&self) -> Vec<QuorumCertificate> {
+        if self.pending_map().is_empty() {
+            return Vec::new();
+        }
+        {
+            let mut at = self
+                .redecided_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if at.is_some_and(|at| at.elapsed() < REDECIDE_EVERY) {
+                return Vec::new();
+            }
+            *at = Some(std::time::Instant::now());
+        }
         let entries: Vec<QuorumCertificate> =
             self.pending_map().values().map(|p| p.qc.clone()).collect();
         let mut ready = Vec::new();
@@ -669,6 +704,13 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
 
     fn pending_commits(&self) -> usize {
         self.pending_map().len()
+    }
+
+    fn committed_view(&self) -> Option<u64> {
+        match self.marker() {
+            Marker::Committed { view, .. } => Some(view),
+            _ => None,
+        }
     }
 
     /// C advanced to a block this node committed: [`Self::admit_commit`]
@@ -1183,6 +1225,27 @@ mod tests {
         resolver.advance(main[20], 30);
         assert!(resolver.pending().is_empty());
         assert_eq!(resolver.verdict(main[20], None), Verdict::Allow);
+    }
+
+    /// Second review 12-17, finding 1: C does not move while a commit is
+    /// pending, so a commit more than [`MAX_WALK`] heights above C (a member
+    /// back from a long outage) must still be decidable once its links are
+    /// here; votes on C's chain wait until then and go after.
+    #[test]
+    fn a_pending_commit_beyond_the_vote_walk_bound_is_decided() {
+        let store = Arc::new(Store::default());
+        let top = MAX_WALK as usize + 100;
+        let main = build(&store, top as u64, 1);
+        let raw = store.remove(&main[top - 5]).unwrap();
+        let resolver = resolver(store.clone(), at(&main, 10));
+        let commit = commit_qc(top as u64 + 50, main[top]);
+        assert_eq!(resolver.admit_commit(&commit), CommitAdmission::Pending);
+        assert!(resolver.redecide_pending().is_empty());
+        store.put(main[top - 5], raw.to_vec());
+        assert_eq!(resolver.redecide_pending(), vec![commit.clone()]);
+        assert_eq!(resolver.admit_commit(&commit), CommitAdmission::Extends);
+        resolver.advance(main[top], top as u64 + 50);
+        assert_eq!(resolver.verdict(main[top], None), Verdict::Allow);
     }
 
     /// 12-17 ruling: a pending commit whose block turns out to be on another

@@ -837,6 +837,12 @@ impl ConsensusEngine {
         &mut self,
         resolver: Arc<dyn crate::committed_head::CommittedHeadResolver>,
     ) {
+        // Second review 12-17, finding 3: a start may place C above the
+        // marker file (a higher source decided from the own store); the file
+        // is never written at or below it.
+        if let Some(view) = resolver.committed_view() {
+            self.committed_head_view = self.committed_head_view.max(view);
+        }
         self.committed_head = resolver;
     }
 

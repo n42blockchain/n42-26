@@ -34,7 +34,7 @@ The target behaviour is rs main bcb94e5e7, review items (a) and (c): tests `ch_a
    - A member without the block gets it by range sync or catch-up.
    - The resolver gates only votes and proposals. No sync, serving or fetching path consults it, so a pending entry never blocks serving or fetching blocks.
 3. **What goes on while C waits, and what is irreversible.** The engine's commit proceeds unchanged: execution of the committed block, the finalize FCU, the snapshot's `last_committed_qc` and the durable lock.
-   - The finalize FCU is not undone by the node itself. That is the one step a later conflict flag cannot reverse.
+   - The finalize FCU and the durable lock raised to the CommitQC (`advance_durable_lock_on_commit` writes `locked_qc.bin`) are not undone by the node itself. Those are the two steps a later conflict flag cannot reverse.
    - It is the same as before this change, where the undecidable commit was taken.
    - A later decided conflict writes the flag, which stops every vote and proposal (Refuse `diverged`). Recovery is the operator rebuild by sync (runbook R5).
    - The marker file never records an undecided commit.
@@ -55,6 +55,18 @@ Engine test:
 The old test `an_undecidable_commit_is_taken_and_reported` is removed, since that behaviour was ruled out.
 
 Results: n42-consensus-service lib 621 passed, 7 ignored; n42-consensus all pass; clippy `-D warnings` clean.
+
+## Second review (opus, 12-17) and fixes
+1. **HIGH: a pending episode longer than `MAX_WALK` never recovered.** C does not move while a commit is pending; the engine keeps committing, so the newest commit can end up more than 1024 heights above C and stay WalkTooLong for good.
+   - Fix: a pending or start-source commit is decided with a walk bounded by `COMMIT_WALK_MAX` (2^20) instead of the vote bound.
+   - Re-decide runs only while something is pending, at most once per 100 ms (`REDECIDE_EVERY`).
+   - Test: `a_pending_commit_beyond_the_vote_walk_bound_is_decided` (it fails with the vote bound).
+2. **MEDIUM: a lower pending entry whose block is on another fork and never reaches this node** stays pending: votes wait (fail-closed) and the 60 s ERROR names it, but no flag is written.
+   - Not changed. The flag needs a decided relation, and the block's header is the only evidence of where it sits. A missing header may also come from this node's own unsynced header store, since appends are not fsynced.
+   - Left to the coordinator: whether such an entry should become conflict evidence after a time, or trigger a header fetch by hash.
+3. **LOW: memory/file drift after a start.** `set_committed_head_resolver` now raises the engine's `committed_head_view` to the resolver's C (`committed_view()`), so the marker file is never written at or below an in-memory C.
+4. **LOW: a leader proposal can wait up to one 200 ms re-check tick** (`may_propose` is `&self`). Accepted.
+- The review also asked that the durable lock be named alongside the FCU under condition 3 (done above).
 
 ## Next
 - Second review (opus, commit/vote path) before merge.
