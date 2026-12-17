@@ -12,8 +12,8 @@
 //!   - the missing header arrives (proposal flow, import, or a range pull,
 //!     which lands headers in the same registry/store);
 //!   - or C advances, which shortens the walk (votes; a pending commit is
-//!     decided by a walk bounded by [`COMMIT_WALK_MAX`] instead, since C
-//!     does not move while it waits).
+//!     decided by an unbounded walk done [`WALK_BUDGET`] headers at a time,
+//!     resumed from where it stopped, since C does not move while it waits).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -31,16 +31,17 @@ use n42_primitives::consensus::QuorumCertificate;
 /// and a lagging member's ancestry well beyond that; past it, wait.
 pub const MAX_WALK: u64 = 1024;
 
-/// The walk bound for deciding a pending or start-source commit against C
-/// (second review 12-17, finding 1). C does not move while a commit is
-/// pending, so the vote bound [`MAX_WALK`] would leave a commit more than
-/// 1024 heights above C undecidable for good (a member back from a long
-/// outage; ~6 min of blocks at the native-port cycle). Runs only while a
-/// commit is pending, at most once per [`REDECIDE_EVERY`].
-pub const COMMIT_WALK_MAX: u64 = 1 << 20;
+/// Deciding a pending or start-source commit against C walks parent links
+/// with no total bound (second review 12-17, finding 1: C does not move
+/// while a commit is pending, so the vote bound [`MAX_WALK`] would leave a
+/// commit more than 1024 heights above C undecidable for good). Each call
+/// walks at most this many headers in total and keeps a cursor per pending
+/// commit, so a long gap is decided over several re-decides and the
+/// consensus loop is never held by a long walk.
+pub const WALK_BUDGET: u64 = 1024;
 
-/// The least interval between two re-decides (each may walk up to
-/// [`COMMIT_WALK_MAX`] headers); a newly held commit is decided at once.
+/// The least interval between two re-decides (each walks at most
+/// [`WALK_BUDGET`] headers); a newly held commit is decided at once.
 const REDECIDE_EVERY: std::time::Duration = if cfg!(test) {
     std::time::Duration::ZERO
 } else {
@@ -180,6 +181,19 @@ pub struct MarkerResolver<L> {
 struct PendingCommit {
     qc: QuorumCertificate,
     since: std::time::Instant,
+    /// Where the walk deciding it stopped (against C at the time).
+    cursor: Option<WalkCursor>,
+    /// Decided: it extends C (handed back for the marker write; admitted
+    /// without a new walk while C is still `extends`).
+    extends: Option<B256>,
+}
+
+/// A walk resumed from `block` at `height`, valid while C is `head`.
+#[derive(Debug, Clone, Copy)]
+struct WalkCursor {
+    head: B256,
+    block: B256,
+    height: u64,
 }
 
 /// The bound on pending commits (64 views: about 8.5 min at 8 s). At the
@@ -298,7 +312,12 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
 
     /// Holds a verified commit until its relation to C is decided. At the
     /// bound it is not tracked (ERROR once a minute); votes wait either way.
-    fn hold_pending(&self, qc: &QuorumCertificate, reason: &'static str) {
+    fn hold_pending(
+        &self,
+        qc: &QuorumCertificate,
+        reason: &'static str,
+        cursor: Option<WalkCursor>,
+    ) {
         let mut pending = self.pending_map();
         if pending.contains_key(&qc.view) {
             return;
@@ -321,6 +340,8 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             PendingCommit {
                 qc: qc.clone(),
                 since: std::time::Instant::now(),
+                cursor,
+                extends: None,
             },
         );
         self.set_pending_gauge(pending.len());
@@ -533,16 +554,96 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
         Verdict::Wait(n42_consensus::committed_head::Wait::PendingCommit)
     }
 
-    /// The relation of a verified commit to C now (walk bound
-    /// [`COMMIT_WALK_MAX`]).
-    fn relation(&self, qc: &QuorumCertificate) -> Verdict {
-        n42_consensus::committed_head::verdict(
-            self.marker(),
-            &self.links,
-            qc.block_hash,
-            None,
-            COMMIT_WALK_MAX.max(self.max_walk),
-        )
+    /// The relation of a verified commit to C now: at or below C's height
+    /// it must be C's ancestor, above it its ancestor at C's height must be
+    /// C. The walk has no total bound; it spends at most `budget` headers,
+    /// stops on a missing or inconsistent link, and leaves `cursor` where it
+    /// stopped (a wait), to be resumed while C is the same block.
+    fn relation(
+        &self,
+        qc: &QuorumCertificate,
+        cursor: &mut Option<WalkCursor>,
+        budget: &mut u64,
+    ) -> Verdict {
+        use n42_consensus::committed_head::{Refuse as R, Wait as W};
+        let marker = self.marker();
+        let Marker::Committed { hash: head, .. } = marker else {
+            return n42_consensus::committed_head::verdict(
+                marker,
+                &self.links,
+                qc.block_hash,
+                None,
+                self.max_walk,
+            );
+        };
+        if qc.block_hash == head {
+            *cursor = None;
+            return Verdict::Allow;
+        }
+        let Some(head_height) = self.links.link(head).map(|link| link.height) else {
+            return Verdict::Wait(W::HeadUnknown);
+        };
+        let Some(link) = self.links.link(qc.block_hash) else {
+            return Verdict::Wait(W::MissingLink);
+        };
+        // At or below C: walk down from C to the commit's height (it must be
+        // there). Above: walk down from the commit to C's height (C must be).
+        let (start, start_height, target, want, refuse) = if link.height <= head_height {
+            (
+                head,
+                head_height,
+                link.height,
+                qc.block_hash,
+                R::NotAncestorOfHead,
+            )
+        } else {
+            (
+                link.parent,
+                link.height - 1,
+                head_height,
+                head,
+                R::ConflictsWithHead,
+            )
+        };
+        let (mut block, mut height) = match *cursor {
+            Some(at) if at.head == head && at.height >= target && at.height <= start_height => {
+                (at.block, at.height)
+            }
+            _ => (start, start_height),
+        };
+        while height > target {
+            let next = if *budget == 0 {
+                Err(W::WalkTooLong)
+            } else {
+                match self.links.link(block) {
+                    Some(link) if link.height == height => Ok(link.parent),
+                    // A header whose height disagrees with its child's is
+                    // not a link the walk can trust.
+                    _ => Err(W::MissingLink),
+                }
+            };
+            match next {
+                Ok(parent) => {
+                    block = parent;
+                    height -= 1;
+                    *budget -= 1;
+                }
+                Err(wait) => {
+                    *cursor = Some(WalkCursor {
+                        head,
+                        block,
+                        height,
+                    });
+                    return Verdict::Wait(wait);
+                }
+            }
+        }
+        *cursor = None;
+        if block == want {
+            Verdict::Allow
+        } else {
+            Verdict::Refuse(refuse)
+        }
     }
 
     /// 12-17 ruling, condition 1: the start's verified sources other than C.
@@ -557,10 +658,10 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
         };
         for (source, qc) in sources {
             if qc.view > c_view {
-                self.hold_pending(&qc, source.label());
+                self.hold_pending(&qc, source.label(), None);
                 continue;
             }
-            match self.relation(&qc) {
+            match self.relation(&qc, &mut None, &mut { WALK_BUDGET }) {
                 Verdict::Refuse(reason) => {
                     self.record_divergence(&qc, Verdict::Refuse(reason).label());
                 }
@@ -640,14 +741,24 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
             Marker::Committed { .. } => {}
             Marker::Genesis | Marker::Unavailable => return CommitAdmission::Extends,
         }
-        match self.relation(qc) {
+        // A pending commit the last re-decide found to extend this C.
+        if let (Marker::Committed { hash, .. }, Some(entry)) =
+            (self.marker(), self.pending_map().get(&qc.view))
+            && entry.qc.block_hash == qc.block_hash
+            && entry.extends == Some(hash)
+        {
+            return CommitAdmission::Extends;
+        }
+        let mut cursor = None;
+        let mut budget = WALK_BUDGET;
+        match self.relation(qc, &mut cursor, &mut budget) {
             Verdict::Allow => CommitAdmission::Extends,
             Verdict::Refuse(reason) => {
                 self.record_divergence(qc, Verdict::Refuse(reason).label());
                 CommitAdmission::Conflict
             }
             Verdict::Wait(reason) => {
-                self.hold_pending(qc, Verdict::Wait(reason).label());
+                self.hold_pending(qc, Verdict::Wait(reason).label(), cursor);
                 CommitAdmission::Pending
             }
         }
@@ -671,10 +782,14 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
             }
             *at = Some(std::time::Instant::now());
         }
-        let entries: Vec<QuorumCertificate> =
-            self.pending_map().values().map(|p| p.qc.clone()).collect();
+        let entries: Vec<(QuorumCertificate, Option<WalkCursor>)> = self
+            .pending_map()
+            .values()
+            .map(|p| (p.qc.clone(), p.cursor))
+            .collect();
         let mut ready = Vec::new();
-        for qc in entries {
+        let mut budget = WALK_BUDGET;
+        for (qc, mut cursor) in entries {
             let c_view = match self.marker() {
                 Marker::Committed { view, .. } => view,
                 Marker::Diverged { .. } => break,
@@ -682,13 +797,24 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
                 // the marker itself).
                 Marker::Genesis | Marker::Unavailable => break,
             };
-            match self.relation(&qc) {
+            let verdict = self.relation(&qc, &mut cursor, &mut budget);
+            if let Some(entry) = self.pending_map().get_mut(&qc.view) {
+                entry.cursor = cursor;
+            }
+            match verdict {
                 Verdict::Allow if qc.view <= c_view => {
                     let mut pending = self.pending_map();
                     pending.remove(&qc.view);
                     self.set_pending_gauge(pending.len());
                 }
-                Verdict::Allow => ready.push(qc),
+                Verdict::Allow => {
+                    if let (Marker::Committed { hash, .. }, Some(entry)) =
+                        (self.marker(), self.pending_map().get_mut(&qc.view))
+                    {
+                        entry.extends = Some(hash);
+                    }
+                    ready.push(qc)
+                }
                 Verdict::Refuse(reason) => {
                     self.record_divergence(&qc, Verdict::Refuse(reason).label());
                     let mut pending = self.pending_map();
@@ -1242,6 +1368,9 @@ mod tests {
         assert_eq!(resolver.admit_commit(&commit), CommitAdmission::Pending);
         assert!(resolver.redecide_pending().is_empty());
         store.put(main[top - 5], raw.to_vec());
+        // The walk (1113 headers) spends at most WALK_BUDGET per re-decide
+        // and resumes from its cursor: two re-decides.
+        assert!(resolver.redecide_pending().is_empty(), "budget spent");
         assert_eq!(resolver.redecide_pending(), vec![commit.clone()]);
         assert_eq!(resolver.admit_commit(&commit), CommitAdmission::Extends);
         resolver.advance(main[top], top as u64 + 50);

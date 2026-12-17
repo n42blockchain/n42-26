@@ -58,12 +58,17 @@ Results: n42-consensus-service lib 621 passed, 7 ignored; n42-consensus all pass
 
 ## Second review (opus, 12-17) and fixes
 1. **HIGH: a pending episode longer than `MAX_WALK` never recovered.** C does not move while a commit is pending; the engine keeps committing, so the newest commit can end up more than 1024 heights above C and stay WalkTooLong for good.
-   - Fix: a pending or start-source commit is decided with a walk bounded by `COMMIT_WALK_MAX` (2^20) instead of the vote bound.
-   - Re-decide runs only while something is pending, at most once per 100 ms (`REDECIDE_EVERY`).
-   - Test: `a_pending_commit_beyond_the_vote_walk_bound_is_decided` (it fails with the vote bound).
+   - Fix: a pending or start-source commit is decided by a walk with no total bound, done incrementally.
+     - Each re-decide walks at most `WALK_BUDGET` = 1024 headers in total, across all pending entries, and keeps a cursor per entry (valid while C is the same block). A long gap is decided over several re-decides.
+     - A re-decide runs only while something is pending, at most once per 100 ms (`REDECIDE_EVERY`).
+     - An entry found to extend C is remembered, so the engine's marker write admits it without a new walk.
+   - Cost: at most 1024 hash-bound header reads per re-decide, about 1-5 ms by estimate (each read is an indexed native-store lookup plus one keccak of about 0.6 KiB); not measured. So the consensus loop spends at most about 1024 header reads per 100 ms on it and cannot be starved.
+     - The first draft (583e1ee8) used one walk of up to 2^20 headers and could hold the loop for seconds; it was replaced before merge.
+   - Test: `a_pending_commit_beyond_the_vote_walk_bound_is_decided`. A gap of 1113 headers is decided on the second re-decide, and the test fails with the vote bound.
 2. **MEDIUM: a lower pending entry whose block is on another fork and never reaches this node** stays pending: votes wait (fail-closed) and the 60 s ERROR names it, but no flag is written.
    - Not changed. The flag needs a decided relation, and the block's header is the only evidence of where it sits. A missing header may also come from this node's own unsynced header store, since appends are not fsynced.
-   - Left to the coordinator: whether such an entry should become conflict evidence after a time, or trigger a header fetch by hash.
+   - Coordinator ruling (12-17): absence is never conflict evidence. Today's behaviour (votes wait, an ERROR each minute naming the entry) stays.
+   - Follow-up (docs/01 open issue): fetch the header chain of a pending entry by hash from peers. It must be hash-checked, bounded and rate-limited, and never use an unlisted peer once the allowlist is on.
 3. **LOW: memory/file drift after a start.** `set_committed_head_resolver` now raises the engine's `committed_head_view` to the resolver's C (`committed_view()`), so the marker file is never written at or below an in-memory C.
 4. **LOW: a leader proposal can wait up to one 200 ms re-check tick** (`may_propose` is `&self`). Accepted.
 - The review also asked that the durable lock be named alongside the FCU under condition 3 (done above).
