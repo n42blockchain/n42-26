@@ -61,6 +61,41 @@ const MAX_DECOMPRESSED_BLOCK_COMPONENT_SIZE: usize = 512 * 1024 * 1024;
 const TX_FORWARD_BATCH_TARGET: usize = 512;
 /// AM35: how often a held R2 (commit) vote is retried while held.
 const HELD_COMMIT_VOTE_RETRY: Duration = Duration::from_millis(200);
+/// devlog-283: how often a vote held by the committed-head rule is
+/// re-checked (headers can land on paths that send the engine no event).
+/// A re-check only re-evaluates the verdict; time never releases a vote.
+const COMMITTED_HEAD_RECHECK: Duration = Duration::from_millis(200);
+
+/// Rejected participant messages are logged at most once per this interval
+/// per kind, with the count suppressed since (the flood sweep of 2026-12-16
+/// wrote one WARN per forged message: 363 MB on one validator).
+const REJECTED_MESSAGE_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether a WARN line for a rejected participant message of `kind` is due;
+/// returns the number of lines suppressed since the last one.
+fn rejected_message_log_due(kind: &'static str) -> Option<u64> {
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<HashMap<&'static str, (Instant, u64)>>> = OnceLock::new();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    match last.get_mut(kind) {
+        Some((at, suppressed)) if now.duration_since(*at) < REJECTED_MESSAGE_LOG_EVERY => {
+            *suppressed += 1;
+            None
+        }
+        Some((at, suppressed)) => {
+            *at = now;
+            Some(std::mem::take(suppressed))
+        }
+        None => {
+            last.insert(kind, (now, 0));
+            Some(0)
+        }
+    }
+}
 // Gov5 serves block-by-hash from its local database. A healthy local validator
 // responds well inside this deadline; waiting for the ten-second transport
 // timeout makes a long reverse ancestry effectively serial at one block per
@@ -2929,6 +2964,36 @@ impl ConsensusService {
             self.pending_vote_resend = None;
             return;
         }
+        // devlog-283: a re-send runs the committed-head verdict again. A
+        // refusal drops it; a wait keeps it queued and asks again at the
+        // next re-send time (second review, finding 5).
+        let voted_block = match &pending.message {
+            n42_primitives::ConsensusMessage::Vote(vote) => Some(vote.block_hash),
+            n42_primitives::ConsensusMessage::CommitVote(vote) => Some(vote.block_hash),
+            _ => None,
+        };
+        if let Some(block) = voted_block {
+            let verdict = self.engine.committed_head_verdict(block);
+            match verdict {
+                n42_consensus::committed_head::Verdict::Allow => {}
+                n42_consensus::committed_head::Verdict::Wait(_) => {
+                    counter!("n42_committed_head_resend_waiting_total", "reason" => verdict.label())
+                        .increment(1);
+                    if let Some(next) = self.pending_vote_resend.as_mut() {
+                        next.next_at = Instant::now() + Self::vote_resend_delay();
+                    }
+                    return;
+                }
+                n42_consensus::committed_head::Verdict::Refuse(_) => {
+                    counter!("n42_committed_head_resend_dropped_total", "reason" => verdict.label())
+                        .increment(1);
+                    warn!(target: "n42::cl::committed_head", view = pending.view, %block,
+                        reason = verdict.label(), "vote re-send dropped: the committed-head rule refuses it");
+                    self.pending_vote_resend = None;
+                    return;
+                }
+            }
+        }
 
         let mut delivered_directly = false;
         if self.h2_v4_identity.is_none()
@@ -4573,6 +4638,15 @@ impl ConsensusService {
         self.engine.restore_restart_view()
     }
 
+    /// §5.1(b): see [`ConsensusEngine::hold_votes_through`]; called after
+    /// [`Self::restore_restart_view`], before the orchestrator runs.
+    pub fn hold_votes_through(
+        &mut self,
+        restart_view: u64,
+    ) -> Result<u64, n42_consensus::N42ConsensusError> {
+        self.engine.hold_votes_through(restart_view)
+    }
+
     /// AM50 1b: whether the durable lock record read at start marks its
     /// lock unverified at restore (the Profile-1 start guard).
     pub fn restored_lock_record_marked(&self) -> bool {
@@ -4707,6 +4781,16 @@ impl ConsensusService {
 
     /// Enables the complete H2-v4 participant profile: chain-bound POP BLS
     /// signatures in the engine plus bidirectional network conversion.
+    /// devlog-283: installs the committed-head rule's resolver in the
+    /// engine (Profile 1: seeded at start from the highest verified source).
+    pub fn with_committed_head_resolver(
+        mut self,
+        resolver: Arc<dyn n42_consensus::committed_head::CommittedHeadResolver>,
+    ) -> Self {
+        self.engine.set_committed_head_resolver(resolver);
+        self
+    }
+
     pub fn with_h2_v4_participant(
         mut self,
         identity: n42_network::h2_v4::H2V4ChainIdentity,
@@ -5576,6 +5660,16 @@ impl ConsensusService {
             };
             tokio::pin!(held_commit_retry_timer);
 
+            let committed_head_holding = self.engine.committed_head_holding();
+            let committed_head_timer = async {
+                if committed_head_holding {
+                    tokio::time::sleep(COMMITTED_HEAD_RECHECK).await
+                } else {
+                    std::future::pending::<()>().await
+                }
+            };
+            tokio::pin!(committed_head_timer);
+
             let sync_request_deadline = self
                 .sync_started_at
                 .map(|started| started + state_mgmt::sync_request_timeout());
@@ -5698,6 +5792,13 @@ impl ConsensusService {
                 _ = &mut held_commit_retry_timer => {
                     let _arm = ArmTimer::start("arm@5639");
                     self.retry_held_commit_vote();
+                }
+
+                _ = &mut committed_head_timer => {
+                    if let Err(error) = self.engine.recheck_committed_head() {
+                        warn!(target: "n42::cl::committed_head", %error,
+                            "re-check of the vote held by the committed-head rule failed");
+                    }
                 }
 
                 // Recovery deadlines are independent of new consensus/network
@@ -6355,7 +6456,10 @@ impl ConsensusService {
                                 "reason" => "gov5_conversion"
                             )
                             .increment(1);
-                            warn!(target: "n42::interop::h2v4", %source, %error, "rejected canonical Gov5 participant message");
+                            if let Some(suppressed) = rejected_message_log_due("gov5_conversion") {
+                                warn!(target: "n42::interop::h2v4", %source, %error, suppressed,
+                                    "rejected canonical Gov5 participant message (at most one line per 10 s; suppressed = lines skipped since the last)");
+                            }
                             None
                         }
                     }
@@ -6380,7 +6484,10 @@ impl ConsensusService {
                         Err(error) => {
                             counter!("n42_h2_v4_participant_rejected_total", "reason" => "conversion")
                                 .increment(1);
-                            warn!(target: "n42::interop::h2v4", %source, %error, "rejected H2-v4 participant message");
+                            if let Some(suppressed) = rejected_message_log_due("conversion") {
+                                warn!(target: "n42::interop::h2v4", %source, %error, suppressed,
+                                    "rejected H2-v4 participant message (at most one line per 10 s; suppressed = lines skipped since the last)");
+                            }
                             None
                         }
                     }
@@ -14946,6 +15053,9 @@ mod tests {
     /// No CommitVote below the Round-1 watermark after a stale restart.
     mod r2_after_r1_restart;
 
+    /// devlog-283 second review: real engine + real resolver, rebuilt node.
+    mod committed_head_engine;
+
     /// Adopting a verified QC advances the view (CP1 anchor at start, a
     /// fetched commit QC); a peer's Status head starts range catch-up.
     mod qc_adopt;
@@ -14959,6 +15069,7 @@ mod tests {
     mod p1_no_seal_before_propose;
 
     /// A staged direct successor of the head does not bound range catch-up.
+    mod range_short_replies_live_commits;
     mod range_staged_head_successor;
 
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
@@ -15070,5 +15181,18 @@ mod tests {
             assert!(in_flight(&orch, hash), "the first holder keeps it");
             assert!(orch.eager_import_done_rx.try_recv().is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod rejected_message_log_tests {
+    use super::rejected_message_log_due;
+
+    #[test]
+    fn a_rejected_message_is_logged_once_per_interval() {
+        assert_eq!(rejected_message_log_due("test_kind"), Some(0));
+        assert_eq!(rejected_message_log_due("test_kind"), None);
+        assert_eq!(rejected_message_log_due("test_kind"), None);
+        assert_eq!(rejected_message_log_due("test_other_kind"), Some(0));
     }
 }

@@ -73,6 +73,12 @@ pub struct QuicUdpSocketBuffers {
 /// optional Kademlia (WAN discovery), and connection limits.
 #[derive(NetworkBehaviour)]
 pub struct N42Behaviour {
+    /// Flood ruling phase 1 (Profile-1 validators): connections only with
+    /// configured peer ids. Declared first so a refused connection is denied
+    /// before any other child, request-response included, records it; a
+    /// refused peer never gets a stream. Off (no list) elsewhere.
+    pub peer_allowlist:
+        Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
     /// Reject excess connections before any stateful child behaviour sees
     /// them. Request-response records a connection while constructing its
     /// handler; if a later child rejects that same connection, its cached
@@ -126,6 +132,9 @@ pub struct N42Behaviour {
 pub struct TransportConfig {
     /// GossipSub heartbeat interval (default: 1s).
     pub heartbeat_interval: Duration,
+    /// Flood ruling phase 1: the peer ids a Profile-1 validator accepts and
+    /// dials (see [`crate::peer_allowlist`]). `None`: no allowlist.
+    pub peer_allowlist: Option<std::collections::HashSet<PeerId>>,
     /// Idle connection timeout (default: 120s).
     pub idle_connection_timeout: Duration,
     /// GossipSub mesh target degree D (default: 8).
@@ -250,6 +259,7 @@ impl TransportConfig {
             quic_max_concurrent_streams,
             block_direct_request_timeout,
             profile1_max_block_bytes: None,
+            peer_allowlist: None,
             #[cfg(feature = "test-hooks")]
             test_gossip_max_transmit: None,
         }
@@ -394,6 +404,7 @@ impl Default for TransportConfig {
                 DEFAULT_BLOCK_DIRECT_REQUEST_TIMEOUT_MS,
             ),
             profile1_max_block_bytes: None,
+            peer_allowlist: None,
             #[cfg(feature = "test-hooks")]
             test_gossip_max_transmit: None,
         }
@@ -835,7 +846,25 @@ fn build_swarm_with_transports(
             .with_max_established(Some(config.max_established_total))
             .with_max_established_per_peer(Some(1));
 
+        let peer_allowlist = match &config.peer_allowlist {
+            Some(allowed) => {
+                let mut list = libp2p::allow_block_list::Behaviour::<
+                    libp2p::allow_block_list::AllowedPeers,
+                >::default();
+                for peer in allowed {
+                    list.allow_peer(*peer);
+                }
+                tracing::info!(
+                    peers = allowed.len(),
+                    "peer allowlist enforced at the connection"
+                );
+                Toggle::from(Some(list))
+            }
+            None => Toggle::from(None),
+        };
+
         Ok(N42Behaviour {
+            peer_allowlist,
             gossipsub,
             identify,
             state_sync,

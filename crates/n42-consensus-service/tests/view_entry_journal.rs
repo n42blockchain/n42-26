@@ -19,8 +19,8 @@ use n42_consensus::{
 };
 use n42_consensus_service::block_journal::{BLOCK_JOURNAL_FILE, BlockJournal, FnPersistedChain};
 use n42_consensus_service::persistence::{
-    ConsensusSnapshot, FileVoteLog, JournalState, classify_journal, load_consensus_state,
-    load_durable_lock, load_vote_log, save_consensus_state,
+    ConsensusSnapshot, FileVoteLog, JournalState, load_consensus_state, load_durable_lock,
+    save_consensus_state,
 };
 use n42_consensus_service::view_entry::{
     JournalFile, JournalIo, JournalOp, RecordingIo, load_view_entry, restore_view_entry,
@@ -37,6 +37,10 @@ use tokio::sync::mpsc;
 
 #[path = "support/pin_675a9448_durable_lock.rs"]
 mod pin_durable_lock;
+#[path = "support/pin_675a9448_vote_log.rs"]
+mod pin_vote_log;
+
+use pin_vote_log::{classify_journal, load_vote_log};
 
 const N: usize = 4;
 
@@ -717,9 +721,12 @@ fn the_load_paths_under_test_are_the_pins_code() {
     // rollback test runs the frozen pin copy, whose text must stay the pin's.
     let pin_durable_lock = include_str!("support/pin_675a9448_durable_lock.rs");
     let block_journal = include_str!("../src/block_journal.rs");
+    // §5.1(b): the tree's vote-log readers take the 40-byte marker; the
+    // rollback test runs the frozen pin copies.
+    let pin_vote_log = include_str!("support/pin_675a9448_vote_log.rs");
     for (source, signature, pin) in [
         (
-            persistence,
+            pin_vote_log,
             "pub fn load_vote_log(",
             "1aab70985b381eae5e4fc27deccdfde7b4e52a50758c16e760c36232369faa54",
         ),
@@ -734,7 +741,7 @@ fn the_load_paths_under_test_are_the_pins_code() {
             "c8dcac36aeb271650caaa6f23e7ec75f1bee76f162659bcc0233d3b797713e4d",
         ),
         (
-            persistence,
+            pin_vote_log,
             "pub fn classify_journal(",
             "1d0c89c2cc6556e2dd8ba267157d035967fd2a37c763be0cecdbe51cfa1c27b3",
         ),

@@ -49,6 +49,7 @@ fn a_valid_bundle_is_accepted_and_q_is_the_highest_verified_view() {
     assert_eq!(verified.slots, slots as u64);
     assert!(verified.slots >= 2);
     assert_eq!(verified.manifest.pivot_number, 3);
+    assert_eq!(verified.dump.retained_empty, 0);
 }
 
 #[test]
@@ -58,6 +59,18 @@ fn a_qc_on_a_later_block_with_the_chain_down_to_p_plus_1_is_accepted() {
     assert_eq!(verified.anchor.qc_block.0, 6);
     assert_eq!(verified.anchor.next.number(), 4);
     assert_eq!(verified.anchor.q, 6);
+    // devlog-283: the init stores P+2..=Q, so Q is known at start.
+    let above: Vec<u64> = verified
+        .anchor
+        .above_next
+        .iter()
+        .map(|h| h.number())
+        .collect();
+    assert_eq!(above, vec![5, 6]);
+    assert_eq!(
+        verified.anchor.above_next.last().unwrap().hash,
+        verified.anchor.qc_block.1
+    );
 }
 
 #[test]
@@ -66,6 +79,10 @@ fn a_pivot_above_255_carries_exactly_255_ancestors() {
     let verified = fixture.verify().unwrap();
     assert_eq!(verified.anchor.lowest, 5);
     assert_eq!(verified.anchor.ancestors.len(), 255);
+    assert!(
+        verified.anchor.above_next.is_empty(),
+        "Q = P+1: nothing above P+1"
+    );
     // 257 headers: more than the network's 256, within the CP1 bound.
     let payload = CommitQcPayload::decode_bounded(
         &std::fs::read(fixture.path(COMMIT_QC)).unwrap(),
@@ -376,17 +393,6 @@ fn the_dump_must_be_exactly_the_tree() {
     fixture.write_manifest(|_| {});
     assert_refused(&fixture, "is not authenticated by the QMDB root");
 
-    // The retained empty account may be written as a row.
-    let mut with_empty = fixture.state.clone();
-    for address in &fixture.state.retained_empty {
-        with_empty
-            .accounts
-            .insert(*address, GenesisAccount::default());
-    }
-    fixture.write_dump(&with_empty);
-    fixture.write_manifest(|_| {});
-    fixture.verify().unwrap();
-
     // Rows out of order (a row repeated).
     fixture.write_dump(&fixture.state);
     let text = std::fs::read_to_string(fixture.path(STATE)).unwrap();
@@ -410,6 +416,36 @@ fn the_dump_must_be_exactly_the_tree() {
     assert_refused(&fixture, "state.jsonl's root");
 
     let _: State = fixture.state.clone();
+}
+
+/// A retained empty-account leaf (`[0]`) without a dump row is not carried
+/// by the plain state: clients may compute different roots when one is
+/// touched, so the bundle is refused. With a row it is carried (accepted).
+#[test]
+fn a_retained_empty_account_without_a_dump_row_is_refused() {
+    let fixture = Fixture::with_retained_empty(3, 1);
+    assert_eq!(fixture.state.retained_empty.len(), 1);
+    assert_refused(
+        &fixture,
+        "the snapshot holds 1 empty-account leaves that the plain state does not carry; clients may compute different roots when one is touched — do not start; call the coordinator",
+    );
+    let mut with_row = fixture.state.clone();
+    for address in &fixture.state.retained_empty {
+        with_row
+            .accounts
+            .insert(*address, GenesisAccount::default());
+    }
+    fixture.write_dump(&with_row);
+    fixture.write_manifest(|_| {});
+    let counts = fixture.verify().unwrap().dump;
+    assert_eq!(
+        (
+            counts.retained_empty,
+            counts.empty_rows,
+            counts.empty_without_row()
+        ),
+        (1, 1, 0)
+    );
 }
 
 #[test]
@@ -603,14 +639,27 @@ impl Gov5Vector {
     pub(crate) const SHA256: &'static str =
         "86692c45ef570fc781303d2f0063f2f7f2a8eb91f88deae96864ff28a61d33df";
 
+    /// gov5 a3f845273's v3: v2's chain, its `bundle.json` with
+    /// `empty_counts_complete` and the three empty-account counters.
+    pub(crate) const V3_SHA256: &'static str =
+        "d39d234f468d3dabba6ae52012940079c702b8bf1650195f8d45917eae0c5015";
+
     /// The vector's bundle files and `genesis.json` in a fresh directory
     /// (bundle under `bundle/`).
     pub(crate) fn load() -> Self {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cp1_next_block_vector_v2.json");
+        Self::load_file("testdata/cp1_next_block_vector_v2.json", Self::SHA256)
+    }
+
+    /// v3 (see [`Self::V3_SHA256`]).
+    pub(crate) fn load_v3() -> Self {
+        Self::load_file("testdata/cp1_next_block_vector_v3.json", Self::V3_SHA256)
+    }
+
+    fn load_file(name: &str, sha256: &str) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
         assert_eq!(
             sha256_file(&path).unwrap(),
-            Self::SHA256,
+            sha256,
             "the vector as gov5 shipped it"
         );
         let json: serde_json::Value =
@@ -703,4 +752,232 @@ fn gov5_vector_v2_with_an_altered_transaction_is_refused() {
     std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let message = format!("{:#}", verify_bundle(&vector.bundle(), &chain).unwrap_err());
     assert!(message.contains(NEXT_BLOCK), "{message}");
+}
+
+// ── Review (task 14): empty-account leaves with and without storage ──────────
+
+fn empty_row(storage: &[(u8, u8)]) -> GenesisAccount {
+    fixture::account(0, 0, None, storage)
+}
+
+fn rewrite_dump(fixture: &Fixture, rows: &[(Address, GenesisAccount)]) {
+    let mut state = fixture.state.clone();
+    for (address, row) in rows {
+        state.accounts.insert(*address, row.clone());
+    }
+    fixture.write_dump(&state);
+    fixture.write_manifest(|_| {});
+}
+
+/// An empty account with storage and no dump row: its slot leaves are not
+/// covered either, so the coverage check refuses it (before the new count
+/// refusal, with the coverage message).
+#[test]
+fn review_retained_empty_with_storage_and_no_row_is_refused() {
+    let with_storage = Address::repeat_byte(0xe1);
+    let fixture = Fixture::with_extra_empties(3, 1, &[(with_storage, vec![(5, 6)])]);
+    // Neither empty account has a row.
+    assert_refused(&fixture, "does not cover the QMDB state");
+    // Only the storage-less one (0xe0) has a row.
+    rewrite_dump(&fixture, &[(Address::repeat_byte(0xe0), empty_row(&[]))]);
+    assert_refused(&fixture, "does not cover the QMDB state");
+}
+
+/// An empty account with storage and a row carrying that storage is
+/// accepted and counted once as an empty leaf; its slot is counted.
+#[test]
+fn review_retained_empty_with_storage_and_its_row_is_accepted() {
+    let with_storage = Address::repeat_byte(0xe1);
+    let fixture = Fixture::with_extra_empties(3, 1, &[(with_storage, vec![(5, 6)])]);
+    let base_slots = Fixture::new(3, 1).verify().unwrap().slots;
+    rewrite_dump(
+        &fixture,
+        &[
+            (Address::repeat_byte(0xe0), empty_row(&[])),
+            (with_storage, empty_row(&[(5, 6)])),
+        ],
+    );
+    let verified = fixture.verify().unwrap();
+    assert_eq!(
+        (
+            verified.dump.retained_empty,
+            verified.dump.empty_rows,
+            verified.dump.empty_without_row()
+        ),
+        (2, 2, 0)
+    );
+    assert_eq!(verified.slots, base_slots + 1);
+    // The same row without its storage leaves the slot uncovered.
+    rewrite_dump(
+        &fixture,
+        &[
+            (Address::repeat_byte(0xe0), empty_row(&[])),
+            (with_storage, empty_row(&[])),
+        ],
+    );
+    assert_refused(&fixture, "does not cover the QMDB state");
+    // A row whose storage value differs from the leaf.
+    rewrite_dump(
+        &fixture,
+        &[
+            (Address::repeat_byte(0xe0), empty_row(&[])),
+            (with_storage, empty_row(&[(5, 7)])),
+        ],
+    );
+    assert_refused(&fixture, "is not authenticated by the QMDB root");
+}
+
+/// Two storage-less empty leaves, one with a row: refused, counting one.
+#[test]
+fn review_two_retained_empties_one_row_counts_one() {
+    let second = Address::repeat_byte(0xe1);
+    let fixture = Fixture::with_extra_empties(3, 1, &[(second, vec![])]);
+    assert_refused(&fixture, "the snapshot holds 2 empty-account leaves");
+    rewrite_dump(&fixture, &[(second, empty_row(&[]))]);
+    assert_refused(&fixture, "the snapshot holds 1 empty-account leaves");
+    rewrite_dump(
+        &fixture,
+        &[
+            (Address::repeat_byte(0xe0), empty_row(&[])),
+            (second, empty_row(&[])),
+        ],
+    );
+    let counts = fixture.verify().unwrap().dump;
+    assert_eq!((counts.retained_empty, counts.empty_rows), (2, 2));
+}
+
+/// A row for an empty account the tree does not hold (deleted) is refused.
+#[test]
+fn review_an_empty_row_without_a_leaf_is_refused() {
+    let fixture = Fixture::new(3, 1);
+    rewrite_dump(&fixture, &[(Address::repeat_byte(0xe0), empty_row(&[]))]);
+    assert_refused(&fixture, "is not authenticated by the QMDB root");
+}
+
+/// The streaming path `n42-init-snapshot` uses ([`DumpCheck`] row by row,
+/// then `finish`) refuses the same bundle as [`verify_bundle`].
+#[test]
+fn review_the_streaming_check_refuses_the_same_way() {
+    let fixture = Fixture::with_retained_empty(3, 1);
+    let (tree, _, _) = QmdbLeafTree::read_fmt03(std::io::Cursor::new(&fixture.qmdb)).unwrap();
+    let mut check = DumpCheck::new(&tree);
+    for (address, account) in &fixture.state.accounts {
+        check.row(address, account).unwrap();
+    }
+    let error = format!("{:#}", check.finish().unwrap_err());
+    assert!(
+        error.contains("the snapshot holds 1 empty-account leaves"),
+        "{error}"
+    );
+}
+
+/// Cutover gate: the export's counters in `bundle.json` must equal this
+/// init's accounts, slots and live keys; `retained_empty` counts only with
+/// `empty_counts_complete: true`. A counter the manifest lacks is reported,
+/// not read as 0.
+#[test]
+fn the_manifest_counters_must_equal_the_bundle() {
+    let fixture = Fixture::new(3, 1);
+    let verified = fixture.verify().unwrap();
+    let (accounts, slots, live) = (
+        verified.accounts,
+        verified.slots,
+        verified.tree.len() as u64,
+    );
+    // A manifest without counters: accepted, each reported.
+    let lines = check_manifest_counts(&verified.manifest, accounts, slots, live, 0).unwrap();
+    assert!(
+        lines[..3]
+            .iter()
+            .all(|line| line.contains("not in the manifest")),
+        "{lines:?}"
+    );
+    assert!(
+        lines[3].contains("not counted by the exporter"),
+        "{lines:?}"
+    );
+
+    let counters = |m: &mut Manifest, a: u64, s: u64, l: u64, r: u64, complete: Option<bool>| {
+        for (name, value) in MANIFEST_COUNTERS.into_iter().zip([a, s, l, r]) {
+            m.extra.insert(name.to_owned(), serde_json::json!(value));
+        }
+        if let Some(complete) = complete {
+            m.extra.insert(
+                EMPTY_COUNTS_COMPLETE.to_owned(),
+                serde_json::json!(complete),
+            );
+        }
+    };
+    fixture.write_manifest(|m| counters(m, accounts, slots, live, 0, Some(true)));
+    fixture.verify().unwrap();
+    for (a, s, l, r) in [
+        (accounts + 1, slots, live, 0),
+        (accounts, slots + 1, live, 0),
+        (accounts, slots, live - 1, 0),
+        (accounts, slots, live, 1),
+        // Swapped accounts and slots.
+        (slots, accounts, live, 0),
+    ] {
+        for complete in [Some(true), Some(false), None] {
+            fixture.write_manifest(|m| counters(m, a, s, l, r, complete));
+            let outcome = fixture.verify();
+            // retained_empty differs only: refused only when it is counted.
+            if (a, s, l) == (accounts, slots, live) && complete != Some(true) {
+                outcome.unwrap();
+            } else {
+                let error = outcome.unwrap_err().to_string();
+                assert!(error.contains("differ from its manifest"), "{error}");
+            }
+        }
+    }
+    fixture.write_manifest(|m| {
+        m.extra
+            .insert("accounts".to_owned(), serde_json::json!("many"));
+    });
+    assert!(fixture.verify().is_err());
+    fixture.write_manifest(|m| {
+        m.extra
+            .insert(EMPTY_COUNTS_COMPLETE.to_owned(), serde_json::json!("yes"));
+    });
+    assert!(fixture.verify().is_err());
+    // The flag true with retained_empty missing: refused.
+    fixture.write_manifest(|m| {
+        counters(m, accounts, slots, live, 0, Some(true));
+        m.extra.remove("retained_empty");
+    });
+    let error = fixture.verify().unwrap_err().to_string();
+    assert!(error.contains("but no retained_empty"), "{error}");
+}
+
+/// v2 (the pin exporter's shape: counters without `empty_counts_complete`)
+/// and v3 (gov5 a3f845273: the flag and the three empty-account counters,
+/// all 0) are both accepted; v2's retained_empty is "not counted by the
+/// exporter", v3's is compared.
+#[test]
+fn gov5_vectors_v2_and_v3_manifest_counters() {
+    for (vector, counted) in [(Gov5Vector::load(), false), (Gov5Vector::load_v3(), true)] {
+        let chain = vector.chain();
+        let verified = verify_bundle(&vector.bundle(), &chain).unwrap();
+        assert_eq!(
+            verified.manifest.extra.contains_key(EMPTY_COUNTS_COMPLETE),
+            counted
+        );
+        let lines = check_manifest_counts(
+            &verified.manifest,
+            verified.accounts,
+            verified.slots,
+            verified.tree.len() as u64,
+            verified.dump.retained_empty,
+        )
+        .unwrap();
+        println!("v3={counted}: {lines:?}");
+        assert_eq!(lines[0], "accounts: 13, manifest 13");
+        assert_eq!(lines[1], "storage_slots: 13, manifest 13");
+        assert_eq!(lines[2], "qmdb_live_leaves: 26, manifest 26");
+        if counted {
+            assert_eq!(lines[3], "retained_empty: 0, manifest 0");
+        } else {
+            assert_eq!(lines[3], "retained_empty: 0 (not counted by the exporter)");
+        }
+    }
 }

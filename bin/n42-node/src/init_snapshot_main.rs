@@ -234,14 +234,17 @@ fn cp1_init(
         pivot.0, pivot.1, anchor.qc_view, anchor.qc_block.0, anchor.qc_block.1
     );
     println!(
-        "bundle: headers {}..={} linked, {} live QMDB keys ({} tombstones, {} dead twigs), {} accounts and {} slots each a leaf",
+        "bundle: headers {}..={} linked, {} live QMDB keys ({} tombstones, {} dead twigs), {} accounts and {} slots each a leaf; empty-account leaves: {} retained, {} with a dump row, {} without",
         anchor.lowest,
         anchor.qc_block.0,
         verified.tree.len(),
         verified.counts.tombstones,
         verified.counts.dead_twigs,
         verified.accounts,
-        verified.slots
+        verified.slots,
+        verified.dump.retained_empty,
+        verified.dump.empty_rows,
+        verified.dump.empty_without_row()
     );
     println!(
         "q = {} (highest verified certificate view in the bundle; a vote floor must be >= {})",
@@ -394,10 +397,26 @@ fn cp1_init(
             args.chunk,
             |line| check.row(&line.address, &line.account),
         )?;
-        check.finish()?;
+        let counts = check.finish()?;
+        println!(
+            "state: empty-account leaves {} retained, {} with a dump row (written as empty accounts), {} without",
+            counts.retained_empty,
+            counts.empty_rows,
+            counts.empty_without_row()
+        );
         (accounts, slots)
     };
     println!("state: {accounts} accounts, {slots} slots written");
+    // Cutover gate: what was written equals the export's counters.
+    for line in cp1::check_manifest_counts(
+        &verified.manifest,
+        accounts,
+        slots,
+        verified.tree.len() as u64,
+        verified.dump.retained_empty,
+    )? {
+        println!("state: manifest {line}");
+    }
 
     // Beside the execution layer, in the node's data directory.
     let base = n42_node::qmdb_state_root::base_file_path(&node_dir.join(QMDB_CHECKPOINT));
@@ -414,11 +433,15 @@ fn cp1_init(
     let (store, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(
         node_dir.join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
     )?;
+    // devlog-283: the certified headers P+2..=Q too, so a node seeding its
+    // committed head from an anchor QC above P+1 knows Q at start (P+1 is
+    // stored by its import at start, as before).
     store.append_batch(
         anchor
             .ancestors
             .iter()
             .chain(std::iter::once(&anchor.pivot))
+            .chain(anchor.above_next.iter())
             .map(|header| (header.number(), header.raw.as_slice())),
     )?;
 

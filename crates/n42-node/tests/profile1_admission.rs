@@ -24,7 +24,7 @@ use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use n42_chainspec::profile1::profile1_chain_spec;
 use n42_execution::{N42EvmConfig, N42EvmFactory};
-use n42_node::ingest::DirectPoolIngest;
+use n42_node::ingest::PrevalidatedPool;
 use n42_node::native_pool::N42PooledTransaction;
 use n42_node::p1_admission::{
     LEGACY_WITHOUT_CHAIN_ID, Profile1Refusal, Rules, SELF_SPONSORED_AUTHORIZATION,
@@ -469,7 +469,13 @@ async fn trusted_ingest_refuses_when_enforced() {
         profile1: true,
         sender_code: None,
     });
-    let results = pool.add_prevalidated(vec![pooled(&own), pooled(&sponsored)]);
+    let txs = vec![pooled(&own), pooled(&sponsored)];
+    // Both senders at state nonce 0 (the ingest reads it from state).
+    let nonces = txs
+        .iter()
+        .map(|tx| (reth_transaction_pool::PoolTransaction::sender(tx), 0))
+        .collect();
+    let results = pool.add_prevalidated_with_nonces(txs, &nonces);
     assert!(results[0].is_err(), "{:?}", results[0]);
     assert!(results[1].is_ok(), "{:?}", results[1]);
 }

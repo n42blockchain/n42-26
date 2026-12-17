@@ -493,6 +493,16 @@ pub struct ConsensusEngine {
     /// soon as a QC is seen, possibly onto a block no member journalled; the
     /// consensus snapshot stores this one instead.
     pub(super) durable_locked_qc: QuorumCertificate,
+    /// devlog-283: the view of the last committed-head marker this engine
+    /// wrote (0: none this run; the marker file's own writer keeps the
+    /// on-disk marker monotone across restarts).
+    pub(super) committed_head_view: ViewNumber,
+    /// devlog-283: the committed-head rule's resolver (allow-all until the
+    /// node installs its own).
+    pub(super) committed_head: Arc<dyn crate::committed_head::CommittedHeadResolver>,
+    /// devlog-283: the one vote held while the rule waits; re-checked by
+    /// running its vote path again, dropped on a view change.
+    pub(super) committed_head_held: Option<HeadHeld>,
     /// Profile 1, Phase B: the parent of every block that passed the
     /// deferred proposal check here, before its import.
     pub(super) checked_parents: BoundedFifoMap<B256, B256>,
@@ -539,6 +549,14 @@ pub struct ConsensusEngine {
     /// AM46: the slot grid the view timer anchors on (Profile 1); `None`
     /// arms every timer from now.
     pub(super) view_timer_anchor: Option<super::view_timer_anchor::ViewTimerAnchor>,
+}
+
+/// devlog-283: a vote the committed-head rule holds while it waits.
+#[derive(Debug, Clone)]
+pub(super) enum HeadHeld {
+    Round1 { view: ViewNumber, block: B256 },
+    Commit(Box<n42_primitives::consensus::PrepareQC>),
+    LeaderCommit { view: ViewNumber, block: B256 },
 }
 
 impl ConsensusEngine {
@@ -631,6 +649,9 @@ impl ConsensusEngine {
             held_self_commit_vote: None,
             verified_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
+            committed_head_view: 0,
+            committed_head: Arc::new(crate::committed_head::AllowAll),
+            committed_head_held: None,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
             round1_check_required: false,
@@ -762,6 +783,9 @@ impl ConsensusEngine {
             held_self_commit_vote: None,
             verified_block_bindings: Vec::new(),
             durable_locked_qc,
+            committed_head_view: 0,
+            committed_head: Arc::new(crate::committed_head::AllowAll),
+            committed_head_held: None,
             checked_parents: BoundedFifoMap::new(64),
             refused_blocks: BoundedFifoMap::new(64),
             round1_check_required: false,
@@ -805,6 +829,21 @@ impl ConsensusEngine {
     /// first event (tests that build an engine with [`Self::new`]).
     pub fn set_vote_log(&mut self, vote_log: Arc<dyn VoteLogWriter>) {
         self.vote_log = vote_log;
+    }
+
+    /// devlog-283: installs the committed-head resolver. Call before the
+    /// engine processes its first event.
+    pub fn set_committed_head_resolver(
+        &mut self,
+        resolver: Arc<dyn crate::committed_head::CommittedHeadResolver>,
+    ) {
+        // Second review 12-17, finding 3: a start may place C above the
+        // marker file (a higher source decided from the own store); the file
+        // is never written at or below it.
+        if let Some(view) = resolver.committed_view() {
+            self.committed_head_view = self.committed_head_view.max(view);
+        }
+        self.committed_head = resolver;
     }
 
     /// Replaces the vote rules. A chain constant: call before the engine
@@ -1386,6 +1425,7 @@ impl ConsensusEngine {
     /// at least 2f+1 members can re-import and serve it. `Round::commit`
     /// already treats the CommitQC as the in-memory lock.
     pub(super) fn advance_durable_lock_on_commit(&mut self, commit_qc: &QuorumCertificate) {
+        self.record_committed_head_on_commit(commit_qc);
         if commit_qc.view <= self.durable_locked_qc.view {
             return;
         }
@@ -1398,6 +1438,64 @@ impl ConsensusEngine {
                 %error,
                 "could not persist the CommitQC as the durable lock"
             ),
+        }
+    }
+
+    /// devlog-283: write the committed-head marker C for a CommitQC this
+    /// node commits. Monotone: a CommitQC at or below the last marker view
+    /// writes nothing. A failed write is fail-closed: the node stops voting
+    /// and proposing for good (it never continues on the old marker).
+    fn record_committed_head_on_commit(&mut self, commit_qc: &QuorumCertificate) {
+        if commit_qc.view <= self.committed_head_view {
+            return;
+        }
+        // devlog-283 point 3: a verified commit that does not extend C never
+        // overwrites the marker; the resolver has recorded the divergence.
+        // 12-17 ruling: one whose relation to C is not decided yet is held
+        // pending by the resolver; the marker is not written and C does not
+        // move until it is decided (`retry_pending_committed_heads`).
+        match self.committed_head.admit_commit(commit_qc) {
+            crate::committed_head::CommitAdmission::Extends => {}
+            crate::committed_head::CommitAdmission::Conflict => {
+                tracing::error!(
+                    target: "n42::cl::committed_head",
+                    view = commit_qc.view,
+                    block_hash = %commit_qc.block_hash,
+                    "verified commit conflicts with the committed head: marker kept, voting \
+                     halted (devlog-283)"
+                );
+                return;
+            }
+            crate::committed_head::CommitAdmission::Pending
+            | crate::committed_head::CommitAdmission::Settled => return,
+        }
+        match self.vote_log.record_committed_head(commit_qc) {
+            Ok(()) => {
+                self.committed_head_view = commit_qc.view;
+                self.committed_head
+                    .advance(commit_qc.block_hash, commit_qc.view);
+            }
+            Err(error) => {
+                self.round_state.fail_commit_marker();
+                tracing::error!(
+                    target: "n42::cl::committed_head",
+                    view = commit_qc.view,
+                    block_hash = %commit_qc.block_hash,
+                    %error,
+                    "could not write the committed-head marker; this node signs no vote \
+                     and no proposal until restarted (devlog-283)"
+                );
+            }
+        }
+    }
+
+    /// 12-17 ruling: decide the pending commits again from the links known
+    /// now and write the marker for each one that extends C (lowest view
+    /// first). Runs before every committed-head verdict at a vote site, on
+    /// the re-check tick and after an import or check.
+    pub(super) fn retry_pending_committed_heads(&mut self) {
+        for commit_qc in self.committed_head.redecide_pending() {
+            self.record_committed_head_on_commit(&commit_qc);
         }
     }
 
@@ -2701,6 +2799,7 @@ impl ConsensusEngine {
         // being left.
         self.held_prepare_qc = None;
         self.held_self_commit_vote = None;
+        self.committed_head_held = None;
 
         let epoch_transition = self.advance_epochs_through_view(new_view);
 
@@ -5306,6 +5405,349 @@ mod tests {
         assert_eq!(engine.durable_locked_qc().block_hash, block_hash);
         // Persisted as the durable lock; no R2 was recorded for this node.
         assert_eq!(*log.0.lock().unwrap(), ["lock:1"]);
+    }
+
+    /// devlog-283: the committed-head marker journal of a test engine;
+    /// `fail` makes every marker write fail.
+    #[derive(Debug, Default)]
+    struct MarkerLog {
+        marks: std::sync::Mutex<Vec<(u64, B256)>>,
+        fail: bool,
+    }
+    impl VoteLogWriter for MarkerLog {
+        fn record_vote(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_commit_vote(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_timeout(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_vote_floor(&self, _view: u64) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_committed_head(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {
+            if self.fail {
+                return Err(ConsensusError::VoteLogFsync("disk full".into()));
+            }
+            self.marks.lock().unwrap().push((qc.view, qc.block_hash));
+            Ok(())
+        }
+    }
+
+    fn follower_with(log: Arc<MarkerLog>) -> (ConsensusEngine, Vec<BlsSecretKey>, ValidatorSet) {
+        let (_fresh_engine, sks, vs, _fresh_rx) = make_engine(4, 0);
+        let (output_tx, output_rx) = mpsc::channel(64);
+        std::mem::forget(output_rx);
+        let engine = ConsensusEngine::with_recovered_state_and_vote_log(
+            3,
+            sks[3].clone(),
+            EpochManager::new(vs.clone()),
+            60_000,
+            120_000,
+            output_tx,
+            1,
+            QuorumCertificate::genesis(),
+            QuorumCertificate::genesis(),
+            0,
+            0,
+            0,
+            log,
+        );
+        (engine, sks, vs)
+    }
+
+    fn decide(engine: &mut ConsensusEngine, sks: &[BlsSecretKey], vs: &ValidatorSet, view: u64) {
+        let block_hash = B256::repeat_byte(view as u8);
+        let commit_qc = build_test_commit_qc(view, block_hash, sks, vs, &[0, 1, 2]);
+        let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(Decide {
+            view,
+            block_hash,
+            commit_qc,
+            validator_changes_hash: B256::ZERO,
+        })));
+    }
+
+    /// devlog-283: every commit writes the marker C, in view order; a
+    /// repeated Decide does not rewrite it.
+    #[test]
+    fn test_commit_writes_the_committed_head_marker() {
+        let log = Arc::new(MarkerLog::default());
+        let (mut engine, sks, vs) = follower_with(log.clone());
+        decide(&mut engine, &sks, &vs, 1);
+        decide(&mut engine, &sks, &vs, 1);
+        assert_eq!(engine.last_committed_qc().view, 1);
+        assert_eq!(*log.marks.lock().unwrap(), [(1, B256::repeat_byte(1))]);
+        assert!(!engine.round_state.commit_marker_failed());
+    }
+
+    /// devlog-283 point 2: a failed marker write is fail-closed: no Round-1
+    /// vote, no CommitVote and no proposal afterwards, in any later view.
+    #[test]
+    fn test_failed_committed_head_write_stops_votes_and_proposals() {
+        let log = Arc::new(MarkerLog {
+            fail: true,
+            ..Default::default()
+        });
+        let (mut engine, sks, vs) = follower_with(log);
+        decide(&mut engine, &sks, &vs, 1);
+        assert_eq!(engine.last_committed_qc().view, 1, "the view still follows");
+        assert!(engine.round_state.commit_marker_failed());
+        for view in [2, 3, 50] {
+            assert!(!engine.round_state.may_vote_in(view), "{view}");
+            assert!(!engine.round_state.may_commit_vote_in(view), "{view}");
+        }
+        // The proposal refusal is checked on a leader in propose_gate.rs.
+        engine.round_state.set_votes_suspended(false);
+        assert!(
+            !engine.round_state.may_vote_in(4),
+            "a rejoin does not clear it"
+        );
+    }
+
+    /// devlog-283 step 3: a resolver whose verdicts the test sets.
+    #[derive(Debug)]
+    struct Scripted {
+        vote: std::sync::Mutex<crate::committed_head::Verdict>,
+        child: std::sync::Mutex<crate::committed_head::Verdict>,
+    }
+
+    impl Scripted {
+        fn new(verdict: crate::committed_head::Verdict) -> Arc<Self> {
+            Arc::new(Self {
+                vote: std::sync::Mutex::new(verdict),
+                child: std::sync::Mutex::new(verdict),
+            })
+        }
+        fn set(&self, verdict: crate::committed_head::Verdict) {
+            *self.vote.lock().unwrap() = verdict;
+            *self.child.lock().unwrap() = verdict;
+        }
+    }
+
+    impl crate::committed_head::CommittedHeadResolver for Scripted {
+        fn verdict(&self, _block: B256, _parent: Option<B256>) -> crate::committed_head::Verdict {
+            *self.vote.lock().unwrap()
+        }
+        fn child_verdict(&self, _parent: B256) -> crate::committed_head::Verdict {
+            *self.child.lock().unwrap()
+        }
+    }
+
+    const REFUSE: crate::committed_head::Verdict =
+        crate::committed_head::Verdict::Refuse(crate::committed_head::Refuse::ConflictsWithHead);
+    const WAIT: crate::committed_head::Verdict =
+        crate::committed_head::Verdict::Wait(crate::committed_head::Wait::MissingLink);
+    const ALLOW: crate::committed_head::Verdict = crate::committed_head::Verdict::Allow;
+
+    fn votes_out(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<(u64, B256)> {
+        let mut out = Vec::new();
+        while let Ok(output) = rx.try_recv() {
+            if let EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) = output {
+                out.push((v.view, v.block_hash));
+            }
+        }
+        out
+    }
+
+    /// The R2 shape at Round 1: a refused block gets no vote, now or later.
+    #[test]
+    fn test_committed_head_refuse_withholds_the_round1_vote_for_good() {
+        let (mut engine, _sks, _vs, mut rx) = make_engine(4, 3);
+        let resolver = Scripted::new(REFUSE);
+        engine.set_committed_head_resolver(resolver.clone());
+        let block = B256::repeat_byte(0x51);
+        engine.send_vote(1, block).unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+        assert!(
+            engine.committed_head_held.is_none(),
+            "a refusal is not held"
+        );
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert!(votes_out(&mut rx).is_empty(), "nothing to re-check");
+        assert_eq!(
+            engine.round_state.last_voted_view(),
+            0,
+            "no watermark either"
+        );
+    }
+
+    /// A wait holds the vote; only the verdict releases it, through the
+    /// vote path again; a view change drops it.
+    #[test]
+    fn test_committed_head_wait_holds_the_round1_vote_until_the_verdict_allows() {
+        let (mut engine, _sks, _vs, mut rx) = make_engine(4, 3);
+        let resolver = Scripted::new(WAIT);
+        engine.set_committed_head_resolver(resolver.clone());
+        let block = B256::repeat_byte(0x52);
+        engine.pending_proposal = Some(PendingProposal {
+            view: 1,
+            block_hash: block,
+            justify_block: B256::ZERO,
+            justify_view: 0,
+            alt_justifies: Vec::new(),
+        });
+        engine.send_vote(1, block).unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+        engine.recheck_committed_head().unwrap();
+        assert!(votes_out(&mut rx).is_empty(), "still waiting: still held");
+        assert!(engine.committed_head_held.is_some());
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert_eq!(votes_out(&mut rx), vec![(1, block)]);
+        assert!(engine.committed_head_held.is_none());
+
+        // A wait in view 2 is dropped by the move to view 3.
+        resolver.set(WAIT);
+        engine.advance_to_view(2).unwrap();
+        let block2 = B256::repeat_byte(0x53);
+        engine.send_vote(2, block2).unwrap();
+        assert!(engine.committed_head_held.is_some());
+        engine.advance_to_view(3).unwrap();
+        assert!(engine.committed_head_held.is_none());
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+    }
+
+    /// Round 2: a follower's CommitVote on a refused block is not sent; a
+    /// wait holds the PrepareQC and the re-check sends it.
+    #[test]
+    fn test_committed_head_gates_the_commit_vote() {
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
+        let resolver = Scripted::new(REFUSE);
+        engine.set_committed_head_resolver(resolver.clone());
+        let block = B256::repeat_byte(0x54);
+        let pqc = PrepareQC {
+            view: 1,
+            block_hash: block,
+            qc: build_test_prepare_qc(1, block, &sks, &vs, &[0, 1, 2]),
+        };
+        let commit_votes = |rx: &mut mpsc::Receiver<EngineOutput>| {
+            let mut n = 0;
+            while let Ok(output) = rx.try_recv() {
+                if matches!(
+                    output,
+                    EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(_))
+                ) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        engine.process_prepare_qc(pqc.clone()).unwrap();
+        assert_eq!(commit_votes(&mut rx), 0);
+        assert!(engine.committed_head_held.is_none());
+        resolver.set(WAIT);
+        engine.process_prepare_qc(pqc).unwrap();
+        assert_eq!(commit_votes(&mut rx), 0);
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert_eq!(commit_votes(&mut rx), 1);
+    }
+
+    /// Profile 1 (execution-gated Round 1): a vote held by the rule at the
+    /// import-gated release, or again at the rejoin's standing-proposal
+    /// revisit, is released by the re-check through
+    /// `release_import_gated_vote` (second review, finding 5).
+    #[test]
+    fn test_committed_head_held_profile1_vote_is_released_by_the_recheck() {
+        let (mut engine, _sks, _vs, mut rx) = make_engine(4, 3);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        let resolver = Scripted::new(WAIT);
+        engine.set_committed_head_resolver(resolver.clone());
+        let parent = B256::repeat_byte(0x60);
+        let block = B256::repeat_byte(0x61);
+        engine.pending_proposal = Some(PendingProposal {
+            view: 1,
+            block_hash: block,
+            justify_block: parent,
+            justify_view: 0,
+            alt_justifies: Vec::new(),
+        });
+        engine.on_block_imported(block, Some(parent)).unwrap();
+        engine.on_block_checked(block, parent).unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+        assert!(
+            matches!(
+                engine.committed_head_held,
+                Some(HeadHeld::Round1 { view: 1, block: b }) if b == block
+            ),
+            "the import-gated vote is held"
+        );
+        // The rejoin's revisit reaches the gate again and holds it again.
+        engine.revisit_standing_proposal().unwrap();
+        assert!(votes_out(&mut rx).is_empty());
+        assert!(engine.committed_head_held.is_some());
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert_eq!(votes_out(&mut rx), vec![(1, block)]);
+        assert!(engine.committed_head_held.is_none());
+    }
+
+    /// The leader's own CommitVote: refused is not held and leaves no R2
+    /// watermark; a wait is held and the re-check passes the gate.
+    #[test]
+    fn test_committed_head_gates_the_leader_commit_vote() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 0);
+        let view = (1..20).find(|v| engine.is_leader_for_view(*v)).unwrap();
+        if view > 1 {
+            engine.advance_to_view(view).unwrap();
+        }
+        let block = B256::repeat_byte(0x62);
+        engine.prepare_qc = Some(build_test_prepare_qc(view, block, &sks, &vs, &[0, 1, 2]));
+        let resolver = Scripted::new(REFUSE);
+        engine.set_committed_head_resolver(resolver.clone());
+        engine.cast_leader_commit_self_vote(view, block).unwrap();
+        assert!(
+            engine.committed_head_held.is_none(),
+            "a refusal is not held"
+        );
+        assert_eq!(engine.round_state.last_commit_voted_view(), 0);
+        assert!(engine.held_self_commit_vote.is_none());
+
+        resolver.set(WAIT);
+        engine.cast_leader_commit_self_vote(view, block).unwrap();
+        assert!(matches!(
+            engine.committed_head_held,
+            Some(HeadHeld::LeaderCommit { view: v, block: b }) if v == view && b == block
+        ));
+        assert_eq!(engine.round_state.last_commit_voted_view(), 0);
+
+        resolver.set(ALLOW);
+        engine.recheck_committed_head().unwrap();
+        assert!(engine.committed_head_held.is_none());
+        assert!(
+            engine.round_state.last_commit_voted_view() == view
+                || engine.held_self_commit_vote == Some((view, block)),
+            "past the gate: commit-voted, or held for the block data (AM35)"
+        );
+    }
+
+    /// A leader proposes no block that would not extend C (refuse or wait).
+    #[test]
+    fn test_committed_head_gates_the_proposal() {
+        let (mut engine, _sks, _vs, _rx) = make_engine(4, 0);
+        let view = (1..20).find(|v| engine.is_leader_for_view(*v)).unwrap();
+        if view > 1 {
+            engine.advance_to_view(view).unwrap();
+        }
+        assert_eq!(engine.may_propose(view), Ok(()));
+        let resolver = Scripted::new(REFUSE);
+        engine.set_committed_head_resolver(resolver.clone());
+        assert_eq!(
+            engine.may_propose(view),
+            Err(crate::protocol::propose_gate::ProposeRefusal::CommittedHead(REFUSE))
+        );
+        resolver.set(WAIT);
+        assert_eq!(
+            engine.may_propose(view).map_err(|r| r.kind()),
+            Err("committed_head_wait_dl283")
+        );
+        resolver.set(ALLOW);
+        assert_eq!(engine.may_propose(view), Ok(()));
     }
 
     #[test]

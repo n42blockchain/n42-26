@@ -15,6 +15,7 @@ pub mod h2_bridge;
 pub mod h2_v4;
 pub mod h2_wire;
 pub mod mobile;
+pub mod peer_allowlist;
 pub mod reconnection;
 pub mod service;
 pub mod snappy_pool;

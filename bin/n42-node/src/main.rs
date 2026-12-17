@@ -71,7 +71,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, atomic::AtomicBool};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// E14 fork-choice tags of a Profile-1 node over reth: block links from the
 /// Profile-1 header registry (the block being committed may not be canonical
@@ -1478,6 +1478,21 @@ fn override_timeout_from_env(name: &str, target: &mut u64) {
     }
 }
 
+/// The peer ids named in `N42_TRUSTED_PEERS` (entries with `/p2p/<id>`).
+fn trusted_peer_ids() -> Vec<libp2p::PeerId> {
+    std::env::var("N42_TRUSTED_PEERS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|entry| entry.trim().parse::<libp2p::Multiaddr>().ok())
+        .filter_map(|addr| {
+            addr.iter().find_map(|proto| match proto {
+                libp2p::multiaddr::Protocol::P2p(peer_id) => Some(peer_id),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
 /// Connects to trusted peers specified in the `N42_TRUSTED_PEERS` environment variable.
 ///
 /// The variable should contain a comma-separated list of libp2p multiaddrs.
@@ -1637,6 +1652,42 @@ fn refuse_profile1_unverified_restart(
         ));
     }
     Ok(())
+}
+
+/// Whether the connection allowlist runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowlistGate {
+    /// No list configured.
+    Off,
+    /// A list on a node that is not a Profile-1 validator (WARN).
+    Ignored,
+    /// The list runs.
+    On,
+}
+
+/// A list on a Profile-1 validator runs; it requires `N42_P2P_KEY` (peers
+/// pin this node's peer id; a random identity would be refused by every
+/// list after each restart).
+fn allowlist_gate(
+    profile1_validator: bool,
+    list_empty: bool,
+    p2p_key_set: bool,
+) -> eyre::Result<AllowlistGate> {
+    match (profile1_validator, list_empty) {
+        (_, true) => Ok(AllowlistGate::Off),
+        (false, false) => Ok(AllowlistGate::Ignored),
+        (true, false) if !p2p_key_set => Err(eyre::eyre!(
+            "peer allowlist configured without N42_P2P_KEY: the peer id would change at every start"
+        )),
+        (true, false) => Ok(AllowlistGate::On),
+    }
+}
+
+/// Second review point 1: behind the allowlist, the mobile StarHub (a
+/// second, unfiltered endpoint) starts only when `N42_STARHUB_PORT` is set
+/// explicitly.
+fn starhub_off_behind_allowlist(allowlist_on: bool, port_set: bool) -> bool {
+    allowlist_on && !port_set
 }
 
 fn starhub_disabled(profile1_node: bool, starhub_port: u16) -> bool {
@@ -3076,6 +3127,19 @@ fn main() {
         let durable_lock_record = persistence::load_durable_lock_record(&vote_log_path)
             .map_err(|e| eyre::eyre!("failed to read durable consensus lock: {e}"))?;
         let durable_lock = durable_lock_record.as_ref().map(|(qc, _)| qc.clone());
+        // devlog-283: the snapshot's last CommitQC, a seed candidate for the
+        // committed head (genesis is no candidate).
+        let seed_snapshot_commit = snapshot
+            .as_ref()
+            .map(|snap| snap.last_committed_qc.clone())
+            .filter(|qc| qc.view > 0);
+        // §5.1(b) ruling: a marked all-zero vote log beside a durable lock
+        // (a crash before the first vote record, or a voted log replaced by
+        // a marked empty one) signs nothing at or below the restart view.
+        let hold_votes_through_restart = journal_state == persistence::JournalState::Missing
+            && durable_lock.is_some()
+            && persistence::load_journal_open(&vote_log_path)
+                .map_err(|e| eyre::eyre!("failed to read the journal-open marker: {e}"))?;
 
         let initial_validator_infos = initial_validator_set.validator_infos();
         let startup_epoch_manager = build_epoch_manager(
@@ -4418,6 +4482,73 @@ fn main() {
                     genesis_hash,
                     std::env::var("N42_INTEROP_GENESIS_HASH").ok().as_deref(),
                 )?;
+                // Flood ruling phase 1: a Profile-1 validator accepts and dials
+                // only the configured peer ids. Relays, followers and other
+                // profiles run without the list.
+                // The same role decision as the consensus_msg member flag.
+                let profile1_validator = consensus_msg_member(
+                    profile1_max_block_bytes.is_some(),
+                    observer_mode,
+                    follower_mode,
+                );
+                let peer_allowlist = n42_network::peer_allowlist::PeerAllowlist::from_env()
+                    .map_err(|e| eyre::eyre!("peer allowlist: {e}"))?;
+                let allowlist_gate = allowlist_gate(
+                    profile1_validator,
+                    peer_allowlist.is_empty(),
+                    std::env::var_os("N42_P2P_KEY").is_some(),
+                )?;
+                let allowlist_on = allowlist_gate == AllowlistGate::On;
+                match allowlist_gate {
+                    AllowlistGate::On => {
+                        let allowed = peer_allowlist.allowed(&local_peer_id);
+                        let dialed: std::collections::HashSet<_> =
+                            trusted_peer_ids().into_iter().collect();
+                        for peer in &dialed {
+                            if !allowed.contains(peer) {
+                                error!(target: "n42::net::allowlist", %peer,
+                                    "N42_TRUSTED_PEERS names a peer the allowlist refuses; it will not be dialed");
+                            }
+                        }
+                        // Second review point 2: an omitted or unreachable
+                        // member is loud at start.
+                        let validator_count = startup_validator_set.len();
+                        for finding in peer_allowlist.start_findings(
+                            &local_peer_id,
+                            validator_count,
+                            &expected_validator_peer_ids,
+                            &dialed,
+                        ) {
+                            use n42_network::peer_allowlist::StartFinding;
+                            match finding {
+                                StartFinding::IndexWithoutEntry(index) => error!(
+                                    target: "n42::net::allowlist", validator_index = index,
+                                    "validator has no entry in the peer allowlist: it is refused"),
+                                StartFinding::IndexMismatch { index, listed, expected } => error!(
+                                    target: "n42::net::allowlist", validator_index = index, %listed, %expected,
+                                    "allowlist entry differs from the validator's configured peer id"),
+                                StartFinding::MemberWithoutAddress { peer, index } => error!(
+                                    target: "n42::net::allowlist", %peer,
+                                    validator_index = index.map_or_else(|| "-".to_string(), |i| i.to_string()),
+                                    "allowlist member has no dial address in N42_TRUSTED_PEERS"),
+                            }
+                        }
+                        // Discovery would only learn peers the list refuses.
+                        if transport_config.enable_mdns || transport_config.enable_kademlia {
+                            warn!(target: "n42::net::allowlist",
+                                "mDNS/DHT discovery switched off: the peer allowlist is on");
+                        }
+                        transport_config.enable_mdns = false;
+                        transport_config.enable_kademlia = false;
+                        info!(target: "n42::net::allowlist",
+                            members = peer_allowlist.members.len(), extra = peer_allowlist.extra.len(),
+                            "peer allowlist configured");
+                        transport_config.peer_allowlist = Some(allowed);
+                    }
+                    AllowlistGate::Ignored => warn!(target: "n42::net::allowlist",
+                        "peer allowlist set on a node that is not a Profile-1 validator; ignored"),
+                    AllowlistGate::Off => {}
+                }
                 // AM42: the receiver's backstop follows the swarm's own limit.
                 let max_established_total = transport_config.max_established_total;
                 let swarm = if follower_mode {
@@ -4467,6 +4598,15 @@ fn main() {
                     }
                         .map_err(|e| eyre::eyre!("failed to create consensus network service: {e}"))?;
                 net_service.set_consensus_msg_peer_limit(max_established_total);
+                if profile1_validator {
+                    net_service.set_peer_allowlist_watch(
+                        n42_network::peer_allowlist::AllowlistWatch::new(
+                            &peer_allowlist,
+                            &local_peer_id,
+                            std::time::Instant::now(),
+                        ),
+                    );
+                }
                 // AM42: a validator answers 2 ("not accepted now") until its
                 // consensus loop is up; a follower or observer never serves.
                 net_service.set_consensus_msg_member(consensus_msg_member(
@@ -4587,7 +4727,18 @@ fn main() {
                 // No shard is created, so no QUIC socket is bound and no
                 // certificate is written; the mobile tasks below still run and
                 // see a hub with no phones.
-                let hub_off = starhub_disabled(profile1_node, starhub_port);
+                let hub_off = starhub_disabled(profile1_node, starhub_port)
+                    || starhub_off_behind_allowlist(
+                        allowlist_on,
+                        std::env::var_os("N42_STARHUB_PORT").is_some(),
+                    );
+                if allowlist_on && !hub_off {
+                    error!(target: "n42::net::allowlist", port = starhub_port,
+                        "public endpoint on a validator: the mobile StarHub accepts any phone beside the peer allowlist (phones belong on relays)");
+                } else if allowlist_on && starhub_port != 0 {
+                    info!(target: "n42::cli",
+                        "mobile StarHub off: the peer allowlist is on and N42_STARHUB_PORT is not set");
+                }
                 let (star_hub_handle, hub_event_rx) = if hub_off {
                     info!(target: "n42::cli", "mobile StarHub disabled (N42_STARHUB_PORT=0): no listener bound");
                     ShardedStarHub::disabled()
@@ -4847,6 +4998,11 @@ fn main() {
                     // still proposes only above its Round-1 watermark and
                     // outside a timed-out view (`may_propose`).
                     let recovered_view = snapshot.current_view;
+                    // Lock-journal guard: a lock below the last CommitVote view
+                    // (or two lock copies disagreeing at one view) refuses the start.
+                    let restored_lock =
+                        persistence::restart_lock(snapshot.locked_qc, durable_lock, lcvv)
+                            .map_err(|refusal| eyre::eyre!(refusal))?;
                     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
                         my_index,
                         secret_key,
@@ -4855,7 +5011,7 @@ fn main() {
                         consensus_config.max_timeout_ms,
                         output_tx,
                         recovered_view,
-                        persistence::higher_lock(snapshot.locked_qc, durable_lock),
+                        restored_lock,
                         snapshot.last_committed_qc,
                         snapshot.consecutive_timeouts,
                         lvv,
@@ -4959,6 +5115,14 @@ fn main() {
                         consensus_engine.abstain_without_vote_floor();
                     }
                     persistence::VoteFloorPlan::None => {
+                        // A start without a journal and a floor writes the lock
+                        // before any vote record (AM35); the marker lets the next
+                        // start tell that from a partial journal (AM43 rule 5).
+                        if journal_state == persistence::JournalState::Missing {
+                            persistence::record_journal_open(&vote_log_path).map_err(|e| {
+                                eyre::eyre!("failed to journal the journal-open marker: {e}")
+                            })?;
+                        }
                         info!(target: "n42::cli", journal = ?journal_state, "AM43: effective vote floor 0 (journal vote clocks only)");
                     }
                 }
@@ -5090,7 +5254,13 @@ fn main() {
                 // Binary TCP ingest server for high-speed local TX submission.
                 // Enable with N42_INGEST_PORT=19900. Legacy fallback: N42_INJECT_PORT.
                 if std::env::var("N42_INGEST_PORT").is_ok() || std::env::var("N42_INJECT_PORT").is_ok() {
-                    let inject_pool = full_node.pool.clone();
+                    // Pool wedge fix (12-16): ingest files every transaction
+                    // against its sender's state nonce, read from the node's
+                    // latest canonical state.
+                    let inject_pool = n42_node::ingest::StateNoncePool::new(
+                        full_node.pool.clone(),
+                        full_node.provider.clone(),
+                    );
                     let ingest_chain_id = full_node.chain_spec().chain().id();
                     task_executor.spawn_critical_task(
                         "n42-ingest-server",
@@ -5325,6 +5495,68 @@ fn main() {
                         genesis_hash: interop_genesis_hash,
                     };
                     orchestrator = orchestrator.with_h2_v4_participant(identity);
+                    if profile1.is_some() {
+                        // devlog-283: the committed head C, seeded read-only
+                        // from the highest verified source; votes and
+                        // proposals must extend it.
+                        use n42_consensus_service::committed_head_resolver::{
+                            MarkerResolver, SeedInputs, native_header_links, seed_marker,
+                        };
+                        let inputs = SeedInputs {
+                            marker: match persistence::load_committed_head(&vote_log_path) {
+                                Ok(qc) => qc.map(Ok),
+                                Err(error) => Some(Err(error.to_string())),
+                            },
+                            snapshot_commit: seed_snapshot_commit.clone(),
+                            lock: durable_lock_record.as_ref().map(|(qc, _)| qc.clone()),
+                            cp1_anchor: cp1_anchor_qc.clone(),
+                            head: (consensus_head_number > 0).then_some(consensus_head_hash),
+                            chain_has_blocks: consensus_head_number > 0,
+                        };
+                        let seed = seed_marker(
+                            &inputs,
+                            &native_header_links(),
+                            identity,
+                            &initial_validator_set,
+                        );
+                        // Delta review B: a recorded divergence survives a
+                        // restart; voting stays halted until an operator
+                        // removes the flag.
+                        let divergence_flag = vote_log_path.with_file_name(
+                            n42_consensus_service::committed_head_resolver::DIVERGENCE_FLAG_FILE,
+                        );
+                        let start_marker = match n42_consensus_service::committed_head_resolver::load_divergence_flag(&divergence_flag) {
+                            Some((marker, flag)) => {
+                                tracing::error!(
+                                    target: "n42::cl::committed_head",
+                                    flag = %divergence_flag.display(),
+                                    recorded = ?flag,
+                                    "divergence flag present at start: this node signs no vote and \
+                                     no proposal until an operator removes it (devlog-283)"
+                                );
+                                marker
+                            }
+                            None => seed.marker,
+                        };
+                        // Delta review A: Genesis asks the execution store.
+                        let store = full_node.provider.clone();
+                        let store_head: n42_consensus_service::committed_head_resolver::StoreHead =
+                            Box::new(move || {
+                                let height = store.best_block_number().ok()?;
+                                let hash = store.block_hash(height).ok()??;
+                                Some((height, hash))
+                            });
+                        orchestrator = orchestrator.with_committed_head_resolver(Arc::new(
+                            MarkerResolver::new(start_marker, native_header_links())
+                                .with_reseed(identity, initial_validator_set.clone())
+                                .with_store_head(store_head)
+                                .with_divergence_flag(divergence_flag)
+                                // 12-17 ruling: the other verified sources
+                                // (above C: pending, decided from the own
+                                // store at once; below: conflict check).
+                                .with_seed_sources(seed.others),
+                        ));
+                    }
                     if let Some(qc) = cp1_anchor_qc.clone() {
                         orchestrator = orchestrator.with_cp1_anchor_qc(qc);
                     }
@@ -5572,6 +5804,12 @@ fn main() {
                     eyre::eyre!("refusing to start: AM48 1.5b restart view: {e}")
                 })?;
                 info!(target: "n42::cli", persisted_view = restart.persisted, restart_view = restart.view, source = ?restart.source, unverified_lock = ?restart.unverified_lock, unverified_committed = ?restart.unverified_committed, "AM48 1.5b restart view");
+                if hold_votes_through_restart {
+                    let floor = orchestrator.hold_votes_through(restart.view).map_err(|e| {
+                        eyre::eyre!("refusing to start: failed to journal the vote floor: {e}")
+                    })?;
+                    warn!(target: "n42::cli", floor, restart_view = restart.view, "§5.1(b): marked empty vote log beside a durable lock; no vote at or below view {floor}");
+                }
                 refuse_profile1_unverified_restart(
                     profile1_node,
                     &restart,
@@ -5705,6 +5943,65 @@ mod consensus_msg_member_tests {
             1,
             "the member flag is wired once"
         );
+    }
+}
+
+#[cfg(test)]
+mod allowlist_gate_tests {
+    use super::{AllowlistGate, allowlist_gate, starhub_off_behind_allowlist};
+
+    /// Second review point 4: the list runs on a Profile-1 validator only
+    /// (the role is `consensus_msg_member`, tested above); a list there
+    /// without `N42_P2P_KEY` refuses the start; elsewhere it is ignored.
+    #[test]
+    fn the_list_runs_on_a_profile1_validator_with_a_fixed_identity_only() {
+        assert_eq!(
+            allowlist_gate(true, false, true).unwrap(),
+            AllowlistGate::On
+        );
+        let refused = allowlist_gate(true, false, false).unwrap_err().to_string();
+        assert!(refused.contains("N42_P2P_KEY"), "{refused}");
+        assert_eq!(
+            allowlist_gate(false, false, true).unwrap(),
+            AllowlistGate::Ignored
+        );
+        assert_eq!(
+            allowlist_gate(false, false, false).unwrap(),
+            AllowlistGate::Ignored
+        );
+        for validator in [false, true] {
+            for key in [false, true] {
+                assert_eq!(
+                    allowlist_gate(validator, true, key).unwrap(),
+                    AllowlistGate::Off
+                );
+            }
+        }
+        let source = include_str!("main.rs");
+        assert_eq!(
+            source
+                .matches("let profile1_validator = consensus_msg_member(\n                    profile1_max_block_bytes.is_some(),\n                    observer_mode,\n                    follower_mode,\n                );")
+                .count(),
+            1,
+            "the gate takes the validator role from consensus_msg_member"
+        );
+        assert_eq!(
+            source
+                .matches("std::env::var_os(\"N42_P2P_KEY\").is_some(),\n                )?;")
+                .count(),
+            1,
+            "the gate's refusal stops the start"
+        );
+    }
+
+    /// Second review point 1: behind the list the StarHub needs an explicit
+    /// `N42_STARHUB_PORT`.
+    #[test]
+    fn the_starhub_needs_an_explicit_port_behind_the_list() {
+        assert!(starhub_off_behind_allowlist(true, false));
+        assert!(!starhub_off_behind_allowlist(true, true));
+        assert!(!starhub_off_behind_allowlist(false, false));
+        assert!(!starhub_off_behind_allowlist(false, true));
     }
 }
 

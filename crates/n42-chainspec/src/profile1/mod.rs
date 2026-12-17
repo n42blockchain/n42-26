@@ -267,6 +267,14 @@ pub const PROFILE1_ALLOWED_ENV: &[(&str, &str)] = &[
     ("N42_CONSENSUS_VOTE_FLOOR", "AM43 operator vote floor"),
     // Transport: who to dial and where to listen.
     ("N42_TRUSTED_PEERS", "the members' addresses to dial"),
+    (
+        "N42_PEER_ALLOWLIST_MEMBERS",
+        "flood ruling phase 1: the members' peer ids a validator accepts",
+    ),
+    (
+        "N42_PEER_ALLOWLIST_EXTRA",
+        "flood ruling phase 1: the operator's relays a validator accepts",
+    ),
     ("N42_CONSENSUS_PORT", "consensus listen port"),
     ("N42_STARHUB_PORT", "mobile hub listen port; 0 = hub off"),
     ("N42_LISTEN_IP", "listen address"),

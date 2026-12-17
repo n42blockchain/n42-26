@@ -693,10 +693,21 @@ impl ConsensusService {
                  the head is on another branch (operator attention needed)"
             );
         }
+        // TB15 (12-16): a run stopped CaughtUp far below its target and the
+        // log could not say why; record the inputs of the stop decision.
+        let staged_lowest = self.h2_v4_catchup_blocks.first_key_value().map(|(h, _)| *h);
+        let staged_highest = self.h2_v4_catchup_blocks.last_key_value().map(|(h, _)| *h);
         info!(
             target: "n42::interop::range",
             ?reason,
             head = self.head_block_number,
+            target = self.range_catchup.target(),
+            stop_at = ?self.range_stop_at(),
+            staged = self.h2_v4_catchup_blocks.len(),
+            ?staged_lowest,
+            ?staged_highest,
+            reverse_walk_active = self.h2_v4_catchup_active,
+            bg_import_queue = self.bg_import_queue.len(),
             released = stats.released,
             released_loose_only = stats.released_loose_only,
             faults = stats.faults,
