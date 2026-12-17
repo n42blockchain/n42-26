@@ -297,6 +297,7 @@ Persistent recovery payload for:
     - Seed sources below C are checked with one 1024-read walk; a conflict deeper than that is only an INFO line. Make it the resumable walk.
     - The 200 ms re-check timer is rebuilt on every orchestrator loop pass (`orchestrator/mod.rs` around 5604-5611), so steady traffic keeps resetting it. Arm it once.
     - `admit_commit` gives each call a fresh 1024-read budget, so one retry over 64 pending entries can read up to 64×1024 headers. Share one budget per retry.
+    - With several ready start sources, admit them in ascending view order, so that C never visits a fork block before the flag is written. Today the flag is written in either order (test `start_sources_that_both_extend_the_start_c_but_conflict_record_the_divergence`).
 
 ## Architectural friction points
 
