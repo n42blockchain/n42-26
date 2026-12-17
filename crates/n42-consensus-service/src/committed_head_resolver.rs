@@ -170,10 +170,13 @@ pub struct MarkerResolver<L> {
     pending: std::sync::Mutex<std::collections::BTreeMap<u64, PendingCommit>>,
     /// Unix seconds of the last per-minute "pending too long" ERROR.
     pending_logged_at: std::sync::atomic::AtomicU64,
-    /// Unix seconds of the last per-minute "pending map full" ERROR.
-    pending_full_logged_at: std::sync::atomic::AtomicU64,
     /// When the last re-decide ran (see [`REDECIDE_EVERY`]).
     redecided_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Delta review 12-17 (c): a verified commit arrived while the pending
+    /// map was full and could not be held. It is never re-presented, so
+    /// votes and proposals wait until a restart (whose seed checks the
+    /// snapshot's last CommitQC again); every such commit is an ERROR.
+    pending_overflow: std::sync::atomic::AtomicBool,
 }
 
 /// A verified commit held until its relation to C is decided.
@@ -196,11 +199,10 @@ struct WalkCursor {
     height: u64,
 }
 
-/// The bound on pending commits (64 views: about 8.5 min at 8 s). At the
-/// bound a further undecided commit is not tracked: it is logged at ERROR
-/// once a minute and votes wait, as for every pending commit (never a
-/// silent drop; a later commit, or the next start's snapshot QC, is checked
-/// against C again).
+/// The bound on pending commits (64 views: about 8.5 min at 8 s). A further
+/// undecided commit cannot be held: it is an ERROR (each one), and this
+/// node signs no vote and no proposal until it is restarted (the next
+/// start's seed checks the snapshot's last CommitQC again).
 pub const PENDING_COMMITS_MAX: usize = 64;
 
 /// A pending commit older than this is reported at ERROR once a minute.
@@ -244,8 +246,8 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             diverged_logged_at: std::sync::atomic::AtomicU64::new(0),
             pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             pending_logged_at: std::sync::atomic::AtomicU64::new(0),
-            pending_full_logged_at: std::sync::atomic::AtomicU64::new(0),
             redecided_at: std::sync::Mutex::new(None),
+            pending_overflow: std::sync::atomic::AtomicBool::new(false),
         };
         // The gauges reflect the start marker (a start from the divergence
         // flag is Diverged from the first scrape).
@@ -323,16 +325,16 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             return;
         }
         if pending.len() >= PENDING_COMMITS_MAX {
-            if once_a_minute(&self.pending_full_logged_at) {
-                tracing::error!(
-                    target: "n42::cl::committed_head",
-                    view = qc.view,
-                    block_hash = %qc.block_hash,
-                    max = PENDING_COMMITS_MAX,
-                    "pending commits at their bound: this verified commit is not tracked; votes \
-                     and proposals wait until the pending ones are decided (12-17 ruling)"
-                );
-            }
+            self.pending_overflow
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!(
+                target: "n42::cl::committed_head",
+                view = qc.view,
+                block_hash = %qc.block_hash,
+                max = PENDING_COMMITS_MAX,
+                "pending commits at their bound: this verified commit cannot be held; this \
+                 node signs no vote and no proposal until it is restarted (12-17 ruling)"
+            );
             return;
         }
         pending.insert(
@@ -547,11 +549,25 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
     /// While a commit is pending, an Allow becomes a wait: C may be about
     /// to move (or to turn Diverged). A refusal stays a refusal.
     fn hold_while_pending(&self, verdict: Verdict) -> Verdict {
-        if verdict != Verdict::Allow || self.pending_map().is_empty() {
+        let overflow = self
+            .pending_overflow
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if verdict != Verdict::Allow || (self.pending_map().is_empty() && !overflow) {
             return verdict;
         }
         self.log_long_pending_each_minute();
         Verdict::Wait(n42_consensus::committed_head::Wait::PendingCommit)
+    }
+
+    /// Whether `block` stands above C's height (both links known).
+    fn above_c(&self, block: B256) -> bool {
+        let Marker::Committed { hash, .. } = self.marker() else {
+            return false;
+        };
+        match (self.links.link(block), self.links.link(hash)) {
+            (Some(block), Some(head)) => block.height > head.height,
+            _ => false,
+        }
     }
 
     /// The relation of a verified commit to C now: at or below C's height
@@ -680,17 +696,15 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
         // Decided from this node's own store before anything is asked of a
         // peer; at start the marker file is not written (the next commit
         // writes it), so a decided one moves C in memory only.
+        // Delta review 12-17: each ready source is admitted against the C
+        // the previous one set (as the engine's marker path does); a lower
+        // entry leaves only when proven C's ancestor (in re-decide).
         for qc in self.redecide_pending() {
-            self.advance(qc.block_hash, qc.view);
-            self.drop_pending_up_to(qc.view);
+            if self.admit_commit(&qc) == CommitAdmission::Extends {
+                self.advance(qc.block_hash, qc.view);
+            }
         }
         self
-    }
-
-    fn drop_pending_up_to(&self, view: u64) {
-        let mut pending = self.pending_map();
-        pending.retain(|at, _| *at > view);
-        self.set_pending_gauge(pending.len());
     }
 }
 
@@ -733,14 +747,11 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
     ///   [`Self::redecide_pending`] decides it (12-17 ruling). Only a decided
     ///   relation moves C; only a decided conflict writes the flag.
     fn admit_commit(&self, qc: &QuorumCertificate) -> CommitAdmission {
-        match self.marker() {
+        let c_view = match self.marker() {
             Marker::Diverged { .. } => return CommitAdmission::Conflict,
-            Marker::Committed { view: at, .. } if at >= qc.view => {
-                return CommitAdmission::Extends;
-            }
-            Marker::Committed { .. } => {}
+            Marker::Committed { view, .. } => view,
             Marker::Genesis | Marker::Unavailable => return CommitAdmission::Extends,
-        }
+        };
         // A pending commit the last re-decide found to extend this C.
         if let (Marker::Committed { hash, .. }, Some(entry)) =
             (self.marker(), self.pending_map().get(&qc.view))
@@ -752,7 +763,19 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         let mut cursor = None;
         let mut budget = WALK_BUDGET;
         match self.relation(qc, &mut cursor, &mut budget) {
-            Verdict::Allow => CommitAdmission::Extends,
+            // Delta review 12-17 (b): only a commit above C's height at a
+            // higher view moves C; C itself or an ancestor of C is settled
+            // (C never moves down, the marker is never written below it).
+            Verdict::Allow if qc.view > c_view && self.above_c(qc.block_hash) => {
+                CommitAdmission::Extends
+            }
+            Verdict::Allow => {
+                let mut pending = self.pending_map();
+                if pending.remove(&qc.view).is_some() {
+                    self.set_pending_gauge(pending.len());
+                }
+                CommitAdmission::Settled
+            }
             Verdict::Refuse(reason) => {
                 self.record_divergence(qc, Verdict::Refuse(reason).label());
                 CommitAdmission::Conflict
@@ -802,7 +825,7 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
                 entry.cursor = cursor;
             }
             match verdict {
-                Verdict::Allow if qc.view <= c_view => {
+                Verdict::Allow if qc.view <= c_view || !self.above_c(qc.block_hash) => {
                     let mut pending = self.pending_map();
                     pending.remove(&qc.view);
                     self.set_pending_gauge(pending.len());
@@ -829,7 +852,15 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
     }
 
     fn pending_commits(&self) -> usize {
-        self.pending_map().len()
+        let held = self.pending_map().len();
+        if self
+            .pending_overflow
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            held.max(1)
+        } else {
+            held
+        }
     }
 
     fn committed_view(&self) -> Option<u64> {
@@ -846,6 +877,12 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         match self.marker() {
             Marker::Diverged { .. } => {}
             Marker::Committed { view: at, .. } if at >= view => {}
+            // C never moves to a lower height (delta review 12-17 (b)).
+            Marker::Committed { hash: head, .. }
+                if matches!(
+                    (self.links.link(hash), self.links.link(head)),
+                    (Some(new), Some(old)) if new.height < old.height
+                ) => {}
             _ => self.set(Marker::Committed { hash, view }),
         }
         // The commit written at `view` is decided; lower pending ones are
@@ -1433,6 +1470,132 @@ mod tests {
         if !cfg!(debug_assertions) {
             assert!(worst < std::time::Duration::from_millis(50), "{worst:?}");
         }
+    }
+
+    /// Delta review 12-17 (blocking): at start every ready source is
+    /// admitted against the C the previous one set. Marker main[20], the
+    /// snapshot's commit main[25] and a commit-domain lock on fork[24]
+    /// (branching at main[20]) both extend the START C; admitted in turn,
+    /// the second conflicts with the first: the divergence is recorded and
+    /// C is not raised past it.
+    #[test]
+    fn start_sources_that_both_extend_the_start_c_but_conflict_record_the_divergence() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 30, 1);
+        let mut fork = main[..=20].to_vec();
+        for height in 21..=24 {
+            let raw = encode(fork[height - 1], height as u64, 9);
+            let hash = alloy_primitives::keccak256(&raw);
+            store.put(hash, raw);
+            fork.push(hash);
+        }
+        let inputs = SeedInputs {
+            marker: Some(Ok(commit_qc(20, main[20]))),
+            snapshot_commit: Some(commit_qc(25, main[25])),
+            lock: Some(commit_qc(24, fork[24])),
+            head: Some(main[25]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let got = seed(&inputs, &seed_chain(store.clone()));
+        assert_eq!(got.marker, at(&main, 20));
+        let resolver =
+            MarkerResolver::new(got.marker, seed_chain(store)).with_seed_sources(got.others);
+        assert!(
+            matches!(resolver.marker(), Marker::Diverged { .. }),
+            "{:?}",
+            resolver.marker()
+        );
+        assert_eq!(resolver.committed_view(), None, "no marker floor raised");
+    }
+
+    /// Delta review 12-17 (blocking): when the conflicting source's header
+    /// is absent while the other decides, the evidence is kept pending
+    /// (votes wait), never dropped; its header then records the divergence.
+    #[test]
+    fn an_undecided_lower_start_source_stays_pending_until_decided() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 30, 1);
+        let mut fork = main[..=20].to_vec();
+        let mut raws = Vec::new();
+        for height in 21..=24 {
+            let raw = encode(fork[height - 1], height as u64, 9);
+            let hash = alloy_primitives::keccak256(&raw);
+            raws.push((hash, raw));
+            fork.push(hash);
+        }
+        let inputs = SeedInputs {
+            marker: Some(Ok(commit_qc(20, main[20]))),
+            snapshot_commit: Some(commit_qc(25, main[25])),
+            lock: Some(commit_qc(24, fork[24])),
+            head: Some(main[25]),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let got = seed(&inputs, &seed_chain(store.clone()));
+        let resolver = MarkerResolver::new(got.marker, seed_chain(store.clone()))
+            .with_seed_sources(got.others);
+        assert_eq!(resolver.marker(), at(&main, 25), "main[25] decided");
+        assert_eq!(
+            resolver.pending(),
+            vec![(24, fork[24])],
+            "kept, not dropped"
+        );
+        assert_eq!(
+            resolver.verdict(main[26], None),
+            Verdict::Wait(Wait::PendingCommit)
+        );
+        for (hash, raw) in raws {
+            store.put(hash, raw);
+        }
+        assert!(resolver.redecide_pending().is_empty());
+        assert!(matches!(resolver.marker(), Marker::Diverged { .. }));
+    }
+
+    /// Delta review 12-17 (b): a commit at a higher view of C's ancestor is
+    /// settled (nothing written), a commit at or below C's view off C's
+    /// chain is a conflict, and C never moves to a lower height.
+    #[test]
+    fn c_never_moves_down_and_a_lower_view_is_checked() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 30, 1);
+        let fork = build(&store, 30, 2);
+        let resolver = resolver(store.clone(), at(&main, 20));
+        assert_eq!(
+            resolver.admit_commit(&commit_qc(40, main[15])),
+            CommitAdmission::Settled
+        );
+        assert_eq!(resolver.marker(), at(&main, 20));
+        resolver.advance(main[15], 41);
+        assert_eq!(resolver.marker(), at(&main, 20), "advance never moves down");
+        assert_eq!(
+            resolver.admit_commit(&commit_qc(12, fork[18])),
+            CommitAdmission::Conflict,
+            "a lower view is checked, not taken"
+        );
+    }
+
+    /// Delta review 12-17 (c): a commit that cannot be held at the bound is
+    /// never re-presented, so votes keep waiting even after the held ones
+    /// are decided, until a restart.
+    #[test]
+    fn an_overflowed_pending_map_holds_votes_until_restart() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 20, 1);
+        let resolver = resolver(store, at(&main, 10));
+        for i in 0..=(PENDING_COMMITS_MAX as u64) {
+            let _ = resolver.admit_commit(&commit_qc(100 + i, B256::repeat_byte(0x70)));
+        }
+        resolver.pending_map().clear();
+        assert_eq!(
+            resolver.pending_commits(),
+            1,
+            "the overflow keeps the tick armed"
+        );
+        assert_eq!(
+            resolver.verdict(main[12], None),
+            Verdict::Wait(Wait::PendingCommit)
+        );
     }
 
     /// 12-17 ruling: a pending commit whose block turns out to be on another

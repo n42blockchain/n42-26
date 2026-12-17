@@ -12,6 +12,8 @@ Not for the pin. Draft for the version that carries the committed-head rule (dev
 
 A single node's flag does not by itself halt the others; the instruction is to freeze changes.
 
+Pending commit (n42-52 ruling 2026-12-17): the ERROR "a verified commit is pending ..." (the node waits to vote until it can place the commit against its committed head) lasting minutes is reported to the operations owner like a divergence report: steps 1-3 apply, nothing is deleted or restarted, and the owner decides. The ERROR "pending commits at their bound" means this node signs nothing until it is restarted; report it the same way before any restart.
+
 ## Connection allowlist (Profile-1 validators; devlog-284)
 - `N42_PEER_ALLOWLIST_MEMBERS` = every validator as `<index>=<peer id>`, including this node; `N42_PEER_ALLOWLIST_EXTRA` = the operator's relays, followers and observers.
 - A list requires `N42_P2P_KEY`. Give the key as `@file` (mode 0600, outside the datadir), never inline hex: an inline key gets a WARN at start.

@@ -308,6 +308,10 @@ pub enum CommitAdmission {
     /// proposals wait until [`CommittedHeadResolver::redecide_pending`]
     /// decides it (12-17 ruling, replacing "taken when undecidable").
     Pending,
+    /// The commit is consistent with C but does not move it up (C itself,
+    /// or an ancestor of C certified again at a later view): nothing is
+    /// written; C never moves to a lower height.
+    Settled,
     /// The commit conflicts with C: divergence. The marker is not written.
     Conflict,
 }

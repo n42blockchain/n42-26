@@ -1466,7 +1466,8 @@ impl ConsensusEngine {
                 );
                 return;
             }
-            crate::committed_head::CommitAdmission::Pending => return,
+            crate::committed_head::CommitAdmission::Pending
+            | crate::committed_head::CommitAdmission::Settled => return,
         }
         match self.vote_log.record_committed_head(commit_qc) {
             Ok(()) => {

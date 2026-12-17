@@ -76,6 +76,20 @@ Results: n42-consensus-service lib 621 passed, 7 ignored; n42-consensus all pass
 4. **LOW: a leader proposal can wait up to one 200 ms re-check tick** (`may_propose` is `&self`). Accepted.
 - The review also asked that the durable lock be named alongside the FCU under condition 3 (done above).
 
+## Delta review (opus, 12-17, ed33797d..9a5a1e6e): fixes
+- **Blocking: start sources were decided against the start C only.** `with_seed_sources` advanced C through every source that extended the start C, without re-checking against the C the previous one set, and `drop_pending_up_to` dropped lower undecided entries.
+  - Case: marker main[20], snapshot commit main[25] and a commit-domain lock fork[24] branching at main[20]. Both extended main[20], C ended at main[25], and no divergence was recorded.
+  - Fix: each ready source goes through `admit_commit` against the current C (as the engine's marker path does) and advances only on Extends. `drop_pending_up_to` is removed: an entry leaves only when proven C's ancestor or when it moves C.
+  - Tests: `start_sources_that_both_extend_the_start_c_but_conflict_record_the_divergence`, `an_undecided_lower_start_source_stays_pending_until_decided`.
+- **(b) A lower view, or a lower height, never moves C.**
+  - `admit_commit` used to return Extends for any commit at or below C's view without checking. It now always places the commit.
+  - A commit consistent with C but not above C's height returns the new `CommitAdmission::Settled`: nothing is written and the engine keeps its marker.
+  - `advance` never moves C to a lower height.
+  - Test: `c_never_moves_down_and_a_lower_view_is_checked`.
+- **(c) Overflow at the 64-entry cap.** A commit that cannot be held is an ERROR each time, and the node signs no vote and no proposal until it is restarted. The next start's seed checks the snapshot's last CommitQC again. Before, the commit was dropped with one ERROR a minute.
+  - Test: `an_overflowed_pending_map_holds_votes_until_restart`.
+- Not blocking, recorded as docs/01 issue 19: deep seed-source checks, the re-check timer reset by traffic, and the per-call budget in `admit_commit`. The header fetch by hash is issue 18.
+
 ## Next
 - Second review (opus, commit/vote path) before merge.
 - The rehearsal end-state numbers go to manual-inputs only after the coordinator confirms them.
