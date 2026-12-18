@@ -633,6 +633,33 @@ fn build_swarm_with_transports(
             transform,
         )
         .map_err(|e| eyre::eyre!("gossipsub behaviour error: {e}"))?;
+        if let Some(own_budget) = crate::gossip_backpressure::Budget::own_from_env() {
+            // The own-signed lane: the signer index from the H2 body (no
+            // BLS), the peer -> index map from the connection allowlist.
+            let index_of = crate::peer_allowlist::PeerAllowlist::from_env()
+                .map(|list| list.member_index)
+                .unwrap_or_default();
+            tracing::warn!(
+                peers = index_of.len(),
+                ?own_budget,
+                "PROTOTYPE gossip own-signed lane on"
+            );
+            gossipsub.set_own_lane(crate::gossip_backpressure::OwnLane {
+                signer_of: std::sync::Arc::new(|_topic, data| {
+                    use crate::h2_wire::H2Message;
+                    match crate::h2_wire::decode_gov5_gossip_message(data).ok()? {
+                        H2Message::Proposal(p) => Some(p.proposer),
+                        H2Message::Vote(v) | H2Message::CommitVote(v) => Some(v.voter),
+                        H2Message::Timeout(t) => Some(t.sender),
+                        H2Message::PrepareQc(_) | H2Message::NewView(_) | H2Message::Decide(_) => {
+                            None
+                        }
+                    }
+                }),
+                index_of,
+                budget: own_budget,
+            });
+        }
 
         gossipsub
             .with_peer_score(peer_score_params, thresholds)

@@ -60,6 +60,12 @@ impl Budget {
         Self::parse(&std::env::var("N42_GOSSIP_BACKPRESSURE").ok()?)
     }
 
+    /// `N42_GOSSIP_OWN_BUDGET=<messages per second>:<burst messages>`: the
+    /// own-signed lane per peer. Off when unset.
+    pub fn own_from_env() -> Option<Self> {
+        Self::parse(&std::env::var("N42_GOSSIP_OWN_BUDGET").ok()?)
+    }
+
     /// `N42_GOSSIP_MSG_BUDGET=<messages per second>:<burst messages>`: the
     /// per-message budget in the gossipsub inbound transform. Off when unset.
     pub fn messages_from_env() -> Option<Self> {
@@ -340,11 +346,36 @@ const LOCAL_DELIVERY_CAP: usize = 4096;
 
 type Overflow = Arc<Mutex<std::collections::VecDeque<(PeerId, gossipsub::Message)>>>;
 
+/// Reads the signer index of a message from its body (no signature check);
+/// `None` when the message has no single signer.
+pub type SignerOf = Arc<dyn Fn(&gossipsub::TopicHash, &[u8]) -> Option<u32> + Send + Sync>;
+
+/// The own-signed lane (coordinator ruling 2026-12-17): a message whose
+/// signer index equals the index mapped to the sending peer is charged to a
+/// small bucket of its own, sized for one member's own output, and never
+/// competes with the relayed traffic in the relay bucket. When the own
+/// bucket is empty the message falls back to the relay bucket. A wrong
+/// peer -> index mapping only costs that member the preference.
+#[derive(Clone)]
+pub struct OwnLane {
+    pub signer_of: SignerOf,
+    pub index_of: HashMap<PeerId, u32>,
+    pub budget: Budget,
+}
+
+#[derive(Clone)]
+struct OwnLaneState {
+    signer_of: SignerOf,
+    index_of: HashMap<PeerId, u32>,
+    buckets: Buckets,
+}
+
 /// The gossipsub inbound transform with the per-peer message budget.
 #[derive(Clone)]
 pub struct BudgetTransform {
     current: Arc<Mutex<Option<PeerId>>>,
     budget: Option<Buckets>,
+    own: Arc<Mutex<Option<OwnLaneState>>>,
     overflow: Overflow,
 }
 
@@ -353,12 +384,44 @@ impl BudgetTransform {
         Self {
             current: Arc::default(),
             budget: budget.map(|b| Buckets::with_metric(b, "n42_gossip_msg_budget_gap_ms")),
+            own: Arc::default(),
             overflow: Arc::default(),
         }
     }
 
     pub fn is_on(&self) -> bool {
         self.budget.is_some()
+    }
+
+    /// Installs (or replaces) the own-signed lane.
+    pub fn set_own_lane(&self, lane: OwnLane) {
+        *self.own.lock().unwrap_or_else(|p| p.into_inner()) = Some(OwnLaneState {
+            signer_of: lane.signer_of,
+            index_of: lane.index_of,
+            buckets: Buckets::with_metric(lane.budget, "n42_gossip_own_lane_gap_ms"),
+        });
+    }
+
+    /// Charges one message from `peer` to its own-signed lane if it is one
+    /// of the peer's own messages and the lane has room.
+    fn own_lane_takes(&self, peer: &PeerId, message: &gossipsub::Message, now: Instant) -> bool {
+        let own = self.own.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(lane) = own.as_ref() else {
+            return false;
+        };
+        let Some(index) = lane.index_of.get(peer) else {
+            return false;
+        };
+        if (lane.signer_of)(&message.topic, &message.data) != Some(*index) {
+            return false;
+        }
+        if lane.buckets.grant(peer, 1, now).is_ok() {
+            lane.buckets.debit(peer, 1);
+            metrics::counter!("n42_gossip_own_lane_total").increment(1);
+            return true;
+        }
+        metrics::counter!("n42_gossip_own_lane_full_total").increment(1);
+        false
     }
 }
 
@@ -379,7 +442,11 @@ impl gossipsub::DataTransform for BudgetTransform {
         let Some(peer) = *self.current.lock().unwrap_or_else(|p| p.into_inner()) else {
             return Ok(message);
         };
-        if buckets.grant(&peer, 1, Instant::now()).is_ok() {
+        let now = Instant::now();
+        if self.own_lane_takes(&peer, &message, now) {
+            return Ok(message);
+        }
+        if buckets.grant(&peer, 1, now).is_ok() {
             buckets.debit(&peer, 1);
             return Ok(message);
         }
@@ -408,6 +475,7 @@ type Inner = gossipsub::Behaviour<BudgetTransform>;
 /// gossipsub, told the sender of each RPC before it handles it.
 pub struct PeerTagged {
     inner: Inner,
+    transform: BudgetTransform,
     current: Arc<Mutex<Option<PeerId>>>,
     overflow: Overflow,
     local_ids: u64,
@@ -432,7 +500,9 @@ impl PeerTagged {
     ) -> Result<Self, &'static str> {
         let current = transform.current.clone();
         let overflow = transform.overflow.clone();
+        let handle = transform.clone();
         Ok(Self {
+            transform: handle,
             inner: gossipsub::Behaviour::new_with_transform(
                 authenticity,
                 config.clone(),
@@ -445,6 +515,12 @@ impl PeerTagged {
             seen: Default::default(),
             seen_order: Default::default(),
         })
+    }
+
+    /// Installs the own-signed lane (see [`OwnLane`]); a no-op for the
+    /// router while the message budget is off.
+    pub fn set_own_lane(&self, lane: OwnLane) {
+        self.transform.set_own_lane(lane);
     }
 
     /// `gossipsub::Behaviour::publish`, remembering the id so a copy handed

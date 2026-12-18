@@ -92,6 +92,11 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "manual: prototype flood measurement"]
 async fn gossip_backpressure_flood() {
+    // The signer index A writes into its garbage: 9 (no member, the relay
+    // lane) by default, 0 = its own index (the own-signed lane).
+    let garbage_signer: u8 =
+        std::env::var("FLOOD_GARBAGE_SIGNER").map_or(9, |v| v.parse().unwrap());
+    let old_c = std::env::var("FLOOD_OLD_C").is_ok_and(|v| v == "1");
     let rate: u64 = std::env::var("FLOOD_RATE").map_or(3500, |v| v.parse().unwrap());
     let seconds: u64 = std::env::var("FLOOD_SECONDS").map_or(20, |v| v.parse().unwrap());
     let genesis = alloy_primitives::B256::repeat_byte(0x42);
@@ -113,6 +118,30 @@ async fn gossip_backpressure_flood() {
         .collect();
     let peers: Vec<PeerId> = swarms.iter().map(|s| *s.local_peer_id()).collect();
     let mut addrs: Vec<Multiaddr> = Vec::new();
+    // Own-signed lane (ruling 2026-12-17), on with FLOOD_OWN_LANE=<msgs/s>:<burst>:
+    // the signer index is byte 1 of the payload (A stamps its own index on
+    // its garbage too), the peer -> index map is the node order.
+    if let Ok(raw) = std::env::var("FLOOD_OWN_LANE") {
+        let (rate, burst) = raw.split_once(':').unwrap();
+        let budget = n42_network::gossip_backpressure::Budget {
+            bytes_per_sec: rate.parse().unwrap(),
+            burst_bytes: burst.parse().unwrap(),
+        };
+        let index_of: std::collections::HashMap<PeerId, u32> = peers
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (*p, i as u32))
+            .collect();
+        for swarm in &mut swarms {
+            swarm.behaviour_mut().gossipsub.set_own_lane(
+                n42_network::gossip_backpressure::OwnLane {
+                    signer_of: std::sync::Arc::new(|_, data: &[u8]| data.get(1).map(|b| *b as u32)),
+                    index_of: index_of.clone(),
+                    budget,
+                },
+            );
+        }
+    }
     for swarm in &mut swarms {
         for g2 in n42_network::gossipsub::profile1::g2_topics(genesis, true) {
             swarm.behaviour_mut().gossipsub.subscribe(&g2).unwrap();
@@ -158,7 +187,12 @@ async fn gossip_backpressure_flood() {
                             if String::from_utf8_lossy(&message_id.0).starts_with("n42-local-over-budget/") {
                                 seen.local_over_budget += 1;
                             }
-                            let verdict = if kind == GARBAGE {
+                            // FLOOD_OLD_C=1: C is an honest old-version forwarder
+                            // that relays the flood unverified.
+                            let verdict = if kind == GARBAGE && old_c && index == 2 {
+                                seen.garbage += 1;
+                                gossipsub::MessageAcceptance::Accept
+                            } else if kind == GARBAGE {
                                 seen.garbage += 1;
                                 gossipsub::MessageAcceptance::Reject
                             } else {
@@ -194,7 +228,7 @@ async fn gossip_backpressure_flood() {
                             0 => {
                                 for _ in 0..rate / 100 {
                                     seq += 1;
-                                    let _ = g.gossipsub.publish(topic.clone(), payload(GARBAGE, 0, seq));
+                                    let _ = g.gossipsub.publish(topic.clone(), payload(GARBAGE, garbage_signer, seq));
                                 }
                                 if ticks.is_multiple_of(100) {
                                     let _ = g.gossipsub.publish(topic.clone(), payload(FLOODER_VOTE, 0, ticks / 100));
@@ -231,7 +265,8 @@ async fn gossip_backpressure_flood() {
     results.sort_by_key(|r| r.0);
 
     println!(
-        "FLOOD rate={rate}/s seconds={seconds} msg_budget={:?} byte_budget={:?}",
+        "FLOOD rate={rate}/s seconds={seconds} garbage_signer={garbage_signer} old_c={old_c} own_lane={:?} msg_budget={:?} byte_budget={:?}",
+        std::env::var("FLOOD_OWN_LANE").ok(),
         std::env::var("N42_GOSSIP_MSG_BUDGET").ok(),
         std::env::var("N42_GOSSIP_BACKPRESSURE").ok()
     );
@@ -248,9 +283,11 @@ async fn gossip_backpressure_flood() {
             })
             .collect();
         println!(
-            "{}: honest={} lat_ms p50={:.1} p99={:.1} max={:.1} flooder_votes={} garbage={} local_over_budget={} own_echo={} dup={} mesh={} slow_peer={} scores[{}]",
+            "{}: honest={} (from C {} D {}) lat_ms p50={:.1} p99={:.1} max={:.1} flooder_votes={} garbage={} local_over_budget={} own_echo={} dup={} mesh={} slow_peer={} scores[{}]",
             names[*index],
             seen.honest.len(),
+            seen.honest.iter().filter(|(s, _)| *s == 2).count(),
+            seen.honest.iter().filter(|(s, _)| *s == 3).count(),
             pct(l, 0.5),
             pct(l, 0.99),
             l.last().copied().unwrap_or(f64::NAN),
