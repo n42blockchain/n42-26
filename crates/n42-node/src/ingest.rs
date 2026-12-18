@@ -54,7 +54,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, Instant};
@@ -243,6 +243,9 @@ impl<P, N> StateNoncePool<P, N> {
     }
 }
 
+/// Connections inside `add_prevalidated` right now (perf breakdown).
+static ADMITTING: AtomicUsize = AtomicUsize::new(0);
+
 /// Unix seconds of the last "state nonces unreadable" ERROR line.
 static NONCE_READ_ERROR_LOGGED_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -258,6 +261,11 @@ where
         let mut senders: Vec<Address> = txs.iter().map(|tx| tx.sender()).collect();
         senders.sort_unstable();
         senders.dedup();
+        // Perf breakdown (TB21): how many connections are admitting at once, the
+        // state-nonce read and the pool insert, timed apart.
+        let admitting = ADMITTING.fetch_add(1, Ordering::Relaxed) + 1;
+        metrics::histogram!("n42_ingest_admitting_connections").record(admitting as f64);
+        let nonces_start = Instant::now();
         let nonces = match self.nonces.state_nonces(&senders) {
             Ok(nonces) => nonces,
             Err(error) => {
@@ -281,7 +289,14 @@ where
                 HashMap::new()
             }
         };
-        self.pool.add_prevalidated_with_nonces(txs, &nonces)
+        metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => "state_nonces")
+            .record(nonces_start.elapsed().as_secs_f64() * 1_000.0);
+        let insert_start = Instant::now();
+        let results = self.pool.add_prevalidated_with_nonces(txs, &nonces);
+        metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => "pool_insert")
+            .record(insert_start.elapsed().as_secs_f64() * 1_000.0);
+        ADMITTING.fetch_sub(1, Ordering::Relaxed);
+        results
     }
 
     fn pending_count(&self) -> usize {
@@ -918,7 +933,10 @@ where
 {
     // Set TCP_NODELAY for low latency
     stream.set_nodelay(true)?;
-    let peer = stream.peer_addr().map(|addr| addr.to_string()).unwrap_or_default();
+    let peer = stream
+        .peer_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_default();
 
     // Reuse one contiguous batch buffer and transaction offsets per connection.
     // A credit-gated batch still has to be drained to preserve wire framing.
@@ -931,13 +949,22 @@ where
     let mut hard_gate_logged = false;
     let mut soft_gate_logged = false;
     let mut leased_credit_remaining = 0usize;
+    // Perf breakdown (TB21): per-connection sums in microseconds, logged at close.
+    let mut conn_batches = 0u64;
+    let (mut conn_wait_us, mut conn_work_us, mut conn_ack_us) = (0u64, 0u64, 0u64);
 
     loop {
         // Read batch header: u32 LE num_txs
         let mut header = [0u8; 4];
+        let wait_start = Instant::now();
         if stream.read_exact(&mut header).await.is_err() {
             break; // Connection closed
         }
+        let header_wait = wait_start.elapsed();
+        metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => "header_wait")
+            .record(header_wait.as_secs_f64() * 1_000.0);
+        conn_wait_us += header_wait.as_micros() as u64;
+        let work_start = Instant::now();
         let header_value = u32::from_le_bytes(header);
         let frame_header = classify_ingest_header(header_value);
         if frame_header == IngestFrameHeader::Close {
@@ -1350,6 +1377,8 @@ where
         }
 
         let new_pending = pool.pending_count();
+        let ack_start = Instant::now();
+        conn_work_us += work_start.elapsed().as_micros() as u64;
         write_ack(
             &mut stream,
             accepted,
@@ -1360,8 +1389,23 @@ where
             credit_probe_enabled,
         )
         .await?;
+        metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => "ack_write")
+            .record(ack_start.elapsed().as_secs_f64() * 1_000.0);
+        conn_ack_us += ack_start.elapsed().as_micros() as u64;
+        conn_batches += 1;
     }
 
+    if conn_batches > 0 {
+        info!(
+            target: "n42::ingest",
+            %peer,
+            batches = conn_batches,
+            header_wait_ms = conn_wait_us / 1000,
+            work_ms = conn_work_us / 1000,
+            ack_ms = conn_ack_us / 1000,
+            "ingest connection pooled-batch breakdown"
+        );
+    }
     Ok(())
 }
 
