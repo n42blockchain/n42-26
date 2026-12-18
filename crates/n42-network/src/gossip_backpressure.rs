@@ -676,7 +676,16 @@ impl PeerTagged {
             if let Some((_, old)) = self.order.pop_front() {
                 self.seen.remove(&old);
                 self.local.remove(&old);
-                self.parked.remove(&old);
+                // A parked router copy whose verdict never came: close the
+                // router's pending entry explicitly (rs re-check).
+                if let Some(source) = self.parked.remove(&old) {
+                    self.inner.report_message_validation_result(
+                        &old,
+                        &source,
+                        gossipsub::MessageAcceptance::Ignore,
+                    );
+                    metrics::counter!("n42_gossip_over_budget_parked_expired_total").increment(1);
+                }
             }
         }
         if !self.seen.insert(id.clone()) {
