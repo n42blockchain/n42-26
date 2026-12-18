@@ -1,3 +1,4 @@
+
 //! W2 contract workload: presigned secp256k1 ERC-20 `transfer` calls over the
 //! node's plain binary ingest batch.
 //!
@@ -86,6 +87,14 @@ struct Args {
     /// Connections per endpoint.
     #[arg(long, default_value_t = 1)]
     connections: usize,
+    /// Batches of one sender group in flight at once (default 1). A group is
+    /// pinned to one connection, so its batches travel there in nonce order
+    /// and the node admits them in arrival order; with depth > 1 a refused
+    /// batch could let a later one of the same group in past the gap, so the
+    /// first refusal stops that group (reported, never retried) and every
+    /// later batch of it already in flight is counted if accepted.
+    #[arg(long, default_value_t = 1)]
+    group_depth: usize,
     /// Sends of one refused batch before it is given up on (20 ms apart); 0 = never.
     #[arg(long, default_value_t = 500)]
     max_attempts: u32,
@@ -141,7 +150,10 @@ fn hold_sender(
         let read_ack = |stream: &mut TcpStream| -> std::io::Result<()> {
             let mut ack = [0u8; 8];
             stream.read_exact(&mut ack)?;
-            held.fetch_add(u32::from_le_bytes(ack[..4].try_into().unwrap()) as u64, Ordering::Relaxed);
+            held.fetch_add(
+                u32::from_le_bytes(ack[..4].try_into().unwrap()) as u64,
+                Ordering::Relaxed,
+            );
             Ok(())
         };
         for index in receiver {
@@ -569,10 +581,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .flat_map(|endpoint| {
             let range = endpoint.rsplit_once(':').and_then(|(host, ports)| {
                 let (first, last) = ports.split_once('-')?;
-                Some((host.to_string(), first.parse::<u16>().ok()?, last.parse::<u16>().ok()?))
+                Some((
+                    host.to_string(),
+                    first.parse::<u16>().ok()?,
+                    last.parse::<u16>().ok()?,
+                ))
             });
             match range {
-                Some((host, first, last)) => (first..=last).map(|port| format!("{host}:{port}")).collect(),
+                Some((host, first, last)) => (first..=last)
+                    .map(|port| format!("{host}:{port}"))
+                    .collect(),
                 None => vec![endpoint.to_string()],
             }
         })
@@ -598,6 +616,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let count = connections.len();
     let accepted = Arc::new(AtomicU64::new(0));
     let deferred = Arc::new(AtomicU64::new(0));
+    let stopped_groups = Arc::new(AtomicU64::new(0));
+    let past_refusal = Arc::new(AtomicU64::new(0));
+    let depth = args.group_depth.max(1);
     let send_started = Instant::now();
     let workers: Vec<_> = connections
         .into_iter()
@@ -605,6 +626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(connection, endpoint)| {
             let (batches, accepted, deferred) =
                 (batches.clone(), accepted.clone(), deferred.clone());
+            let (stopped_groups, past_refusal) = (stopped_groups.clone(), past_refusal.clone());
             let (hold_channels, forwarded) = (hold_channels.clone(), forwarded.clone());
             let mut queue: VecDeque<usize> = (0..args.nonces as usize)
                 .flat_map(|nonce| {
@@ -625,6 +647,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // accepted first would leave a gap the pool cannot build from.
                 let mut blocked = HashSet::<usize>::new();
                 let mut held = VecDeque::<usize>::new();
+                // depth > 1: groups stopped at their first refusal.
+                let mut stopped = HashSet::<usize>::new();
                 loop {
                     while in_flight.len() < window {
                         let next = if let Some(index) = retry.pop_front() {
@@ -633,8 +657,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut picked = None;
                             while let Some(index) = queue.pop_front() {
                                 let group = index % groups;
+                                if stopped.contains(&group) {
+                                    continue;
+                                }
                                 if blocked.contains(&group)
-                                    || in_flight.iter().any(|i: &usize| i % groups == group)
+                                    || in_flight.iter().filter(|i: &&usize| *i % groups == group).count()
+                                        >= depth
                                 {
                                     held.push_back(index);
                                 } else {
@@ -665,6 +693,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.read_exact(&mut ack)?;
                     let count = u32::from_le_bytes(ack[..4].try_into().unwrap()) as u64;
                     let group = index % groups;
+                    if stopped.contains(&group) {
+                        // In flight behind a refused batch of its group.
+                        if count > 0 {
+                            past_refusal.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("GROUP-DEPTH: batch {index} of stopped group {group} accepted past a refused batch");
+                            accepted.fetch_add(count, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    if count == 0 && depth > 1 {
+                        deferred.fetch_add(1, Ordering::Relaxed);
+                        stopped.insert(group);
+                        stopped_groups.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("GROUP-DEPTH: batch {index} refused; group {group} stopped (depth {depth})");
+                        held.retain(|i| i % groups != group);
+                        continue;
+                    }
                     if count == 0 {
                         deferred.fetch_add(1, Ordering::Relaxed);
                         let tries = attempts.entry(index).or_default();
@@ -723,12 +768,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let elapsed = send_started.elapsed().as_secs_f64();
     let accepted = accepted.load(Ordering::Relaxed);
     println!(
-        "accepted {accepted}/{total_txs} txs in {elapsed:.2}s ({:.0} tx/s ingest), deferred batches {}",
+        "accepted {accepted}/{total_txs} txs in {elapsed:.2}s ({:.0} tx/s ingest), deferred batches {}, group depth {depth}, stopped groups {}, accepted past a refusal {}",
         accepted as f64 / elapsed,
-        deferred.load(Ordering::Relaxed)
+        deferred.load(Ordering::Relaxed),
+        stopped_groups.load(Ordering::Relaxed),
+        past_refusal.load(Ordering::Relaxed)
     );
     if args.hold_ingest.is_some() {
-        println!("hold: {} txs acked as held across the hold endpoints", held.load(Ordering::Relaxed));
+        println!(
+            "hold: {} txs acked as held across the hold endpoints",
+            held.load(Ordering::Relaxed)
+        );
     }
     Ok(())
 }
