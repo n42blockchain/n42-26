@@ -7,6 +7,7 @@ pub mod consensus_msg;
 pub mod dissemination;
 pub mod error;
 pub mod finalized_range;
+pub mod gossip_backpressure;
 pub mod gossipsub;
 pub mod gov5_block;
 pub mod gov5_rpc;

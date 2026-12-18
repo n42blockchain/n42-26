@@ -94,7 +94,7 @@ pub struct N42Behaviour {
     pub block_direct: libp2p::request_response::Behaviour<BlockDirectCodec>,
     /// Point-to-point consensus messaging (votes, proposals to specific validators).
     pub consensus_direct: libp2p::request_response::Behaviour<ConsensusDirectCodec>,
-    pub gossipsub: gossipsub::Behaviour,
+    pub gossipsub: crate::gossip_backpressure::PeerTagged,
     pub identify: libp2p::identify::Behaviour,
     pub state_sync: libp2p::request_response::Behaviour<StateSyncCodec>,
     /// Gov5 reliable block push, enabled inbound for observer compatibility.
@@ -612,9 +612,27 @@ fn build_swarm_with_transports(
         } else {
             gossipsub::MessageAuthenticity::Signed(key.clone())
         };
-        let mut gossipsub =
-            gossipsub::Behaviour::new(message_authenticity, gossipsub_config.clone())
-                .map_err(|e| eyre::eyre!("gossipsub behaviour error: {e}"))?;
+        // PROTOTYPE (proto/gossip-backpressure): the per-message budget runs
+        // in the inbound transform; off unless N42_GOSSIP_MSG_BUDGET is set.
+        let transform = crate::gossip_backpressure::BudgetTransform::new(
+            crate::gossip_backpressure::Budget::messages_from_env(),
+        );
+        let mut peer_score_params = peer_score_params;
+        if transform.is_on() {
+            // Release 1: an over-budget Err must be score-neutral (ruling
+            // 2026-12-17), so no topic scores invalid deliveries while the
+            // budget is on.
+            for topic in peer_score_params.topics.values_mut() {
+                topic.invalid_message_deliveries_weight = 0.0;
+            }
+            tracing::warn!("PROTOTYPE gossip message budget on; invalid-delivery weights 0");
+        }
+        let mut gossipsub = crate::gossip_backpressure::PeerTagged::new(
+            message_authenticity,
+            gossipsub_config.clone(),
+            transform,
+        )
+        .map_err(|e| eyre::eyre!("gossipsub behaviour error: {e}"))?;
 
         gossipsub
             .with_peer_score(peer_score_params, thresholds)
@@ -887,7 +905,63 @@ fn build_swarm_with_transports(
         })
     };
 
-    let swarm = if enable_gov5_tcp {
+    // PROTOTYPE (proto/gossip-backpressure, not for merge): with
+    // N42_GOSSIP_BACKPRESSURE set, the same transports are built by hand and
+    // every connection's muxer reads the inbound gossipsub substream through
+    // a per-peer token bucket (see `gossip_backpressure`). Off by default.
+    let swarm = if let Some(budget) = crate::gossip_backpressure::Budget::from_env() {
+        tracing::warn!(?budget, "PROTOTYPE gossip inbound backpressure on");
+        let buckets = crate::gossip_backpressure::Buckets::new(budget);
+        let quic_window = (
+            config.quic_max_stream_data,
+            config.quic_max_connection_data,
+            config.quic_max_concurrent_streams,
+        );
+        libp2p::SwarmBuilder::with_existing_identity(keypair.clone())
+            .with_tokio()
+            .with_other_transport(
+                move |key| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                    use libp2p::{Transport as _, core::muxing::StreamMuxerBox};
+                    let mut quic_config = libp2p::quic::Config::new(key);
+                    quic_config.max_stream_data = quic_window.0;
+                    quic_config.max_connection_data = quic_window.1;
+                    quic_config.max_concurrent_stream_limit = quic_window.2;
+                    let quic = libp2p::quic::tokio::Transport::new(quic_config)
+                        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+                    let base = if enable_gov5_tcp {
+                        let tcp = libp2p::tcp::tokio::Transport::new(
+                            libp2p::tcp::Config::default().nodelay(true),
+                        )
+                        .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+                        .authenticate(libp2p::noise::Config::new(key)?)
+                        .multiplex(libp2p::yamux::Config::default())
+                        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+                        quic.or_transport(tcp)
+                            .map(|either, _| either.into_inner())
+                            .boxed()
+                    } else {
+                        quic.boxed()
+                    };
+                    Ok(base.map(move |(peer, muxer), _| {
+                        (
+                            peer,
+                            StreamMuxerBox::new(crate::gossip_backpressure::ThrottledMuxer::new(
+                                muxer,
+                                peer,
+                                buckets.clone(),
+                            )),
+                        )
+                    }))
+                },
+            )
+            .map_err(|e| eyre::eyre!("backpressure transport error: {e}"))?
+            .with_behaviour(build_behaviour)
+            .map_err(|e| eyre::eyre!("swarm builder error: {e}"))?
+            .with_swarm_config(|cfg| {
+                cfg.with_idle_connection_timeout(config.idle_connection_timeout)
+            })
+            .build()
+    } else if enable_gov5_tcp {
         libp2p::SwarmBuilder::with_existing_identity(keypair.clone())
             .with_tokio()
             .with_tcp(
