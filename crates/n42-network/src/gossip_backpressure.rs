@@ -33,7 +33,7 @@ use libp2p::{
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     io,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -41,10 +41,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How many leading bytes of an inbound substream are inspected for the
-/// multistream-select protocol line before it is classed as not gossip.
-const SNIFF_BYTES: usize = 256;
 const MESHSUB: &[u8] = b"/meshsub/";
+const MULTISTREAM: &[u8] = b"/multistream/1.0.0";
+
+/// An unsigned LEB128 length prefix (multistream-select framing): the value
+/// and the bytes it took, or `None` when incomplete or malformed.
+fn read_uvarint(data: &[u8]) -> Option<(usize, usize)> {
+    let mut value = 0usize;
+    for (i, byte) in data.iter().take(9).enumerate() {
+        value |= usize::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Some((value, i + 1));
+        }
+    }
+    None
+}
 
 /// The budget: refill rate and bucket size, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -219,7 +230,8 @@ where
 }
 
 enum Mode {
-    /// Inbound, protocol not known yet: the leading bytes read so far.
+    /// Inbound, protocol not negotiated yet: the bytes this side has written
+    /// and not yet parsed (multistream-select replies).
     Sniffing(Vec<u8>),
     /// Inbound gossipsub: every read goes through the peer's bucket.
     Gossip,
@@ -250,14 +262,35 @@ impl<S> Throttled<S> {
         }
     }
 
-    fn sniff(&mut self, read: &[u8]) {
-        if let Mode::Sniffing(seen) = &mut self.mode {
-            seen.extend_from_slice(&read[..read.len().min(SNIFF_BYTES)]);
-            if seen.windows(MESHSUB.len()).any(|w| w == MESHSUB) {
-                self.mode = Mode::Gossip;
-            } else if seen.len() >= SNIFF_BYTES {
-                self.mode = Mode::Plain;
+    /// Classifies the substream by what THIS side (the listener) wrote
+    /// during multistream-select: the listener echoes the one protocol it
+    /// accepts and answers `na` to every refused proposal, so the first
+    /// echoed line other than the multistream header and `na` is the
+    /// negotiated protocol. The dialer's proposals cannot steer this (any
+    /// number of refused ones first only produce `na` lines).
+    fn sniff_written(&mut self, wrote: &[u8]) {
+        let Mode::Sniffing(pending) = &mut self.mode else {
+            return;
+        };
+        pending.extend_from_slice(wrote);
+        loop {
+            let Some((len, prefix)) = read_uvarint(pending) else {
+                return;
+            };
+            let Some(line) = pending.get(prefix..prefix + len) else {
+                return;
+            };
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            if line == MULTISTREAM || line == b"na" {
+                pending.drain(..prefix + len);
+                continue;
             }
+            self.mode = if line.starts_with(MESHSUB) {
+                Mode::Gossip
+            } else {
+                Mode::Plain
+            };
+            return;
         }
     }
 }
@@ -298,8 +331,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Throttled<S> {
                     buckets.debit(peer, read);
                 }
             }
-            Mode::Sniffing(_) => this.sniff(&buf[..read]),
-            Mode::Plain => {}
+            Mode::Sniffing(_) | Mode::Plain => {}
         }
         Poll::Ready(Ok(read))
     }
@@ -311,7 +343,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Throttled<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let this = &mut *self;
+        let polled = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let (Poll::Ready(Ok(wrote)), Mode::Sniffing(_)) = (&polled, &this.mode) {
+            this.sniff_written(&buf[..*wrote]);
+        }
+        polled
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -344,17 +381,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Throttled<S> {
 /// to the honest copies from other members (counted).
 const LOCAL_DELIVERY_CAP: usize = 4096;
 
+/// Prefix of the id under which an over-budget message is delivered locally;
+/// the router's id follows it.
+const LOCAL_PREFIX: &[u8] = b"n42-local-over-budget/";
+
 type Overflow = Arc<Mutex<std::collections::VecDeque<(PeerId, gossipsub::Message)>>>;
 
-/// Reads the signer index of a message from its body (no signature check);
-/// `None` when the message has no single signer.
-pub type SignerOf = Arc<dyn Fn(&gossipsub::TopicHash, &[u8]) -> Option<u32> + Send + Sync>;
+/// Reads `(kind, view, signer index)` from a message body without decoding
+/// its signature or certificates (rs review M: the budget is checked first,
+/// this runs only once the relay bucket is empty); `None` when the message
+/// has no single signer.
+pub type SignerOf =
+    Arc<dyn Fn(&gossipsub::TopicHash, &[u8]) -> Option<(u8, u64, u32)> + Send + Sync>;
 
-/// The own-signed lane (coordinator ruling 2026-12-17): a message whose
-/// signer index equals the index mapped to the sending peer is charged to a
-/// small bucket of its own, sized for one member's own output, and never
-/// competes with the relayed traffic in the relay bucket. When the own
-/// bucket is empty the message falls back to the relay bucket. A wrong
+/// The own-signed lane (coordinator ruling 2026-12-17): when a peer's relay
+/// bucket is empty, a message whose signer index equals the index mapped to
+/// that peer is charged to a small bucket of its own, sized for one member's
+/// own output, at most one copy per (kind, view) per peer (rs review), so
+/// relayed traffic never crowds out a member's own messages. A wrong
 /// peer -> index mapping only costs that member the preference.
 #[derive(Clone)]
 pub struct OwnLane {
@@ -363,11 +407,17 @@ pub struct OwnLane {
     pub budget: Budget,
 }
 
-#[derive(Clone)]
+/// (kind, view) pairs already charged to a peer's own lane, bounded FIFO.
+const OWN_CHARGED_CAP: usize = 256;
+
+/// Per peer: the (kind, view) pairs charged, as a set and in FIFO order.
+type Charged = (HashSet<(u8, u64)>, VecDeque<(u8, u64)>);
+
 struct OwnLaneState {
     signer_of: SignerOf,
     index_of: HashMap<PeerId, u32>,
     buckets: Buckets,
+    charged: HashMap<PeerId, Charged>,
 }
 
 /// The gossipsub inbound transform with the per-peer message budget.
@@ -375,6 +425,9 @@ struct OwnLaneState {
 pub struct BudgetTransform {
     current: Arc<Mutex<Option<PeerId>>>,
     budget: Option<Buckets>,
+    /// The topics the budget applies to (rs review B2: consensus only);
+    /// empty = none.
+    topics: Arc<Mutex<HashSet<gossipsub::TopicHash>>>,
     own: Arc<Mutex<Option<OwnLaneState>>>,
     overflow: Overflow,
 }
@@ -384,6 +437,7 @@ impl BudgetTransform {
         Self {
             current: Arc::default(),
             budget: budget.map(|b| Buckets::with_metric(b, "n42_gossip_msg_budget_gap_ms")),
+            topics: Arc::default(),
             own: Arc::default(),
             overflow: Arc::default(),
         }
@@ -393,35 +447,58 @@ impl BudgetTransform {
         self.budget.is_some()
     }
 
+    /// Sets the topics the budget applies to; every other topic is never
+    /// budgeted (blocks, transactions and blobs keep flowing).
+    pub fn set_budget_topics(&self, topics: impl IntoIterator<Item = gossipsub::TopicHash>) {
+        *self.topics.lock().unwrap_or_else(|p| p.into_inner()) = topics.into_iter().collect();
+    }
+
     /// Installs (or replaces) the own-signed lane.
     pub fn set_own_lane(&self, lane: OwnLane) {
         *self.own.lock().unwrap_or_else(|p| p.into_inner()) = Some(OwnLaneState {
             signer_of: lane.signer_of,
             index_of: lane.index_of,
             buckets: Buckets::with_metric(lane.budget, "n42_gossip_own_lane_gap_ms"),
+            charged: HashMap::new(),
         });
     }
 
     /// Charges one message from `peer` to its own-signed lane if it is one
-    /// of the peer's own messages and the lane has room.
+    /// of the peer's own messages, the first of its (kind, view), and the
+    /// lane has room.
     fn own_lane_takes(&self, peer: &PeerId, message: &gossipsub::Message, now: Instant) -> bool {
-        let own = self.own.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(lane) = own.as_ref() else {
+        let mut own = self.own.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(lane) = own.as_mut() else {
             return false;
         };
-        let Some(index) = lane.index_of.get(peer) else {
+        let Some(index) = lane.index_of.get(peer).copied() else {
             return false;
         };
-        if (lane.signer_of)(&message.topic, &message.data) != Some(*index) {
+        let Some((kind, view, signer)) = (lane.signer_of)(&message.topic, &message.data) else {
+            return false;
+        };
+        if signer != index {
             return false;
         }
-        if lane.buckets.grant(peer, 1, now).is_ok() {
-            lane.buckets.debit(peer, 1);
-            metrics::counter!("n42_gossip_own_lane_total").increment(1);
-            return true;
+        let (set, order) = lane.charged.entry(*peer).or_default();
+        if set.contains(&(kind, view)) {
+            metrics::counter!("n42_gossip_own_lane_repeat_total").increment(1);
+            return false;
         }
-        metrics::counter!("n42_gossip_own_lane_full_total").increment(1);
-        false
+        if lane.buckets.grant(peer, 1, now).is_err() {
+            metrics::counter!("n42_gossip_own_lane_full_total").increment(1);
+            return false;
+        }
+        lane.buckets.debit(peer, 1);
+        set.insert((kind, view));
+        order.push_back((kind, view));
+        if order.len() > OWN_CHARGED_CAP
+            && let Some(old) = order.pop_front()
+        {
+            set.remove(&old);
+        }
+        metrics::counter!("n42_gossip_own_lane_total").increment(1);
+        true
     }
 }
 
@@ -442,12 +519,21 @@ impl gossipsub::DataTransform for BudgetTransform {
         let Some(peer) = *self.current.lock().unwrap_or_else(|p| p.into_inner()) else {
             return Ok(message);
         };
-        let now = Instant::now();
-        if self.own_lane_takes(&peer, &message, now) {
+        if !self
+            .topics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&message.topic)
+        {
             return Ok(message);
         }
+        // The relay bucket first: no decode at all while it has room.
+        let now = Instant::now();
         if buckets.grant(&peer, 1, now).is_ok() {
             buckets.debit(&peer, 1);
+            return Ok(message);
+        }
+        if self.own_lane_takes(&peer, &message, now) {
             return Ok(message);
         }
         // Distinct from verification failures (n42_profile1_gossip_validation_total).
@@ -478,19 +564,24 @@ pub struct PeerTagged {
     transform: BudgetTransform,
     current: Arc<Mutex<Option<PeerId>>>,
     overflow: Overflow,
-    local_ids: u64,
-    /// The router's message-id function, to recognise copies already seen.
+    /// The router's message-id function and seen TTL.
     config: gossipsub::Config,
-    /// Ids this node published or has seen delivered (bounded, FIFO): the
-    /// local over-budget path skips them, because it runs before the
-    /// router's own seen check and would otherwise hand back duplicates and
-    /// this node's own messages.
-    seen: std::collections::HashSet<gossipsub::MessageId>,
-    seen_order: std::collections::VecDeque<gossipsub::MessageId>,
+    /// Ids this node published or has had delivered, for the router's seen
+    /// TTL (`duplicate_cache_time`): the local over-budget path skips them,
+    /// because it runs before the router's own seen check.
+    seen: HashSet<gossipsub::MessageId>,
+    /// Ids delivered on the local over-budget path, with the node's verdict
+    /// once reported (rs review B1): when the router later delivers the same
+    /// message from another peer, the wrapper reports that verdict itself
+    /// (so the router forwards or drops it) and the node does not see it
+    /// twice.
+    local: HashMap<gossipsub::MessageId, Option<gossipsub::MessageAcceptance>>,
+    /// Expiry order of `seen` and `local`.
+    order: VecDeque<(Instant, gossipsub::MessageId)>,
 }
 
-/// How many recent ids the local over-budget path remembers.
-const SEEN_CAP: usize = 1 << 16;
+/// Hard cap on remembered ids, whatever the TTL.
+const SEEN_CAP: usize = 1 << 20;
 
 impl PeerTagged {
     pub fn new(
@@ -510,10 +601,10 @@ impl PeerTagged {
             )?,
             current,
             overflow,
-            local_ids: 0,
             config,
-            seen: Default::default(),
-            seen_order: Default::default(),
+            seen: HashSet::new(),
+            local: HashMap::new(),
+            order: VecDeque::new(),
         })
     }
 
@@ -521,6 +612,11 @@ impl PeerTagged {
     /// router while the message budget is off.
     pub fn set_own_lane(&self, lane: OwnLane) {
         self.transform.set_own_lane(lane);
+    }
+
+    /// The topics the message budget applies to.
+    pub fn set_budget_topics(&self, topics: impl IntoIterator<Item = gossipsub::TopicHash>) {
+        self.transform.set_budget_topics(topics);
     }
 
     /// `gossipsub::Behaviour::publish`, remembering the id so a copy handed
@@ -531,21 +627,45 @@ impl PeerTagged {
         data: impl Into<Vec<u8>>,
     ) -> Result<gossipsub::MessageId, gossipsub::PublishError> {
         let id = self.inner.publish(topic, data)?;
-        self.remember(id.clone());
+        self.remember(id.clone(), Instant::now());
         Ok(id)
     }
 
+    /// `gossipsub::Behaviour::report_message_validation_result`; for a
+    /// locally delivered over-budget message it records the verdict instead
+    /// (the router does not hold that message).
+    pub fn report_message_validation_result(
+        &mut self,
+        msg_id: &gossipsub::MessageId,
+        propagation_source: &PeerId,
+        acceptance: gossipsub::MessageAcceptance,
+    ) -> bool {
+        if let Some(real) = msg_id.0.strip_prefix(LOCAL_PREFIX) {
+            if let Some(verdict) = self.local.get_mut(&gossipsub::MessageId::new(real)) {
+                *verdict = Some(acceptance);
+            }
+            return false;
+        }
+        self.inner
+            .report_message_validation_result(msg_id, propagation_source, acceptance)
+    }
+
     /// Records `id`; false if it was already known.
-    fn remember(&mut self, id: gossipsub::MessageId) -> bool {
+    fn remember(&mut self, id: gossipsub::MessageId, now: Instant) -> bool {
+        let ttl = self.config.duplicate_cache_time();
+        while let Some((at, _)) = self.order.front() {
+            if now.saturating_duration_since(*at) <= ttl && self.order.len() < SEEN_CAP {
+                break;
+            }
+            if let Some((_, old)) = self.order.pop_front() {
+                self.seen.remove(&old);
+                self.local.remove(&old);
+            }
+        }
         if !self.seen.insert(id.clone()) {
             return false;
         }
-        self.seen_order.push_back(id);
-        if self.seen_order.len() > SEEN_CAP
-            && let Some(old) = self.seen_order.pop_front()
-        {
-            self.seen.remove(&old);
-        }
+        self.order.push_back((now, id));
         true
     }
 }
@@ -630,6 +750,7 @@ impl NetworkBehaviour for PeerTagged {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        let now = Instant::now();
         loop {
             let next = self
                 .overflow
@@ -637,29 +758,54 @@ impl NetworkBehaviour for PeerTagged {
                 .unwrap_or_else(|p| p.into_inner())
                 .pop_front();
             let Some((peer, message)) = next else { break };
-            if !self.remember(self.config.message_id(&message)) {
+            let real = self.config.message_id(&message);
+            if !self.remember(real.clone(), now) {
                 metrics::counter!("n42_gossip_over_budget_local_known_total").increment(1);
                 continue;
             }
-            self.local_ids += 1;
+            self.local.insert(real.clone(), None);
             metrics::counter!("n42_gossip_over_budget_local_delivered_total").increment(1);
+            let mut local_id = LOCAL_PREFIX.to_vec();
+            local_id.extend_from_slice(&real.0);
             return Poll::Ready(ToSwarm::GenerateEvent(gossipsub::Event::Message {
                 propagation_source: peer,
-                message_id: gossipsub::MessageId::from(format!(
-                    "n42-local-over-budget/{}",
-                    self.local_ids
-                )),
+                message_id: gossipsub::MessageId(local_id),
                 message,
             }));
         }
-        let polled = self.inner.poll(cx);
-        if let Poll::Ready(ToSwarm::GenerateEvent(gossipsub::Event::Message {
-            message_id, ..
-        })) = &polled
-        {
-            self.remember(message_id.clone());
+        loop {
+            let polled = self.inner.poll(cx);
+            if let Poll::Ready(ToSwarm::GenerateEvent(gossipsub::Event::Message {
+                propagation_source,
+                message_id,
+                ..
+            })) = &polled
+            {
+                self.remember(message_id.clone(), now);
+                match self.local.get(message_id) {
+                    // Already delivered on the local path and judged: settle
+                    // the router's copy with that verdict, do not deliver it
+                    // again.
+                    Some(Some(verdict)) => {
+                        let (id, source, verdict) =
+                            (message_id.clone(), *propagation_source, *verdict);
+                        self.inner
+                            .report_message_validation_result(&id, &source, verdict);
+                        metrics::counter!("n42_gossip_over_budget_router_copy_settled_total")
+                            .increment(1);
+                        continue;
+                    }
+                    // Without validation the router forwarded already.
+                    Some(None) if !self.config.validate_messages() => {
+                        metrics::counter!("n42_gossip_over_budget_router_copy_settled_total")
+                            .increment(1);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            return polled;
         }
-        polled
     }
 }
 
@@ -718,26 +864,84 @@ mod tests {
         assert_eq!(buckets.grant(&PeerId::random(), 100, t0), Ok(100));
     }
 
-    fn negotiated(protocol: &str, payload: usize) -> Vec<u8> {
-        let mut bytes = b"\x13/multistream/1.0.0\n".to_vec();
-        bytes.push(protocol.len() as u8 + 1);
-        bytes.extend_from_slice(protocol.as_bytes());
+    /// A substream as the listener sees it: the dialer's bytes to read, and
+    /// what this side writes.
+    struct TestIo {
+        read: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl AsyncRead for TestIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.read).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for TestIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn line(text: &str) -> Vec<u8> {
+        let mut bytes = vec![text.len() as u8 + 1];
+        bytes.extend_from_slice(text.as_bytes());
         bytes.push(b'\n');
-        bytes.extend(std::iter::repeat_n(7u8, payload));
         bytes
     }
+
+    /// An inbound substream after multistream-select in which this side
+    /// (the listener) wrote `replies`; `payload` dialer bytes remain to read.
+    async fn listener(
+        replies: &[&str],
+        payload: Vec<u8>,
+        owner: Option<(PeerId, Buckets)>,
+    ) -> Throttled<TestIo> {
+        use futures::AsyncWriteExt;
+        let mut stream = Throttled::new(
+            TestIo {
+                read: Cursor::new(payload),
+                written: Vec::new(),
+            },
+            owner,
+        );
+        for reply in replies {
+            stream.write_all(&line(reply)).await.unwrap();
+        }
+        stream
+    }
+
+    const ACCEPT_MESHSUB: &[&str] = &["/multistream/1.0.0", "/meshsub/1.1.0"];
 
     #[tokio::test]
     async fn an_inbound_meshsub_substream_is_read_at_the_budget_rate() {
         let buckets = budget(10_000.0, 1_000.0);
         let peer = PeerId::random();
-        let data = negotiated("/meshsub/1.1.0", 20_000);
-        let total = data.len();
-        let mut stream = Throttled::new(Cursor::new(data), Some((peer, buckets.clone())));
+        let mut stream = listener(
+            ACCEPT_MESHSUB,
+            vec![7; 20_000],
+            Some((peer, buckets.clone())),
+        )
+        .await;
         let start = tokio::time::Instant::now();
         let mut out = Vec::new();
         stream.read_to_end(&mut out).await.unwrap();
-        assert_eq!(out.len(), total, "nothing dropped");
+        assert_eq!(out.len(), 20_000, "nothing dropped");
         let took = start.elapsed();
         // About (20,000 - 1,000 burst) / 10,000 per second.
         assert!(
@@ -746,20 +950,49 @@ mod tests {
         );
     }
 
+    /// rs review B3: refused proposals before `/meshsub/` (any number) do
+    /// not escape the throttle, and dialer bytes that merely contain
+    /// `/meshsub/` do not make another protocol's stream throttled.
     #[tokio::test]
-    async fn other_protocols_and_outbound_substreams_are_not_throttled() {
+    async fn the_class_follows_the_listener_reply_not_the_dialer_bytes() {
         let buckets = budget(10.0, 10.0);
         let peer = PeerId::random();
-        let data = negotiated("/n42/block-direct/1", 50_000);
-        let mut inbound = Throttled::new(Cursor::new(data.clone()), Some((peer, buckets.clone())));
+        let mut replies = vec!["/multistream/1.0.0"];
+        replies.extend(std::iter::repeat_n("na", 300));
+        replies.push("/meshsub/1.1.0");
+        let stream = listener(&replies, Vec::new(), Some((peer, buckets.clone()))).await;
+        assert!(matches!(stream.mode, Mode::Gossip));
+        let mut data = b"/meshsub/1.1.0\n".repeat(10);
+        data.extend(vec![7; 50_000]);
+        let mut other = listener(
+            &["/multistream/1.0.0", "/n42/block-direct/1"],
+            data.clone(),
+            Some((peer, buckets.clone())),
+        )
+        .await;
+        assert!(matches!(other.mode, Mode::Plain));
         let start = tokio::time::Instant::now();
         let mut out = Vec::new();
-        inbound.read_to_end(&mut out).await.unwrap();
+        other.read_to_end(&mut out).await.unwrap();
         assert_eq!(out.len(), data.len());
         assert!(start.elapsed() < Duration::from_millis(5));
-        let mut outbound = Throttled::new(Cursor::new(negotiated("/meshsub/1.1.0", 50_000)), None);
+    }
+
+    #[tokio::test]
+    async fn outbound_substreams_are_not_throttled() {
+        let buckets = budget(10.0, 10.0);
+        let mut outbound = Throttled::new(
+            TestIo {
+                read: Cursor::new(vec![7; 50_000]),
+                written: Vec::new(),
+            },
+            None,
+        );
+        let _ = buckets;
+        let start = tokio::time::Instant::now();
         let mut out = Vec::new();
         outbound.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out.len(), 50_000);
         assert!(start.elapsed() < Duration::from_millis(5));
     }
 
@@ -770,12 +1003,123 @@ mod tests {
     async fn an_honest_burst_of_3n_plus_4_messages_never_waits() {
         let buckets = budget(256.0 * 1024.0, 1024.0 * 1024.0);
         let peer = PeerId::random();
-        let data = negotiated("/meshsub/1.1.0", 25 * 330);
-        let mut stream = Throttled::new(Cursor::new(data), Some((peer, buckets.clone())));
+        let mut stream = listener(
+            ACCEPT_MESHSUB,
+            vec![7; 25 * 330],
+            Some((peer, buckets.clone())),
+        )
+        .await;
         let start = tokio::time::Instant::now();
         let mut out = Vec::new();
         stream.read_to_end(&mut out).await.unwrap();
         assert!(start.elapsed() < Duration::from_millis(5));
         assert_eq!(buckets.longest_wait(&peer), Duration::ZERO);
+    }
+
+    fn raw(topic: &gossipsub::TopicHash, data: Vec<u8>) -> gossipsub::RawMessage {
+        gossipsub::RawMessage {
+            source: None,
+            data,
+            sequence_number: None,
+            topic: topic.clone(),
+            signature: None,
+            key: None,
+            validated: false,
+        }
+    }
+
+    fn transform_from(peer: PeerId, rate: f64, burst: f64) -> BudgetTransform {
+        let transform = BudgetTransform::new(Some(Budget {
+            bytes_per_sec: rate,
+            burst_bytes: burst,
+        }));
+        *transform.current.lock().unwrap() = Some(peer);
+        transform
+    }
+
+    /// rs review B2: only the configured (consensus) topics are budgeted.
+    #[test]
+    fn only_the_budget_topics_are_charged() {
+        use gossipsub::DataTransform;
+        let peer = PeerId::random();
+        let consensus = gossipsub::TopicHash::from_raw("consensus");
+        let blocks = gossipsub::TopicHash::from_raw("blocks");
+        let transform = transform_from(peer, 0.001, 2.0);
+        transform.set_budget_topics([consensus.clone()]);
+        for _ in 0..50 {
+            assert!(transform.inbound_transform(raw(&blocks, vec![1])).is_ok());
+        }
+        assert!(
+            transform
+                .inbound_transform(raw(&consensus, vec![1]))
+                .is_ok()
+        );
+        assert!(
+            transform
+                .inbound_transform(raw(&consensus, vec![1]))
+                .is_ok()
+        );
+        assert!(
+            transform
+                .inbound_transform(raw(&consensus, vec![1]))
+                .is_err()
+        );
+        assert!(transform.inbound_transform(raw(&blocks, vec![1])).is_ok());
+    }
+
+    /// Ruling 2026-12-17 + rs review: once the relay bucket is empty a
+    /// peer's own messages take its own lane, one copy per (kind, view);
+    /// a relayed message (another signer) and a repeat do not.
+    #[test]
+    fn the_own_lane_takes_one_copy_per_kind_and_view_of_the_peers_own_messages() {
+        use gossipsub::DataTransform;
+        let peer = PeerId::random();
+        let topic = gossipsub::TopicHash::from_raw("consensus");
+        let transform = transform_from(peer, 0.001, 1.0);
+        transform.set_budget_topics([topic.clone()]);
+        transform.set_own_lane(OwnLane {
+            // data = [kind, view, signer]
+            signer_of: Arc::new(|_, d: &[u8]| Some((d[0], u64::from(d[1]), u32::from(d[2])))),
+            index_of: HashMap::from([(peer, 4)]),
+            budget: Budget {
+                bytes_per_sec: 0.001,
+                burst_bytes: 10.0,
+            },
+        });
+        // Relay bucket: one message.
+        assert!(
+            transform
+                .inbound_transform(raw(&topic, vec![2, 1, 9]))
+                .is_ok()
+        );
+        // Relayed (signer 9): over budget.
+        assert!(
+            transform
+                .inbound_transform(raw(&topic, vec![2, 1, 9]))
+                .is_err()
+        );
+        // Own (signer 4): own lane, once per (kind, view).
+        assert!(
+            transform
+                .inbound_transform(raw(&topic, vec![2, 1, 4]))
+                .is_ok()
+        );
+        assert!(
+            transform
+                .inbound_transform(raw(&topic, vec![2, 1, 4]))
+                .is_err()
+        );
+        assert!(
+            transform
+                .inbound_transform(raw(&topic, vec![3, 1, 4]))
+                .is_ok()
+        );
+        assert!(
+            transform
+                .inbound_transform(raw(&topic, vec![2, 2, 4]))
+                .is_ok()
+        );
+        // Over budget messages wait for local delivery, none dropped.
+        assert_eq!(transform.overflow.lock().unwrap().len(), 2);
     }
 }

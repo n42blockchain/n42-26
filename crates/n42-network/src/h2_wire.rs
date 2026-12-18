@@ -217,6 +217,44 @@ pub fn decode_message(data: &[u8]) -> Result<H2Message, H2WireError> {
     }
 }
 
+/// `(kind, view, signer index)` of a single-signer H2 message (Proposal,
+/// Vote, CommitVote, Timeout) read from the envelope header and the leading
+/// fixed fields only: no signature, no certificate decode (PROTOTYPE, gossip
+/// own-signed lane). `None` for other kinds or malformed input.
+pub fn peek_signer(data: &[u8]) -> Option<(u8, u64, u32)> {
+    let (&kind_byte, rest) = data.split_first()?;
+    let kind = H2MessageKind::try_from(kind_byte).ok()?;
+    let (payload, _) = read_bytes(rest, MAX_ENVELOPE_PAYLOAD).ok()?;
+    let mut offset = 0;
+    let view = read_u64(payload, &mut offset).ok()?;
+    let signer = match kind {
+        H2MessageKind::Proposal => {
+            read_bytes_at(payload, &mut offset, 32).ok()?;
+            read_bytes_at(payload, &mut offset, MAX_QC).ok()?;
+            read_u32(payload, &mut offset).ok()?
+        }
+        H2MessageKind::Vote | H2MessageKind::CommitVote => {
+            read_bytes_at(payload, &mut offset, 32).ok()?;
+            read_u32(payload, &mut offset).ok()?
+        }
+        H2MessageKind::Timeout => {
+            read_bytes_at(payload, &mut offset, MAX_QC).ok()?;
+            read_u32(payload, &mut offset).ok()?
+        }
+        _ => return None,
+    };
+    Some((kind_byte, view, signer))
+}
+
+/// [`peek_signer`] on gov5's Snappy gossip block; skips (returns `None`)
+/// anything that would decompress to more than `max_decoded` bytes.
+pub fn peek_gov5_gossip_signer(data: &[u8], max_decoded: usize) -> Option<(u8, u64, u32)> {
+    if snap::raw::decompress_len(data).ok()? > max_decoded {
+        return None;
+    }
+    peek_signer(&crate::snappy_pool::raw_decompress(data).ok()?)
+}
+
 pub fn encode_message(message: &H2Message) -> Result<Vec<u8>, H2WireError> {
     let payload = match message {
         H2Message::Proposal(value) => encode_proposal(value)?,

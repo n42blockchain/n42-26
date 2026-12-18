@@ -135,12 +135,23 @@ async fn gossip_backpressure_flood() {
         for swarm in &mut swarms {
             swarm.behaviour_mut().gossipsub.set_own_lane(
                 n42_network::gossip_backpressure::OwnLane {
-                    signer_of: std::sync::Arc::new(|_, data: &[u8]| data.get(1).map(|b| *b as u32)),
+                    // (kind, view = seq, signer = byte 1)
+                    signer_of: std::sync::Arc::new(|_, data: &[u8]| {
+                        let (kind, sender, seq, _) = parse(data);
+                        Some((kind, seq, u32::from(sender)))
+                    }),
                     index_of: index_of.clone(),
                     budget,
                 },
             );
         }
+    }
+    for swarm in &mut swarms {
+        // rs review B2: the budget applies to the consensus topic only.
+        swarm
+            .behaviour()
+            .gossipsub
+            .set_budget_topics([topic.hash()]);
     }
     for swarm in &mut swarms {
         for g2 in n42_network::gossipsub::profile1::g2_topics(genesis, true) {
