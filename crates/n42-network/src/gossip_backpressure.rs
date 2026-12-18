@@ -281,7 +281,11 @@ impl<S> Throttled<S> {
                 return;
             };
             let line = line.strip_suffix(b"\n").unwrap_or(line);
-            if line == MULTISTREAM || line == b"na" {
+            // Only an echoed single protocol line decides (rs re-review B3):
+            // the header, `na`, an `ls` reply (a nested list, which does not
+            // start with '/' and holds inner newlines) or anything else
+            // keeps the stream unclassified.
+            if line == MULTISTREAM || !line.starts_with(b"/") || line.contains(&b'\n') {
                 pending.drain(..prefix + len);
                 continue;
             }
@@ -576,7 +580,11 @@ pub struct PeerTagged {
     /// (so the router forwards or drops it) and the node does not see it
     /// twice.
     local: HashMap<gossipsub::MessageId, Option<gossipsub::MessageAcceptance>>,
-    /// Expiry order of `seen` and `local`.
+    /// Router copies of locally delivered messages whose verdict has not
+    /// been reported yet (rs re-review): held until it is, then settled
+    /// with it, so the node never sees the message twice.
+    parked: HashMap<gossipsub::MessageId, PeerId>,
+    /// Expiry order of `seen`, `local` and `parked`.
     order: VecDeque<(Instant, gossipsub::MessageId)>,
 }
 
@@ -604,6 +612,7 @@ impl PeerTagged {
             config,
             seen: HashSet::new(),
             local: HashMap::new(),
+            parked: HashMap::new(),
             order: VecDeque::new(),
         })
     }
@@ -641,8 +650,15 @@ impl PeerTagged {
         acceptance: gossipsub::MessageAcceptance,
     ) -> bool {
         if let Some(real) = msg_id.0.strip_prefix(LOCAL_PREFIX) {
-            if let Some(verdict) = self.local.get_mut(&gossipsub::MessageId::new(real)) {
+            let real = gossipsub::MessageId::new(real);
+            if let Some(verdict) = self.local.get_mut(&real) {
                 *verdict = Some(acceptance);
+            }
+            if let Some(source) = self.parked.remove(&real) {
+                metrics::counter!("n42_gossip_over_budget_router_copy_settled_total").increment(1);
+                return self
+                    .inner
+                    .report_message_validation_result(&real, &source, acceptance);
             }
             return false;
         }
@@ -660,6 +676,7 @@ impl PeerTagged {
             if let Some((_, old)) = self.order.pop_front() {
                 self.seen.remove(&old);
                 self.local.remove(&old);
+                self.parked.remove(&old);
             }
         }
         if !self.seen.insert(id.clone()) {
@@ -799,6 +816,12 @@ impl NetworkBehaviour for PeerTagged {
                     Some(None) if !self.config.validate_messages() => {
                         metrics::counter!("n42_gossip_over_budget_router_copy_settled_total")
                             .increment(1);
+                        continue;
+                    }
+                    // Verdict still pending: park the router's copy until it
+                    // is reported.
+                    Some(None) => {
+                        self.parked.insert(message_id.clone(), *propagation_source);
                         continue;
                     }
                     _ => {}
@@ -976,6 +999,25 @@ mod tests {
         other.read_to_end(&mut out).await.unwrap();
         assert_eq!(out.len(), data.len());
         assert!(start.elapsed() < Duration::from_millis(5));
+    }
+
+    /// rs re-review B3: an `ls` reply (a nested protocol list) before the
+    /// accepted `/meshsub/` does not settle the class as Plain.
+    #[tokio::test]
+    async fn an_ls_reply_keeps_the_stream_unclassified() {
+        use futures::AsyncWriteExt;
+        let buckets = budget(10.0, 10.0);
+        let peer = PeerId::random();
+        let mut stream = listener(&["/multistream/1.0.0"], Vec::new(), Some((peer, buckets))).await;
+        let mut inner = line("/meshsub/1.1.0");
+        inner.extend(line("/ipfs/id/1.0.0"));
+        let mut list = vec![inner.len() as u8 + 1];
+        list.extend(inner);
+        list.push(b'\n');
+        stream.write_all(&list).await.unwrap();
+        assert!(matches!(stream.mode, Mode::Sniffing(_)));
+        stream.write_all(&line("/meshsub/1.1.0")).await.unwrap();
+        assert!(matches!(stream.mode, Mode::Gossip));
     }
 
     #[tokio::test]

@@ -636,6 +636,7 @@ fn build_swarm_with_transports(
         // rs review B2: the budget applies to the consensus topics only.
         gossipsub.set_budget_topics([
             crate::gossipsub::topics::gov5_h2_topic(genesis_hash).hash(),
+            crate::gossipsub::topics::h2_v4_topic().hash(),
             consensus_topic().hash(),
         ]);
         if let Some(own_budget) = crate::gossip_backpressure::Budget::own_from_env() {

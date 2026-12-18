@@ -100,10 +100,8 @@ async fn gossip_backpressure_flood() {
     let rate: u64 = std::env::var("FLOOD_RATE").map_or(3500, |v| v.parse().unwrap());
     let seconds: u64 = std::env::var("FLOOD_SECONDS").map_or(20, |v| v.parse().unwrap());
     let genesis = alloy_primitives::B256::repeat_byte(0x42);
-    let topic = n42_network::gossipsub::profile1::g2_topics(genesis, true)
-        .into_iter()
-        .next()
-        .unwrap();
+    // The gov5 H2 consensus topic (rs re-review: not the block topic).
+    let topic = n42_network::gossipsub::topics::gov5_h2_topic(genesis);
 
     let mut swarms: Vec<Swarm<N42Behaviour>> = (0..NODES)
         .map(|i| {
