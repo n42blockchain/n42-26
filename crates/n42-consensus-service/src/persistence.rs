@@ -907,6 +907,78 @@ pub fn plan_vote_floor(
     }
 }
 
+/// A Profile-1 validator that lost its vote log but not its snapshot does not
+/// start on an operator floor: what the key signed after the snapshot is
+/// unknown, and nothing here can check the floor against it. Without an
+/// operator floor the start goes on: it abstains and collects its floor from
+/// view reports (AM43, V14-1), and that floor bounds what the key signed.
+/// Call before the vote log is opened (opening creates it).
+///
+/// Lost: the file is absent or empty (every start creates it before the first
+/// snapshot can be saved), or the snapshot records votes while the log holds
+/// no vote and no floor. An abstaining start after the loss leaves exactly
+/// that, with [`n42_consensus::VOTE_FLOOR_UNKNOWN`] as the floor and maybe a
+/// Timeout view; a collected floor in the log ends it.
+pub fn refuse_floor_for_lost_vote_log(
+    vote_log_path: &Path,
+    operator_floor: Option<u64>,
+    snapshot: Option<&ConsensusSnapshot>,
+) -> io::Result<()> {
+    let (Some(floor), Some(snapshot)) = (operator_floor, snapshot) else {
+        return Ok(());
+    };
+    let absent = match std::fs::metadata(vote_log_path) {
+        Ok(meta) => meta.len() == 0,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error),
+    };
+    let voted = snapshot
+        .last_voted_view
+        .max(snapshot.last_commit_voted_view);
+    if !absent {
+        let log = load_vote_log(vote_log_path)?;
+        let no_vote = log.last_voted_view == 0 && log.last_commit_voted_view == 0;
+        let no_floor = matches!(log.vote_floor, 0 | n42_consensus::VOTE_FLOOR_UNKNOWN);
+        if voted == 0 || !no_vote || !no_floor {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "vote floor {floor} was given, but the vote log {} is lost ({}) while the consensus snapshot is there (view {}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. Start this member in a new data directory with a floor above everything its key ever signed; or start here without a floor, and the node abstains until it has collected one from the other members",
+            vote_log_path.display(),
+            if absent {
+                "missing or empty"
+            } else {
+                "it holds no vote and no floor"
+            },
+            snapshot.current_view,
+        ),
+    ))
+}
+
+/// A start whose vote log is lost (absent, empty or all zero) but whose
+/// snapshot is there: the vote log held the only copy of the last Timeout
+/// view, and the snapshot shows that this key reached `snapshot_view`. The
+/// operator floor is raised to that view, so the node does not vote where it
+/// may have timed out or voted. It cannot cover views after the last
+/// snapshot: the operator floor must, and a Profile-1 validator does not
+/// start on one ([`refuse_floor_for_lost_vote_log`]). A first start has no
+/// snapshot, and a journal that is present is not touched.
+pub fn raise_floor_to_snapshot(
+    plan: VoteFloorPlan,
+    journal: JournalState,
+    snapshot_view: Option<u64>,
+) -> VoteFloorPlan {
+    match (plan, journal, snapshot_view) {
+        (VoteFloorPlan::Floor(floor), JournalState::Missing, Some(view)) => {
+            VoteFloorPlan::Floor(floor.max(view))
+        }
+        _ => plan,
+    }
+}
+
 // ── The operator floor asked for by a start, until the journal holds it ─────
 //
 // The floor reaches the vote log late in a start, long after the vote log is
@@ -1767,6 +1839,94 @@ pub fn refuse_restore_corruption_marker(vote_log_path: &Path) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
+    /// Profile 1: an operator floor is refused beside a snapshot whose vote
+    /// log is lost, also after an abstaining start wrote a new log.
+    #[test]
+    fn a_profile1_start_refuses_a_floor_for_a_lost_vote_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let quiet = genesis_snapshot(40);
+        let mut voted = genesis_snapshot(40);
+        voted.last_voted_view = 39;
+        let mut commit_voted = genesis_snapshot(40);
+        commit_voted.last_commit_voted_view = 39;
+        let refused = |snapshot: &ConsensusSnapshot| {
+            // Without a floor the start is never refused here: it abstains.
+            refuse_floor_for_lost_vote_log(&path, None, Some(snapshot)).unwrap();
+            refuse_floor_for_lost_vote_log(&path, Some(5000), Some(snapshot)).is_err()
+        };
+        // A first start: no snapshot, no log.
+        refuse_floor_for_lost_vote_log(&path, Some(5000), None).unwrap();
+        // The log is absent, or empty.
+        for snapshot in [&quiet, &voted, &commit_voted] {
+            assert!(refused(snapshot));
+        }
+        std::fs::write(&path, b"").unwrap();
+        for snapshot in [&quiet, &voted, &commit_voted] {
+            assert!(refused(snapshot));
+        }
+        std::fs::remove_file(&path).unwrap();
+        // All zero; then what an abstaining start leaves; then its Timeout.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        for step in 0..3 {
+            match step {
+                0 => {}
+                1 => log
+                    .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+                    .unwrap(),
+                _ => log.record_timeout(41).unwrap(),
+            }
+            assert!(refused(&voted) && refused(&commit_voted), "{step}");
+            assert!(!refused(&quiet), "{step}: the key never voted");
+        }
+        let error = refuse_floor_for_lost_vote_log(&path, Some(5000), Some(&voted))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("new data directory"), "{error}");
+        assert!(error.contains("above everything its key ever signed"), "{error}");
+        // The floor the abstaining start collected is journalled.
+        log.record_vote_floor(60).unwrap();
+        assert!(!refused(&voted));
+        // The log that belongs to the snapshot.
+        for commit in [false, true] {
+            let own = dir.path().join(format!("own-{commit}.bin"));
+            let log = FileVoteLog::open(own.clone()).unwrap();
+            if commit {
+                log.record_commit_vote(39).unwrap();
+            } else {
+                log.record_vote(39).unwrap();
+            }
+            refuse_floor_for_lost_vote_log(&own, Some(5000), Some(&voted)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lost_vote_log_beside_a_snapshot_raises_the_operator_floor() {
+        let (missing, floor) = (JournalState::Missing, VoteFloorPlan::Floor);
+        assert_eq!(
+            raise_floor_to_snapshot(floor(0), missing, Some(40)),
+            floor(40)
+        );
+        assert_eq!(
+            raise_floor_to_snapshot(floor(60), missing, Some(40)),
+            floor(60)
+        );
+        // A first start and an abstaining one are unchanged.
+        assert_eq!(raise_floor_to_snapshot(floor(0), missing, None), floor(0));
+        for plan in [VoteFloorPlan::Abstain, VoteFloorPlan::None] {
+            assert_eq!(raise_floor_to_snapshot(plan, missing, Some(40)), plan);
+        }
+        // A journal that is there holds its own watermarks.
+        let present = JournalState::Present(VoteLogRecord {
+            last_voted_view: 39,
+            ..Default::default()
+        });
+        assert_eq!(
+            raise_floor_to_snapshot(floor(12), present, Some(40)),
+            floor(12)
+        );
+    }
+
     #[test]
     fn a_cp1_start_refuses_a_floor_below_q_plus_2() {
         let missing = JournalState::Missing;

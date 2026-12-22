@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::persistence::{
-    FileVoteLog, VoteFloorPlan, classify_journal, load_durable_lock, load_vote_log,
-    plan_vote_floor,
+    FileVoteLog, VoteFloorPlan, classify_journal, load_durable_lock, load_durable_lock_record,
+    load_vote_log, plan_vote_floor,
 };
 use n42_consensus::{
     EntryCertificate, JoinCertificate, LeaderSchedule, VOTE_FLOOR_UNKNOWN, VoteLogWriter,
@@ -79,9 +79,11 @@ fn node(engine: ConsensusEngine, output_rx: mpsc::Receiver<EngineOutput>) -> Nod
     }
 }
 
-/// The journal-less start of `bin/n42-node` (AM43): the marker, then abstain.
+/// The snapshot-less start of `bin/n42-node` (AM43): a durable lock is kept;
+/// without a journal the marker, then abstain.
 fn abstaining_node(vote_log_path: &std::path::Path) -> Node {
     let journal = classify_journal(vote_log_path).unwrap();
+    let lock = load_durable_lock_record(vote_log_path).unwrap();
     let log = Arc::new(FileVoteLog::open(vote_log_path.to_path_buf()).unwrap());
     let (output_tx, output_rx) = mpsc::channel(64);
     let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
@@ -93,6 +95,9 @@ fn abstaining_node(vote_log_path: &std::path::Path) -> Node {
         output_tx,
         log.clone(),
     );
+    if let Some((qc, ext)) = lock {
+        engine.restore_lock_without_snapshot(qc, ext);
+    }
     match plan_vote_floor(journal, None, true) {
         VoteFloorPlan::Abstain => {
             log.record_vote_floor(VOTE_FLOOR_UNKNOWN).unwrap();
@@ -260,8 +265,13 @@ async fn v14_1_floor_from_three_members_is_journalled_and_final() {
     let mut restarted = abstaining_node(&path);
     assert!(!restarted.orch.engine.is_abstaining());
     assert_eq!(restarted.orch.engine.vote_floor(), 7);
-    // The lock taken from member 2's report is durable with the floor.
+    // The lock taken from member 2's report is durable with the floor: the
+    // node votes above 7 with it, not with the genesis lock.
     assert_eq!(load_durable_lock(&path).unwrap(), Some(vote_qc(5)));
+    assert_eq!(restarted.orch.engine.locked_qc(), &vote_qc(5));
+    assert_eq!(restarted.orch.engine.durable_locked_qc(), &vote_qc(5));
+    let restart = restarted.orch.restore_restart_view().unwrap();
+    assert_eq!((restart.view, restart.unverified_lock), (6, None));
     restarted.orch.init_view_report_requester();
     assert!(!restarted.orch.view_report_collecting());
 }
@@ -314,6 +324,127 @@ async fn v14_1_no_floor_without_the_reports_lock() {
             "{blocked}"
         );
     }
+}
+
+/// The node's vote log; notes the lock on disk when the floor is written.
+#[derive(Debug)]
+struct FloorOrderLog {
+    log: FileVoteLog,
+    path: std::path::PathBuf,
+    floors: std::sync::Mutex<Vec<(u64, Option<QuorumCertificate>)>>,
+}
+
+impl VoteLogWriter for FloorOrderLog {
+    fn record_vote(&self, view: u64) -> n42_consensus::error::ConsensusResult<()> {
+        self.log.record_vote(view)
+    }
+    fn record_commit_vote(&self, view: u64) -> n42_consensus::error::ConsensusResult<()> {
+        self.log.record_commit_vote(view)
+    }
+    fn record_timeout(&self, view: u64) -> n42_consensus::error::ConsensusResult<()> {
+        self.log.record_timeout(view)
+    }
+    fn record_vote_floor(&self, view: u64) -> n42_consensus::error::ConsensusResult<()> {
+        let lock = load_durable_lock(&self.path).unwrap();
+        self.floors.lock().unwrap().push((view, lock));
+        self.log.record_vote_floor(view)
+    }
+    fn record_lock_ext(
+        &self,
+        qc: &QuorumCertificate,
+        ext: Option<&n42_consensus::DurableLockExt>,
+    ) -> n42_consensus::error::ConsensusResult<()> {
+        self.log.record_lock_ext(qc, ext)
+    }
+    fn record_view_entry(
+        &self,
+        cert: &EntryCertificate,
+    ) -> n42_consensus::error::ConsensusResult<()> {
+        self.log.record_view_entry(cert)
+    }
+}
+
+/// Durability audit F6: the vote log (and the lock file) is lost beside a
+/// snapshot that records votes. An operator floor is refused, before and
+/// after an abstaining start; that start collects its floor from the
+/// reports, with the reported lock on disk before the floor; the floor then
+/// lets the node start as any other.
+#[tokio::test]
+async fn v14_1_an_abstaining_start_beside_a_snapshot_collects_its_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let snapshot = crate::persistence::ConsensusSnapshot {
+        version: 5,
+        current_view: 4,
+        locked_qc: vote_qc(3),
+        last_committed_qc: QuorumCertificate::genesis(),
+        consecutive_timeouts: 0,
+        timeout_count_view: 0,
+        scheduled_epoch_transition: None,
+        authorized_verifiers: Vec::new(),
+        committed_block_count: 0,
+        last_voted_view: 4,
+        last_commit_voted_view: 3,
+        current_epoch_validators: None,
+        execution_validated_head_view: 0,
+        execution_validated_head_hash: B256::ZERO,
+    };
+    let with_floor =
+        || crate::persistence::refuse_floor_for_lost_vote_log(&path, Some(100), Some(&snapshot));
+    assert!(with_floor().is_err(), "the log is lost");
+
+    // The start without a floor.
+    let journal = classify_journal(&path).unwrap();
+    assert_eq!(plan_vote_floor(journal, None, true), VoteFloorPlan::Abstain);
+    let log = Arc::new(FloorOrderLog {
+        log: FileVoteLog::open(path.clone()).unwrap(),
+        path: path.clone(),
+        floors: Default::default(),
+    });
+    log.log.record_vote_floor(VOTE_FLOOR_UNKNOWN).unwrap();
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        test_key(0),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        snapshot.current_view,
+        snapshot.locked_qc.clone(),
+        snapshot.last_committed_qc.clone(),
+        0,
+        snapshot.last_voted_view,
+        snapshot.last_commit_voted_view,
+        log.clone(),
+    );
+    engine.abstain_without_vote_floor();
+    let mut requester = node(engine, output_rx);
+    assert!(with_floor().is_err(), "a stop here does not open the way");
+
+    let mut responders = [
+        responder(1, 1, QuorumCertificate::genesis()),
+        responder(2, 10, vote_qc(9)),
+        responder(3, 1, QuorumCertificate::genesis()),
+    ];
+    let peers: Vec<PeerId> = responders.iter().map(|r| r.peer).collect();
+    connect(&mut requester, &peers).await;
+    requester.orch.init_view_report_requester();
+    full_round(&mut requester, &mut responders).await;
+    assert!(!requester.orch.engine.is_abstaining());
+    assert_eq!(requester.orch.engine.vote_floor(), 11);
+    assert_eq!(
+        *log.floors.lock().unwrap(),
+        [(11, Some(vote_qc(9)))],
+        "the reported lock is on disk when the floor is written"
+    );
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 11);
+    with_floor().unwrap();
+    let journal = classify_journal(&path).unwrap();
+    assert_eq!(
+        plan_vote_floor(journal, None, true),
+        VoteFloorPlan::Floor(11)
+    );
 }
 
 #[tokio::test]

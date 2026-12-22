@@ -3006,6 +3006,18 @@ fn main() {
         })?;
         let operator_vote_floor =
             persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
+        // Durability audit F6: a Profile-1 validator that lost its vote log
+        // but not its snapshot does not start on an operator floor; without
+        // one it abstains and collects its floor (V14-1). Observers and
+        // followers sign nothing.
+        if profile1_node && !observer_mode && !follower_mode {
+            persistence::refuse_floor_for_lost_vote_log(
+                &vote_log_path,
+                operator_vote_floor,
+                snapshot.as_ref(),
+            )
+            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        }
         // The floor is journalled only once the engine is built; its request is
         // durable from here on, before anything creates the vote log.
         // A floor CP1 refuses is refused before it is recorded; an observer
@@ -4957,7 +4969,7 @@ fn main() {
                         ));
                     }
                     info!(target: "n42::cli", "no consensus snapshot found, starting fresh");
-                    ConsensusEngine::with_epoch_manager_and_vote_log(
+                    let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
                         my_index,
                         secret_key,
                         build_epoch_manager(
@@ -4973,7 +4985,16 @@ fn main() {
                         consensus_config.max_timeout_ms,
                         output_tx,
                         vote_log.clone(),
-                    )
+                    );
+                    // No snapshot, but a lock: a node stopped between taking a
+                    // lock (from view reports or a commit) and its first
+                    // snapshot, or a lost snapshot. The lock holds either way;
+                    // a first start has no lock file.
+                    if let Some((qc, ext)) = durable_lock_record.clone() {
+                        warn!(target: "n42::cli", lock_view = qc.view, lock_block = %qc.block_hash, "no consensus snapshot but a durable lock: starting with that lock");
+                        engine.restore_lock_without_snapshot(qc, ext);
+                    }
+                    engine
                 };
                 // E7a: the journalled timeout view holds on every start path.
                 consensus_engine.set_timeout_floor(last_timeout_view_from_disk);
@@ -5004,6 +5025,14 @@ fn main() {
                     profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
                 let vote_floor_plan =
                     persistence::plan_vote_floor(journal_state, operator_vote_floor, abstain_path);
+                // An operator floor for a lost vote log beside a snapshot (a
+                // voting Profile-1 validator was refused above): no vote up
+                // to the snapshot's view.
+                let vote_floor_plan = persistence::raise_floor_to_snapshot(
+                    vote_floor_plan,
+                    journal_state,
+                    snapshot.as_ref().map(|snap| snap.current_view),
+                );
                 // CP1 ruling 3: a checkpoint start votes only from q + 2 up.
                 let cp1_q = if profile1_node {
                     cp1_anchor::Cp1Anchor::read(&data_dir)?.map(|anchor| anchor.q)
@@ -6635,6 +6664,40 @@ mod am50_start_guard_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("marks its lock unverified"), "{error}");
+    }
+
+    /// Durability audit F5 and F6: the start without a snapshot restores the
+    /// durable lock before the restart view, and the floor of a lost vote log
+    /// is raised to the snapshot's view before it is journalled.
+    #[test]
+    fn a_start_with_a_lost_file_keeps_the_lock_and_the_view_bound() {
+        let source = include_str!("main.rs");
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        let fresh = body
+            .find("ConsensusEngine::with_epoch_manager_and_vote_log(")
+            .unwrap();
+        let lock = body
+            .find("engine.restore_lock_without_snapshot(")
+            .expect("lock restored");
+        let restart = body.find("orchestrator.restore_restart_view()").unwrap();
+        assert!(fresh < lock && lock < restart);
+        let raised = body
+            .find("persistence::raise_floor_to_snapshot(")
+            .expect("floor raised");
+        assert!(raised < body.find("vote_log.record_vote_floor(floor)").unwrap());
+        // Profile 1 refuses a floor for a lost vote log before anything
+        // records the floor or creates a log.
+        let refused = body
+            .find("persistence::refuse_floor_for_lost_vote_log(")
+            .expect("refusal wired");
+        assert!(
+            body[..refused]
+                .trim_end()
+                .ends_with("if profile1_node && !observer_mode && !follower_mode {")
+        );
+        assert!(body.find("persistence::operator_vote_floor_from_env()").unwrap() < refused);
+        assert!(refused < body.find("persistence::begin_vote_floor_request(").unwrap());
+        assert!(refused < body.find("persistence::FileVoteLog::open(").unwrap());
     }
 
     /// The guards are wired: the restore corruption marker refuses before

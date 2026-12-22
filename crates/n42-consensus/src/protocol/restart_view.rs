@@ -322,6 +322,19 @@ impl ConsensusEngine {
         self.unverified_at_restore.record = Some((qc, ext));
     }
 
+    /// A start that has a durable lock (`locked_qc.bin`) but no consensus
+    /// snapshot keeps that lock: this key may have relied on it. Call on a
+    /// fresh engine before [`Self::restore_restart_view`], which verifies the
+    /// lock and enters the view after it. The genesis QC changes nothing.
+    pub fn restore_lock_without_snapshot(&mut self, qc: QuorumCertificate, ext: RestoredLockExt) {
+        if qc.view == 0 {
+            return;
+        }
+        self.round_state.update_locked_qc(&qc);
+        self.durable_locked_qc = qc.clone();
+        self.restore_durable_lock_record(qc, ext);
+    }
+
     /// Whether the durable lock record read at start marks its lock
     /// unverified at restore, whatever the profile (n42-52's condition 1:
     /// the Profile-1 start guard refuses on it).
