@@ -17,6 +17,7 @@ pub mod direct_frames;
 pub mod frame_queue;
 pub mod execute_ahead;
 pub(crate) mod prefix_ahead;
+mod import_keys;
 pub mod ingest;
 pub mod memory_watch;
 pub mod mobile_bridge;

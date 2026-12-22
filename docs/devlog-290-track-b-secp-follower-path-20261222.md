@@ -64,8 +64,24 @@ quarter by quarter under memory pressure.
 - [x] Pool bypass, D1a, parallel split, history bench: coded, unit-tested
 - [ ] TB23b (full size, parallel history, journal on) and TB23bo (journal off): queued
 - [ ] TB24 (D1a), TB25 (parallel split): one leg each
-- [ ] D2: run D1a's list on N's output while the engine finishes N
+- [x] D2 and the registry key reuse: coded, unit-tested, default off (section 6); one leg each after TB25
 
 Cost not in the figures: one header seal 0.38 ms (leader) and one seal check 0.92 ms (each follower) per block, measured offline (a50dd79e).
 
 Raw notes: `/data/n42-build/perf/n42-26/TB*-*.md`, `DESIGN-follower-chain-20261222.md`, `HISTORY-SWITCH-CORRECTION-20261222.md`.
+
+## 6. D2 and the registry key reuse (2026-12-22, not measured)
+
+- **D2 (`N42_IMPORT_AHEAD=1` on top of `N42_BODY_AHEAD=1`).** N+1 arrives only after N is imported, so there is nothing of N+1's import to
+  overlap except its transaction list, which D1a already brings. The list's transfer batches run on a read-only copy of the accounts N's execution
+  left, laid over N-1's state, while the engine still finishes N. The import adopts the run only when the bytes, the parent and the environment match,
+  all transactions are direct transfers, and the engine's first answer to N was VALID. Otherwise the run is dropped and nothing of it was filed.
+  Alternative rejected: filing N's output before the engine's answer (a refused N would then leave a trace). Refused on Profile 1.
+  Files: `n42-execution/src/ahead.rs`, `parallel_build.rs` (`ImportRun`), `n42-node/src/el/import_ahead.rs`, `recover_ahead.rs`.
+  Expected at most 110-125 ms per block; that is arithmetic from offline splits, not a measurement.
+- **Registry key (`N42_ROOT_KEY=reuse|parallel`, default serial).** The root job hashes the transactions serially, about 74 ms of a full block, for a
+  key the import's executor already made. `reuse` takes that key. The hashes are then not made on the engine's copy, so a later reader
+  may pay for them: the leg has to look at persistence too. File: `n42-node/src/import_keys.rs`.
+- **Problem found by a test:** a dropped run was cancelled only when the worker pool freed it, so a busy pool let it work on for nobody.
+  It is now cancelled at the drop. The run was already out of reach, so no block could have used it.
+- Next: WAL frame encoding beside the QMDB compute, then reuse of the decoded transactions (reth patch).

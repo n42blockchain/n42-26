@@ -9,11 +9,17 @@
 //! usual. The senders come from the same recovery the import runs. One list
 //! is held at a time.
 
-use alloy_primitives::{Address, Bytes};
+use super::{
+    follower_import::OpenState,
+    import_ahead::{FiledParent, RunAhead},
+};
+use alloy_primitives::{Address, B256, Bytes};
+use alloy_rpc_types_engine::ExecutionData;
 use n42_consensus_service::el::TransactionsAhead;
 use n42_execution::N42EvmConfig;
-use n42_tx_types::N42TxEnvelope;
+use n42_tx_types::{N42TxEnvelope, Receipt};
 use rayon::prelude::*;
+use reth_execution_types::BlockExecutionOutput;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Threads preparing a list (`N42_BODY_AHEAD_THREADS`).
@@ -21,10 +27,18 @@ const DEFAULT_THREADS: usize = 4;
 /// Niceness of those threads.
 const NICE: i32 = 10;
 
-struct Prepared {
-    raw: Vec<Bytes>,
-    transactions: Vec<N42TxEnvelope>,
-    senders: Vec<Address>,
+/// A list with its transactions decoded and their senders.
+pub(super) struct Prepared {
+    pub(super) raw: Vec<Bytes>,
+    pub(super) transactions: Vec<N42TxEnvelope>,
+    pub(super) senders: Vec<Address>,
+}
+
+/// What an import takes: the block's prepared list and, when its batches
+/// were started ahead, their run.
+pub(super) struct Taken {
+    pub(super) list: Arc<Prepared>,
+    pub(super) run: Option<RunAhead>,
 }
 
 #[derive(Default)]
@@ -32,7 +46,20 @@ struct Slot {
     /// Counts the lists offered and dropped: work begun for an older one
     /// files nothing.
     generation: u64,
-    prepared: Option<Prepared>,
+    prepared: Option<Arc<Prepared>>,
+    /// The last block executed here ahead of the engine, for its child's run
+    /// (`N42_IMPORT_AHEAD=1`).
+    parent: Option<Arc<FiledParent>>,
+    /// `prepared`'s run on `parent`.
+    run: Option<RunAhead>,
+}
+
+impl Slot {
+    /// Takes the run out and stops it at once: freeing it may wait for the
+    /// pool, its threads must not work on meanwhile.
+    fn cancel_run(&mut self) -> Option<RunAhead> {
+        self.run.take().inspect(RunAhead::cancel)
+    }
 }
 
 /// Holds at most one prepared transaction list.
@@ -41,6 +68,8 @@ pub struct RecoverAhead {
     config: N42EvmConfig,
     pool: Arc<rayon::ThreadPool>,
     slot: Arc<Mutex<Slot>>,
+    /// Opens a block's state: set when lists are run ahead too.
+    open: Option<Arc<OpenState>>,
 }
 
 impl std::fmt::Debug for RecoverAhead {
@@ -53,7 +82,7 @@ fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lower_priority() {
+pub(super) fn lower_priority() {
     // On Linux the priority set for "process 0" is the calling thread's.
     // SAFETY: setpriority takes integers only and touches no memory of ours.
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICE) } != 0 {
@@ -77,7 +106,69 @@ impl RecoverAhead {
             config,
             pool: Arc::new(pool),
             slot: Arc::default(),
+            open: None,
         })
+    }
+
+    /// Also runs each list on its parent's output, reading states through
+    /// `open`.
+    pub(super) fn with_runs(mut self, open: Arc<OpenState>) -> Self {
+        self.open = Some(open);
+        self
+    }
+
+    /// Starts the held list's run once its parent's output is here too.
+    fn start_run(config: &N42EvmConfig, open: Option<&Arc<OpenState>>, slot: &mut Slot) {
+        if slot.run.is_none()
+            && let (Some(open), Some(list), Some(parent)) = (open, &slot.prepared, &slot.parent)
+        {
+            slot.run = RunAhead::start(config, open, parent, list);
+        }
+    }
+
+    /// Keeps the accounts of `payload`, executed here into `output`, for its
+    /// child's run. In place of the block kept before, whose run is dropped.
+    pub(super) fn file_parent(
+        &self,
+        payload: &ExecutionData,
+        output: &BlockExecutionOutput<Receipt>,
+    ) {
+        if self.open.is_none() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let Some(parent) = FiledParent::new(&self.config, payload, output) else {
+            return;
+        };
+        metrics::histogram!("n42_import_ahead_copy_ms")
+            .record(started.elapsed().as_secs_f64() * 1_000.0);
+        let old = {
+            let mut slot = lock(&self.slot);
+            let old = (slot.parent.replace(Arc::new(parent)), slot.cancel_run());
+            Self::start_run(&self.config, self.open.as_ref(), &mut slot);
+            old
+        };
+        self.pool.spawn(move || drop(old));
+    }
+
+    /// The engine's answer to the first submission of block `hash` with the
+    /// output filed for it. Anything but VALID drops the copy of that output
+    /// and what was run on it.
+    pub(super) fn parent_answered(&self, hash: B256, valid: bool) {
+        let old = {
+            let mut slot = lock(&self.slot);
+            match &slot.parent {
+                Some(parent) if parent.hash() == hash => {
+                    if valid {
+                        parent.accept();
+                        return;
+                    }
+                }
+                _ => return,
+            }
+            (slot.parent.take(), slot.cancel_run())
+        };
+        self.pool.spawn(move || drop(old));
     }
 
     /// [`Self::new`] when `N42_BODY_AHEAD=1` applies.
@@ -97,9 +188,10 @@ impl RecoverAhead {
         let (generation, replaced) = {
             let mut slot = lock(&self.slot);
             slot.generation += 1;
-            (slot.generation, slot.prepared.take())
+            (slot.generation, (slot.prepared.take(), slot.cancel_run()))
         };
         let (slot, config) = (self.slot.clone(), self.config.clone());
+        let open = self.open.clone();
         self.pool.spawn(move || {
             drop(replaced);
             let current = || lock(&slot).generation == generation;
@@ -130,11 +222,12 @@ impl RecoverAhead {
             );
             let mut slot = lock(&slot);
             if slot.generation == generation {
-                slot.prepared = Some(Prepared {
+                slot.prepared = Some(Arc::new(Prepared {
                     raw,
                     transactions,
                     senders,
-                });
+                }));
+                Self::start_run(&config, open.as_ref(), &mut slot);
             }
         });
     }
@@ -144,9 +237,9 @@ impl RecoverAhead {
         let held = {
             let mut slot = lock(&self.slot);
             slot.generation += 1;
-            slot.prepared.take()
+            (slot.prepared.take(), slot.cancel_run())
         };
-        if held.is_some() {
+        if held.0.is_some() {
             metrics::counter!("n42_body_ahead_total", "outcome" => "dropped").increment(1);
             self.pool.spawn(move || drop(held));
         }
@@ -154,7 +247,7 @@ impl RecoverAhead {
 
     /// The prepared form of `raw`, when the list held is exactly `raw`. A
     /// list for another block stays: that block's import may still come.
-    pub fn take(&self, raw: &[Bytes]) -> Option<(Vec<N42TxEnvelope>, Vec<Address>)> {
+    pub(super) fn take(&self, raw: &[Bytes]) -> Option<Taken> {
         let held = {
             let mut slot = lock(&self.slot);
             let like = slot.prepared.as_ref().is_some_and(|held| {
@@ -162,18 +255,38 @@ impl RecoverAhead {
                     && held.raw.first() == raw.first()
                     && held.raw.last() == raw.last()
             });
-            if like { slot.prepared.take() } else { None }
+            if like {
+                let run = slot.run.take();
+                slot.prepared.take().map(|list| Taken { list, run })
+            } else {
+                None
+            }
         };
-        let held = held.filter(|held| held.raw.par_iter().zip(raw).all(|(held, raw)| held == raw));
+        let held = held.filter(|held| {
+            held.list
+                .raw
+                .par_iter()
+                .zip(raw)
+                .all(|(held, raw)| held == raw)
+        });
         let outcome = if held.is_some() { "used" } else { "unused" };
         metrics::counter!("n42_body_ahead_total", "outcome" => outcome).increment(1);
-        let Prepared {
-            raw,
-            transactions,
-            senders,
-        } = held?;
-        self.pool.spawn(move || drop(raw));
-        Some((transactions, senders))
+        held
+    }
+
+    #[cfg(test)]
+    pub(super) fn holds_list(&self) -> bool {
+        lock(&self.slot).prepared.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_cancelled(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        lock(&self.slot).run.as_ref().map(RunAhead::cancel_flag)
+    }
+
+    /// Frees a list off the import's thread.
+    pub(super) fn retire(&self, list: Arc<Prepared>) {
+        self.pool.spawn(move || drop(list));
     }
 }
 
@@ -236,7 +349,9 @@ mod tests {
         let offered = raw.clone();
         ahead.offer(Box::new(move || Some(offered)));
         wait_prepared(&ahead);
-        let (transactions, senders) = ahead.take(&raw).expect("the list is the block's");
+        let taken = ahead.take(&raw).expect("the list is the block's");
+        assert!(taken.run.is_none(), "lists are not run without the switch");
+        let (transactions, senders) = (&taken.list.transactions, taken.list.senders.clone());
         let (expected, expected_senders) = ahead.config.recover_raw_transactions(&raw).unwrap();
         assert_eq!(senders, expected_senders);
         assert!(

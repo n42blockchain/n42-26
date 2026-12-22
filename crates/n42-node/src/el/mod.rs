@@ -8,6 +8,7 @@ mod committed_frames;
 mod deferred;
 mod delegated;
 mod follower_import;
+mod import_ahead;
 mod import_gate;
 mod own_block;
 mod recover_ahead;

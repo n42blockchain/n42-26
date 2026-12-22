@@ -464,6 +464,16 @@ thread_local! {
     static FINISH_SPLIT: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
+thread_local! {
+    static LAST_KEY: std::cell::Cell<Option<B256>> = const { std::cell::Cell::new(None) };
+}
+
+/// The key the last `finish` on this thread filed its block's restored slots
+/// under, taken.
+pub(crate) fn take_last_key() -> Option<B256> {
+    LAST_KEY.with(std::cell::Cell::take)
+}
+
 fn note_finish_split(parts: [std::time::Duration; 4]) {
     FINISH_SPLIT.with(|cell| cell.set(parts.map(|d| d.as_micros() as u64)));
 }
@@ -508,10 +518,9 @@ impl<E> TrackingExecutor<E> {
             .map(|((address, slot), original)| (address, slot, original))
             .collect();
         restored.sort_unstable();
-        record_restored_slots(
-            restored_slots_key(self.context_key, self.tx_hashes.iter().copied()),
-            restored,
-        );
+        let key = restored_slots_key(self.context_key, self.tx_hashes.iter().copied());
+        LAST_KEY.with(|cell| cell.set(Some(key)));
+        record_restored_slots(key, restored);
     }
 }
 

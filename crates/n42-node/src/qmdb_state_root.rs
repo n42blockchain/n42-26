@@ -49,9 +49,7 @@ use crate::{
     engine_validator::{N42EngineValidator, N42EngineValidatorBuilder},
     node::N42Node,
     qmdb_read_view::QmdbReadView,
-    qmdb_state::{
-        gov5_qmdb_operations_with_restored, gov5_restored_slots_key,
-    },
+    qmdb_state::gov5_qmdb_operations_with_restored,
 };
 
 /// Maximum ancestry replay accepted by the bounded interoperability strategy.
@@ -2678,7 +2676,7 @@ impl StateRootJob<N42Primitives> for Gov5QmdbStateRootJob {
         // one changed and restored within the block, which is dropped from
         // the bundle; the executor wrapper recorded those for this block.
         let key_started = std::time::Instant::now();
-        let key = gov5_restored_slots_key(block, self.env_key);
+        let key = crate::import_keys::key_for(block, self.env_key);
         metrics::histogram!("n42_qmdb_root_job_ms", "stage" => "key")
             .record(key_started.elapsed().as_secs_f64() * 1000.0);
         if let Some(depth) = self.deferred_depth(block) {

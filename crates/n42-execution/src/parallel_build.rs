@@ -1141,6 +1141,109 @@ pub struct ImportStats {
     /// The executor's part (pre-execution, receipts, the block's end and
     /// the fold), microseconds.
     pub finish_us: u64,
+    /// Whether a run made ahead was adopted in place of the batches, and if
+    /// not, why. `None` when none was offered.
+    pub ahead: Option<Result<(), crate::ahead::Rejected>>,
+    /// The key the block's restored slots were filed under.
+    pub restored_key: Option<B256>,
+}
+
+/// An import's batches made before the block arrived, on its parent's filed
+/// accounts (`N42_IMPORT_AHEAD=1`), with what they ran under.
+#[derive(Debug)]
+pub struct ImportRun {
+    run: ParallelRun<N42EvmConfig>,
+    direct: DirectTransfers<EvmTxOf<N42EvmConfig>>,
+    candidates: usize,
+    strayed: bool,
+}
+
+impl ImportRun {
+    /// The run, if it is the one a block with `candidates` candidates and
+    /// the direct path `direct` would make. The caller has checked that the
+    /// block's transactions are the run's and that its parent is the block
+    /// whose accounts the run read, imported with that very output.
+    fn adopt(
+        self,
+        candidates: usize,
+        direct: Option<&DirectTransfers<EvmTxOf<N42EvmConfig>>>,
+    ) -> Result<ParallelRun<N42EvmConfig>, crate::ahead::Rejected> {
+        use crate::ahead::Rejected;
+        if self.strayed {
+            return Err(Rejected::Strayed);
+        }
+        if self.candidates != candidates {
+            return Err(Rejected::Candidates);
+        }
+        if !direct.is_some_and(|direct| self.direct.same_as(direct)) {
+            return Err(Rejected::Environment);
+        }
+        crate::ahead::check_direct(&self.run, candidates)?;
+        Ok(self.run)
+    }
+}
+
+/// Runs the batches of a block that has not arrived: `transactions` under
+/// `env`, the environment it is expected to have, over what `open` gives (its
+/// parent's filed accounts, [`crate::ahead::OverFiled`], noting stray reads in
+/// `strayed`). Nothing is kept anywhere: dropping the run leaves no trace.
+pub fn run_import_ahead<D>(
+    config: &N42EvmConfig,
+    env: &EvmEnvFor<N42EvmConfig>,
+    transactions: &[N42TxEnvelope],
+    senders: &[Address],
+    open: &(dyn Fn() -> Option<D> + Sync),
+    strayed: &std::sync::atomic::AtomicBool,
+) -> Result<ImportRun, Refused>
+where
+    D: evm2::evm::Database + Send + 'static,
+{
+    if !crate::fast_transfer::covers(env.spec) || transactions.len() != senders.len() {
+        return Err(Refused::Fork);
+    }
+    let keys = import_keys(transactions, senders, env.block.beneficiary);
+    let direct =
+        DirectTransfers::for_env(env, crate::direct_transfer::shape_of).ok_or(Refused::Fork)?;
+    if keys.is_empty() {
+        return Err(Refused::NotParallel(NotParallel::NotATransfer(0)));
+    }
+    let convert = |i: usize| {
+        Recovered::new_unchecked(
+            n42_tx_types::execution::evm_tx_of(&transactions[i]),
+            senders[i],
+        )
+    };
+    let run = execute_batches(
+        &batch_config(config),
+        env,
+        &keys,
+        &convert,
+        open,
+        Some(&direct),
+    )?;
+    Ok(ImportRun {
+        run,
+        direct,
+        candidates: keys.len(),
+        strayed: strayed.load(std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// The (sender, recipient) of a block's leading transactions the batches
+/// take: up to the first that is not a plain transfer or names the
+/// beneficiary.
+fn import_keys(
+    transactions: &[N42TxEnvelope],
+    senders: &[Address],
+    beneficiary: Address,
+) -> Vec<(Address, Address)> {
+    transactions
+        .iter()
+        .zip(senders)
+        .map_while(|(tx, sender)| {
+            import_key(tx, *sender).filter(|(from, to)| *from != beneficiary && *to != beneficiary)
+        })
+        .collect()
 }
 
 /// A transaction's (sender, recipient) when the batches take it: a call
@@ -1189,7 +1292,16 @@ where
     let ctx = config
         .context_for_block(block.sealed_block())
         .map_err(|err| refuse(Refused::Commit(err.to_string())))?;
-    import_transactions(config, env, ctx, &block.body().transactions, block.senders(), main_db, open)
+    import_transactions(
+        config,
+        env,
+        ctx,
+        &block.body().transactions,
+        block.senders(),
+        main_db,
+        open,
+        None,
+    )
 }
 
 /// [`import_block`] for a block as the engine API carries it, with `senders`
@@ -1207,13 +1319,33 @@ where
     M: evm2::evm::Database,
     D: evm2::evm::Database + Send + 'static,
 {
+    import_payload_with(config, payload, transactions, senders, main_db, open, None)
+}
+
+/// [`import_payload`] with the batches `made` ahead for exactly these
+/// `transactions` on the output the payload's parent was imported with. They
+/// stand in for the block's own batches when [`ImportRun::adopt`] takes them;
+/// otherwise the batches run as without them.
+pub fn import_payload_with<M, D>(
+    config: &N42EvmConfig,
+    payload: &alloy_rpc_types_engine::ExecutionData,
+    transactions: &[N42TxEnvelope],
+    senders: &[Address],
+    main_db: M,
+    open: &(dyn Fn() -> Option<D> + Sync),
+    made: Option<ImportRun>,
+) -> Result<(BlockExecutionOutput<Receipt>, ImportStats), Refused>
+where
+    M: evm2::evm::Database,
+    D: evm2::evm::Database + Send + 'static,
+{
     use reth_evm::ConfigureEngineEvm as _;
     if payload.payload.block_access_list().is_some() || transactions.len() != senders.len() {
         return Err(refuse(Refused::Fork));
     }
     let env = config.evm_env_for_payload(payload).map_err(|err| refuse(Refused::Commit(err.to_string())))?;
     let ctx = config.context_for_payload(payload).map_err(|err| refuse(Refused::Commit(err.to_string())))?;
-    import_transactions(config, env, ctx, transactions, senders, main_db, open)
+    import_transactions(config, env, ctx, transactions, senders, main_db, open, made)
 }
 
 fn refuse(why: Refused) -> Refused {
@@ -1221,6 +1353,7 @@ fn refuse(why: Refused) -> Refused {
     why
 }
 
+#[expect(clippy::too_many_arguments)]
 fn import_transactions<M, D>(
     config: &N42EvmConfig,
     env: EvmEnvFor<N42EvmConfig>,
@@ -1229,6 +1362,7 @@ fn import_transactions<M, D>(
     senders: &[Address],
     main_db: M,
     open: &(dyn Fn() -> Option<D> + Sync),
+    made: Option<ImportRun>,
 ) -> Result<(BlockExecutionOutput<Receipt>, ImportStats), Refused>
 where
     M: evm2::evm::Database,
@@ -1240,11 +1374,7 @@ where
         return Err(refused(Refused::Fork));
     }
     let beneficiary = env.block.beneficiary;
-    let keys: Vec<(Address, Address)> = transactions
-        .iter()
-        .zip(senders)
-        .map_while(|(tx, sender)| import_key(tx, *sender).filter(|(from, to)| *from != beneficiary && *to != beneficiary))
-        .collect();
+    let keys = import_keys(transactions, senders, beneficiary);
     if keys.is_empty() {
         return Err(refused(Refused::NotParallel(NotParallel::NotATransfer(0))));
     }
@@ -1252,8 +1382,22 @@ where
     let tail_len = tail.len();
     let convert = |i: usize| Recovered::new_unchecked(n42_tx_types::execution::evm_tx_of(&transactions[i]), senders[i]);
     let direct = DirectTransfers::for_env(&env, crate::direct_transfer::shape_of);
-    let batch_config = batch_config(config);
-    let run = execute_batches(&batch_config, &env, &keys, &convert, open, direct.as_ref()).map_err(refused)?;
+    let made = made.map(|made| made.adopt(keys.len(), direct.as_ref()));
+    let ahead = made
+        .as_ref()
+        .map(|made| made.as_ref().map(|_| ()).map_err(|why| *why));
+    let run = match made {
+        Some(Ok(run)) => run,
+        _ => execute_batches(
+            &batch_config(config),
+            &env,
+            &keys,
+            &convert,
+            open,
+            direct.as_ref(),
+        )
+        .map_err(refused)?,
+    };
     if let Some(&i) = run.skipped.first() {
         return Err(refused(Refused::NotParallel(NotParallel::Failed(
             i,
@@ -1312,6 +1456,8 @@ where
         cached,
         phases,
         finish_us: finish_at.elapsed().as_micros() as u64,
+        ahead,
+        restored_key: crate::restored_slots::take_last_key(),
     };
     Ok((output, stats))
 }
@@ -2099,6 +2245,11 @@ mod tests {
         let before = imports_parallel();
         let (ours, stats) = import(&block).expect("the parallel import");
         assert!(restored_slots_for(restored_key(&config(), &block)).is_some());
+        assert_eq!(
+            stats.restored_key,
+            Some(restored_key(&config(), &block)),
+            "the key the root job makes"
+        );
         // Process-wide, and the tests run beside each other.
         assert!(imports_parallel() > before);
         assert_eq!((stats.txs, stats.tail), (7, 5), "{stats:?}");
@@ -2699,6 +2850,194 @@ mod tests {
                 let ran = execute_batches_sharded(&c, &env, &keys(&child), &convert, &open, Some(&direct));
                 assert!(matches!(ran, Err(Refused::NotParallel(_))), "{what}: refused, nothing to adopt");
             }
+        }
+
+        /// A child of transfers, with the state after its parent, the
+        /// parent's accounts as a follower files them, and a run of the
+        /// child on those over the grandparent's state.
+        fn filed_child(child: &[Tx]) -> (RecoveredBlock<Block>, CacheDB<EmptyDB>, ImportRun) {
+            let c = config();
+            let block = block_with(child, 300_000_000);
+            let (made, final_db) = run_on_filed(&c, &block);
+            (block, final_db, made)
+        }
+
+        fn run_on_filed(
+            c: &N42EvmConfig,
+            child: &RecoveredBlock<Block>,
+        ) -> (ImportRun, CacheDB<EmptyDB>) {
+            let mut txs = Vec::new();
+            for from in 1..=12u64 {
+                for nonce in 0..5u64 {
+                    txs.push(transfer(
+                        from,
+                        nonce,
+                        addr(100 + (from * 13 + nonce) % 60),
+                        1_000_000_000_000_000 + nonce,
+                    ));
+                }
+            }
+            let (output, _) = import_on(c, &parent(), &block_with(&txs, 300_000_000))
+                .expect("the parent imports");
+            let filed = Arc::new(crate::ahead::FiledAccounts::of(&output.state, build_pool()));
+            for (address, account) in &output.state.state {
+                assert_eq!(
+                    filed.get(address),
+                    Some(&account.info),
+                    "copied as the output left it"
+                );
+            }
+            assert_eq!(
+                filed.get(&addr(39)),
+                None,
+                "an account the block did not change"
+            );
+            let strayed = Arc::new(AtomicBool::new(false));
+            let open = || {
+                Some(crate::ahead::OverFiled::new(
+                    Arc::clone(&filed),
+                    parent(),
+                    Arc::clone(&strayed),
+                ))
+            };
+            let env = c.evm_env(child.header()).expect("env");
+            let made = run_import_ahead(
+                c,
+                &env,
+                &child.body().transactions,
+                child.senders(),
+                &open,
+                &strayed,
+            )
+            .expect("the batches run");
+            (made, after(parent(), &output.state))
+        }
+
+        fn import_with(
+            block: &RecoveredBlock<Block>,
+            db: &CacheDB<EmptyDB>,
+            made: ImportRun,
+        ) -> (Output, ImportStats) {
+            let c = config();
+            let env = c.evm_env(block.header()).expect("env");
+            let ctx = c.context_for_block(block.sealed_block()).expect("ctx");
+            import_transactions(
+                &c,
+                env,
+                ctx,
+                &block.body().transactions,
+                block.senders(),
+                db.clone(),
+                &|| Some(db.clone()),
+                Some(made),
+            )
+            .expect("the child imports")
+        }
+
+        fn child_txs() -> Vec<Tx> {
+            // The parent's senders again (to its withdrawal recipients too),
+            // accounts it created, and senders it did not touch.
+            let mut child: Vec<Tx> = (1..=6u64)
+                .map(|from| transfer(from, 5, addr(200 + from), 5))
+                .collect();
+            child.push(transfer(8, 5, addr(7), 9));
+            child.push(transfer(7, 5, addr(FRESH), 9));
+            child.extend((13..=20u64).map(|from| transfer(from, 0, addr(100 + from % 60), 7)));
+            child
+        }
+
+        /// The child imported with the run made on its parent's filed
+        /// accounts is the stock import on the parent's state.
+        #[test]
+        fn an_import_run_made_on_the_parents_filed_accounts_is_the_stock_import() {
+            let (block, db, made) = filed_child(&child_txs());
+            let (ours, stats) = import_with(&block, &db, made);
+            assert_eq!(stats.ahead, Some(Ok(())), "adopted");
+            assert_eq!(stats.restored_key, Some(restored_key(&config(), &block)));
+            assert_eq!((stats.txs, stats.tail), (child_txs().len(), 0));
+            assert_same(
+                &ours,
+                &stock_on(&config(), db, &block),
+                "a child imported from a run made ahead",
+            );
+        }
+
+        /// An adopted run leaves the block's serial tail to the block's own
+        /// executor.
+        #[test]
+        fn an_import_run_made_ahead_is_followed_by_the_serial_tail() {
+            let mut txs = child_txs();
+            txs.push(tx(
+                9,
+                5,
+                addr(STORE),
+                0,
+                100_000,
+                Bytes::from(vec![7u8; 32]),
+            ));
+            let (block, db, made) = filed_child(&txs);
+            let (ours, stats) = import_with(&block, &db, made);
+            assert_eq!((stats.ahead, stats.tail), (Some(Ok(())), 1));
+            assert_same(
+                &ours,
+                &stock_on(&config(), db, &block),
+                "a tail after a run made ahead",
+            );
+        }
+
+        /// Each condition that does not hold drops the run, and the block is
+        /// imported as without it.
+        #[test]
+        fn an_import_run_that_does_not_fit_the_block_is_dropped() {
+            let txs = child_txs();
+            let check = |made: ImportRun, why: Rejected| {
+                let block = block_with(&txs, 300_000_000);
+                let (_, db) = run_on_filed(&config(), &block);
+                let (ours, stats) = import_with(&block, &db, made);
+                assert_eq!(stats.ahead, Some(Err(why)));
+                assert_same(
+                    &ours,
+                    &stock_on(&config(), db, &block),
+                    "after a dropped run",
+                );
+            };
+            let made = || filed_child(&txs).2;
+            // Another gas limit: another direct path.
+            check(
+                run_on_filed(&config(), &block_with(&txs, 299_000_000)).0,
+                Rejected::Environment,
+            );
+            check(
+                ImportRun {
+                    strayed: true,
+                    ..made()
+                },
+                Rejected::Strayed,
+            );
+            check(filed_child(&txs[1..]).2, Rejected::Candidates);
+            let mut skipped = made();
+            skipped.run.skipped.push(0);
+            check(skipped, Rejected::Skipped);
+            let mut delegated = made();
+            delegated.run.phases.direct_delegated = 1;
+            check(delegated, Rejected::NotDirect);
+        }
+
+        /// A run that reads storage, code or a block hash says so.
+        #[test]
+        fn a_stray_read_through_the_filed_accounts_is_noted() {
+            use evm2::evm::Database as _;
+            let read = |read: &dyn Fn(&mut crate::ahead::OverFiled<CacheDB<EmptyDB>>)| {
+                let strayed = Arc::new(AtomicBool::new(false));
+                let mut db =
+                    crate::ahead::OverFiled::new(Arc::default(), parent(), Arc::clone(&strayed));
+                read(&mut db);
+                strayed.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            assert!(!read(&|db| drop(db.get_account(&addr(1)))));
+            assert!(read(&|db| drop(db.get_storage(&addr(1), &U256::ZERO))));
+            assert!(read(&|db| drop(db.get_code_by_hash(&B256::ZERO))));
+            assert!(read(&|db| drop(db.get_block_hash(&U256::ZERO))));
         }
 
         #[test]

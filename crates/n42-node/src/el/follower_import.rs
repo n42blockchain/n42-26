@@ -21,6 +21,7 @@
 //! ([`FollowerImport::prepare_after`]), so the parent has been validated,
 //! and is in the engine tree, by the time its state is opened.
 
+use super::recover_ahead::Prepared;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{ExecutionData, PayloadStatus};
 use n42_execution::{N42EvmConfig, parallel_build};
@@ -34,7 +35,7 @@ use std::{future::Future, sync::Arc};
 type CachedExecution = (BlockExecutionOutput<Receipt>, Vec<Address>);
 
 /// Opens the state a block hash names, when this node holds it.
-type OpenState = dyn Fn(B256) -> Option<StateProviderBox> + Send + Sync;
+pub(super) type OpenState = dyn Fn(B256) -> Option<StateProviderBox> + Send + Sync;
 
 /// Executes other nodes' blocks ahead of the engine.
 #[derive(Clone)]
@@ -71,15 +72,30 @@ impl FollowerImport {
     ) -> Option<Self> {
         std::env::var("N42_PARALLEL_IMPORT")
             .is_ok_and(|value| value == "1")
-            .then(|| Self {
-                ahead: super::RecoverAhead::configured(config.clone()),
-                ..Self::new(config, open)
+            .then(|| {
+                let import = Self::new(config, open);
+                let ahead = super::RecoverAhead::configured(import.config.clone()).map(|ahead| {
+                    if super::import_ahead::enabled() {
+                        ahead.with_runs(import.open.clone())
+                    } else {
+                        ahead
+                    }
+                });
+                Self { ahead, ..import }
             })
     }
 
     /// Prepares transactions before their block arrives, when configured.
     pub(super) fn ahead(&self) -> Option<&super::RecoverAhead> {
         self.ahead.as_ref()
+    }
+
+    /// What the engine answered to the first submission of block `hash` with
+    /// the output filed here.
+    pub(super) fn first_answer(&self, hash: B256, valid: bool) {
+        if let Some(ahead) = &self.ahead {
+            ahead.parent_answered(hash, valid);
+        }
     }
 
     /// Executes `payload` and files its output for the engine. Returns
@@ -155,10 +171,20 @@ impl FollowerImport {
             .as_ref()
             .and_then(|ahead| ahead.take(payload.payload.transactions()));
         let recovered_ahead = prepared.is_some();
-        let (transactions, senders) = match prepared {
-            Some(prepared) => prepared,
+        let (list, run) = match prepared {
+            Some(taken) => (taken.list, taken.run),
             None => match self.config.recover_payload_transactions(payload) {
-                Ok(recovered) => recovered,
+                Ok((transactions, senders)) => {
+                    let raw = Vec::new();
+                    (
+                        Arc::new(Prepared {
+                            raw,
+                            transactions,
+                            senders,
+                        }),
+                        None,
+                    )
+                }
                 // The engine reports what is wrong with the payload.
                 Err(_) => return declined("senders"),
             },
@@ -183,22 +209,49 @@ impl FollowerImport {
         };
         metrics::histogram!("n42_parallel_import_parent_wait_ms", "outcome" => "ready")
             .record(parent_wait_ms);
+        // The batches made while the parent was under import, if they stand.
+        let run_waited = std::time::Instant::now();
+        let made = run.and_then(|run| run.finish(parent));
+        let ahead_wait_ms = run_waited.elapsed().as_secs_f64() * 1_000.0;
         let open = || {
             Some(StateProviderDatabase::new(
                 (self.open)(parent)?.into_evm_state_provider(),
             ))
         };
-        let imported = parallel_build::import_payload(
+        let imported = parallel_build::import_payload_with(
             &self.config,
             payload,
-            &transactions,
-            &senders,
+            &list.transactions,
+            &list.senders,
             StateProviderDatabase::new(main.into_evm_state_provider()),
             &open,
+            made,
         );
         match imported {
             Ok((output, stats)) => {
+                let senders = match (&self.ahead, Arc::try_unwrap(list)) {
+                    (_, Ok(list)) if !recovered_ahead => list.senders,
+                    (Some(ahead), Ok(mut list)) => {
+                        let senders = std::mem::take(&mut list.senders);
+                        ahead.retire(Arc::new(list));
+                        senders
+                    }
+                    (_, Ok(list)) => list.senders,
+                    // Its run is still letting go of it.
+                    (_, Err(list)) => list.senders.clone(),
+                };
+                if let Some(ahead) = &self.ahead {
+                    ahead.file_parent(payload, &output);
+                }
                 reth_evm::payload_cache::store_payload_execution(hash, (output, senders));
+                if let Some(key) = stats.restored_key {
+                    crate::import_keys::file(hash, key);
+                }
+                let executed_ahead = stats.ahead == Some(Ok(()));
+                if let Some(ahead) = stats.ahead {
+                    let outcome = ahead.map_or_else(|why| why.label(), |()| "used");
+                    metrics::counter!("n42_import_ahead_total", "outcome" => outcome).increment(1);
+                }
                 let batch_ms = started.elapsed().as_secs_f64() * 1_000.0;
                 metrics::counter!("n42_parallel_import_executed_total")
                     .increment(stats.txs as u64);
@@ -222,6 +275,10 @@ impl FollowerImport {
                         txs = stats.txs,
                         recover_ms,
                         recovered_ahead,
+                        // When true, `partition`, `execute` and `collect` ran
+                        // before the block came and are not in `batch_ms`.
+                        executed_ahead,
+                        ahead_wait_ms,
                         parent_wait_ms,
                         partition_ms = stats.phases.partition_ms,
                         execute_ms = stats.phases.groups_ms,
@@ -259,6 +316,7 @@ impl FollowerImport {
     pub fn discard(hash: &B256) {
         drop(reth_evm::payload_cache::take_payload_execution::<CachedExecution>(hash));
         reth_evm::payload_cache::remove_payload_transactions_root(hash);
+        crate::import_keys::forget(hash);
     }
 }
 
@@ -311,11 +369,13 @@ fn wait_for<T>(
 pub(super) async fn submit_prepared<F, E>(
     hash: B256,
     submit: impl Fn() -> F,
+    first_answer: impl FnOnce(bool),
 ) -> Result<PayloadStatus, E>
 where
     F: Future<Output = Result<PayloadStatus, E>>,
 {
     let first = submit().await;
+    first_answer(first.as_ref().is_ok_and(|status| status.is_valid()));
     // Whatever the answer, nothing of this block stays filed.
     FollowerImport::discard(&hash);
     match first {
@@ -389,10 +449,14 @@ mod tests {
             (BlockExecutionOutput::<Receipt>::default(), Vec::<Address>::new()),
         );
         let calls = AtomicUsize::new(0);
-        let answer = submit_prepared(hash, || {
-            let n = calls.fetch_add(1, Ordering::SeqCst);
-            async move { Ok::<_, ()>(if n == 0 { invalid() } else { valid(hash) }) }
-        })
+        let answer = submit_prepared(
+            hash,
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move { Ok::<_, ()>(if n == 0 { invalid() } else { valid(hash) }) }
+            },
+            |valid| assert!(!valid, "the second answer is not this output's"),
+        )
         .await;
         assert_eq!(answer, Ok(valid(hash)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -406,10 +470,14 @@ mod tests {
     async fn an_invalid_block_is_submitted_twice_and_no_more() {
         let hash = B256::repeat_byte(0x72);
         let calls = AtomicUsize::new(0);
-        let answer = submit_prepared(hash, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { Ok::<_, ()>(invalid()) }
-        })
+        let answer = submit_prepared(
+            hash,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<_, ()>(invalid()) }
+            },
+            |valid| assert!(!valid),
+        )
         .await;
         assert_eq!(answer, Ok(invalid()));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -425,11 +493,15 @@ mod tests {
             Err(()),
         ] {
             let calls = AtomicUsize::new(0);
-            let answer = submit_prepared(hash, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                let first = first.clone();
-                async move { first }
-            })
+            let answer = submit_prepared(
+                hash,
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let first = first.clone();
+                    async move { first }
+                },
+                |valid| assert_eq!(valid, first == Ok(super::tests::valid(hash))),
+            )
             .await;
             assert_eq!(answer, first);
             assert_eq!(calls.load(Ordering::SeqCst), 1);

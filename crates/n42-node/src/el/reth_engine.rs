@@ -177,12 +177,16 @@ impl ExecutionLayer for RethExecutionLayer {
                 .unwrap_or(false)
             };
             if prepared {
-                return super::follower_import::submit_prepared(payload.block_hash(), || async {
-                    self.engine
-                        .new_payload(payload.clone())
-                        .await
-                        .map_err(|e| ElError(e.to_string()))
-                })
+                return super::follower_import::submit_prepared(
+                    payload.block_hash(),
+                    || async {
+                        self.engine
+                            .new_payload(payload.clone())
+                            .await
+                            .map_err(|e| ElError(e.to_string()))
+                    },
+                    |valid| follower_import.first_answer(payload.block_hash(), valid),
+                )
                 .await;
             }
         }

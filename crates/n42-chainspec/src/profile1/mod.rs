@@ -189,6 +189,8 @@ pub const PROFILE1_FORBIDDEN_ENV: &[&str] = &[
     "N42_FRAME_REF_BLOCKS",
     // Transaction lists ahead of their blocks name frames.
     "N42_BODY_AHEAD",
+    // Batches run before their block arrives.
+    "N42_IMPORT_AHEAD",
     // Checks that change what a block means.
     "N42_SKIP_STATE_ROOT",
     "N42_DEFER_STATE_ROOT",
