@@ -30,6 +30,10 @@ The request is recorded before the vote log is opened, and a start that would le
 Alternatives: writing the floor when the vote log is opened shortens the window and still leaves a zero log behind;
 putting the request in the vote log changes a format the pin reads. Older clients ignore the new file.
 
+Also fixed, older than this change: the CP1 bound (`q + 2`) held only for a missing journal. A CP1 start that abstained
+and stopped before a view-report floor left a journal without a floor, and the next start could journal a floor below
+`q + 2`. Such a journal is now bound like a missing one.
+
 ## Limits
 
 A kill before the request is written still leaves no trace, so the operator rule stays: plain-restart only after this

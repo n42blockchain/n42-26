@@ -6663,6 +6663,7 @@ mod am50_start_guard_tests {
         assert!(body.find("persistence::check_cp1_vote_floor(").unwrap() < begin);
         assert_eq!(body.matches("persistence::check_cp1_vote_floor(").count(), 2);
         assert_eq!(body.matches("persistence::begin_vote_floor_request(").count(), 1);
+        assert!(body[..begin].trim_end().ends_with("if !observer_mode {"));
         assert_eq!(body.matches("persistence::finish_vote_floor_request(").count(), 1);
         assert!(marker < begin && begin < body.find("persistence::FileVoteLog::open(").unwrap());
         assert!(begin < body.find("let block_journal = open_block_journal(").unwrap());

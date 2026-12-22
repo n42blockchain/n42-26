@@ -813,16 +813,21 @@ fn vote_floor_env() -> io::Result<Option<u64>> {
 /// floor of at least `q + 2`, where `q` is the highest view of any verified
 /// certificate in the bundle. The bundle proves the fleet reached view `q`,
 /// so this key may have signed up to `q + 1`. Abstaining stays allowed; a
-/// journal that already exists keeps its own floor.
+/// journal that already holds a floor keeps it.
 pub fn check_cp1_vote_floor(
     plan: VoteFloorPlan,
     journal: JournalState,
     cp1_q: Option<u64>,
 ) -> Result<(), String> {
-    let (Some(q), JournalState::Missing, VoteFloorPlan::Floor(floor)) = (cp1_q, journal, plan)
-    else {
+    let (Some(q), VoteFloorPlan::Floor(floor)) = (cp1_q, plan) else {
         return Ok(());
     };
+    // A journal that only ever abstained holds no floor either.
+    if let JournalState::Present(record) = journal
+        && record.vote_floor != n42_consensus::VOTE_FLOOR_UNKNOWN
+    {
+        return Ok(());
+    }
     let bound = q.saturating_add(2);
     if floor < bound {
         return Err(format!(
@@ -940,7 +945,7 @@ pub fn load_vote_floor_request(vote_log_path: &Path) -> io::Result<Option<u64>> 
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "vote floor request {} is damaged: an earlier start was given a vote floor that may not be journalled. Move the file away and start with {VOTE_FLOOR_FLAG} set to at least the highest signed view + 1 of this key",
+                    "vote floor request {} is damaged: an earlier start was given a vote floor that may not be journalled. Move the file away and start with {VOTE_FLOOR_FLAG}, never without it and never below any floor given to this node before; if unsure, use the network's highest view + 20",
                     path.display()
                 ),
             )
@@ -971,7 +976,7 @@ pub fn begin_vote_floor_request(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "an earlier start was given vote floor {requested} and stopped before journalling it (the journal holds {}); start with {VOTE_FLOOR_FLAG} {requested} or higher (or {VOTE_FLOOR_ENV}). Only if {requested} was a mistake: nothing was signed under it, so move {} away and start with the right floor, never without one",
+                "an earlier start was given vote floor {requested} and stopped before journalling it (the journal holds {}); start with {VOTE_FLOOR_FLAG} {requested} or higher (or {VOTE_FLOOR_ENV}). Only if {requested} was a mistake: nothing was signed under it, so move {} away and start with the right floor, never without one and never below any other floor given to this node before; if unsure, use the network's highest view + 20",
                 match journal {
                     JournalState::Missing => "no record".to_owned(),
                     JournalState::Present(_) if journalled == 0 => "no floor".to_owned(),
@@ -1768,6 +1773,20 @@ mod tests {
         // Abstaining is always allowed; no CP1 record, no bound.
         assert!(check_cp1_vote_floor(VoteFloorPlan::Abstain, missing, Some(10)).is_ok());
         assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(0), missing, None).is_ok());
+        // A journal that only abstained is bound like a missing one.
+        let journal = |vote_floor| {
+            JournalState::Present(VoteLogRecord {
+                last_voted_view: 0,
+                last_commit_voted_view: 0,
+                last_timeout_view: 9,
+                vote_floor,
+            })
+        };
+        let unknown = journal(n42_consensus::VOTE_FLOOR_UNKNOWN);
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(11), unknown, Some(10)).is_err());
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(12), unknown, Some(10)).is_ok());
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Abstain, unknown, Some(10)).is_ok());
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(5), journal(5), Some(10)).is_ok());
         // Saturates at the top.
         assert!(
             check_cp1_vote_floor(VoteFloorPlan::Floor(u64::MAX), missing, Some(u64::MAX)).is_ok()
