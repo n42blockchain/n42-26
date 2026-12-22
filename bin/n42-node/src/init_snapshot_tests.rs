@@ -823,5 +823,6 @@ fn a_bundle_start_needs_its_bound_anchor_qc() {
         let error = cp1_anchor::require_anchor_qc(read, true).unwrap_err();
         assert!(error.contains("CP1 anchor QC not adopted"), "{error}");
         assert!(error.contains(reason), "{error}");
+        assert!(error.contains("a vote floor above every view"), "{error}");
     }
 }

@@ -58,8 +58,11 @@ anchor is a later block. `anchor_block_number` in the bundle's manifest shows it
 
 Two more kinds of data directory are refused while their restored lock is still genesis: one whose record predates
 `anchor_qc`, and one where reth's canonical block P+1 is not the anchor block. Both, like any refusal here, are recovered
-by a new data directory from the bundle, with a vote floor above everything the key signed. The refusal comes after the
-floor is journalled and the network is up; nothing is imported or signed before it.
+by a new data directory from the bundle, with a vote floor above everything the key signed; the refusal says so. The
+refusal of another canonical P+1 is deliberate: accepting the anchor there would rest on the recovery that moves the
+consensus head back, which nobody has tried with a genesis lock. The refusal in `main.rs` comes after the floor is
+journalled and the network is up, before anything is imported or signed; the orchestrator's stop after its last retry
+can come after both.
 
 ## Not changed
 
@@ -73,7 +76,8 @@ floor is journalled and the network is up; nothing is imported or signed before 
 stop is tested with a QC of the wrong domain, not with exhausted retries.
 
 
-- `a_view_0_justify_other_than_the_genesis_qc_is_refused_whatever_the_lock`, `a_genesis_justify_votes_only_for_a_child_of_genesis`
+- `a_view_0_justify_other_than_the_genesis_qc_is_refused_whatever_the_lock`, `a_genesis_justify_votes_only_for_a_child_of_genesis`,
+  `a_genesis_justify_links_a_commit_vote_only_to_a_child_of_genesis`
 - `a_cp1_start_refuses_a_view_0_justify_before_the_first_commit`
 - Real node, throwaway chain, frozen launcher (`floor-crash-26/anchor.sh`): a restart before the first commit, a first
   start killed once the floor is journalled, then a plain restart and a refloor. The pin runs each restart with the

@@ -11670,6 +11670,32 @@ mod tests {
         }
     }
 
+    /// The Round-2 ancestry check on a block this node cast no Round-1 vote
+    /// for (it is below the vote floor): under a genesis justify, held or
+    /// carried by another copy, a child of genesis links and no other block.
+    #[test]
+    fn a_genesis_justify_links_a_commit_vote_only_to_a_child_of_genesis() {
+        use crate::protocol::proposal::CommitAncestry;
+        let block = B256::repeat_byte(0x55);
+        let other = B256::repeat_byte(0x44);
+        for (parent, expected) in [
+            (TEST_H2_GENESIS, CommitAncestry::Linked),
+            (other, CommitAncestry::NotLinked(other)),
+        ] {
+            let (mut engine, sks, _vs, mut rx) = swapj_engine(true);
+            engine.set_vote_floor(100);
+            swapj_send(&mut engine, 5, block, QuorumCertificate::genesis(), &sks);
+            vej_import(&mut engine, block, parent);
+            assert!(swapj_r1_votes(&mut rx).is_empty(), "below the floor");
+            assert_eq!(engine.commit_vote_ancestry(5, block), expected);
+
+            let pending = engine.pending_proposal.as_mut().unwrap();
+            pending.justify_block = B256::repeat_byte(0x66);
+            pending.alt_justifies = vec![(B256::ZERO, 0)];
+            assert_eq!(engine.commit_vote_ancestry(5, block), expected);
+        }
+    }
+
     /// A copy whose stale justify is below the lock fails the proposal rule
     /// on arrival and is not kept as an alternative.
     #[test]

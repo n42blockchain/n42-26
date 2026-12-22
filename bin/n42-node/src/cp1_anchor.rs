@@ -80,7 +80,7 @@ pub fn require_anchor_qc(
         Err(error) => error,
     };
     Err(format!(
-        "CP1 anchor QC not adopted: {reason}; refusing to start with the genesis lock"
+        "CP1 anchor QC not adopted: {reason}; refusing to start with the genesis lock. To recover, keep this data directory aside and initialise a new one from a bundle, with a vote floor above every view this key ever signed in"
     ))
 }
 
@@ -253,7 +253,7 @@ impl Cp1Anchor {
             Some(held) if held == anchor.anchor_block_hash => {}
             Some(held) => {
                 return Err(format!(
-                    "the anchor QC names block {} {}, the node's canonical block there is {held}; this data directory left the certified chain, initialise a new one from the bundle",
+                    "the anchor QC names block {} {}, the node's canonical block there is {held}",
                     anchor.anchor_block_number, anchor.anchor_block_hash
                 ));
             }
