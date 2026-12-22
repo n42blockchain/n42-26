@@ -158,6 +158,7 @@ const NODE_STATE_FILES: &[&str] = &[
     "profile1_halt.json",
     "equivocations.jsonl",
     n42_consensus_service::persistence::RESTORE_CORRUPTION_MARKER_FILE,
+    n42_consensus_service::persistence::VOTE_FLOOR_REQUEST_FILE,
     n42_consensus_service::block_journal::BLOCK_JOURNAL_FILE,
     n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE,
     cp1_anchor::CP1_ANCHOR_FILE,

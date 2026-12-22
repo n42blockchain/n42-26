@@ -3008,8 +3008,26 @@ fn main() {
             persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
         // The floor is journalled only once the engine is built; its request is
         // durable from here on, before anything creates the vote log.
-        persistence::begin_vote_floor_request(&vote_log_path, journal_state, operator_vote_floor)
+        // A floor CP1 refuses is refused before it is recorded; an observer
+        // signs nothing and journals no floor.
+        if let Some(floor) = operator_vote_floor
+            && profile1_node
+        {
+            persistence::check_cp1_vote_floor(
+                persistence::VoteFloorPlan::Floor(floor),
+                journal_state,
+                cp1_anchor::Cp1Anchor::read(&data_dir)?.map(|anchor| anchor.q),
+            )
+            .map_err(|e| eyre::eyre!("{e}"))?;
+        }
+        if !observer_mode {
+            persistence::begin_vote_floor_request(
+                &vote_log_path,
+                journal_state,
+                operator_vote_floor,
+            )
             .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        }
         // AM35: every R2 vote's block (and its unpersisted ancestors) is
         // fdatasynced into this journal before the lock and the vote.
         let block_journal = open_block_journal(
@@ -6641,6 +6659,11 @@ mod am50_start_guard_tests {
         // The operator floor's request is durable before the vote log exists,
         // and ends only after the floor is journalled.
         let begin = body.find("persistence::begin_vote_floor_request(").expect("request wired");
+        // CP1 refuses a floor before it is recorded.
+        assert!(body.find("persistence::check_cp1_vote_floor(").unwrap() < begin);
+        assert_eq!(body.matches("persistence::check_cp1_vote_floor(").count(), 2);
+        assert_eq!(body.matches("persistence::begin_vote_floor_request(").count(), 1);
+        assert_eq!(body.matches("persistence::finish_vote_floor_request(").count(), 1);
         assert!(marker < begin && begin < body.find("persistence::FileVoteLog::open(").unwrap());
         assert!(begin < body.find("let block_journal = open_block_journal(").unwrap());
         let journalled = body.find("vote_log.record_vote_floor(floor)").unwrap();

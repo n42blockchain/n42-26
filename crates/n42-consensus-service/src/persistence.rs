@@ -835,7 +835,22 @@ pub fn check_cp1_vote_floor(
 /// The operator floor: [`VOTE_FLOOR_FLAG`] or [`VOTE_FLOOR_ENV`]. Both may
 /// be given only with the same value.
 pub fn operator_vote_floor_from_env() -> io::Result<Option<u64>> {
-    combine_operator_floor(VOTE_FLOOR_FROM_FLAG.get().copied(), vote_floor_env()?)
+    refuse_sentinel_floor(combine_operator_floor(
+        VOTE_FLOOR_FROM_FLAG.get().copied(),
+        vote_floor_env()?,
+    )?)
+}
+
+/// The journal's "no floor known" value is the largest view: given as a
+/// floor it would be journalled as "abstaining" and later be replaced.
+fn refuse_sentinel_floor(floor: Option<u64>) -> io::Result<Option<u64>> {
+    if floor == Some(n42_consensus::VOTE_FLOOR_UNKNOWN) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the operator vote floor must be below 18446744073709551615, which the journal uses for \"no floor known\"",
+        ));
+    }
+    Ok(floor)
 }
 
 fn combine_operator_floor(flag: Option<u64>, env: Option<u64>) -> io::Result<Option<u64>> {
@@ -900,9 +915,12 @@ pub fn plan_vote_floor(
 
 const VOTE_FLOOR_REQUEST_TAG: &str = "N42-VOTE-FLOOR-REQUEST ";
 
+/// File name of the recorded operator floor request, beside the vote log.
+pub const VOTE_FLOOR_REQUEST_FILE: &str = "vote_floor_request";
+
 /// The recorded operator floor request beside the vote log.
 pub fn vote_floor_request_path(vote_log_path: &Path) -> PathBuf {
-    vote_log_path.with_file_name("vote_floor_request")
+    vote_log_path.with_file_name(VOTE_FLOOR_REQUEST_FILE)
 }
 
 /// The floor an earlier start was given, if it is still recorded. A file
@@ -921,7 +939,10 @@ pub fn load_vote_floor_request(vote_log_path: &Path) -> io::Result<Option<u64>> 
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("vote floor request {} is damaged", path.display()),
+                format!(
+                    "vote floor request {} is damaged: an earlier start was given a vote floor that may not be journalled. Move the file away and start with {VOTE_FLOOR_FLAG} set to at least the highest signed view + 1 of this key",
+                    path.display()
+                ),
             )
         })
 }
@@ -950,12 +971,13 @@ pub fn begin_vote_floor_request(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "an earlier start was given vote floor {requested} and stopped before journalling it (the journal holds {}); start with {VOTE_FLOOR_FLAG} {requested} or higher (or {VOTE_FLOOR_ENV})",
+                "an earlier start was given vote floor {requested} and stopped before journalling it (the journal holds {}); start with {VOTE_FLOOR_FLAG} {requested} or higher (or {VOTE_FLOOR_ENV}). Only if {requested} was a mistake: nothing was signed under it, so move {} away and start with the right floor, never without one",
                 match journal {
                     JournalState::Missing => "no record".to_owned(),
                     JournalState::Present(_) if journalled == 0 => "no floor".to_owned(),
                     JournalState::Present(_) => format!("floor {journalled}"),
                 },
+                vote_floor_request_path(vote_log_path).display(),
             ),
         ));
     }
@@ -1831,6 +1853,43 @@ mod tests {
         floored_start(&path, Some(50), Some("opened")).unwrap();
         assert!(floored_start(&path, None, None).is_err());
         assert_eq!(floored_start(&path, Some(60), None).unwrap(), VoteFloorPlan::Floor(60));
+    }
+
+    #[test]
+    fn the_abstaining_sentinel_is_no_operator_floor() {
+        assert!(refuse_sentinel_floor(Some(u64::MAX)).is_err());
+        for floor in [None, Some(0), Some(u64::MAX - 1)] {
+            assert_eq!(refuse_sentinel_floor(floor).unwrap(), floor);
+        }
+    }
+
+    /// A mistyped floor is not a trap: the refusal names the file to move.
+    #[test]
+    fn a_mistaken_floor_request_can_be_withdrawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        floored_start(&path, Some(147_434_900), Some("opened")).unwrap();
+        let error = floored_start(&path, Some(14_743_490), None).unwrap_err().to_string();
+        let request = vote_floor_request_path(&path);
+        assert!(error.contains(&request.display().to_string()), "{error}");
+        std::fs::remove_file(&request).unwrap();
+        assert_eq!(
+            floored_start(&path, Some(14_743_490), None).unwrap(),
+            VoteFloorPlan::Floor(14_743_490)
+        );
+    }
+
+    /// A temporary file left by a kill is neither read nor in the way.
+    #[test]
+    fn a_torn_temporary_floor_request_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let tmp = vote_floor_request_path(&path).with_extension("tmp");
+        std::fs::write(&tmp, b"N42-VOTE-FLOOR-REQUEST 99999999999 and a longer tail").unwrap();
+        assert_eq!(load_vote_floor_request(&path).unwrap(), None);
+        begin_vote_floor_request(&path, JournalState::Missing, Some(12)).unwrap();
+        assert_eq!(load_vote_floor_request(&path).unwrap(), Some(12));
+        assert!(!tmp.exists());
     }
 
     #[test]

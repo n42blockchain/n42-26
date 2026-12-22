@@ -21,6 +21,11 @@ The request is recorded before the vote log is opened, and a start that would le
   floor. The abstaining sentinel counts as no floor. A damaged file refuses every start.
 - `finish_vote_floor_request` drops the file after the floor is journalled. A file left by a kill between the two is
   dropped by the next start.
+- A mistyped, too high floor is not a trap: nothing was signed under a floor the journal lacks, so the refusal names
+  the file to move away; the next start must still give the right floor. A damaged file is handled the same way.
+- A floor below CP1's `q + 2` is refused before it is recorded. The largest u64 is refused as a floor: the journal uses
+  it for "no floor known". Observers sign nothing and record no request. `n42-init-snapshot` treats the file as state
+  of a used directory.
 
 Alternatives: writing the floor when the vote log is opened shortens the window and still leaves a zero log behind;
 putting the request in the vote log changes a format the pin reads. Older clients ignore the new file.
