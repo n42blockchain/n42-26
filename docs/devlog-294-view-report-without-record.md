@@ -21,20 +21,38 @@ member 0 floored and still abstaining, and for the two shared vectors (`without_
 
 An honest reporter's report covers every view its KEY may have signed in.
 
-- S is the higher of the vote record and the vote floor (`view_report_watermark`). A member with a floor, from its operator or from reports,
+- S is the highest of the vote record, the view reserved for the member's own proposal and the vote floor (`view_report_watermark`), taken at
+  every answer. The reserved view counts because its block may be sealed and released before the self-vote. A member with a floor, from its operator or from reports,
   sends no report until a durable certificate has `enter() >= S`.
 - An abstaining member (no record, no floor) sends no report.
-- Until then a member that lost its record counts as faulty. With more than f such members, liars included, only an operator floor helps.
+- Until then a member that lost its record counts as faulty. The asking member needs 2f+1 reports from the 3f others, so it gets no floor as soon
+  as f OTHERS are silent (n = 4: one, n = 7: two), f+1 members counting itself. Then only an operator floor helps.
+- After a safety halt (two conflicting commits proven) a member sends no report, also after a restart; see below.
 - A brand-new chain starts by an explicit statement, never by abstaining members that answer each other.
 
-Votes, proposals, the floor itself, the wire format and the files on disk do not change. The certificates served by `/rpc/view_cert` do not
-change either: they make no statement about what the server signed.
+An ordinary stall silences nobody: a member entered its view by a certificate with `enter()` at or above it, which covers its Timeouts there.
+
+Votes, proposals, the floor itself and the wire format do not change. On disk only the marker of the next section is new. The certificates
+served by `/rpc/view_cert` make no statement about what the server signed; they change only after a safety halt.
 
 ## A brand-new chain
 
 The statement already exists: `--consensus.vote-floor 0` (or `N42_CONSENSUS_VOTE_FLOOR=0`) on every member. Such a member votes and answers
 from view 1. So rule (4) needed no new switch, only a text: while a member abstains it logs, after the line shared with the other clients and
 at most once a minute, what it waits for and the two ways out (a floor above everything the key signed; or floor 0 everywhere on a new chain).
+
+The statement is durable. The floor field cannot hold it (0 is "no floor"), and an all-zero log is no record: members started with floor 0 and
+stopped before their first signature would all abstain at the next start without the flag, and wait forever. So floor 0 also writes the
+marker `N42NEWK1` into bytes 32..40 of a vote log that is still all zero (`record_new_key`), the field of the journal-open marker of plan `None`.
+`classify_journal` then reads the log as a record of a key that signed nothing.
+
+- The vote log is the only file that holds an abstention, so it is the only one to clear. The marker is lost with it: an absent, empty or
+  unmarked all-zero log is still no record.
+- Beside a snapshot that records votes a marked all-zero log is an old copy, and on Profile 1 it counts as no record (`journal_beside_snapshot`).
+- Beside a durable lock it gets no vote at or below the restart view, as a log with the journal-open marker does.
+- A binary without this change refuses a vote log with this marker ("invalid vote log length 40" on the pin, "damaged journal-open marker" on
+  later ones). It affects only keys started with floor 0 by this version; the marker stays in the log.
+- A process killed before the floor is journalled leaves nothing: start it with floor 0 again.
 
 How chains start today:
 
@@ -57,6 +75,8 @@ vote record refuses an operator floor that is not above the highest view stored 
 - No record: the vote log is missing, empty or all zero, or it holds only an abstention (`VOTE_FLOOR_UNKNOWN`, also with Timeouts). Otherwise a
   member that started once without a floor could restart with 0. A start with a record is unchanged and reads nothing.
 - The error names the stored view and the least accepted floor (that view + 1). With only genesis stored, floor 0 is accepted.
+- The view that `view_entry.bin` enters is a bound too: the key may have voted there. A floor above 0 must be at least that view (TC(9) at tenure 8:
+  at least 16). Floor 0 is exempt, because members of a new chain that waited without a floor time out and may hold a TC. A damaged record reads as absent.
 - A header that is missing, unreadable or without a view refuses every floor.
 - The refused floor's `vote_floor_request` is dropped on Profile 1, so the node can start without a floor and abstain. A gov5 H2 participant off
   Profile 1 keeps it, because without a floor that node would vote.
@@ -74,8 +94,7 @@ canonical headers only, so all durable places count (`bin/n42-node/src/stored_vi
 | `locked_qc.bin`, `committed_head.bin` | the QC's view |
 | `view_entry.bin` | the QC's view, or the high QC's of a TC |
 
-Not read: the views of TCs and join certificates (they name no block; members of a new chain that waited without a floor may hold one), the
-divergence flag (such a node does not vote), `cp1-anchor.json` (its own rule, `q + 2`, stays) and the stored next block of a bundle (at or below q).
+Not read: the divergence flag (such a node does not vote), `cp1-anchor.json` (its own rule, `q + 2`, stays) and the stored next block of a bundle (at or below q).
 A sibling that was only seen on the wire, never executed or voted for, is stored nowhere.
 
 A start from a bundle still works: the init stores headers up to the anchor block, all at or below q, and CP1 asks for at least q + 2.
@@ -93,15 +112,31 @@ Scripts that pass a floor again on a restart without a record (read, not changed
 
 - `--consensus.vote-floor 0` belongs to the first start of a new chain only; remove it from the start script afterwards.
 
-- One lost record (up to f, with the other 2f+1 healthy): no change, the member collects its floor.
-- More at the same time than leave 2f+1 answering: the members wait. Before, they answered each other. They need an operator floor.
+- One lost record with 2f+1 healthy others: no change, the member collects its floor.
+- If fewer than 2f+1 others can answer: the members wait. Before, they answered each other. They need an operator floor.
 - Start from a bundle with floor F (the hand-off): all members are floored and none has a certificate that enters F yet, so none answers.
   Voting is not affected. A member that loses its record in that time needs an operator floor; this is ruling 39, now also in the code.
   Once the chain enters F, by a QC or a TC, they answer again. Timeouts of floored and abstaining members count, so views move on.
 - After a stop of the whole chain, members that restart with their records answer at once.
 - A new chain started by mistake without a floor: stop it and start every member with floor 0. If a snapshot was already written (a clean stop writes
-  one), the start refuses the floor (devlog-292, F6) and the member needs a new data directory.
+  one), the start refuses the floor (devlog-292, F6): the snapshot is there, and what the key signed after it is unknown. A new data directory for
+  every member, with floor 0, is the right way out as long as no key ever voted; the error says so. On a chain that has run it is not: there the
+  member starts without a floor, or in a new directory with a floor above everything its key signed.
 - The start line `view entry journal: unbacked` now also appears for a floor that is not reached yet; its text says so.
+
+## After a halt
+
+Decided for all clients: once two conflicting commits are proven, a member must not answer, because the chain has forked and nobody is helped back
+in before the operator has decided. After a halt because its own execution refuses a committed block it may answer.
+
+| Halt | Before this change | Now |
+|---|---|---|
+| E12, conflicting commit (`profile1_halt.json`), running or restarted | silent, the halted loop drops every event | the same, and the responder itself refuses |
+| Divergence flag of the committed head (devlog-283), running or restarted | votes stop, but the member answered | silent |
+| E12, own execution refuses a committed block, running or restarted | silent, the halted loop | the same (silence is always allowed) |
+
+In the first two cases `/rpc/view_cert` gives no certificate either (`safety_halted`): it helps a member back in just as well. Both last until an
+operator removes the file.
 
 ## Considered
 
@@ -115,12 +150,14 @@ Scripts that pass a floor again on a restart without a record (read, not changed
 
 `orchestrator/tests/v14_view_report.rs`: the example in four forms, turned around, up to the point where the chain passes member 0's floor and member 1
 gets its own; an operator floor through a restart, the entry at the floor and a restart after a Timeout; a new chain with and without the
-statement. `v14_view_report/lost_records.rs` runs the shared vectors
-(`crates/n42-network/tests/fixtures/v14-lost-records/lost-records.json`, sha256 `2219c0e4...`) step by step.
+statement, and restarted before its first signature (one member and all of them); a stall in view 16 with three Timeouts each, where the wiped member
+gets floor 24 from the other three. `v14_view_report/lost_records.rs` runs the shared vectors, second version, three cases
+(`crates/n42-network/tests/fixtures/v14-lost-records/lost-records.json`, sha256 `8ae2ba0d...`) step by step. `v14_view_report/halts.rs` and
+`committed_head_engine.rs` cover the halts, `propose_gate.rs` the reserved view.
 
 The stored views: `persistence.rs` (refusal, least floor, unreadable header, abstention, record unchanged, the request file), `stored_view.rs` (each place
 by itself, a losing sibling with the highest view, bad headers), `native_header_store.rs` (`top_headers`) and `init_snapshot_tests.rs` (two real bundle
-datadirs). The snapshot's two views have no test of their own.
+datadirs).
 
 ## State
 
@@ -135,4 +172,5 @@ Coded on fix/view-report-no-record, not merged. No fleet run and no run of the r
 - `top_headers` reads every frame header of the store. It runs only for a floor without a record; its time on a store of millions of headers was
   not measured.
 - An older vote log put back by hand looks like a full record.
+- Floor 0 is not held against `view_entry.bin`: a key that voted in a view whose block it did not store, then lost its log, is not caught.
 - The report still carries one certificate, so a collected lock can be below the reporter's lock (ruling 30, devlog-292).
