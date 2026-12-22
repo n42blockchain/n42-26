@@ -1,4 +1,4 @@
-//! View reports after a halt: none once two conflicting commits are proven,
+//! View reports and view certificates after a halt: none once two conflicting commits are proven,
 //! before and after a restart. After a halt because this node's execution
 //! refuses a committed block a report is allowed; the halted loop sends none.
 //! The divergence flag of the committed head is tested in
@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::halt::{Halt, HaltEvidence, HaltReason};
+use n42_network::view_cert::ViewCertResponse;
 
 fn conflicting_commit() -> HaltReason {
     HaltReason::ConflictingCommit {
@@ -27,8 +28,16 @@ fn refused_execution() -> HaltReason {
 
 fn member(halt: &Arc<Halt>) -> Node {
     let mut member = responder(1, 6, vote_qc(5));
-    member.orch = member.orch.with_halt(halt.clone());
+    member.orch = member.orch.with_halt(halt.clone()).with_view_cert();
     member
+}
+
+/// The certificate this member serves to one in view 1.
+fn serves_a_certificate(member: &mut Node) -> bool {
+    matches!(
+        member.orch.build_view_cert_response(1),
+        ViewCertResponse::Cert(_)
+    )
 }
 
 #[tokio::test]
@@ -43,6 +52,7 @@ async fn v14_1_no_view_report_after_two_conflicting_commits() {
                 .await
                 .is_some()
         );
+        assert!(serves_a_certificate(&mut running));
         halt.trip(HaltEvidence {
             reason,
             view: 5,
@@ -55,6 +65,7 @@ async fn v14_1_no_view_report_after_two_conflicting_commits() {
             assert!(halted.orch.halted());
             let body = answer(&mut halted, PeerId::random(), nonce).await;
             assert_eq!(body.is_some(), may_answer, "the responder itself");
+            assert_eq!(serves_a_certificate(&mut halted), may_answer);
 
             // The halted loop drops the request.
             let Node {
