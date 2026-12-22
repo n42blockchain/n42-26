@@ -2,6 +2,7 @@ use alloy_primitives::B256;
 use n42_chainspec::ValidatorInfo;
 use n42_consensus::error::{ConsensusError, ConsensusResult};
 use n42_consensus::vote_log::map_io_err;
+use n42_consensus::{NEW_DIRECTORY_HELP, START_OVER_HELP};
 use n42_consensus::{ValidatorSet, VoteLogWriter};
 use n42_primitives::consensus::QuorumCertificate;
 use serde::{Deserialize, Serialize};
@@ -556,7 +557,7 @@ impl VoteLogRecord {
 
 fn invalid_vote_log_length(len: u64) -> String {
     let help = if len > VOTE_LOG_BYTES && len < VOTE_LOG_OPEN_BYTES {
-        format!(". The marker in it is cut off. {TORN_MARK_HELP}")
+        format!(". The marker in it is cut off. {}", torn_mark_help())
     } else {
         String::new()
     };
@@ -628,7 +629,11 @@ pub enum JournalState {
 }
 
 /// What to do about a durable lock without its vote record (devlog-294).
-const PARTIAL_JOURNAL_HELP: &str = "Do not delete or move locked_qc.bin: that throws the lock away. Put the lost vote_log.bin back only if it is the newest one (this key signed nothing after it). Otherwise start this member in a new data directory, with the state fetched or imported again and a vote floor above every view that its key may ever have signed in, Timeouts included. Do this for ONE member at a time, and for the next one only when this member's lock on disk is above the highest committed view seen at its start";
+fn partial_journal_help() -> String {
+    format!(
+        "Do not delete or move locked_qc.bin: that throws the lock away. Put the lost vote_log.bin back only if it is the newest one (this key signed nothing after it). Otherwise {NEW_DIRECTORY_HELP}"
+    )
+}
 
 /// AM43 rule 5: classifies the journal beside `vote_log_path` before the
 /// vote log is opened (opening creates it). An unreadable or wrongly sized
@@ -660,9 +665,10 @@ pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "durable lock {} exists but the vote log {} records nothing and carries no journal-open marker; the consensus journal is partial (AM43). {PARTIAL_JOURNAL_HELP}",
+                "durable lock {} exists but the vote log {} records nothing and carries no journal-open marker; the consensus journal is partial (AM43). {}",
                 durable_lock_path(vote_log_path).display(),
-                vote_log_path.display()
+                vote_log_path.display(),
+                partial_journal_help()
             ),
         ));
     }
@@ -695,8 +701,14 @@ const JOURNAL_OPEN_MARK: &[u8; 8] = b"N42OPEN1";
 // ([`FileVoteLog`]), which pin 675a9448 reads.
 const NEW_KEY_MARK: &[u8; 8] = b"N42NEWK1";
 
-/// What to do about a marker cut off by a crash while it was written.
-const TORN_MARK_HELP: &str = "If this key was being started for the very first time on a new chain and no key has signed anything yet, Timeouts included, remove the vote log and give the same floor again. In every other case the vote record is lost: move the vote log away and start without a floor, so that the node collects one from the other members";
+/// What to do about a marker that is cut off or damaged. A log with the journal-open
+/// marker keeps its length when votes are recorded, so its votes may be real.
+fn torn_mark_help() -> String {
+    format!(
+        "If this was the very first start of a new chain and no key ever signed anything on this genesis, Timeouts included (then there is neither a locked_qc.bin nor a consensus_state.json here), remove the vote log and start with the same floor again. Otherwise the vote record is lost. On Profile 1 with more than one validator, and only if there is no locked_qc.bin here: move the vote log away and start without a floor; the node abstains and collects one from the other members. In every other case: {}",
+        partial_journal_help()
+    )
+}
 
 fn check_vote_log_mark(path: &Path, mark: &[u8; 8]) -> io::Result<()> {
     if mark == JOURNAL_OPEN_MARK || mark == NEW_KEY_MARK {
@@ -705,8 +717,9 @@ fn check_vote_log_mark(path: &Path, mark: &[u8; 8]) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "vote log {} has a damaged journal-open or new-key marker; refusing to guess (AM43). {TORN_MARK_HELP}",
-            path.display()
+            "vote log {} has a damaged journal-open or new-key marker; refusing to guess (AM43). {}",
+            path.display(),
+            torn_mark_help()
         ),
     ))
 }
@@ -1040,12 +1053,6 @@ pub fn refuse_floor_for_lost_vote_log(
     ))
 }
 
-/// How a whole chain starts over. Members that only waited signed Timeouts, and a
-/// TC made of them (it covers the identity and the view only) still verifies for new
-/// data directories: with floor 0 there, a member could be taken into an old view,
-/// vote, lose its log and get a floor below that view from the others.
-const START_OVER_HELP: &str = "If the whole chain starts over, every member needs a new data directory and all of them one common floor, above every view that any member reached or timed out in (at least the highest snapshot view of all members + 1); or the chain needs a new genesis. Floor 0 only if no key ever signed anything, Timeouts included";
-
 /// Why no floor is accepted for a lost vote log beside a snapshot, and what to do.
 fn floor_beside_snapshot_error(
     vote_log_path: &Path,
@@ -1057,7 +1064,7 @@ fn floor_beside_snapshot_error(
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. Start here WITHOUT a floor: the node abstains and collects one from the view reports of the other members, 2f+1 of them (not possible while {} is there: a start without that floor is refused). If too few answer (a member that lost its own vote record sends no report), start this member in a new data directory with a floor above every view that its key may ever have signed in, Timeouts included. {START_OVER_HELP}",
+            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. Start here WITHOUT a floor: the node abstains and collects one from the view reports of the other members, 2f+1 of them. If {} is there, move it away first: that floor was never journalled, nothing was signed under it, and a start without it is refused. If too few answer (a member that lost its own vote record sends no report), {NEW_DIRECTORY_HELP}. {START_OVER_HELP}",
             vote_log_path.display(),
             vote_floor_request_path(vote_log_path).display(),
         ),
@@ -1231,23 +1238,23 @@ pub fn check_stored_views(
             };
             let least = highest.saturating_add(1);
             format!(
-                "this node {found} view {highest}{damaged}; the least accepted floor is {least}. View {highest} is only the least that is known: give a floor above every view that this key may ever have signed in. The member then casts no vote and makes no proposal up to the floor, and sends no view report until a certificate covers it. That works while there is no consensus snapshot (consensus_state.json) here; beside one every floor is refused, and the member needs a new data directory with such a floor, or a start without one"
+                "this node {found} view {highest}{damaged}; the least accepted floor is {least}. View {highest} is only the least that is known: give a floor above every view that this key may ever have signed in. The member then casts no vote and makes no proposal up to the floor, and sends no view report until a certificate covers it. Do this for ONE member at a time, and for the next one only when this member's lock on disk is above the highest committed view seen at its start. It works while there is no consensus snapshot (consensus_state.json) here; beside one every floor is refused"
             )
         }
         Err(error) => format!(
-            "the highest view of the blocks stored here cannot be read ({error}), so no floor can be checked; use a new data directory"
+            "the highest view of the blocks stored here cannot be read ({error}), so no floor can be checked here"
         ),
     };
     let ways_out = if abstain_path {
         finish_vote_floor_request(vote_log_path)?;
-        " Or start without a floor: the node abstains until it has collected one from the other members"
+        " Start without a floor: the node abstains until it has collected one from the other members. If too few answer:"
     } else {
-        ""
+        " To recover:"
     };
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but there is no vote record beside {} and {reason}. Floor 0 is only for the very first start of a new chain: remove it from the start script afterwards. {START_OVER_HELP}.{ways_out}",
+            "vote floor {floor} was given, but there is no vote record beside {} and {reason}. Floor 0 is only for the very first start of a new chain: remove it from the start script afterwards.{ways_out} {NEW_DIRECTORY_HELP}. {START_OVER_HELP}",
             vote_log_path.display()
         ),
     ))
@@ -2256,6 +2263,11 @@ mod tests {
             "If too few answer",
             "above every view that its key may ever have signed in, Timeouts included",
             "one common floor, above every view that any member reached",
+            "ONE member at a time",
+            "lock on disk is above the highest committed view",
+            "only if no key ever cast a vote (Round-1 or commit) on this genesis",
+            "nobody can prove that none did, only a new genesis is safe",
+            "move it away first",
         ] {
             assert!(error.contains(text), "{text}: {error}");
         }
@@ -2438,7 +2450,7 @@ mod tests {
                     assert!(error.contains("least accepted floor is 17"), "{error}");
                     assert!(error.contains("above every view that this key may ever"), "{error}");
                     assert!(error.contains("beside one every floor is refused"), "{error}");
-                    assert!(error.contains("every member needs a new data directory and all of them one common floor"), "{error}");
+                    assert!(error.contains("ONE member at a time") && error.contains("only if no key ever cast a vote"), "{error}");
                 }
             }
             check(17, None, 16).unwrap();
@@ -2598,9 +2610,31 @@ mod tests {
                 classify_journal(&path).unwrap_err(),
                 FileVoteLog::open(path.clone()).unwrap_err(),
             ] {
-                assert!(error.to_string().contains("remove the vote log"), "{error}");
+                for text in [
+                    "remove the vote log",
+                    "On Profile 1 with more than one validator, and only if there is no locked_qc.bin",
+                    "In every other case: Do not delete or move locked_qc.bin",
+                    "ONE member at a time",
+                ] {
+                    assert!(error.to_string().contains(text), "{text}: {error}");
+                }
             }
         }
+        // A damaged marker over real votes. Moving the log away is no record, so the
+        // start abstains; beside a durable lock it is refused.
+        let mut voted = 5u64.to_le_bytes().repeat(4);
+        voted.extend(b"N42OPENx");
+        std::fs::write(&path, voted).unwrap();
+        assert!(classify_journal(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let journal = classify_journal(&path).unwrap();
+        assert_eq!(plan_vote_floor(journal, None, true), VoteFloorPlan::Abstain);
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_lock(&lock_at(4)).unwrap();
+        drop(log);
+        std::fs::remove_file(&path).unwrap();
+        let error = classify_journal(&path).unwrap_err().to_string();
+        assert!(error.contains("partial (AM43)"), "{error}");
         std::fs::write(&path, [0u8; 41]).unwrap();
         let error = classify_journal(&path).unwrap_err().to_string();
         assert!(!error.contains("remove the vote log"), "{error}");

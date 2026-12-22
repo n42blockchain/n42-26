@@ -602,6 +602,25 @@ mod tests {
         }
     }
 
+    /// What the refusal beside a snapshot says about a floor of an earlier start that
+    /// was never journalled: with its request moved away the start abstains.
+    #[test]
+    fn beside_a_snapshot_a_left_floor_request_is_moved_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let missing = classify_journal(&path).unwrap();
+        persistence::begin_vote_floor_request(&path, missing, Some(20)).unwrap();
+        let snapshot = snapshot_in(16, 0);
+        let request = persistence::vote_floor_request_path(&path);
+        let error = node_start(&path, Some(20), Some(&snapshot), None).unwrap_err();
+        let advice = format!("If {} is there, move it away first", request.display());
+        assert!(error.contains(&advice), "{error}");
+        assert!(node_start(&path, None, Some(&snapshot), None).is_err());
+        std::fs::rename(&request, dir.path().join("aside")).unwrap();
+        let plan = node_start(&path, None, Some(&snapshot), None);
+        assert_eq!(plan, Ok(VoteFloorPlan::Abstain));
+    }
+
     /// A new chain that only waited: every view change saved a snapshot, so no
     /// floor is accepted, a common one neither. New data directories with one common floor start it.
     #[test]
@@ -616,7 +635,7 @@ mod tests {
         for floor in [0, 17, 1_000] {
             let error = node_start(&path, Some(floor), Some(&snapshot), None).unwrap_err();
             assert!(
-                error.contains("every member needs a new data directory"),
+                error.contains("every member can take a new data directory"),
                 "{error}"
             );
         }

@@ -5108,7 +5108,7 @@ fn main() {
                         vote_log
                             .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
                             .map_err(|e| eyre::eyre!("failed to journal the unknown vote floor: {e}"))?;
-                        info!(target: "n42::cli", "AM43: effective vote floor none yet; collecting W0 from view reports (V14-1), or set --consensus.vote-floor");
+                        info!(target: "n42::cli", "AM43: effective vote floor none yet; collecting W0 from view reports (V14-1); the abstain lines name the ways out");
                         // Logs "journal missing, no floor source, abstaining".
                         consensus_engine.abstain_without_vote_floor();
                     }

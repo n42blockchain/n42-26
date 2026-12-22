@@ -26,10 +26,28 @@ use super::state_machine::ConsensusEngine;
 /// The abstain log line, shared with n42-rs; keep the text exactly.
 pub const ABSTAIN_LOG: &str = "journal missing, no floor source, abstaining";
 
-/// What an operator can do about it; logged after [`ABSTAIN_LOG`]. Members
+/// The way out for one member that cannot collect its floor (devlog-294, rule 5c).
+/// A new data directory has no lock, and a floor replaces none, so the members
+/// must not do it together.
+pub const NEW_DIRECTORY_HELP: &str = "start this member in a new data directory (keep the old one aside), with the state fetched or imported again and a vote floor above every view that its key may ever have signed in, Timeouts included. Do this for ONE member at a time, and for the next one only when this member's lock on disk is above the highest committed view seen at its start";
+
+/// How a whole chain starts over (devlog-294, rule 5c). Members that only waited
+/// signed Timeouts, and a TC made of them (it covers the identity and the view only)
+/// still verifies for new data directories: with floor 0 there, a member could be
+/// taken into an old view, vote, lose its log and get a floor below that view from
+/// the others. Old votes and QCs still verify too, and the locks behind them are
+/// gone: after any vote only a new genesis is safe.
+pub const START_OVER_HELP: &str = "If the whole chain starts over: only if no key ever cast a vote (Round-1 or commit) on this genesis, every member can take a new data directory and all of them one common floor, above every view that any member reached or timed out in (at least the highest snapshot view of all members + 1). Floor 0 there only if no key ever signed anything on this genesis, Timeouts included. If any key voted, or nobody can prove that none did, only a new genesis is safe";
+
+/// What an operator can do about an abstention; logged after [`ABSTAIN_LOG`]. Members
 /// that abstain do not answer each other, so a brand-new chain never starts by
-/// itself: its members are told that it is new (devlog-294).
-pub const ABSTAIN_WAYS_OUT: &str = "waiting for view reports from 2f+1 other members that hold a vote record; a member without one sends none. If they cannot come: (1) existing chain: start this member with --consensus.vote-floor above every view its key ever signed, Timeouts included, and beside a consensus snapshot (consensus_state.json) in a new data directory, because no floor is accepted there; (2) brand-new chain, no key has ever signed anything, Timeouts included: start every member with --consensus.vote-floor 0, and only this very first time. Members that have waited have signed Timeouts and saved a snapshot, beside which no floor is accepted: then every member needs a new data directory and all of them one common floor, above every view that any member reached or timed out in (at least the highest snapshot view of all members + 1), or the chain needs a new genesis";
+/// itself: its members are told that it is new (devlog-294). A running member has
+/// saved a snapshot, beside which no floor is accepted.
+pub fn abstain_ways_out() -> String {
+    format!(
+        "waiting for view reports from 2f+1 other members that hold a vote record; a member without one sends none. No floor is accepted in this data directory once it holds a consensus snapshot. If the reports cannot come: (1) existing chain: {NEW_DIRECTORY_HELP}; (2) brand-new chain: {START_OVER_HELP}"
+    )
+}
 
 /// How often the abstain lines repeat after the first one.
 const ABSTAIN_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -255,6 +273,27 @@ impl ConsensusEngine {
         }
         self.last_abstain_log = Some(now);
         tracing::warn!(target: "n42::cl::rejoin", view = self.round_state.current_view(), "{ABSTAIN_LOG}");
-        tracing::warn!(target: "n42::cl::rejoin", "{ABSTAIN_WAYS_OUT}");
+        tracing::warn!(target: "n42::cl::rejoin", "{}", abstain_ways_out());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::abstain_ways_out;
+
+    /// Rule 5c: no way out may lose a lock or allow a second vote.
+    #[test]
+    fn the_abstain_line_names_safe_ways_out() {
+        let line = abstain_ways_out();
+        for text in [
+            "No floor is accepted in this data directory once it holds a consensus snapshot",
+            "(1) existing chain: start this member in a new data directory",
+            "ONE member at a time",
+            "(2) brand-new chain:",
+            "only if no key ever cast a vote (Round-1 or commit) on this genesis",
+            "nobody can prove that none did, only a new genesis is safe",
+        ] {
+            assert!(line.contains(text), "{text}: {line}");
+        }
     }
 }

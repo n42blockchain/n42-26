@@ -1220,7 +1220,7 @@ async fn v14_1_a_new_chain_that_waited_takes_no_floor_beside_a_snapshot() {
             let refused = refuse_floor_for_lost_vote_log(&path, Some(floor), Some(&snapshot));
             let error = refused.unwrap_err().to_string();
             assert!(
-                error.contains("every member needs a new data directory"),
+                error.contains("every member can take a new data directory"),
                 "{error}"
             );
         }
