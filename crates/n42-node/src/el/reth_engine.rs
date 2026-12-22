@@ -125,6 +125,18 @@ impl ExecutionLayer for RethExecutionLayer {
         super::own_block::publish_early(payload);
     }
 
+    fn prepare_transactions_ahead(&self, list: n42_consensus_service::el::TransactionsAhead) {
+        if let Some(ahead) = self.follower_import.as_ref().and_then(|import| import.ahead()) {
+            ahead.offer(list);
+        }
+    }
+
+    fn drop_transactions_ahead(&self) {
+        if let Some(ahead) = self.follower_import.as_ref().and_then(|import| import.ahead()) {
+            ahead.clear();
+        }
+    }
+
     async fn new_payload(&self, payload: ExecutionData) -> Result<PayloadStatus, ElError> {
         let _import_guard = match &self.import_gate {
             Some(gate) => Some(gate.acquire(payload.block_hash()).await),

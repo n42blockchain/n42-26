@@ -54,6 +54,22 @@ pub enum ResolveKind {
 /// Methods mirror the exact reth calls made today (file:line in `RethExecutionLayer`),
 /// returning the alloy *wire* types (`ForkchoiceUpdated` / `PayloadStatus`) so call
 /// sites keep reading `.payload_status.status` / `.status` unchanged.
+/// Puts a transaction list together, off the consensus loop. `None` when the
+/// list cannot be: nothing is then prepared.
+pub type TransactionsAhead = Box<dyn FnOnce() -> Option<Vec<alloy_primitives::Bytes>> + Send>;
+
+/// `N42_BODY_AHEAD=1` (perf, default off): a leader names a built block's
+/// transactions to the followers while the block waits for its proposal, and
+/// they prepare them. Only with frame-reference blocks, one block ahead.
+pub fn body_ahead_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("N42_BODY_AHEAD").is_ok_and(|v| v == "1")
+            && n42_tx_types::frame_ref_blocks_enabled()
+            && crate::orchestrator::build_ahead_depth() == 1
+    })
+}
+
 #[async_trait::async_trait]
 pub trait ExecutionLayer: Send + Sync + 'static {
     /// Engine-API `newPayload` — insert/validate a block in the EL.
@@ -63,6 +79,14 @@ pub trait ExecutionLayer: Send + Sync + 'static {
     /// child's build before the block's validation runs. Nothing by default;
     /// `payload` is left as it was.
     fn publish_own_block(&self, _payload: &mut ExecutionData) {}
+
+    /// Prepares the transactions the coming block is said to hold, in place
+    /// of any list held before. A hint: it changes no answer of this layer.
+    /// Nothing by default.
+    fn prepare_transactions_ahead(&self, _list: TransactionsAhead) {}
+
+    /// Drops the list held by [`Self::prepare_transactions_ahead`].
+    fn drop_transactions_ahead(&self) {}
 
     /// Classified Engine-API `newPayload` call.
     ///

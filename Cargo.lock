@@ -7335,6 +7335,7 @@ dependencies = [
  "hex",
  "imbl",
  "jsonrpsee",
+ "libc",
  "libp2p",
  "lru 0.19.2",
  "metrics",

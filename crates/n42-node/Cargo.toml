@@ -96,6 +96,7 @@ tokio.workspace = true
 tracing.workspace = true
 metrics.workspace = true
 rayon.workspace = true
+libc = "0.2"
 rand.workspace = true
 # X1 (perf branch only): rs's batched secp256k1 recovery, pinned to rs perf/secp-x8 dc93478e9.
 # Used only by the batch-verify ingest when N42_SECP_X8=1 (default off).

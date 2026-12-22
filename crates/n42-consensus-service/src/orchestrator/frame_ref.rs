@@ -287,6 +287,105 @@ pub fn expand_frame_ref_payload(payload: &[u8], store: &FrameStore) -> Result<Ve
     Ok(out)
 }
 
+/// First bytes of a transaction list sent ahead of its block:
+///
+/// ```text
+/// "N42BHA01" | u32 tx_count | u32 frames | frame roots | u32 runs | runs
+/// ```
+/// in the encoding of the frame-referenced payload. It carries no header,
+/// hash, root or view: nothing in it can be voted on or imported.
+pub const BODY_AHEAD_MAGIC: [u8; 8] = *b"N42BHA01";
+/// Bounds on a list accepted from the wire.
+pub const MAX_BODY_AHEAD_BYTES: usize = 4 << 20;
+const MAX_BODY_AHEAD_TRANSACTIONS: u32 = 1 << 19;
+
+/// Whether `data` is a transaction list sent ahead of its block.
+pub fn is_body_ahead(data: &[u8]) -> bool {
+    data.starts_with(&BODY_AHEAD_MAGIC)
+}
+
+/// The list of `refs`' transactions, without the block's header. `None` when
+/// some transaction is in no frame, or past the bounds a follower accepts.
+pub fn encode_body_ahead(refs: &FrameRefPayload) -> Option<Vec<u8>> {
+    if refs.loose > 0 {
+        return None;
+    }
+    let mut reader = Reader(refs.bytes.strip_prefix(&EXECUTION_PAYLOAD_FRAME_REF_MAGIC)?);
+    let header_len = reader.u32().ok()?;
+    let tx_count = reader.u32().ok()?;
+    reader.take(header_len as usize).ok()?;
+    let size = BODY_AHEAD_MAGIC.len() + 4 + reader.0.len();
+    if tx_count > MAX_BODY_AHEAD_TRANSACTIONS || size > MAX_BODY_AHEAD_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(&BODY_AHEAD_MAGIC);
+    bytes.extend_from_slice(&tx_count.to_le_bytes());
+    bytes.extend_from_slice(reader.0);
+    Some(bytes)
+}
+
+/// The transactions a list names, from the frames this node holds.
+pub fn expand_body_ahead(
+    data: &[u8],
+    store: &FrameStore,
+) -> Result<Vec<alloy_primitives::Bytes>, FrameRefError> {
+    use FrameRefError::Malformed;
+    if data.len() > MAX_BODY_AHEAD_BYTES {
+        return Err(Malformed("list too large"));
+    }
+    let mut reader = Reader(data.strip_prefix(&BODY_AHEAD_MAGIC).ok_or(Malformed("wrong magic"))?);
+    let tx_count = reader.u32()?;
+    if tx_count > MAX_BODY_AHEAD_TRANSACTIONS {
+        return Err(Malformed("transaction count too large"));
+    }
+    let frame_count = reader.u32()?;
+    if frame_count > tx_count {
+        return Err(Malformed("more frames than transactions"));
+    }
+    let roots: Vec<B256> = reader
+        .take(frame_count as usize * 32)?
+        .chunks_exact(32)
+        .map(B256::from_slice)
+        .collect();
+    let run_count = reader.u32()?;
+    if run_count > tx_count || reader.0.len() != run_count as usize * 12 {
+        return Err(Malformed("run count"));
+    }
+    let frames = store.get_all(&roots);
+    let missing = frames.iter().filter(|frame| frame.is_none()).count();
+    if missing > 0 {
+        return Err(FrameRefError::Missing { missing, frames: roots.len() });
+    }
+    let frames: Vec<_> = frames.into_iter().flatten().collect();
+    let mut transactions = Vec::with_capacity(tx_count as usize);
+    let mut bytes = 0usize;
+    for _ in 0..run_count {
+        let (frame, start, len) = (reader.u32()?, reader.u32()?, reader.u32()?);
+        let stored = frames
+            .get(frame as usize)
+            .ok_or(Malformed("run names an unknown frame"))?;
+        let run = start
+            .checked_add(len)
+            .filter(|_| len > 0)
+            .and_then(|end| stored.transactions.get(start as usize..end as usize))
+            .ok_or(Malformed("run leaves its frame"))?;
+        if transactions.len() + run.len() > tx_count as usize {
+            return Err(Malformed("runs do not cover the list"));
+        }
+        // Runs may name the same transactions again and again.
+        bytes += run.iter().map(|transaction| transaction.len()).sum::<usize>();
+        if bytes > super::MAX_DECOMPRESSED_BLOCK_COMPONENT_SIZE {
+            return Err(Malformed("expanded list too large"));
+        }
+        transactions.extend_from_slice(run);
+    }
+    if transactions.len() != tx_count as usize {
+        return Err(Malformed("runs do not cover the list"));
+    }
+    Ok(transactions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +412,80 @@ mod tests {
             bytes.extend_from_slice(transaction);
         }
         bytes
+    }
+
+    #[test]
+    fn a_list_ahead_names_the_blocks_transactions_and_nothing_of_its_header() {
+        let (leader, follower) = (FrameStore::new(8), FrameStore::new(8));
+        let (root_a, txs_a, hashes_a) = frame(1, 5);
+        let (root_b, txs_b, hashes_b) = frame(2, 4);
+        for store in [&leader, &follower] {
+            store.insert(root_a, txs_a.clone(), hashes_a.clone());
+            store.insert(root_b, txs_b.clone(), hashes_b.clone());
+        }
+        let mut body = txs_a[2..].to_vec();
+        body.extend([txs_b[1].clone(), txs_b[0].clone(), txs_a[0].clone()]);
+        let header = br#"{"header":"secret-until-the-permit"}"#;
+        let refs = encode_frame_ref_payload(&binary_v1(header, &body), &leader).unwrap();
+        let list = encode_body_ahead(&refs).unwrap();
+        assert!(is_body_ahead(&list) && !is_frame_ref_payload(&list));
+        assert!(!list.windows(8).any(|part| part == &header[2..10]));
+        assert_eq!(expand_body_ahead(&list, &follower).unwrap(), body);
+        // The same list for any other header.
+        let other = encode_frame_ref_payload(&binary_v1(b"{}", &body), &leader).unwrap();
+        assert_eq!(encode_body_ahead(&other).unwrap(), list);
+        assert_eq!(
+            expand_body_ahead(&list, &FrameStore::new(8)),
+            Err(FrameRefError::Missing { missing: 2, frames: 2 })
+        );
+        // A block with a transaction outside the frames has no list.
+        body.push(Bytes::from_static(&[0x02, 0xaa]));
+        let loose = encode_frame_ref_payload(&binary_v1(b"{}", &body), &leader).unwrap();
+        assert!(encode_body_ahead(&loose).is_none());
+    }
+
+    #[test]
+    fn hostile_lists_ahead_are_refused() {
+        let store = FrameStore::new(8);
+        let (root, txs, hashes) = frame(1, 5);
+        store.insert(root, txs, hashes);
+        let list = |tx_count: u32, frames: u32, roots: &[B256], runs: &[(u32, u32, u32)]| {
+            let mut bytes = BODY_AHEAD_MAGIC.to_vec();
+            bytes.extend_from_slice(&tx_count.to_le_bytes());
+            bytes.extend_from_slice(&frames.to_le_bytes());
+            roots.iter().for_each(|root| bytes.extend_from_slice(root.as_slice()));
+            bytes.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+            for (frame, start, len) in runs {
+                for value in [frame, start, len] {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            bytes
+        };
+        let good = list(5, 1, &[root], &[(0, 0, 5)]);
+        assert_eq!(expand_body_ahead(&good, &store).unwrap().len(), 5);
+        for cut in 0..good.len() {
+            assert!(expand_body_ahead(&good[..cut], &store).is_err(), "cut at {cut}");
+        }
+        let mut trailing = good.clone();
+        trailing.push(0);
+        let mut oversized = good;
+        oversized.resize(MAX_BODY_AHEAD_BYTES + 1, 0);
+        for bad in [
+            trailing,
+            oversized,
+            list(u32::MAX, 1, &[root], &[(0, 0, 5)]),
+            list(5, u32::MAX, &[root], &[(0, 0, 5)]),
+            list(5, 1, &[root], &[(1, 0, 5)]),
+            list(5, 1, &[root], &[(LOOSE, 0, 5)]),
+            list(5, 1, &[root], &[(0, 1, 5)]),
+            list(5, 1, &[root], &[(0, u32::MAX, 5)]),
+            list(5, 1, &[root], &[(0, 0, 0), (0, 0, 5)]),
+            list(5, 1, &[root], &[(0, 0, 4)]),
+            list(5, 1, &[root], &[(0, 0, 5), (0, 0, 5)]),
+        ] {
+            assert!(expand_body_ahead(&bad, &store).is_err());
+        }
     }
 
     #[test]

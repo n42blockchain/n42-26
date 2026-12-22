@@ -41,6 +41,7 @@ type OpenState = dyn Fn(B256) -> Option<StateProviderBox> + Send + Sync;
 pub struct FollowerImport {
     config: N42EvmConfig,
     open: Arc<OpenState>,
+    ahead: Option<super::RecoverAhead>,
 }
 
 impl std::fmt::Debug for FollowerImport {
@@ -59,6 +60,7 @@ impl FollowerImport {
         Self {
             config,
             open: Arc::new(open),
+            ahead: None,
         }
     }
 
@@ -69,7 +71,15 @@ impl FollowerImport {
     ) -> Option<Self> {
         std::env::var("N42_PARALLEL_IMPORT")
             .is_ok_and(|value| value == "1")
-            .then(|| Self::new(config, open))
+            .then(|| Self {
+                ahead: super::RecoverAhead::configured(config.clone()),
+                ..Self::new(config, open)
+            })
+    }
+
+    /// Prepares transactions before their block arrives, when configured.
+    pub(super) fn ahead(&self) -> Option<&super::RecoverAhead> {
+        self.ahead.as_ref()
     }
 
     /// Executes `payload` and files its output for the engine. Returns
@@ -140,9 +150,18 @@ impl FollowerImport {
         if payload.payload.transactions().is_empty() {
             return declined("empty");
         }
-        let Ok((transactions, senders)) = self.config.recover_payload_transactions(payload) else {
-            // The engine reports what is wrong with the payload.
-            return declined("senders");
+        let prepared = self
+            .ahead
+            .as_ref()
+            .and_then(|ahead| ahead.take(payload.payload.transactions()));
+        let recovered_ahead = prepared.is_some();
+        let (transactions, senders) = match prepared {
+            Some(prepared) => prepared,
+            None => match self.config.recover_payload_transactions(payload) {
+                Ok(recovered) => recovered,
+                // The engine reports what is wrong with the payload.
+                Err(_) => return declined("senders"),
+            },
         };
         let recover_ms = started.elapsed().as_secs_f64() * 1_000.0;
         let parent = payload.parent_hash();
@@ -202,6 +221,7 @@ impl FollowerImport {
                         %hash,
                         txs = stats.txs,
                         recover_ms,
+                        recovered_ahead,
                         parent_wait_ms,
                         partition_ms = stats.phases.partition_ms,
                         execute_ms = stats.phases.groups_ms,

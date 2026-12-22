@@ -187,6 +187,8 @@ pub const PROFILE1_FORBIDDEN_ENV: &[&str] = &[
     // A12: frame blocks are not in Profile 1.
     "N42_FRAME_BLOCKS",
     "N42_FRAME_REF_BLOCKS",
+    // Transaction lists ahead of their blocks name frames.
+    "N42_BODY_AHEAD",
     // Checks that change what a block means.
     "N42_SKIP_STATE_ROOT",
     "N42_DEFER_STATE_ROOT",

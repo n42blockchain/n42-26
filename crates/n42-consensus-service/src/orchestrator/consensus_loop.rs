@@ -325,6 +325,7 @@ impl ConsensusService {
                 self.refresh_epoch_status();
             }
             EngineOutput::ViewChanged { new_view } => {
+                self.drop_stale_body_ahead(new_view);
                 self.handle_view_changed(new_view).await;
                 // TC gap R3: any view change cancels every pending ask.
                 self.view_cert_sync_view();

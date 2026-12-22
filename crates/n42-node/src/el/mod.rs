@@ -10,11 +10,13 @@ mod delegated;
 mod follower_import;
 mod import_gate;
 mod own_block;
+mod recover_ahead;
 mod reth_engine;
 pub use deferred::{DeferredCheckTimings, DeferredChecker};
 pub(crate) use deferred::{intrinsic_rules, plan_tx, sender_state};
 pub use delegated::DelegatedExecutionLayer;
 pub use follower_import::FollowerImport;
+pub use recover_ahead::RecoverAhead;
 pub use reth_engine::RethExecutionLayer;
 
 pub use n42_consensus_service::el::{

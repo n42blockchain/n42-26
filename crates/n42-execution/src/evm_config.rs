@@ -382,9 +382,17 @@ impl N42EvmConfig {
         &self,
         payload: &ExecutionData,
     ) -> Result<(Vec<N42TxEnvelope>, Vec<alloy_primitives::Address>), AnyError> {
+        self.recover_raw_transactions(payload.payload.transactions())
+    }
+
+    /// [`Self::recover_payload_transactions`] of a transaction list that may
+    /// not have its block yet.
+    pub fn recover_raw_transactions(
+        &self,
+        raw: &[Bytes],
+    ) -> Result<(Vec<N42TxEnvelope>, Vec<alloy_primitives::Address>), AnyError> {
         use rayon::prelude::*;
         let cache = self.inner.sender_recovery_cache.as_ref();
-        let raw = payload.payload.transactions();
         // Decoded from the payload's own bytes: a clone of each would count
         // a reference on a buffer the transactions may all share, from every
         // worker at once. Each lands in its own place of the result, and the
