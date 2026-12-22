@@ -29,6 +29,8 @@ struct V1 {
 }
 
 /// The vote clock of the tests that read it, in unix seconds.
+/// Used by `round1_vote_waits_until_the_header_time_is_near` alone: tests run
+/// in parallel, so no other test may store to it.
 static VOTE_CLOCK: AtomicU64 = AtomicU64::new(0);
 
 fn vote_clock() -> u64 {
@@ -1575,7 +1577,6 @@ async fn an_empty_beacon_root_and_a_signed_view_0_qc_are_refused_before_the_vote
         ),
     ];
 
-    VOTE_CLOCK.store(block2.header.timestamp, Ordering::SeqCst);
     let (engine, output_rx) = make_test_engine();
     let (network, _cmd_rx, mut cmd_rx) = make_test_network();
     let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
