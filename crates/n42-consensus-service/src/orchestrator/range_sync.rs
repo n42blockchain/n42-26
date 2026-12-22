@@ -450,13 +450,14 @@ impl ConsensusService {
         }
     }
 
-    /// Cross-client rule at start: the CP1 anchor Commit QC (a start with
-    /// neither journal nor snapshot, see [`Self::with_cp1_anchor_qc`]) goes
+    /// Cross-client rule at start: the CP1 anchor Commit QC (a start whose
+    /// restored lock is genesis, see [`Self::with_cp1_anchor_qc`]) goes
     /// through the engine's QC jump, so the node starts at `qc.view + 1`
     /// with the lock on it instead of view 1 with the genesis lock. It is
     /// verified again first, as the init did: H2-v4, Commit domain over the
-    /// zero changes hash, a quorum of the genesis set. Any failure logs a
-    /// line and the node starts exactly as before (view 1, genesis lock).
+    /// zero changes hash, a quorum of the genesis set. When it is not adopted
+    /// a Profile-1 node stops ([`Self::start_without_cp1_anchor`]); any other
+    /// logs a line and starts as before (view 1, genesis lock).
     /// The last committed QC is untouched and nothing is sent to forkchoice.
     pub(super) fn adopt_cp1_anchor_qc(&mut self) {
         let Some(qc) = self.cp1_anchor_qc.take() else {
@@ -483,13 +484,23 @@ impl ConsensusService {
             _ => Err("not an H2-v4 node".to_string()),
         };
         if let Err(error) = checked {
-            error!(target: "n42::cl::orchestrator", qc_view = qc.view, %error, "CP1 anchor QC is not a Commit(0) quorum of the genesis set; starting without it");
+            error!(target: "n42::cl::orchestrator", qc_view = qc.view, %error, "CP1 anchor QC is not a Commit(0) quorum of the genesis set");
+            self.start_without_cp1_anchor(&error);
             return;
         }
         let view = self.engine.current_view();
         match self.engine.adopt_verified_qc(&qc) {
             Ok(outcome @ n42_consensus::QcAdoption::Unverified) => {
-                error!(target: "n42::cl::orchestrator", qc_view = qc.view, ?outcome, "CP1 anchor QC does not verify against this node's validator set; starting without it");
+                error!(target: "n42::cl::orchestrator", qc_view = qc.view, ?outcome, "CP1 anchor QC does not verify against this node's validator set");
+                self.start_without_cp1_anchor(
+                    "it does not verify against this node's validator set",
+                );
+            }
+            // Not above the restart view, and the engine did not take it as
+            // the lock either.
+            Ok(outcome) if self.engine.locked_qc().view < qc.view => {
+                error!(target: "n42::cl::orchestrator", qc_view = qc.view, ?outcome, lock = self.engine.locked_qc().view, "CP1 anchor QC did not become the lock");
+                self.start_without_cp1_anchor("it did not become the lock");
             }
             Ok(outcome) => {
                 info!(
@@ -509,8 +520,8 @@ impl ConsensusService {
                 // The engine refuses a jump, untouched, when its output
                 // channel is full or closed or when the entry record cannot
                 // be journalled (AM48 F8): keep the anchor for a bounded
-                // retry from the loop; after CP1_ANCHOR_MAX_ATTEMPTS the
-                // node starts without it.
+                // retry from the loop; after CP1_ANCHOR_MAX_ATTEMPTS it
+                // counts as not adopted.
                 self.cp1_anchor_attempts = self.cp1_anchor_attempts.saturating_add(1);
                 if self.cp1_anchor_attempts < CP1_ANCHOR_MAX_ATTEMPTS {
                     warn!(target: "n42::cl::orchestrator", qc_view = qc.view, error = %e,
@@ -518,10 +529,23 @@ impl ConsensusService {
                     self.cp1_anchor_qc = Some(qc);
                 } else {
                     error!(target: "n42::cl::orchestrator", qc_view = qc.view, error = %e,
-                        attempts = self.cp1_anchor_attempts, "adopting the CP1 anchor QC failed; starting without it");
+                        attempts = self.cp1_anchor_attempts, "adopting the CP1 anchor QC failed");
+                    self.start_without_cp1_anchor(&e.to_string());
                 }
             }
         }
+    }
+
+    /// The CP1 anchor QC was not adopted. On Profile 1 the node stops: its
+    /// chain is far past genesis, and it would otherwise run with the genesis
+    /// lock (ruling, 2026-12-22). The orchestrator is a critical task, so the
+    /// panic shuts the node down; at the first attempt nothing has run yet.
+    fn start_without_cp1_anchor(&self, reason: &str) {
+        assert!(
+            self.profile1.is_none(),
+            "CP1 anchor QC not adopted: {reason}; refusing to run with the genesis lock"
+        );
+        warn!(target: "n42::cl::orchestrator", reason, "starting without the CP1 anchor QC");
     }
 
     /// Cross-client rule: a verified QC this node adopts moves the view. A

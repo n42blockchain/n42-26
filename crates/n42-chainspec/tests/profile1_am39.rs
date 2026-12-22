@@ -384,3 +384,32 @@ fn a_profile_2_genesis_is_refused() {
         assert!(profile1_chain_spec_from_text(&text).is_err());
     }
 }
+
+/// An odd number of hex digits in an alloc storage slot or value does not
+/// load (alloy reads both as byte strings); the even spelling of the same
+/// number does. A base fee of 2^64 is refused, 2^64 - 1 is the last accepted.
+#[test]
+fn odd_digit_storage_and_a_base_fee_over_u64_are_refused() {
+    let slot = "        \"0x0000000000000000000000000000000000000000000000000000000000000001\": \"0x0000000000000000000000000000000000000000000000000000000000000005\"";
+    let with = |entry: &str| mutated(slot, &format!("        {entry},\n{slot}"));
+    assert!(load_for_start(&with(r#""0x02": "0x01""#)).is_ok());
+    for entry in [r#""0x2": "0x01""#, r#""0x02": "0x1""#, r#""0x002": "0x01""#] {
+        let error = refusal(&with(entry));
+        eprintln!("{entry}: {error}");
+        assert!(error.contains("does not parse"), "{entry}: {error}");
+    }
+
+    let base_fee = |value: Value| {
+        let mut genesis = json("genesis-mxa1-am39.json");
+        genesis["baseFeePerGas"] = value;
+        load_for_start(&genesis.to_string())
+    };
+    for max in ["0xffffffffffffffff", "18446744073709551615"] {
+        assert!(base_fee(Value::from(max)).is_ok(), "{max}");
+    }
+    for over in ["0x10000000000000000", "18446744073709551616"] {
+        let error = base_fee(Value::from(over)).expect_err(over);
+        eprintln!("baseFeePerGas {over}: {error}");
+        assert!(error.contains("exceeds u64"), "{over}: {error}");
+    }
+}

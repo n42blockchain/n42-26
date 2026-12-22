@@ -1586,3 +1586,135 @@ async fn view816_catchup_import_runs_the_deferred_check_for_the_live_block() {
     assert!(orch.deferred_check_rx.try_recv().is_err());
     assert_eq!(el.checked().len(), 1);
 }
+
+/// Re-encodes a header with element 20 (parentBeaconRoot, `root`) written as
+/// the empty string, which a nilable-pointer decoder reads as "absent".
+fn with_empty_parent_beacon_root(encoded: &[u8], root: B256) -> Vec<u8> {
+    use alloy_rlp::Decodable;
+    let mut payload = encoded;
+    alloy_rlp::Header::decode(&mut payload).unwrap();
+    let mut element = vec![0xa0];
+    element.extend_from_slice(root.as_slice());
+    let at: Vec<usize> = payload
+        .windows(element.len())
+        .enumerate()
+        .filter_map(|(at, window)| (window == element).then_some(at))
+        .collect();
+    assert_eq!(at.len(), 1, "the root names element 20 only");
+    let mut changed = payload[..at[0]].to_vec();
+    changed.push(alloy_rlp::EMPTY_STRING_CODE);
+    changed.extend_from_slice(&payload[at[0] + element.len()..]);
+    let mut out = Vec::new();
+    alloy_rlp::Header {
+        list: true,
+        payload_length: changed.len(),
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&changed);
+    // Every other element still decodes: only element 20 is at fault.
+    let error = Profile1Header::decode(&out).unwrap_err().to_string();
+    assert!(error.contains("parentBeaconBlockRoot"), "{error}");
+    assert!(B256::decode(&mut &[alloy_rlp::EMPTY_STRING_CODE][..]).is_err());
+    out
+}
+
+/// From the block's arrival to the Round-1 vote: a header with an empty
+/// parentBeaconRoot, and one whose embedded QC is a genuine commit-domain
+/// quorum for view 0 over an ancestor, are refused on import and no vote for
+/// them leaves. The same header with a full root and a view-1 QC passes both.
+#[tokio::test]
+async fn an_empty_beacon_root_and_a_signed_view_0_qc_are_refused_before_the_vote() {
+    let (f, gate) = v1();
+    let (_, config, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+    let identity = n42_network::h2_v4::H2V4ChainIdentity {
+        chain_id: config.chain_id,
+        genesis_hash: genesis.hash(),
+    };
+    let key = |index: usize| {
+        let bytes: [u8; 32] = raw(&f.vector["validators"][index]["blsSecretKey"])
+            .try_into()
+            .unwrap();
+        n42_primitives::BlsSecretKey::from_bytes(&bytes).unwrap()
+    };
+    let qc = |view: u64, block_hash: B256| {
+        let message =
+            n42_network::h2_v4::commit_signing_message(identity, view, block_hash, B256::ZERO);
+        let signatures: Vec<_> = (0..3)
+            .map(|index| key(index).sign_h2_v4(&message))
+            .collect();
+        n42_network::h2_wire::encode_h2_qc(&n42_network::h2_wire::H2QuorumCertificate {
+            view,
+            block_hash,
+            aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(
+                &signatures.iter().collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+            signers_bitmap: vec![4, 0, 0b111],
+        })
+        .unwrap()
+    };
+    let block1 = Profile1Header::decode(&f.block1).unwrap();
+    let block2 = Profile1Header::decode(&f.block2).unwrap();
+    let signer = f.vector["headers"][1]["signerIndex"].as_u64().unwrap() as usize;
+    let root = B256::repeat_byte(0xbe);
+    let sealed = |qc: &[u8]| {
+        let mut header = block2.clone();
+        header.header.parent_beacon_block_root = Some(root);
+        header.header.extra_data = n42_chainspec::profile1::profile1_extra(2, qc);
+        header.seal(&key(signer)).unwrap();
+        header.encode()
+    };
+    let control = sealed(&qc(1, block1.hash()));
+    let cases = [
+        ("control", control.clone(), true),
+        (
+            "empty parentBeaconRoot",
+            with_empty_parent_beacon_root(&control, root),
+            false,
+        ),
+        (
+            "signed view-0 QC over genesis",
+            sealed(&qc(0, genesis.hash())),
+            false,
+        ),
+        (
+            "signed view-0 QC over block 1",
+            sealed(&qc(0, block1.hash())),
+            false,
+        ),
+    ];
+
+    VOTE_CLOCK.store(block2.header.timestamp, Ordering::SeqCst);
+    let (engine, output_rx) = make_test_engine();
+    let (network, _cmd_rx, mut cmd_rx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+        .with_profile1_gate(gate);
+    let (_, first) = block_data(&f.block1, 1);
+    orch.handle_block_data(bincode::serialize(&first).unwrap())
+        .await;
+    for (name, header, admitted) in cases {
+        let (hash, broadcast) = block_data(&header, 2);
+        orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
+            .await;
+        assert_eq!(
+            orch.pending_block_data.contains_key(&hash),
+            admitted,
+            "{name}"
+        );
+        while cmd_rx.try_recv().is_ok() {}
+        orch.engine.note_round1_vote_justify_view(2, hash, 1);
+        let vote = ConsensusMessage::Vote(Vote {
+            view: 2,
+            block_hash: hash,
+            voter: 0,
+            signature: test_key(0x13).sign(b"test"),
+        });
+        orch.handle_engine_output(EngineOutput::SendToValidator(0, vote))
+            .await;
+        let sent = matches!(cmd_rx.try_recv(), Ok(NetworkCommand::BroadcastConsensus(_)));
+        assert_eq!(sent, admitted, "{name}");
+    }
+}

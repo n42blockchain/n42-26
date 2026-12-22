@@ -449,7 +449,7 @@ fn a_validly_signed_anchor_qc_on_an_unlinked_block_is_not_adopted() {
 }
 
 #[test]
-fn an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding() {
+fn an_oversized_or_corrupt_cp1_anchor_record_gives_no_qc() {
     let run = Run::new(3, 1);
     let fixture = &run.fixture;
     let written = run.init(&[], &["PATH", "HOME"]).unwrap();
@@ -463,7 +463,7 @@ fn an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding() {
     };
 
     // A corrupt anchor_qc field leaves the record readable (the start's
-    // other CP1 checks are unchanged) and only skips the seeding.
+    // other CP1 checks are unchanged) and gives no QC.
     for (value, reason) in [
         (serde_json::json!("0xzz"), "anchor_qc"),
         (serde_json::json!(5), "not a hex string"),
@@ -475,7 +475,7 @@ fn an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding() {
         assert!(error.contains(reason), "{error}");
     }
 
-    // A record without the QC (written before the rule) seeds nothing.
+    // A record without the QC (written before the rule).
     write_with(None);
     assert!(matches!(
         seed_anchor_qc(&written, 1144, genesis_hash, &canonical),
@@ -802,5 +802,27 @@ fn a_native_snapshot_datadir_gets_its_history_boundary_at_start() {
             Some(reth_prune_types::PruneCheckpoint::pruned_through(6)),
             "{segment}"
         );
+    }
+}
+
+/// A Profile-1 start from a bundle goes on only with its bound anchor QC; a
+/// start without a bundle has none and needs none.
+#[test]
+fn a_bundle_start_needs_its_bound_anchor_qc() {
+    use n42_primitives::consensus::QuorumCertificate;
+    let qc = QuorumCertificate::genesis();
+    assert_eq!(cp1_anchor::require_anchor_qc(Ok(None), false), Ok(None));
+    assert_eq!(
+        cp1_anchor::require_anchor_qc(Ok(Some(qc.clone())), true),
+        Ok(Some(qc))
+    );
+    for (read, reason) in [
+        (Ok(None), "carries none"),
+        (Err("not P+1".to_owned()), "not P+1"),
+    ] {
+        let error = cp1_anchor::require_anchor_qc(read, true).unwrap_err();
+        assert!(error.contains("CP1 anchor QC not adopted"), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert!(error.contains("a vote floor above every view"), "{error}");
     }
 }

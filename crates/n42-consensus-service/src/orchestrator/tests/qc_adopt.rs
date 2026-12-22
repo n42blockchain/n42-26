@@ -105,6 +105,66 @@ fn cp1_anchor_qc_seeds_the_view_and_lock_at_start() {
     assert!(orch.cp1_anchor_qc.is_none(), "adopted once");
 }
 
+/// A member started from a CP1 bundle is past the genesis lock before its
+/// loop reads a message and before it commits anything: the start view step
+/// adopts the anchor, and a proposal with the genesis QC, or with a quorum's
+/// signatures over view 0, is refused with no vote.
+#[test]
+fn a_cp1_start_refuses_a_view_0_justify_before_the_first_commit() {
+    let block = B256::repeat_byte(0x99);
+    let signed = signed_qc(
+        0,
+        &h2_v4_commit_signing_message(identity(), 0, B256::repeat_byte(0), B256::ZERO),
+    );
+    for justify_qc in [QuorumCertificate::genesis(), signed] {
+        let (orch, _commands) = fresh_member();
+        let mut orch = orch.with_cp1_anchor_qc(commit_qc(40));
+        assert_eq!(
+            orch.engine.locked_qc().view,
+            0,
+            "the lock before the run starts"
+        );
+        orch.enter_start_view();
+        assert_eq!(orch.engine.locked_qc().view, 40);
+        assert_eq!(
+            orch.engine.last_committed_qc().view,
+            0,
+            "nothing committed yet"
+        );
+        let view = orch.engine.current_view();
+        assert_eq!(view, 41);
+        let proposer = orch.engine.leader_index_of_view(view);
+        let message = orch
+            .engine
+            .signing_profile()
+            .proposal_message(view, block, &None);
+        let proposal = n42_primitives::consensus::Proposal {
+            view,
+            block_hash: block,
+            justify_qc,
+            proposer,
+            signature: test_key(proposer as u8).sign_h2_v4(&message),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        };
+        let refusal = orch
+            .engine
+            .process_event(n42_consensus::ConsensusEvent::Message(
+                ConsensusMessage::Proposal(proposal),
+            ))
+            .unwrap_err();
+        eprintln!("view-0 justify after a CP1 start: {refusal}");
+        assert_eq!(orch.engine.locked_qc().view, 40);
+        while let Ok(output) = orch.output_rx.try_recv() {
+            assert!(!matches!(
+                output,
+                EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
+            ));
+        }
+    }
+}
+
 /// A fresh member whose engine output channel is full (two slots: a QC
 /// jump reserves its SyncRequired and its ViewChanged together).
 fn member_with_full_output() -> (ConsensusService, mpsc::Sender<EngineOutput>) {
@@ -155,7 +215,7 @@ fn a_cp1_anchor_refused_for_a_full_output_channel_is_retried() {
 }
 
 /// (a) The retry is bounded: an output channel that stays full ends it and
-/// the node starts without the anchor, as before.
+/// a member without Profile 1 starts without the anchor, as before.
 #[test]
 fn a_cp1_anchor_retry_is_bounded() {
     let (orch, _filler) = member_with_full_output();
@@ -200,6 +260,88 @@ fn a_bad_cp1_anchor_qc_starts_as_today() {
         .with_cp1_anchor_qc(commit_qc(40));
     native.adopt_cp1_anchor_qc();
     assert_eq!(native.engine.current_view(), 1, "no H2-v4 profile: no seed");
+}
+
+/// A restart whose journal puts the view above the anchor (Timeouts signed,
+/// no snapshot saved yet) keeps that view and still takes the anchor as its
+/// lock.
+#[test]
+fn a_cp1_anchor_below_the_restart_view_still_becomes_the_lock() {
+    let (mut orch, _commands) = fresh_member();
+    orch.engine.set_timeout_floor(50);
+    orch.restore_restart_view().unwrap();
+    let view = orch.engine.current_view();
+    assert!(view >= 50);
+    let mut orch = orch.with_cp1_anchor_qc(commit_qc(40));
+    orch.adopt_cp1_anchor_qc();
+    assert_eq!(orch.engine.locked_qc().view, 40);
+    assert_eq!(orch.engine.current_view(), view);
+}
+
+/// The snapshot written when the anchor moves the view carries the durable
+/// lock, which the adoption does not raise: a restart from it is at the
+/// genesis lock again, and adopting the anchor again puts the lock back.
+#[test]
+fn a_restart_before_the_first_commit_needs_the_cp1_anchor_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("consensus_state.json");
+    let (orch, _commands) = fresh_member();
+    let mut orch = orch
+        .with_state_persistence(state_file.clone())
+        .with_cp1_anchor_qc(commit_qc(40));
+    orch.enter_start_view();
+    assert_eq!(orch.engine.locked_qc().view, 40);
+    orch.persist_view_change();
+
+    let snapshot = crate::persistence::load_consensus_state(&state_file)
+        .unwrap()
+        .expect("the view change is persisted");
+    assert_eq!((snapshot.current_view, snapshot.locked_qc.view), (41, 0));
+
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let engine = ConsensusEngine::with_recovered_state(
+        0,
+        test_key(0),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        snapshot.current_view,
+        snapshot.locked_qc,
+        snapshot.last_committed_qc,
+        0,
+        0,
+    );
+    let (mut orch, _commands) = fresh_member();
+    orch.engine = engine;
+    orch.output_rx = output_rx;
+    let mut orch = orch
+        .with_h2_v4_participant(identity())
+        .with_cp1_anchor_qc(commit_qc(40));
+    assert_eq!(orch.engine.locked_qc().view, 0);
+    orch.enter_start_view();
+    assert_eq!(orch.engine.locked_qc().view, 40);
+    assert_eq!(orch.engine.current_view(), 41);
+}
+
+/// On Profile 1 a start whose anchor QC is not adopted stops instead of
+/// running with the genesis lock.
+#[test]
+fn a_profile1_start_without_its_cp1_anchor_is_refused() {
+    let stopped = |mut orch: ConsensusService| {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            orch.adopt_cp1_anchor_qc();
+        }))
+        .expect_err("the start is refused");
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(message.contains("CP1 anchor QC not adopted"), "{message}");
+        assert_eq!(orch.engine.locked_qc().view, 0);
+    };
+    let (orch, _commands) = fresh_member();
+    stopped(
+        orch.with_profile1_gate(super::p1_fixed_set::gate())
+            .with_cp1_anchor_qc(vote_qc(40)),
+    );
 }
 
 /// (b) A verified `commit_qc/1` anchor above the view moves the view to
