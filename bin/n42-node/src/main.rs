@@ -3006,6 +3006,10 @@ fn main() {
         })?;
         let operator_vote_floor =
             persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
+        // The floor is journalled only once the engine is built; its request is
+        // durable from here on, before anything creates the vote log.
+        persistence::begin_vote_floor_request(&vote_log_path, journal_state, operator_vote_floor)
+            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
         // AM35: every R2 vote's block (and its unpersisted ancestors) is
         // fdatasynced into this journal before the lock and the vote.
         let block_journal = open_block_journal(
@@ -4995,6 +4999,11 @@ fn main() {
                         vote_log.record_vote_floor(floor).map_err(|e| {
                             eyre::eyre!("failed to journal the vote floor {floor}: {e}")
                         })?;
+                        // The journal holds the floor: a request left behind is
+                        // harmless and dropped by the next start.
+                        if let Err(error) = persistence::finish_vote_floor_request(&vote_log_path) {
+                            warn!(target: "n42::cli", %error, "the journalled vote floor's request file stays");
+                        }
                         consensus_engine.set_vote_floor(floor);
                         info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, cp1_q = ?cp1_q, journal = ?journal_state, "AM43: effective vote floor {floor}");
                     }
@@ -6629,6 +6638,15 @@ mod am50_start_guard_tests {
             let at = body.find(constructor).expect(constructor);
             assert!(marker < at, "{constructor} runs after the marker check");
         }
+        // The operator floor's request is durable before the vote log exists,
+        // and ends only after the floor is journalled.
+        let begin = body.find("persistence::begin_vote_floor_request(").expect("request wired");
+        assert!(marker < begin && begin < body.find("persistence::FileVoteLog::open(").unwrap());
+        assert!(begin < body.find("let block_journal = open_block_journal(").unwrap());
+        let journalled = body.find("vote_log.record_vote_floor(floor)").unwrap();
+        let end = body.find("persistence::finish_vote_floor_request(").expect("request ended");
+        let set = body.find("consensus_engine.set_vote_floor(floor)").unwrap();
+        assert!(journalled < end && end < set);
         let restore = body.find("orchestrator.restore_restart_view()").unwrap();
         let guard = body
             .find("refuse_profile1_unverified_restart(\n                    profile1_node,")

@@ -887,6 +887,109 @@ pub fn plan_vote_floor(
     }
 }
 
+// ── The operator floor asked for by a start, until the journal holds it ─────
+//
+// The floor reaches the vote log late in a start, long after the vote log is
+// created. A process killed in between left no trace of the floor it was
+// given: the next plain start voted with the journal's older floor, or
+// abstained and took a floor from view reports. The request is therefore
+// recorded first, in `vote_floor_request` beside the vote log, and a start
+// without a floor at least that high refuses while the journal lacks it.
+// Clients before this change ignore the file. A kill before the request is
+// recorded still leaves no trace.
+
+const VOTE_FLOOR_REQUEST_TAG: &str = "N42-VOTE-FLOOR-REQUEST ";
+
+/// The recorded operator floor request beside the vote log.
+pub fn vote_floor_request_path(vote_log_path: &Path) -> PathBuf {
+    vote_log_path.with_file_name("vote_floor_request")
+}
+
+/// The floor an earlier start was given, if it is still recorded. A file
+/// that does not read as one request is an error, never "none".
+pub fn load_vote_floor_request(vote_log_path: &Path) -> io::Result<Option<u64>> {
+    let path = vote_floor_request_path(vote_log_path);
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    text.strip_prefix(VOTE_FLOOR_REQUEST_TAG)
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .and_then(|view| view.parse().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vote floor request {} is damaged", path.display()),
+            )
+        })
+}
+
+/// Called after [`classify_journal`] and before the vote log is opened.
+/// Refuses a start that would leave behind a floor an earlier start was given
+/// and never journalled; otherwise records `operator_floor` durably when the
+/// journal does not hold it yet. [`finish_vote_floor_request`] ends it.
+pub fn begin_vote_floor_request(
+    vote_log_path: &Path,
+    journal: JournalState,
+    operator_floor: Option<u64>,
+) -> io::Result<()> {
+    let journalled = match journal {
+        JournalState::Present(record)
+            if record.vote_floor != n42_consensus::VOTE_FLOOR_UNKNOWN =>
+        {
+            record.vote_floor
+        }
+        _ => 0,
+    };
+    let requested = load_vote_floor_request(vote_log_path)?;
+    if let Some(requested) = requested.filter(|floor| *floor > journalled)
+        && operator_floor.is_none_or(|floor| floor < requested)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "an earlier start was given vote floor {requested} and stopped before journalling it (the journal holds {}); start with {VOTE_FLOOR_FLAG} {requested} or higher (or {VOTE_FLOOR_ENV})",
+                match journal {
+                    JournalState::Missing => "no record".to_owned(),
+                    JournalState::Present(_) if journalled == 0 => "no floor".to_owned(),
+                    JournalState::Present(_) => format!("floor {journalled}"),
+                },
+            ),
+        ));
+    }
+    match operator_floor.filter(|floor| *floor > journalled) {
+        Some(floor) if requested == Some(floor) => Ok(()),
+        Some(floor) => {
+            let path = vote_floor_request_path(vote_log_path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_extension("tmp");
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(format!("{VOTE_FLOOR_REQUEST_TAG}{floor}\n").as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)?;
+            n42_jmt::snapshot::sync_parent_directory(&path)
+        }
+        // Journalled already: a start stopped between the two steps.
+        None if requested.is_some() => finish_vote_floor_request(vote_log_path),
+        None => Ok(()),
+    }
+}
+
+/// Drops the request once the journal holds the floor.
+pub fn finish_vote_floor_request(vote_log_path: &Path) -> io::Result<()> {
+    let path = vote_floor_request_path(vote_log_path);
+    match std::fs::remove_file(&path) {
+        Ok(()) => n42_jmt::snapshot::sync_parent_directory(&path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Reads the persisted `(last_r1_view, last_r2_view)`. See [`load_vote_log`].
 pub fn load_last_vote_views(path: &Path) -> io::Result<(u64, u64)> {
     load_vote_log(path).map(|r| (r.last_voted_view, r.last_commit_voted_view))
@@ -1647,6 +1750,99 @@ mod tests {
         assert!(
             check_cp1_vote_floor(VoteFloorPlan::Floor(u64::MAX), missing, Some(u64::MAX)).is_ok()
         );
+    }
+
+    /// A start as the node runs it up to the point `killed` names.
+    fn floored_start(path: &Path, floor: Option<u64>, killed: Option<&str>) -> io::Result<VoteFloorPlan> {
+        let journal = classify_journal(path)?;
+        begin_vote_floor_request(path, journal, floor)?;
+        if killed == Some("requested") {
+            return Ok(VoteFloorPlan::None);
+        }
+        let log = FileVoteLog::open(path.to_owned())?;
+        if killed == Some("opened") {
+            return Ok(VoteFloorPlan::None);
+        }
+        let plan = plan_vote_floor(journal, floor, true);
+        match plan {
+            VoteFloorPlan::Floor(floor) => {
+                log.record_vote_floor(floor).unwrap();
+                if killed != Some("journalled") {
+                    finish_vote_floor_request(path)?;
+                }
+            }
+            VoteFloorPlan::Abstain => {
+                log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN).unwrap()
+            }
+            VoteFloorPlan::None => {}
+        }
+        Ok(plan)
+    }
+
+    #[test]
+    fn a_floor_a_killed_start_never_journalled_is_not_left_behind() {
+        for first in [true, false] {
+            for killed in ["requested", "opened"] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("vote_log.bin");
+                if !first {
+                    floored_start(&path, Some(5_000), None).unwrap();
+                }
+                floored_start(&path, Some(9_000), Some(killed)).unwrap();
+                let before = std::fs::read(&path).ok();
+                for lower in [None, Some(0), Some(5_000), Some(8_999)] {
+                    let error = floored_start(&path, lower, None).unwrap_err().to_string();
+                    assert!(error.contains("vote floor 9000"), "{error}");
+                }
+                assert_eq!(std::fs::read(&path).ok(), before, "a refused start changes nothing");
+                assert_eq!(
+                    floored_start(&path, Some(9_000), None).unwrap(),
+                    VoteFloorPlan::Floor(9_000)
+                );
+                assert!(!vote_floor_request_path(&path).exists());
+                assert_eq!(
+                    floored_start(&path, None, None).unwrap(),
+                    VoteFloorPlan::Floor(9_000)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_floor_already_journalled_ends_its_request_and_needs_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        floored_start(&path, Some(1_000), Some("journalled")).unwrap();
+        assert_eq!(load_vote_floor_request(&path).unwrap(), Some(1_000));
+        assert_eq!(floored_start(&path, None, None).unwrap(), VoteFloorPlan::Floor(1_000));
+        assert_eq!(load_vote_floor_request(&path).unwrap(), None);
+        // A lower or equal floor asks for nothing new.
+        begin_vote_floor_request(&path, classify_journal(&path).unwrap(), Some(1_000)).unwrap();
+        begin_vote_floor_request(&path, classify_journal(&path).unwrap(), Some(7)).unwrap();
+        assert!(!vote_floor_request_path(&path).exists());
+    }
+
+    /// The abstaining sentinel is no floor, though it is the largest value.
+    #[test]
+    fn an_abstaining_journal_does_not_satisfy_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        assert_eq!(floored_start(&path, None, None).unwrap(), VoteFloorPlan::Abstain);
+        floored_start(&path, Some(50), Some("opened")).unwrap();
+        assert!(floored_start(&path, None, None).is_err());
+        assert_eq!(floored_start(&path, Some(60), None).unwrap(), VoteFloorPlan::Floor(60));
+    }
+
+    #[test]
+    fn a_damaged_floor_request_refuses_every_start() {
+        for bytes in [&b""[..], b"9000\n", b"N42-VOTE-FLOOR-REQUEST 90", b"N42-VOTE-FLOOR-REQUEST x\n", b"\xff\xfe"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vote_log.bin");
+            std::fs::write(vote_floor_request_path(&path), bytes).unwrap();
+            for floor in [None, Some(u64::MAX - 1)] {
+                assert!(floored_start(&path, floor, None).is_err());
+            }
+        }
     }
 
     #[test]
