@@ -35,6 +35,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+#[allow(dead_code, unused_imports)]
+#[path = "support/pin_675a9448_block_journal.rs"]
+mod pin_block_journal;
 #[path = "support/pin_675a9448_durable_lock.rs"]
 mod pin_durable_lock;
 #[path = "support/pin_675a9448_vote_log.rs"]
@@ -720,7 +723,9 @@ fn the_load_paths_under_test_are_the_pins_code() {
     // AM50 1b: the tree's `load_durable_lock` reads the lock extension; the
     // rollback test runs the frozen pin copy, whose text must stay the pin's.
     let pin_durable_lock = include_str!("support/pin_675a9448_durable_lock.rs");
-    let block_journal = include_str!("../src/block_journal.rs");
+    // Durability audit F8: the tree's `BlockJournal::open` always syncs the
+    // directory; the rollback tests run the frozen pin copy.
+    let pin_block_journal = include_str!("support/pin_675a9448_block_journal.rs");
     // §5.1(b): the tree's vote-log readers take the 40-byte marker; the
     // rollback test runs the frozen pin copies.
     let pin_vote_log = include_str!("support/pin_675a9448_vote_log.rs");
@@ -756,14 +761,29 @@ fn the_load_paths_under_test_are_the_pins_code() {
             "1ad45dc11be38b17f0ccd47acd65024e6b701343d6eef23630ae29d93471254f",
         ),
         (
-            block_journal,
+            pin_block_journal,
+            "pub struct JournalRecord",
+            "9c927097f8b6bc5dbd0e31e776f3c93d14c1d5fb6139e05c424f5f723c6acffa",
+        ),
+        (
+            pin_block_journal,
+            "fn read_frame(",
+            "9e503cdc3ef3313763f06ec0f5635a031d4737a3b1b3629631b9ac9e620d16f9",
+        ),
+        (
+            pin_block_journal,
             "pub fn open(",
             "c6f5ffa5d0821ca53e9370536f29bbe7bdd9f275cee06df7e92df28dd27402be",
         ),
         (
-            block_journal,
-            "fn read_frame(",
-            "9e503cdc3ef3313763f06ec0f5635a031d4737a3b1b3629631b9ac9e620d16f9",
+            pin_block_journal,
+            "fn read_at(",
+            "50ea3116a08fb4f8835d3930af07a50d54c16c34f4e8a14d9ad851b8634692a4",
+        ),
+        (
+            pin_block_journal,
+            "pub fn records(",
+            "180f5cf25d2fb648783cf50d19858cbfb1bf9becd874277bc39c7aba24bbf902",
         ),
     ] {
         assert_eq!(
@@ -779,6 +799,19 @@ fn the_load_paths_under_test_are_the_pins_code() {
             .filter(|line| line.contains("DURABLE_LOCK_MAGIC:"))
             .collect::<Vec<_>>(),
         ["const DURABLE_LOCK_MAGIC: &[u8; 4] = b\"N42L\";"]
+    );
+    let constants: Vec<_> = pin_block_journal
+        .lines()
+        .filter(|line| line.starts_with("const FRAME_") || line.starts_with("const MAX_RECORD"))
+        .collect();
+    assert_eq!(
+        constants,
+        [
+            "const FRAME_MAGIC: [u8; 4] = *b\"N42J\";",
+            "const FRAME_VERSION: u8 = 1;",
+            "const FRAME_HEADER_BYTES: usize = 4 + 1 + 3 + 4 + 32;",
+            "const MAX_RECORD_BYTES: u32 = 1 << 30;",
+        ]
     );
 }
 
@@ -869,7 +902,8 @@ fn a_v14_datadir_loads_through_the_pin_load_paths() {
             .view,
         6
     );
-    let (journal, report) = BlockJournal::open(dir.path().join(BLOCK_JOURNAL_FILE)).unwrap();
+    let (journal, report) =
+        pin_block_journal::BlockJournal::open(dir.path().join(BLOCK_JOURNAL_FILE)).unwrap();
     assert_eq!(report.records, 1);
     assert_eq!(report.truncated_bytes, 0, "{:?}", report.truncation_reason);
     assert!(journal.is_durable(&block));
@@ -883,6 +917,62 @@ fn a_v14_datadir_loads_through_the_pin_load_paths() {
         "no file changed or truncated"
     );
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+}
+
+/// The block journal this tree writes opens with the pin's code: after
+/// appends, after a compaction (65 MiB of dead frames rewritten away), after
+/// an append to the compacted file, after an emptying and after an append to
+/// the emptied file. No refusal, no truncation, the same records, and the
+/// pin's open changes no byte.
+#[test]
+fn a_block_journal_of_this_tree_opens_with_the_pins_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(BLOCK_JOURNAL_FILE);
+    let hash = |n: u8| B256::repeat_byte(n + 1);
+    let persisted = Arc::new(Mutex::new(vec![hash(0)]));
+    let (journal, _) = BlockJournal::open(path.clone()).unwrap();
+    let (tip, at) = (persisted.clone(), persisted.clone());
+    journal.set_persisted_chain(Arc::new(FnPersistedChain::new(
+        move || Some(tip.lock().unwrap().len() as u64 - 1),
+        move |number| at.lock().unwrap().get(number as usize).copied(),
+    )));
+    let append = |n: u8, bytes: usize| {
+        journal.note_lineage(hash(n), hash(n - 1), u64::from(n));
+        journal.stage_data(hash(n), u64::from(n) + 5, Arc::new(vec![n; bytes]));
+        journal.ensure_durable(hash(n)).unwrap();
+    };
+    let check = |step: &str, live: &[u8]| {
+        let before = std::fs::read(&path).unwrap();
+        let (pin, report) = pin_block_journal::BlockJournal::open(path.clone()).unwrap();
+        assert_eq!(report.truncated_bytes, 0, "{step}: {report:?}");
+        assert_eq!(report.records, live.len(), "{step}");
+        assert!(live.iter().all(|n| pin.is_durable(&hash(*n))), "{step}");
+        let read = pin.records().unwrap();
+        let blocks: Vec<_> = read.iter().map(|record| record.block_hash).collect();
+        assert_eq!(blocks, live.iter().map(|n| hash(*n)).collect::<Vec<_>>());
+        assert_eq!(
+            bincode::serialize(&read).unwrap(),
+            bincode::serialize(&journal.records().unwrap()).unwrap(),
+            "{step}: the same records"
+        );
+        assert!(std::fs::read(&path).unwrap() == before, "{step}: unchanged");
+        before.len()
+    };
+    append(1, 65 << 20);
+    append(2, 300);
+    let full = check("appended", &[1, 2]);
+
+    persisted.lock().unwrap().push(hash(1));
+    journal.maybe_compact().unwrap();
+    assert!(check("compacted", &[2]) < full / 1000);
+    append(3, 400);
+    check("appended after the compaction", &[2, 3]);
+
+    persisted.lock().unwrap().extend([hash(2), hash(3)]);
+    journal.maybe_compact().unwrap();
+    assert_eq!(check("emptied", &[]), 0);
+    append(4, 500);
+    check("appended after the emptying", &[4]);
 }
 
 /// Upgrade from a pin datadir: no `view_entry.bin`, and the pin last

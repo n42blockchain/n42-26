@@ -41,6 +41,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+use crate::view_entry::{JournalFile, JournalIo, OsJournalIo};
+
 /// File name of the journal inside the consensus data directory.
 pub const BLOCK_JOURNAL_FILE: &str = "blocks.journal";
 
@@ -176,6 +178,10 @@ struct Inner {
     staged: HashMap<B256, Staged>,
     staged_order: VecDeque<B256>,
     lineage: Lineage,
+    /// A compaction renamed the new file into place but its directory entry
+    /// is not known to be durable. Until it is, nothing is appended: a power
+    /// loss could bring back the old file, without the new frames.
+    dir_unsynced: bool,
     /// Height of the highest block consensus finalized (committed and made
     /// canonical). A journal entry at or below it whose height the
     /// execution layer persisted under another hash is a dead fork.
@@ -186,6 +192,8 @@ struct Inner {
 /// the orchestrator (stages block data, replays on restart, compacts).
 pub struct BlockJournal {
     path: PathBuf,
+    /// The append, sync and directory-sync calls (tests inject failures).
+    io: Arc<dyn JournalIo>,
     inner: Mutex<Inner>,
     persisted: RwLock<Option<Arc<dyn PersistedChain>>>,
 }
@@ -288,10 +296,14 @@ impl BlockJournal {
     /// Opens (creating if needed) the journal at `path`, indexes its frames
     /// and truncates a torn or damaged tail.
     pub fn open(path: PathBuf) -> io::Result<(Self, OpenReport)> {
+        Self::open_with_io(path, Arc::new(OsJournalIo))
+    }
+
+    /// [`Self::open`] with the appends and syncs going through `io`.
+    pub fn open_with_io(path: PathBuf, io: Arc<dyn JournalIo>) -> io::Result<(Self, OpenReport)> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let created = !path.exists();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -333,13 +345,14 @@ impl BlockJournal {
             file.set_len(offset)?;
             file.sync_all()?;
         }
-        if created {
-            n42_jmt::snapshot::sync_parent_directory(&path)?;
-        }
+        // Always: the process may have stopped between creating the file (or
+        // renaming a compacted one into place) and syncing its directory.
+        io.sync_dir(JournalFile::Blocks, &path)?;
         let live_bytes = durable.values().map(|meta| meta.len).sum();
         Ok((
             Self {
                 path,
+                io,
                 inner: Mutex::new(Inner {
                     file,
                     len: offset,
@@ -348,6 +361,7 @@ impl BlockJournal {
                     staged: HashMap::new(),
                     staged_order: VecDeque::new(),
                     lineage: Lineage::default(),
+                    dir_unsynced: false,
                     finalized_number: None,
                 }),
                 persisted: RwLock::new(None),
@@ -597,14 +611,14 @@ impl BlockJournal {
             buffer.extend_from_slice(&frame);
         }
 
+        self.sync_renamed_dir(&mut inner)?;
         let base = inner.len;
-        let written = inner
-            .file
-            .seek(SeekFrom::Start(base))
-            .and_then(|_| inner.file.write_all(&buffer));
+        let written = self
+            .io
+            .write_at(JournalFile::Blocks, &mut inner.file, base, &buffer);
         let write_us = started.elapsed().as_micros() as u64;
         let sync_started = Instant::now();
-        let synced = written.and_then(|_| inner.file.sync_data());
+        let synced = written.and_then(|_| self.io.sync_data(JournalFile::Blocks, &inner.file));
         let sync_us = sync_started.elapsed().as_micros() as u64;
         if let Err(error) = synced {
             // Roll the partial append back so the next open does not see it;
@@ -736,19 +750,41 @@ impl BlockJournal {
         let dead = inner.len - inner.live_bytes;
         if inner.durable.is_empty() && inner.len > 0 {
             inner.file.set_len(0)?;
-            inner.file.sync_data()?;
+            // The file is empty from here on, whether or not the sync below
+            // succeeds: an append at the old length would leave a hole that
+            // the next open drops together with every frame after it.
             inner.len = 0;
+            self.io.sync_data(JournalFile::Blocks, &inner.file)?;
         } else if dead > COMPACT_MIN_DEAD_BYTES.max(inner.live_bytes) {
             self.rewrite_live(&mut inner)?;
+        } else {
+            self.sync_renamed_dir(&mut inner)?;
         }
         metrics::gauge!("n42_block_journal_live_bytes").set(inner.live_bytes as f64);
         metrics::gauge!("n42_block_journal_live_blocks").set(inner.durable.len() as f64);
         Ok(pruned)
     }
 
+    /// Makes the rename of an earlier compaction durable if it is not yet.
+    fn sync_renamed_dir(&self, inner: &mut Inner) -> io::Result<()> {
+        if inner.dir_unsynced {
+            self.io.sync_dir(JournalFile::Blocks, &self.path)?;
+            inner.dir_unsynced = false;
+        }
+        Ok(())
+    }
+
+    /// Rewrites the live frames to a new file and renames it into place. The
+    /// open handle follows the rename at once: a failure after it must not
+    /// leave later appends going to the unlinked old file.
     fn rewrite_live(&self, inner: &mut Inner) -> io::Result<()> {
         let tmp_path = self.path.with_extension("journal.tmp");
-        let mut tmp = File::create(&tmp_path)?;
+        let mut tmp = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
         let mut live: Vec<(B256, DurableMeta)> = inner
             .durable
             .iter()
@@ -766,14 +802,13 @@ impl BlockJournal {
             offset += meta.len;
         }
         tmp.sync_all()?;
-        drop(tmp);
         std::fs::rename(&tmp_path, &self.path)?;
-        n42_jmt::snapshot::sync_parent_directory(&self.path)?;
-        inner.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        inner.file = tmp;
         inner.durable = moved;
         inner.len = offset;
         inner.live_bytes = offset;
-        Ok(())
+        inner.dir_unsynced = true;
+        self.sync_renamed_dir(inner)
     }
 
     fn read_at(inner: &mut Inner, meta: DurableMeta) -> io::Result<JournalRecord> {
@@ -1139,6 +1174,98 @@ mod tests {
         drop(journal);
         let (journal, report) = open(dir.path());
         assert_eq!(report.records, 1);
+        assert!(journal.is_durable(&h(2)));
+    }
+
+    /// Fails the next `dir` directory syncs and the next `data` data syncs.
+    #[derive(Debug, Default)]
+    struct FailingIo {
+        dir: std::sync::atomic::AtomicUsize,
+        data: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FailingIo {
+        fn take(left: &std::sync::atomic::AtomicUsize) -> io::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            match left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+                Ok(_) => Err(io::Error::other("injected sync failure")),
+                Err(_) => Ok(()),
+            }
+        }
+    }
+
+    impl JournalIo for FailingIo {
+        fn sync_data(&self, file: JournalFile, handle: &File) -> io::Result<()> {
+            Self::take(&self.data)?;
+            OsJournalIo.sync_data(file, handle)
+        }
+
+        fn sync_dir(&self, file: JournalFile, path: &Path) -> io::Result<()> {
+            Self::take(&self.dir)?;
+            OsJournalIo.sync_dir(file, path)
+        }
+    }
+
+    /// The directory sync after a compaction's rename fails: no append is
+    /// reported durable until it succeeds, and then the append is in the file
+    /// at the journal's path, not in the unlinked old one.
+    #[test]
+    fn an_append_after_a_failed_compaction_is_in_the_file_a_restart_opens() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BLOCK_JOURNAL_FILE);
+        let io = Arc::new(FailingIo::default());
+        let (journal, _) = BlockJournal::open_with_io(path, io.clone()).unwrap();
+        journal.set_persisted_chain(persisted(&[h(0)]));
+        journal.stage_data(h(1), 1, block_data(h(0), h(1), 1, 1));
+        journal.ensure_durable(h(1)).unwrap();
+
+        io.dir.store(2, SeqCst);
+        {
+            let mut inner = journal.lock();
+            assert!(journal.rewrite_live(&mut inner).is_err());
+        }
+        assert_eq!(journal.get(&h(1)).unwrap().unwrap().number, 1);
+        journal.stage_data(h(2), 2, block_data(h(1), h(2), 2, 2));
+        assert!(
+            journal.ensure_durable(h(2)).is_err(),
+            "nothing is durable while the rename is not"
+        );
+        assert!(!journal.is_durable(&h(2)));
+        assert!(matches!(
+            journal.ensure_durable(h(2)).unwrap(),
+            Durability::Durable(stats) if stats.blocks == 1
+        ));
+        drop(journal);
+
+        let (journal, report) = open(dir.path());
+        assert_eq!((report.records, report.truncated_bytes), (2, 0));
+        assert!(journal.is_durable(&h(1)) && journal.is_durable(&h(2)));
+    }
+
+    /// Emptying the journal truncates the file and then fails to sync: the
+    /// next append starts at offset 0, so a restart finds it.
+    #[test]
+    fn an_append_after_a_failed_truncation_sync_survives_a_restart() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BLOCK_JOURNAL_FILE);
+        let io = Arc::new(FailingIo::default());
+        let (journal, _) = BlockJournal::open_with_io(path, io.clone()).unwrap();
+        let chain = persisted(&[h(0)]);
+        journal.set_persisted_chain(chain.clone());
+        journal.stage_data(h(1), 1, block_data(h(0), h(1), 1, 1));
+        journal.ensure_durable(h(1)).unwrap();
+        chain.0.lock().unwrap().push(h(1));
+
+        io.data.store(1, SeqCst);
+        assert!(journal.maybe_compact().is_err());
+        journal.stage_data(h(2), 2, block_data(h(1), h(2), 2, 2));
+        journal.ensure_durable(h(2)).unwrap();
+        drop(journal);
+
+        let (journal, report) = open(dir.path());
+        assert_eq!((report.records, report.truncated_bytes), (1, 0));
         assert!(journal.is_durable(&h(2)));
     }
 

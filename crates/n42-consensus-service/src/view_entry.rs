@@ -56,6 +56,8 @@ pub fn view_entry_path(vote_log_path: &Path) -> PathBuf {
 pub enum JournalFile {
     VoteLog,
     ViewEntry,
+    /// The AM35 block journal, `blocks.journal`.
+    Blocks,
 }
 
 /// One durable-write syscall, as recorded by [`RecordingIo`].
