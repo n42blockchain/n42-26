@@ -1424,8 +1424,27 @@ impl ConsensusEngine {
     /// made the block durable before signing, so after a whole-set power loss
     /// at least 2f+1 members can re-import and serve it. `Round::commit`
     /// already treats the CommitQC as the in-memory lock.
+    ///
+    /// A commit that conflicts with the committed head becomes the durable
+    /// lock only after the flag that stops this node's votes is on disk; one
+    /// not decided yet only if the marker file is there (a restart then holds
+    /// its votes), else once it is decided (`retry_pending_committed_heads`).
+    /// Until then the durable lock and the snapshot stay as they are.
     pub(super) fn advance_durable_lock_on_commit(&mut self, commit_qc: &QuorumCertificate) {
-        self.record_committed_head_on_commit(commit_qc);
+        if self.record_committed_head_on_commit(commit_qc) {
+            self.raise_durable_lock(commit_qc);
+        } else {
+            tracing::warn!(
+                target: "n42::am35",
+                view = commit_qc.view,
+                block_hash = %commit_qc.block_hash,
+                "the CommitQC is not the durable lock: it conflicts with the committed head and \
+                 the divergence flag is not on disk, or it is undecided and there is no marker file"
+            );
+        }
+    }
+
+    fn raise_durable_lock(&mut self, commit_qc: &QuorumCertificate) {
         if commit_qc.view <= self.durable_locked_qc.view {
             return;
         }
@@ -1445,9 +1464,11 @@ impl ConsensusEngine {
     /// node commits. Monotone: a CommitQC at or below the last marker view
     /// writes nothing. A failed write is fail-closed: the node stops voting
     /// and proposing for good (it never continues on the old marker).
-    fn record_committed_head_on_commit(&mut self, commit_qc: &QuorumCertificate) {
+    /// Returns whether the commit may become the durable lock now.
+    fn record_committed_head_on_commit(&mut self, commit_qc: &QuorumCertificate) -> bool {
         if commit_qc.view <= self.committed_head_view {
-            return;
+            // Below C: a restart's C stays above this lock.
+            return true;
         }
         // devlog-283 point 3: a verified commit that does not extend C never
         // overwrites the marker; the resolver has recorded the divergence.
@@ -1464,10 +1485,12 @@ impl ConsensusEngine {
                     "verified commit conflicts with the committed head: marker kept, voting \
                      halted (devlog-283)"
                 );
-                return;
+                return self.committed_head.divergence_durable();
             }
-            crate::committed_head::CommitAdmission::Pending
-            | crate::committed_head::CommitAdmission::Settled => return,
+            crate::committed_head::CommitAdmission::Pending => {
+                return self.vote_log.has_committed_head();
+            }
+            crate::committed_head::CommitAdmission::Settled => return true,
         }
         match self.vote_log.record_committed_head(commit_qc) {
             Ok(()) => {
@@ -1487,6 +1510,7 @@ impl ConsensusEngine {
                 );
             }
         }
+        true
     }
 
     /// 12-17 ruling: decide the pending commits again from the links known
@@ -1495,7 +1519,13 @@ impl ConsensusEngine {
     /// the re-check tick and after an import or check.
     pub(super) fn retry_pending_committed_heads(&mut self) {
         for commit_qc in self.committed_head.redecide_pending() {
-            self.record_committed_head_on_commit(&commit_qc);
+            // The lock follows only for this engine's own commits, never for
+            // a start source above its lock (and maybe above its view).
+            if self.record_committed_head_on_commit(&commit_qc)
+                && commit_qc.view <= self.round_state.locked_qc().view
+            {
+                self.raise_durable_lock(&commit_qc);
+            }
         }
     }
 

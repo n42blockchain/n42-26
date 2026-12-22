@@ -684,6 +684,117 @@ async fn e12_a_conflicting_commit_halts() {
     );
 }
 
+/// A single-validator engine restored in view 6 whose last committed QC (view
+/// 5) names `hash`.
+fn make_test_engine_committed_on(
+    hash: B256,
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+    let sk = test_key(0x11);
+    let set = ValidatorSet::new(
+        &[ValidatorInfo {
+            address: Address::with_last_byte(1),
+            bls_public_key: sk.public_key(),
+            p2p_peer_id: None,
+        }],
+        0,
+    );
+    let qc = QuorumCertificate {
+        view: 5,
+        block_hash: hash,
+        ..QuorumCertificate::genesis()
+    };
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let engine = ConsensusEngine::with_recovered_state(
+        0,
+        sk,
+        EpochManager::new(set),
+        60_000,
+        120_000,
+        output_tx,
+        6,
+        qc.clone(),
+        qc,
+        0,
+        5,
+    );
+    (engine, output_rx)
+}
+
+/// E12 after a restart: the height record is seeded from the last committed
+/// QC's block and its ancestors, so the first commit after the start halts
+/// the node when it is a sibling of a committed block, and what was queued
+/// behind it is not sent. A child of the committed block does not halt.
+#[tokio::test]
+async fn e12_the_first_commit_after_a_restart_is_checked_and_halts() {
+    let grandparent = remembered_header(70, B256::repeat_byte(0xe7), |_| {});
+    let committed = remembered_header(71, grandparent.hash(), |_| {});
+    let child = remembered_header(72, committed.hash(), |_| {});
+    let sibling = remembered_header(71, grandparent.hash(), |header| header.header.timestamp += 1);
+    let old_sibling = remembered_header(70, B256::repeat_byte(0xe7), |header| {
+        header.header.timestamp += 1;
+    });
+    for (next, halts) in [(&child, false), (&sibling, true), (&old_sibling, true)] {
+        let (_, gate) = v1();
+        let (engine, _engine_rx) = make_test_engine_committed_on(committed.hash());
+        let network = Arc::new(MockConsensusNetwork::with_peers(Vec::new()));
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let (_output_tx, output_rx) = mpsc::channel(1024);
+        let halt = Arc::new(crate::halt::Halt::in_memory());
+        let mut orch =
+            ConsensusService::new(engine, network.clone(), net_event_rx, output_rx)
+                .with_profile1_gate(gate)
+                .with_halt(halt.clone());
+        orch.seed_committed_heights();
+        let hash = next.hash();
+        let tripped = orch.profile1_check_committed(6, hash, None);
+        assert_eq!((tripped, halt.is_halted()), (halts, halts), "{hash}");
+        if !halts {
+            continue;
+        }
+        orch.handle_engine_output(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(
+            TimeoutMessage {
+                view: 6,
+                high_qc: QuorumCertificate::genesis(),
+                sender: 0,
+                signature: test_key(0x11).sign(b"queued"),
+            },
+        )))
+        .await;
+        assert!(network.broadcasts().is_empty(), "a halted node sends nothing");
+    }
+}
+
+/// The start seeds the height record before its loop handles any commit.
+#[tokio::test]
+async fn e12_run_checks_a_queued_commit_against_the_chain_before_the_start() {
+    let parent = B256::repeat_byte(0xe8);
+    let committed = remembered_header(81, parent, |_| {});
+    let sibling = remembered_header(81, parent, |header| header.header.timestamp += 1);
+    let (_, gate) = v1();
+    let (engine, _engine_rx) = make_test_engine_committed_on(committed.hash());
+    let network = Arc::new(MockConsensusNetwork::with_peers(Vec::new()));
+    let (net_event_tx, net_event_rx) = mpsc::channel(8192);
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let halt = Arc::new(crate::halt::Halt::in_memory());
+    let orch = ConsensusService::new(engine, network, net_event_rx, output_rx)
+        .with_profile1_gate(gate)
+        .with_halt(halt.clone());
+    output_tx
+        .send(EngineOutput::BlockCommitted {
+            view: 6,
+            block_hash: sibling.hash(),
+            commit_qc: QuorumCertificate::genesis(),
+            validator_changes: None,
+        })
+        .await
+        .unwrap();
+    drop(output_tx);
+    let ended = tokio::time::timeout(Duration::from_secs(5), orch.run()).await;
+    assert!(halt.is_halted(), "the first commit after the start is checked");
+    ended.expect("the halted loop ends when a channel closes");
+    drop(net_event_tx);
+}
+
 /// Off Profile 1 there is no halt latch: the same commit proceeds.
 #[tokio::test]
 async fn e12_needs_a_halt_latch() {

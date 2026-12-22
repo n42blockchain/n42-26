@@ -53,6 +53,10 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// limit made the new chunk transport succeed only to fail during decode.
 const MAX_DECOMPRESSED_BLOCK_COMPONENT_SIZE: usize = 512 * 1024 * 1024;
 
+/// Committed blocks below the last committed one that a start puts into the
+/// E12 height record.
+const COMMITTED_HEIGHTS_SEEDED: usize = 64;
+
 /// TX forwarding batches are latency-bounded by a 50ms flush timer, so we can
 /// use a larger batch target to reduce cross-task and cross-peer overhead.
 const TX_FORWARD_BATCH_TARGET: usize = 512;
@@ -4949,6 +4953,25 @@ impl ConsensusService {
         true
     }
 
+    /// E12: puts this node's committed chain from before the start (the last
+    /// committed QC's block and its ancestors, by hash-linked headers) into
+    /// the height record, so that the first commit after a restart is checked
+    /// like any other. Nothing to seed on a fresh start (the genesis QC names
+    /// no block), and a header this node lacks ends the walk.
+    fn seed_committed_heights(&mut self) {
+        if self.halt.is_none() {
+            return;
+        }
+        let mut hash = self.engine.last_committed_qc().block_hash;
+        for _ in 0..COMMITTED_HEIGHTS_SEEDED {
+            let Some(header) = n42_consensus::remembered_profile1_header(&hash) else {
+                break;
+            };
+            self.committed_heights.seed(header.header.number, hash);
+            hash = header.header.parent_hash;
+        }
+    }
+
     /// The halted node's loop: every consensus message, block and engine
     /// output is dropped unprocessed until the channels close (shutdown).
     async fn idle_halted(&mut self) {
@@ -4958,6 +4981,11 @@ impl ConsensusService {
                 output = self.output_rx.recv() => if output.is_none() { return },
                 event = self.net_event_rx.recv() => if event.is_none() { return },
                 _ = reminder.tick() => {
+                    // A failed evidence write is tried again: without the
+                    // file a restart would not be halted.
+                    if let Some(halt) = &self.halt {
+                        halt.ensure_written();
+                    }
                     error!(
                         target: "n42::profile1",
                         evidence = ?self.halt.as_ref().and_then(|halt| halt.evidence()),
@@ -5519,6 +5547,8 @@ impl ConsensusService {
             .set_validator_context(self.engine.my_index(), self.engine.validator_count())
             .await;
 
+        self.seed_committed_heights();
+
         // V14-1: an abstaining start collects its vote floor from signed
         // view reports.
         self.init_view_report_requester();
@@ -6044,8 +6074,13 @@ impl ConsensusService {
             // The consensus engine can emit multiple outputs per event (e.g., Vote +
             // ViewChanged). Processing them immediately avoids waiting for the next
             // select! iteration, which may be delayed by lower-priority branches.
-            while let Ok(engine_output) = self.output_rx.try_recv() {
+            while !self.halted()
+                && let Ok(engine_output) = self.output_rx.try_recv()
+            {
                 self.handle_engine_output(engine_output).await;
+            }
+            if self.halted() {
+                continue;
             }
             // A child body can arrive while its direct parent is still inside
             // an asynchronous new_payload/FCU. That child is correctly staged,

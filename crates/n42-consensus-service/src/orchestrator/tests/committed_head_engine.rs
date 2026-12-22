@@ -526,6 +526,15 @@ fn after_an_upgrade_restart_a_commit_before_its_block_is_pending_then_written() 
             .is_none(),
         "no marker written"
     );
+    // Undecided and no marker file: a restart would take a CommitQC lock as
+    // its committed head, so the lock waits too.
+    assert!(
+        crate::persistence::load_durable_lock(&vote_log)
+            .unwrap()
+            .is_none(),
+        "no lock written"
+    );
+    assert_eq!(engine.durable_locked_qc().view, 0);
 
     // View 62 proposes block 47 on block 46: the vote waits.
     let justify = qc(&engine, 61, main[46], false);
@@ -555,5 +564,199 @@ fn after_an_upgrade_restart_a_commit_before_its_block_is_pending_then_written() 
         .unwrap()
         .unwrap();
     assert_eq!((written.view, written.block_hash), (61, main[46]));
+    let lock = crate::persistence::load_durable_lock(&vote_log)
+        .unwrap()
+        .unwrap();
+    assert_eq!((lock.view, lock.block_hash), (61, main[46]));
+    assert_eq!(engine.durable_locked_qc(), &lock, "the lock follows");
     assert_eq!(round1_votes(&mut rx), vec![(62, main[47])]);
+}
+
+/// Blocks 1..=50 and a sibling of block 44, the same in every process.
+fn chain_with_a_fork() -> (Store, Vec<B256>, B256) {
+    let store: Store = Arc::default();
+    let mut main = vec![B256::repeat_byte(0x01)];
+    for height in 1..=50 {
+        main.push(put(&store, main[height - 1], height as u64, 0));
+    }
+    let fork44 = put(&store, main[43], 44, 9);
+    (store, main, fork44)
+}
+
+fn commit(engine: &mut ConsensusEngine, view: u64, block: B256) {
+    let decide = Decide {
+        view,
+        block_hash: block,
+        commit_qc: qc(engine, view, block, true),
+        validator_changes_hash: B256::ZERO,
+    };
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(decide)))
+        .unwrap();
+}
+
+/// Commits block 45 (view 60, marker and lock on disk), then a sibling of
+/// block 44 (view 61).
+fn commit_then_conflict(
+    dir: &std::path::Path,
+) -> (
+    ConsensusEngine,
+    mpsc::Receiver<EngineOutput>,
+    Arc<dyn CommittedHeadResolver>,
+) {
+    let (store, main, fork44) = chain_with_a_fork();
+    let resolver: Arc<dyn CommittedHeadResolver> = Arc::new(
+        MarkerResolver::new(Marker::Unavailable, links_of(&store))
+            .with_divergence_flag(dir.join(crate::committed_head_resolver::DIVERGENCE_FLAG_FILE)),
+    );
+    let (mut engine, rx) = engine_at(60, dir.join("vote_log.bin"), resolver.clone());
+    commit(&mut engine, 60, main[45]);
+    commit(&mut engine, 61, fork44);
+    (engine, rx, resolver)
+}
+
+fn lock_on_disk(dir: &std::path::Path) -> Option<(u64, B256)> {
+    crate::persistence::load_durable_lock(&dir.join("vote_log.bin"))
+        .unwrap()
+        .map(|lock| (lock.view, lock.block_hash))
+}
+
+const KILL_DIR: &str = "N42_TEST_DIVERGENCE_KILL_DIR";
+
+/// The process is killed between the divergence flag and the durable lock: a
+/// child process aborts at the point after the flag. The disk then holds the
+/// flag and still the old lock, and a restart signs nothing. Without the
+/// abort the conflicting CommitQC becomes the lock after the flag.
+#[test]
+fn a_kill_between_the_divergence_flag_and_the_lock_leaves_the_flag_only() {
+    use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, load_divergence_flag};
+    if let Some(dir) = std::env::var_os(KILL_DIR) {
+        commit_then_conflict(std::path::Path::new(&dir));
+        return;
+    }
+    let (store, main, fork44) = chain_with_a_fork();
+    let module = module_path!();
+    let name = format!(
+        "{}::a_kill_between_the_divergence_flag_and_the_lock_leaves_the_flag_only",
+        module.split_once("::").unwrap().1
+    );
+    for kill in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([name.as_str(), "--exact"])
+            .env(KILL_DIR, dir.path());
+        if kill {
+            child.env("N42_QUALIFICATION_ABORT_AT", "divergence_flag_persisted");
+        } else {
+            child.env_remove("N42_QUALIFICATION_ABORT_AT");
+        }
+        let output = child.output().unwrap();
+        assert_eq!(output.status.success(), !kill, "{output:?}");
+        let expected = if kill { (60, main[45]) } else { (61, fork44) };
+        assert_eq!(lock_on_disk(dir.path()), Some(expected), "kill {kill}");
+        let (start, flag) = load_divergence_flag(&dir.path().join(DIVERGENCE_FLAG_FILE))
+            .expect("the flag is on disk before the lock");
+        assert_eq!(flag.unwrap().commit, fork44);
+        let restarted = MarkerResolver::new(start, links_of(&store));
+        assert_eq!(restarted.verdict(main[46], None).label(), "diverged");
+        assert_eq!(restarted.child_verdict(fork44).label(), "diverged");
+    }
+}
+
+/// The flag cannot be written: the conflicting CommitQC does not become the
+/// durable lock (so no snapshot names it as one). Once the flag is written,
+/// the next commit moves the lock.
+#[test]
+fn a_conflicting_commit_is_no_durable_lock_while_the_flag_is_not_written() {
+    use crate::committed_head_resolver::DIVERGENCE_FLAG_FILE;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, main, _) = chain_with_a_fork();
+    let blocker = dir.path().join(format!("{DIVERGENCE_FLAG_FILE}.tmp"));
+    std::fs::create_dir(&blocker).unwrap();
+    let (mut engine, _rx, resolver) = commit_then_conflict(dir.path());
+    assert!(!dir.path().join(DIVERGENCE_FLAG_FILE).exists());
+    assert_eq!(lock_on_disk(dir.path()), Some((60, main[45])));
+    assert_eq!(engine.durable_locked_qc().view, 60);
+    assert_eq!(engine.locked_qc().view, 61, "in memory only");
+    assert_eq!(resolver.verdict(main[46], None).label(), "diverged");
+
+    std::fs::remove_dir(&blocker).unwrap();
+    commit(&mut engine, 62, main[47]);
+    assert!(dir.path().join(DIVERGENCE_FLAG_FILE).exists());
+    assert_eq!(lock_on_disk(dir.path()), Some((62, main[47])));
+}
+
+/// A conflicting commit whose block is not here yet. With the marker on disk
+/// the lock may move: a restart takes C from the marker and holds its votes
+/// until the lock is decided. Without a marker the lock does not move, also
+/// not when the conflict is found.
+#[test]
+fn an_undecided_conflicting_commit_never_becomes_the_restart_head() {
+    use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, SeedSource};
+    for marker_on_disk in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, main, fork44) = chain_with_a_fork();
+        let raw = store.lock().unwrap().remove(&fork44).unwrap();
+        let start = if marker_on_disk {
+            Marker::Unavailable
+        } else {
+            Marker::Committed {
+                hash: main[45],
+                view: 60,
+            }
+        };
+        let resolver = Arc::new(
+            MarkerResolver::new(start, links_of(&store))
+                .with_divergence_flag(dir.path().join(DIVERGENCE_FLAG_FILE)),
+        );
+        let vote_log = dir.path().join("vote_log.bin");
+        let (mut engine, _rx) = engine_at(60, vote_log.clone(), resolver.clone());
+        if marker_on_disk {
+            commit(&mut engine, 60, main[45]);
+        }
+        commit(&mut engine, 61, fork44);
+        assert_eq!(resolver.pending(), vec![(61, fork44)]);
+        let expected = marker_on_disk.then_some((61, fork44));
+        assert_eq!(lock_on_disk(dir.path()), expected);
+
+        // Killed here: what a restart finds.
+        let snapshot_commit = qc(&engine, 60, main[45], true);
+        let inputs = SeedInputs {
+            marker: crate::persistence::load_committed_head(&vote_log)
+                .unwrap()
+                .map(Ok),
+            snapshot_commit: Some(snapshot_commit),
+            lock: crate::persistence::load_durable_lock(&vote_log).unwrap(),
+            chain_has_blocks: true,
+            ..Default::default()
+        };
+        let seed = seed_marker(&inputs, &links_of(&store), identity(), &vset());
+        assert_eq!(
+            seed.marker,
+            Marker::Committed {
+                hash: main[45],
+                view: 60
+            },
+            "marker on disk: {marker_on_disk}"
+        );
+        assert_eq!(
+            seed.others
+                .iter()
+                .any(|(source, _)| *source == SeedSource::CommitDomainLock),
+            marker_on_disk
+        );
+        let restarted =
+            MarkerResolver::new(seed.marker, links_of(&store)).with_seed_sources(seed.others);
+        if marker_on_disk {
+            assert_eq!(restarted.verdict(main[46], None).label(), "pending_commit");
+        }
+
+        // The block arrives in the running node: flag, and no new lock.
+        store.lock().unwrap().insert(fork44, raw);
+        engine.recheck_committed_head().unwrap();
+        assert!(matches!(resolver.marker(), Marker::Diverged { .. }));
+        assert!(dir.path().join(DIVERGENCE_FLAG_FILE).exists());
+        assert_eq!(lock_on_disk(dir.path()), expected);
+    }
 }

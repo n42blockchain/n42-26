@@ -176,6 +176,11 @@ impl ConsensusService {
     }
 
     pub(super) async fn handle_engine_output(&mut self, output: EngineOutput) {
+        // E12: outputs queued behind the commit that halted the node are
+        // dropped, as the halted loop drops every later one.
+        if self.halted() {
+            return;
+        }
         // AM6: a follower publishes no consensus message. Its engine holds a
         // key outside the genesis set and signs nothing; this drop is the
         // second guard (the network wrapper is the third).

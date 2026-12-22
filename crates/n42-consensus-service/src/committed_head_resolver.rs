@@ -161,6 +161,12 @@ pub struct MarkerResolver<L> {
     store_head: Option<StoreHead>,
     /// Where a divergence is recorded so that it survives a restart.
     divergence_flag: Option<std::path::PathBuf>,
+    /// The divergence flag is on disk, synced (written here or found at
+    /// start).
+    divergence_on_disk: std::sync::atomic::AtomicBool,
+    /// A flag whose write failed: tried again at the next commit and once a
+    /// minute.
+    unwritten_flag: std::sync::Mutex<Option<DivergenceFlag>>,
     /// Unix seconds of the last per-minute divergence ERROR.
     diverged_logged_at: std::sync::atomic::AtomicU64,
     /// 12-17 ruling: verified commits whose relation to C is not decided
@@ -243,6 +249,8 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             reseed: None,
             store_head: None,
             divergence_flag: None,
+            divergence_on_disk: std::sync::atomic::AtomicBool::new(false),
+            unwritten_flag: std::sync::Mutex::new(None),
             diverged_logged_at: std::sync::atomic::AtomicU64::new(0),
             pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             pending_logged_at: std::sync::atomic::AtomicU64::new(0),
@@ -263,6 +271,8 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
 
     /// The persistent divergence flag (beside the marker file).
     pub fn with_divergence_flag(mut self, path: std::path::PathBuf) -> Self {
+        self.divergence_on_disk
+            .store(path.exists(), std::sync::atomic::Ordering::SeqCst);
         self.divergence_flag = Some(path);
         self
     }
@@ -379,10 +389,8 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             reason: reason.to_string(),
             commit_qc_bincode_hex: bincode::serialize(qc).map(hex::encode).unwrap_or_default(),
         };
-        let written = self
-            .divergence_flag
-            .as_deref()
-            .map(|path| write_divergence_flag(path, &flag));
+        *self.unwritten() = Some(flag.clone());
+        let written = self.write_flag_if_unwritten();
         self.set(Marker::Diverged {
             head,
             commit: qc.block_hash,
@@ -397,12 +405,42 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             commit_view = qc.view,
             reason = flag.reason,
             flag = ?self.divergence_flag,
-            flag_written = ?written.as_ref().map(|r| r.as_ref().map_err(|e| e.to_string())),
+            flag_written = written,
             "a verified commit does not extend the committed head: divergence \
              evidence; the marker is kept and this node refuses every vote and \
              proposal until an operator removes the divergence flag (devlog-283 \
              point 3)"
         );
+    }
+
+    fn unwritten(&self) -> std::sync::MutexGuard<'_, Option<DivergenceFlag>> {
+        self.unwritten_flag
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Writes a flag that is not on disk yet; returns whether one is. A
+    /// resolver without a flag path records nothing durable.
+    fn write_flag_if_unwritten(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut unwritten = self.unwritten();
+        if let (Some(path), Some(flag)) = (self.divergence_flag.as_deref(), unwritten.as_ref()) {
+            match write_divergence_flag(path, flag) {
+                Ok(()) => {
+                    *unwritten = None;
+                    self.divergence_on_disk.store(true, SeqCst);
+                    crate::qualification_abort_at("divergence_flag_persisted");
+                }
+                Err(error) => tracing::error!(
+                    target: "n42::cl::committed_head",
+                    %error,
+                    flag = %path.display(),
+                    "could not write the divergence flag: do not restart this node; the \
+                     conflicting commit is kept out of the durable lock"
+                ),
+            }
+        }
+        self.divergence_on_disk.load(SeqCst)
     }
 
     /// ERROR once a minute while a pending commit is older than
@@ -461,6 +499,7 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
         {
             return;
         }
+        self.write_flag_if_unwritten();
         tracing::error!(
             target: "n42::cl::committed_head",
             %head,
@@ -849,6 +888,10 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
             }
         }
         ready
+    }
+
+    fn divergence_durable(&self) -> bool {
+        self.write_flag_if_unwritten()
     }
 
     fn pending_commits(&self) -> usize {

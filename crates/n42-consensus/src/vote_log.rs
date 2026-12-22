@@ -113,6 +113,14 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         Ok(BlockDurability::Durable)
     }
 
+    /// Whether a readable committed-head marker is on disk. A restart then
+    /// takes its C from the marker and holds every vote until a higher commit
+    /// is decided against it; without one the highest verified commit it
+    /// finds (the durable lock included) becomes C.
+    fn has_committed_head(&self) -> bool {
+        false
+    }
+
     /// v1.4 entry record: durably record the certificate the node entered
     /// its view by (`view_entry.bin`). The engine calls it before the first
     /// signature in a view and before that view's vote-log watermark. MUST

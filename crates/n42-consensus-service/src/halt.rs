@@ -25,6 +25,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::B256;
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,8 @@ pub struct HaltEvidence {
 pub struct Halt {
     path: Option<PathBuf>,
     evidence: Mutex<Option<HaltEvidence>>,
+    /// The evidence is held but its file could not be written yet.
+    unwritten: AtomicBool,
 }
 
 impl Halt {
@@ -111,6 +114,7 @@ impl Halt {
         let halt = Self {
             path: Some(path),
             evidence: Mutex::new(evidence),
+            unwritten: AtomicBool::new(false),
         };
         halt.publish();
         Ok(halt)
@@ -121,6 +125,7 @@ impl Halt {
         Self {
             path: None,
             evidence: Mutex::new(None),
+            unwritten: AtomicBool::new(false),
         }
     }
 
@@ -139,7 +144,8 @@ impl Halt {
 
     /// Halts with `evidence`; the first evidence is kept. The file is written
     /// and synced before this returns; a write failure is logged and the
-    /// node halts anyway.
+    /// node halts anyway. The halted loop then tries again
+    /// ([`Self::ensure_written`]): without the file a restart is not halted.
     pub fn trip(&self, evidence: HaltEvidence) {
         let mut held = self
             .evidence
@@ -157,11 +163,34 @@ impl Halt {
         if let Some(path) = &self.path
             && let Err(error) = write_synced(path, &evidence)
         {
-            tracing::error!(target: "n42::profile1", %error, file = %path.display(), "could not write the halt evidence; halting anyway");
+            tracing::error!(target: "n42::profile1", %error, file = %path.display(), "could not write the halt evidence; halting anyway. Do not restart this node: without the file it would not start halted");
+            self.unwritten.store(true, Ordering::SeqCst);
         }
         *held = Some(evidence);
         drop(held);
         self.publish();
+    }
+
+    /// Writes the evidence file if an earlier write failed. Returns whether
+    /// a restart would find the halt (`true` also when not halted).
+    pub fn ensure_written(&self) -> bool {
+        if !self.unwritten.load(Ordering::SeqCst) {
+            return true;
+        }
+        let (Some(path), Some(evidence)) = (&self.path, self.evidence()) else {
+            return true;
+        };
+        match write_synced(path, &evidence) {
+            Ok(()) => {
+                self.unwritten.store(false, Ordering::SeqCst);
+                tracing::warn!(target: "n42::profile1", file = %path.display(), "the halt evidence is written now");
+                true
+            }
+            Err(error) => {
+                tracing::error!(target: "n42::profile1", %error, file = %path.display(), "the halt evidence is still not written: do not restart this node");
+                false
+            }
+        }
     }
 
     fn publish(&self) {
@@ -192,6 +221,12 @@ pub struct CommittedHeights {
 const HEIGHTS_KEPT: usize = 4096;
 
 impl CommittedHeights {
+    /// Records a block this node committed before it started. Conflicts are
+    /// judged by [`Self::commit`] only.
+    pub fn seed(&mut self, number: u64, hash: B256) {
+        self.by_number.entry(number).or_insert(hash);
+    }
+
     /// Records `hash` committed at `number` with parent `parent`. Returns the
     /// conflicting block this node committed before: another hash at the
     /// same height, or a parent height whose committed block is not
@@ -301,6 +336,27 @@ mod tests {
         // The operator moves the file away: the next start is not halted.
         std::fs::rename(dir.path().join(HALT_FILE), dir.path().join("kept.json")).unwrap();
         assert!(!Halt::open(dir.path()).unwrap().is_halted());
+    }
+
+    /// The evidence file cannot be written when the halt trips: the node is
+    /// halted, the write is tried again, and then a restart is halted too.
+    #[test]
+    fn evidence_that_could_not_be_written_is_written_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let halt = Halt::open(dir.path()).unwrap();
+        assert!(halt.ensure_written(), "nothing to write");
+        let blocker = dir.path().join("profile1_halt.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        halt.trip(evidence(1));
+        assert!(halt.is_halted());
+        assert!(!halt.ensure_written());
+        assert!(!Halt::open(dir.path()).unwrap().is_halted());
+        std::fs::remove_dir(&blocker).unwrap();
+        assert!(halt.ensure_written());
+        assert_eq!(
+            Halt::open(dir.path()).unwrap().evidence(),
+            Some(evidence(1))
+        );
     }
 
     #[test]

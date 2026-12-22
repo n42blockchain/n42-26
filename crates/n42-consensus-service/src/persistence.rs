@@ -1642,6 +1642,10 @@ impl VoteLogWriter for FileVoteLog {
         n42_jmt::snapshot::sync_parent_directory(&path).map_err(map_io_err)
     }
 
+    fn has_committed_head(&self) -> bool {
+        matches!(load_committed_head(&self.path), Ok(Some(_)))
+    }
+
     fn record_restore_corruption(&self, view: u64, reason: &str) -> ConsensusResult<()> {
         // The vote-log mutex serializes it with the other journal writers.
         let _guard = self

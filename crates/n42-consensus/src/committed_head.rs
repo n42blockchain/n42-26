@@ -273,6 +273,13 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     fn admit_commit(&self, _qc: &n42_primitives::consensus::QuorumCertificate) -> CommitAdmission {
         CommitAdmission::Extends
     }
+    /// After [`CommitAdmission::Conflict`]: whether the divergence is recorded
+    /// on disk, so that a restart signs nothing. A failed record is tried
+    /// again. The engine keeps the conflicting CommitQC out of the durable
+    /// lock while this is `false`.
+    fn divergence_durable(&self) -> bool {
+        false
+    }
     /// C moved to a block this node committed (after the marker write).
     fn advance(&self, _hash: B256, _view: u64) {}
     /// Decides the pending commits again from the links known now. Returns,
