@@ -468,11 +468,8 @@ async fn v14_1_genesis_only_fleet_gives_floor_2() {
     requester.orch.init_view_report_requester();
     requester.orch.start_view_report_round();
     let nonce = requests(&mut requester)[0].1;
-    // The requester answers too (it reports its genesis QC), but its own
-    // report is never counted by itself.
-    let own = answer(&mut requester, peers[0], nonce).await.unwrap();
-    let own_peer = requester.peer;
-    deliver(&mut requester, own_peer, nonce, own).await;
+    // An abstaining member sends no report.
+    assert_eq!(answer(&mut requester, peers[0], nonce).await, None);
     for (i, responder) in responders.iter_mut().enumerate() {
         let body = answer(responder, requester.peer, nonce).await.unwrap();
         deliver(&mut requester, peers[i], nonce, body).await;
@@ -919,62 +916,175 @@ fn tc16_view24(first_collects: bool) -> LostRecords {
     }
 }
 
-/// Runs the example. Returns member 1's Round-1 votes in the view of `tc`
-/// before and after the loss of its record, and whether it still abstains.
-async fn two_lost_records(run: LostRecords) -> (Vec<(u64, B256)>, Vec<(u64, B256)>, bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = [log_of(&dir, 0), log_of(&dir, 1)];
-    let (first, second) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
-    let view = tenure8().view_after_tc(run.tc.view, 0);
-    let mut m0 = tenure8_member(0, &paths[0], Some(0));
-    let mut m1 = tenure8_member(1, &paths[1], Some(0));
-    let mut liar = responder(run.liar, 1, QuorumCertificate::genesis());
-    let (slow, slow_view, slow_lock) = run.slow;
-    let mut slow = responder(slow, slow_view, slow_lock);
-    for node in [&mut liar, &mut slow] {
-        node.orch.engine.set_leader_schedule(tenure8());
-    }
-
-    // Members 0 and 1 vote for the first block; with the liar's vote that is
-    // a quorum.
-    assert_eq!(offer_after_tc(&mut m0, &run.tc, first), [(view, first)]);
-    let before = offer_after_tc(&mut m1, &run.tc, first);
-
-    lose_record(m0, &paths[0]);
-    let mut m0 = tenure8_member(0, &paths[0], None);
-    assert!(m0.orch.engine.is_abstaining());
-    if run.first_collects {
-        // Member 1 still has its record: the floor covers the vote.
-        assert_eq!(
-            collect(&mut m0, &mut [&mut m1, &mut slow, &mut liar]).await,
-            3
-        );
-        assert!(!m0.orch.engine.is_abstaining());
-        assert!(m0.orch.engine.vote_floor() >= view);
-    }
-
-    lose_record(m1, &paths[1]);
-    let mut m1 = tenure8_member(1, &paths[1], None);
-    collect(&mut m1, &mut [&mut m0, &mut slow, &mut liar]).await;
-    let after = offer_after_tc(&mut m1, &run.tc, second);
-    (before, after, m1.orch.engine.is_abstaining())
-}
-
-/// The gap: member 0 answers member 1 although its key signed in a view it
-/// has no certificate for, so member 1's floor is too low and key 1 votes for
-/// two blocks in one view.
+/// The gap closed by devlog-294: member 0 answered member 1 although its key
+/// had signed in a view it holds no certificate for, so member 1's floor was
+/// too low and key 1 voted for two blocks in one view. Now member 0 is silent
+/// and member 1 abstains, until member 0 enters a view at its floor.
 #[tokio::test]
-async fn v14_1_two_lost_records_reach_a_second_round1_vote() {
-    let (first, second) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+async fn v14_1_two_lost_records_give_no_second_round1_vote() {
     for (name, run, view) in [
         ("TC(9), 0 has a floor", tc9_view16(true), 16),
         ("TC(9), 0 abstains", tc9_view16(false), 16),
         ("TC(16), 0 has a floor", tc16_view24(true), 24),
         ("TC(16), 0 abstains", tc16_view24(false), 24),
     ] {
-        let (before, after, abstaining) = two_lost_records(run).await;
-        assert_eq!(before, [(view, first)], "{name}");
-        assert_eq!(after, [(view, second)], "{name}");
-        assert!(!abstaining, "{name}");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [log_of(&dir, 0), log_of(&dir, 1)];
+        let (first, second) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+        assert_eq!(tenure8().view_after_tc(run.tc.view, 0), view, "{name}");
+        let mut m0 = tenure8_member(0, &paths[0], Some(0));
+        let mut m1 = tenure8_member(1, &paths[1], Some(0));
+        let mut liar = responder(run.liar, 1, QuorumCertificate::genesis());
+        let (slow, slow_view, slow_lock) = run.slow;
+        let mut slow = responder(slow, slow_view, slow_lock);
+        for node in [&mut liar, &mut slow] {
+            node.orch.engine.set_leader_schedule(tenure8());
+        }
+
+        // Members 0 and 1 vote for the first block; with the liar's vote
+        // that is a quorum.
+        for node in [&mut m0, &mut m1] {
+            let votes = offer_after_tc(node, &run.tc, first);
+            assert_eq!(votes, [(view, first)], "{name}");
+        }
+
+        lose_record(m0, &paths[0]);
+        let mut m0 = tenure8_member(0, &paths[0], None);
+        assert!(m0.orch.engine.is_abstaining());
+        if run.first_collects {
+            // One lost record, every other member healthy: the floor comes
+            // and covers the vote.
+            let answered = collect(&mut m0, &mut [&mut m1, &mut slow, &mut liar]).await;
+            assert_eq!(answered, 3, "{name}");
+            assert!(!m0.orch.engine.is_abstaining(), "{name}");
+            assert!(m0.orch.engine.vote_floor() >= view, "{name}");
+        }
+
+        lose_record(m1, &paths[1]);
+        let mut m1 = tenure8_member(1, &paths[1], None);
+        let answered = collect(&mut m1, &mut [&mut m0, &mut slow, &mut liar]).await;
+        assert_eq!(answered, 2, "{name}: member 0 is silent");
+        assert_eq!(offer_after_tc(&mut m1, &run.tc, second), [], "{name}");
+        assert!(m1.orch.engine.is_abstaining(), "{name}");
+        if !run.first_collects {
+            continue;
+        }
+
+        // The chain moves past member 0's floor: it answers again, and
+        // member 1 gets a floor above everything its key signed.
+        let floor = m0.orch.engine.vote_floor();
+        m0.orch
+            .engine
+            .adopt_view_report_qc(&vote_qc(floor))
+            .unwrap();
+        let answered = collect(&mut m1, &mut [&mut m0, &mut slow, &mut liar]).await;
+        assert_eq!(answered, 3, "{name}");
+        assert!(!m1.orch.engine.is_abstaining(), "{name}");
+        assert!(m1.orch.engine.vote_floor() > floor, "{name}");
+    }
+}
+
+/// A restart of `member` in `view` with its record, as `bin/n42-node` does it
+/// from a snapshot: lock, vote record, timeout view and floor are read back.
+fn restarted_member(
+    member: u8,
+    path: &std::path::Path,
+    view: u64,
+    lock: QuorumCertificate,
+) -> Node {
+    let journal = classify_journal(path).unwrap();
+    let record = load_vote_log(path).unwrap();
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        u32::from(member),
+        test_key(member),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        view,
+        lock,
+        QuorumCertificate::genesis(),
+        0,
+        record.last_voted_view,
+        record.last_commit_voted_view,
+        Arc::new(FileVoteLog::open(path.to_path_buf()).unwrap()),
+    );
+    engine.set_timeout_floor(record.last_timeout_view);
+    engine.set_leader_schedule(tenure8());
+    if let VoteFloorPlan::Floor(floor) = plan_vote_floor(journal, None, true) {
+        engine.set_vote_floor(floor);
+    }
+    crate::view_entry::restore_view_entry(&mut engine, path, journal);
+    node(engine, output_rx)
+}
+
+/// A start from a bundle with an operator floor (the hand-off): the anchor QC
+/// enters below the floor, so the member sends no report until it enters a
+/// view at the floor. After that it answers at once after every restart, also
+/// when the whole chain stopped in a view it signed a Timeout in.
+#[tokio::test]
+async fn v14_1_an_operator_floor_is_silent_until_reached_and_then_survives_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = log_of(&dir, 1);
+    let nonce = B256::repeat_byte(0x5a);
+    let mut member = tenure8_member(1, &path, Some(24));
+    let engine = &mut member.orch.engine;
+    engine.adopt_view_report_qc(&vote_qc(9)).unwrap();
+    assert_eq!(engine.current_view(), 10);
+    assert_eq!(answer(&mut member, PeerId::random(), nonce).await, None);
+
+    // Stopped before it reached the floor: still silent.
+    drop(member);
+    let mut member = restarted_member(1, &path, 10, vote_qc(9));
+    assert_eq!(member.orch.engine.vote_floor(), 24);
+    assert_eq!(answer(&mut member, PeerId::random(), nonce).await, None);
+
+    // TC(16) enters 24, the floor itself: the report covers it. No vote at
+    // the floor, but a Timeout.
+    let tc = quorum_tc(16, [0, 2, 3], vote_qc(9));
+    assert_eq!(
+        offer_after_tc(&mut member, &tc, B256::repeat_byte(0xC3)),
+        []
+    );
+    member.orch.engine.on_timeout().unwrap();
+    let report = |body: Option<Vec<u8>>| {
+        let report = ViewReport::decode(&body.expect("a report")).unwrap();
+        (report.kind, report.v_m)
+    };
+    let expected = (ReportCertKind::Tc as u8, 24);
+    let body = answer(&mut member, PeerId::random(), nonce).await;
+    assert_eq!(report(body), expected);
+
+    // The chain stops there and every member restarts with its record.
+    drop(member);
+    assert_eq!(load_vote_log(&path).unwrap().last_timeout_view, 24);
+    let mut member = restarted_member(1, &path, 24, vote_qc(9));
+    let body = answer(&mut member, PeerId::random(), nonce).await;
+    assert_eq!(report(body), expected);
+}
+
+/// A brand-new chain: members that abstain do not start it by answering each
+/// other; members told so by the operator floor 0 answer from the start.
+#[tokio::test]
+async fn v14_1_a_new_chain_is_started_by_a_statement_not_by_abstaining_members() {
+    for statement in [None, Some(0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut others: Vec<Node> = (1..N)
+            .map(|i| tenure8_member(i, &log_of(&dir, i), statement))
+            .collect();
+        let mut late = tenure8_member(0, &log_of(&dir, 0), None);
+        let answered = collect(&mut late, &mut others.iter_mut().collect::<Vec<_>>()).await;
+        let engine = &late.orch.engine;
+        match statement {
+            None => {
+                assert_eq!(answered, 0);
+                assert!(engine.is_abstaining());
+            }
+            Some(_) => {
+                assert_eq!(answered, 3);
+                assert_eq!((engine.is_abstaining(), engine.vote_floor()), (false, 8));
+            }
+        }
     }
 }

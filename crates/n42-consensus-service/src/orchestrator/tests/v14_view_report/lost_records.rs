@@ -78,9 +78,9 @@ fn floor(node: &Node) -> Value {
     }
 }
 
-/// Runs one vector: with the rule every step as written; without it up to the
-/// first round, which must give what `without_the_rule` says.
-async fn run(vector: &Value, with_the_rule: bool) {
+/// Runs one vector, every step as written (its `without_the_rule` part is the
+/// code before the rule and is not run).
+async fn run(vector: &Value) {
     let name = vector["name"].as_str().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut nodes: Vec<Option<Node>> = (0..N)
@@ -95,7 +95,6 @@ async fn run(vector: &Value, with_the_rule: bool) {
             }
         })
         .collect();
-    let mut without_checked = false;
 
     for (number, step) in vector["steps"].as_array().unwrap().iter().enumerate() {
         let at = format!("{name}, step {number}: {step}");
@@ -108,23 +107,11 @@ async fn run(vector: &Value, with_the_rule: bool) {
                 .filter_map(|(i, node)| node.as_mut().map(|node| (i as u8, node)))
                 .collect();
             let (answers, counted) = round(&mut asking, &mut others).await;
-            if with_the_rule {
-                assert_eq!(answers, step["answers"], "{at}");
-                assert_eq!(json!(counted), step["counted"], "{at}");
-                assert_eq!(floor(&asking), step["floor"], "{at}");
-                nodes[asker as usize] = Some(asking);
-                continue;
-            }
-            let without = &step["without_the_rule"];
-            assert_eq!(answers["0"], without["answer_of_0"], "{at}");
-            assert_eq!(json!(counted), without["counted"], "{at}");
-            assert_eq!(floor(&asking), without["floor"], "{at}");
-            // "member 1 votes B in view 16, its second Round-1 vote there"
-            let tc = quorum_tc(9, [0, 1, 2], vote_qc(8));
-            let votes = offer_after_tc(&mut asking, &tc, block("B"));
-            assert_eq!(votes, [(16, block("B"))], "{at}");
-            without_checked = true;
-            break;
+            assert_eq!(answers, step["answers"], "{at}");
+            assert_eq!(json!(counted), step["counted"], "{at}");
+            assert_eq!(floor(&asking), step["floor"], "{at}");
+            nodes[asker as usize] = Some(asking);
+            continue;
         }
 
         let member = step["member"].as_u64().unwrap() as usize;
@@ -181,7 +168,6 @@ async fn run(vector: &Value, with_the_rule: bool) {
             assert_eq!(json!(engine.current_view()), step["enters"], "{at}");
         }
     }
-    assert_eq!(without_checked, !with_the_rule, "{name}");
 }
 
 fn vectors() -> Vec<Value> {
@@ -196,10 +182,9 @@ fn vectors() -> Vec<Value> {
     vectors
 }
 
-/// The code before the rule: what the vectors call `without_the_rule`.
 #[tokio::test]
-async fn v14_1_lost_records_vectors_without_the_rule() {
+async fn v14_1_lost_records_vectors() {
     for vector in vectors() {
-        run(&vector, false).await;
+        run(&vector).await;
     }
 }

@@ -5091,7 +5091,7 @@ fn main() {
                 }
                 match view_entry_start {
                     n42_consensus::ViewEntryStart::Unbacked { enter, signed } => {
-                        warn!(target: "n42::cli", enter, signed, "view entry journal: unbacked (first upgrade, or a pin interlude); signing by the vote log, V14-1 view reports withheld until an entry with enter >= {signed} is durable");
+                        warn!(target: "n42::cli", enter, signed, "view entry journal: unbacked (first upgrade, a pin interlude, or a vote floor not reached yet); signing by the vote log, V14-1 view reports withheld until an entry with enter >= {signed} is durable");
                     }
                     state => {
                         info!(target: "n42::cli", ?state, "view entry journal");

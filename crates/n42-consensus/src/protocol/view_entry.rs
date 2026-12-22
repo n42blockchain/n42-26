@@ -12,10 +12,11 @@
 //!   on each of those paths before the watermark is written.
 //! - **Start.** `E` is the largest `enter()` over the certificates the node
 //!   holds (the snapshot's QCs, the durable lock and the record); `S` is the
-//!   highest view the vote log says was signed. `E >= S` is consistent;
-//!   `E < S` with a vote log is *unbacked*: the node signs by its vote log
-//!   as the pin does but withholds V14-1 view reports until a durable entry
-//!   with `enter >= S` backs them again.
+//!   highest view this node's key may have signed in: the vote log's
+//!   watermarks or the vote floor, whichever is higher. `E >= S` is
+//!   consistent; `E < S` with a vote log is *unbacked*: the node signs by
+//!   its vote log as the pin does but withholds V14-1 view reports until a
+//!   durable entry with `enter >= S` backs them again.
 
 use n42_primitives::BlsSignature;
 use n42_primitives::consensus::{QuorumCertificate, TimeoutCertificate, ViewNumber};
@@ -84,7 +85,8 @@ pub enum ViewEntryStart {
         signed: ViewNumber,
     },
     /// `enter < signed` with a vote log (also a missing or damaged record):
-    /// the first-upgrade state. The node signs by its vote log and withholds
+    /// the first-upgrade state, or a vote floor (it counts in `signed`) the
+    /// node has not reached yet. The node signs by its vote log and withholds
     /// view reports until an entry with `enter >= signed` is durable.
     Unbacked {
         enter: ViewNumber,
@@ -133,6 +135,14 @@ impl ConsensusEngine {
             .max(self.round_state.last_timeout_view())
     }
 
+    /// S of V14-1: the highest view this node's key may have signed in. After
+    /// a lost vote record only the vote floor bounds what the key signed
+    /// (devlog-294), so S is the higher of the journal's watermarks and the
+    /// floor. An abstaining node has no such bound at all.
+    pub fn view_report_watermark(&self) -> ViewNumber {
+        self.signed_watermark().max(self.round_state.vote_floor())
+    }
+
     /// `enter()` of the record durable in the entry journal (0: none).
     pub fn durable_entry_enter(&self) -> ViewNumber {
         self.view_entry.durable_enter
@@ -147,7 +157,10 @@ impl ConsensusEngine {
     }
 
     /// V14-1: whether this node's journals back a view report: a durable
-    /// certificate enters at or above every view it signed in.
+    /// certificate enters at or above every view its key may have signed in
+    /// ([`Self::view_report_watermark`]). Never while it abstains: its record
+    /// is lost and nothing bounds what the key signed. The requester's floor
+    /// is safe only under this invariant (devlog-292, devlog-294).
     ///
     /// This is the stricter of the two forms the spec allows (n42-90,
     /// 2026-12-03): an `E < S` node answers once a certificate with
@@ -157,11 +170,14 @@ impl ConsensusEngine {
     /// AM50 (PR #170 second review N3): a durable record that is a QC
     /// unverified at restore backs nothing until it is verified.
     pub fn view_reports_backed(&self) -> bool {
+        if self.round_state.abstaining() {
+            return false;
+        }
         let durable = match self.view_entry.durable_cert.as_ref() {
             Some(EntryCertificate::Qc(qc)) if self.unverified_at_restore(qc) => 0,
             _ => self.view_entry.durable_enter,
         };
-        durable.max(self.view_entry.start_enter) >= self.signed_watermark()
+        durable.max(self.view_entry.start_enter) >= self.view_report_watermark()
     }
 
     /// AM50 (PR #170 second review N3): [`Self::restore_view_entry`] ran
@@ -193,9 +209,9 @@ impl ConsensusEngine {
     }
 
     /// Start: classifies the journals and seeds the entry bookkeeping. Call
-    /// once the engine holds its recovered lock, committed QC and vote
-    /// watermarks (including the E7a timeout floor). `record` is the entry
-    /// record read from disk (`None` when absent or damaged), and
+    /// once the engine holds its recovered lock, committed QC, vote
+    /// watermarks (including the E7a timeout floor) and vote floor. `record` is
+    /// the entry record read from disk (`None` when absent or damaged), and
     /// `vote_log_present` whether the vote log records anything.
     pub fn restore_view_entry(
         &mut self,
@@ -213,7 +229,7 @@ impl ConsensusEngine {
         self.offer_held_certificates();
         let enter = self.view_entry.best.as_ref().map_or(0, |(e, _)| *e);
         self.view_entry.start_enter = enter;
-        let signed = self.signed_watermark();
+        let signed = self.view_report_watermark();
         if fresh {
             ViewEntryStart::Fresh
         } else if enter >= signed {

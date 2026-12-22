@@ -26,7 +26,12 @@ use super::state_machine::ConsensusEngine;
 /// The abstain log line, shared with n42-rs; keep the text exactly.
 pub const ABSTAIN_LOG: &str = "journal missing, no floor source, abstaining";
 
-/// How often the abstain line repeats after the first one.
+/// What an operator can do about it; logged after [`ABSTAIN_LOG`]. Members
+/// that abstain do not answer each other, so a brand-new chain never starts by
+/// itself: its members are told that it is new (devlog-294).
+pub const ABSTAIN_WAYS_OUT: &str = "waiting for view reports from 2f+1 other members that hold a vote record; a member without one sends none. If they cannot come: (1) existing chain: start this member with --consensus.vote-floor above every view its key ever signed; (2) brand-new chain, no key has ever signed: start every member with --consensus.vote-floor 0. If a start refuses the floor, use a new data directory";
+
+/// How often the abstain lines repeat after the first one.
 const ABSTAIN_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl ConsensusEngine {
@@ -250,5 +255,6 @@ impl ConsensusEngine {
         }
         self.last_abstain_log = Some(now);
         tracing::warn!(target: "n42::cl::rejoin", view = self.round_state.current_view(), "{ABSTAIN_LOG}");
+        tracing::warn!(target: "n42::cl::rejoin", "{ABSTAIN_WAYS_OUT}");
     }
 }

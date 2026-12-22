@@ -7,9 +7,11 @@
 //! certificate (which may be the JC of an f+1 join, or the record read at
 //! start); on an `enter()` tie the higher view, then QC, TC, JC. It is signed
 //! over the requester's nonce with the consensus key, with
-//! `v_m = min(view, enter)`. A node whose entry journal does not back its
-//! vote log (`view_entry.bin`, E < S) does not answer until a journalled
-//! certificate with `enter >= S` backs it.
+//! `v_m = min(view, enter)`. A report must cover every view the member's key
+//! may have signed in (devlog-294). A node whose entry journal does not reach
+//! S, the higher of its vote record and its vote floor (`view_entry.bin`,
+//! E < S), does not answer until a journalled certificate with `enter >= S`
+//! backs it; an abstaining node (no record, no floor) does not answer at all.
 //!
 //! Requester: a Profile-1 validator that starts abstaining (AM43: journal
 //! missing and no operator floor) asks every member in rounds. The first
@@ -146,22 +148,25 @@ impl ConsensusService {
         // v1.4 entry record: an unbacked node (it signed past every durable
         // entry certificate, e.g. its first start after the upgrade) sends
         // no report until a durable entry with enter >= S backs it again.
+        // The same holds for a node whose floor stands in for a lost record,
+        // and for an abstaining one (devlog-294).
         if !self.engine.view_reports_backed() {
             debug!(
                 target: "n42::cl::rejoin",
                 entry_enter = self.engine.durable_entry_enter(),
-                signed = self.engine.signed_watermark(),
+                signed = self.engine.view_report_watermark(),
+                abstaining = self.engine.is_abstaining(),
                 "V14-1: view report withheld, the entry journal does not back it yet"
             );
             return None;
         }
         let candidates = self.held_certificate_candidates(true);
         let certificate = pick_report_certificate(candidates)?;
-        // The report must back every view this node signed in: when the
+        // The report must back every view this key may have signed in: when the
         // certificate that backs it cannot be sent (e.g. its JC has no wire
         // form), the best remaining one may enter below S. Stay silent then
         // rather than report a lower view.
-        let signed = self.engine.signed_watermark();
+        let signed = self.engine.view_report_watermark();
         if certificate.enter < signed {
             debug!(
                 target: "n42::cl::rejoin",
