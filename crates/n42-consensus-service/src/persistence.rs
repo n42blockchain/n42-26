@@ -693,7 +693,7 @@ const JOURNAL_OPEN_MARK: &[u8; 8] = b"N42OPEN1";
 const NEW_KEY_MARK: &[u8; 8] = b"N42NEWK1";
 
 /// What to do about a marker cut off by a crash while it was written.
-const TORN_MARK_HELP: &str = "If this key was being started for the very first time on a new chain and no member has voted yet, remove the vote log and give the same floor again. In every other case the vote record is lost: move the vote log away and start without a floor, so that the node collects one from the other members";
+const TORN_MARK_HELP: &str = "If this key was being started for the very first time on a new chain and no key has signed anything yet, Timeouts included, remove the vote log and give the same floor again. In every other case the vote record is lost: move the vote log away and start without a floor, so that the node collects one from the other members";
 
 fn check_vote_log_mark(path: &Path, mark: &[u8; 8]) -> io::Result<()> {
     if mark == JOURNAL_OPEN_MARK || mark == NEW_KEY_MARK {
@@ -1037,6 +1037,12 @@ pub fn refuse_floor_for_lost_vote_log(
     ))
 }
 
+/// How a whole chain starts over. Members that only waited signed Timeouts, and a
+/// TC made of them (it covers the identity and the view only) still verifies for new
+/// data directories: with floor 0 there, a member could be taken into an old view,
+/// vote, lose its log and get a floor below that view from the others.
+const START_OVER_HELP: &str = "If the whole chain starts over, every member needs a new data directory and all of them one common floor, above every view that any member reached or timed out in (at least the highest snapshot view of all members + 1); or the chain needs a new genesis. Floor 0 only if no key ever signed anything, Timeouts included";
+
 /// Why no floor is accepted for a lost vote log beside a snapshot, and what to do.
 fn floor_beside_snapshot_error(
     vote_log_path: &Path,
@@ -1048,7 +1054,7 @@ fn floor_beside_snapshot_error(
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. Start this member in a new data directory with a floor above everything its key ever signed (floor 0 only if the whole chain is new and no key ever voted: then every member needs a new data directory); or start here without a floor, and the node abstains until it has collected one from the other members (not possible while {} is there: a start without that floor is refused)",
+            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. Start here WITHOUT a floor: the node abstains and collects one from the view reports of the other members, 2f+1 of them (not possible while {} is there: a start without that floor is refused). If too few answer (a member that lost its own vote record sends no report), start this member in a new data directory with a floor above every view that its key may ever have signed in, Timeouts included. {START_OVER_HELP}",
             vote_log_path.display(),
             vote_floor_request_path(vote_log_path).display(),
         ),
@@ -1238,7 +1244,7 @@ pub fn check_stored_views(
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but there is no vote record beside {} and {reason}. Floor 0 is only for the very first start of a new chain: remove it from the start script afterwards. If the whole chain is new and no key ever voted, start every member in a new data directory with floor 0.{ways_out}",
+            "vote floor {floor} was given, but there is no vote record beside {} and {reason}. Floor 0 is only for the very first start of a new chain: remove it from the start script afterwards. {START_OVER_HELP}.{ways_out}",
             vote_log_path.display()
         ),
     ))
@@ -2241,7 +2247,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("new data directory"), "{error}");
-        assert!(error.contains("above everything its key ever signed"), "{error}");
+        // Rule 5c: the normal way first, then what to do when it fails.
+        for text in [
+            "Start here WITHOUT a floor: the node abstains and collects one",
+            "If too few answer",
+            "above every view that its key may ever have signed in, Timeouts included",
+            "one common floor, above every view that any member reached",
+        ] {
+            assert!(error.contains(text), "{text}: {error}");
+        }
         // The floor the abstaining start collected is journalled.
         log.record_vote_floor(60).unwrap();
         assert!(!refused(&voted) && !refused(&quiet));
@@ -2421,7 +2435,7 @@ mod tests {
                     assert!(error.contains("least accepted floor is 17"), "{error}");
                     assert!(error.contains("above every view that this key may ever"), "{error}");
                     assert!(error.contains("beside one every floor is refused"), "{error}");
-                    assert!(error.contains("every member in a new data directory"), "{error}");
+                    assert!(error.contains("every member needs a new data directory and all of them one common floor"), "{error}");
                 }
             }
             check(17, None, 16).unwrap();

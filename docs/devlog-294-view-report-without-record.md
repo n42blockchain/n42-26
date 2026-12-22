@@ -39,7 +39,8 @@ served by `/rpc/view_cert` make no statement about what the server signed; they 
 
 The statement already exists: `--consensus.vote-floor 0` (or `N42_CONSENSUS_VOTE_FLOOR=0`) on every member. Such a member votes and answers
 from view 1. So rule (4) needed no new switch, only a text: while a member abstains it logs, after the line shared with the other clients and
-at most once a minute, what it waits for and the two ways out (a floor above everything the key signed; or floor 0 everywhere on a new chain).
+at most once a minute, what it waits for and the two ways out (a floor above everything the key signed; or floor 0 everywhere on a new
+chain where no key ever signed anything, Timeouts included).
 
 The statement is durable. The floor field cannot hold it (0 is "no floor"), and an all-zero log is no record: members started with floor 0 and
 stopped before their first signature would all abstain at the next start without the flag, and wait forever. So on a Profile-1 validator
@@ -98,12 +99,22 @@ vote record refuses an operator floor that is not above the highest view stored 
   voted in view 1 nearly always has a snapshot. In practice the way out covers a kill between a signature and the next save, for example after a
   Timeout in view 1 before any block came. Otherwise: start without a floor and collect one, or a new data directory with a floor above everything
   the key signed. Both texts say it.
+- **Rule 5c** (coordinator, 2026-12-22): F6 stays as it is. Its text now names the normal way first: start without a floor, the node abstains and
+  collects one from 2f+1 view reports. If too few answer: a new data directory with a floor above every view the key may ever have signed in,
+  Timeouts included. The texts for a whole chain that starts over are part of 5c too, see below.
 - An entry record without one valid slot, an unreadable one, or a damaged timeout-count record is a trace of view 1 at least: floor 0 is refused.
 - One damaged slot beside a valid one: the damaged one may be the newer, and its view cannot be known (or it is a torn write, after which nothing was
   signed). A marked log counts as no record then. Without a vote record the floor is held against the valid slot, the counted Timeout, the lock and
   the blocks, and the error says that a higher view may have been named. Not caught: such a floor between the two slots' views, with no other trace.
 - Members of a new chain that waited without a floor are refused every floor by F6, because entering a view saved a snapshot. A common floor does
-  not help them: every member needs a new data directory, with floor 0 if no key ever voted.
+  not help them there: they start over, see the next point.
+- **Starting a whole chain over** (also when its members only waited): new data directories for every member and ONE COMMON FLOOR above every view
+  that any member reached or timed out in, at least the highest snapshot view of all members + 1; or a new genesis. Not floor 0: the members signed
+  Timeouts, and a TC made of them stays valid, because a Timeout signs the chain identity and the view only. With floor 0 a liar takes one member into
+  view 16 by the old TC(9); it votes and loses its log; the others, in view 1, report `enter()` = 1 or 8; it gets floor 8 and votes again in 16. With the common
+  floor nobody votes there, and nobody reports before a certificate covers the floor. Timeouts below the floor still move the views, so the chain
+  goes on at the first view above it (`v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor`). Floor 0 is only for a chain where no
+  key ever signed anything, Timeouts included.
 - A header that is missing, unreadable or without a view refuses every floor.
 - The refused floor's `vote_floor_request` is dropped on Profile 1, so the node can start without a floor and abstain. A gov5 H2 participant off
   Profile 1 keeps it, because without a floor that node would vote.
@@ -149,13 +160,19 @@ Scripts that pass a floor again on a restart without a record (read, not changed
   log length 40", later ones with "damaged journal-open marker".
 - Rollback to an older binary **before** the first vote or Timeout (the file has 40 bytes, which shows that nothing was signed, unless somebody put back
   an old copy):
-  - to a build with F6 (d89d9b80, 2026-12-22, or later; main has it): new data directory and floor 0. Removing `vote_log.bin` is not enough: a clean
+  - to a build with F6 (d89d9b80, 2026-12-22, or later; main has it): new data directory and floor 0, if no other key has signed anything
+    either; else the common floor below. Removing `vote_log.bin` is not enough: a clean
     stop leaves a snapshot, and beside it that build refuses every floor.
-  - to a build without F6 (pin 675a9448 and everything before d89d9b80): stop the member, remove `vote_log.bin`, start with floor 0 again. A new data
+  - to a build without F6 (pin 675a9448 and everything before d89d9b80): stop the member, remove `vote_log.bin`, start with floor 0 again
+    (the same condition). A new data
     directory works too.
 - Rollback **after** it (the file has 32 bytes): nothing to do. Start the old binary without the flag, and never remove the file.
 - A refused floor names the least view that is known, not a right floor. With a snapshot in the directory no floor is accepted at all. On a new chain
-  whose members only waited: a new data directory and floor 0 for every member.
+  whose members only waited: new data directories and one common floor for every member, above every view that any member reached or timed out in (at
+  least the highest snapshot view + 1), or a new genesis. Floor 0 only if no key ever signed anything, Timeouts included.
+- A member of a new chain that only followed commits and signed nothing exits when its first script restarts it with floor 0; without the flag it
+  abstains and collects its floor.
+- A new member whose very first write of `view_entry.bin` was cut off by a crash abstains at the next start.
 
 ## Effect on operators
 
@@ -167,9 +184,10 @@ Scripts that pass a floor again on a restart without a record (read, not changed
   Voting is not affected. A member that loses its record in that time needs an operator floor; this is ruling 39, now also in the code.
   Once the chain enters F, by a QC or a TC, they answer again. Timeouts of floored and abstaining members count, so views move on.
 - After a stop of the whole chain, members that restart with their records answer at once.
-- A new chain started by mistake without a floor: stop it and give every member a new data directory and floor 0. The old directories hold a snapshot
-  (every view change and every clean stop saves one), and beside it the start refuses every floor (devlog-292, F6). That is right only as long as no key
-  ever voted. On a chain that has run, the member starts without a floor, or in a new directory with a floor above everything its key signed.
+- A new chain started by mistake without a floor: stop it and start it over: new data directories and one common floor above every view that any member
+  reached or timed out in, or a new genesis. Not floor 0, because the members signed Timeouts. The old directories hold a snapshot (every view change
+  and every clean stop saves one), and beside it the start refuses every floor (devlog-292, F6). One member of a chain that has run starts without
+  a floor, or in a new directory with a floor above everything its key signed.
 - The start line `view entry journal: unbacked` now also appears for a floor that is not reached yet; its text says so.
 
 ## After a halt
@@ -204,7 +222,8 @@ after a vote. `v14_view_report/lost_records.rs` runs the shared vectors, third v
 (`crates/n42-network/tests/fixtures/v14-lost-records/lost-records.json`, sha256 `25ca59c4...`) step by step, and the two cases of view 1
 (`lost-records-view-1.json`, sha256 `35f969e0...`). The fourth case and these two cover the trace rule (`check_stored_views`), not the whole start: beside a
 snapshot F6 refuses first. The whole order of the floor part of a start, F6 first, is in the tests of `stored_view.rs` (`node_start`); that `main.rs` keeps
-that order is a test over its source. `v14_view_report/halts.rs` and
+that order is a test over its source. A chain that starts over
+in new directories, unsafe with floor 0 and going on with one common floor: `v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor`. `v14_view_report/halts.rs` and
 `committed_head_engine.rs` cover the halts, `propose_gate.rs` the reserved view.
 
 The stored views: `persistence.rs` (refusal, least floor, unreadable header, abstention, record unchanged, the request file), `stored_view.rs` (each place
@@ -224,6 +243,7 @@ Coded on fix/view-report-no-record, not merged. No fleet run and no run of the r
 - `top_headers` reads every frame header of the store. It runs only for a floor without a record; its time on a store of millions of headers was
   not measured.
 - An older vote log put back by hand looks like a full record.
-- An old marked log is not caught when the entry record is lost as well and the vote came before the snapshot of its view was saved.
+- An old marked log is not caught when the entry record is lost as well and either the vote came before the snapshot of its view was saved, or it
+  was a vote in view 1: view 1 of a snapshot is no trace, so there it is not caught even if the snapshot was saved.
 - If everything is lost together, nothing on disk contradicts floor 0. Only the operator rule helps: remove the flag after the first start.
 - The report still carries one certificate, so a collected lock can be below the reporter's lock (ruling 30, devlog-292).

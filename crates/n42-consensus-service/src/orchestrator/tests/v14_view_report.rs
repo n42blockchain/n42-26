@@ -1244,6 +1244,83 @@ async fn v14_1_a_new_chain_that_waited_takes_no_floor_beside_a_snapshot() {
     }
 }
 
+/// Every member sends a Timeout and gets those of the others.
+fn time_out_together(nodes: &mut [Node]) {
+    let mut timeouts = Vec::new();
+    for node in nodes.iter_mut() {
+        while node.orch.output_rx.try_recv().is_ok() {}
+        node.orch.engine.on_timeout().unwrap();
+        while let Ok(output) = node.orch.output_rx.try_recv() {
+            if let EngineOutput::BroadcastMessage(message @ ConsensusMessage::Timeout(_)) = output {
+                timeouts.push((node.orch.engine.my_index(), message));
+            }
+        }
+    }
+    assert_eq!(timeouts.len(), nodes.len());
+    for node in nodes {
+        for (sender, message) in &timeouts {
+            if *sender != node.orch.engine.my_index() {
+                // The fourth comes after the TC.
+                let _ = node
+                    .orch
+                    .engine
+                    .process_event(ConsensusEvent::Message(message.clone()));
+            }
+        }
+    }
+}
+
+/// The members waited up to view 16 and signed Timeouts; TC(9) made of them is still
+/// valid. All start over in new data directories. With one common floor 17 nobody
+/// votes in view 16, nobody reports before it entered a view above the floor, and the
+/// members' own Timeouts take the chain to view 24, where it goes on. With floor 0
+/// a member can be made to vote in 16 while the others still report view 1.
+#[tokio::test]
+async fn v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor() {
+    let genesis = QuorumCertificate::genesis();
+    let old_tc = quorum_tc(9, [0, 1, 2], genesis.clone());
+    let block = B256::repeat_byte(0xA1);
+    let (asker, nonce) = (PeerId::random(), B256::repeat_byte(7));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut unsafe_voter = tenure8_member(1, &log_of(&dir, 1), Some(0));
+    let mut other = tenure8_member(0, &log_of(&dir, 0), Some(0));
+    assert_eq!(
+        offer_after_tc(&mut unsafe_voter, &old_tc, block),
+        [(16, block)]
+    );
+    assert!(answer(&mut other, asker, nonce).await.is_some());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes: Vec<Node> = (0..N)
+        .map(|i| tenure8_member(i, &log_of(&dir, i), Some(17)))
+        .collect();
+    assert_eq!(offer_after_tc(&mut nodes[1], &old_tc, block), []);
+    nodes.remove(1);
+    let path = log_of(&dir, 1);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    nodes.insert(1, tenure8_member(1, &path, Some(17)));
+
+    for (view, next) in [(1, 8), (8, 16), (16, 24)] {
+        for node in nodes.iter_mut() {
+            assert_eq!(node.orch.engine.current_view(), view);
+            assert_eq!(answer(node, asker, nonce).await, None, "view {view}");
+        }
+        time_out_together(&mut nodes);
+        for node in &nodes {
+            assert_eq!(node.orch.engine.current_view(), next);
+        }
+    }
+    // Member 3 leads view 24; the other three are a quorum.
+    assert_eq!(nodes[3].orch.engine.may_propose(24), Ok(()));
+    for node in &mut nodes[..3] {
+        assert_eq!(offer(node, 24, &genesis, block), [(24, block)]);
+    }
+    for node in nodes.iter_mut() {
+        assert!(answer(node, asker, nonce).await.is_some());
+    }
+}
+
 /// A copy of the marked log from before the first vote is put back after the key
 /// voted in view 16. The entry record is still there: no second vote in 16, with
 /// or without the flag, and votes again in view 24.

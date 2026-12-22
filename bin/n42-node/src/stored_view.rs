@@ -603,7 +603,7 @@ mod tests {
     }
 
     /// A new chain that only waited: every view change saved a snapshot, so no
-    /// floor is accepted, a common one neither. New data directories start it.
+    /// floor is accepted, a common one neither. New data directories with one common floor start it.
     #[test]
     fn members_that_waited_need_new_data_directories() {
         let dir = tempfile::tempdir().unwrap();
@@ -623,8 +623,8 @@ mod tests {
         let plan = node_start(&path, None, Some(&snapshot), None);
         assert_eq!(plan, Ok(VoteFloorPlan::Abstain));
         let new = tempfile::tempdir().unwrap().path().join("vote_log.bin");
-        let plan = node_start(&new, Some(0), None, None);
-        assert_eq!(plan, Ok(VoteFloorPlan::Floor(0)));
+        let plan = node_start(&new, Some(17), None, None);
+        assert_eq!(plan, Ok(VoteFloorPlan::Floor(17)));
     }
 
     fn tc(view: u64) -> TimeoutCertificate {
