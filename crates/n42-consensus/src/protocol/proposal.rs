@@ -474,6 +474,11 @@ impl ConsensusEngine {
         // and one block and view have a QC per signer subset. A copy counts
         // by its justify's block and view alone, so of a repeated copy only
         // a justify that is not kept yet and not below the lock is verified.
+        // A forged aggregate under a kept block and view is therefore not
+        // noticed: the copy counts as a repeat (Ok, `ExecuteBlock` again), and
+        // its QC goes nowhere. Without a pending proposal for the block (the
+        // justify was refused, the view given up, or this node leads) every
+        // copy's justify is verified: one below the lock still binds its block.
         let safe = self.round_state.is_safe_to_vote(&proposal.justify_qc);
         let locked_view = self.round_state.locked_qc().view;
         let unsafe_justify = ConsensusError::SafetyViolation {

@@ -12231,6 +12231,43 @@ mod tests {
         }
     }
 
+    /// A copy with a forged aggregate under a kept block and view counts as
+    /// a repeat. Its QC is stored nowhere: the lock and the kept justify stay
+    /// the genuine ones, and one vote is cast.
+    #[test]
+    fn swapj_a_forged_aggregate_under_a_kept_justify_changes_nothing() {
+        for p1 in [true, false] {
+            let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+            let block = B256::repeat_byte(0x55);
+            let parent = B256::repeat_byte(0x44);
+            let genuine = am33_qc(&engine, 4, parent, false, &sks, &vs);
+            swapj_send(&mut engine, 5, block, genuine.clone(), &sks);
+            while rx.try_recv().is_ok() {}
+            let mut forged = genuine.clone();
+            forged.aggregate_signature = sks[0].sign(b"other");
+            assert!(engine.verify_justify(&forged).is_err(), "p1={p1}: forged");
+            for _ in 0..2 {
+                let copy = v131_proposal(&engine, 5, block, forged.clone(), &sks);
+                engine
+                    .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(copy)))
+                    .unwrap();
+                let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                assert!(
+                    matches!(outputs[..], [EngineOutput::ExecuteBlock(hash)] if hash == block),
+                    "p1={p1}: {outputs:?}"
+                );
+            }
+            assert_eq!(engine.locked_qc(), &genuine, "p1={p1}");
+            let pending = engine.pending_proposal.as_ref().unwrap();
+            assert_eq!((pending.justify_block, pending.justify_view), (parent, 4));
+            assert!(pending.alt_justifies.is_empty(), "p1={p1}");
+            vej_import(&mut engine, block, parent);
+            swapj_send(&mut engine, 5, block, forged, &sks);
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 1, "p1={p1}");
+            assert_eq!(engine.locked_qc(), &genuine, "p1={p1}");
+        }
+    }
+
     /// The skipped checks are only those already made: a repeated copy under
     /// another proposer signature is still refused.
     #[test]
