@@ -10,13 +10,16 @@ use crate::persistence::{
     load_vote_log, plan_vote_floor,
 };
 use n42_consensus::{
-    EntryCertificate, JoinCertificate, LeaderSchedule, VOTE_FLOOR_UNKNOWN, VoteLogWriter,
+    ConsensusEvent, EntryCertificate, JoinCertificate, LeaderSchedule, VOTE_FLOOR_UNKNOWN,
+    VoteLogWriter,
 };
 use n42_network::h2_v4::H2V4ChainIdentity;
 use n42_network::view_report::{ReportCertKind, ViewReport};
 use n42_primitives::consensus::{
     TimeoutCertificate, h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
 };
+
+mod lost_records;
 
 const N: u8 = 4;
 
@@ -82,13 +85,18 @@ fn node(engine: ConsensusEngine, output_rx: mpsc::Receiver<EngineOutput>) -> Nod
 /// The snapshot-less start of `bin/n42-node` (AM43): a durable lock is kept;
 /// without a journal the marker, then abstain.
 fn abstaining_node(vote_log_path: &std::path::Path) -> Node {
+    started_member(0, vote_log_path, None)
+}
+
+/// [`abstaining_node`] for member `index`, with the operator floor given.
+fn started_member(index: u8, vote_log_path: &std::path::Path, operator_floor: Option<u64>) -> Node {
     let journal = classify_journal(vote_log_path).unwrap();
     let lock = load_durable_lock_record(vote_log_path).unwrap();
     let log = Arc::new(FileVoteLog::open(vote_log_path.to_path_buf()).unwrap());
     let (output_tx, output_rx) = mpsc::channel(64);
     let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
-        0,
-        test_key(0),
+        u32::from(index),
+        test_key(index),
         EpochManager::new(validator_set()),
         60_000,
         120_000,
@@ -98,7 +106,7 @@ fn abstaining_node(vote_log_path: &std::path::Path) -> Node {
     if let Some((qc, ext)) = lock {
         engine.restore_lock_without_snapshot(qc, ext);
     }
-    match plan_vote_floor(journal, None, true) {
+    match plan_vote_floor(journal, operator_floor, true) {
         VoteFloorPlan::Abstain => {
             log.record_vote_floor(VOTE_FLOOR_UNKNOWN).unwrap();
             engine.abstain_without_vote_floor();
@@ -772,4 +780,201 @@ async fn v14_1_member_stays_silent_when_its_backing_jc_cannot_be_sent() {
         ViewReport::decode(&body).unwrap().kind,
         ReportCertKind::Jc as u8
     );
+}
+
+// ---- Two keys that lose their vote record one after the other (devlog-294) ----
+
+/// A member's directory: its vote log, its lock and its entry record.
+fn log_of(dir: &tempfile::TempDir, member: u8) -> std::path::PathBuf {
+    dir.path().join(format!("m{member}")).join("vote_log.bin")
+}
+
+/// The member stops and loses everything beside its vote log.
+fn lose_record(node: Node, path: &std::path::Path) {
+    drop(node);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A start of `member` under tenure 8, as `bin/n42-node` does it.
+fn tenure8_member(member: u8, path: &std::path::Path, operator_floor: Option<u64>) -> Node {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let journal = classify_journal(path).unwrap();
+    let mut node = started_member(member, path, operator_floor);
+    node.orch.engine.set_leader_schedule(tenure8());
+    crate::view_entry::restore_view_entry(&mut node.orch.engine, path, journal);
+    node
+}
+
+/// TC(`view`) of `signers` with HighQC `high_qc`.
+fn quorum_tc(view: u64, signers: [u8; 3], high_qc: QuorumCertificate) -> TimeoutCertificate {
+    let message = h2_v4_timeout_signing_message(identity(), view);
+    let signatures: Vec<_> = signers
+        .iter()
+        .map(|i| test_key(*i).sign_h2_v4(&message))
+        .collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    TimeoutCertificate {
+        view,
+        aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap(),
+        signers: (0..N).map(|i| signers.contains(&i)).collect(),
+        high_qc,
+    }
+}
+
+/// `node` enters by `tc`; the leader of that view proposes `block` on the
+/// TC's HighQC and the block is imported. Returns `node`'s Round-1 votes.
+fn offer_after_tc(node: &mut Node, tc: &TimeoutCertificate, block: B256) -> Vec<(u64, B256)> {
+    let engine = &mut node.orch.engine;
+    engine.process_view_cert_tc(tc.clone()).unwrap();
+    let view = tenure8().view_after_tc(tc.view, 0);
+    assert_eq!(engine.current_view(), view);
+    let proposer = (view / 8 % u64::from(N)) as u8;
+    let message = engine
+        .signing_profile()
+        .proposal_message(view, block, &None);
+    let signature = engine.signing_profile().sign(&test_key(proposer), &message);
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+            n42_primitives::consensus::Proposal {
+                view,
+                block_hash: block,
+                justify_qc: tc.high_qc.clone(),
+                proposer: u32::from(proposer),
+                signature,
+                prepare_qc: None,
+                tx_root_hash: None,
+                validator_changes: None,
+            },
+        )))
+        .unwrap();
+    let parent_hash = match tc.high_qc.view {
+        0 => identity().genesis_hash,
+        _ => tc.high_qc.block_hash,
+    };
+    engine
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash: block,
+            parent_hash,
+        })
+        .unwrap();
+    std::iter::from_fn(|| node.orch.output_rx.try_recv().ok())
+        .filter_map(|output| match output {
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(vote)) => {
+                Some((vote.view, vote.block_hash))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `requester` collects one round from `members`; one that sends no report
+/// is skipped. Returns how many answered.
+async fn collect(requester: &mut Node, members: &mut [&mut Node]) -> usize {
+    let peers: Vec<PeerId> = members.iter().map(|member| member.peer).collect();
+    connect(requester, &peers).await;
+    if !requester.orch.view_report_collecting() {
+        requester.orch.init_view_report_requester();
+    }
+    requester.orch.start_view_report_round();
+    let nonce = requests(requester)[0].1;
+    let mut answered = 0;
+    for member in members {
+        if let Some(body) = answer(member, requester.peer, nonce).await {
+            deliver(requester, member.peer, nonce, body).await;
+            answered += 1;
+        }
+    }
+    answered
+}
+
+/// One run of the example: n = 4, tenure 8, keys 0 and 1 lose their record
+/// one after the other, `liar` signs whatever helps it and reports genesis,
+/// the fourth member (`slow`) has not seen `tc`.
+struct LostRecords {
+    tc: TimeoutCertificate,
+    liar: u8,
+    slow: (u8, u64, QuorumCertificate),
+    /// Member 0 collects its floor before member 1 loses its record.
+    first_collects: bool,
+}
+
+/// ra's example: TC(9) without a higher QC, view 16.
+fn tc9_view16(first_collects: bool) -> LostRecords {
+    LostRecords {
+        tc: quorum_tc(9, [0, 1, 2], QuorumCertificate::genesis()),
+        liar: 2,
+        slow: (3, 1, QuorumCertificate::genesis()),
+        first_collects,
+    }
+}
+
+/// The same with certificates a run can produce: QC(8), a timeout of 9 that
+/// enters 16, a timeout of 16 that enters 24. TC(16) still carries QC(8).
+fn tc16_view24(first_collects: bool) -> LostRecords {
+    LostRecords {
+        tc: quorum_tc(16, [0, 1, 3], vote_qc(8)),
+        liar: 3,
+        slow: (2, 9, vote_qc(8)),
+        first_collects,
+    }
+}
+
+/// Runs the example. Returns member 1's Round-1 votes in the view of `tc`
+/// before and after the loss of its record, and whether it still abstains.
+async fn two_lost_records(run: LostRecords) -> (Vec<(u64, B256)>, Vec<(u64, B256)>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [log_of(&dir, 0), log_of(&dir, 1)];
+    let (first, second) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+    let view = tenure8().view_after_tc(run.tc.view, 0);
+    let mut m0 = tenure8_member(0, &paths[0], Some(0));
+    let mut m1 = tenure8_member(1, &paths[1], Some(0));
+    let mut liar = responder(run.liar, 1, QuorumCertificate::genesis());
+    let (slow, slow_view, slow_lock) = run.slow;
+    let mut slow = responder(slow, slow_view, slow_lock);
+    for node in [&mut liar, &mut slow] {
+        node.orch.engine.set_leader_schedule(tenure8());
+    }
+
+    // Members 0 and 1 vote for the first block; with the liar's vote that is
+    // a quorum.
+    assert_eq!(offer_after_tc(&mut m0, &run.tc, first), [(view, first)]);
+    let before = offer_after_tc(&mut m1, &run.tc, first);
+
+    lose_record(m0, &paths[0]);
+    let mut m0 = tenure8_member(0, &paths[0], None);
+    assert!(m0.orch.engine.is_abstaining());
+    if run.first_collects {
+        // Member 1 still has its record: the floor covers the vote.
+        assert_eq!(
+            collect(&mut m0, &mut [&mut m1, &mut slow, &mut liar]).await,
+            3
+        );
+        assert!(!m0.orch.engine.is_abstaining());
+        assert!(m0.orch.engine.vote_floor() >= view);
+    }
+
+    lose_record(m1, &paths[1]);
+    let mut m1 = tenure8_member(1, &paths[1], None);
+    collect(&mut m1, &mut [&mut m0, &mut slow, &mut liar]).await;
+    let after = offer_after_tc(&mut m1, &run.tc, second);
+    (before, after, m1.orch.engine.is_abstaining())
+}
+
+/// The gap: member 0 answers member 1 although its key signed in a view it
+/// has no certificate for, so member 1's floor is too low and key 1 votes for
+/// two blocks in one view.
+#[tokio::test]
+async fn v14_1_two_lost_records_reach_a_second_round1_vote() {
+    let (first, second) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+    for (name, run, view) in [
+        ("TC(9), 0 has a floor", tc9_view16(true), 16),
+        ("TC(9), 0 abstains", tc9_view16(false), 16),
+        ("TC(16), 0 has a floor", tc16_view24(true), 24),
+        ("TC(16), 0 abstains", tc16_view24(false), 24),
+    ] {
+        let (before, after, abstaining) = two_lost_records(run).await;
+        assert_eq!(before, [(view, first)], "{name}");
+        assert_eq!(after, [(view, second)], "{name}");
+        assert!(!abstaining, "{name}");
+    }
 }
