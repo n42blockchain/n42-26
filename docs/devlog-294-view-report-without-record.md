@@ -172,6 +172,13 @@ Scripts that pass a floor again on a restart without a record (read, not changed
   least the highest snapshot view + 1), or a new genesis. Floor 0 only if no key ever signed anything, Timeouts included.
 - A member of a new chain that only followed commits and signed nothing exits when its first script restarts it with floor 0; without the flag it
   abstains and collects its floor.
+- Only `vote_log.bin` lost, `locked_qc.bin` still there: the node starts neither with a floor nor without one ("the consensus journal is partial",
+  AM43 rule 5, unchanged). **Do not delete or move `locked_qc.bin`: that throws the lock away.** Put the lost `vote_log.bin` back only if it is the
+  newest one, so that nothing was signed after it. Otherwise: a new data directory, the state fetched or imported again, and a floor above every view
+  this key may ever have signed in, Timeouts included. One member at a time, and the next one only when this member's lock on disk is above the
+  highest committed view seen at its start. The refusal says the same.
+- Starting a chain over with a common floor passes one leader tenure per TC: about floor / 8 timeouts of 12 to 60 s each. That suits a chain that
+  only waited. For a chain with a long history a new genesis is the practical way.
 - A new member whose very first write of `view_entry.bin` was cut off by a crash abstains at the next start.
 
 ## Effect on operators
@@ -241,8 +248,8 @@ results: `/data2/n42-build/v14-run/RECORD.md`). It is no fleet run and no measur
 |---|---|
 | new chain, floor 0 on all | commits from view 1 |
 | all stopped, restarted without the flag | goes on, all vote |
-| one member without `vote_log.bin`, `locked_qc.bin` still there | does not start, with floor 0 or without a floor (AM43 rule 5, see the open points) |
-| the same member without both files | floor 0 refused by F6; without a floor it collected 176 from five reports (`enter()` 170) and voted again from view 177 |
+| one member without `vote_log.bin`, `locked_qc.bin` still there | does not start, with floor 0 or without a floor (AM43 rule 5, see the upgrade notes) |
+| the same member, `locked_qc.bin` moved away too. **A test only, not an operator procedure: it throws the lock away** | floor 0 refused by F6; without a floor it collected 176 from five reports (`enter()` 170) and voted again from view 177 |
 | one member killed, record intact | votes on |
 | three of seven with floor 0 time out in view 1, then the others join with floor 0 | marker until the Timeout, then a 32-byte log; TC(1), first block in view 8 |
 | the same without a floor | all abstain up to view 32; floors 0 and 33 refused beside the snapshots |
@@ -259,13 +266,6 @@ No voter had two blocks in one view in any log, and no equivocation was reported
 - `top_headers` reads every frame header of the store. It runs only for a floor without a record; its time on a store of millions of headers was
   not measured.
 - An older vote log put back by hand looks like a full record.
-- If only `vote_log.bin` is lost and `locked_qc.bin` is still there, the node starts neither with a floor nor without one: "the consensus journal is
-  partial" (AM43 rule 5, older than this change). So the way "start without a floor and collect one" is open only when both are lost, and the
-  refusal does not say what to do. In the run above it worked after `locked_qc.bin` was moved away; the snapshot still held a lock then.
-- The first way out in the abstain line ("existing chain: start this member with a floor") does not say that beside a snapshot it needs a new data
-  directory; F6 refuses it otherwise.
-- A chain that starts over with a common floor passes one leader tenure per TC, so it needs about floor / 8 timeouts of 12 to 60 s each. That suits a
-  chain that only waited; for a chain with a long history a new genesis is the practical way.
 - An old marked log is not caught when the entry record is lost as well and either the vote came before the snapshot of its view was saved, or it
   was a vote in view 1: view 1 of a snapshot is no trace, so there it is not caught even if the snapshot was saved.
 - If everything is lost together, nothing on disk contradicts floor 0. Only the operator rule helps: remove the flag after the first start.

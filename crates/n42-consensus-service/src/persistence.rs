@@ -627,6 +627,9 @@ pub enum JournalState {
     Present(VoteLogRecord),
 }
 
+/// What to do about a durable lock without its vote record (devlog-294).
+const PARTIAL_JOURNAL_HELP: &str = "Do not delete or move locked_qc.bin: that throws the lock away. Put the lost vote_log.bin back only if it is the newest one (this key signed nothing after it). Otherwise start this member in a new data directory, with the state fetched or imported again and a vote floor above every view that its key may ever have signed in, Timeouts included. Do this for ONE member at a time, and for the next one only when this member's lock on disk is above the highest committed view seen at its start";
+
 /// AM43 rule 5: classifies the journal beside `vote_log_path` before the
 /// vote log is opened (opening creates it). An unreadable or wrongly sized
 /// vote log, a damaged durable lock, a damaged journal-open marker, or a
@@ -657,7 +660,7 @@ pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "durable lock {} exists but the vote log {} records nothing and carries no journal-open marker; the consensus journal is partial (AM43)",
+                "durable lock {} exists but the vote log {} records nothing and carries no journal-open marker; the consensus journal is partial (AM43). {PARTIAL_JOURNAL_HELP}",
                 durable_lock_path(vote_log_path).display(),
                 vote_log_path.display()
             ),
@@ -3323,6 +3326,15 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let error = classify_journal(&path).unwrap_err().to_string();
         assert!(error.contains("partial (AM43)"), "{error}");
+        for text in [
+            "Do not delete or move locked_qc.bin",
+            "only if it is the newest one",
+            "new data directory",
+            "ONE member at a time",
+            "lock on disk is above the highest committed view",
+        ] {
+            assert!(error.contains(text), "{text}: {error}");
+        }
         std::fs::write(&path, [0u8; 32]).unwrap();
         assert!(classify_journal(&path).is_err());
 
