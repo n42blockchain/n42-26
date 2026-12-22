@@ -50,6 +50,9 @@ use reth_trie_common::updates::TrieUpdates;
 use std::sync::Arc;
 use tracing::{debug, info, trace, warn};
 
+/// Execution drops logged so far (the first 20 are logged with their error).
+static BUILD_DROPS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 type Factory = <N42EvmConfig as ConfigureEvm>::BlockExecutorFactory;
 
 /// `txs` as the pool's own transaction type, when it is the frame queue's.
@@ -1155,6 +1158,19 @@ where
             Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                 error, ..
             })) => {
+                // Track B direct frames (coordinator 12-18): every transaction
+                // dropped at execution is counted by reason; the leg stands only
+                // when these counts are 0.
+                let reason = if error.is_nonce_too_low() {
+                    "nonce_too_low"
+                } else {
+                    "invalid_tx"
+                };
+                metrics::counter!("n42_build_tx_dropped_total", "reason" => reason).increment(1);
+                if BUILD_DROPS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    tracing::warn!(target: "payload_builder", %error, ?tx_hash, reason,
+                        "N42_BUILD_TX_DROPPED: transaction dropped at execution");
+                }
                 if error.is_nonce_too_low() {
                     // if the nonce is too low, we can skip this transaction
                     trace!(target: "payload_builder", %error, ?tx_hash, "skipping nonce too low transaction");

@@ -13,6 +13,7 @@ pub mod engine_validator;
 pub mod eof_guard;
 pub mod exec_cache;
 pub mod frame_order;
+pub mod direct_frames;
 pub mod frame_queue;
 pub mod execute_ahead;
 pub(crate) mod prefix_ahead;

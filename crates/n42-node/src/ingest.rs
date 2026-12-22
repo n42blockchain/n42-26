@@ -179,6 +179,12 @@ pub trait DirectPoolIngest: Send + Sync + 'static {
 
     /// Returns the current number of transactions in the pending sub-pool.
     fn pending_count(&self) -> usize;
+
+    /// The senders' state nonces, for the direct-frames path's nonce book
+    /// (`None` when this pool cannot read state).
+    fn state_nonces_of(&self, _senders: &[Address]) -> Option<HashMap<Address, u64>> {
+        None
+    }
 }
 
 /// The senders' account nonces in the latest canonical state (a missing
@@ -301,6 +307,10 @@ where
 
     fn pending_count(&self) -> usize {
         self.pool.pending_count()
+    }
+
+    fn state_nonces_of(&self, senders: &[Address]) -> Option<HashMap<Address, u64>> {
+        self.nonces.state_nonces(senders).ok()
     }
 }
 
@@ -629,6 +639,20 @@ pub async fn run_ingest_server<P>(pool: P, chain_id: u64)
 where
     P: DirectPoolIngest + Clone,
 {
+    if crate::direct_frames::enabled()
+        && let Err(error) = crate::direct_frames::check_allowed(
+            chain_id,
+            crate::direct_frames::Requirements {
+                frame_queue: crate::frame_queue::frame_queue_enabled(),
+                batch_ahead: crate::batch_ahead::enabled(),
+                signatures_verified: batch_signatures_verified(),
+                profile: n42_chainspec::profile1::n42_profile().is_some(),
+            },
+        )
+    {
+        error!(target: "n42::ingest", %error, "refusing to start");
+        std::process::exit(2);
+    }
     let native = match NativeIngest::from_env(chain_id) {
         Ok(native) => Arc::new(native),
         Err(error) => {
@@ -702,6 +726,9 @@ where
                     batch_sig_verified = BATCH_VERIFIED_TXS.load(Ordering::Relaxed),
                     "ingest stats"
                 );
+                if crate::direct_frames::enabled() {
+                    info!(target: "n42::ingest", "N42_TB_DIRECT_FRAMES: {}", crate::direct_frames::totals());
+                }
                 if frame_timing::enabled() {
                     let [frames, read, spawn_wait, auth, store, wrap, push, admit] =
                         frame_timing::take();
@@ -1295,6 +1322,7 @@ where
             // Track B data ahead: a whole batch whose every sender this node
             // recovered is kept as a frame, for blocks that refer to it.
             if crate::batch_ahead::enabled()
+                && !crate::direct_frames::enabled()
                 && take_limit == raw_txs.len()
                 && decoded.iter().all(Option::is_some)
             {
@@ -1340,6 +1368,82 @@ where
 
         metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => "decode")
             .record(decode_start.elapsed().as_secs_f64() * 1_000.0);
+
+        // Track B "direct frames" (perf): the whole batch is checked, kept as a
+        // frame and queued for the builder, never pooled; any failure refuses
+        // the whole batch (ack 0) and the client sends it again later.
+        if crate::direct_frames::enabled() {
+            use crate::direct_frames as direct;
+            let start = Instant::now();
+            let mut accepted = 0usize;
+            let whole = batch_decode_errors == 0 && pooled_txs.len() == num_txs;
+            if !whole
+                || raw_txs
+                    .iter()
+                    .any(|(range, _)| range.len() > direct::max_tx_bytes())
+            {
+                direct::REFUSED_OTHER.fetch_add(1, Ordering::Relaxed);
+            } else if crate::frame_queue::FrameQueue::global().pending() + num_txs
+                > direct::max_queued_txs()
+            {
+                direct::REFUSED_FULL.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let pairs: Vec<(Address, u64)> = pooled_txs
+                    .iter()
+                    .map(|tx| (tx.sender(), tx.nonce()))
+                    .collect();
+                if !direct::check_and_advance(&pairs, |senders| pool.state_nonces_of(senders)) {
+                    direct::REFUSED_NONCE.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let (hashes, senders): (Vec<_>, Vec<_>) = pooled_txs
+                        .iter()
+                        .map(|tx| (*tx.hash(), tx.sender()))
+                        .unzip();
+                    let root = n42_tx_types::frame_root(&hashes);
+                    let transactions = raw_txs
+                        .iter()
+                        .map(|(range, _)| Bytes::copy_from_slice(&batch_data[range.clone()]))
+                        .collect();
+                    if n42_tx_types::FrameStore::global().insert_with_senders(
+                        root,
+                        transactions,
+                        hashes,
+                        senders,
+                    ) {
+                        accepted = direct::queue(root, pooled_txs);
+                    } else {
+                        // The book has advanced past a batch that is not queued:
+                        // later batches of these senders will be refused.
+                        direct::REFUSED_OTHER.fetch_add(1, Ordering::Relaxed);
+                        warn!(target: "n42::ingest", %peer, "N42_TB_DIRECT_FRAMES: duplicate frame after the nonce check");
+                    }
+                }
+            }
+            metrics::histogram!("n42_ingest_batch_duration_ms", "phase" => "direct_queue")
+                .record(start.elapsed().as_secs_f64() * 1_000.0);
+            stats.accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+            let consumed = if accepted > 0 { num_txs } else { 0 };
+            if consumed < num_txs {
+                stats
+                    .deferred
+                    .fetch_add((num_txs - consumed) as u64, Ordering::Relaxed);
+            }
+            let ack_start = Instant::now();
+            conn_work_us += work_start.elapsed().as_micros() as u64;
+            write_ack(
+                &mut stream,
+                accepted,
+                pool.pending_count(),
+                consumed,
+                leased_credit_remaining,
+                extended_ack_enabled,
+                credit_probe_enabled,
+            )
+            .await?;
+            conn_ack_us += ack_start.elapsed().as_micros() as u64;
+            conn_batches += 1;
+            continue;
+        }
 
         // Trusted direct pool submission path.
         let admission_start = Instant::now();
