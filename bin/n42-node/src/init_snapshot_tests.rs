@@ -244,6 +244,37 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         }
         let blockchain =
             reth_provider::providers::BlockchainProvider::new(provider_factory).unwrap();
+        // The stored view that bounds an operator floor is the pivot's, below
+        // the bundle's q: a floor CP1 accepts (q + 2) passes, one at the
+        // pivot's view does not.
+        let vote_log = written.node_dir.join("vote_log.bin");
+        let (native_headers, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(
+            written
+                .node_dir
+                .join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
+        )
+        .unwrap();
+        let files = stored_view::StoredFiles {
+            vote_log_path: &vote_log,
+            native_headers: Some(&native_headers),
+            block_journal: None,
+            snapshot: None,
+        };
+        let stored = stored_view::highest_stored_view(&blockchain, &files).unwrap();
+        let pivot_view = n42_network::gov5_header_view(&fixture.headers[3].header).unwrap();
+        assert_eq!(stored, Some(pivot_view));
+        assert!(pivot_view < written.anchor.q);
+        let start = |floor| {
+            n42_consensus_service::persistence::refuse_floor_below_stored_view(
+                &vote_log,
+                n42_consensus_service::persistence::JournalState::Missing,
+                Some(floor),
+                true,
+                || stored_view::highest_stored_view(&blockchain, &files),
+            )
+        };
+        start(written.anchor.q + 2).unwrap();
+        assert!(start(pivot_view).is_err());
         let in_memory = blockchain.canonical_in_memory_state();
         let pivot = alloy_eips::BlockNumHash::new(3, p);
         assert_eq!(in_memory.get_safe_num_hash(), Some(pivot));
@@ -825,4 +856,39 @@ fn a_bundle_start_needs_its_bound_anchor_qc() {
         assert!(error.contains(reason), "{error}");
         assert!(error.contains("a vote floor above every view"), "{error}");
     }
+}
+
+/// devlog-294: a bundle whose anchor is above P+1 stores headers above its
+/// pivot. Their views stay at or below q, so every floor CP1 accepts (q + 2)
+/// is above them.
+#[test]
+fn a_bundle_floor_is_above_every_header_the_init_stores() {
+    let run = Run::new(3, 3);
+    let written = run.init(&[], &["PATH", "HOME"]).unwrap();
+    let (native_headers, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(
+        written
+            .node_dir
+            .join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
+    )
+    .unwrap();
+    assert!(native_headers.max_number() > Some(written.anchor.pivot_number + 1));
+    let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+    let Environment {
+        provider_factory, ..
+    } = run
+        .args(&[])
+        .env
+        .init::<N42Node>(AccessRights::RO, runner.runtime())
+        .unwrap();
+    let blockchain = reth_provider::providers::BlockchainProvider::new(provider_factory).unwrap();
+    let files = stored_view::StoredFiles {
+        vote_log_path: &written.node_dir.join("vote_log.bin"),
+        native_headers: Some(&native_headers),
+        block_journal: None,
+        snapshot: None,
+    };
+    let stored = stored_view::highest_stored_view(&blockchain, &files).unwrap();
+    let pivot = &run.fixture.headers[3].header;
+    assert!(stored > Some(n42_network::gov5_header_view(pivot).unwrap()));
+    assert!(stored <= Some(written.anchor.q));
 }

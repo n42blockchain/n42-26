@@ -9,6 +9,7 @@ mod pprof_capture;
 mod rpc_forwarder;
 mod rpc_pending_block;
 mod secret_file;
+mod stored_view;
 
 // jemalloc is unix-only; tikv-jemallocator is a target.'cfg(unix)' dependency,
 // so the `feature = "jemalloc"` cfg is gated on `unix` to keep Windows builds happy.
@@ -5023,6 +5024,31 @@ fn main() {
                 // view reports and journals the floor VAT(N0) over the marker.
                 let abstain_path =
                     profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
+                // An operator floor without a vote record must be above every
+                // view of a block stored here: a start script that still carries
+                // the new-chain floor 0 would otherwise say "never signed"
+                // again after the record is lost (devlog-294). Native headers
+                // carry no view.
+                if header_profile == N42HeaderProfile::Gov5H2 && !observer_mode && !follower_mode {
+                    persistence::refuse_floor_below_stored_view(
+                        &vote_log_path,
+                        journal_state,
+                        operator_vote_floor,
+                        abstain_path,
+                        || {
+                            stored_view::highest_stored_view(
+                                &full_node.provider,
+                                &stored_view::StoredFiles {
+                                    vote_log_path: &vote_log_path,
+                                    native_headers: native_header_store.as_deref(),
+                                    block_journal: block_journal.as_deref(),
+                                    snapshot: snapshot.as_ref(),
+                                },
+                            )
+                        },
+                    )
+                    .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                }
                 let vote_floor_plan =
                     persistence::plan_vote_floor(journal_state, operator_vote_floor, abstain_path);
                 // An operator floor for a lost vote log beside a snapshot (a
@@ -6687,6 +6713,13 @@ mod am50_start_guard_tests {
         assert!(body.find("persistence::operator_vote_floor_from_env()").unwrap() < refused);
         assert!(refused < body.find("persistence::begin_vote_floor_request(").unwrap());
         assert!(refused < body.find("persistence::FileVoteLog::open(").unwrap());
+        // The stored header views are checked before the floor is planned and
+        // journalled (devlog-294).
+        let stored = body
+            .find("persistence::refuse_floor_below_stored_view(")
+            .expect("stored view check wired");
+        assert!(stored < body.find("persistence::plan_vote_floor(").unwrap());
+        assert!(stored < body.find("vote_log.record_vote_floor(floor)").unwrap());
     }
 
     /// The guards are wired: the restore corruption marker refuses before

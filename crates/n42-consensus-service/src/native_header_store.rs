@@ -302,6 +302,37 @@ impl NativeHeaderStore {
         Ok(self.append_batch([(number, rlp)])? == 1)
     }
 
+    /// The stored headers of the top `heights` heights as `(number, rlp)`,
+    /// siblings included, each checked as [`Self::get`] checks it. Reads every
+    /// frame header of the file (the index holds no numbers): for a rare start
+    /// check, not for serving. A damaged record in that range is an error.
+    pub fn top_headers(&self, heights: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
+        let end = self.writer.lock().unwrap_or_else(|p| p.into_inner()).len;
+        let lowest = self
+            .max_number()
+            .map_or(0, |max| max.saturating_sub(heights.saturating_sub(1)));
+        let damaged = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
+        let mut top = Vec::new();
+        let mut offset = 0u64;
+        let mut raw = [0u8; FRAME_HEADER_BYTES];
+        while offset < end {
+            self.reader.read_exact_at(&mut raw, offset)?;
+            let frame = parse_frame_header(&raw)
+                .map_err(|reason| damaged(format!("native header store at {offset}: {reason}")))?;
+            if frame.number >= lowest {
+                let rlp = self.get(&frame.hash).ok_or_else(|| {
+                    damaged(format!(
+                        "stored native header {} {} is damaged",
+                        frame.number, frame.hash
+                    ))
+                })?;
+                top.push((frame.number, rlp));
+            }
+            offset += FRAME_HEADER_BYTES as u64 + u64::from(frame.len);
+        }
+        Ok(top)
+    }
+
     /// The stored encoding of `hash`, verified: the frame must name `hash`,
     /// pass its checksum and its RLP must hash to `hash`.
     pub fn get(&self, hash: &B256) -> Option<Vec<u8>> {
@@ -371,6 +402,28 @@ mod tests {
         assert_eq!(store.get(&B256::repeat_byte(7)), None);
         assert_eq!(store.len(), 5);
         assert_eq!(store.max_number(), Some(5));
+    }
+
+    #[test]
+    fn top_headers_include_siblings_and_refuse_a_damaged_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(&dir);
+        let (store, _) = NativeHeaderStore::open(&path).unwrap();
+        assert!(store.top_headers(2).unwrap().is_empty());
+        for n in 1..=5 {
+            store.append(n, &header(n)).unwrap();
+        }
+        // A sibling of block 4, stored last.
+        store.append(4, &header(44)).unwrap();
+        let expected = vec![(4, header(4)), (5, header(5)), (4, header(44))];
+        assert_eq!(store.top_headers(2).unwrap(), expected);
+        assert_eq!(store.top_headers(1024).unwrap().len(), 6);
+
+        let frame = (FRAME_HEADER_BYTES + header(1).len()) as u64;
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&[0x00], 3 * frame + FRAME_HEADER_BYTES as u64 + 10).unwrap();
+        assert!(store.top_headers(2).is_err());
+        assert_eq!(store.top_headers(1).unwrap(), [(5, header(5))]);
     }
 
     #[test]

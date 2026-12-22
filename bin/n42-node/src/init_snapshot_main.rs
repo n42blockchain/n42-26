@@ -34,6 +34,8 @@
 mod chainspec_parser;
 mod cp1;
 mod cp1_anchor;
+#[cfg(test)]
+mod stored_view;
 
 use alloy_genesis::GenesisAccount;
 use alloy_primitives::{Address, B256, U256, keccak256};

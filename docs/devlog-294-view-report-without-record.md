@@ -49,7 +49,49 @@ Callers to change: the local fleet scripts under `/data/n42-build/perf/n42-26` t
 floor (`p1restart/{vbf-honest,gate-flood,allow-cell,allow-sweep}.sh`, `p1fresh/cp1-cell.sh`, each when its member directories are new). They
 need `p1.sh start <i> 0` at the first start. They were not changed here. A single wiped member that joins a running fleet needs no floor.
 
+## Floor 0 only once: the floor against the stored views
+
+"Floor 0" says that no key of the chain ever signed. A start script that keeps it says so again after the record is lost. So a start without a
+vote record refuses an operator floor that is not above the highest view stored by this node (`refuse_floor_below_stored_view`).
+
+- No record: the vote log is missing, empty or all zero, or it holds only an abstention (`VOTE_FLOOR_UNKNOWN`, also with Timeouts). Otherwise a
+  member that started once without a floor could restart with 0. A start with a record is unchanged and reads nothing.
+- The error names the stored view and the least accepted floor (that view + 1). With only genesis stored, floor 0 is accepted.
+- A header that is missing, unreadable or without a view refuses every floor.
+- The refused floor's `vote_floor_request` is dropped on Profile 1, so the node can start without a floor and abstain. A gov5 H2 participant off
+  Profile 1 keeps it, because without a floor that node would vote.
+- It runs on Profile 1 and gov5 H2 participants. Native headers carry no view, observers and followers sign nothing.
+
+Views are read from the header's extra data, never from the height. A sibling below the head can name a higher view, and the chain database keeps
+canonical headers only, so all durable places count (`bin/n42-node/src/stored_view.rs`):
+
+| Place | What is read |
+|---|---|
+| chain database | the tip's header; on Profile 1 a header's view is above its parent's, so it is the highest canonical one |
+| `native_headers.store` | all headers of the top 1024 heights, siblings included (`top_headers`) |
+| `blocks.journal` | every live record: its header's view and the view it was journalled in |
+| `consensus_state.json` | views of the lock and of the last CommitQC |
+| `locked_qc.bin`, `committed_head.bin` | the QC's view |
+| `view_entry.bin` | the QC's view, or the high QC's of a TC |
+
+Not read: the views of TCs and join certificates (they name no block; members of a new chain that waited without a floor may hold one), the
+divergence flag (such a node does not vote), `cp1-anchor.json` (its own rule, `q + 2`, stays) and the stored next block of a bundle (at or below q).
+A sibling that was only seen on the wire, never executed or voted for, is stored nowhere.
+
+A start from a bundle still works: the init stores headers up to the anchor block, all at or below q, and CP1 asks for at least q + 2.
+
+Scripts that pass a floor again on a restart without a record (read, not changed):
+
+- 26: none passes 0 by itself. `p1.sh` and `m26.sh` (`p1fresh`, `p1restart`, `R18`) pass a floor only as an argument, so `start <i> 0` belongs to the first
+  start only; `g3/run-leg.sh` passes 1 at its one start of a fresh chain. The chain-94 launcher `n7-cutover-26.sh` passes the operator's FLOOR.
+- rs, for its own binary: `scripts/dropbody-pump/devnet.sh` passes 0 whenever the vote log is empty, which is exactly this case;
+  `devnet-fleet.sh`, `profile1-many.sh`, `profile1-round.sh` and `fleet7-env.sh` have a "fresh" marker with the same effect if the marker stays;
+  `DEVNET_/P1M_/P1_/F7_VOTE_FLOOR` pass a fixed floor at every start.
+- Older one-off run scripts under `/data/n42-build/audit-notes` and `perf/rs` that name floor 0 were listed by search only, not read one by one.
+
 ## Effect on operators
+
+- `--consensus.vote-floor 0` belongs to the first start of a new chain only; remove it from the start script afterwards.
 
 - One lost record (up to f, with the other 2f+1 healthy): no change, the member collects its floor.
 - More at the same time than leave 2f+1 answering: the members wait. Before, they answered each other. They need an operator floor.
@@ -76,6 +118,10 @@ gets its own; an operator floor through a restart, the entry at the floor and a 
 statement. `v14_view_report/lost_records.rs` runs the shared vectors
 (`crates/n42-network/tests/fixtures/v14-lost-records/lost-records.json`, sha256 `2219c0e4...`) step by step.
 
+The stored views: `persistence.rs` (refusal, least floor, unreadable header, abstention, record unchanged, the request file), `stored_view.rs` (each place
+by itself, a losing sibling with the highest view, bad headers), `native_header_store.rs` (`top_headers`) and `init_snapshot_tests.rs` (two real bundle
+datadirs). The snapshot's two views have no test of their own.
+
 ## State
 
 Coded on fix/view-report-no-record, not merged. No fleet run and no run of the real binary was made for this change.
@@ -84,7 +130,9 @@ Coded on fix/view-report-no-record, not merged. No fleet run and no run of the r
 
 - The rule holds only for clients that have it. The pins of all three clients still answer without a record, so for them rulings 30 and 39 stay
   the protection.
-- The operator's statement cannot be checked: floor 0 for a key that signed before opens the gap again. A fleet script that passes floor 0 at
-  every start does so when a vote log is lost without a snapshot beside it.
+- The stored views find a wrong floor, they do not prove a right one: the key may have signed above every stored block, and a new data directory
+  stores nothing.
+- `top_headers` reads every frame header of the store. It runs only for a floor without a record; its time on a store of millions of headers was
+  not measured.
 - An older vote log put back by hand looks like a full record.
 - The report still carries one certificate, so a collected lock can be below the reporter's lock (ruling 30, devlog-292).

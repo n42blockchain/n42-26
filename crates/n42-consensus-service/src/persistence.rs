@@ -961,6 +961,64 @@ pub fn refuse_floor_for_lost_vote_log(
     ))
 }
 
+/// V14-1 item 5 (devlog-294): a start without a vote record does not take an
+/// operator floor that is not above the highest view of a block stored by this
+/// node. "Floor 0" states that no key of the chain ever signed; a start
+/// script that still carries it says so again after the record is lost, and the
+/// stored blocks show that it is false. No record: the journal is missing, or an
+/// earlier start abstained on it without collecting a floor. A start with a
+/// record is not checked.
+///
+/// `stored_view` is the highest stored view, `None` for genesis only; an error
+/// (an unreadable header, or one without a view) refuses the floor. The
+/// check finds a wrong floor, it does not prove a right one: the key may have
+/// signed above the stored blocks.
+///
+/// The refused floor's request ([`begin_vote_floor_request`]) is dropped when the
+/// node can start without a floor and abstain (`abstain_path`): it was
+/// never journalled, and nothing was signed under it. Otherwise it stays, so
+/// that no start without a floor votes.
+pub fn refuse_floor_below_stored_view(
+    vote_log_path: &Path,
+    journal: JournalState,
+    operator_floor: Option<u64>,
+    abstain_path: bool,
+    stored_view: impl FnOnce() -> Result<Option<u64>, String>,
+) -> io::Result<()> {
+    let Some(floor) = operator_floor else {
+        return Ok(());
+    };
+    if let JournalState::Present(record) = journal
+        && record.vote_floor != n42_consensus::VOTE_FLOOR_UNKNOWN
+    {
+        return Ok(());
+    }
+    let reason = match stored_view() {
+        Ok(None) => return Ok(()),
+        Ok(Some(view)) if floor > view => return Ok(()),
+        Ok(Some(view)) => format!(
+            "this node stores a block or certificate of view {view}; the least accepted floor is {}, and it must also be above every view this key ever signed",
+            view.saturating_add(1)
+        ),
+        Err(error) => format!(
+            "the highest view of the blocks stored here cannot be read ({error}), so no floor can be checked; use a new data directory"
+        ),
+    };
+    let ways_out = if abstain_path {
+        finish_vote_floor_request(vote_log_path)?;
+        " Or start without a floor: the node abstains until it has collected one from the other members"
+    } else {
+        ""
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "vote floor {floor} was given, but there is no vote record beside {} and {reason}. Floor 0 is only for the first start of a new chain: remove it from the start script afterwards.{ways_out}",
+            vote_log_path.display()
+        ),
+    ))
+}
+
 /// A start whose vote log is lost (absent, empty or all zero) but whose
 /// snapshot is there: the vote log held the only copy of the last Timeout
 /// view, and the snapshot shows that this key reached `snapshot_view`. The
@@ -1987,6 +2045,76 @@ mod tests {
             VoteFloorPlan::None => {}
         }
         Ok(plan)
+    }
+
+    /// devlog-294: a floor without a vote record is checked against the stored
+    /// header views; with a record, or without a floor, nothing is read.
+    #[test]
+    fn a_floor_without_a_record_must_be_above_the_stored_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let check = |journal, floor, stored: Result<Option<u64>, String>| {
+            refuse_floor_below_stored_view(&path, journal, floor, true, || stored)
+                .map_err(|error| error.to_string())
+        };
+        let abstained = JournalState::Present(VoteLogRecord {
+            last_timeout_view: 3,
+            vote_floor: n42_consensus::VOTE_FLOOR_UNKNOWN,
+            ..Default::default()
+        });
+        for journal in [JournalState::Missing, abstained] {
+            // Genesis only: the new-chain statement.
+            check(journal, Some(0), Ok(None)).unwrap();
+            for floor in [0, 39, 40] {
+                let error = check(journal, Some(floor), Ok(Some(40))).unwrap_err();
+                assert!(error.contains("certificate of view 40"), "{error}");
+                assert!(error.contains("least accepted floor is 41"), "{error}");
+            }
+            check(journal, Some(41), Ok(Some(40))).unwrap();
+            // An unreadable header refuses every floor.
+            let error = check(journal, Some(1_000), Err("header 7 is missing".into())).unwrap_err();
+            assert!(error.contains("header 7 is missing"), "{error}");
+        }
+        let unread = || panic!("the database is not read");
+        for record in [
+            VoteLogRecord {
+                last_voted_view: 5,
+                ..Default::default()
+            },
+            VoteLogRecord {
+                last_timeout_view: 5,
+                ..Default::default()
+            },
+            VoteLogRecord {
+                vote_floor: 8,
+                ..Default::default()
+            },
+        ] {
+            let journal = JournalState::Present(record);
+            refuse_floor_below_stored_view(&path, journal, Some(0), true, unread).unwrap();
+        }
+        refuse_floor_below_stored_view(&path, JournalState::Missing, None, true, unread).unwrap();
+    }
+
+    /// A refused floor leaves no request in the way of an abstaining start; a
+    /// node that would vote without a floor keeps it.
+    #[test]
+    fn a_floor_refused_for_the_stored_views_leaves_the_abstaining_start_open() {
+        for abstain_path in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vote_log.bin");
+            floored_start(&path, Some(30), Some("opened")).unwrap();
+            let journal = classify_journal(&path).unwrap();
+            assert_eq!(journal, JournalState::Missing);
+            let stored = || Ok(Some(40));
+            refuse_floor_below_stored_view(&path, journal, Some(30), abstain_path, stored)
+                .unwrap_err();
+            let next = floored_start(&path, None, None);
+            match abstain_path {
+                true => assert_eq!(next.unwrap(), VoteFloorPlan::Abstain),
+                false => assert!(next.is_err()),
+            }
+        }
     }
 
     #[test]
