@@ -343,6 +343,36 @@ fn v1_headers_hash_seal_hash_and_seal() {
     }
 }
 
+/// Cost of the leader's header seal and of a follower's check, for perf
+/// figures taken on a chain without it.
+/// `cargo test --release -p n42-chainspec --test profile1_vectors seal_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "timing only"]
+fn seal_cost() {
+    let vector = v1();
+    let block = vector["headers"].as_array().unwrap().last().unwrap();
+    let header = Profile1Header::decode(&bytes(&block["rlp"])).unwrap();
+    let signer = block["signerIndex"].as_u64().unwrap() as usize;
+    let secret: [u8; 32] =
+        bytes(&vector["validators"][signer]["blsSecretKey"]).try_into().unwrap();
+    let key = BlsSecretKey::from_bytes(&secret).unwrap();
+    let public = key.public_key();
+    let report = |name: &str, run: &mut dyn FnMut()| {
+        let mut us: Vec<f64> = (0..2_000)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                run();
+                started.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        us.sort_by(f64::total_cmp);
+        println!("{name}: median {:.0} us, p99 {:.0} us", us[1_000], us[1_980]);
+    };
+    let mut resealed = header.clone();
+    report("seal", &mut || resealed.seal(&key).unwrap());
+    report("check", &mut || header.verify_seal(&public).unwrap());
+}
+
 #[test]
 fn layout_refusals_of_v1_are_decode_errors() {
     let vector = v1();
