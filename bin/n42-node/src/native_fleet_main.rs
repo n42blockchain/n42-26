@@ -408,6 +408,7 @@ mod tests {
             max_txs_per_block: 220_000,
             alt_sig: false,
             alt_sig_fund: None,
+            extra_alloc: None,
         })
         .unwrap();
         let genesis: Genesis =
@@ -434,6 +435,7 @@ mod tests {
             max_txs_per_block: 95_238,
             alt_sig: true,
             alt_sig_fund: Some(fund),
+            extra_alloc: None,
         })
         .unwrap();
         let genesis: Genesis =
