@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::persistence::{
-    FileVoteLog, VoteFloorPlan, classify_journal, load_durable_lock, load_durable_lock_record,
-    load_vote_log, plan_vote_floor, record_new_key,
+    CheckedStart, FileVoteLog, StoredViews, VoteFloorPlan, check_stored_views, classify_journal,
+    load_durable_lock, load_durable_lock_record, load_vote_log, plan_vote_floor, record_new_key,
 };
 use n42_consensus::{
     ConsensusEvent, EntryCertificate, JoinCertificate, LeaderSchedule, VOTE_FLOOR_UNKNOWN,
@@ -89,9 +89,36 @@ fn abstaining_node(vote_log_path: &std::path::Path) -> Node {
     started_member(0, vote_log_path, None)
 }
 
+/// The check of an operator floor against the files beside the vote log, as
+/// `bin/n42-node` makes it (`stored_view.rs`), under tenure 8.
+fn floor_check(
+    vote_log_path: &std::path::Path,
+    operator_floor: Option<u64>,
+) -> std::io::Result<CheckedStart> {
+    let journal = classify_journal(vote_log_path)?;
+    check_stored_views(vote_log_path, journal, operator_floor, true, || {
+        let entry = crate::view_entry::load_view_entry(vote_log_path).certificate();
+        let (certified, entered) = match &entry {
+            Some(EntryCertificate::Qc(qc)) => (qc.view, qc.view + 1),
+            Some(EntryCertificate::Tc(tc)) => {
+                (tc.high_qc.view, tenure8().view_after_tc(tc.view, 0))
+            }
+            Some(EntryCertificate::Jc(jc)) => (0, jc.enter()),
+            None => (0, 0),
+        };
+        let locked = load_durable_lock(vote_log_path)
+            .unwrap()
+            .map_or(0, |qc| qc.view);
+        Ok(StoredViews {
+            block: Some(certified.max(locked)).filter(|view| *view > 0),
+            entered,
+        })
+    })
+}
+
 /// [`abstaining_node`] for member `index`, with the operator floor given.
 fn started_member(index: u8, vote_log_path: &std::path::Path, operator_floor: Option<u64>) -> Node {
-    let journal = classify_journal(vote_log_path).unwrap();
+    let checked = floor_check(vote_log_path, operator_floor).unwrap();
     let lock = load_durable_lock_record(vote_log_path).unwrap();
     let log = Arc::new(FileVoteLog::open(vote_log_path.to_path_buf()).unwrap());
     let (output_tx, output_rx) = mpsc::channel(64);
@@ -107,7 +134,7 @@ fn started_member(index: u8, vote_log_path: &std::path::Path, operator_floor: Op
     if let Some((qc, ext)) = lock {
         engine.restore_lock_without_snapshot(qc, ext);
     }
-    match plan_vote_floor(journal, operator_floor, true) {
+    match checked.hold(plan_vote_floor(checked.journal, operator_floor, true)) {
         VoteFloorPlan::Abstain => {
             log.record_vote_floor(VOTE_FLOOR_UNKNOWN).unwrap();
             engine.abstain_without_vote_floor();
@@ -1155,4 +1182,70 @@ async fn v14_1_a_stall_does_not_silence_the_members() {
     assert_eq!(collect(&mut wiped, &mut others).await, 3);
     let engine = &wiped.orch.engine;
     assert_eq!((engine.is_abstaining(), engine.vote_floor()), (false, 24));
+}
+
+/// The members of a new chain waited without a floor until TC(9) took them to
+/// view 16. Floor 0 is refused then, as after a lost record, and one common floor
+/// above the view that the refusals name starts the chain: it votes in view 24.
+#[tokio::test]
+async fn v14_1_a_new_chain_that_waited_starts_with_one_floor_above_its_certificates() {
+    let dir = tempfile::tempdir().unwrap();
+    let genesis = QuorumCertificate::genesis();
+    let tc9 = quorum_tc(9, [0, 1, 2], genesis.clone());
+    let mut nodes = Vec::new();
+    for i in 0..N {
+        let path = log_of(&dir, i);
+        let mut waiting = tenure8_member(i, &path, None);
+        waiting
+            .orch
+            .engine
+            .process_view_cert_tc(tc9.clone())
+            .unwrap();
+        waiting.orch.engine.on_timeout().unwrap();
+        assert!(waiting.orch.engine.is_abstaining());
+        drop(waiting);
+        for floor in [0, 16] {
+            let error = floor_check(&path, Some(floor)).unwrap_err().to_string();
+            assert!(error.contains("least accepted floor is 17"), "{error}");
+        }
+        nodes.push(tenure8_member(i, &path, Some(17)));
+    }
+    let block = B256::repeat_byte(0xA1);
+    let tc16 = quorum_tc(16, [0, 1, 2], genesis);
+    for (i, node) in nodes.iter_mut().enumerate() {
+        assert!(!node.orch.engine.is_abstaining());
+        // Member 2 leads view 16, member 3 view 24.
+        if i != 2 {
+            assert_eq!(offer_after_tc(node, &tc9, block), [], "below the floor");
+        }
+        if i != 3 {
+            assert_eq!(offer_after_tc(node, &tc16, block), [(24, block)]);
+        }
+    }
+}
+
+/// A copy of the marked log from before the first vote is put back after the key
+/// voted in view 16. The entry record is still there: no second vote in 16, with
+/// or without the flag, and votes again in view 24.
+#[tokio::test]
+async fn v14_1_an_old_copy_of_the_marked_log_gives_no_second_vote() {
+    for floor in [None, Some(0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = log_of(&dir, 1);
+        let mut member = tenure8_member(1, &path, Some(0));
+        let copy = std::fs::read(&path).unwrap();
+        assert_eq!(copy.len(), 40);
+        let tc9 = quorum_tc(9, [0, 1, 2], QuorumCertificate::genesis());
+        let (first, second) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+        assert_eq!(offer_after_tc(&mut member, &tc9, first), [(16, first)]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+        drop(member);
+
+        std::fs::write(&path, copy).unwrap();
+        let mut member = tenure8_member(1, &path, floor);
+        assert_eq!(member.orch.engine.vote_floor(), 16);
+        assert_eq!(offer_after_tc(&mut member, &tc9, second), []);
+        let tc16 = quorum_tc(16, [0, 1, 2], QuorumCertificate::genesis());
+        assert_eq!(offer_after_tc(&mut member, &tc16, second), [(24, second)]);
+    }
 }

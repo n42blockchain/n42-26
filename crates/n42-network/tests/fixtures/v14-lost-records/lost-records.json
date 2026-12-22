@@ -1,5 +1,5 @@
 {
- "schema": "n42-v14-lost-records-2",
+ "schema": "n42-v14-lost-records-3",
  "rule": "S = max(highest view of a vote, second vote, Timeout or released block of its own, vote floor), taken anew at every answer. E = the highest enter() of the certificates that it holds and that verify. A member with E < S sends no report. An abstaining member sends no report. (Replaces S = the vote record alone in V14-1.)",
  "setup": {
   "members": 4,
@@ -338,6 +338,61 @@
       "view": 20,
       "enter": 24
      }
+    }
+   ]
+  },
+  {
+   "name": "a_start_refuses_a_floor_that_its_disk_contradicts",
+   "what": "Member 1 started a new chain with floor 0, voted in view 16 before any commit, and lost its vote record only. The certificate by which it entered view 16 is still on its disk. A floor is taken only if it is above every view that a header or a certificate on the disk shows.",
+   "steps": [
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "loses_vote_record": true,
+     "disk_shows_view": 16,
+     "starts": [
+      {
+       "floor": 0,
+       "accepted": false
+      },
+      {
+       "floor": 16,
+       "accepted": false
+      },
+      {
+       "floor": 17,
+       "accepted": true
+      },
+      {
+       "floor": 25,
+       "accepted": true
+      }
+     ],
+     "without_the_rule": {
+      "floor": 0,
+      "then": "member 1 votes B in view 16, its second Round-1 vote there"
+     }
+    },
+    {
+     "member": 1,
+     "operator_floor": 17
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
     }
    ]
   }

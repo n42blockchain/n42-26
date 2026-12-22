@@ -3,10 +3,12 @@
 //! The file sits beside `vote_log.bin` and holds the certificate the node
 //! entered its view by. The pin (1e35881, 2d323a1) never opens it, so the
 //! pin's journals (`vote_log.bin` at exactly 8/16/24/32 bytes, the
-//! `blocks.journal` frames, the snapshot JSON) keep their formats. One
-//! exception: a plan-`None` start writes the 40-byte journal-open marker into
-//! `vote_log.bin` (§5.1(b)), which pin 675a9448 refuses ("invalid vote log
-//! length 40"); such a data directory cannot be rolled back to the pin.
+//! `blocks.journal` frames, the snapshot JSON) keep their formats. Two
+//! exceptions, both a 40-byte `vote_log.bin`, which pin 675a9448 refuses
+//! ("invalid vote log length 40"). A plan-`None` start writes the journal-open
+//! marker (§5.1(b)); such a data directory cannot be rolled back to the pin. A
+//! Profile-1 start with floor 0 on a new chain writes the new-key marker
+//! (devlog-294); it is gone with the first vote, Timeout or floor recorded.
 //!
 //! Format: two fixed slots, A at offset 0 and B at [`SLOT_SIZE`]. A slot
 //! holds

@@ -14,10 +14,15 @@
 //!   `locked_qc.bin`, `committed_head.bin`, and the QC (or the TC's high QC) of
 //!   `view_entry.bin`. A QC's view is at or above its block's header view.
 //!
-//! The entry record also tells which view this member entered. It may have voted
-//! there, so a floor above 0 must reach that view ([`StoredViews::entered`]).
+//! Two records tell which views this member was in, and it may have voted there
+//! ([`StoredViews::entered`]): the certificate in `view_entry.bin` (written before
+//! the first signature in a view) and `timeout_count.bin`.
 //!
-//! The bundle's own bound (`q + 2`, `check_cp1_vote_floor`) is separate.
+//! The checkpoint (`cp1-anchor.json`, and the next block beside it, at or below its
+//! `q`) has its own, stricter bound: `q + 2`, `check_cp1_vote_floor`. The views in
+//! `consensus_state.json` beside its certificates are not read: on Profile 1 a
+//! snapshot without a vote record refuses every floor
+//! (`refuse_floor_for_lost_vote_log`), elsewhere the floor is raised to its view.
 
 use alloy_consensus::Header;
 use n42_chainspec::profile1::Profile1Header;
@@ -43,8 +48,8 @@ pub struct StoredFiles<'a> {
 }
 
 /// Everything the operator floor is held against. `enter` is `enter()` under
-/// the chain's leader schedule. A damaged entry record reads as absent, as it
-/// does everywhere else.
+/// the chain's leader schedule. A damaged entry or timeout-count record reads as
+/// absent, as it does everywhere else.
 pub fn stored_views<P>(
     provider: &P,
     files: &StoredFiles<'_>,
@@ -54,9 +59,13 @@ where
     P: BlockNumReader + HeaderProvider<Header = Header>,
 {
     let entry = load_view_entry(files.vote_log_path).certificate();
+    let timed_out = persistence::load_timeout_count(files.vote_log_path);
     Ok(StoredViews {
         block: highest_stored_view(provider, files)?,
-        entered: entry.as_ref().map_or(0, enter),
+        entered: entry
+            .as_ref()
+            .map_or(0, enter)
+            .max(timed_out.map_or(0, |(view, _)| view)),
     })
 }
 
@@ -158,8 +167,7 @@ mod tests {
     use alloy_primitives::B256;
     use n42_consensus::VoteLogWriter;
     use n42_consensus_service::persistence::{
-        FileVoteLog, JournalState, classify_journal, encode_committed_head,
-        refuse_floor_below_stored_view,
+        FileVoteLog, JournalState, check_stored_views, classify_journal, encode_committed_head,
     };
     use n42_primitives::consensus::{QuorumCertificate, TimeoutCertificate};
 
@@ -348,17 +356,30 @@ mod tests {
                 snapshot: None,
             };
             let journal = classify_journal(&path).unwrap();
-            refuse_floor_below_stored_view(&path, journal, Some(floor), true, || {
+            check_stored_views(&path, journal, Some(floor), true, || {
                 stored_views(&provider, &files, |cert| match cert {
                     EntryCertificate::Tc(tc) => schedule.view_after_tc(tc.view, 0),
                     other => panic!("{other:?}"),
                 })
             })
         };
-        assert!(start(12).is_err());
-        assert!(start(15).is_err());
-        start(16).unwrap();
-        start(0).unwrap();
+        for floor in [0, 12, 16] {
+            let error = start(floor).unwrap_err().to_string();
+            assert!(error.contains("least accepted floor is 17"), "{error}");
+        }
+        start(17).unwrap();
+
+        // After an abstaining start the same.
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+            .unwrap();
+        assert!(start(0).is_err());
+        assert!(start(16).is_err());
+        start(17).unwrap();
+        // A Timeout in a later view, entered without a certificate.
+        log.record_timeout_count(20, 1).unwrap();
+        assert!(start(20).is_err());
+        start(21).unwrap();
     }
 
     /// A block of `view` on genesis, made durable as an R2 vote does it.
@@ -396,7 +417,7 @@ mod tests {
         let journal = classify_journal(&path).unwrap();
         assert!(matches!(journal, JournalState::Present(_)));
         let check = |floor| {
-            refuse_floor_below_stored_view(&path, journal, Some(floor), true, || {
+            check_stored_views(&path, journal, Some(floor), true, || {
                 Ok(StoredViews {
                     block: Some(40),
                     entered: 0,

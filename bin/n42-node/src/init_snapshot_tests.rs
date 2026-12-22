@@ -266,7 +266,7 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         assert_eq!(stored, Some(pivot_view));
         assert!(pivot_view < written.anchor.q);
         let start = |floor| {
-            n42_consensus_service::persistence::refuse_floor_below_stored_view(
+            n42_consensus_service::persistence::check_stored_views(
                 &vote_log,
                 n42_consensus_service::persistence::JournalState::Missing,
                 Some(floor),

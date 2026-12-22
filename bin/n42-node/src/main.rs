@@ -3093,14 +3093,11 @@ fn main() {
             .filter(|qc| qc.view > 0);
         // §5.1(b) ruling: a marked all-zero vote log beside a durable lock
         // (a crash before the first vote record, or a voted log replaced by
-        // a marked empty one) signs nothing at or below the restart view. The
-        // same holds for a log marked "this key starts new" (devlog-294).
-        let marked_empty = journal_state
-            == persistence::JournalState::Present(persistence::VoteLogRecord::default())
-            || (journal_state == persistence::JournalState::Missing
-                && persistence::load_journal_open(&vote_log_path)
-                    .map_err(|e| eyre::eyre!("failed to read the journal-open marker: {e}"))?);
-        let hold_votes_through_restart = marked_empty && durable_lock.is_some();
+        // a marked empty one) signs nothing at or below the restart view.
+        let hold_votes_through_restart = journal_state == persistence::JournalState::Missing
+            && durable_lock.is_some()
+            && persistence::load_journal_open(&vote_log_path)
+                .map_err(|e| eyre::eyre!("failed to read the journal-open marker: {e}"))?;
 
         let initial_validator_infos = initial_validator_set.validator_infos();
         let startup_epoch_manager = build_epoch_manager(
@@ -5033,12 +5030,18 @@ fn main() {
                 let abstain_path =
                     profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
                 // An operator floor without a vote record must be above every
-                // view of a block stored here: a start script that still carries
-                // the new-chain floor 0 would otherwise say "never signed"
-                // again after the record is lost (devlog-294). Native headers
-                // carry no view.
+                // view that a block, a certificate or the entry record stored
+                // here names: a start script that still carries the new-chain
+                // floor 0 would otherwise say "never signed" again after the
+                // record is lost (devlog-294). A log that only says "this key
+                // starts new" is held against them too. Native headers carry no
+                // view.
+                let mut checked_start = persistence::CheckedStart {
+                    journal: journal_state,
+                    hold_through: 0,
+                };
                 if header_profile == N42HeaderProfile::Gov5H2 && !observer_mode && !follower_mode {
-                    persistence::refuse_floor_below_stored_view(
+                    checked_start = persistence::check_stored_views(
                         &vote_log_path,
                         journal_state,
                         operator_vote_floor,
@@ -5058,8 +5061,12 @@ fn main() {
                     )
                     .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
                 }
-                let vote_floor_plan =
-                    persistence::plan_vote_floor(journal_state, operator_vote_floor, abstain_path);
+                let journal_state = checked_start.journal;
+                let vote_floor_plan = checked_start.hold(persistence::plan_vote_floor(
+                    journal_state,
+                    operator_vote_floor,
+                    abstain_path,
+                ));
                 // An operator floor for a lost vote log beside a snapshot (a
                 // voting Profile-1 validator was refused above): no vote up
                 // to the snapshot's view.
@@ -5082,8 +5089,9 @@ fn main() {
                             eyre::eyre!("failed to journal the vote floor {floor}: {e}")
                         })?;
                         // Floor 0 says that this key starts new; the next start
-                        // must know it without the flag (devlog-294).
-                        if floor == 0 {
+                        // must know it without the flag (devlog-294). A node
+                        // that never abstains needs no marker.
+                        if floor == 0 && abstain_path {
                             persistence::record_new_key(&vote_log_path).map_err(|e| {
                                 eyre::eyre!("failed to journal the new-key marker: {e}")
                             })?;
@@ -6732,7 +6740,7 @@ mod am50_start_guard_tests {
         // The stored header views are checked before the floor is planned and
         // journalled (devlog-294).
         let stored = body
-            .find("persistence::refuse_floor_below_stored_view(")
+            .find("persistence::check_stored_views(")
             .expect("stored view check wired");
         assert!(stored < body.find("persistence::plan_vote_floor(").unwrap());
         let journalled = body.find("vote_log.record_vote_floor(floor)").unwrap();

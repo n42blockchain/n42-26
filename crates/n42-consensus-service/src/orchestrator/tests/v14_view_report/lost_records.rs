@@ -1,6 +1,6 @@
 //! The shared vectors for members that lose their vote record, schema
-//! `n42-v14-lost-records-2`; the file is a byte-exact copy of
-//! `vectors-next/lost-records-2.json`. Every step runs against this node's
+//! `n42-v14-lost-records-3`; the file is a byte-exact copy of
+//! `vectors-next/lost-records-3.json`. Every step runs against this node's
 //! engine, its responder and its requester.
 
 use super::*;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 const VECTORS: &str =
     include_str!("../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records.json");
-const VECTORS_SHA256: &str = "8ae2ba0dc94cbbe3aebf7cc92e6def71ac337bfc3846ce6de155a1d22373b5d4";
+const VECTORS_SHA256: &str = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b643b8b9328760c97";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -139,6 +139,20 @@ async fn run(vector: &Value) {
             };
             assert_eq!(shown, step["answer"], "{at}");
             nodes[member] = Some(asked);
+        } else if step["loses_vote_record"] == true {
+            // Only the vote log is lost. Every start of the step is tried on
+            // the same disk; one of them comes as the next step.
+            drop(nodes[member].take());
+            std::fs::remove_file(&path).unwrap();
+            for start in step["starts"].as_array().unwrap() {
+                let checked = floor_check(&path, start["floor"].as_u64());
+                assert_eq!(json!(checked.is_ok()), start["accepted"], "{at}: {start}");
+                if let Err(error) = checked {
+                    let least = step["disk_shows_view"].as_u64().unwrap() + 1;
+                    let least = format!("least accepted floor is {least}");
+                    assert!(error.to_string().contains(&least), "{at}: {error}");
+                }
+            }
         } else if step["loses_record"] == true {
             lose_record(nodes[member].take().unwrap(), &path);
             nodes[member] = Some(tenure8_member(member as u8, &path, None));
@@ -197,11 +211,11 @@ fn vectors() -> Vec<Value> {
     let digest = Sha256::digest(VECTORS.as_bytes());
     assert_eq!(alloy_primitives::hex::encode(digest), VECTORS_SHA256);
     let file: Value = serde_json::from_str(VECTORS).unwrap();
-    assert_eq!(file["schema"], "n42-v14-lost-records-2");
+    assert_eq!(file["schema"], "n42-v14-lost-records-3");
     assert_eq!(file["setup"]["members"], N);
     assert_eq!(file["setup"]["leader_tenure"], tenure8().tenure);
     let vectors = file["vectors"].as_array().unwrap().clone();
-    assert_eq!(vectors.len(), 3);
+    assert_eq!(vectors.len(), 4);
     vectors
 }
 

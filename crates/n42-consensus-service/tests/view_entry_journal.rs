@@ -1097,6 +1097,31 @@ fn a_pin_interlude_makes_the_next_start_a_first_upgrade() {
     assert!(matches!(entry, EntryCertificate::Tc(ref tc) if tc.view == 12));
 }
 
+/// devlog-294: pin 675a9448 refuses a log with the new-key marker and reads it
+/// again after the first record, whichever that is.
+#[test]
+fn the_pin_reads_a_new_key_log_after_its_first_record() {
+    type Record = fn(&FileVoteLog) -> n42_consensus::error::ConsensusResult<()>;
+    let records: [Record; 4] = [
+        |log| log.record_vote(5),
+        |log| log.record_commit_vote(5),
+        |log| log.record_timeout(5),
+        |log| log.record_vote_floor(5),
+    ];
+    for record in records {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        n42_consensus_service::persistence::record_new_key(&path).unwrap();
+        let error = load_vote_log(&path).unwrap_err().to_string();
+        assert!(error.contains("invalid vote log length 40"), "{error}");
+        record(&log).unwrap();
+        let ours = n42_consensus_service::persistence::load_vote_log(&path).unwrap();
+        assert_eq!(load_vote_log(&path).unwrap(), ours);
+        assert!(!ours.is_empty());
+    }
+}
+
 /// A fresh datadir is a fresh start.
 #[test]
 fn a_fresh_datadir_is_a_fresh_start() {
