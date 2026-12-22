@@ -2390,9 +2390,7 @@ impl ConsensusEngine {
         // P2P-OPEN row 3: copies are ranked by their justify view in the
         // buffer, so the justify is verified before it can rank (a forged
         // high one would otherwise push out the genuine copy).
-        if proposal.justify_qc.view > 0
-            && let Err(error) = self.verify_qc_any_domain_or_known(&proposal.justify_qc)
-        {
+        if let Err(error) = self.verify_justify(&proposal.justify_qc) {
             tracing::debug!(target: "n42::cl::engine",
                 view = proposal.view,
                 qc_view = proposal.justify_qc.view,
@@ -3422,10 +3420,13 @@ mod tests {
         }
     }
 
+    /// The genesis hash of [`enable_test_h2`]'s chain identity.
+    const TEST_H2_GENESIS: B256 = B256::repeat_byte(0x42);
+
     fn enable_test_h2(engine: &mut ConsensusEngine) {
         engine.enable_h2_v4_signing(H2V4ChainIdentity {
             chain_id: 1143,
-            genesis_hash: B256::repeat_byte(0x42),
+            genesis_hash: TEST_H2_GENESIS,
         });
     }
 
@@ -4558,7 +4559,7 @@ mod tests {
         engine
             .process_event(ConsensusEvent::BlockImportedWithParent {
                 block_hash,
-                parent_hash: B256::repeat_byte(0x01),
+                parent_hash: TEST_H2_GENESIS,
             })
             .expect("execution-valid import should release the H2 vote");
         let after_import: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -4618,7 +4619,7 @@ mod tests {
         engine
             .process_event(ConsensusEvent::BlockImportedWithParent {
                 block_hash,
-                parent_hash: B256::repeat_byte(0x01),
+                parent_hash: TEST_H2_GENESIS,
             })
             .expect("early execution-valid import should be cached");
         let proposal = signed_h2_test_proposal(&engine, 1, block_hash, 1, &sks[1]);
@@ -11575,6 +11576,126 @@ mod tests {
         }
     }
 
+    /// A justify for view 0 is the genesis QC or nothing: one signed by a
+    /// real quorum, one naming the genesis hash and one with a signer over the
+    /// zero hash are refused whatever the lock, for the current view and for
+    /// a view still to come, and no vote leaves.
+    #[test]
+    fn a_view_0_justify_other_than_the_genesis_qc_is_refused_whatever_the_lock() {
+        for p1 in [true, false] {
+            for lock_view in [0, 4] {
+                for view in [5, 6] {
+                    for forged in 0..3 {
+                        let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+                        let block = B256::repeat_byte(0x55);
+                        let parent = B256::repeat_byte(0x44);
+                        if lock_view > 0 {
+                            let lock = am33_qc(&engine, lock_view, parent, false, &sks, &vs);
+                            engine.adopt_qc_if_higher(&lock, false);
+                        }
+                        assert_eq!(engine.locked_qc().view, lock_view);
+                        let justify = match forged {
+                            0 => am33_qc(&engine, 0, parent, true, &sks, &vs),
+                            1 => QuorumCertificate {
+                                block_hash: B256::repeat_byte(0x42),
+                                ..QuorumCertificate::genesis()
+                            },
+                            _ => QuorumCertificate {
+                                signers: bitvec::bitvec![u8, bitvec::order::Msb0; 1, 0, 0, 0],
+                                ..QuorumCertificate::genesis()
+                            },
+                        };
+                        let proposal = v131_proposal(&engine, view, block, justify, &sks);
+                        let result = engine.process_event(ConsensusEvent::Message(
+                            ConsensusMessage::Proposal(proposal),
+                        ));
+                        let case = format!("p1={p1} lock={lock_view} view={view} forged={forged}");
+                        assert!(
+                            matches!(result, Err(ConsensusError::InvalidQC { view: 0, .. })),
+                            "{case}: {result:?}"
+                        );
+                        vej_import(&mut engine, block, parent);
+                        assert!(swapj_r1_votes(&mut rx).is_empty(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The genesis QC justifies a child of genesis only: on H2-v4 a block on
+    /// any other parent gets no vote, whether the import or the proposal
+    /// comes first. The signature bytes are not compared, nor is an all-zero
+    /// signer list told from an empty one.
+    #[test]
+    fn a_genesis_justify_votes_only_for_a_child_of_genesis() {
+        let genesis = B256::repeat_byte(0x42);
+        for import_first in [true, false] {
+            for (parent, votes) in [(genesis, 1), (B256::repeat_byte(0x44), 0)] {
+                let (mut engine, sks, _vs, mut rx) = swapj_engine(true);
+                assert!(matches!(
+                    engine.signing_profile,
+                    crate::protocol::quorum::ConsensusSigningProfile::H2V4(identity)
+                        if identity.genesis_hash == genesis
+                ));
+                let block = B256::repeat_byte(0x55);
+                if import_first {
+                    vej_import(&mut engine, block, parent);
+                }
+                let justify = QuorumCertificate {
+                    aggregate_signature: sks[0].sign(b"other"),
+                    signers: bitvec::bitvec![u8, bitvec::order::Msb0; 0; 4],
+                    ..QuorumCertificate::genesis()
+                };
+                let proposal = v131_proposal(&engine, 5, block, justify, &sks);
+                engine
+                    .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                        proposal,
+                    )))
+                    .unwrap();
+                if !import_first {
+                    vej_import(&mut engine, block, parent);
+                }
+                assert_eq!(
+                    swapj_r1_votes(&mut rx).len(),
+                    votes,
+                    "import_first={import_first} parent={parent}"
+                );
+                // Round 2 judges the block alike.
+                let linked = matches!(
+                    engine.commit_vote_ancestry(5, block),
+                    crate::protocol::proposal::CommitAncestry::Linked
+                );
+                assert_eq!(linked, votes == 1, "parent={parent}");
+            }
+        }
+    }
+
+    /// The Round-2 ancestry check on a block this node cast no Round-1 vote
+    /// for (it is below the vote floor): under a genesis justify, held or
+    /// carried by another copy, a child of genesis links and no other block.
+    #[test]
+    fn a_genesis_justify_links_a_commit_vote_only_to_a_child_of_genesis() {
+        use crate::protocol::proposal::CommitAncestry;
+        let block = B256::repeat_byte(0x55);
+        let other = B256::repeat_byte(0x44);
+        for (parent, expected) in [
+            (TEST_H2_GENESIS, CommitAncestry::Linked),
+            (other, CommitAncestry::NotLinked(other)),
+        ] {
+            let (mut engine, sks, _vs, mut rx) = swapj_engine(true);
+            engine.set_vote_floor(100);
+            swapj_send(&mut engine, 5, block, QuorumCertificate::genesis(), &sks);
+            vej_import(&mut engine, block, parent);
+            assert!(swapj_r1_votes(&mut rx).is_empty(), "below the floor");
+            assert_eq!(engine.commit_vote_ancestry(5, block), expected);
+
+            let pending = engine.pending_proposal.as_mut().unwrap();
+            pending.justify_block = B256::repeat_byte(0x66);
+            pending.alt_justifies = vec![(B256::ZERO, 0)];
+            assert_eq!(engine.commit_vote_ancestry(5, block), expected);
+        }
+    }
+
     /// A copy whose stale justify is below the lock fails the proposal rule
     /// on arrival and is not kept as an alternative.
     #[test]
@@ -12966,7 +13087,7 @@ mod tests {
         engine
             .process_event(ConsensusEvent::BlockImportedWithParent {
                 block_hash,
-                parent_hash: B256::repeat_byte(0x01),
+                parent_hash: TEST_H2_GENESIS,
             })
             .unwrap();
         assert!(e7a_votes(&drain(&mut rx)).is_empty(), "no vote in catch-up");
@@ -13035,7 +13156,7 @@ mod tests {
         engine
             .process_event(ConsensusEvent::BlockImportedWithParent {
                 block_hash,
-                parent_hash: B256::repeat_byte(0x01),
+                parent_hash: TEST_H2_GENESIS,
             })
             .unwrap();
         assert_eq!(e7a_votes(&drain(&mut rx)), vec![(1, block_hash)]);
@@ -14946,7 +15067,7 @@ mod tests {
             B256::repeat_byte(0x12),
             QuorumCertificate::genesis(),
         );
-        assert_first_block_voted(&mut engine, &mut rx, proposal, START_GENESIS_HASH);
+        assert_first_block_voted(&mut engine, &mut rx, proposal, TEST_H2_GENESIS);
     }
 
     /// A node restored at `view` with lock and committed QC `anchor_qc`
@@ -15008,24 +15129,29 @@ mod tests {
         }
     }
 
-    /// (ii) Restored from a CP1 bundle that carries no QC (lock and commit
-    /// QC are the genesis QC, restart in view 7): the first block, justified
-    /// by the genesis QC, is voted once the import reports the anchor block
-    /// as parent. Native and Profile 1.
+    /// (ii) Restored above genesis without a QC (lock and commit QC are the
+    /// genesis QC, restart in view 7), the first block justified by the
+    /// genesis QC on a parent that is not genesis. Native: voted. Profile 1:
+    /// no vote, the genesis QC justifies only a child of genesis (ruling,
+    /// 2026-12-22; the node also refuses such a start from a bundle).
     #[test]
-    fn start_restored_from_a_bundle_without_a_qc_votes_the_first_block() {
+    fn start_restored_without_a_qc_votes_the_first_block_on_native_only() {
         let anchor = B256::repeat_byte(0xC3);
-        for profile1 in [false, true] {
-            let (mut engine, sks, _vs, mut rx) =
-                start_restored(7, QuorumCertificate::genesis(), profile1);
-            let proposal = start_proposal(
-                &engine,
-                &sks,
-                7,
-                B256::repeat_byte(0xC4),
-                QuorumCertificate::genesis(),
-            );
-            assert_first_block_voted(&mut engine, &mut rx, proposal, anchor);
-        }
+        let block = B256::repeat_byte(0xC4);
+        let genesis_qc = QuorumCertificate::genesis;
+
+        let (mut engine, sks, _vs, mut rx) = start_restored(7, genesis_qc(), false);
+        let proposal = start_proposal(&engine, &sks, 7, block, genesis_qc());
+        assert_first_block_voted(&mut engine, &mut rx, proposal, anchor);
+
+        let (mut engine, sks, _vs, mut rx) = start_restored(7, genesis_qc(), true);
+        let proposal = start_proposal(&engine, &sks, 7, block, genesis_qc());
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )))
+            .expect("the proposal itself is valid");
+        vej_import(&mut engine, block, anchor);
+        assert!(e7a_votes(&drain(&mut rx)).is_empty());
     }
 }

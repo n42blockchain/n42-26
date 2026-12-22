@@ -5068,40 +5068,36 @@ fn main() {
                         info!(target: "n42::cli", ?state, "view entry journal");
                     }
                 }
-                // Cross-client rule: a CP1 start with neither a consensus
-                // journal nor a snapshot adopts the bundle's anchor Commit QC
-                // (stored and verified by the init) through the engine's QC
-                // jump: the orchestrator re-verifies it (commit domain, zero
-                // changes hash, genesis set) once the signing profile is set,
-                // locks on it and enters anchor_qc.view + 1, journalled as
-                // every jump. The vote floor set above stays: CP1 votes only
-                // from q + 2 up. Any journal wins: nothing is seeded. The QC
-                // is taken only when it binds to the snapshot this node holds
+                // Cross-client rule: a CP1 start whose restored lock is genesis
+                // adopts the bundle's anchor Commit QC (stored and verified by
+                // the init) through the engine's QC jump: the orchestrator
+                // re-verifies it (commit domain, zero changes hash, genesis
+                // set) once the signing profile is set, locks on it and enters
+                // anchor_qc.view + 1, journalled as every jump. The vote floor
+                // set above stays: CP1 votes only from q + 2 up. The QC is
+                // taken only when it binds to the snapshot this node holds
                 // (chain, genesis, QMDB base, canonical pivot, anchor block
-                // linked to the head); a bounded read, and any failure logs a
-                // line and the node starts as before (never refuses).
-                // `cp1_anchor_unbound`: the record does not bind to the
-                // snapshot this node holds; the stored next block is then
-                // not imported either.
-                let (cp1_anchor_qc, cp1_anchor_unbound) = if profile1_node
-                    && snapshot.is_none()
-                    && journal_state == persistence::JournalState::Missing
-                {
-                    match cp1_anchor::Cp1Anchor::read_bound_anchor_qc(
-                        &data_dir,
-                        full_node.provider.chain_spec().chain().id(),
-                        genesis_hash,
-                        qmdb_execution_base,
-                        |number| full_node.provider.block_hash(number).ok().flatten(),
-                    ) {
-                        Ok(qc) => (qc, false),
-                        Err(error) => {
-                            warn!(target: "n42::cli", %error, "CP1 anchor QC not adopted; starting without it");
-                            (None, true)
-                        }
-                    }
+                // linked to the head); a bounded read. Without it the start is
+                // refused: the engine would run with the genesis lock on a
+                // chain far past genesis (ruling, 2026-12-22). Neither the
+                // journal nor a snapshot shows that the anchor was adopted:
+                // the floor above is journalled before it, and a snapshot
+                // carries the durable lock, which stays genesis until this
+                // node's first CommitVote or commit (AM35).
+                let cp1_anchor_qc = if profile1_node && consensus_engine.locked_qc().view == 0 {
+                    cp1_anchor::require_anchor_qc(
+                        cp1_anchor::Cp1Anchor::read_bound_anchor_qc(
+                            &data_dir,
+                            full_node.provider.chain_spec().chain().id(),
+                            genesis_hash,
+                            qmdb_execution_base,
+                            |number| full_node.provider.block_hash(number).ok().flatten(),
+                        ),
+                        cp1_start.is_some(),
+                    )
+                    .map_err(|error| eyre::eyre!(error))?
                 } else {
-                    (None, false)
+                    None
                 };
 
                 let tx_chan_size = if low_mem { 256 } else { 4096 };
@@ -5482,20 +5478,13 @@ fn main() {
                     // CP1 next-block amendment: block P+1 stored by the
                     // init from the bundle's next-block.rlp, checked again
                     // here against the record; the orchestrator executes
-                    // it at start. A copy that fails the checks, or whose
-                    // record did not bind to this node's snapshot (the
-                    // anchor QC above), is removed and the node starts
-                    // without it (peers supply P+1).
+                    // it at start. A copy that fails the checks is removed and
+                    // the node starts without it (peers supply P+1).
                     if profile1_node
                         && let Some(record) = cp1_anchor::Cp1Anchor::read(&data_dir)?
                     {
                         let path = cp1_anchor::next_block_path(&data_dir);
-                        let stored = if cp1_anchor_unbound {
-                            Err("the CP1 record does not bind to this node's snapshot (anchor QC not adopted)".to_owned())
-                        } else {
-                            record.read_next_block(&data_dir)
-                        };
-                        match stored {
+                        match record.read_next_block(&data_dir) {
                             Ok(Some(block)) => {
                                 info!(target: "n42::cli", hash = %block.block_hash, number = block.header.number, "CP1 next block found; it is imported at start");
                                 orchestrator = orchestrator.with_cp1_next_block(block, path);
@@ -6671,6 +6660,9 @@ mod am50_start_guard_tests {
         let end = body.find("persistence::finish_vote_floor_request(").expect("request ended");
         let set = body.find("consensus_engine.set_vote_floor(floor)").unwrap();
         assert!(journalled < end && end < set);
+        // The CP1 anchor is required by the restored lock, not by a missing
+        // journal or snapshot (devlog-289).
+        assert!(body.contains("if profile1_node && consensus_engine.locked_qc().view == 0 {"));
         let restore = body.find("orchestrator.restore_restart_view()").unwrap();
         let guard = body
             .find("refuse_profile1_unverified_restart(\n                    profile1_node,")

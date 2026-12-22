@@ -13,7 +13,7 @@ use crate::profile1_header::Profile1ImportGate;
 use n42_chainspec::profile1::profile1_chain_spec;
 use n42_primitives::consensus::h2_v4_timeout_signing_message;
 
-fn gate() -> Profile1ImportGate {
+pub(super) fn gate() -> Profile1ImportGate {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../n42-chainspec/testdata/profile1/V1/genesis_8s.json");
     let json: serde_json::Value =

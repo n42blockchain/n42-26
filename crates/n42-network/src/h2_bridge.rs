@@ -28,6 +28,8 @@ pub enum H2BridgeError {
     InvalidBitmap,
     #[error("H2-v4 aggregate signature is malformed")]
     InvalidAggregateSignature,
+    #[error("H2-v4 QC for view 0 is not the genesis QC")]
+    NonGenesisViewZeroQc,
     #[error("H2-v4 participant profile does not support validator changes")]
     ValidatorChangesUnsupported,
 }
@@ -91,12 +93,17 @@ fn qc_to_h2(qc: &QuorumCertificate) -> Result<H2QuorumCertificate, H2BridgeError
 }
 
 fn qc_from_h2(qc: H2QuorumCertificate) -> Result<QuorumCertificate, H2BridgeError> {
-    if qc.view == 0
-        && qc.block_hash == B256::ZERO
-        && qc.aggregate_signature.is_empty()
-        && qc.signers_bitmap.is_empty()
-    {
-        return Ok(QuorumCertificate::genesis());
+    // No quorum signs for view 0. Every client sends its one QC, the genesis
+    // QC, as the zero hash, no signature and no bitmap, and refuses any other
+    // form (ruling, 2026-12-22).
+    if qc.view == 0 {
+        if qc.block_hash == B256::ZERO
+            && qc.aggregate_signature.is_empty()
+            && qc.signers_bitmap.is_empty()
+        {
+            return Ok(QuorumCertificate::genesis());
+        }
+        return Err(H2BridgeError::NonGenesisViewZeroQc);
     }
     let signature: [u8; 96] = qc
         .aggregate_signature
@@ -439,6 +446,82 @@ mod tests {
         assert_eq!(timeout.high_qc.view, 0);
         assert_eq!(timeout.high_qc.block_hash, B256::ZERO);
         assert!(timeout.high_qc.signers.is_empty());
+    }
+
+    /// A view-0 QC with a block hash, a signature or a bitmap, alone, is
+    /// refused at decode.
+    #[test]
+    fn a_view_0_qc_in_any_other_form_is_refused() {
+        let genesis = qc_to_h2(&QuorumCertificate::genesis()).unwrap();
+        assert!(qc_from_h2(genesis.clone()).is_ok());
+        let signature = key().sign_h2_v4(b"view-0").to_bytes().to_vec();
+        let mut hash = genesis.clone();
+        hash.block_hash = B256::repeat_byte(0x42);
+        let mut signed = genesis.clone();
+        signed.aggregate_signature = signature;
+        let mut bitmap = genesis;
+        bitmap.signers_bitmap = vec![4, 0, 0];
+        for other in [hash, signed, bitmap] {
+            assert_eq!(qc_from_h2(other), Err(H2BridgeError::NonGenesisViewZeroQc));
+        }
+    }
+
+    /// The first proposal of a chain as this node sends it: view 1, justified
+    /// by the genesis QC, which is the zero hash, an empty signature and an
+    /// empty bitmap on the wire. Printed as a vector for the other clients
+    /// (throwaway key; run with `--nocapture`).
+    #[test]
+    fn a_view_1_proposal_carries_the_empty_genesis_qc() {
+        let identity = H2V4ChainIdentity {
+            chain_id: 1143,
+            genesis_hash: B256::repeat_byte(0x42),
+        };
+        let block_hash = B256::repeat_byte(0x55);
+        let preimage = crate::h2_v4::proposal_signing_message(identity, 1, block_hash, B256::ZERO);
+        let signature = key().sign_h2_v4(&preimage);
+        let envelope = consensus_to_h2_v4(
+            identity,
+            &ConsensusMessage::Proposal(Proposal {
+                view: 1,
+                block_hash,
+                justify_qc: QuorumCertificate::genesis(),
+                proposer: 1,
+                signature: signature.clone(),
+                prepare_qc: None,
+                tx_root_hash: None,
+                validator_changes: None,
+            }),
+        )
+        .unwrap();
+        let wire = crate::h2_v4::encode_envelope(&envelope).unwrap();
+        let gossip = crate::h2_v4::encode_gossip(&envelope).unwrap();
+        // The justify in full: view u64, hash length and hash, then the two
+        // zero lengths of the signature and the bitmap.
+        let mut genesis_qc = vec![0u8; 8];
+        genesis_qc.extend_from_slice(&32u32.to_le_bytes());
+        genesis_qc.extend_from_slice(&[0u8; 32 + 4 + 4]);
+        assert_eq!(
+            wire.windows(genesis_qc.len())
+                .filter(|window| *window == genesis_qc)
+                .count(),
+            1
+        );
+        let decoded = crate::h2_v4::decode_gossip(&gossip, identity).unwrap();
+        assert_eq!(decoded, envelope);
+        let ConsensusMessage::Proposal(proposal) = consensus_from_h2_v4(decoded).unwrap() else {
+            panic!("expected a proposal");
+        };
+        assert_eq!(proposal.justify_qc, QuorumCertificate::genesis());
+        let hex = |bytes: &[u8]| alloy_primitives::hex::encode(bytes);
+        println!("chainId 1143");
+        println!("genesisHash {}", identity.genesis_hash);
+        println!("view 1 blockHash {block_hash} proposer 1");
+        println!("signerPublicKey 0x{}", hex(&key().public_key().to_bytes()));
+        println!("signingPreimage 0x{}", hex(&preimage));
+        println!("signature 0x{}", hex(&signature.to_bytes()));
+        println!("genesisQc 0x{}", hex(&genesis_qc));
+        println!("h2v4Envelope 0x{}", hex(&wire));
+        println!("gossipSnappy 0x{}", hex(&gossip));
     }
 
     #[test]

@@ -4,6 +4,7 @@ use n42_primitives::consensus::{
 };
 
 use super::qc_adopt::QcDomain;
+use super::quorum::ConsensusSigningProfile;
 use super::state_machine::{ConsensusEngine, EngineOutput, EquivocationKind, SignedMessage};
 use crate::error::{ConsensusError, ConsensusResult};
 
@@ -337,6 +338,30 @@ impl ConsensusEngine {
         self.adopt_qc_if_higher(qc, false);
     }
 
+    /// Verifies a proposal's justify QC. No quorum signs for view 0: the one
+    /// certificate of that view is the genesis QC, zero block hash and no
+    /// signer, which every client sends alike. Its signature bytes mean
+    /// nothing and are not compared (ruling, 2026-12-22).
+    /// Anything else naming view 0 is refused, whatever this node's lock and
+    /// however it is signed; that the genesis QC justifies only a child of
+    /// genesis is [`Self::extends_justify`]'s to check.
+    pub(super) fn verify_justify(&self, justify: &QuorumCertificate) -> ConsensusResult<()> {
+        if justify.view > 0 {
+            return self.verify_qc_any_domain_or_known(justify);
+        }
+        if justify.block_hash == B256::ZERO && justify.signers.not_any() {
+            return Ok(());
+        }
+        Err(ConsensusError::InvalidQC {
+            view: 0,
+            reason: format!(
+                "a justify QC for view 0 is the genesis QC only, got one with {} signers for block {}",
+                justify.signer_count(),
+                justify.block_hash
+            ),
+        })
+    }
+
     /// Processes a proposal from the leader.
     pub(super) fn process_proposal(&mut self, proposal: Proposal) -> ConsensusResult<()> {
         let view = self.round_state.current_view();
@@ -434,19 +459,19 @@ impl ConsensusEngine {
 
         // Verify the justify_qc's aggregate BLS signature to prevent a Byzantine leader
         // from injecting a forged QC that manipulates honest nodes' locked_qc.
-        // Genesis QC (view 0) is exempt — it has no real aggregate signatures.
+        // A view-0 justify is the genesis QC or refused
+        // ([`Self::verify_justify`]).
         // Uses verify_qc_any_domain_or_known because justify_qc may be either a
         // prepare QC or commit QC. Exact locally persisted QCs remain usable after
         // restart even when their validator-changes signing-domain cache is empty.
+        self.verify_justify(&proposal.justify_qc).map_err(|e| {
+            tracing::warn!(target: "n42::cl::proposal",
+                view, proposer = proposal.proposer, qc_view = proposal.justify_qc.view,
+                "rejecting proposal with invalid justify_qc: {e}"
+            );
+            e
+        })?;
         if proposal.justify_qc.view > 0 {
-            self.verify_qc_any_domain_or_known(&proposal.justify_qc)
-                .map_err(|e| {
-                    tracing::warn!(target: "n42::cl::proposal",
-                        view, proposer = proposal.proposer, qc_view = proposal.justify_qc.view,
-                        "rejecting proposal with invalid justify_qc: {e}"
-                    );
-                    e
-                })?;
             self.note_verified_qc(&proposal.justify_qc);
         }
 
@@ -742,8 +767,8 @@ impl ConsensusEngine {
         else {
             return CommitAncestry::Linked;
         };
-        // A genesis justify has no block to compare with.
-        if pending.justify_block == B256::ZERO {
+        // Without a genesis hash a genesis justify has nothing to compare with.
+        if pending.justify_block == B256::ZERO && self.genesis_hash().is_none() {
             return CommitAncestry::Linked;
         }
         // A parent not known here (the import has not completed, or never
@@ -754,15 +779,24 @@ impl ConsensusEngine {
         // The proposer's signature does not cover the justify: a relayed
         // copy may carry another one. A parent any kept copy's justify names
         // links.
-        if parent == pending.justify_block
-            || pending
-                .alt_justifies
-                .iter()
-                .any(|(block, _)| *block == parent)
+        let links = |justify_block: B256| {
+            justify_block == parent
+                || (justify_block == B256::ZERO && self.genesis_hash() == Some(parent))
+        };
+        if links(pending.justify_block)
+            || pending.alt_justifies.iter().any(|(block, _)| links(*block))
         {
             CommitAncestry::Linked
         } else {
             CommitAncestry::NotLinked(parent)
+        }
+    }
+
+    /// The chain's genesis block hash, known on H2-v4 only.
+    fn genesis_hash(&self) -> Option<B256> {
+        match self.signing_profile {
+            ConsensusSigningProfile::H2V4(identity) => Some(identity.genesis_hash),
+            _ => None,
         }
     }
 
@@ -1100,7 +1134,9 @@ impl ConsensusEngine {
     /// refuses exactly this (`extendsJustify`); it wedges instead when a
     /// Rust quorum does not.
     ///
-    /// A genesis justify (no block) has nothing to compare with, but the
+    /// A genesis justify names no block: on H2-v4, where the engine knows the
+    /// genesis hash, the block's parent must be genesis. The other profiles
+    /// carry no genesis hash and have nothing to compare with. Either way the
     /// vote still waits for an import that reports the block with a parent:
     /// parentless evidence (block data alone, `N42_COLOCATED_VOTE`) never
     /// releases a vote, not even in the first view (#166 delta review
@@ -1113,7 +1149,19 @@ impl ConsensusEngine {
             return true;
         };
         if pending.justify_block == B256::ZERO {
-            return self.known_parent(block_hash).is_some();
+            let Some(parent) = self.known_parent(block_hash) else {
+                return false;
+            };
+            if let Some(genesis) = self.genesis_hash()
+                && parent != genesis
+            {
+                tracing::warn!(target: "n42::interop::h2v4",
+                    view = pending.view, %block_hash, %parent, %genesis,
+                    "import-gated vote REFUSED: the justify is the genesis QC and the block's parent is not genesis"
+                );
+                return false;
+            }
+            return true;
         }
         let Some(parent) = self.known_parent(block_hash) else {
             // The block's parent has to be the justify block, so a parent

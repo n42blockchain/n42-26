@@ -54,13 +54,34 @@ pub struct Cp1Anchor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_block_hash: Option<B256>,
     /// The anchor Commit QC (`commit-qc.bin`'s QC, SSZ-encoded), verified by
-    /// the init. A start without a consensus snapshot adopts it through the
+    /// the init. A start whose restored lock is genesis adopts it through the
     /// engine's QC jump, so the node starts at `anchor_qc_view + 1` instead
     /// of view 1. Absent in records written before the rule. Kept as raw
     /// JSON (a `0x` hex string when well formed) so that a malformed value
-    /// never fails the record itself: the start then only skips the seeding.
+    /// never fails the record itself, only a start that needs the QC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_qc: Option<serde_json::Value>,
+}
+
+/// What a Profile-1 start whose restored lock is genesis does with the outcome
+/// of [`Cp1Anchor::read_bound_anchor_qc`]: a start from a bundle
+/// (`bundle_start`) goes on only with the bound anchor QC; one without a
+/// bundle has none. `Err` refuses the start.
+#[allow(dead_code)]
+pub fn require_anchor_qc(
+    read: Result<Option<n42_primitives::consensus::QuorumCertificate>, String>,
+    bundle_start: bool,
+) -> Result<Option<n42_primitives::consensus::QuorumCertificate>, String> {
+    let reason = match read {
+        Ok(None) if bundle_start => {
+            "the record of the bundle this node was started from carries none".to_owned()
+        }
+        Ok(qc) => return Ok(qc),
+        Err(error) => error,
+    };
+    Err(format!(
+        "CP1 anchor QC not adopted: {reason}; refusing to start with the genesis lock. To recover, keep this data directory aside and initialise a new one from a bundle, with a vote floor above every view this key ever signed in"
+    ))
 }
 
 impl Cp1Anchor {
@@ -146,8 +167,8 @@ impl Cp1Anchor {
 
     /// The anchor Commit QC to seed a start with, read only when it binds to
     /// the snapshot this node holds; `Ok(None)` when there is no record or it
-    /// carries no QC. `Err` gives the reason the start skips the seeding (the
-    /// caller warns and starts as without the rule; it never refuses).
+    /// carries no QC. `Err` gives the reason it does not bind; the node then
+    /// refuses the start, as it does for a record without a QC.
     ///
     /// The QC binds when all of these hold:
     /// - the record is at most [`CP1_ANCHOR_SEED_MAX_BYTES`] (checked before
@@ -241,7 +262,7 @@ impl Cp1Anchor {
                     || anchor.next_block_hash != Some(anchor.anchor_block_hash)
                 {
                     return Err(format!(
-                        "the anchor QC names block {} {}, which is not P+1 = {} (child {:?}) and not in the node's canonical chain",
+                        "the anchor QC names block {} {}, which is not P+1 = {} (child {:?}) and not in the node's canonical chain; this node starts only from a bundle whose anchor block is P+1, the block after its pivot",
                         anchor.anchor_block_number,
                         anchor.anchor_block_hash,
                         anchor.pivot_number + 1,
