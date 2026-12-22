@@ -22,6 +22,7 @@
 //! and is in the engine tree, by the time its state is opened.
 
 use super::recover_ahead::Prepared;
+use crate::payload_convert;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{ExecutionData, PayloadStatus};
 use n42_execution::{N42EvmConfig, parallel_build};
@@ -229,16 +230,24 @@ impl FollowerImport {
         );
         match imported {
             Ok((output, stats)) => {
-                let senders = match (&self.ahead, Arc::try_unwrap(list)) {
-                    (_, Ok(list)) if !recovered_ahead => list.senders,
-                    (Some(ahead), Ok(mut list)) => {
+                let senders = match Arc::try_unwrap(list) {
+                    Ok(mut list) => {
                         let senders = std::mem::take(&mut list.senders);
-                        ahead.retire(Arc::new(list));
+                        if payload_convert::mode() == payload_convert::Mode::Reuse {
+                            // The engine converts the same payload next.
+                            let raw = if recovered_ahead {
+                                list.raw
+                            } else {
+                                payload.payload.transactions().clone()
+                            };
+                            payload_convert::file(hash, raw, list.transactions);
+                        } else if let (true, Some(ahead)) = (recovered_ahead, &self.ahead) {
+                            ahead.retire(Arc::new(list));
+                        }
                         senders
                     }
-                    (_, Ok(list)) => list.senders,
                     // Its run is still letting go of it.
-                    (_, Err(list)) => list.senders.clone(),
+                    Err(list) => list.senders.clone(),
                 };
                 if let Some(ahead) = &self.ahead {
                     ahead.file_parent(payload, &output);
@@ -312,11 +321,12 @@ impl FollowerImport {
     }
 
     /// Drops the output filed for `hash` when the engine did not take it,
-    /// and the transactions' root filed with it.
+    /// and the transactions and their root filed with it.
     pub fn discard(hash: &B256) {
         drop(reth_evm::payload_cache::take_payload_execution::<CachedExecution>(hash));
         reth_evm::payload_cache::remove_payload_transactions_root(hash);
         crate::import_keys::forget(hash);
+        payload_convert::forget(hash);
     }
 }
 

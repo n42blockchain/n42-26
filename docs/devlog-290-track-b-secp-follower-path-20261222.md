@@ -88,4 +88,16 @@ Raw notes: `/data/n42-build/perf/n42-26/TB*-*.md`, `DESIGN-follower-chain-202612
   while the root is computed. The frame names the header's root, so it is used only when the computed root is that one; the write and fsync stay
   where they were, after admission. A thread that does not start leaves the encoding to the old place. The test compares the WAL bytes of both ways.
   File: `n42-node/src/qmdb_state_root.rs`.
-- Next: reuse of the decoded transactions (reth patch).
+- Next: reuse of the decoded transactions (done in section 7, without a reth patch).
+
+## 7. The payload conversion (2026-12-22, offline only)
+
+- **Where the time goes.** 190,000 legacy transfers, 8 rayon threads: `payload-convert` takes 28-32 ms with the transactions root filed (106-117 ms
+  without). About 15 ms is one thread gathering 336-byte transactions out of the workers' lists (`collect::<Result<Vec<_>, _>>` is not indexed);
+  the decoding itself is 5 ms. The fork and pre-execution checks are under 2 ms together. The live 40-43 ms wait is longer than this bench explains.
+- **`N42_PAYLOAD_CONVERT=parallel|reuse` (default off).** `parallel` decodes each transaction into its place (5-7 ms in all). `reuse` takes the
+  list the parallel import decoded, if it was decoded from exactly the payload's bytes (about 1 ms), else it decodes. Both run upstream's own
+  fork-check functions in upstream's order; the native hash is still checked over the rebuilt header. File: `n42-node/src/payload_convert.rs`.
+- Alternative rejected: patching the collect in reth. It would save the same 15 ms but not the decoding, and needs a new patch in the set.
+- Bench: `cargo test --release -p n42-node --lib convert_cost -- --ignored --nocapture`. Raw notes: `CONVERT-SPLIT-20261222.md`.
+- Next: a leg with `N42_PAYLOAD_CONVERT=reuse`, reading `n42_payload_convert_total{source}` and `await_convert`.

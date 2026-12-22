@@ -1,3 +1,4 @@
+use crate::payload_convert;
 use alloy_primitives::{B256, Bytes, U256, keccak256};
 use alloy_rpc_types_engine::{ExecutionData, PayloadAttributes, PayloadError};
 use n42_consensus::{
@@ -71,6 +72,20 @@ where
         &self,
         payload: ExecutionData,
     ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
+        self.convert_with(payload, payload_convert::mode())
+    }
+}
+
+impl<ChainSpec> N42EngineValidator<ChainSpec>
+where
+    ChainSpec: reth_chainspec::EthChainSpec + EthereumHardforks + 'static,
+{
+    /// The conversion, with the standard block made as `mode` says.
+    pub(crate) fn convert_with(
+        &self,
+        payload: ExecutionData,
+        mode: payload_convert::Mode,
+    ) -> Result<SealedBlock<N42Block>, NewPayloadError> {
         if self.header_profile == N42HeaderProfile::Ethereum {
             return self
                 .payload
@@ -128,6 +143,20 @@ where
         // the standard and the native hash are still checked against the
         // rebuilt headers.
         let cached_root = reth_evm::payload_cache::payload_transactions_root(&expected_hash);
+        if mode != payload_convert::Mode::Upstream {
+            drop(prepare_timer);
+            let standard_timer = PayloadConversionTimer::new("standard_block");
+            let standard = payload_convert::standard_block(
+                self.payload.chain_spec().as_ref(),
+                standard_payload,
+                &expected_hash,
+                cached_root,
+                mode,
+            )?;
+            drop(standard_timer);
+            let _native_timer = PayloadConversionTimer::new("native_header_bind");
+            return bind_native_header(standard, original_extra, expected_hash, profile1);
+        }
         let standard_header = match cached_root {
             Some(root) => standard_payload
                 .payload
@@ -164,21 +193,36 @@ where
         let standard = standard?;
         drop(standard_timer);
         let _native_timer = PayloadConversionTimer::new("native_header_bind");
-        if profile1 {
-            let mut block = standard.into_block();
-            block.header.extra_data = original_extra;
-            let header = bind_profile1_header(&block, expected_hash)
-                .ok_or_else(|| not_profile1_shape(expected_hash))?;
-            return Ok(SealedBlock::new_unchecked(
-                N42Block {
-                    header,
-                    body: block.body,
-                },
-                expected_hash,
-            ));
-        }
-        bind_gov5_h2_header(standard.into_block(), original_extra, expected_hash)
+        bind_native_header(
+            standard.into_block(),
+            original_extra,
+            expected_hash,
+            profile1,
+        )
     }
+}
+
+/// Gives a standard block rebuilt from a payload the native header
+/// `expected_hash` commits to, or refuses it.
+fn bind_native_header(
+    mut block: N42Block,
+    original_extra: Bytes,
+    expected_hash: B256,
+    profile1: bool,
+) -> Result<SealedBlock<N42Block>, NewPayloadError> {
+    if !profile1 {
+        return bind_gov5_h2_header(block, original_extra, expected_hash);
+    }
+    block.header.extra_data = original_extra;
+    let header = bind_profile1_header(&block, expected_hash)
+        .ok_or_else(|| not_profile1_shape(expected_hash))?;
+    Ok(SealedBlock::new_unchecked(
+        N42Block {
+            header,
+            body: block.body,
+        },
+        expected_hash,
+    ))
 }
 
 /// The refusal of a payload on a Profile-1 chain whose hash is not that of a

@@ -34,6 +34,7 @@ pub mod p1_network;
 pub mod packet_builder;
 mod parallel_payload;
 pub mod payload;
+mod payload_convert;
 pub mod pool;
 pub mod qmdb_read_status;
 pub mod qmdb_read_view;
@@ -134,6 +135,9 @@ pub fn validate_state_root_bypass_flags(
 
 #[cfg(all(test, unix))]
 mod exec_cost_bench;
+
+#[cfg(test)]
+mod convert_cost_bench;
 
 #[cfg(test)]
 mod persist_cost_bench;
