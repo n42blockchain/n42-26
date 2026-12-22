@@ -1,6 +1,6 @@
 //! The shared vectors for members that lose their vote record, schema
-//! `n42-v14-lost-records-1`; the file is a byte-exact copy of
-//! `vectors-next/lost-records.json`. Every step runs against this node's
+//! `n42-v14-lost-records-2`; the file is a byte-exact copy of
+//! `vectors-next/lost-records-2.json`. Every step runs against this node's
 //! engine, its responder and its requester.
 
 use super::*;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 const VECTORS: &str =
     include_str!("../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records.json");
-const VECTORS_SHA256: &str = "2219c0e4dd5cc690f92cb1e04c36f420bbb7f6f5139a505c06ee979d1f28a323";
+const VECTORS_SHA256: &str = "8ae2ba0dc94cbbe3aebf7cc92e6def71ac337bfc3846ce6de155a1d22373b5d4";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -35,6 +35,9 @@ fn described(node: &Node, body: &[u8], nonce: B256) -> Value {
     match (report.kind, report.cert_view) {
         (ReportCertKind::VoteQc, 0) => {
             json!({"v_m": report.v_m, "cert": "genesis QC", "enter": report.enter})
+        }
+        (ReportCertKind::VoteQc, view) => {
+            json!({"v_m": report.v_m, "cert": "PrepareQC", "view": view, "enter": report.enter})
         }
         (ReportCertKind::Tc, view) => {
             json!({"v_m": report.v_m, "cert": "TC", "view": view, "enter": report.enter})
@@ -116,7 +119,27 @@ async fn run(vector: &Value) {
 
         let member = step["member"].as_u64().unwrap() as usize;
         let path = log_of(&dir, member as u8);
-        if step["loses_record"] == true {
+        if let Some(start) = step["restarts_with"].as_object() {
+            // A start with a vote record, in a view above its certificate.
+            drop(nodes[member].take());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            log.record_vote(start["voted"].as_u64().unwrap()).unwrap();
+            drop(log);
+            let lock = vote_qc(start["lock"].as_u64().unwrap());
+            let view = start["view"].as_u64().unwrap();
+            nodes[member] = Some(restarted_member(member as u8, &path, view, lock));
+        } else if step["is_asked"] == true {
+            let mut asked = nodes[member].take().unwrap();
+            let asker = nodes[0].as_ref().unwrap();
+            let nonce = B256::repeat_byte(number as u8 + 1);
+            let shown = match answer(&mut asked, asker.peer, nonce).await {
+                Some(body) => described(asker, &body, nonce),
+                None => Value::Null,
+            };
+            assert_eq!(shown, step["answer"], "{at}");
+            nodes[member] = Some(asked);
+        } else if step["loses_record"] == true {
             lose_record(nodes[member].take().unwrap(), &path);
             nodes[member] = Some(tenure8_member(member as u8, &path, None));
         } else if let Some(floor) = step["operator_floor"].as_u64() {
@@ -174,11 +197,11 @@ fn vectors() -> Vec<Value> {
     let digest = Sha256::digest(VECTORS.as_bytes());
     assert_eq!(alloy_primitives::hex::encode(digest), VECTORS_SHA256);
     let file: Value = serde_json::from_str(VECTORS).unwrap();
-    assert_eq!(file["schema"], "n42-v14-lost-records-1");
+    assert_eq!(file["schema"], "n42-v14-lost-records-2");
     assert_eq!(file["setup"]["members"], N);
     assert_eq!(file["setup"]["leader_tenure"], tenure8().tenure);
     let vectors = file["vectors"].as_array().unwrap().clone();
-    assert_eq!(vectors.len(), 2);
+    assert_eq!(vectors.len(), 3);
     vectors
 }
 

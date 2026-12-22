@@ -1,6 +1,6 @@
 {
- "schema": "n42-v14-lost-records-1",
- "rule": "S = max(highest view signed by the vote record, vote floor). A member with E < S sends no report. An abstaining member sends no report. (Replaces S = the vote record alone in V14-1.)",
+ "schema": "n42-v14-lost-records-2",
+ "rule": "S = max(highest view of a vote, second vote, Timeout or released block of its own, vote floor), taken anew at every answer. E = the highest enter() of the certificates that it holds and that verify. A member with E < S sends no report. An abstaining member sends no report. (Replaces S = the vote record alone in V14-1.)",
  "setup": {
   "members": 4,
   "f": 1,
@@ -13,7 +13,7 @@
    "A": "of view 16, on P",
    "B": "of view 16, on P"
   },
-  "note": "Member 3 has received nothing, and holds the genesis QC only. Member 2 lies: it takes part in TC(9), and later answers as if it knew nothing. TC(9) is signed by 0, 1 and 2 and carries PrepareQC(8), and only member 1 received it. An operator floor is VAT(L) + 1 for the last signed view L."
+  "note": "Member 3 has received nothing, and holds the genesis QC only. Member 2 lies: it takes part in TC(9), and later answers as if it knew nothing. TC(9) is signed by 0, 1 and 2 and carries PrepareQC(8), and only member 1 received it at first; the liar gives it to member 0 later. TC(16) is signed by 0, 1 and 2. An operator floor is VAT(L) + 1 for the last signed view L."
  },
  "vectors": [
   {
@@ -99,6 +99,22 @@
      "offered": "B",
      "view": 16,
      "votes": false
+    },
+    {
+     "member": 0,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 16
     },
     {
      "member": 0,
@@ -220,6 +236,22 @@
     {
      "member": 0,
      "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 0,
+     "receives": "TC",
      "view": 16,
      "enters": 24
     },
@@ -250,6 +282,62 @@
      "offered": "B",
      "view": 16,
      "votes": false
+    }
+   ]
+  },
+  {
+   "name": "timeout_after_the_start_silences",
+   "what": "Member 3 joined others that gave up, so its record has view 20 and no certificate that leads there. It may answer after the start, as it signed nothing above view 9. Then it signs Timeout(20), and is silent until it holds a certificate that enters view 20 or a later one.",
+   "steps": [
+    {
+     "member": 3,
+     "restarts_with": {
+      "view": 20,
+      "voted": 8,
+      "lock": 8
+     }
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": {
+      "v_m": 9,
+      "cert": "PrepareQC",
+      "view": 8,
+      "enter": 9
+     }
+    },
+    {
+     "member": 3,
+     "signs": "Timeout",
+     "view": 20
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": null,
+     "if_S_were_taken_at_the_start": {
+      "v_m": 9,
+      "cert": "PrepareQC",
+      "view": 8,
+      "enter": 9
+     }
+    },
+    {
+     "member": 3,
+     "receives": "TC",
+     "view": 20,
+     "enters": 24
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": {
+      "v_m": 24,
+      "cert": "TC",
+      "view": 20,
+      "enter": 24
+     }
     }
    ]
   }
