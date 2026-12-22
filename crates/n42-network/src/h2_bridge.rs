@@ -28,6 +28,8 @@ pub enum H2BridgeError {
     InvalidBitmap,
     #[error("H2-v4 aggregate signature is malformed")]
     InvalidAggregateSignature,
+    #[error("H2-v4 QC for view 0 is not the genesis QC")]
+    NonGenesisViewZeroQc,
     #[error("H2-v4 participant profile does not support validator changes")]
     ValidatorChangesUnsupported,
 }
@@ -91,12 +93,17 @@ fn qc_to_h2(qc: &QuorumCertificate) -> Result<H2QuorumCertificate, H2BridgeError
 }
 
 fn qc_from_h2(qc: H2QuorumCertificate) -> Result<QuorumCertificate, H2BridgeError> {
-    if qc.view == 0
-        && qc.block_hash == B256::ZERO
-        && qc.aggregate_signature.is_empty()
-        && qc.signers_bitmap.is_empty()
-    {
-        return Ok(QuorumCertificate::genesis());
+    // No quorum signs for view 0. Every client sends its one QC, the genesis
+    // QC, as the zero hash, no signature and no bitmap, and refuses any other
+    // form (ruling, 2026-12-22).
+    if qc.view == 0 {
+        if qc.block_hash == B256::ZERO
+            && qc.aggregate_signature.is_empty()
+            && qc.signers_bitmap.is_empty()
+        {
+            return Ok(QuorumCertificate::genesis());
+        }
+        return Err(H2BridgeError::NonGenesisViewZeroQc);
     }
     let signature: [u8; 96] = qc
         .aggregate_signature
@@ -439,6 +446,24 @@ mod tests {
         assert_eq!(timeout.high_qc.view, 0);
         assert_eq!(timeout.high_qc.block_hash, B256::ZERO);
         assert!(timeout.high_qc.signers.is_empty());
+    }
+
+    /// A view-0 QC with a block hash, a signature or a bitmap, alone, is
+    /// refused at decode.
+    #[test]
+    fn a_view_0_qc_in_any_other_form_is_refused() {
+        let genesis = qc_to_h2(&QuorumCertificate::genesis()).unwrap();
+        assert!(qc_from_h2(genesis.clone()).is_ok());
+        let signature = key().sign_h2_v4(b"view-0").to_bytes().to_vec();
+        let mut hash = genesis.clone();
+        hash.block_hash = B256::repeat_byte(0x42);
+        let mut signed = genesis.clone();
+        signed.aggregate_signature = signature;
+        let mut bitmap = genesis;
+        bitmap.signers_bitmap = vec![4, 0, 0];
+        for other in [hash, signed, bitmap] {
+            assert_eq!(qc_from_h2(other), Err(H2BridgeError::NonGenesisViewZeroQc));
+        }
     }
 
     /// The first proposal of a chain as this node sends it: view 1, justified

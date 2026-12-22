@@ -17,8 +17,13 @@ future proposals had the same exemption.
 The genesis QC carries the zero block hash, not the genesis hash: gov5's `GenesisQC()`, n42-rs and this node all send
 it that way, and a QC naming the genesis hash is refused like any other.
 
-Not covered: the high QC of a Timeout or a TC. `verify_embedded_qc` still takes any view-0 QC while the lock is at
-genesis; it raises no lock and justifies no vote.
+The H2-v4 decoder (`qc_from_h2`) is stricter, for every QC of a message: a view-0 QC with a hash, a signature or a
+bitmap is refused, as n42-rs does (`NonGenesisViewZeroQc`). Done only after a view-1 proposal from each client's own
+encoder showed the same bytes: view 0, hash length 32, the zero hash, signature length 0, bitmap length 0. Each client
+decodes the other two's.
+
+The engine itself still takes any view-0 QC as the high QC of a Timeout or a TC while the lock is at genesis
+(`verify_embedded_qc`); it raises no lock and justifies no vote, and from the H2-v4 wire only the genesis QC arrives.
 
 ## A start from a CP1 bundle
 
@@ -48,6 +53,7 @@ anchor is a later block. `anchor_block_number` in the bundle's manifest shows it
 - `a_cp1_start_refuses_a_view_0_justify_before_the_first_commit`
 - `a_profile1_start_without_its_cp1_anchor_is_refused`, `a_bundle_start_needs_its_bound_anchor_qc`,
   `a_cp1_anchor_below_the_restart_view_still_becomes_the_lock`
+- `a_view_0_qc_in_any_other_form_is_refused`
 - `a_view_1_proposal_carries_the_empty_genesis_qc` (prints the wire vector for the other clients)
 - `an_empty_beacon_root_and_a_signed_view_0_qc_are_refused_before_the_vote` (header half, unchanged code)
 - `odd_digit_storage_and_a_base_fee_over_u64_are_refused` (genesis parsing, unchanged code)
