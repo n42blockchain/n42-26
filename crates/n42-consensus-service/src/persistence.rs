@@ -915,10 +915,11 @@ pub fn plan_vote_floor(
 /// Call before the vote log is opened (opening creates it).
 ///
 /// Lost: the file is absent or empty (every start creates it before the first
-/// snapshot can be saved), or the snapshot records votes while the log holds
-/// no vote and no floor. An abstaining start after the loss leaves exactly
-/// that, with [`n42_consensus::VOTE_FLOOR_UNKNOWN`] as the floor and maybe a
-/// Timeout view; a collected floor in the log ends it.
+/// snapshot can be saved); or the log holds no vote and an earlier start
+/// abstained on it ([`n42_consensus::VOTE_FLOOR_UNKNOWN`]) without collecting
+/// a floor, whatever the snapshot records, because the key may have voted
+/// after it; or the log holds no vote and no floor while the snapshot records
+/// votes. A collected floor in the log ends it.
 pub fn refuse_floor_for_lost_vote_log(
     vote_log_path: &Path,
     operator_floor: Option<u64>,
@@ -938,8 +939,9 @@ pub fn refuse_floor_for_lost_vote_log(
     if !absent {
         let log = load_vote_log(vote_log_path)?;
         let no_vote = log.last_voted_view == 0 && log.last_commit_voted_view == 0;
-        let no_floor = matches!(log.vote_floor, 0 | n42_consensus::VOTE_FLOOR_UNKNOWN);
-        if voted == 0 || !no_vote || !no_floor {
+        let abstained = log.vote_floor == n42_consensus::VOTE_FLOOR_UNKNOWN;
+        let lost_votes = voted > 0 && log.vote_floor == 0;
+        if !no_vote || !(abstained || lost_votes) {
             return Ok(());
         }
     }
@@ -1877,7 +1879,9 @@ mod tests {
                 _ => log.record_timeout(41).unwrap(),
             }
             assert!(refused(&voted) && refused(&commit_voted), "{step}");
-            assert!(!refused(&quiet), "{step}: the key never voted");
+            // After an abstaining start the snapshot's silence proves nothing:
+            // the key may have voted after it.
+            assert_eq!(refused(&quiet), step > 0, "{step}");
         }
         let error = refuse_floor_for_lost_vote_log(&path, Some(5000), Some(&voted))
             .unwrap_err()
@@ -1886,7 +1890,7 @@ mod tests {
         assert!(error.contains("above everything its key ever signed"), "{error}");
         // The floor the abstaining start collected is journalled.
         log.record_vote_floor(60).unwrap();
-        assert!(!refused(&voted));
+        assert!(!refused(&voted) && !refused(&quiet));
         // The log that belongs to the snapshot.
         for commit in [false, true] {
             let own = dir.path().join(format!("own-{commit}.bin"));

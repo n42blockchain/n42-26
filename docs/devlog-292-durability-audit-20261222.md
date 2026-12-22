@@ -33,9 +33,11 @@ floor. So a voting Profile-1 member with an operator floor is refused; the text 
 with a floor above everything the key signed. Without an operator floor the standard's rule stays (AM43, V14-1): the node
 abstains and collects its floor.
 
-"Lost" means: the file is absent or empty; or the snapshot records votes while the log's two vote clocks are 0 and its floor
-is 0 or `VOTE_FLOOR_UNKNOWN`. The second form closes a two-step way around the refusal: an abstaining start creates a new log
-with the unknown-floor marker, and a later start with a floor must still be refused. A collected floor in the log is accepted.
+"Lost" means one of three things: the file is absent or empty; or the log holds no vote and still carries
+`VOTE_FLOOR_UNKNOWN`, whatever the snapshot records; or the log holds no vote and no floor while the snapshot records votes. The
+second form closes a two-step way around the refusal: an abstaining start creates a new log with that marker, and a later start
+with a floor must still be refused, also when the last snapshot shows no vote, because the key may have voted after it. A
+collected floor in the log is accepted.
 Outside Profile 1 the operator floor is raised to the snapshot's view instead.
 
 Why the collected floor bounds what this key signed. Let s be the highest view the key signed in. It entered s, or a view above s, by a certificate: QC(c) with c + 1 >= s, or TC(t) with VAT(t) >= s. If it entered by an f+1 join, one of the f+1 signers is correct and was already in a view >= s; take the first correct member that entered any view >= s: it had no such signer before it, so it entered by a QC or a TC. That certificate has 2f+1 signers. Without this key at least 2f of them are among the 3f other members, and 2f+1 of those report, so at least f+1 reporters signed in c (or t), and one of them is correct. A correct member answers only with a certificate that enters at or above every view it signed in (view_reports_backed and the check against signed_watermark in build_view_report). So N0 >= c (or t), and because VAT is monotone and VAT(v) >= v + 1, the floor VAT(N0) >= s. The key votes and proposes only above its floor. Limit: this holds while at most f of the other members are faulty or have lost their own journal (two at n = 7).
@@ -76,8 +78,11 @@ passed, 0 failed (17 ignored by their own marks). No run of the real binary and 
 
 ## Open points
 
-- A key that voted only after its last snapshot: if that snapshot records no vote, an abstaining start followed by a start
-  with a floor is accepted, because the new log then looks like the log of a member that never voted.
+- A member that never voted and once started without a floor also has to collect its floor (or take a new data directory); an
+  operator floor is refused there although it would be harmless. The files cannot tell the two cases apart.
+- A log that is all zero beside a snapshot without votes still accepts an operator floor: a crash before the first record.
+- A member may answer a view report with a TC whose high QC is below its own lock, so the lock taken from the reports can miss a
+  committed one. Safety then rests on the members that kept their files, within the same limit as the floor.
 - The floor binds votes and proposals, not Timeouts: an abstaining member may sign a second Timeout in a view it timed out in
   before the loss.
 - While an undecided commit is kept out of the lock no snapshot is saved, and the node withholds its own NewView.
