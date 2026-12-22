@@ -768,7 +768,8 @@ impl<'a> DumpCheck<'a> {
 
 /// Reads `state.jsonl`: the root line must be `root`, then every account
 /// row goes to `row` in file order. A row that names a storage slot twice is
-/// refused. Blank lines are skipped.
+/// refused, and so are rows out of strictly ascending address order: an
+/// account with two rows could name a slot in each. Blank lines are skipped.
 pub fn read_dump(
     path: &Path,
     root: B256,
@@ -790,6 +791,7 @@ pub fn read_dump(
             dump_root.root
         );
     }
+    let mut last = None;
     for (number, line) in lines.enumerate() {
         let line = line.map_err(|error| eyre::eyre!("{STATE}: {error}"))?;
         if line.trim().is_empty() {
@@ -799,6 +801,14 @@ pub fn read_dump(
             .map_err(|error| eyre::eyre!("{STATE} line {}: {error}", number + 2))?;
         check_slots_named_once(&line, &parsed)
             .map_err(|error| eyre::eyre!("{STATE} line {}: {error}", number + 2))?;
+        if last.is_some_and(|last| last >= parsed.address) {
+            eyre::bail!(
+                "{STATE} line {}: rows must be in strictly ascending address order: {} after {last:?}",
+                number + 2,
+                parsed.address
+            );
+        }
+        last = Some(parsed.address);
         row(parsed)?;
     }
     Ok(())

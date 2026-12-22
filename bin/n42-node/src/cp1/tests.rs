@@ -1058,3 +1058,50 @@ fn a_storage_slot_named_twice_in_a_row_is_refused() {
     );
     assert_refused(&fixture, "duplicate field");
 }
+
+/// The reader itself refuses both forms: the gov5 import checks no row
+/// against a tree, so nothing after the reader would.
+#[test]
+fn the_reader_refuses_a_slot_named_twice_in_one_row_or_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE);
+    let root = B256::repeat_byte(9);
+    let read = |rows: &[&str]| {
+        let head = serde_json::json!({ "root": root });
+        std::fs::write(&path, format!("{head}\n{}\n", rows.join("\n"))).unwrap();
+        let mut seen = 0;
+        read_dump(&path, root, |_| {
+            seen += 1;
+            Ok(())
+        })
+        .map(|()| seen)
+        .map_err(|error| error.to_string())
+    };
+    let a = "0x00000000000000000000000000000000000000a1";
+    let b = "0x00000000000000000000000000000000000000b2";
+    let row = |address: &str, storage: &str| {
+        format!("{{\"address\":\"{address}\",\"balance\":\"0x1\"{storage}}}")
+    };
+    let one = row(a, ",\"storage\":{\"0x01\":\"0x02\"}");
+    let other = row(a, ",\"storage\":{\"0x01\":\"0x03\"}");
+    let twice = row(a, ",\"storage\":{\"0x01\":\"0x02\",\"0x0001\":\"0x03\"}");
+    let plain = row(b, "");
+    let empty = row(b, ",\"storage\":{}");
+    let null = row(b, ",\"storage\":null");
+
+    for last in [&plain, &empty, &null] {
+        assert_eq!(read(&[&one, last]), Ok(2));
+    }
+    assert!(
+        read(&[&twice])
+            .unwrap_err()
+            .contains("names a storage slot twice")
+    );
+    for rows in [[&one, &other], [&plain, &one]] {
+        let error = read(&[rows[0], rows[1]]).unwrap_err();
+        assert!(
+            error.contains("line 3: rows must be in strictly ascending"),
+            "{error}"
+        );
+    }
+}
