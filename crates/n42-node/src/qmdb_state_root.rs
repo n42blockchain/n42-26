@@ -1530,6 +1530,7 @@ impl Gov5QmdbStateRootStore {
                 return Err(error);
             }
         };
+        let frame_done = std::time::Instant::now();
         // Admit the already applied candidate, retaining its original undo.
         // Successful commits perform no candidate revert or second apply.
         if let Some(undo) = undo {
@@ -1598,6 +1599,7 @@ impl Gov5QmdbStateRootStore {
             .expect("serialized commit")
             .wal = location;
         Self::trim_operations(&mut state);
+        let trim_done = std::time::Instant::now();
         if let Some(view) = read_view
             && let Some(cache) = self
                 .read_views
@@ -1629,9 +1631,11 @@ impl Gov5QmdbStateRootStore {
                 compute_ms = ms(compute_started, candidate_done),
                 read_view_ms = ms(candidate_done, read_view_done),
                 framed_ahead,
-                frame_ms = ms(read_view_done, wal_started),
+                frame_ms = ms(read_view_done, frame_done),
+                admit_ms = ms(frame_done, wal_started),
                 wal_ms = ms(wal_started, publish_started),
-                publish_ms = ms(publish_started, done),
+                trim_ms = ms(publish_started, trim_done),
+                publish_ms = ms(trim_done, done),
                 "N42_QMDB_COMMIT_STAGES: loaded block committed"
             );
         }
@@ -2752,6 +2756,15 @@ impl StateRootJob<N42Primitives> for Gov5QmdbStateRootJob {
         let key = crate::import_keys::key_for(block, self.env_key);
         metrics::histogram!("n42_qmdb_root_job_ms", "stage" => "key")
             .record(key_started.elapsed().as_secs_f64() * 1000.0);
+        // Perf: a loaded block's key, beside its other per-block stage lines.
+        if block.body().transactions.len() >= 10_000 {
+            tracing::info!(
+                target: "n42::qmdb",
+                block = block.number,
+                key_ms = key_started.elapsed().as_secs_f64() * 1000.0,
+                "N42_QMDB_KEY: registry key ready"
+            );
+        }
         if let Some(depth) = self.deferred_depth(block) {
             return self.finish_deferred(block, &output, key, depth);
         }

@@ -428,8 +428,14 @@ where
         output: Arc<BlockExecutionOutput<Receipt>>,
         hashed_state: &LazyHashedPostState,
     ) -> ProviderResult<StateRootJobOutcome> {
+        let started = std::time::Instant::now();
         let provider = self.state_provider_factory.database_provider_ro()?;
+        let opened = std::time::Instant::now();
         check_block(block, &output, &provider, "import").map_err(ProviderError::other)?;
+        metrics::histogram!("n42_eof_guard_ms", "stage" => "open_provider")
+            .record((opened - started).as_secs_f64() * 1_000.0);
+        metrics::histogram!("n42_eof_guard_ms", "stage" => "check")
+            .record(opened.elapsed().as_secs_f64() * 1_000.0);
         self.inner.finish(block, output, hashed_state)
     }
 }
