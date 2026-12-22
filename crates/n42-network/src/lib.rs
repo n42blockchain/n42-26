@@ -39,6 +39,7 @@ pub use finalized_range::{
     decode_finalized_range_stream, verify_finalized_range_stream,
 };
 pub use gov5_block::attributable_hash as gov5_attributable_hash;
+pub use gov5_block::header_link as gov5_header_link;
 pub use gov5_block::{
     Gov5BlockError, Gov5GossipBlock, Gov5HeaderExtra, Gov5HeaderQc, decode_block_rlp_for,
     decode_gov5_block_rlp, decode_profile1_block_rlp, decode_wire_block_rlp, encode_profile1_block_rlp, profile1_block_wire_length, profile1_built_own_fields, profile1_seal_preserves_execution_input, Profile1BuiltBlock, seal_built_payload_for_profile1, seal_built_payload_for_profile1_signed,

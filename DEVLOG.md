@@ -307,6 +307,7 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 - [devlog-287-vote-floor-request-20261222](docs/devlog-287-vote-floor-request-20261222.md) — a floor given to a start that was killed before journalling it was lost and a plain restart was not refused; the request is now durable before the vote log is opened, and a start below it refuses
 - [devlog-288-dump-slot-named-twice-20261222](docs/devlog-288-dump-slot-named-twice-20261222.md) — `state.jsonl` rows that name a storage slot twice are refused; parsing kept one value silently
 - [devlog-289-view0-justify-genesis-only-20261222](docs/devlog-289-view0-justify-genesis-only-20261222.md) — a view-0 justify is the genesis QC exactly and justifies a child of genesis only
+- [devlog-291-catchup-sibling-20261222](docs/devlog-291-catchup-sibling-20261222.md) — a sibling staged at the height of a missing parent no longer suspends votes for good
 - [devlog-292-durability-audit-20261222](docs/devlog-292-durability-audit-20261222.md) — durability audit of the pin: block journal follows its rename (F8), divergence flag on disk before the conflicting lock (F3), reported lock on disk before the collected floor (F1), lock file used without a snapshot (F5), operator floor refused for a lost vote log on Profile 1 and why a collected floor is enough (F6)
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
