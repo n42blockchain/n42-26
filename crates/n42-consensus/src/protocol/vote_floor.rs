@@ -99,8 +99,8 @@ impl ConsensusEngine {
 
     /// V14-1: the floor `VAT(N0)` from a completed view-report round. Only
     /// an abstaining engine takes it, once: the floor (raised by any floor
-    /// already held) is journalled over [`crate::VOTE_FLOOR_UNKNOWN`] before
-    /// the engine may vote, and from then on it is final. A lock adopted from
+    /// already held, and to the current view) is journalled over
+    /// [`crate::VOTE_FLOOR_UNKNOWN`] before the engine may vote, and from then on it is final. A lock adopted from
     /// the reports is made durable first; a failed write of either leaves the
     /// engine abstaining. Returns the floor
     /// set, or `None` when the engine was not abstaining.
@@ -119,7 +119,13 @@ impl ConsensusEngine {
         if !self.round_state.abstaining() {
             return Ok(None);
         }
-        let floor = floor.max(self.round_state.vote_floor());
+        // Never below the view the engine is in: the reports may have been
+        // answered before a certificate brought it here, and what this key
+        // signed in this view before the loss is not known. Costs at most
+        // this view's vote.
+        let floor = floor
+            .max(self.round_state.vote_floor())
+            .max(self.round_state.current_view());
         // The lock taken from the reports is durable before the floor: with
         // the floor journalled a restart no longer abstains and asks for no
         // reports, so it must find this lock and not the older one. A crash

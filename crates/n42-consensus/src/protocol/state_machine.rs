@@ -13481,6 +13481,62 @@ mod tests {
         assert_eq!(engine.vote_floor(), 9);
     }
 
+    /// An abstaining member that a certificate brought to view 16 takes the
+    /// reports' floor there. Its key may have signed in 16 before the loss,
+    /// so no floor lets it vote in 16; it votes in the first view above the
+    /// floor it took.
+    #[test]
+    fn v14_1_view_report_floor_is_at_least_the_current_view() {
+        for (floor, effective) in [(0, 16), (15, 16), (16, 16), (17, 17)] {
+            // Leaders: 16 -> member 0, 17 -> 1, 18 -> 2; this node is 3.
+            let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
+            let log = Arc::new(RecordingVoteLog::default());
+            engine.set_vote_log(log.clone());
+            engine.abstain_without_vote_floor();
+            let hash = |view: u64| B256::repeat_byte(view as u8);
+            let qc = |view| build_test_prepare_qc(view, hash(view), &sks, &vs, &[0, 1, 2]);
+            engine.adopt_view_report_qc(&qc(15)).unwrap();
+            assert_eq!(engine.current_view(), 16);
+            assert_eq!(engine.adopt_view_report_floor(floor).unwrap(), Some(effective));
+            assert_eq!(engine.vote_floor(), effective);
+            assert!(
+                log.0.lock().unwrap().contains(&format!("floor:{effective}")),
+                "the raised floor is the journalled one"
+            );
+            drain(&mut rx);
+
+            let mut voted = Vec::new();
+            let mut commit_voted = Vec::new();
+            for view in 16..=18u64 {
+                let mut proposal =
+                    e7a_native_proposal(view, hash(view), (view % 4) as u32, &sks);
+                proposal.justify_qc = qc(view - 1);
+                deliver_proposal(&mut engine, proposal).unwrap();
+                let mut outputs = drain(&mut rx);
+                engine
+                    .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+                        n42_primitives::consensus::PrepareQC {
+                            view,
+                            block_hash: hash(view),
+                            qc: qc(view),
+                        },
+                    )))
+                    .unwrap();
+                outputs.extend(drain(&mut rx));
+                voted.extend(e7a_votes(&outputs).into_iter().map(|(view, _)| view));
+                if e7a_commit_votes(&outputs) > 0 {
+                    commit_voted.push(view);
+                }
+                engine.adopt_view_report_qc(&qc(view)).unwrap();
+                assert_eq!(engine.current_view(), view + 1);
+                drain(&mut rx);
+            }
+            let expected: Vec<u64> = (effective + 1..=18).collect();
+            assert_eq!(voted, expected, "Round-1 votes, report floor {floor}");
+            assert_eq!(commit_voted, expected, "CommitVotes, report floor {floor}");
+        }
+    }
+
     /// V14-1 deviation 5 / AM38 item 1: a verified QC from a view report
     /// that is above the current view is not dropped: it goes through the
     /// QC jump, which locks on it and moves to `qc.view + 1`. One at or
