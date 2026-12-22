@@ -804,3 +804,24 @@ fn a_native_snapshot_datadir_gets_its_history_boundary_at_start() {
         );
     }
 }
+
+/// A Profile-1 start from a bundle goes on only with its bound anchor QC; a
+/// start without a bundle has none and needs none.
+#[test]
+fn a_bundle_start_needs_its_bound_anchor_qc() {
+    use n42_primitives::consensus::QuorumCertificate;
+    let qc = QuorumCertificate::genesis();
+    assert_eq!(cp1_anchor::require_anchor_qc(Ok(None), false), Ok(None));
+    assert_eq!(
+        cp1_anchor::require_anchor_qc(Ok(Some(qc.clone())), true),
+        Ok(Some(qc))
+    );
+    for (read, reason) in [
+        (Ok(None), "carries none"),
+        (Err("not P+1".to_owned()), "not P+1"),
+    ] {
+        let error = cp1_anchor::require_anchor_qc(read, true).unwrap_err();
+        assert!(error.contains("CP1 anchor QC not adopted"), "{error}");
+        assert!(error.contains(reason), "{error}");
+    }
+}
