@@ -948,7 +948,7 @@ pub fn refuse_floor_for_lost_vote_log(
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but the vote log {} is lost ({}) while the consensus snapshot is there (view {}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. Start this member in a new data directory with a floor above everything its key ever signed; or start here without a floor, and the node abstains until it has collected one from the other members",
+            "vote floor {floor} was given, but the vote log {} is lost ({}) while the consensus snapshot is there (view {}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. Start this member in a new data directory with a floor above everything its key ever signed; or start here without a floor, and the node abstains until it has collected one from the other members (not possible while {} is there: a start without that floor is refused)",
             vote_log_path.display(),
             if absent {
                 "missing or empty"
@@ -956,6 +956,7 @@ pub fn refuse_floor_for_lost_vote_log(
                 "it holds no vote and no floor"
             },
             snapshot.current_view,
+            vote_floor_request_path(vote_log_path).display(),
         ),
     ))
 }

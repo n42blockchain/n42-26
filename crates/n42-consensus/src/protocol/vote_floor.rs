@@ -116,10 +116,12 @@ impl ConsensusEngine {
     }
 
     /// Whether the reports' lock may become durable. Refused, and the node
-    /// goes on abstaining, when it conflicts with the committed head, and
-    /// when it is a CommitQC not decided yet while no marker file is there: a
-    /// restart would take that lock as its committed head. A Round-1 lock
-    /// never becomes the committed head, so its block may be missing.
+    /// goes on abstaining, when it conflicts with the committed head, and,
+    /// while no marker file is there, when it is a CommitQC not decided yet
+    /// or another commit is still undecided: a restart would take that commit
+    /// (from the lock, or from the snapshot this lock would let through) as
+    /// its committed head. A Round-1 lock never becomes the committed head,
+    /// so its block may be missing.
     fn check_lock_against_committed_head(&self, lock: &QuorumCertificate) -> ConsensusResult<()> {
         use crate::committed_head::Verdict;
         let refuse = |reason: &str| {
@@ -135,6 +137,9 @@ impl ConsensusEngine {
             Verdict::Allow => Ok(()),
             Verdict::Refuse(_) => refuse(verdict.label()),
             Verdict::Wait(_) if self.vote_log.has_committed_head() => Ok(()),
+            Verdict::Wait(_) if self.committed_head.pending_commits() > 0 => {
+                refuse("another commit is not decided yet")
+            }
             Verdict::Wait(_) => {
                 let commit_domain = super::quorum::verify_commit_qc_with_profile(
                     lock,

@@ -70,6 +70,13 @@ Checked against the code:
   copy, after a compaction and after an emptying: no refusal, no truncation, the same records.
 - The kill test between the flag and the lock aborts a child process at the point `divergence_flag_persisted`.
 
+## Review
+
+An independent read found no wrong vote at a crash point in F1, F3, F5 and F8, and that the floor argument holds. Taken from it: the limit of the
+collected lock (open points), the refusal text for a leftover request, and one more case: with a commit still undecided and no marker file, a Round-1
+lock from the reports is no longer made durable, because the snapshot it lets through would name that commit
+(`a_report_floor_waits_for_an_undecided_commit_without_a_marker_file`).
+
 ## State
 
 Coded and committed on fix/durability-audit-20261222, not merged. Clippy with `-D warnings` is clean on n42-consensus,
@@ -81,8 +88,14 @@ passed, 0 failed (17 ignored by their own marks). No run of the real binary and 
 - A member that never voted and once started without a floor also has to collect its floor (or take a new data directory); an
   operator floor is refused there although it would be harmless. The files cannot tell the two cases apart.
 - A log that is all zero beside a snapshot without votes still accepts an operator floor: a crash before the first record.
-- A member may answer a view report with a TC whose high QC is below its own lock, so the lock taken from the reports can miss a
-  committed one. Safety then rests on the members that kept their files, within the same limit as the floor.
+- **The collected lock is weaker than the collected floor.** A report carries one certificate, the one that enters highest. When that
+  is a TC only its high QC is taken, and an f+1 join certificate gives no lock, so a reporter's own higher lock is not seen. A member that
+  lost its lock can therefore come back on a lock below a committed block. The argument above bounds what the key signed; it says
+  nothing about the lock. Safety then needs this member and the faulty ones together to be at most f: one other faulty member at
+  n = 7, not two. Closing it needs each report to carry the reporter's lock as well, a wire change for all three clients.
+- A leftover `vote_floor_request` beside a lost vote log refuses both kinds of start. It takes an older binary killed in the middle
+  of a request. The way out is a new data directory; the refusal text says so.
+- The argument assumes that reporters of the other clients back their answers by the same rule. Their code was not read for this.
 - The floor binds votes and proposals, not Timeouts: an abstaining member may sign a second Timeout in a view it timed out in
   before the loss.
 - While an undecided commit is kept out of the lock no snapshot is saved, and the node withholds its own NewView.
