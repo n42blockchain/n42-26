@@ -87,6 +87,13 @@ where
         mode: payload_convert::Mode,
     ) -> Result<SealedBlock<N42Block>, NewPayloadError> {
         if self.header_profile == N42HeaderProfile::Ethereum {
+            if mode != payload_convert::Mode::Upstream {
+                let hash = payload.block_hash();
+                let chain_spec = self.payload.chain_spec().as_ref();
+                let block =
+                    payload_convert::standard_block(chain_spec, payload, &hash, true, mode)?;
+                return Ok(SealedBlock::new_unchecked(block, hash));
+            }
             return self
                 .payload
                 .ensure_well_formed_payload::<N42TxEnvelope>(payload)
@@ -130,6 +137,20 @@ where
             }
             .into());
         }
+        if mode != payload_convert::Mode::Upstream {
+            drop(prepare_timer);
+            let standard_timer = PayloadConversionTimer::new("standard_block");
+            let standard = payload_convert::standard_block(
+                self.payload.chain_spec().as_ref(),
+                standard_payload,
+                &expected_hash,
+                false,
+                mode,
+            )?;
+            drop(standard_timer);
+            let _native_timer = PayloadConversionTimer::new("native_header_bind");
+            return bind_native_header(standard, original_extra, expected_hash, profile1);
+        }
         // This pass only needs the standard header hash. Build it from raw
         // envelopes; the upstream validator below still decodes every
         // transaction and checks the standard header and fork-specific fields.
@@ -143,20 +164,6 @@ where
         // the standard and the native hash are still checked against the
         // rebuilt headers.
         let cached_root = reth_evm::payload_cache::payload_transactions_root(&expected_hash);
-        if mode != payload_convert::Mode::Upstream {
-            drop(prepare_timer);
-            let standard_timer = PayloadConversionTimer::new("standard_block");
-            let standard = payload_convert::standard_block(
-                self.payload.chain_spec().as_ref(),
-                standard_payload,
-                &expected_hash,
-                cached_root,
-                mode,
-            )?;
-            drop(standard_timer);
-            let _native_timer = PayloadConversionTimer::new("native_header_bind");
-            return bind_native_header(standard, original_extra, expected_hash, profile1);
-        }
         let standard_header = match cached_root {
             Some(root) => standard_payload
                 .payload

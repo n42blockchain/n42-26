@@ -126,6 +126,11 @@ fn convert_cost_of_a_full_block() {
             stages.time("part: transactions root", || {
                 black_box(alloy_consensus::proofs::ordered_trie_root_encoded(raw))
             });
+            // As a block just built has them: each buffer's first copy.
+            let fresh: Vec<Bytes> = raw.par_iter().map(|tx| tx.to_vec().into()).collect();
+            stages.time("leader: file the built block's root with its list", || {
+                payload_convert::file_list(B256::ZERO, &fresh, root)
+            });
             let owned = raw.clone();
             let upstream = stages.time("part: decode, upstream (owned, Result collect)", || {
                 owned
@@ -176,11 +181,10 @@ fn convert_cost_of_a_full_block() {
                 } else {
                     payload_cache::store_payload_transactions_root(B256::ZERO, B256::ZERO);
                 }
-                if import {
-                    let decoded = payload_convert::decode_all(raw).unwrap();
-                    let list =
-                        stages.time("import thread: raw list clone for reuse", || raw.clone());
-                    payload_convert::file(hash, list, decoded);
+                payload_convert::forget(&hash);
+                if filed && mode != Mode::Upstream {
+                    let decoded = import.then(|| payload_convert::decode_all(raw).unwrap());
+                    payload_convert::file(hash, raw.clone(), root, decoded);
                 }
                 let input = payload.clone();
                 let block = stages.time(name, || validator.convert_with(input, mode).unwrap());
@@ -229,6 +233,8 @@ fn convert_cost_of_a_full_block() {
     let mut other = separate.clone();
     other.payload.transactions_mut().swap(0, 1);
     let root = alloy_consensus::proofs::ordered_trie_root_encoded(separate.payload.transactions());
+    let raw = separate.payload.transactions().clone();
+    payload_convert::file(hash, raw, root, None);
     for mode in [Mode::Upstream, Mode::Parallel, Mode::Reuse] {
         payload_cache::store_payload_transactions_root(hash, root);
         println!(

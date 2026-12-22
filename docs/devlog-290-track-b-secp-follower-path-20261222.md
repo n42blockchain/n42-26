@@ -100,4 +100,9 @@ Raw notes: `/data/n42-build/perf/n42-26/TB*-*.md`, `DESIGN-follower-chain-202612
   fork-check functions in upstream's order; the native hash is still checked over the rebuilt header. File: `n42-node/src/payload_convert.rs`.
 - Alternative rejected: patching the collect in reth. It would save the same 15 ms but not the decoding, and needs a new patch in the set.
 - Bench: `cargo test --release -p n42-node --lib convert_cost -- --ignored --nocapture`. Raw notes: `CONVERT-SPLIT-20261222.md`.
+- **Problem found: one hash, two lists.** Upstream's conversion reads a filed transactions root by block hash only, so a payload with the
+  same hash and another list passes while the root is filed. On H2 the leader's own block is in the tree first, so the wrong body is answered
+  Valid but not stored. A leader outside H2 broadcasts before its own newPayload, so there a peer could win the race and have a body stored that
+  does not match the header (from the code, not reproduced on a node). `parallel` and `reuse` now file the raw list with the root and use the
+  root only for that list (under 1 ms); the off mode is unchanged. The case table and a minimal fix for the pin are in the raw notes.
 - Next: a leg with `N42_PAYLOAD_CONVERT=reuse`, reading `n42_payload_convert_total{source}` and `await_convert`.

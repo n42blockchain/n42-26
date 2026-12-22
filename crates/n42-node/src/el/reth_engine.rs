@@ -358,6 +358,11 @@ fn to_built_block(payload: N42BuiltPayload) -> BuiltBlock {
     } else {
         <N42EngineTypes as PayloadTypes>::block_to_payload(block.clone(), None)
     };
+    crate::payload_convert::file_root(
+        block.hash(),
+        execution_data.payload.transactions(),
+        block.header().transactions_root,
+    );
     BuiltBlock {
         hash: block.hash(),
         number: block.header().number,

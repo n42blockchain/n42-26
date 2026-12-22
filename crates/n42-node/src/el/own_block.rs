@@ -237,6 +237,7 @@ fn prepare(
         return Err("qmdb_commit_refused");
     }
     reth_evm::payload_cache::remove_payload_transactions_root(&hash);
+    crate::payload_convert::forget(&hash);
     Ok(BuiltPayloadExecutedBlock {
         recovered_block: Arc::new(RecoveredBlock::new_sealed(sealed, senders)),
         execution_output: output,
@@ -320,6 +321,7 @@ fn prepare_sharded(
     );
     let sealed = reth_primitives_traits::SealedBlock::from_sealed_parts(header, body);
     reth_evm::payload_cache::remove_payload_transactions_root(&hash);
+    crate::payload_convert::forget(&hash);
     Ok(BuiltPayloadExecutedBlock {
         recovered_block: Arc::new(RecoveredBlock::new_sealed(sealed, senders)),
         execution_output: output,

@@ -13,8 +13,13 @@
 //!   import decoded from the same bytes. Without them it falls back to
 //!   `parallel`.
 //!
+//! Upstream looks a filed transactions root up by the block's hash alone, so a
+//! payload that names the hash but carries another list passes. Both modes
+//! here use only roots filed with the list they were made from
+//! ([`file_root`]), and derive the root of any other list.
+//!
 //! The checks are upstream's (`ensure_well_formed_payload`), in its order.
-//! The block hash is compared by the caller, over the native header.
+//! A native block hash is compared by the caller, over the native header.
 
 use alloy_eips::{Decodable2718, Typed2718};
 use alloy_primitives::{B256, Bytes};
@@ -27,7 +32,7 @@ use reth_primitives_traits::{Block as _, SealedBlock};
 use std::{
     collections::VecDeque,
     sync::{
-        Mutex, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -55,19 +60,21 @@ pub(crate) fn mode() -> Mode {
 /// Below this many transactions one thread does the work.
 const PARALLEL_FROM: usize = 1_024;
 
-/// Imported blocks whose transactions are kept; an import's are dropped once
-/// it is answered.
-const KEPT: usize = 2;
+/// Blocks whose lists are kept; an import's is dropped once it is answered.
+const KEPT: usize = 4;
 
-/// Transactions and the bytes they were decoded from.
-struct Decoded {
-    raw: Vec<Bytes>,
-    transactions: Vec<N42TxEnvelope>,
+/// What this node derived from a block's raw transactions.
+struct Filed {
+    hash: B256,
+    raw: Arc<Vec<Bytes>>,
+    root: B256,
+    /// The parallel import's decoded transactions, until they are taken.
+    transactions: Option<Vec<N42TxEnvelope>>,
 }
 
-static FILED: Mutex<VecDeque<(B256, Decoded)>> = Mutex::new(VecDeque::new());
+static FILED: Mutex<VecDeque<Filed>> = Mutex::new(VecDeque::new());
 
-fn with_filed<T>(f: impl FnOnce(&mut VecDeque<(B256, Decoded)>) -> T) -> T {
+fn with_filed<T>(f: impl FnOnce(&mut VecDeque<Filed>) -> T) -> T {
     f(&mut FILED.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
@@ -76,16 +83,28 @@ fn retire<T: Send + 'static>(value: T) {
     rayon::spawn(move || drop(value));
 }
 
-/// Files the transactions block `hash`'s import decoded from `raw`.
-pub(crate) fn file(hash: B256, raw: Vec<Bytes>, transactions: Vec<N42TxEnvelope>) {
-    let dropped = with_filed(|filed| {
+/// Files `root`, derived from `raw`, for block `hash`, with the transactions
+/// decoded from `raw` if there are any to hand over.
+pub(crate) fn file(
+    hash: B256,
+    raw: Vec<Bytes>,
+    root: B256,
+    transactions: Option<Vec<N42TxEnvelope>>,
+) {
+    let filed = Filed {
+        hash,
+        raw: Arc::new(raw),
+        root,
+        transactions,
+    };
+    let dropped = with_filed(|held| {
         let mut dropped = Vec::new();
-        if let Some(at) = filed.iter().position(|(held, _)| *held == hash) {
-            dropped.extend(filed.remove(at));
+        if let Some(at) = held.iter().position(|held| held.hash == hash) {
+            dropped.extend(held.remove(at));
         }
-        filed.push_back((hash, Decoded { raw, transactions }));
-        while filed.len() > KEPT {
-            dropped.extend(filed.pop_front());
+        held.push_back(filed);
+        while held.len() > KEPT {
+            dropped.extend(held.pop_front());
         }
         dropped
     });
@@ -94,17 +113,41 @@ pub(crate) fn file(hash: B256, raw: Vec<Bytes>, transactions: Vec<N42TxEnvelope>
     }
 }
 
-fn take(hash: &B256) -> Option<Decoded> {
-    with_filed(|filed| {
-        let at = filed.iter().position(|(held, _)| held == hash)?;
-        filed.remove(at).map(|(_, decoded)| decoded)
-    })
+/// Files the root a block built here has, with a copy of its raw list.
+pub(crate) fn file_root(hash: B256, raw: &[Bytes], root: B256) {
+    if mode() != Mode::Upstream && !raw.is_empty() {
+        file_list(hash, raw, root);
+    }
+}
+
+/// [`file_root`] in any mode.
+pub(crate) fn file_list(hash: B256, raw: &[Bytes], root: B256) {
+    // The first copy of a fresh buffer allocates; side by side.
+    let raw = raw
+        .par_iter()
+        .with_min_len(PARALLEL_FROM)
+        .cloned()
+        .collect();
+    file(hash, raw, root, None);
+}
+
+/// The block filed as `old` is known as `new` from here on.
+pub(crate) fn rekey(old: &B256, new: B256) {
+    with_filed(|held| {
+        if let Some(filed) = held.iter_mut().find(|filed| filed.hash == *old) {
+            filed.hash = new;
+        }
+    });
 }
 
 /// Drops what was filed for block `hash`.
 pub(crate) fn forget(hash: &B256) {
-    if let Some(decoded) = take(hash) {
-        retire(decoded);
+    let filed = with_filed(|held| {
+        let at = held.iter().position(|filed| filed.hash == *hash)?;
+        held.remove(at)
+    });
+    if let Some(filed) = filed {
+        retire(filed);
     }
 }
 
@@ -112,23 +155,35 @@ fn same_bytes(a: &Bytes, b: &Bytes) -> bool {
     a.len() == b.len() && (a.as_ptr() == b.as_ptr() || a == b)
 }
 
-/// The transactions filed for `hash`, if they were decoded from exactly `raw`.
-fn take_decoded_from(hash: &B256, raw: &[Bytes]) -> Option<Vec<N42TxEnvelope>> {
-    let filed = take(hash)?;
-    let same = filed.raw.len() == raw.len()
-        && filed.transactions.len() == raw.len()
-        && filed
-            .raw
+/// The root filed for `hash`, if it was derived from exactly `raw`, and with
+/// `take` the transactions decoded from it. Another list leaves them filed.
+fn filed_for(hash: &B256, raw: &[Bytes], take: bool) -> Option<(B256, Option<Vec<N42TxEnvelope>>)> {
+    let held = with_filed(|held| {
+        let filed = held.iter().find(|filed| filed.hash == *hash)?;
+        Some(Arc::clone(&filed.raw))
+    })?;
+    let same = held.len() == raw.len()
+        && held
             .par_iter()
             .with_min_len(PARALLEL_FROM)
             .zip(raw)
-            .all(|(filed, raw)| same_bytes(filed, raw));
+            .all(|(held, raw)| same_bytes(held, raw));
     if !same {
-        retire(filed);
+        metrics::counter!("n42_payload_convert_other_list_total").increment(1);
         return None;
     }
-    retire(filed.raw);
-    Some(filed.transactions)
+    with_filed(|filed| {
+        // Still the entry whose list was compared.
+        let filed = filed
+            .iter_mut()
+            .find(|filed| filed.hash == *hash && Arc::ptr_eq(&filed.raw, &held))?;
+        let transactions = if take {
+            filed.transactions.take()
+        } else {
+            None
+        };
+        Some((filed.root, transactions))
+    })
 }
 
 fn decode(raw: &Bytes) -> Result<N42TxEnvelope, PayloadError> {
@@ -180,13 +235,13 @@ fn fork_checked(tx: &N42TxEnvelope) -> bool {
 /// The block `payload` describes, with the fork rules checked, as
 /// `ensure_well_formed_payload` returns it for a payload that names its
 /// standard header's hash. `hash` is the hash the block is known by, under
-/// which an import files its transactions; `root` its transactions root if
-/// this node already derived it from these transactions.
+/// which its root and transactions may be filed. `standard` says that this is
+/// the standard header's own hash, which is then compared here.
 pub(crate) fn standard_block(
     chain_spec: &impl EthereumHardforks,
     payload: ExecutionData,
     hash: &B256,
-    root: Option<B256>,
+    standard: bool,
     mode: Mode,
 ) -> Result<Block, PayloadError> {
     let ExecutionData {
@@ -194,9 +249,10 @@ pub(crate) fn standard_block(
         sidecar,
     } = payload;
     let raw = std::mem::take(payload.transactions_mut());
-    let filed = (mode == Mode::Reuse)
-        .then(|| take_decoded_from(hash, &raw))
-        .flatten();
+    let (root, filed) = match filed_for(hash, &raw, mode == Mode::Reuse) {
+        Some((root, transactions)) => (Some(root), transactions),
+        None => (None, None),
+    };
     metrics::counter!("n42_payload_convert_total", "source" => if filed.is_some() { "import" } else { "decoded" })
         .increment(1);
     let derive_root =
@@ -241,6 +297,12 @@ pub(crate) fn standard_block(
         },
     }
     .seal_slow();
+    if standard && sealed.hash() != *hash {
+        return Err(PayloadError::BlockHash {
+            execution: sealed.hash(),
+            consensus: *hash,
+        });
+    }
     shanghai::ensure_well_formed_fields(
         sealed.body(),
         chain_spec.is_shanghai_active_at_timestamp(timestamp),
@@ -279,7 +341,6 @@ pub(crate) mod tests {
     use n42_consensus::{Gov5NativeHeader, N42HeaderProfile, gov5_native_rewards_root};
     use reth_chainspec::{Chain, ChainSpec, ChainSpecBuilder};
     use reth_ethereum_primitives::TransactionSigned;
-    use std::sync::Arc;
 
     /// A transfer of type `ty`; decoding does not recover its signer.
     pub(crate) fn transfer(ty: TxType, n: u64) -> N42TxEnvelope {
@@ -341,6 +402,10 @@ pub(crate) mod tests {
 
     pub(crate) fn validator(chain_spec: ChainSpec) -> N42EngineValidator<ChainSpec> {
         N42EngineValidator::new(Arc::new(chain_spec), N42HeaderProfile::Gov5H2)
+    }
+
+    fn root_of(raw: &[Bytes]) -> B256 {
+        alloy_consensus::proofs::ordered_trie_root_encoded(raw)
     }
 
     fn builder() -> ChainSpecBuilder {
@@ -451,8 +516,10 @@ pub(crate) mod tests {
         forget(&hash);
         assert_eq!(run(Mode::Reuse), upstream, "nothing filed");
         if let Ok(transactions) = decode_all(raw) {
-            file(hash, raw.clone(), transactions);
+            file(hash, raw.clone(), root_of(raw), Some(transactions));
+            assert_eq!(run(Mode::Parallel), upstream, "the filed root");
             assert_eq!(run(Mode::Reuse), upstream, "the import's transactions");
+            assert_eq!(run(Mode::Reuse), upstream, "the root alone");
             // A payload refused before its transactions are looked at takes nothing.
             forget(&hash);
         }
@@ -605,33 +672,80 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn filed_transactions_serve_only_the_bytes_they_were_decoded_from() {
+    fn a_filed_list_serves_only_the_same_bytes() {
         let _filed = filed_guard();
         let payload = native_payload(transfers(2_000), &parent());
         let raw = payload.payload.transactions();
-        let hash = B256::repeat_byte(0xc1);
-        let file_all = || file(hash, raw.clone(), decode_all(raw).unwrap());
-        // Equal bytes in another buffer are the same bytes.
-        file_all();
-        let copy: Vec<Bytes> = raw.iter().map(|tx| tx.to_vec().into()).collect();
-        assert_eq!(
-            take_decoded_from(&hash, &copy),
-            Some(decode_all(raw).unwrap())
-        );
-        assert_eq!(take_decoded_from(&hash, raw), None, "taken");
+        let (hash, root) = (B256::repeat_byte(0xc1), root_of(raw));
+        let decoded = decode_all(raw).unwrap();
+        file(hash, raw.clone(), root, Some(decoded.clone()));
         for change in 0..3 {
-            file_all();
             let mut other = raw.clone();
             match change {
                 0 => other.swap(700, 701),
                 1 => drop(other.pop()),
                 _ => other[1_999] = Bytes::from_static(&[0x80]),
             }
-            assert_eq!(take_decoded_from(&hash, &other), None);
+            assert_eq!(filed_for(&hash, &other, true), None);
         }
-        file_all();
-        forget(&hash);
-        assert_eq!(take_decoded_from(&hash, raw), None, "forgotten");
+        // Another list took nothing. Equal bytes elsewhere are the same bytes.
+        let copy: Vec<Bytes> = raw.iter().map(|tx| tx.to_vec().into()).collect();
+        assert_eq!(filed_for(&hash, &copy, false), Some((root, None)));
+        assert_eq!(filed_for(&hash, &copy, true), Some((root, Some(decoded))));
+        assert_eq!(filed_for(&hash, raw, true), Some((root, None)), "taken");
+        let renamed = B256::repeat_byte(0xc2);
+        rekey(&hash, renamed);
+        assert_eq!(filed_for(&hash, raw, true), None);
+        assert_eq!(filed_for(&renamed, raw, true), Some((root, None)));
+        forget(&renamed);
+        assert_eq!(filed_for(&renamed, raw, true), None, "forgotten");
+    }
+
+    /// The root of the block's own list is filed; a payload that names the
+    /// block but swaps two transactions is refused, before and after the
+    /// block's own payload is converted.
+    #[test]
+    fn a_filed_root_does_not_admit_another_list() {
+        let _filed = filed_guard();
+        let native = native_payload(transfers(3_000), &parent());
+        // The same under the standard header, where the hash is Ethereum's.
+        let mut standard = native.clone();
+        standard.payload.set_extra_data(Bytes::new());
+        let block: Block = standard.try_into_block().unwrap();
+        let standard = ExecutionData::from_block_unchecked(block.header.hash_slow(), &block);
+        for (profile, good) in [
+            (N42HeaderProfile::Gov5H2, native),
+            (N42HeaderProfile::Ethereum, standard),
+        ] {
+            let validator = N42EngineValidator::new(Arc::new(cancun()), profile);
+            let hash = good.block_hash();
+            let raw = good.payload.transactions();
+            let mut swapped = good.clone();
+            swapped.payload.transactions_mut().swap(1_000, 1_001);
+            for mode in [Mode::Parallel, Mode::Reuse] {
+                file(
+                    hash,
+                    raw.clone(),
+                    root_of(raw),
+                    Some(decode_all(raw).unwrap()),
+                );
+                // Upstream's cache by hash alone is not consulted.
+                reth_evm::payload_cache::store_payload_transactions_root(hash, root_of(raw));
+                for _ in 0..2 {
+                    let error = validator.convert_with(swapped.clone(), mode).unwrap_err();
+                    assert!(
+                        format!("{error:?}").contains("BlockHash")
+                            || format!("{error:?}").contains("transactionsRoot"),
+                        "{error:?}"
+                    );
+                    let block = validator.convert_with(good.clone(), mode).unwrap();
+                    assert_eq!(block.hash(), hash);
+                    assert_eq!(block.body().transactions, decode_all(raw).unwrap());
+                }
+                forget(&hash);
+            }
+            reth_evm::payload_cache::remove_payload_transactions_root(&hash);
+        }
     }
 
     #[test]

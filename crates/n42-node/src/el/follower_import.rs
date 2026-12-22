@@ -26,7 +26,7 @@ use crate::payload_convert;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{ExecutionData, PayloadStatus};
 use n42_execution::{N42EvmConfig, parallel_build};
-use n42_tx_types::Receipt;
+use n42_tx_types::{N42TxEnvelope, Receipt};
 use reth_evm::database::StateProviderDatabase;
 use reth_execution_types::BlockExecutionOutput;
 use reth_storage_api::{StateProvider, StateProviderBox};
@@ -137,17 +137,26 @@ impl FollowerImport {
                 let transactions = payload.payload.transactions().clone();
                 std::thread::Builder::new()
                     .name("import-tx-root".into())
-                    .spawn(move || alloy_consensus::proofs::ordered_trie_root_encoded(&transactions))
+                    .spawn(move || {
+                        let root =
+                            alloy_consensus::proofs::ordered_trie_root_encoded(&transactions);
+                        let keep = payload_convert::mode() != payload_convert::Mode::Upstream;
+                        (root, keep.then_some(transactions))
+                    })
                     .ok()
             })
             .flatten();
-        let filed = self.execute(payload, parent_imported);
+        let mut decoded = None;
+        let filed = self.execute(payload, parent_imported, &mut decoded);
         // A block left to the engine is converted beside its execution
         // there: the job is not waited for.
         if filed && let Some(job) = root_job {
             let waited = std::time::Instant::now();
-            if let Ok(root) = job.join() {
+            if let Ok((root, raw)) = job.join() {
                 reth_evm::payload_cache::store_payload_transactions_root(hash, root);
+                if let Some(raw) = raw {
+                    payload_convert::file(hash, raw, root, decoded);
+                }
             }
             metrics::histogram!("n42_parallel_import_batch_stage_ms", "stage" => "tx_root_wait")
                 .record(waited.elapsed().as_secs_f64() * 1_000.0);
@@ -155,8 +164,14 @@ impl FollowerImport {
         filed
     }
 
-    /// [`Self::prepare`]'s execution: whether an output was filed.
-    fn execute(&self, payload: &ExecutionData, parent_imported: impl FnOnce()) -> bool {
+    /// [`Self::prepare`]'s execution: whether an output was filed. `decoded`
+    /// gets the payload's transactions when the conversion is to reuse them.
+    fn execute(
+        &self,
+        payload: &ExecutionData,
+        parent_imported: impl FnOnce(),
+        decoded: &mut Option<Vec<N42TxEnvelope>>,
+    ) -> bool {
         let hash = payload.block_hash();
         let started = std::time::Instant::now();
         let declined = |reason: &'static str| {
@@ -234,14 +249,11 @@ impl FollowerImport {
                     Ok(mut list) => {
                         let senders = std::mem::take(&mut list.senders);
                         if payload_convert::mode() == payload_convert::Mode::Reuse {
-                            // The engine converts the same payload next.
-                            let raw = if recovered_ahead {
-                                list.raw
-                            } else {
-                                payload.payload.transactions().clone()
-                            };
-                            payload_convert::file(hash, raw, list.transactions);
-                        } else if let (true, Some(ahead)) = (recovered_ahead, &self.ahead) {
+                            // The engine converts the same payload next. A list
+                            // from ahead was compared with its bytes when taken.
+                            *decoded = Some(std::mem::take(&mut list.transactions));
+                        }
+                        if let (true, Some(ahead)) = (recovered_ahead, &self.ahead) {
                             ahead.retire(Arc::new(list));
                         }
                         senders

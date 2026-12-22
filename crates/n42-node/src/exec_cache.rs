@@ -125,6 +125,7 @@ impl ExecutionOutputCache for RethExecutionOutputCache {
         if let Some(root) = transactions_root {
             reth_evm::payload_cache::store_payload_transactions_root(new_hash, root);
         }
+        crate::payload_convert::rekey(&old_hash, new_hash);
         if let Some(output) = output {
             reth_evm::payload_cache::store_payload_execution(new_hash, output);
         }
@@ -159,6 +160,7 @@ impl ExecutionOutputCache for RethExecutionOutputCache {
         let removed =
             reth_evm::payload_cache::take_payload_execution::<CachedPayloadData>(&hash).is_some();
         reth_evm::payload_cache::remove_payload_transactions_root(&hash);
+        crate::payload_convert::forget(&hash);
         metrics::counter!(
             "n42_compact_block_cache_evictions_total",
             "removed" => if removed { "true" } else { "false" }
