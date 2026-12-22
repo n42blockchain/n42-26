@@ -1376,7 +1376,7 @@ pub struct ConsensusService {
     /// Range replies decoded off the loop (`spawn_blocking`), back in order
     /// of completion. Polled only while the client is active.
     range_decoded: range_sync::RangeDecodeLane,
-    /// The CP1 anchor Commit QC of a start without a consensus snapshot,
+    /// The CP1 anchor Commit QC of a start whose restored lock is genesis,
     /// adopted through the engine's QC jump when the loop starts (after the
     /// signing profile is configured).
     cp1_anchor_qc: Option<QuorumCertificate>,
@@ -4594,9 +4594,10 @@ impl ConsensusService {
         self.engine.restored_lock_record_marked()
     }
 
-    /// Cross-client rule: the CP1 anchor Commit QC of a start without a
-    /// consensus snapshot. [`Self::run`] hands it to the engine, which
-    /// verifies it and jumps to `qc.view + 1` before anything else runs.
+    /// Cross-client rule: the CP1 anchor Commit QC of a start whose restored
+    /// lock is genesis. [`Self::run`] hands it to the engine, which verifies
+    /// it, locks on it and, unless the restored view is already higher, jumps
+    /// to `qc.view + 1` before anything else runs.
     pub fn with_cp1_anchor_qc(mut self, qc: QuorumCertificate) -> Self {
         self.cp1_anchor_qc = Some(qc);
         self

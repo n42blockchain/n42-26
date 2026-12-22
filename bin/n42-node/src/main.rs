@@ -5082,8 +5082,8 @@ fn main() {
                 // chain far past genesis (ruling, 2026-12-22). Neither the
                 // journal nor a snapshot shows that the anchor was adopted:
                 // the floor above is journalled before it, and a snapshot
-                // carries the durable lock, which stays genesis until the
-                // first commit (AM35).
+                // carries the durable lock, which stays genesis until this
+                // node's first CommitVote or commit (AM35).
                 let cp1_anchor_qc = if profile1_node && consensus_engine.locked_qc().view == 0 {
                     cp1_anchor::require_anchor_qc(
                         cp1_anchor::Cp1Anchor::read_bound_anchor_qc(
@@ -6660,6 +6660,9 @@ mod am50_start_guard_tests {
         let end = body.find("persistence::finish_vote_floor_request(").expect("request ended");
         let set = body.find("consensus_engine.set_vote_floor(floor)").unwrap();
         assert!(journalled < end && end < set);
+        // The CP1 anchor is required by the restored lock, not by a missing
+        // journal or snapshot (devlog-289).
+        assert!(body.contains("if profile1_node && consensus_engine.locked_qc().view == 0 {"));
         let restore = body.find("orchestrator.restore_restart_view()").unwrap();
         let guard = body
             .find("refuse_profile1_unverified_restart(\n                    profile1_node,")

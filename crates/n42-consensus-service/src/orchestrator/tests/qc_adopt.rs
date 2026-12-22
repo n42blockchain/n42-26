@@ -215,7 +215,7 @@ fn a_cp1_anchor_refused_for_a_full_output_channel_is_retried() {
 }
 
 /// (a) The retry is bounded: an output channel that stays full ends it and
-/// the node starts without the anchor, as before.
+/// a member without Profile 1 starts without the anchor, as before.
 #[test]
 fn a_cp1_anchor_retry_is_bounded() {
     let (orch, _filler) = member_with_full_output();
@@ -276,6 +276,52 @@ fn a_cp1_anchor_below_the_restart_view_still_becomes_the_lock() {
     orch.adopt_cp1_anchor_qc();
     assert_eq!(orch.engine.locked_qc().view, 40);
     assert_eq!(orch.engine.current_view(), view);
+}
+
+/// The snapshot written when the anchor moves the view carries the durable
+/// lock, which the adoption does not raise: a restart from it is at the
+/// genesis lock again, and adopting the anchor again puts the lock back.
+#[test]
+fn a_restart_before_the_first_commit_needs_the_cp1_anchor_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("consensus_state.json");
+    let (orch, _commands) = fresh_member();
+    let mut orch = orch
+        .with_state_persistence(state_file.clone())
+        .with_cp1_anchor_qc(commit_qc(40));
+    orch.enter_start_view();
+    assert_eq!(orch.engine.locked_qc().view, 40);
+    orch.persist_view_change();
+
+    let snapshot = crate::persistence::load_consensus_state(&state_file)
+        .unwrap()
+        .expect("the view change is persisted");
+    assert_eq!((snapshot.current_view, snapshot.locked_qc.view), (41, 0));
+
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let engine = ConsensusEngine::with_recovered_state(
+        0,
+        test_key(0),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        snapshot.current_view,
+        snapshot.locked_qc,
+        snapshot.last_committed_qc,
+        0,
+        0,
+    );
+    let (mut orch, _commands) = fresh_member();
+    orch.engine = engine;
+    orch.output_rx = output_rx;
+    let mut orch = orch
+        .with_h2_v4_participant(identity())
+        .with_cp1_anchor_qc(commit_qc(40));
+    assert_eq!(orch.engine.locked_qc().view, 0);
+    orch.enter_start_view();
+    assert_eq!(orch.engine.locked_qc().view, 40);
+    assert_eq!(orch.engine.current_view(), 41);
 }
 
 /// On Profile 1 a start whose anchor QC is not adopted stops instead of

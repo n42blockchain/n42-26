@@ -449,7 +449,7 @@ fn a_validly_signed_anchor_qc_on_an_unlinked_block_is_not_adopted() {
 }
 
 #[test]
-fn an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding() {
+fn an_oversized_or_corrupt_cp1_anchor_record_gives_no_qc() {
     let run = Run::new(3, 1);
     let fixture = &run.fixture;
     let written = run.init(&[], &["PATH", "HOME"]).unwrap();
@@ -463,7 +463,7 @@ fn an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding() {
     };
 
     // A corrupt anchor_qc field leaves the record readable (the start's
-    // other CP1 checks are unchanged) and only skips the seeding.
+    // other CP1 checks are unchanged) and gives no QC.
     for (value, reason) in [
         (serde_json::json!("0xzz"), "anchor_qc"),
         (serde_json::json!(5), "not a hex string"),
@@ -475,7 +475,7 @@ fn an_oversized_or_corrupt_cp1_anchor_record_skips_the_seeding() {
         assert!(error.contains(reason), "{error}");
     }
 
-    // A record without the QC (written before the rule) seeds nothing.
+    // A record without the QC (written before the rule).
     write_with(None);
     assert!(matches!(
         seed_anchor_qc(&written, 1144, genesis_hash, &canonical),

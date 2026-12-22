@@ -54,11 +54,11 @@ pub struct Cp1Anchor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_block_hash: Option<B256>,
     /// The anchor Commit QC (`commit-qc.bin`'s QC, SSZ-encoded), verified by
-    /// the init. A start without a consensus snapshot adopts it through the
+    /// the init. A start whose restored lock is genesis adopts it through the
     /// engine's QC jump, so the node starts at `anchor_qc_view + 1` instead
     /// of view 1. Absent in records written before the rule. Kept as raw
     /// JSON (a `0x` hex string when well formed) so that a malformed value
-    /// never fails the record itself: the start then only skips the seeding.
+    /// never fails the record itself, only a start that needs the QC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_qc: Option<serde_json::Value>,
 }
@@ -253,7 +253,7 @@ impl Cp1Anchor {
             Some(held) if held == anchor.anchor_block_hash => {}
             Some(held) => {
                 return Err(format!(
-                    "the anchor QC names block {} {}, the node's canonical block there is {held}",
+                    "the anchor QC names block {} {}, the node's canonical block there is {held}; this data directory left the certified chain, initialise a new one from the bundle",
                     anchor.anchor_block_number, anchor.anchor_block_hash
                 ));
             }

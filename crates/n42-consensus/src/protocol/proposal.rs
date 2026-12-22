@@ -767,8 +767,8 @@ impl ConsensusEngine {
         else {
             return CommitAncestry::Linked;
         };
-        // A genesis justify has no block to compare with.
-        if pending.justify_block == B256::ZERO {
+        // Without a genesis hash a genesis justify has nothing to compare with.
+        if pending.justify_block == B256::ZERO && self.genesis_hash().is_none() {
             return CommitAncestry::Linked;
         }
         // A parent not known here (the import has not completed, or never
@@ -779,15 +779,24 @@ impl ConsensusEngine {
         // The proposer's signature does not cover the justify: a relayed
         // copy may carry another one. A parent any kept copy's justify names
         // links.
-        if parent == pending.justify_block
-            || pending
-                .alt_justifies
-                .iter()
-                .any(|(block, _)| *block == parent)
+        let links = |justify_block: B256| {
+            justify_block == parent
+                || (justify_block == B256::ZERO && self.genesis_hash() == Some(parent))
+        };
+        if links(pending.justify_block)
+            || pending.alt_justifies.iter().any(|(block, _)| links(*block))
         {
             CommitAncestry::Linked
         } else {
             CommitAncestry::NotLinked(parent)
+        }
+    }
+
+    /// The chain's genesis block hash, known on H2-v4 only.
+    fn genesis_hash(&self) -> Option<B256> {
+        match self.signing_profile {
+            ConsensusSigningProfile::H2V4(identity) => Some(identity.genesis_hash),
+            _ => None,
         }
     }
 
@@ -1143,11 +1152,11 @@ impl ConsensusEngine {
             let Some(parent) = self.known_parent(block_hash) else {
                 return false;
             };
-            if let ConsensusSigningProfile::H2V4(identity) = self.signing_profile
-                && parent != identity.genesis_hash
+            if let Some(genesis) = self.genesis_hash()
+                && parent != genesis
             {
                 tracing::warn!(target: "n42::interop::h2v4",
-                    view = pending.view, %block_hash, %parent, genesis = %identity.genesis_hash,
+                    view = pending.view, %block_hash, %parent, %genesis,
                     "import-gated vote REFUSED: the justify is the genesis QC and the block's parent is not genesis"
                 );
                 return false;

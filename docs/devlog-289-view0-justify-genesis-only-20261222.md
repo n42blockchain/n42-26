@@ -13,6 +13,7 @@ future proposals had the same exemption.
   and no signer, whatever the lock. Its signature bytes are not compared (the common rule of all clients).
 - `extends_justify`: under the genesis QC the block's parent must be the genesis block. The engine knows the genesis
   hash on H2-v4 only (Profile 1 always runs it); the native and legacy profiles keep their rule (the parent is known).
+  The CommitVote's ancestry check (`commit_vote_ancestry`) applies the same rule to a block whose parent it knows.
 
 The genesis QC carries the zero block hash, not the genesis hash: gov5's `GenesisQC()`, n42-rs and this node all send
 it that way, and a QC naming the genesis hash is refused like any other.
@@ -42,8 +43,8 @@ is still the lock after a restart:
 
 - The vote floor is journalled before the anchor is adopted, so a first start refused or killed in between leaves a
   journal.
-- A snapshot carries the durable lock (AM35), and the adoption does not raise it; the first commit does. So every
-  restart before the first commit restored the genesis lock, also after a start that had adopted the anchor (pin
+- A snapshot carries the durable lock (AM35), and the adoption does not raise it; the node's first CommitVote or
+  commit does. Every restart before that restored the genesis lock, also after a start that had adopted the anchor (pin
   675a9448, throwaway chain: "CP1 anchor Commit QC adopted", then "recovered consensus state from snapshot view=6
   locked_qc_view=0").
 
@@ -55,7 +56,22 @@ gov5's exporter can write one (`FindAnchor`, read at 3fc75ccb and 0fe229ce4): it
 for a canonical block between P+1 and P+MaxAnchorAhead, so when no header or stored state carries the QC of P+1 the
 anchor is a later block. `anchor_block_number` in the bundle's manifest shows it before the init.
 
+Two more kinds of data directory are refused while their restored lock is still genesis: one whose record predates
+`anchor_qc`, and one where reth's canonical block P+1 is not the anchor block. Both, like any refusal here, are recovered
+by a new data directory from the bundle, with a vote floor above everything the key signed. The refusal comes after the
+floor is journalled and the network is up; nothing is imported or signed before it.
+
+## Not changed
+
+- H2-v4 without Profile 1: a leader with the genesis lock still proposes on its execution head and votes for its own
+  proposal without this check; followers refuse it. On Profile 1 the committed-head gate already stops such a proposal.
+
 ## Tests
+
+`a_cp1_start_refuses_a_view_0_justify_before_the_first_commit` and
+`a_cp1_anchor_below_the_restart_view_still_becomes_the_lock` record behaviour that held before this change. The Profile-1
+stop is tested with a QC of the wrong domain, not with exhausted retries.
+
 
 - `a_view_0_justify_other_than_the_genesis_qc_is_refused_whatever_the_lock`, `a_genesis_justify_votes_only_for_a_child_of_genesis`
 - `a_cp1_start_refuses_a_view_0_justify_before_the_first_commit`
@@ -63,7 +79,7 @@ anchor is a later block. `anchor_block_number` in the bundle's manifest shows it
   start killed once the floor is journalled, then a plain restart and a refloor. The pin runs each restart with the
   genesis lock; this branch adopts the anchor again in all of them
 - `a_profile1_start_without_its_cp1_anchor_is_refused`, `a_bundle_start_needs_its_bound_anchor_qc`,
-  `a_cp1_anchor_below_the_restart_view_still_becomes_the_lock`
+  `a_cp1_anchor_below_the_restart_view_still_becomes_the_lock`, `a_restart_before_the_first_commit_needs_the_cp1_anchor_again`
 - `a_view_0_qc_in_any_other_form_is_refused`
 - `a_view_1_proposal_carries_the_empty_genesis_qc` (prints the wire vector for the other clients)
 - `an_empty_beacon_root_and_a_signed_view_0_qc_are_refused_before_the_vote` (header half, unchanged code)

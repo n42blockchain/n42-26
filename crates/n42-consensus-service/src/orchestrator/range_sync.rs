@@ -450,8 +450,8 @@ impl ConsensusService {
         }
     }
 
-    /// Cross-client rule at start: the CP1 anchor Commit QC (a start with
-    /// neither journal nor snapshot, see [`Self::with_cp1_anchor_qc`]) goes
+    /// Cross-client rule at start: the CP1 anchor Commit QC (a start whose
+    /// restored lock is genesis, see [`Self::with_cp1_anchor_qc`]) goes
     /// through the engine's QC jump, so the node starts at `qc.view + 1`
     /// with the lock on it instead of view 1 with the genesis lock. It is
     /// verified again first, as the init did: H2-v4, Commit domain over the
@@ -539,7 +539,7 @@ impl ConsensusService {
     /// The CP1 anchor QC was not adopted. On Profile 1 the node stops: its
     /// chain is far past genesis, and it would otherwise run with the genesis
     /// lock (ruling, 2026-12-22). The orchestrator is a critical task, so the
-    /// panic shuts the node down before it has voted or committed anything.
+    /// panic shuts the node down; at the first attempt nothing has run yet.
     fn start_without_cp1_anchor(&self, reason: &str) {
         assert!(
             self.profile1.is_none(),

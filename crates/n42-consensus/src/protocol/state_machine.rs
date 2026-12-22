@@ -11660,6 +11660,12 @@ mod tests {
                     votes,
                     "import_first={import_first} parent={parent}"
                 );
+                // Round 2 judges the block alike.
+                let linked = matches!(
+                    engine.commit_vote_ancestry(5, block),
+                    crate::protocol::proposal::CommitAncestry::Linked
+                );
+                assert_eq!(linked, votes == 1, "parent={parent}");
             }
         }
     }
