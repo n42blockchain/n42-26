@@ -395,18 +395,11 @@ impl N42EvmConfig {
         } else {
             raw.par_iter().map(|tx| recover_payload_transaction(cache, tx)).collect()
         };
-        let (mut transactions, mut senders) =
-            (Vec::with_capacity(raw.len()), Vec::with_capacity(raw.len()));
-        let mut sources = [0u64; 6];
-        for recovered in recovered {
-            let (tx, source) = recovered?;
-            if let Some(source) = source {
-                sources[source as usize] += 1;
-            }
-            let (tx, sender) = tx.into_parts();
-            transactions.push(tx);
-            senders.push(sender);
-        }
+        let (transactions, senders, sources) = if parallel_split_enabled() {
+            split_recovered_parallel(recovered)?
+        } else {
+            split_recovered(recovered)?
+        };
         for (source, count) in [
             SenderSource::Hit,
             SenderSource::Frame,
@@ -428,6 +421,65 @@ impl N42EvmConfig {
 
 /// One payload transaction with its sender and the sender's source.
 type RecoveredPayloadTx = Result<(Recovered<N42TxEnvelope>, Option<SenderSource>), AnyError>;
+
+/// A payload's transactions, their senders, and how many senders each
+/// [`SenderSource`] gave.
+type SplitRecovered = (Vec<N42TxEnvelope>, Vec<alloy_primitives::Address>, [u64; 6]);
+
+/// `N42_RECOVER_SPLIT_PARALLEL=1` (perf, default off): transactions and
+/// senders of a payload are moved apart on the worker pool. The result is the
+/// same; one thread takes ~24 ms for 190,000 transactions.
+fn parallel_split_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("N42_RECOVER_SPLIT_PARALLEL").is_ok_and(|v| v == "1"))
+}
+
+fn split_recovered(recovered: Vec<RecoveredPayloadTx>) -> Result<SplitRecovered, AnyError> {
+    let (mut transactions, mut senders) =
+        (Vec::with_capacity(recovered.len()), Vec::with_capacity(recovered.len()));
+    let mut sources = [0u64; 6];
+    for recovered in recovered {
+        let (tx, source) = recovered?;
+        if let Some(source) = source {
+            sources[source as usize] += 1;
+        }
+        let (tx, sender) = tx.into_parts();
+        transactions.push(tx);
+        senders.push(sender);
+    }
+    Ok((transactions, senders, sources))
+}
+
+/// [`split_recovered`] on the worker pool; the first failure in block order
+/// is the one returned.
+fn split_recovered_parallel(
+    mut recovered: Vec<RecoveredPayloadTx>,
+) -> Result<SplitRecovered, AnyError> {
+    use rayon::prelude::*;
+    if let Some(failed) = recovered.par_iter().position_first(Result::is_err) {
+        recovered.swap_remove(failed)?;
+        unreachable!("the entry at `failed` is an error");
+    }
+    let sources = recovered
+        .par_iter()
+        .fold(
+            || [0u64; 6],
+            |mut counts, entry| {
+                if let Ok((_, Some(source))) = entry {
+                    counts[*source as usize] += 1;
+                }
+                counts
+            },
+        )
+        .reduce(|| [0u64; 6], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+    let (mut transactions, mut senders) = (Vec::new(), Vec::new());
+    recovered
+        .into_par_iter()
+        .map(|entry| entry.expect("failures were returned above").0.into_parts())
+        .unzip_into_vecs(&mut transactions, &mut senders);
+    Ok((transactions, senders, sources))
+}
 
 /// X1 (perf, `N42_SECP_X8=1`, default off): the payload's transactions with
 /// their senders, as `recover_payload_transaction` gives them, but Ethereum
@@ -1083,6 +1135,140 @@ mod tests {
                 }
             }
             assert!(ok > 1_000 && failed > 60, "ok {ok} failed {failed}");
+        }
+    }
+
+    /// The parallel split gives the serial one's result, counts and first failure.
+    #[test]
+    fn recovered_payload_splits_the_same_in_parallel() {
+        use alloy_consensus::transaction::TxHashRef;
+        let make = |failed: &[usize]| -> Vec<RecoveredPayloadTx> {
+            (0..5_000usize)
+                .map(|i| {
+                    if failed.contains(&i) {
+                        return Err(AnyError::new(std::io::Error::other(format!("failed {i}"))));
+                    }
+                    let tx = N42TxEnvelope::Eth(TransactionSigned::new_unhashed(
+                        Transaction::Legacy(TxLegacy { nonce: i as u64, ..Default::default() }),
+                        Signature::new(U256::from(1), U256::from(1), false),
+                    ));
+                    let source = match i % 4 {
+                        0 => None,
+                        1 => Some(SenderSource::EthHit),
+                        2 => Some(SenderSource::EthMiss),
+                        _ => Some(SenderSource::EthFrame),
+                    };
+                    let sender = alloy_primitives::Address::left_padding_from(&i.to_be_bytes());
+                    Ok((tx.with_signer(sender), source))
+                })
+                .collect()
+        };
+        for len in [0, 1, 5_000] {
+            let cut = |mut v: Vec<RecoveredPayloadTx>| {
+                v.truncate(len);
+                v
+            };
+            let one = split_recovered(cut(make(&[]))).unwrap();
+            let many = split_recovered_parallel(cut(make(&[]))).unwrap();
+            assert_eq!((one.0.len(), one.2), (len, many.2));
+            assert_eq!(one.1, many.1);
+            assert!(one.0.iter().map(TxHashRef::tx_hash).eq(many.0.iter().map(TxHashRef::tx_hash)));
+        }
+        for split in [split_recovered, split_recovered_parallel] {
+            let error = split(make(&[4_321, 77, 78])).unwrap_err();
+            assert_eq!(error.to_string(), "failed 77");
+        }
+    }
+
+    /// A follower's recovery of a full block whose senders a large frame store
+    /// holds, by stage. Signatures are arbitrary: no sender is recovered here.
+    ///
+    /// `RAYON_NUM_THREADS=8 N42_SECP_X8=1 N42_FRAME_REF_BLOCKS=1 N42_FRAME_STORE_FRAMES=4096 cargo test
+    /// --release -p n42-execution --lib payload_recovery_from_held_frames -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing run, not a check"]
+    fn payload_recovery_from_held_frames_by_stage() {
+        use alloy_consensus::transaction::TxHashRef;
+        use alloy_eips::eip2718::Encodable2718;
+        use rayon::prelude::*;
+        use std::time::Instant;
+        const FRAME: usize = 625;
+        const FRAMES: usize = 4_096;
+        const BLOCK: usize = 190_000;
+        assert!(n42_tx_types::frame_ref_blocks_enabled());
+        let store = n42_tx_types::FrameStore::global();
+        let raw_of = |index: usize| {
+            let tx = TransactionSigned::new_unhashed(
+                Transaction::Legacy(TxLegacy {
+                    nonce: index as u64,
+                    gas_limit: 60_000,
+                    input: vec![index as u8; 68].into(),
+                    ..Default::default()
+                }),
+                Signature::new(U256::from(index + 1), U256::from(index + 7), false),
+            );
+            Bytes::from(N42TxEnvelope::Eth(tx).encoded_2718())
+        };
+        for frame in 0..FRAMES {
+            let raw: Vec<Bytes> =
+                (0..FRAME).into_par_iter().map(|i| raw_of(frame * FRAME + i)).collect();
+            let hashes: Vec<B256> = raw.iter().map(alloy_primitives::keccak256).collect();
+            let senders =
+                hashes.iter().map(|h| alloy_primitives::Address::from_slice(&h[12..])).collect();
+            store.insert_with_senders(n42_tx_types::frame_root(&hashes), raw, hashes, senders);
+        }
+        let config = N42EvmConfig::new(n42_dev_chainspec());
+        for round in 0..4 {
+            // As after an expanded reference body: slices of one buffer.
+            let first = round * BLOCK;
+            let mut buffer = Vec::new();
+            let mut ends = Vec::with_capacity(BLOCK);
+            for index in first..first + BLOCK {
+                buffer.extend_from_slice(&raw_of(index));
+                ends.push(buffer.len());
+            }
+            let buffer = Bytes::from(buffer);
+            let mut start = 0;
+            let raw: Vec<Bytes> = ends
+                .into_iter()
+                .map(|end| buffer.slice(std::mem::replace(&mut start, end)..end))
+                .collect();
+
+            let at = Instant::now();
+            let decoded: Vec<N42TxEnvelope> =
+                raw.par_iter().map(|b| N42TxEnvelope::decode_2718_exact(b).unwrap()).collect();
+            let decode = at.elapsed();
+            let at = Instant::now();
+            let hashes: Vec<B256> = decoded.par_iter().map(|tx| *tx.tx_hash()).collect();
+            let hash = at.elapsed();
+            let at = Instant::now();
+            let held = store.senders_of_all(&hashes, rayon::current_num_threads());
+            let lookup = at.elapsed();
+            assert!(held.iter().all(Option::is_some));
+            let at = Instant::now();
+            let whole = recover_payload_transactions_x8(None, &raw);
+            let batched = at.elapsed();
+            drop(whole);
+            let mut data = payload(Vec::new());
+            data.payload.as_v1_mut().transactions = raw.clone();
+            let at = Instant::now();
+            let all = config.recover_payload_transactions(&data).unwrap();
+            let full = at.elapsed();
+            assert_eq!(all.1.len(), BLOCK);
+            drop(all);
+            let whole = recover_payload_transactions_x8(None, &raw);
+            let at = Instant::now();
+            let split = split_recovered(whole).unwrap();
+            let serial = at.elapsed();
+            drop(split);
+            let whole = recover_payload_transactions_x8(None, &raw);
+            let at = Instant::now();
+            let split = split_recovered_parallel(whole).unwrap();
+            let parallel = at.elapsed();
+            drop(split);
+            println!(
+                "round {round}: decode {decode:?} hash {hash:?} lookup {lookup:?} | batched {batched:?} | whole call {full:?} | split serial {serial:?} parallel {parallel:?}"
+            );
         }
     }
 
