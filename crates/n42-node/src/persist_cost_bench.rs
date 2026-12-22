@@ -237,3 +237,108 @@ fn persist_cost_of_a_full_block_of_transfers() {
     };
     assert_eq!(hashes(&dbs[0]), hashes(&dbs[1]), "sorted puts write the same hashes");
 }
+
+/// The accounts each block changed, read back from the account history a
+/// node wrote. Genesis is block 0.
+fn blocks_of_history(node: &RocksDBProvider) -> BTreeMap<u64, Vec<Address>> {
+    let mut blocks = BTreeMap::<u64, Vec<Address>>::new();
+    for entry in node.iter::<tables::AccountsHistory>().expect("iter") {
+        let (key, numbers) = entry.expect("entry");
+        for number in numbers.iter() {
+            blocks.entry(number).or_default().push(key.key);
+        }
+    }
+    blocks
+}
+
+/// Writes the account history of a real run again, block by block, serially
+/// into one database and in parallel into another, and requires both to hold
+/// exactly the entries the node wrote.
+///
+/// `N42_PERSIST_REAL_ROCKSDB` names a COPY of a stopped node's `rocksdb`
+/// directory: opening it as a secondary makes a directory beside it.
+#[test]
+#[ignore = "needs a copy of a node's rocksdb directory"]
+fn parallel_account_history_of_a_real_run_matches_serial_and_the_node() {
+    let source = std::env::var("N42_PERSIST_REAL_ROCKSDB").expect("N42_PERSIST_REAL_ROCKSDB");
+    let root = std::env::var("N42_PERSIST_BENCH_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    std::fs::create_dir_all(&root).expect("bench dir");
+    let node = RocksDBBuilder::new(&source).with_default_tables().with_read_only(true).build().expect("node rocksdb");
+    let blocks = blocks_of_history(&node);
+    // A loaded block changes at least half as many accounts as the busiest
+    // one; empty blocks change a handful.
+    let loaded = (blocks.range(1..).map(|(_, accounts)| accounts.len()).max().expect("blocks") / 2).max(2);
+    let full = blocks.range(1..).filter(|(_, accounts)| accounts.len() >= loaded).count();
+
+    let dirs = [tempfile::tempdir_in(&root).expect("dir"), tempfile::tempdir_in(&root).expect("dir")];
+    let [serial, parallel] = [&dirs[0], &dirs[1]]
+        .map(|dir| RocksDBBuilder::new(dir.path()).with_default_tables().build().expect("rocksdb"));
+    let mut build = [vec![], vec![]];
+    let mut commit = [vec![], vec![]];
+    let mut changed = vec![];
+    for (number, accounts) in &blocks {
+        // The one that goes first changes with the block, so neither always
+        // finds the caches the other one warmed.
+        let order = if number.is_multiple_of(2) { [0, 1] } else { [1, 0] };
+        for which in order {
+            let db = if which == 0 { &serial } else { &parallel };
+            let entries: BTreeMap<_, _> = accounts.iter().map(|address| (*address, vec![*number])).collect();
+            let at = Instant::now();
+            let mut batch = db.batch();
+            if which == 1 {
+                batch.append_account_history_shards(entries).expect("shards");
+            } else {
+                for (address, indices) in entries {
+                    batch.append_account_history_shard(address, indices).expect("shard");
+                }
+            }
+            let batch = batch.into_inner();
+            let built = at.elapsed().as_secs_f64() * 1e3;
+            let at = Instant::now();
+            db.commit_batch(batch).expect("commit");
+            if *number > 0 && accounts.len() >= loaded {
+                build[which].push(built);
+                commit[which].push(at.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        if *number > 0 && accounts.len() >= loaded {
+            changed.push(accounts.len() as f64);
+        }
+    }
+    let tail = |values: &[f64]| median(values[values.len() / 2..].to_vec());
+    println!(
+        "PERSIST_REAL: {} blocks, {full} with >= {loaded} changed accounts (median {:.0}), rayon threads {}",
+        blocks.len(),
+        median(changed),
+        rayon::current_num_threads()
+    );
+    for (which, name) in ["serial", "parallel"].into_iter().enumerate() {
+        println!(
+            "PERSIST_REAL {name}: account history batch median {:.0} ms (second half {:.0}), commit {:.0} ms",
+            median(build[which].clone()),
+            tail(&build[which]),
+            median(commit[which].clone())
+        );
+    }
+
+    let table = |db: &RocksDBProvider, name: &str| {
+        let mut entries = 0u64;
+        let mut hasher = alloy_primitives::Keccak256::new();
+        for entry in db.iter::<tables::AccountsHistory>().expect("iter") {
+            let (key, numbers) = entry.expect("entry");
+            entries += 1;
+            hasher.update(key.key);
+            hasher.update(key.highest_block_number.to_be_bytes());
+            hasher.update(numbers.len().to_be_bytes());
+            for number in numbers.iter() {
+                hasher.update(number.to_be_bytes());
+            }
+        }
+        let digest = hasher.finalize();
+        println!("PERSIST_REAL {name}: {entries} shards, keccak {digest}");
+        (entries, digest)
+    };
+    let (node, serial, parallel) = (table(&node, "node"), table(&serial, "serial"), table(&parallel, "parallel"));
+    assert_eq!(serial, parallel, "parallel shards are the serial shards");
+    assert_eq!(serial, node, "and the ones the node wrote");
+}
