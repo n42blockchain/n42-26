@@ -40,6 +40,7 @@ use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, Bloom};
 use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, Profile1Header};
 use n42_consensus::{ExecutedFields, N42HeaderProfile};
+use n42_consensus_service::deferred_check::DeferredCheck;
 use n42_execution::N42EvmConfig;
 use n42_node::{
     engine_types::N42EngineTypes, engine_validator::N42EngineValidator,
@@ -54,14 +55,17 @@ use reth_engine_tree::tree::{
     payload_validator::{BasicEngineValidator, BlockOrPayload, TreeCtx},
 };
 use reth_primitives_traits::SealedHeader;
-use n42_consensus_service::deferred_check::DeferredCheck;
-use reth_provider::{providers::BlockchainProvider, test_utils::create_test_provider_factory_with_node_types};
+use reth_provider::{
+    providers::BlockchainProvider, test_utils::create_test_provider_factory_with_node_types,
+};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 
 fn read_json(path: PathBuf) -> Value {
-    serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
-        .expect("json")
+    serde_json::from_slice(
+        &std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+    )
+    .expect("json")
 }
 
 fn manifest() -> PathBuf {
@@ -91,7 +95,8 @@ fn genesis(v5: &Value) -> Value {
 }
 
 fn validator_keys() -> Vec<BlsSecretKey> {
-    let v1 = read_json(manifest().join("../n42-chainspec/testdata/profile1/V1/header_profile_v1.json"));
+    let v1 =
+        read_json(manifest().join("../n42-chainspec/testdata/profile1/V1/header_profile_v1.json"));
     v1["validators"]
         .as_array()
         .unwrap()
@@ -108,7 +113,9 @@ fn transactions(block: &Value) -> Vec<N42TxEnvelope> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|raw| N42TxEnvelope::decode_2718(&mut hex_bytes(raw).as_slice()).expect("a V5 transaction"))
+        .map(|raw| {
+            N42TxEnvelope::decode_2718(&mut hex_bytes(raw).as_slice()).expect("a V5 transaction")
+        })
         .collect()
 }
 
@@ -118,7 +125,11 @@ fn executed(block: &Value) -> ExecutedFields {
     ExecutedFields {
         state_root: b256(&executed["stateRoot"]),
         receipts_root: b256(&executed["receiptsRoot"]),
-        logs_bloom: executed["logsBloom"].as_str().unwrap().parse::<Bloom>().unwrap(),
+        logs_bloom: executed["logsBloom"]
+            .as_str()
+            .unwrap()
+            .parse::<Bloom>()
+            .unwrap(),
         gas_used: executed["gasUsed"].as_u64().unwrap(),
         requests_hash: b256(&executed["requestsHash"]),
     }
@@ -126,7 +137,12 @@ fn executed(block: &Value) -> ExecutedFields {
 
 /// gov5's `executed.requests` of a V5 block (EIP-7685 `type || data`).
 fn executed_requests(block: &Value) -> Vec<Vec<u8>> {
-    block["executed"]["requests"].as_array().expect("requests").iter().map(hex_bytes).collect()
+    block["executed"]["requests"]
+        .as_array()
+        .expect("requests")
+        .iter()
+        .map(hex_bytes)
+        .collect()
 }
 
 fn rewards(config: &Profile1Config, coinbase: Address) -> Vec<n42_consensus::Gov5Reward> {
@@ -184,14 +200,20 @@ fn invalid_by_deferred_check(verdict: Verdict, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() -> eyre::Result<()> {
     let v5 = v5();
-    assert_eq!(v5["blocks"].as_array().map(Vec::len), Some(8), "V5 (AM25) has eight blocks");
+    assert_eq!(
+        v5["blocks"].as_array().map(Vec::len),
+        Some(8),
+        "V5 (AM25) has eight blocks"
+    );
     let (spec, config, genesis_header) =
         n42_chainspec::profile1::profile1_chain_spec(&genesis(&v5)).expect("Profile-1 genesis");
     let spec = Arc::new(spec);
     let genesis_hash = genesis_header.hash();
     assert_eq!(genesis_hash, b256(&v5["genesisHash"]), "V5's genesis");
     // The native switch: no EIP-8282 end-of-block calls on this chain.
-    assert!(!n42_execution::eip8282_builder_requests_active(&spec.genesis));
+    assert!(!n42_execution::eip8282_builder_requests_active(
+        &spec.genesis
+    ));
     n42_consensus::remember_gov5_native_header(&genesis_header.encode());
     let keys = validator_keys();
     let blocks = v5["blocks"].as_array().unwrap().clone();
@@ -199,8 +221,18 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         .iter()
         .map(|block| {
             let header = Profile1Header::decode(&hex_bytes(&block["rlp"])).expect("a V5 header");
-            assert_eq!(header.encode(), hex_bytes(&block["rlp"]), "{}: re-encodes", block["name"]);
-            assert_eq!(header.hash(), b256(&block["hash"]), "{}: hash", block["name"]);
+            assert_eq!(
+                header.encode(),
+                hex_bytes(&block["rlp"]),
+                "{}: re-encodes",
+                block["name"]
+            );
+            assert_eq!(
+                header.hash(),
+                b256(&block["hash"]),
+                "{}: hash",
+                block["name"]
+            );
             header
         })
         .collect();
@@ -223,8 +255,11 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         &n42_consensus::CommitteePoolConfig::from_genesis(&spec.genesis)?
             .expect("the Profile-1 genesis configures the committee pool"),
     )?;
-    let gate = n42_consensus_service::profile1_header::Profile1ImportGate::new(&config, genesis_header.clone())
-        .map_err(|e| eyre::eyre!(e))?;
+    let gate = n42_consensus_service::profile1_header::Profile1ImportGate::new(
+        &config,
+        genesis_header.clone(),
+    )
+    .map_err(|e| eyre::eyre!(e))?;
     let evm = N42EvmConfig::new(spec.clone());
     let genesis_sealed: SealedHeader<Header> = spec.sealed_genesis_header();
 
@@ -266,6 +301,32 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         let canonical = &canonical;
         // The follower's path: gov5 wire -> Profile-1 decode -> header gate
         // -> Engine payload -> reth's engine validator.
+        let submit = std::cell::RefCell::new(
+            |payload: alloy_rpc_types_engine::ExecutionData| -> Verdict {
+                match engine.validate_block_with_state::<N42EngineTypes>(
+                    BlockOrPayload::Payload(payload),
+                    TreeCtx::new(&mut state, canonical),
+                ) {
+                    Ok(checked) => Verdict::Valid(Box::new(checked.executed_block)),
+                    Err(error) => {
+                        let text = format!("{error:?}");
+                        // INVALID to the Engine API: a payload error or a
+                        // validation error; a provider error is not.
+                        let invalid = match &error {
+                            reth_engine_tree::tree::error::InsertPayloadError::Block(block) => {
+                                block.kind().is_validation_error()
+                            }
+                            reth_engine_tree::tree::error::InsertPayloadError::Payload(_) => true,
+                        };
+                        if invalid {
+                            Verdict::Invalid(text)
+                        } else {
+                            Verdict::Retry(text)
+                        }
+                    }
+                }
+            },
+        );
         let mut import = |header: &Profile1Header, transactions: &[N42TxEnvelope]| -> Verdict {
             let rewards = rewards(&config, header.header.beneficiary);
             let wire = n42_network::encode_profile1_block_rlp(header, transactions, &rewards);
@@ -276,28 +337,7 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             let payload =
                 n42_consensus_service::replay_import::build_gov5_gossip_execution_data(&decoded)
                     .expect("payload");
-            match engine.validate_block_with_state::<N42EngineTypes>(
-                BlockOrPayload::Payload(payload),
-                TreeCtx::new(&mut state, canonical),
-            ) {
-                Ok(checked) => Verdict::Valid(Box::new(checked.executed_block)),
-                Err(error) => {
-                    let text = format!("{error:?}");
-                    // INVALID to the Engine API: a payload error or a
-                    // validation error; a provider error is not.
-                    let invalid = match &error {
-                        reth_engine_tree::tree::error::InsertPayloadError::Block(block) => {
-                            block.kind().is_validation_error()
-                        }
-                        reth_engine_tree::tree::error::InsertPayloadError::Payload(_) => true,
-                    };
-                    if invalid {
-                        Verdict::Invalid(text)
-                    } else {
-                        Verdict::Retry(text)
-                    }
-                }
-            }
+            (submit.borrow_mut())(payload)
         };
         // PR 6: the deferred proposal check over the parent's post-state,
         // before the import (Phase B).
@@ -317,12 +357,18 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                 .expect("payload")
         };
         // A forkchoice update to `block`: on the head, or replacing `old`.
-        let make_head = |block: &ExecutedBlock<N42Primitives>, old: Vec<ExecutedBlock<N42Primitives>>| {
+        let make_head = |block: &ExecutedBlock<N42Primitives>,
+                         old: Vec<ExecutedBlock<N42Primitives>>| {
             overlay.insert_block(block.clone());
             canonical.update_chain(if old.is_empty() {
-                NewCanonicalChain::Commit { new: vec![block.clone()] }
+                NewCanonicalChain::Commit {
+                    new: vec![block.clone()],
+                }
             } else {
-                NewCanonicalChain::Reorg { new: vec![block.clone()], old }
+                NewCanonicalChain::Reorg {
+                    new: vec![block.clone()],
+                    old,
+                }
             });
             canonical.set_canonical_head(block.recovered_block().clone_sealed_header());
         };
@@ -344,7 +390,11 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         // A6: genesis's result is the genesis header's own fields, filed
         // when the durable log is installed.
         let log_path = directory.path().join("executed_fields.log");
-        n42_consensus::install_executed_fields_log(&log_path, genesis_hash, &genesis_header.header)?;
+        n42_consensus::install_executed_fields_log(
+            &log_path,
+            genesis_hash,
+            &genesis_header.header,
+        )?;
         assert_eq!(
             n42_consensus::executed_fields(&genesis_hash),
             Some(ExecutedFields::carried_by(&genesis_header.header))
@@ -357,7 +407,11 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         for refusal in v5["refusals"].as_array().unwrap() {
             if let Err(error) = Profile1Header::decode(&hex_bytes(&refusal["rlp"])) {
                 assert_eq!(refusal["check"], "import", "{}: {error:?}", refusal["name"]);
-                assert!(format!("{error:?}").contains("requestsHash"), "{}: {error:?}", refusal["name"]);
+                assert!(
+                    format!("{error:?}").contains("requestsHash"),
+                    "{}: {error:?}",
+                    refusal["name"]
+                );
                 undecodable.push(refusal["name"].as_str().unwrap().to_owned());
             }
         }
@@ -383,10 +437,9 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                 }
                 let what = format!("V5 refusal {}", refusal["name"]);
                 match refusal["check"].as_str().unwrap() {
-                    "deferred" => invalid_by_deferred_check(
-                        import(&refused, &transactions(block)),
-                        &what,
-                    ),
+                    "deferred" => {
+                        invalid_by_deferred_check(import(&refused, &transactions(block)), &what)
+                    }
                     "import" => assert!(
                         matches!(import(&refused, &transactions(block)), Verdict::Gate(_)),
                         "{what}"
@@ -394,7 +447,11 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                     _ => {}
                 }
                 assert_eq!(store.root_for(refused.hash())?, None, "{what}");
-                assert_eq!(n42_consensus::executed_fields(&refused.hash()), None, "{what}");
+                assert_eq!(
+                    n42_consensus::executed_fields(&refused.hash()),
+                    None,
+                    "{what}"
+                );
             }
 
             // (b) Block 2 carrying a wrong value in any one field.
@@ -429,13 +486,22 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             );
             let mut wrong = parent_result;
             wrong.requests_hash = EMPTY_ROOT_HASH;
-            match checker.check(&payload_of(&carry(header, &wrong, signer), &transactions(block))) {
-                DeferredCheck::Refused(reason) => assert!(reason.contains("carried requestsHash"), "{reason}"),
+            match checker.check(&payload_of(
+                &carry(header, &wrong, signer),
+                &transactions(block),
+            )) {
+                DeferredCheck::Refused(reason) => {
+                    assert!(reason.contains("carried requestsHash"), "{reason}")
+                }
                 other => panic!("block {number} carrying a wrong requestsHash: {other:?}"),
             }
 
             // (a) The block itself: it carries its parent's result.
-            assert_eq!(ExecutedFields::carried_by(&header.header), parent_result, "{name}");
+            assert_eq!(
+                ExecutedFields::carried_by(&header.header),
+                parent_result,
+                "{name}"
+            );
             let imported = valid(import(header, &transactions(block)), name);
             assert_eq!(imported.recovered_block().hash(), header.hash());
             let filed = n42_consensus::executed_fields(&header.hash()).expect("filed");
@@ -445,17 +511,36 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                     executed(block)
                 );
             }
-            assert_eq!(filed, executed(block), "block {number} ({name}): this node's result is gov5's");
+            assert_eq!(
+                filed,
+                executed(block),
+                "block {number} ({name}): this node's result is gov5's"
+            );
             assert_eq!(store.root_for(header.hash())?, Some(filed.state_root));
             // The EIP-7685 requests themselves and the receipts' cumulative
             // gas, as gov5 recorded them.
             let output = imported.execution_outcome();
-            let requests: Vec<Vec<u8>> = output.result.requests.iter().map(|r| r.to_vec()).collect();
-            assert_eq!(requests, executed_requests(block), "block {number} ({name}): requests");
-            assert_eq!(output.result.requests.requests_hash(), filed.requests_hash, "{name}");
+            let requests: Vec<Vec<u8>> =
+                output.result.requests.iter().map(|r| r.to_vec()).collect();
             assert_eq!(
-                output.result.receipts.last().map_or(0, |r| r.cumulative_gas_used),
-                block["executed"]["receiptsCumulativeGasUsed"].as_u64().unwrap(),
+                requests,
+                executed_requests(block),
+                "block {number} ({name}): requests"
+            );
+            assert_eq!(
+                output.result.requests.requests_hash(),
+                filed.requests_hash,
+                "{name}"
+            );
+            assert_eq!(
+                output
+                    .result
+                    .receipts
+                    .last()
+                    .map_or(0, |r| r.cumulative_gas_used),
+                block["executed"]["receiptsCumulativeGasUsed"]
+                    .as_u64()
+                    .unwrap(),
                 "block {number} ({name}): receipts' cumulative gas"
             );
             println!(
@@ -487,9 +572,104 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         // AM25: block 7 produced the two requests; block 8 carries their hash.
         assert_eq!(
             headers[7].header.requests_hash,
-            Some(n42_consensus::executed_fields(&headers[6].hash()).unwrap().requests_hash)
+            Some(
+                n42_consensus::executed_fields(&headers[6].hash())
+                    .unwrap()
+                    .requests_hash
+            )
         );
-        assert_ne!(headers[7].header.requests_hash, Some(PROFILE1_REQUESTS_HASH));
+        assert_ne!(
+            headers[7].header.requests_hash,
+            Some(PROFILE1_REQUESTS_HASH)
+        );
+
+        // This node as the leader of 7 (its own block makes the requests) and
+        // of 8 (its parent made them): the builder's payload is sealed with
+        // the parent's result, a follower imports it from the wire, and this
+        // node's own engine takes the very payload the leader submits.
+        for index in [6usize, 7] {
+            let (block, header) = (&blocks[index], &headers[index]);
+            let own = executed(block);
+            let mut built = payload_of(header, &transactions(block));
+            let requests = alloy_eips::eip7685::Requests::new(
+                executed_requests(block)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            );
+            assert_eq!(
+                requests.is_empty(),
+                index == 7,
+                "block 7 makes requests, 8 makes none"
+            );
+            built.sidecar = alloy_rpc_types_engine::ExecutionPayloadSidecar::v4(
+                built.sidecar.cancun().cloned().expect("Cancun fields"),
+                alloy_rpc_types_engine::PraguePayloadFields::new(requests),
+            );
+            let fields = built.payload.as_v1_mut();
+            fields.logs_bloom = own.logs_bloom;
+            fields.gas_used = own.gas_used;
+            fields.extra_data = Default::default();
+            assert_eq!(
+                n42_network::profile1_built_own_fields(&built, own.state_root, own.receipts_root),
+                own
+            );
+            let carried =
+                n42_consensus::executed_fields(&header.header.parent_hash).expect("parent");
+            assert_eq!(carried.requests_hash == PROFILE1_REQUESTS_HASH, index == 6);
+            let signer = &keys[block["signerIndex"].as_u64().unwrap() as usize];
+            let sealed = n42_network::seal_built_payload_for_profile1(
+                &built,
+                header.extra()?.view,
+                None,
+                &carried,
+                B256::ZERO,
+                signer,
+            )?;
+            assert_ne!(
+                sealed.header.hash(),
+                header.hash(),
+                "sealed anew, without a QC"
+            );
+            assert_eq!(
+                sealed.header.header.requests_hash,
+                Some(carried.requests_hash)
+            );
+            assert_eq!(
+                sealed.payload.sidecar.requests_hash(),
+                Some(carried.requests_hash)
+            );
+            // The Round-1 vote's check, then the import, as a follower.
+            assert!(matches!(
+                checker.check(&payload_of(&sealed.header, &transactions(block))),
+                DeferredCheck::Checked
+            ));
+            valid(
+                import(&sealed.header, &transactions(block)),
+                "a follower's import",
+            );
+            assert_eq!(
+                n42_consensus::executed_fields(&sealed.header.hash()),
+                Some(own)
+            );
+            // The leader's own engine, with the payload it submits.
+            let mine = valid(
+                (submit.borrow_mut())(sealed.payload.clone()),
+                "the leader's own engine",
+            );
+            // The other n42-26 member takes the native copy: the same JSON
+            // the block data carries keeps the bare hash.
+            let copy: alloy_rpc_types_engine::ExecutionData =
+                serde_json::from_slice(&serde_json::to_vec(&sealed.payload)?)?;
+            assert_eq!(copy.sidecar.requests_hash(), Some(carried.requests_hash));
+            valid((submit.borrow_mut())(copy), "the native copy");
+            assert_eq!(mine.recovered_block().hash(), sealed.header.hash());
+            println!(
+                "REQUESTS leader block {}: carried requestsHash {}: accepted",
+                index + 1,
+                carried.requests_hash
+            );
+        }
 
         // (e) A sibling of block 6: the same idle block at a later time. It
         // carries result(5), as block 6 does, but executes differently (the
@@ -503,7 +683,10 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         let six_sibling_block = valid(import(&six_sibling, &[]), "6'");
         let result6 = n42_consensus::executed_fields(&six.hash()).unwrap();
         let result6s = n42_consensus::executed_fields(&six_sibling.hash()).unwrap();
-        assert_ne!(result6.state_root, result6s.state_root, "6 and 6' executed differently");
+        assert_ne!(
+            result6.state_root, result6s.state_root,
+            "6 and 6' executed differently"
+        );
         assert_eq!(
             ExecutedFields::carried_by(&six_sibling.header),
             ExecutedFields::carried_by(&six.header),
@@ -590,7 +773,8 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                 },
                 mobile_registry_root: B256::ZERO,
             };
-            let carried = n42_consensus::executed_fields(&parent.hash()).expect("the parent's result");
+            let carried =
+                n42_consensus::executed_fields(&parent.hash()).expect("the parent's result");
             header = carry(&header, &carried, &keys[leader]);
             let block = valid(import(&header, &[]), &format!("block {number}"));
             make_head(&block, Vec::new());
@@ -602,7 +786,8 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
 
         // Restart (design 3.8): the durable log holds the head's own result,
         // so a restarted node at this head can build or check its child.
-        let reopened = n42_consensus::executed_fields::ExecutedFieldsRegistry::open(&log_path, genesis_hash)?;
+        let reopened =
+            n42_consensus::executed_fields::ExecutedFieldsRegistry::open(&log_path, genesis_hash)?;
         for header in &range {
             assert_eq!(
                 reopened.get(&header.hash()),
@@ -614,7 +799,8 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         assert!(n42_consensus::require_head_result(27, head.hash()).is_ok());
 
         // The catching-up node: its own tree, QMDB store and gate.
-        let factory2 = create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
+        let factory2 =
+            create_test_provider_factory_with_node_types::<n42_node::N42Node>(spec.clone());
         assert_eq!(reth_db_common::init::init_genesis(&factory2)?, genesis_hash);
         let overlay2 = factory2.overlay_manager().clone();
         let provider2 = BlockchainProvider::new(factory2.clone())?;
@@ -688,10 +874,15 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             gate2
                 .admit_block(&decoded)
                 .unwrap_or_else(|refusal| panic!("range block {number}: {refusal:?}"));
-            let payload = n42_consensus_service::replay_import::build_gov5_gossip_execution_data(&decoded)
-                .expect("payload");
+            let payload =
+                n42_consensus_service::replay_import::build_gov5_gossip_execution_data(&decoded)
+                    .expect("payload");
             // Phase B: the check needs only the parent's result and state.
-            assert_eq!(checker2.check(&payload), DeferredCheck::Checked, "range block {number}");
+            assert_eq!(
+                checker2.check(&payload),
+                DeferredCheck::Checked,
+                "range block {number}"
+            );
             let imported = match engine2.validate_block_with_state::<N42EngineTypes>(
                 BlockOrPayload::Payload(payload),
                 TreeCtx::new(&mut state2, &canonical2),
@@ -706,17 +897,26 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                 "range block {number}: carried root = this node's root of the parent"
             );
             overlay2.insert_block(imported.clone());
-            canonical2.update_chain(NewCanonicalChain::Commit { new: vec![imported.clone()] });
+            canonical2.update_chain(NewCanonicalChain::Commit {
+                new: vec![imported.clone()],
+            });
             canonical2.set_canonical_head(imported.recovered_block().clone_sealed_header());
             if let Some(child) = range.get(index + 1)
                 && child.header.parent_hash == header.hash()
             {
-                assert_eq!(store2.root_for(header.hash())?, Some(child.header.state_root));
+                assert_eq!(
+                    store2.root_for(header.hash())?,
+                    Some(child.header.state_root)
+                );
             }
         }
         assert_eq!(
             store2.root_for(head.hash())?,
-            Some(n42_consensus::executed_fields(&head.hash()).unwrap().state_root),
+            Some(
+                n42_consensus::executed_fields(&head.hash())
+                    .unwrap()
+                    .state_root
+            ),
             "the catching-up node's head root"
         );
         // E14 on the caught-up node: safe = 26, finalized = the persisted
