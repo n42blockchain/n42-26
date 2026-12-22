@@ -1,4 +1,3 @@
-
 //! W2 contract workload: presigned secp256k1 ERC-20 `transfer` calls over the
 //! node's plain binary ingest batch.
 //!
@@ -741,6 +740,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let reporter_accepted = accepted.clone();
+    // On every progress line, so a killed client still leaves its counts.
+    let (reporter_deferred, reporter_stopped, reporter_past) = (
+        deferred.clone(),
+        stopped_groups.clone(),
+        past_refusal.clone(),
+    );
     let done = Arc::new(AtomicBool::new(false));
     let reporter_done = done.clone();
     let reporter = std::thread::spawn(move || {
@@ -748,7 +753,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while !reporter_done.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_secs(1));
             let now = reporter_accepted.load(Ordering::Relaxed);
-            eprintln!("accepted {now} (+{}/s)", now - last);
+            eprintln!(
+                "accepted {now} (+{}/s) deferred batches {}, stopped groups {}, accepted past a refusal {}",
+                now - last,
+                reporter_deferred.load(Ordering::Relaxed),
+                reporter_stopped.load(Ordering::Relaxed),
+                reporter_past.load(Ordering::Relaxed)
+            );
             last = now;
         }
     });
