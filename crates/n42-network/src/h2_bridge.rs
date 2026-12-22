@@ -441,6 +441,64 @@ mod tests {
         assert!(timeout.high_qc.signers.is_empty());
     }
 
+    /// The first proposal of a chain as this node sends it: view 1, justified
+    /// by the genesis QC, which is the zero hash, an empty signature and an
+    /// empty bitmap on the wire. Printed as a vector for the other clients
+    /// (throwaway key; run with `--nocapture`).
+    #[test]
+    fn a_view_1_proposal_carries_the_empty_genesis_qc() {
+        let identity = H2V4ChainIdentity {
+            chain_id: 1143,
+            genesis_hash: B256::repeat_byte(0x42),
+        };
+        let block_hash = B256::repeat_byte(0x55);
+        let preimage = crate::h2_v4::proposal_signing_message(identity, 1, block_hash, B256::ZERO);
+        let signature = key().sign_h2_v4(&preimage);
+        let envelope = consensus_to_h2_v4(
+            identity,
+            &ConsensusMessage::Proposal(Proposal {
+                view: 1,
+                block_hash,
+                justify_qc: QuorumCertificate::genesis(),
+                proposer: 1,
+                signature: signature.clone(),
+                prepare_qc: None,
+                tx_root_hash: None,
+                validator_changes: None,
+            }),
+        )
+        .unwrap();
+        let wire = crate::h2_v4::encode_envelope(&envelope).unwrap();
+        let gossip = crate::h2_v4::encode_gossip(&envelope).unwrap();
+        // The justify in full: view u64, hash length and hash, then the two
+        // zero lengths of the signature and the bitmap.
+        let mut genesis_qc = vec![0u8; 8];
+        genesis_qc.extend_from_slice(&32u32.to_le_bytes());
+        genesis_qc.extend_from_slice(&[0u8; 32 + 4 + 4]);
+        assert_eq!(
+            wire.windows(genesis_qc.len())
+                .filter(|window| *window == genesis_qc)
+                .count(),
+            1
+        );
+        let decoded = crate::h2_v4::decode_gossip(&gossip, identity).unwrap();
+        assert_eq!(decoded, envelope);
+        let ConsensusMessage::Proposal(proposal) = consensus_from_h2_v4(decoded).unwrap() else {
+            panic!("expected a proposal");
+        };
+        assert_eq!(proposal.justify_qc, QuorumCertificate::genesis());
+        let hex = |bytes: &[u8]| alloy_primitives::hex::encode(bytes);
+        println!("chainId 1143");
+        println!("genesisHash {}", identity.genesis_hash);
+        println!("view 1 blockHash {block_hash} proposer 1");
+        println!("signerPublicKey 0x{}", hex(&key().public_key().to_bytes()));
+        println!("signingPreimage 0x{}", hex(&preimage));
+        println!("signature 0x{}", hex(&signature.to_bytes()));
+        println!("genesisQc 0x{}", hex(&genesis_qc));
+        println!("h2v4Envelope 0x{}", hex(&wire));
+        println!("gossipSnappy 0x{}", hex(&gossip));
+    }
+
     #[test]
     fn static_profile_rejects_nonzero_changes_in_both_directions() {
         let identity = H2V4ChainIdentity {
