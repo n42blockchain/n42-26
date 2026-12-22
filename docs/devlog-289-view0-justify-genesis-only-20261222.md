@@ -34,13 +34,21 @@ before the loop reads a message, so the lock is the anchor's before the first co
 When the anchor QC was missing or did not verify, the node logged it and ran with the genesis lock: only then did the
 gap matter to such a member. A Profile-1 start from a bundle now refuses instead (coordinator ruling): `main.rs` returns
 an error when the record has no QC or does not bind, and the orchestrator stops the node when the engine does not adopt
-it or its lock stays below the anchor. A start with a consensus snapshot is unchanged. This replaces "the seeding never refuses a start" of
+it or its lock stays below the anchor. A start that restores a lock above genesis is unchanged. This replaces "the seeding never refuses a start" of
 devlog-237.
 
-The anchor used to be read only when the consensus journal was missing. The vote floor is journalled before the anchor
-is adopted, so a first start that was refused or killed in between left a journal, and the next plain restart skipped
-the anchor and ran with the genesis lock. The condition is now the missing snapshot alone: without one the engine always
-starts with the genesis lock, and a vote in the journal already refuses such a start. The pin has the old condition.
+The anchor used to be read only when there was neither a consensus journal nor a snapshot. Neither shows that the anchor
+is still the lock after a restart:
+
+- The vote floor is journalled before the anchor is adopted, so a first start refused or killed in between leaves a
+  journal.
+- A snapshot carries the durable lock (AM35), and the adoption does not raise it; the first commit does. So every
+  restart before the first commit restored the genesis lock, also after a start that had adopted the anchor (pin
+  675a9448, throwaway chain: "CP1 anchor Commit QC adopted", then "recovered consensus state from snapshot view=6
+  locked_qc_view=0").
+
+The condition is now the restored lock itself: at genesis, the anchor is required. The restored view stays when it is
+higher. The pin has the old condition; its operators check the lock in the log instead.
 
 Consequence: a bundle whose anchor block lies beyond P+1 does not bind and no longer starts; the refusal says so.
 gov5's exporter can write one (`FindAnchor`, read at 3fc75ccb and 0fe229ce4): it takes the lowest commit QC it holds
@@ -51,6 +59,9 @@ anchor is a later block. `anchor_block_number` in the bundle's manifest shows it
 
 - `a_view_0_justify_other_than_the_genesis_qc_is_refused_whatever_the_lock`, `a_genesis_justify_votes_only_for_a_child_of_genesis`
 - `a_cp1_start_refuses_a_view_0_justify_before_the_first_commit`
+- Real node, throwaway chain, frozen launcher (`floor-crash-26/anchor.sh`): a restart before the first commit, a first
+  start killed once the floor is journalled, then a plain restart and a refloor. The pin runs each restart with the
+  genesis lock; this branch adopts the anchor again in all of them
 - `a_profile1_start_without_its_cp1_anchor_is_refused`, `a_bundle_start_needs_its_bound_anchor_qc`,
   `a_cp1_anchor_below_the_restart_view_still_becomes_the_lock`
 - `a_view_0_qc_in_any_other_form_is_refused`

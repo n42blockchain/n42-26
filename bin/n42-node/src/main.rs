@@ -5068,7 +5068,7 @@ fn main() {
                         info!(target: "n42::cli", ?state, "view entry journal");
                     }
                 }
-                // Cross-client rule: a CP1 start without a consensus snapshot
+                // Cross-client rule: a CP1 start whose restored lock is genesis
                 // adopts the bundle's anchor Commit QC (stored and verified by
                 // the init) through the engine's QC jump: the orchestrator
                 // re-verifies it (commit domain, zero changes hash, genesis
@@ -5079,11 +5079,12 @@ fn main() {
                 // (chain, genesis, QMDB base, canonical pivot, anchor block
                 // linked to the head); a bounded read. Without it the start is
                 // refused: the engine would run with the genesis lock on a
-                // chain far past genesis (ruling, 2026-12-22). The journal
-                // does not matter: the floor above is in it before the anchor
-                // is adopted, so a refused or killed first start leaves one,
-                // and without a snapshot the engine has the genesis lock.
-                let cp1_anchor_qc = if profile1_node && snapshot.is_none() {
+                // chain far past genesis (ruling, 2026-12-22). Neither the
+                // journal nor a snapshot shows that the anchor was adopted:
+                // the floor above is journalled before it, and a snapshot
+                // carries the durable lock, which stays genesis until the
+                // first commit (AM35).
+                let cp1_anchor_qc = if profile1_node && consensus_engine.locked_qc().view == 0 {
                     cp1_anchor::require_anchor_qc(
                         cp1_anchor::Cp1Anchor::read_bound_anchor_qc(
                             &data_dir,

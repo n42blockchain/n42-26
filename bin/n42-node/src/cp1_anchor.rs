@@ -63,7 +63,7 @@ pub struct Cp1Anchor {
     pub anchor_qc: Option<serde_json::Value>,
 }
 
-/// What a Profile-1 start without a consensus snapshot does with the outcome
+/// What a Profile-1 start whose restored lock is genesis does with the outcome
 /// of [`Cp1Anchor::read_bound_anchor_qc`]: a start from a bundle
 /// (`bundle_start`) goes on only with the bound anchor QC; one without a
 /// bundle has none. `Err` refuses the start.
