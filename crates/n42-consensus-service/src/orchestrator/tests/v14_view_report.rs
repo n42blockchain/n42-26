@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::persistence::{
-    FileVoteLog, VoteFloorPlan, classify_journal, load_vote_log, plan_vote_floor,
+    FileVoteLog, VoteFloorPlan, classify_journal, load_durable_lock, load_vote_log,
+    plan_vote_floor,
 };
 use n42_consensus::{
     EntryCertificate, JoinCertificate, LeaderSchedule, VOTE_FLOOR_UNKNOWN, VoteLogWriter,
@@ -259,8 +260,60 @@ async fn v14_1_floor_from_three_members_is_journalled_and_final() {
     let mut restarted = abstaining_node(&path);
     assert!(!restarted.orch.engine.is_abstaining());
     assert_eq!(restarted.orch.engine.vote_floor(), 7);
+    // The lock taken from member 2's report is durable with the floor.
+    assert_eq!(load_durable_lock(&path).unwrap(), Some(vote_qc(5)));
     restarted.orch.init_view_report_requester();
     assert!(!restarted.orch.view_report_collecting());
+}
+
+/// One full round: every member of `responders` answers `requester`.
+async fn full_round(requester: &mut Node, responders: &mut [Node]) {
+    requester.orch.start_view_report_round();
+    let nonce = requests(requester)[0].1;
+    for responder in responders {
+        let body = answer(responder, requester.peer, nonce).await.unwrap();
+        deliver(requester, responder.peer, nonce, body).await;
+    }
+}
+
+/// The abstention does not end while the lock from the reports cannot be
+/// written, or while a report's QC cannot be adopted.
+#[tokio::test]
+async fn v14_1_no_floor_without_the_reports_lock() {
+    for blocked in ["locked_qc.bin.tmp", "view_entry.bin"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let mut requester = abstaining_node(&path);
+        let mut responders = [
+            responder(1, 1, QuorumCertificate::genesis()),
+            responder(2, 6, vote_qc(5)),
+            responder(3, 1, QuorumCertificate::genesis()),
+        ];
+        let peers: Vec<PeerId> = responders.iter().map(|r| r.peer).collect();
+        connect(&mut requester, &peers).await;
+        requester.orch.init_view_report_requester();
+
+        // A directory in the file's place makes its write fail.
+        std::fs::create_dir(dir.path().join(blocked)).unwrap();
+        full_round(&mut requester, &mut responders).await;
+        assert!(requester.orch.engine.is_abstaining(), "{blocked}");
+        assert_eq!(
+            load_vote_log(&path).unwrap().vote_floor,
+            VOTE_FLOOR_UNKNOWN,
+            "{blocked}"
+        );
+        assert_eq!(load_durable_lock(&path).unwrap(), None, "{blocked}");
+
+        std::fs::remove_dir(dir.path().join(blocked)).unwrap();
+        full_round(&mut requester, &mut responders).await;
+        assert!(!requester.orch.engine.is_abstaining(), "{blocked}");
+        assert_eq!(load_vote_log(&path).unwrap().vote_floor, 7, "{blocked}");
+        assert_eq!(
+            load_durable_lock(&path).unwrap(),
+            Some(vote_qc(5)),
+            "{blocked}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -288,6 +341,7 @@ async fn v14_1_genesis_only_fleet_gives_floor_2() {
     assert!(!requester.orch.engine.is_abstaining());
     assert_eq!(requester.orch.engine.vote_floor(), 2);
     assert_eq!(load_vote_log(&path).unwrap().vote_floor, 2);
+    assert_eq!(load_durable_lock(&path).unwrap(), None, "no lock to write");
 }
 
 #[tokio::test]

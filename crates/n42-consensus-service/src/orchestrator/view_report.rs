@@ -321,7 +321,10 @@ impl ConsensusService {
             ReportCertificate::Jc(_) => Ok(()),
         };
         if let Err(error) = adopted {
-            warn!(target: "n42::cl::rejoin", %peer, %error, "V14-1: adopting the report's QC failed");
+            warn!(target: "n42::cl::rejoin", %peer, %error, "V14-1: adopting the report's QC failed; the report is not counted, still abstaining");
+            // A floor must not end the abstention with the lock of a counted
+            // report left out; the next round asks again.
+            return;
         }
         let Some(rounds) = self
             .view_report

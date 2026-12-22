@@ -77,7 +77,9 @@ impl ConsensusEngine {
     /// V14-1: the floor `VAT(N0)` from a completed view-report round. Only
     /// an abstaining engine takes it, once: the floor (raised by any floor
     /// already held) is journalled over [`crate::VOTE_FLOOR_UNKNOWN`] before
-    /// the engine may vote, and from then on it is final. Returns the floor
+    /// the engine may vote, and from then on it is final. A lock adopted from
+    /// the reports is made durable first; a failed write of either leaves the
+    /// engine abstaining. Returns the floor
     /// set, or `None` when the engine was not abstaining.
     pub fn adopt_view_report_floor(
         &mut self,
@@ -95,10 +97,59 @@ impl ConsensusEngine {
             return Ok(None);
         }
         let floor = floor.max(self.round_state.vote_floor());
+        // The lock taken from the reports is durable before the floor: with
+        // the floor journalled a restart no longer abstains and asks for no
+        // reports, so it must find this lock and not the older one. A crash
+        // between the two writes abstains again. As with a CommitQC
+        // (`advance_durable_lock_on_commit`) the lock's block may not be here.
+        let lock = self.round_state.locked_qc().clone();
+        if lock.view > self.durable_locked_qc.view {
+            self.check_lock_against_committed_head(&lock)?;
+            let ext = self.durable_lock_ext(&lock);
+            self.vote_log.record_lock_ext(&lock, ext.as_ref())?;
+            self.durable_locked_qc = lock;
+        }
         self.vote_log.record_vote_floor(floor)?;
         self.round_state.raise_vote_floor(floor);
         self.round_state.set_abstaining(false);
         Ok(Some(floor))
+    }
+
+    /// Whether the reports' lock may become durable. Refused, and the node
+    /// goes on abstaining, when it conflicts with the committed head, and
+    /// when it is a CommitQC not decided yet while no marker file is there: a
+    /// restart would take that lock as its committed head. A Round-1 lock
+    /// never becomes the committed head, so its block may be missing.
+    fn check_lock_against_committed_head(&self, lock: &QuorumCertificate) -> ConsensusResult<()> {
+        use crate::committed_head::Verdict;
+        let refuse = |reason: &str| {
+            Err(crate::error::ConsensusError::InvalidQC {
+                view: lock.view,
+                reason: format!("the view reports' lock is not made durable: {reason}"),
+            })
+        };
+        // The relation of a child of the lock's block to C: C itself and its
+        // descendants are allowed.
+        let verdict = self.committed_head.child_verdict(lock.block_hash);
+        match verdict {
+            Verdict::Allow => Ok(()),
+            Verdict::Refuse(_) => refuse(verdict.label()),
+            Verdict::Wait(_) if self.vote_log.has_committed_head() => Ok(()),
+            Verdict::Wait(_) => {
+                let commit_domain = super::quorum::verify_commit_qc_with_profile(
+                    lock,
+                    self.resolve_qc_validator_set(lock)?,
+                    &B256::ZERO,
+                    self.signing_profile,
+                )
+                .is_ok();
+                if commit_domain {
+                    refuse(verdict.label())
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// V14-1: a QC from a counted view report (verified by the requester

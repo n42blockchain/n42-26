@@ -760,3 +760,37 @@ fn an_undecided_conflicting_commit_never_becomes_the_restart_head() {
         assert_eq!(lock_on_disk(dir.path()), expected);
     }
 }
+
+/// The view-report floor makes no lock durable that conflicts with C, or
+/// that a restart without a marker file would take as C.
+#[test]
+fn a_report_floor_does_not_persist_a_conflicting_or_undecided_commit_lock() {
+    let (store, main, fork44) = chain_with_a_fork();
+    let unknown = B256::repeat_byte(0x77);
+    for (block, commit_domain, taken) in [
+        (main[46], true, true),
+        (main[45], true, true),
+        (fork44, true, false),
+        (fork44, false, false),
+        (unknown, true, false),
+        (unknown, false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = Arc::new(MarkerResolver::new(
+            Marker::Committed {
+                hash: main[45],
+                view: 60,
+            },
+            links_of(&store),
+        ));
+        let (mut engine, _rx) = engine_at(60, dir.path().join("vote_log.bin"), resolver);
+        engine.abstain_without_vote_floor();
+        let report = qc(&engine, 70, block, commit_domain);
+        engine.adopt_view_report_qc(&report).unwrap();
+        assert_eq!(engine.locked_qc().view, 70);
+        let floor = engine.adopt_view_report_floor(72);
+        assert_eq!(floor.is_ok(), taken, "{block} {commit_domain}");
+        assert_eq!(engine.is_abstaining(), !taken);
+        assert_eq!(lock_on_disk(dir.path()), taken.then_some((70, block)));
+    }
+}
