@@ -62,6 +62,11 @@ impl ConsensusEngine {
         self.committed_head_held.is_some() || self.committed_head.pending_commits() > 0
     }
 
+    /// Whether this node holds proof of two conflicting commits (devlog-283).
+    pub fn committed_head_diverged(&self) -> bool {
+        self.committed_head.diverged()
+    }
+
     /// The verdict for a vote on `block` now (the node's re-send of a vote
     /// it already signed runs it again).
     pub fn committed_head_verdict(&self, block: B256) -> Verdict {

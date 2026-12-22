@@ -894,6 +894,10 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         self.write_flag_if_unwritten()
     }
 
+    fn diverged(&self) -> bool {
+        matches!(self.marker(), Marker::Diverged { .. })
+    }
+
     fn pending_commits(&self) -> usize {
         let held = self.pending_map().len();
         if self

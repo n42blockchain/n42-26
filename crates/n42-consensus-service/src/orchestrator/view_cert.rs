@@ -103,7 +103,7 @@ impl ConsensusService {
     }
 
     pub(super) fn build_view_cert_response(&mut self, view: u64) -> ViewCertResponse {
-        if !self.view_cert_enabled() {
+        if !self.view_cert_enabled() || self.safety_halted() {
             return ViewCertResponse::Unavailable;
         }
         let candidates = self.held_certificate_candidates(false);

@@ -19,6 +19,7 @@ use n42_primitives::consensus::{
     TimeoutCertificate, h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
 };
 
+mod halts;
 mod lost_records;
 
 const N: u8 = 4;

@@ -280,6 +280,11 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     fn divergence_durable(&self) -> bool {
         false
     }
+    /// Whether two conflicting commits are proven here ([`Marker::Diverged`]),
+    /// also by an earlier run whose flag the start found.
+    fn diverged(&self) -> bool {
+        false
+    }
     /// C moved to a block this node committed (after the marker write).
     fn advance(&self, _hash: B256, _view: u64) {}
     /// Decides the pending commits again from the links known now. Returns,

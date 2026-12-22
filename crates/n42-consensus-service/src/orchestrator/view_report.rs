@@ -11,7 +11,8 @@
 //! may have signed in (devlog-294). A node whose entry journal does not reach
 //! S, the higher of its vote record and its vote floor (`view_entry.bin`,
 //! E < S), does not answer until a journalled certificate with `enter >= S`
-//! backs it; an abstaining node (no record, no floor) does not answer at all.
+//! backs it; an abstaining node (no record, no floor) and a node that holds proof
+//! of two conflicting commits do not answer at all.
 //!
 //! Requester: a Profile-1 validator that starts abstaining (AM43: journal
 //! missing and no operator floor) asks every member in rounds. The first
@@ -145,6 +146,14 @@ impl ConsensusService {
     fn build_view_report(&mut self, nonce: B256) -> Option<Vec<u8>> {
         self.view_report.as_ref()?;
         self.h2_v4_identity?;
+        // Two conflicting commits are proven: no report until an operator has
+        // decided. After a halt because this node's execution refuses a
+        // committed block a report would be allowed (its certificates are valid
+        // and S still holds), but the halted loop answers nothing.
+        if self.safety_halted() {
+            debug!(target: "n42::cl::rejoin", "V14-1: view report withheld after a safety halt");
+            return None;
+        }
         // v1.4 entry record: an unbacked node (it signed past every durable
         // entry certificate, e.g. its first start after the upgrade) sends
         // no report until a durable entry with enter >= S backs it again.

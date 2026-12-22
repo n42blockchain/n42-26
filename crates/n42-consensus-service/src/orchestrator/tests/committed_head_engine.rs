@@ -399,6 +399,85 @@ fn a_divergence_survives_a_restart() {
     assert!(load_divergence_flag(&flag_path).is_none());
 }
 
+/// Whether the member sends a view report and a view certificate when asked.
+fn answers(orch: &mut ConsensusService, rx: &mut mpsc::Receiver<NetworkCommand>) -> (bool, bool) {
+    orch.handle_view_report_request(PeerId::random(), 1, B256::repeat_byte(0x5a));
+    let report = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|command| match command {
+            NetworkCommand::RespondViewReport { body, .. } => Some(body.is_some()),
+            _ => None,
+        })
+        .expect("answered or declined");
+    let cert = orch.build_view_cert_response(0);
+    let cert = matches!(cert, n42_network::view_cert::ViewCertResponse::Cert(_));
+    (report, cert)
+}
+
+/// Two conflicting commits are proven: the member votes no more and helps no
+/// other member back in, before and after a restart (devlog-294).
+#[test]
+fn a_diverged_member_answers_no_view_request() {
+    use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, load_divergence_flag};
+    let dir = tempfile::tempdir().unwrap();
+    let flag_path = dir.path().join(DIVERGENCE_FLAG_FILE);
+    let store: Store = Arc::default();
+    let mut main = vec![B256::repeat_byte(0x01)];
+    for height in 1..=50 {
+        main.push(put(&store, main[height - 1], height as u64, 0));
+    }
+    let fork44 = put(&store, main[43], 44, 9);
+    let service = |marker: Marker, name: &str| {
+        let resolver = Arc::new(
+            MarkerResolver::new(marker, links_of(&store)).with_divergence_flag(flag_path.clone()),
+        );
+        let (engine, output_rx) = engine_at(60, dir.path().join(name), resolver);
+        let (cmd_tx, commands) = mpsc::channel(64);
+        let (priority_tx, _) = mpsc::channel(64);
+        let (_, net_rx) = mpsc::channel(64);
+        let network = Arc::new(NetworkHandle::new(cmd_tx, priority_tx));
+        let orch = ConsensusService::new(engine, network, net_rx, output_rx)
+            .with_h2_v4_participant(identity())
+            .with_view_report()
+            .with_view_cert();
+        (orch, commands)
+    };
+    let commit = |orch: &mut ConsensusService, view: u64, block: B256| {
+        let commit_qc = qc(&orch.engine, view, block, true);
+        let decide = Decide {
+            view,
+            block_hash: block,
+            commit_qc,
+            validator_changes_hash: B256::ZERO,
+        };
+        let _ = orch
+            .engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(decide)));
+    };
+    let (mut orch, mut commands) = service(Marker::Unavailable, "a.bin");
+    commit(&mut orch, 60, main[45]);
+    assert_eq!(answers(&mut orch, &mut commands), (true, true));
+    commit(&mut orch, 61, fork44);
+    assert!(orch.engine.committed_head_diverged());
+    assert_eq!(answers(&mut orch, &mut commands), (false, false));
+
+    // Two starts with a certificate to offer: with the flag, and once an
+    // operator has removed it.
+    for removed in [false, true] {
+        if removed {
+            std::fs::remove_file(&flag_path).unwrap();
+        }
+        let start = load_divergence_flag(&flag_path).map(|(marker, _)| marker);
+        assert_eq!(start.is_none(), removed);
+        let start = start.unwrap_or(Marker::Committed {
+            hash: main[45],
+            view: 60,
+        });
+        let (mut orch, mut commands) = service(start, if removed { "c.bin" } else { "b.bin" });
+        commit(&mut orch, 62, main[46]);
+        assert_eq!(answers(&mut orch, &mut commands), (removed, removed));
+    }
+}
+
 /// Design point 3: a verified commit that does not extend C halts voting.
 #[test]
 fn a_commit_that_conflicts_with_the_head_halts_voting() {

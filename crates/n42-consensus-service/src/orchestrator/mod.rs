@@ -5010,6 +5010,21 @@ impl ConsensusService {
         self.halt.as_ref().is_some_and(|halt| halt.is_halted())
     }
 
+    /// Whether two conflicting commits are proven here: the E12 halt for a
+    /// conflicting commit, or the divergence flag of the committed head
+    /// (devlog-283), which stops votes only. Both survive a restart. The chain
+    /// has forked, so this node helps no other member back in: it sends no
+    /// view report and no view certificate until an operator has decided.
+    pub(super) fn safety_halted(&self) -> bool {
+        self.engine.committed_head_diverged()
+            || self.halt.as_ref().is_some_and(|halt| {
+                matches!(
+                    halt.evidence().map(|evidence| evidence.reason),
+                    Some(crate::halt::HaltReason::ConflictingCommit { .. })
+                )
+            })
+    }
+
     /// E12 check of a committed block on Profile 1: a conflicting commit, or
     /// carried fields that are not this node's result for the parent, trips
     /// the halt. Returns `true` if the node is halted.
