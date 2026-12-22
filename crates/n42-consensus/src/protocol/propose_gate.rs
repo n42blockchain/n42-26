@@ -607,6 +607,21 @@ mod tests {
         ));
     }
 
+    /// The block of a reserved view may be out before the self-vote: a view
+    /// report must cover that view (V14-1). View 5 is entered here without a
+    /// certificate, so nothing else covers it.
+    #[test]
+    fn a_reserved_view_counts_for_view_reports_before_the_self_vote() {
+        let (mut engine, _rx, _) = engine_at(1, 5, 0);
+        engine.restore_view_entry(None, true);
+        assert!(engine.view_reports_backed(), "nothing is signed yet");
+        assert_eq!(engine.reserve_proposal(5).unwrap(), Ok(()));
+        assert_eq!(engine.grant_seal(5, B256::repeat_byte(0x51)), Ok(()));
+        assert_eq!(engine.signed_watermark(), 0, "no self-vote yet");
+        assert_eq!(engine.view_report_watermark(), 5);
+        assert!(!engine.view_reports_backed());
+    }
+
     /// A Proposal the output channel does not take is not reported as
     /// proposed: the orchestrator's publish permit follows
     /// `proposed_block`, so the block of a Proposal that never left is

@@ -138,9 +138,14 @@ impl ConsensusEngine {
     /// S of V14-1: the highest view this node's key may have signed in. After
     /// a lost vote record only the vote floor bounds what the key signed
     /// (devlog-294), so S is the higher of the journal's watermarks and the
-    /// floor. An abstaining node has no such bound at all.
+    /// floor. A view reserved for this leader's proposal counts too: its block
+    /// may be sealed (released) before the self-vote raises the watermark. After
+    /// a restart the reservation is the Round-1 watermark. An abstaining node has
+    /// no such bound at all.
     pub fn view_report_watermark(&self) -> ViewNumber {
-        self.signed_watermark().max(self.round_state.vote_floor())
+        self.signed_watermark()
+            .max(self.proposal_reserved_view())
+            .max(self.round_state.vote_floor())
     }
 
     /// `enter()` of the record durable in the entry journal (0: none).

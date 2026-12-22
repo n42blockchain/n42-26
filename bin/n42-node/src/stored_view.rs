@@ -14,6 +14,9 @@
 //!   `locked_qc.bin`, `committed_head.bin`, and the QC (or the TC's high QC) of
 //!   `view_entry.bin`. A QC's view is at or above its block's header view.
 //!
+//! The entry record also tells which view this member entered. It may have voted
+//! there, so a floor above 0 must reach that view ([`StoredViews::entered`]).
+//!
 //! The bundle's own bound (`q + 2`, `check_cp1_vote_floor`) is separate.
 
 use alloy_consensus::Header;
@@ -21,7 +24,7 @@ use n42_chainspec::profile1::Profile1Header;
 use n42_consensus::{EntryCertificate, Gov5NativeHeader};
 use n42_consensus_service::block_journal::BlockJournal;
 use n42_consensus_service::native_header_store::NativeHeaderStore;
-use n42_consensus_service::persistence::{self, ConsensusSnapshot};
+use n42_consensus_service::persistence::{self, ConsensusSnapshot, StoredViews};
 use n42_consensus_service::view_entry::load_view_entry;
 use n42_network::gov5_header_view;
 use reth_provider::{BlockNumReader, HeaderProvider};
@@ -39,10 +42,28 @@ pub struct StoredFiles<'a> {
     pub snapshot: Option<&'a ConsensusSnapshot>,
 }
 
+/// Everything the operator floor is held against. `enter` is `enter()` under
+/// the chain's leader schedule. A damaged entry record reads as absent, as it
+/// does everywhere else.
+pub fn stored_views<P>(
+    provider: &P,
+    files: &StoredFiles<'_>,
+    enter: impl Fn(&EntryCertificate) -> u64,
+) -> Result<StoredViews, String>
+where
+    P: BlockNumReader + HeaderProvider<Header = Header>,
+{
+    let entry = load_view_entry(files.vote_log_path).certificate();
+    Ok(StoredViews {
+        block: highest_stored_view(provider, files)?,
+        entered: entry.as_ref().map_or(0, enter),
+    })
+}
+
 /// The highest view stored anywhere, `None` when nothing above genesis is
 /// stored. Header views are read from the extra data, never derived from the
 /// number. A header that is missing, unreadable or carries no view is an error.
-pub fn highest_stored_view<P>(provider: &P, files: &StoredFiles<'_>) -> Result<Option<u64>, String>
+fn highest_stored_view<P>(provider: &P, files: &StoredFiles<'_>) -> Result<Option<u64>, String>
 where
     P: BlockNumReader + HeaderProvider<Header = Header>,
 {
@@ -254,6 +275,90 @@ mod tests {
         files.native_headers = None;
         files.block_journal = Some(&journal);
         assert_eq!(highest_view_in_files(&files), Ok(Some(60)));
+
+        // Both certificates of the snapshot, each by itself.
+        for (lock, commit, expected) in [(0, 0, None), (24, 0, Some(24)), (0, 25, Some(25))] {
+            let snapshot = snapshot(lock, commit);
+            let files = StoredFiles {
+                vote_log_path: &vote_log_path,
+                native_headers: None,
+                block_journal: None,
+                snapshot: Some(&snapshot),
+            };
+            assert_eq!(
+                highest_view_in_files(&files),
+                Ok(expected),
+                "{lock}, {commit}"
+            );
+        }
+    }
+
+    fn snapshot(lock: u64, commit: u64) -> ConsensusSnapshot {
+        let certificate = |view| match view {
+            0 => QuorumCertificate::genesis(),
+            view => qc(view),
+        };
+        ConsensusSnapshot {
+            version: 5,
+            current_view: 30,
+            locked_qc: certificate(lock),
+            last_committed_qc: certificate(commit),
+            consecutive_timeouts: 0,
+            timeout_count_view: 0,
+            scheduled_epoch_transition: None,
+            authorized_verifiers: Vec::new(),
+            committed_block_count: 0,
+            last_voted_view: 0,
+            last_commit_voted_view: 0,
+            current_epoch_validators: None,
+            execution_validated_head_view: 0,
+            execution_validated_head_hash: B256::ZERO,
+        }
+    }
+
+    /// The vote log and the snapshot are lost, `view_entry.bin` still holds
+    /// TC(9), which enters 16 at tenure 8: the key may have voted there.
+    #[test]
+    fn the_entry_record_bounds_a_floor_from_below() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let tc = TimeoutCertificate {
+            view: 9,
+            aggregate_signature: qc(9).aggregate_signature,
+            signers: Default::default(),
+            high_qc: QuorumCertificate::genesis(),
+        };
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_view_entry(&EntryCertificate::Tc(Box::new(tc)))
+            .unwrap();
+        log.record_vote(16).unwrap();
+        drop(log);
+        std::fs::remove_file(&path).unwrap();
+
+        let schedule = n42_consensus::LeaderSchedule {
+            tenure: 8,
+            rotate_on_timeout_from: Some(0),
+        };
+        let provider = reth_provider::noop::NoopProvider::default();
+        let start = |floor| {
+            let files = StoredFiles {
+                vote_log_path: &path,
+                native_headers: None,
+                block_journal: None,
+                snapshot: None,
+            };
+            let journal = classify_journal(&path).unwrap();
+            refuse_floor_below_stored_view(&path, journal, Some(floor), true, || {
+                stored_views(&provider, &files, |cert| match cert {
+                    EntryCertificate::Tc(tc) => schedule.view_after_tc(tc.view, 0),
+                    other => panic!("{other:?}"),
+                })
+            })
+        };
+        assert!(start(12).is_err());
+        assert!(start(15).is_err());
+        start(16).unwrap();
+        start(0).unwrap();
     }
 
     /// A block of `view` on genesis, made durable as an R2 vote does it.
@@ -291,7 +396,12 @@ mod tests {
         let journal = classify_journal(&path).unwrap();
         assert!(matches!(journal, JournalState::Present(_)));
         let check = |floor| {
-            refuse_floor_below_stored_view(&path, journal, Some(floor), true, || Ok(Some(40)))
+            refuse_floor_below_stored_view(&path, journal, Some(floor), true, || {
+                Ok(StoredViews {
+                    block: Some(40),
+                    entered: 0,
+                })
+            })
         };
         assert!(check(0).is_err());
         check(41).unwrap();

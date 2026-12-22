@@ -7,7 +7,7 @@
 use super::*;
 use crate::persistence::{
     FileVoteLog, VoteFloorPlan, classify_journal, load_durable_lock, load_durable_lock_record,
-    load_vote_log, plan_vote_floor,
+    load_vote_log, plan_vote_floor, record_new_key,
 };
 use n42_consensus::{
     ConsensusEvent, EntryCertificate, JoinCertificate, LeaderSchedule, VOTE_FLOOR_UNKNOWN,
@@ -113,6 +113,9 @@ fn started_member(index: u8, vote_log_path: &std::path::Path, operator_floor: Op
         }
         VoteFloorPlan::Floor(floor) => {
             log.record_vote_floor(floor).unwrap();
+            if floor == 0 {
+                record_new_key(vote_log_path).unwrap();
+            }
             engine.set_vote_floor(floor);
         }
         VoteFloorPlan::None => {}
@@ -1087,4 +1090,68 @@ async fn v14_1_a_new_chain_is_started_by_a_statement_not_by_abstaining_members()
             }
         }
     }
+}
+
+/// The statement holds after a restart without the flag, for one member and for
+/// a chain stopped as a whole before anything was signed, also when the members
+/// had abstained first. A member whose log is really lost still abstains.
+#[tokio::test]
+async fn v14_1_a_new_chain_restarted_before_its_first_signature_goes_on() {
+    for abstained_first in [false, true] {
+        for restarted in [vec![1], (0..N).collect::<Vec<_>>()] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut nodes: Vec<Node> = Vec::new();
+            for i in 0..N {
+                let path = log_of(&dir, i);
+                if abstained_first {
+                    assert!(tenure8_member(i, &path, None).orch.engine.is_abstaining());
+                }
+                nodes.push(tenure8_member(i, &path, Some(0)));
+            }
+            for i in &restarted {
+                drop(nodes.remove(usize::from(*i)));
+                let node = tenure8_member(*i, &log_of(&dir, *i), None);
+                assert!(!node.orch.engine.is_abstaining(), "member {i}");
+                nodes.insert(usize::from(*i), node);
+            }
+            let tc = quorum_tc(9, [0, 1, 2], QuorumCertificate::genesis());
+            let block = B256::repeat_byte(0xA1);
+            // Member 2 leads view 16.
+            for i in [0, 1, 3] {
+                assert_eq!(offer_after_tc(&mut nodes[i], &tc, block), [(16, block)]);
+            }
+            lose_record(nodes.remove(3), &log_of(&dir, 3));
+            let lost = tenure8_member(3, &log_of(&dir, 3), None);
+            assert!(lost.orch.engine.is_abstaining());
+        }
+    }
+}
+
+/// An ordinary stall silences nobody: every member entered view 16 by TC(9),
+/// which covers its Timeouts there. One wiped member gets its floor from the
+/// other three.
+#[tokio::test]
+async fn v14_1_a_stall_does_not_silence_the_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let tc = quorum_tc(9, [0, 1, 2], QuorumCertificate::genesis());
+    let mut nodes: Vec<Node> = (0..N)
+        .map(|i| {
+            let mut node = tenure8_member(i, &log_of(&dir, i), Some(0));
+            let engine = &mut node.orch.engine;
+            engine.process_view_cert_tc(tc.clone()).unwrap();
+            assert_eq!(engine.current_view(), 16);
+            for _ in 0..3 {
+                engine.on_timeout().unwrap();
+            }
+            assert_eq!((engine.current_view(), engine.signed_watermark()), (16, 16));
+            node
+        })
+        .collect();
+    let path = log_of(&dir, 0);
+    lose_record(nodes.remove(0), &path);
+    let mut wiped = tenure8_member(0, &path, None);
+    let mut others: Vec<&mut Node> = nodes.iter_mut().collect();
+    assert_eq!(collect(&mut wiped, &mut others).await, 3);
+    let engine = &wiped.orch.engine;
+    assert_eq!((engine.is_abstaining(), engine.vote_floor()), (false, 24));
 }

@@ -3005,6 +3005,11 @@ fn main() {
                 vote_log_path.display()
             )
         })?;
+        let journal_state = if profile1_node {
+            persistence::journal_beside_snapshot(journal_state, snapshot.as_ref())
+        } else {
+            journal_state
+        };
         let operator_vote_floor =
             persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
         // Durability audit F6: a Profile-1 validator that lost its vote log
@@ -3088,11 +3093,14 @@ fn main() {
             .filter(|qc| qc.view > 0);
         // §5.1(b) ruling: a marked all-zero vote log beside a durable lock
         // (a crash before the first vote record, or a voted log replaced by
-        // a marked empty one) signs nothing at or below the restart view.
-        let hold_votes_through_restart = journal_state == persistence::JournalState::Missing
-            && durable_lock.is_some()
-            && persistence::load_journal_open(&vote_log_path)
-                .map_err(|e| eyre::eyre!("failed to read the journal-open marker: {e}"))?;
+        // a marked empty one) signs nothing at or below the restart view. The
+        // same holds for a log marked "this key starts new" (devlog-294).
+        let marked_empty = journal_state
+            == persistence::JournalState::Present(persistence::VoteLogRecord::default())
+            || (journal_state == persistence::JournalState::Missing
+                && persistence::load_journal_open(&vote_log_path)
+                    .map_err(|e| eyre::eyre!("failed to read the journal-open marker: {e}"))?);
+        let hold_votes_through_restart = marked_empty && durable_lock.is_some();
 
         let initial_validator_infos = initial_validator_set.validator_infos();
         let startup_epoch_manager = build_epoch_manager(
@@ -5036,7 +5044,7 @@ fn main() {
                         operator_vote_floor,
                         abstain_path,
                         || {
-                            stored_view::highest_stored_view(
+                            stored_view::stored_views(
                                 &full_node.provider,
                                 &stored_view::StoredFiles {
                                     vote_log_path: &vote_log_path,
@@ -5044,6 +5052,7 @@ fn main() {
                                     block_journal: block_journal.as_deref(),
                                     snapshot: snapshot.as_ref(),
                                 },
+                                |cert| consensus_engine.entry_enter(cert),
                             )
                         },
                     )
@@ -5072,6 +5081,13 @@ fn main() {
                         vote_log.record_vote_floor(floor).map_err(|e| {
                             eyre::eyre!("failed to journal the vote floor {floor}: {e}")
                         })?;
+                        // Floor 0 says that this key starts new; the next start
+                        // must know it without the flag (devlog-294).
+                        if floor == 0 {
+                            persistence::record_new_key(&vote_log_path).map_err(|e| {
+                                eyre::eyre!("failed to journal the new-key marker: {e}")
+                            })?;
+                        }
                         // The journal holds the floor: a request left behind is
                         // harmless and dropped by the next start.
                         if let Err(error) = persistence::finish_vote_floor_request(&vote_log_path) {
@@ -6719,7 +6735,14 @@ mod am50_start_guard_tests {
             .find("persistence::refuse_floor_below_stored_view(")
             .expect("stored view check wired");
         assert!(stored < body.find("persistence::plan_vote_floor(").unwrap());
-        assert!(stored < body.find("vote_log.record_vote_floor(floor)").unwrap());
+        let journalled = body.find("vote_log.record_vote_floor(floor)").unwrap();
+        assert!(stored < journalled);
+        // Floor 0 is made durable before anything is signed.
+        let new_key = body
+            .find("persistence::record_new_key(")
+            .expect("new-key marker wired");
+        assert!(journalled < new_key && new_key < restart);
+        assert!(body.find("persistence::journal_beside_snapshot(").unwrap() < refused);
     }
 
     /// The guards are wired: the restore corruption marker refuses before

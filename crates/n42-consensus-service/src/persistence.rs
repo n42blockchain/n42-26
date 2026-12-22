@@ -588,15 +588,7 @@ pub fn load_vote_log(path: &Path) -> io::Result<VoteLogRecord> {
             if len == VOTE_LOG_OPEN_BYTES {
                 let mut mark = [0u8; 8];
                 f.read_exact(&mut mark)?;
-                if &mark != JOURNAL_OPEN_MARK {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "vote log {} has a damaged journal-open marker; refusing to guess (AM43)",
-                            path.display()
-                        ),
-                    ));
-                }
+                check_vote_log_mark(path, &mark)?;
             }
             if len == VOTE_LOG_FIELD_BYTES {
                 fields[1] = fields[0];
@@ -620,7 +612,9 @@ pub enum JournalState {
     /// creates it, and no durable lock exists. The operator floor applies, or
     /// the node abstains (AM43 interim rule).
     Missing,
-    /// A readable journal with these watermarks.
+    /// A readable journal with these watermarks. They are all zero only where
+    /// the log carries the new-key marker ([`record_new_key`]): this key signed
+    /// nothing yet.
     Present(VoteLogRecord),
 }
 
@@ -635,6 +629,10 @@ pub enum JournalState {
 /// `advance_durable_lock_on_commit`), with the vote log still all zero. That
 /// start classifies as missing again, as its first start did, and keeps the
 /// durable lock (`restart_lock` takes the higher copy).
+///
+/// An all-zero log with the new-key marker ([`record_new_key`]) is a record: the
+/// operator said that this key starts new, and every signature since then would
+/// be in this log.
 pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
     let empty_file = std::fs::metadata(vote_log_path).is_ok_and(|meta| meta.len() == 0);
     let record = if empty_file {
@@ -643,7 +641,7 @@ pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
         load_vote_log(vote_log_path)?
     };
     let lock = load_durable_lock(vote_log_path)?;
-    if !record.is_empty() {
+    if !record.is_empty() || load_new_key(vote_log_path)? {
         return Ok(JournalState::Present(record));
     }
     if lock.is_some() && !load_journal_open(vote_log_path)? {
@@ -676,21 +674,80 @@ pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
 const VOTE_LOG_OPEN_BYTES: u64 = 40;
 const JOURNAL_OPEN_MARK: &[u8; 8] = b"N42OPEN1";
 
-/// Whether the vote log carries the journal-open marker. An absent or 8- to
-/// 32-byte log has none; a 40-byte log whose last 8 bytes are not the mark is
-/// an error (refused, never guessed).
-pub fn load_journal_open(vote_log_path: &Path) -> io::Result<bool> {
+// The new-key marker (devlog-294), the other value of the same field: the
+// operator started this key with floor 0 ("no key of this chain ever signed").
+// Without it a restart before the first signature finds an all-zero log, which
+// is no record, and abstains; a chain restarted as a whole then waits forever.
+// As it is inside the log, it is lost with it.
+const NEW_KEY_MARK: &[u8; 8] = b"N42NEWK1";
+
+fn check_vote_log_mark(path: &Path, mark: &[u8; 8]) -> io::Result<()> {
+    if mark == JOURNAL_OPEN_MARK || mark == NEW_KEY_MARK {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "vote log {} has a damaged journal-open or new-key marker; refusing to guess (AM43)",
+            path.display()
+        ),
+    ))
+}
+
+/// The marker of a vote log. An absent or 8- to 32-byte log has none; a
+/// 40-byte log whose last 8 bytes are no marker is an error (refused, never
+/// guessed).
+fn load_vote_log_mark(vote_log_path: &Path) -> io::Result<Option<[u8; 8]>> {
     let bytes = match std::fs::read(vote_log_path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     if bytes.len() as u64 != VOTE_LOG_OPEN_BYTES {
-        return Ok(false);
+        return Ok(None);
     }
-    // The four fields and the mark are checked as every reader checks them.
-    load_vote_log(vote_log_path)?;
-    Ok(true)
+    let mut mark = [0u8; 8];
+    mark.copy_from_slice(&bytes[VOTE_LOG_BYTES as usize..]);
+    check_vote_log_mark(vote_log_path, &mark)?;
+    Ok(Some(mark))
+}
+
+/// Whether the vote log carries the journal-open marker.
+pub fn load_journal_open(vote_log_path: &Path) -> io::Result<bool> {
+    Ok(load_vote_log_mark(vote_log_path)?.as_ref() == Some(JOURNAL_OPEN_MARK))
+}
+
+/// Whether the vote log carries the new-key marker.
+pub fn load_new_key(vote_log_path: &Path) -> io::Result<bool> {
+    Ok(load_vote_log_mark(vote_log_path)?.as_ref() == Some(NEW_KEY_MARK))
+}
+
+/// Makes the operator's floor 0 durable. The floor field cannot hold it (0 is
+/// "no floor"), so a log that is still all zero gets the new-key marker. Call
+/// after floor 0 is journalled, which clears an abstention. A log that records
+/// anything needs no marker and is not touched.
+pub fn record_new_key(vote_log_path: &Path) -> io::Result<()> {
+    if load_new_key(vote_log_path)? || !load_vote_log(vote_log_path)?.is_empty() {
+        return Ok(());
+    }
+    write_vote_log_mark(vote_log_path, NEW_KEY_MARK)
+}
+
+/// The journal of a Profile-1 start beside its snapshot. A vote is in the vote
+/// log before any snapshot can record it, so an all-zero log beside a snapshot
+/// with votes is not the log this key signed with, whatever its marker says: no
+/// record.
+pub fn journal_beside_snapshot(
+    journal: JournalState,
+    snapshot: Option<&ConsensusSnapshot>,
+) -> JournalState {
+    let voted = snapshot.is_some_and(|snapshot| {
+        snapshot.last_voted_view > 0 || snapshot.last_commit_voted_view > 0
+    });
+    match journal {
+        JournalState::Present(record) if record.is_empty() && voted => JournalState::Missing,
+        _ => journal,
+    }
 }
 
 /// Writes the journal-open marker into the vote log durably; a no-op when it
@@ -711,6 +768,11 @@ pub fn record_journal_open(vote_log_path: &Path) -> io::Result<()> {
             ),
         ));
     }
+    write_vote_log_mark(vote_log_path, JOURNAL_OPEN_MARK)
+}
+
+/// Writes an all-zero vote log with `mark`, durably.
+fn write_vote_log_mark(vote_log_path: &Path, mark: &[u8; 8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -718,7 +780,7 @@ pub fn record_journal_open(vote_log_path: &Path) -> io::Result<()> {
         .truncate(false)
         .open(vote_log_path)?;
     let mut record = [0u8; VOTE_LOG_OPEN_BYTES as usize];
-    record[VOTE_LOG_BYTES as usize..].copy_from_slice(JOURNAL_OPEN_MARK);
+    record[VOTE_LOG_BYTES as usize..].copy_from_slice(mark);
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&record)?;
     file.sync_all()?;
@@ -948,17 +1010,27 @@ pub fn refuse_floor_for_lost_vote_log(
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but the vote log {} is lost ({}) while the consensus snapshot is there (view {}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. Start this member in a new data directory with a floor above everything its key ever signed; or start here without a floor, and the node abstains until it has collected one from the other members (not possible while {} is there: a start without that floor is refused)",
+            "vote floor {floor} was given, but the vote log {} is lost ({}) while the consensus snapshot is there (view {}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. Start this member in a new data directory with a floor above everything its key ever signed (floor 0 only if the whole chain is new and no key ever voted: then every member needs a new data directory); or start here without a floor, and the node abstains until it has collected one from the other members (not possible while {} is there: a start without that floor is refused)",
             vote_log_path.display(),
             if absent {
                 "missing or empty"
             } else {
-                "it holds no vote and no floor"
+                "it holds no vote and no floor, or an earlier start abstained on it"
             },
             snapshot.current_view,
             vote_floor_request_path(vote_log_path).display(),
         ),
     ))
+}
+
+/// What a start without a vote record finds in the other files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredViews {
+    /// The highest view of a stored block or of a certificate for one; `None`
+    /// when nothing above genesis is stored.
+    pub block: Option<u64>,
+    /// `enter()` of the certificate in the entry record (0: none).
+    pub entered: u64,
 }
 
 /// V14-1 item 5 (devlog-294): a start without a vote record does not take an
@@ -969,8 +1041,11 @@ pub fn refuse_floor_for_lost_vote_log(
 /// earlier start abstained on it without collecting a floor. A start with a
 /// record is not checked.
 ///
-/// `stored_view` is the highest stored view, `None` for genesis only; an error
-/// (an unreadable header, or one without a view) refuses the floor. The
+/// `stored` gives the highest stored view and the view the entry record enters
+/// ([`StoredViews`]); an error (an unreadable header, or one without a view)
+/// refuses the floor. The key may have voted in the view it entered, so a floor
+/// must reach that view. Floor 0 is not held against the entry record: members
+/// of a new chain that waited without a floor time out and may hold a TC. The
 /// check finds a wrong floor, it does not prove a right one: the key may have
 /// signed above the stored blocks.
 ///
@@ -983,7 +1058,7 @@ pub fn refuse_floor_below_stored_view(
     journal: JournalState,
     operator_floor: Option<u64>,
     abstain_path: bool,
-    stored_view: impl FnOnce() -> Result<Option<u64>, String>,
+    stored: impl FnOnce() -> Result<StoredViews, String>,
 ) -> io::Result<()> {
     let Some(floor) = operator_floor else {
         return Ok(());
@@ -993,13 +1068,23 @@ pub fn refuse_floor_below_stored_view(
     {
         return Ok(());
     }
-    let reason = match stored_view() {
-        Ok(None) => return Ok(()),
-        Ok(Some(view)) if floor > view => return Ok(()),
-        Ok(Some(view)) => format!(
-            "this node stores a block or certificate of view {view}; the least accepted floor is {}, and it must also be above every view this key ever signed",
-            view.saturating_add(1)
-        ),
+    let reason = match stored() {
+        Ok(StoredViews { block, entered }) => {
+            let above_blocks = block.map_or(0, |view| view.saturating_add(1));
+            if floor >= above_blocks && (floor == 0 || floor >= entered) {
+                return Ok(());
+            }
+            let found = match block {
+                Some(view) if floor <= view => {
+                    format!("stores a block or certificate of view {view}")
+                }
+                _ => format!("holds a certificate that enters view {entered}"),
+            };
+            format!(
+                "this node {found}; the least accepted floor is {}, and it must also be above every view this key ever signed",
+                above_blocks.max(entered)
+            )
+        }
         Err(error) => format!(
             "the highest view of the blocks stored here cannot be read ({error}), so no floor can be checked; use a new data directory"
         ),
@@ -1506,19 +1591,11 @@ impl FileVoteLog {
             }
             VOTE_LOG_BYTES => {}
             VOTE_LOG_OPEN_BYTES => {
-                // The journal-open marker: any other last 8 bytes are damage.
+                // A marker: any other last 8 bytes are damage.
                 let mut mark = [0u8; 8];
                 file.seek(SeekFrom::Start(VOTE_LOG_BYTES))?;
                 file.read_exact(&mut mark)?;
-                if &mark != JOURNAL_OPEN_MARK {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "vote log {} has a damaged journal-open marker; refusing to guess (AM43)",
-                            path.display()
-                        ),
-                    ));
-                }
+                check_vote_log_mark(&path, &mark)?;
             }
             len => {
                 return Err(io::Error::new(
@@ -2035,6 +2112,9 @@ mod tests {
         match plan {
             VoteFloorPlan::Floor(floor) => {
                 log.record_vote_floor(floor).unwrap();
+                if floor == 0 {
+                    record_new_key(path)?;
+                }
                 if killed != Some("journalled") {
                     finish_vote_floor_request(path)?;
                 }
@@ -2054,6 +2134,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vote_log.bin");
         let check = |journal, floor, stored: Result<Option<u64>, String>| {
+            let stored = stored.map(|block| StoredViews { block, entered: 0 });
             refuse_floor_below_stored_view(&path, journal, floor, true, || stored)
                 .map_err(|error| error.to_string())
         };
@@ -2096,6 +2177,107 @@ mod tests {
         refuse_floor_below_stored_view(&path, JournalState::Missing, None, true, unread).unwrap();
     }
 
+    /// The entry record says which view the key entered; it may have voted there.
+    /// Only the new-chain statement passes it: a member that waited may hold a TC.
+    #[test]
+    fn a_floor_without_a_record_must_reach_the_entered_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let check = |floor, block, entered| {
+            let stored = || Ok(StoredViews { block, entered });
+            refuse_floor_below_stored_view(&path, JournalState::Missing, Some(floor), true, stored)
+                .map_err(|error| error.to_string())
+        };
+        for floor in [1, 12, 15] {
+            for block in [None, Some(8)] {
+                let error = check(floor, block, 16).unwrap_err();
+                assert!(error.contains("least accepted floor is 16"), "{error}");
+            }
+        }
+        assert!(check(12, None, 16).unwrap_err().contains("enters view 16"));
+        check(16, None, 16).unwrap();
+        check(16, Some(8), 16).unwrap();
+        check(0, None, 16).unwrap();
+        let error = check(0, Some(8), 16).unwrap_err();
+        assert!(error.contains("certificate of view 8"), "{error}");
+        assert!(error.contains("least accepted floor is 16"), "{error}");
+    }
+
+    /// Floor 0 is a statement that survives a restart before the first
+    /// signature, also over an earlier abstention. A log without it (absent,
+    /// empty, all zero) is still no record.
+    #[test]
+    fn a_new_key_statement_survives_a_restart() {
+        for abstained in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vote_log.bin");
+            if abstained {
+                assert_eq!(floored_start(&path, None, None).unwrap(), VoteFloorPlan::Abstain);
+            }
+            assert_eq!(floored_start(&path, Some(0), None).unwrap(), VoteFloorPlan::Floor(0));
+            let new = JournalState::Present(VoteLogRecord::default());
+            assert_eq!(classify_journal(&path).unwrap(), new);
+            assert!(load_new_key(&path).unwrap() && !load_journal_open(&path).unwrap());
+            // Again with and without the flag: nothing changes.
+            for floor in [None, Some(0), None] {
+                let plan = floored_start(&path, floor, None).unwrap();
+                assert!(matches!(plan, VoteFloorPlan::None | VoteFloorPlan::Floor(0)));
+                assert_eq!(classify_journal(&path).unwrap(), new);
+            }
+            // A lock taken before the first vote does not make it partial.
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            log.record_lock(&lock_at(4)).unwrap();
+            assert_eq!(classify_journal(&path).unwrap(), new);
+            // The log is a normal one from here on.
+            log.record_vote(5).unwrap();
+            drop(log);
+            let voted = JournalState::Present(VoteLogRecord {
+                last_voted_view: 5,
+                ..Default::default()
+            });
+            assert_eq!(classify_journal(&path).unwrap(), voted);
+            assert_eq!(plan_vote_floor(voted, None, true), VoteFloorPlan::None);
+
+            // Lost, empty or all zero without the marker: no record.
+            std::fs::remove_file(durable_lock_path(&path)).unwrap();
+            for lost in [&[0u8; 32][..], &[]] {
+                std::fs::write(&path, lost).unwrap();
+                assert_eq!(classify_journal(&path).unwrap(), JournalState::Missing);
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(floored_start(&path, None, None).unwrap(), VoteFloorPlan::Abstain);
+        }
+    }
+
+    /// The marker is written only into a log that records nothing.
+    #[test]
+    fn a_log_with_a_record_is_not_marked_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_timeout(3).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        record_new_key(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// An all-zero marked log beside a snapshot that records votes is not this
+    /// key's log (an old copy put back).
+    #[test]
+    fn a_new_key_statement_does_not_outweigh_a_snapshot_with_votes() {
+        let new = JournalState::Present(VoteLogRecord::default());
+        let mut snapshot = genesis_snapshot(4);
+        assert_eq!(journal_beside_snapshot(new, None), new);
+        assert_eq!(journal_beside_snapshot(new, Some(&snapshot)), new);
+        snapshot.last_voted_view = 3;
+        assert_eq!(journal_beside_snapshot(new, Some(&snapshot)), JournalState::Missing);
+        let signed = JournalState::Present(VoteLogRecord {
+            last_timeout_view: 3,
+            ..Default::default()
+        });
+        assert_eq!(journal_beside_snapshot(signed, Some(&snapshot)), signed);
+    }
+
     /// A refused floor leaves no request in the way of an abstaining start; a
     /// node that would vote without a floor keeps it.
     #[test]
@@ -2106,7 +2288,7 @@ mod tests {
             floored_start(&path, Some(30), Some("opened")).unwrap();
             let journal = classify_journal(&path).unwrap();
             assert_eq!(journal, JournalState::Missing);
-            let stored = || Ok(Some(40));
+            let stored = || Ok(StoredViews { block: Some(40), entered: 0 });
             refuse_floor_below_stored_view(&path, journal, Some(30), abstain_path, stored)
                 .unwrap_err();
             let next = floored_start(&path, None, None);

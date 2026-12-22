@@ -260,7 +260,8 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
             block_journal: None,
             snapshot: None,
         };
-        let stored = stored_view::highest_stored_view(&blockchain, &files).unwrap();
+        let stored_views = || stored_view::stored_views(&blockchain, &files, |_| 0);
+        let stored = stored_views().unwrap().block;
         let pivot_view = n42_network::gov5_header_view(&fixture.headers[3].header).unwrap();
         assert_eq!(stored, Some(pivot_view));
         assert!(pivot_view < written.anchor.q);
@@ -270,7 +271,7 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
                 n42_consensus_service::persistence::JournalState::Missing,
                 Some(floor),
                 true,
-                || stored_view::highest_stored_view(&blockchain, &files),
+                stored_views,
             )
         };
         start(written.anchor.q + 2).unwrap();
@@ -887,7 +888,9 @@ fn a_bundle_floor_is_above_every_header_the_init_stores() {
         block_journal: None,
         snapshot: None,
     };
-    let stored = stored_view::highest_stored_view(&blockchain, &files).unwrap();
+    let stored = stored_view::stored_views(&blockchain, &files, |_| 0)
+        .unwrap()
+        .block;
     let pivot = &run.fixture.headers[3].header;
     assert!(stored > Some(n42_network::gov5_header_view(pivot).unwrap()));
     assert!(stored <= Some(written.anchor.q));
