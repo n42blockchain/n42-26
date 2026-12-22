@@ -225,9 +225,48 @@ async fn an_executed_sibling_of_the_head_is_still_a_missing_parent() {
     let (mut orch, _network, mock, peer) = member();
     let fork = B256::repeat_byte(0xAB);
     orch.record_eager_execution_validated(fork);
+    orch.remember_h2_v4_block_number(fork, HEAD_NUMBER);
+    assert!(!orch.executed_above_head(fork, HEAD_NUMBER));
     let child = test_gov5_block_rlp(fork, HEAD_NUMBER + 1, 13);
     arrives(&mut orch, peer, &child, 13).await;
     turn(&mut orch).await;
     assert!(orch.engine.is_catching_up());
     assert!(!mock.new_payload_hashes().contains(&child.0));
+}
+
+/// A delivered sibling that was not staged, because a linked pair held its
+/// height, is asked for again when a child of it takes the pair's place: its
+/// fulfilled fetch must not leave the suffix unlinked for good.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unstaged_delivered_parent_is_fetched_again_after_a_stall() {
+    let (mut orch, _network, mock, peer) = member();
+    let ancestor = test_gov5_block_rlp(HEAD, HEAD_NUMBER + 1, 10);
+    let linked = test_gov5_block_rlp(ancestor.0, HEAD_NUMBER + 2, 11);
+    let wanted = test_gov5_block_rlp(ancestor.0, HEAD_NUMBER + 2, 12);
+    let linked_child = test_gov5_block_rlp(linked.0, HEAD_NUMBER + 3, 13);
+    let child = test_gov5_block_rlp(wanted.0, HEAD_NUMBER + 3, 14);
+    arrives(&mut orch, peer, &linked, 11).await;
+    arrives(&mut orch, peer, &linked_child, 13).await;
+    for (block, view) in [(&wanted, 12), (&ancestor, 10)] {
+        orch.remember_h2_v4_block_view(block.0, view);
+        orch.handle_h2_v4_gov5_block(peer, block.1.clone(), Some(block.0))
+            .await;
+        if view == 12 {
+            arrives(&mut orch, peer, &child, 14).await;
+        }
+    }
+    turn(&mut orch).await;
+    assert!(orch.engine.is_catching_up(), "the parent is not staged");
+    assert!(!orch.h2_v4_fetch_requested_at.contains_key(&wanted.0));
+
+    stalled_view_change(&mut orch);
+    assert!(orch.h2_v4_fetch_requested_at.contains_key(&wanted.0));
+    orch.handle_h2_v4_gov5_block(peer, wanted.1.clone(), Some(wanted.0))
+        .await;
+    turn(&mut orch).await;
+    assert_eq!(
+        mock.new_payload_hashes(),
+        vec![ancestor.0, wanted.0, child.0]
+    );
+    assert!(!orch.engine.is_catching_up());
 }

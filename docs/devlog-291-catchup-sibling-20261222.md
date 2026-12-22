@@ -34,14 +34,29 @@ New in n42-network: `gov5_header_link`, hash and parent from the header alone, s
 
 ## Tests
 
-`orchestrator/tests/catchup_sibling.rs`, six tests; five fail without the fix. The pin has the reproduction as an uncommitted test
+`orchestrator/tests/catchup_sibling.rs`, seven tests; at least five fail without the fix. The pin has the reproduction as an uncommitted test
 (`f1_a_child_of_the_executed_lock_suspends_votes_for_good`).
 
 ## State
 
 - [x] Fix and unit tests
-- [ ] Review, full CI, approval
+- [x] Independent review (below)
+- [ ] Full CI, approval
 - [ ] A fleet run with the provoking steps
 
 Known and left: if the staged block above belongs to an abandoned branch and its parent cannot be fetched from any peer, catch-up still waits for the
 next block at that height.
+
+## Review
+
+An independent read found no safety fault and nothing that blocks the merge. Taken from it:
+
+- Fixed: the stall recovery asked again only for parents held as native block data. A parent that was delivered and then not staged (a linked pair
+  held its height), or displaced later, has a fulfilled fetch, so nothing asked for it soon. The recovery now asks for every unlinked parent once the
+  head has stood still for a fetch deadline (`refetch_stalled_ancestry_gap`). Test: `an_unstaged_delivered_parent_is_fetched_again_after_a_stall`.
+- Fixed: the test for a fork at the head's height now records that height, so it covers the height guard.
+- Left: after a delivery the network layer refuses the same hash for about 30 s; the recovery then succeeds at a later view change.
+- Left: whole bodies are still decoded in the release check while the suffix is not linked (older than this change).
+- Left: `executed_above_head` checks the height, not the descent from the head. A child of an executed dead branch can end catch-up; its vote is still
+  gated by execution, the justify link and the lock.
+- The tests use the gov5 header layout and check the catch-up state, not an emitted vote.

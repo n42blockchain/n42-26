@@ -543,7 +543,7 @@ impl ConsensusService {
         if self.h2_v4_identity.is_none() || self.gov5_execution_pull_target().is_none() {
             return;
         }
-        self.refetch_natively_cached_ancestry_gap();
+        self.refetch_stalled_ancestry_gap();
         if self
             .gov5_execution_pull_last_at
             .is_some_and(|last| last.elapsed() < super::H2_V4_FETCH_RETRY_TIMEOUT)
@@ -553,15 +553,20 @@ impl ConsensusService {
         self.initiate_gov5_execution_pull("view_change_execution_lag");
     }
 
-    /// Recovers a reverse walk stalled on a parent held only as native block
-    /// data. Such a body normally reaches execution through its own import,
+    /// Recovers a reverse walk stalled on a missing parent.
+    ///
+    /// The parent may be held only as native block data. Such a body normally reaches execution through its own import,
     /// so the walk does not fetch it. A copy that arrived while this node was
     /// still catching up is different: its import returned Syncing, and when
     /// the node then jumped over its view no commit offers it to execution
     /// again. The staged child can only be released above the Gov5 copy, so
     /// once the execution head has stood still for a fetch deadline, fetch
     /// that copy past the native cache.
-    fn refetch_natively_cached_ancestry_gap(&mut self) {
+    ///
+    /// The parent may also have been delivered and then not be staged, or be
+    /// displaced by a sibling of its height: its fetch counts as fulfilled,
+    /// so nothing else asks for it again soon.
+    fn refetch_stalled_ancestry_gap(&mut self) {
         let now = Instant::now();
         match self.gov5_ancestry_stall_probe {
             Some((since, head)) if head == self.head_block_hash => {
@@ -575,13 +580,12 @@ impl ConsensusService {
             }
         }
         self.gov5_ancestry_stall_probe = Some((now, self.head_block_hash));
-        let cached_parents: Vec<B256> = self
+        let missing_parents: Vec<B256> = self
             .unlinked_h2_v4_catchup_parents()
             .into_iter()
             .map(|(_, parent)| parent)
-            .filter(|parent| self.pending_block_data.contains_key(parent))
             .collect();
-        if cached_parents.is_empty() {
+        if missing_parents.is_empty() {
             return;
         }
         let mut peers: Vec<PeerId> = self.connected_peers.iter().copied().collect();
@@ -591,14 +595,18 @@ impl ConsensusService {
         peers.sort();
         let peer = peers[(self.gov5_execution_pull_rounds as usize) % peers.len()];
         self.gov5_execution_pull_rounds = self.gov5_execution_pull_rounds.wrapping_add(1);
-        for parent_hash in cached_parents {
-            counter!("n42_gov5_native_cached_parent_refetch_total").increment(1);
+        for parent_hash in missing_parents {
+            let native_copy = self.pending_block_data.contains_key(&parent_hash);
+            if native_copy {
+                counter!("n42_gov5_native_cached_parent_refetch_total").increment(1);
+            }
             warn!(
                 target: "n42::interop::h2v4",
                 %peer,
                 %parent_hash,
+                native_copy,
                 execution_head_number = self.head_block_number,
-                "reverse walk stalled on a parent held only as native block data; fetching its Gov5 copy"
+                "reverse walk stalled on a missing parent; fetching its Gov5 copy"
             );
             self.request_h2_v4_gov5_block_inner(peer, parent_hash, false);
         }
