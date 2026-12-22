@@ -24,7 +24,9 @@ Health of a 26 member on a mixed fleet (n42-52 ruling 2026-12-17, rehearsal B):
 - A list requires `N42_P2P_KEY`. Give the key as `@file` (mode 0600, outside the datadir), never inline hex: an inline key gets a WARN at start.
 - Before the start, every start-time ERROR under `n42::net::allowlist` must be cleared: a validator index without an entry, an entry that differs from the configured peer id, or a member with no dial address in `N42_TRUSTED_PEERS`.
 - After the start, the ERROR "configured member unconnected for over a minute" names a validator index: check that member's peer id in every list.
-- StarHub (R7): do not export `$P_HUB` / `N42_STARHUB_PORT` on a validator with a list, because phones belong on relays. If it is exported, the node logs the ERROR "public endpoint on a validator".
+- StarHub (R7): run a validator with `P_HUB=0` (the launcher passes it as `N42_STARHUB_PORT=0`), because phones belong on relays. No hub is created and no UDP port is bound; the node logs "mobile StarHub disabled (N42_STARHUB_PORT=0): no listener bound".
+  - Do not leave `P_HUB` unset: the launcher refuses to start without it. Any other port starts the hub, and with a list on the node logs the ERROR "public endpoint on a validator".
+  - This holds for main 1b3e2b57 or later, not for the pin 675a9448: the pin always starts the hub and gives 0 no special meaning. On the pin, `P_HUB` is a fixed free port below 32768 and the host firewall drops inbound UDP to it.
 - mDNS and the DHT are switched off while the list is on.
 
 ## StarHub and validator duties (accepted by the coordinator 2026-12-16)
