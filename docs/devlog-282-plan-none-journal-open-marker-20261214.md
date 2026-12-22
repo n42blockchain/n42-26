@@ -52,7 +52,9 @@
 ## Downgrade note
 Pin 675a9448 refuses a 40-byte vote log cleanly ("invalid vote log length 40; expected 8, 16, 24 or 32 bytes"). A
 directory started with plan `None` on this build therefore cannot run on the pin. Profile-1 validators on chain
-94 take plan `Floor`/`Abstain`, are never marked, and keep 32-byte logs. Not covered (accepted): directories already
+94 take plan `Floor`/`Abstain`, are never marked, and keep 32-byte logs. (Since devlog-294 a Profile-1 validator started
+with floor 0 on a new chain has a 40-byte log with another marker, `N42NEWK1`, until its first record; see the upgrade
+notes there. Chain 94 is not affected.) Not covered (accepted): directories already
 in "all-zero log + lock" before the upgrade stay refused.
 
 ## Problems
