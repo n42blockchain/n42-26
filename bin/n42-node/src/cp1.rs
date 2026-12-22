@@ -588,6 +588,62 @@ struct RootLine {
     root: B256,
 }
 
+/// How many storage entries an account line writes out. [`DumpLine`] keeps
+/// one value per slot, so a slot named twice, in one spelling or two, shows
+/// only as fewer slots than entries.
+#[derive(Debug, serde::Deserialize)]
+struct StorageEntries {
+    #[serde(default)]
+    storage: Option<EntryCount>,
+}
+
+#[derive(Debug)]
+struct EntryCount(usize);
+
+impl<'de> serde::Deserialize<'de> for EntryCount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Count;
+        impl<'de> serde::de::Visitor<'de> for Count {
+            type Value = EntryCount;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a storage object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<EntryCount, A::Error> {
+                use serde::de::IgnoredAny;
+                let mut entries = 0;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                    entries += 1;
+                }
+                Ok(EntryCount(entries))
+            }
+        }
+        deserializer.deserialize_map(Count)
+    }
+}
+
+/// Refuses an account line that names a storage slot twice: which of the
+/// two values is meant is not defined, and parsing keeps only one of them.
+fn check_slots_named_once(line: &str, parsed: &DumpLine) -> eyre::Result<()> {
+    let Some(storage) = &parsed.account.storage else {
+        return Ok(());
+    };
+    let entries: StorageEntries = serde_json::from_str(line)?;
+    let entries = entries.storage.map_or(0, |count| count.0);
+    if entries != storage.len() {
+        eyre::bail!(
+            "account {} names a storage slot twice: {entries} entries for {} slots",
+            parsed.address,
+            storage.len()
+        );
+    }
+    Ok(())
+}
+
 /// What [`DumpCheck::finish`] counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DumpCounts {
@@ -711,7 +767,8 @@ impl<'a> DumpCheck<'a> {
 }
 
 /// Reads `state.jsonl`: the root line must be `root`, then every account
-/// row goes to `row` in file order. Blank lines are skipped.
+/// row goes to `row` in file order. A row that names a storage slot twice is
+/// refused. Blank lines are skipped.
 pub fn read_dump(
     path: &Path,
     root: B256,
@@ -739,6 +796,8 @@ pub fn read_dump(
             continue;
         }
         let parsed: DumpLine = serde_json::from_str(&line)
+            .map_err(|error| eyre::eyre!("{STATE} line {}: {error}", number + 2))?;
+        check_slots_named_once(&line, &parsed)
             .map_err(|error| eyre::eyre!("{STATE} line {}: {error}", number + 2))?;
         row(parsed)?;
     }

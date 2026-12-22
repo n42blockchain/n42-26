@@ -981,3 +981,80 @@ fn gov5_vectors_v2_and_v3_manifest_counters() {
         }
     }
 }
+
+// ── A storage slot named twice in one row ────────────────────────────────────
+
+/// Rewrites the contract row's `"storage"` object as `storage` (raw JSON,
+/// since a JSON value cannot hold a key twice).
+fn with_raw_storage(fixture: &Fixture, storage: &str) {
+    fixture.write_dump(&fixture.state);
+    let contract = format!("{}", Address::repeat_byte(0xc1)).to_lowercase();
+    let mut changed = 0;
+    let text: String = std::fs::read_to_string(fixture.path(STATE))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if !line.to_lowercase().contains(&contract) {
+                return format!("{line}\n");
+            }
+            let start = line.find("\"storage\":").unwrap();
+            let end = start + line[start..].find('}').unwrap() + 1;
+            changed += 1;
+            format!("{}{storage}{}\n", &line[..start], &line[end..])
+        })
+        .collect();
+    assert_eq!(changed, 1, "one contract row");
+    std::fs::write(fixture.path(STATE), text).unwrap();
+    fixture.write_manifest(|_| {});
+}
+
+/// Two values for one slot: parsing keeps one, so before the check the
+/// bundle was accepted whenever the kept one was the committed one.
+#[test]
+fn a_storage_slot_named_twice_in_a_row_is_refused() {
+    let fixture = Fixture::new(3, 1);
+    let slots = fixture.state.accounts[&Address::repeat_byte(0xc1)]
+        .storage
+        .clone()
+        .unwrap();
+    let entries: Vec<String> = slots
+        .iter()
+        .map(|(slot, value)| format!("\"{slot}\":\"{value}\""))
+        .collect();
+    let good = entries.join(",");
+    let (slot, value) = slots.first_key_value().unwrap();
+    let wrong = B256::repeat_byte(0x77);
+    let short =
+        alloy_primitives::hex::encode(&slot[slot.iter().take_while(|byte| **byte == 0).count()..]);
+
+    // The rewrite itself changes nothing: the row as it was is accepted.
+    with_raw_storage(&fixture, &format!("\"storage\":{{{good}}}"));
+    fixture.verify().unwrap();
+
+    let refused = [
+        // The committed value last, then first.
+        format!("\"{slot}\":\"{wrong}\",{good}"),
+        format!("{good},\"{slot}\":\"{wrong}\""),
+        // The same value twice.
+        format!("{good},\"{slot}\":\"{value}\""),
+        // The same slot in its short spelling.
+        format!("\"0x{short}\":\"{wrong}\",{good}"),
+        // A slot the tree does not hold, zero both times.
+        format!(
+            "{good},\"{0}\":\"{1}\",\"{0}\":\"{1}\"",
+            B256::repeat_byte(0x55),
+            B256::ZERO
+        ),
+    ];
+    for storage in refused {
+        with_raw_storage(&fixture, &format!("\"storage\":{{{storage}}}"));
+        assert_refused(&fixture, "names a storage slot twice");
+    }
+
+    // The whole object twice is not a way around it.
+    with_raw_storage(
+        &fixture,
+        &format!("\"storage\":{{{good}}},\"storage\":{{{good}}}"),
+    );
+    assert_refused(&fixture, "duplicate field");
+}
