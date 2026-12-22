@@ -29,7 +29,7 @@ pub const ABSTAIN_LOG: &str = "journal missing, no floor source, abstaining";
 /// What an operator can do about it; logged after [`ABSTAIN_LOG`]. Members
 /// that abstain do not answer each other, so a brand-new chain never starts by
 /// itself: its members are told that it is new (devlog-294).
-pub const ABSTAIN_WAYS_OUT: &str = "waiting for view reports from 2f+1 other members that hold a vote record; a member without one sends none. If they cannot come: (1) existing chain: start this member with --consensus.vote-floor above every view its key ever signed; (2) brand-new chain, no key has ever signed: start every member with --consensus.vote-floor 0, and only this very first time. If a start refuses that floor, its error names the least accepted one (then every member needs the same floor, at least the highest number that any of them names) or asks for a new data directory";
+pub const ABSTAIN_WAYS_OUT: &str = "waiting for view reports from 2f+1 other members that hold a vote record; a member without one sends none. If they cannot come: (1) existing chain: start this member with --consensus.vote-floor above every view its key ever signed; (2) brand-new chain, no key has ever signed: start every member with --consensus.vote-floor 0, and only this very first time. If a start refuses that floor, every member needs a new data directory with floor 0: a member that has waited has saved a snapshot, and beside a snapshot without a vote record no floor is accepted";
 
 /// How often the abstain lines repeat after the first one.
 const ABSTAIN_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);

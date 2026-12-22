@@ -8,6 +8,7 @@ use super::*;
 use crate::persistence::{
     CheckedStart, FileVoteLog, StoredViews, VoteFloorPlan, check_stored_views, classify_journal,
     load_durable_lock, load_durable_lock_record, load_vote_log, plan_vote_floor, record_new_key,
+    refuse_floor_for_lost_vote_log,
 };
 use n42_consensus::{
     ConsensusEvent, EntryCertificate, JoinCertificate, LeaderSchedule, VOTE_FLOOR_UNKNOWN,
@@ -112,6 +113,7 @@ fn floor_check(
         Ok(StoredViews {
             block: Some(certified.max(locked)).filter(|view| *view > 0),
             entered,
+            ..Default::default()
         })
     })
 }
@@ -856,6 +858,13 @@ fn offer_after_tc(node: &mut Node, tc: &TimeoutCertificate, block: B256) -> Vec<
     engine.process_view_cert_tc(tc.clone()).unwrap();
     let view = tenure8().view_after_tc(tc.view, 0);
     assert_eq!(engine.current_view(), view);
+    offer(node, view, &tc.high_qc, block)
+}
+
+/// Offers `block` on `justify` in `view`, where the member is; returns the
+/// Round-1 votes it sends.
+fn offer(node: &mut Node, view: u64, justify: &QuorumCertificate, block: B256) -> Vec<(u64, B256)> {
+    let engine = &mut node.orch.engine;
     let proposer = (view / 8 % u64::from(N)) as u8;
     let message = engine
         .signing_profile()
@@ -866,7 +875,7 @@ fn offer_after_tc(node: &mut Node, tc: &TimeoutCertificate, block: B256) -> Vec<
             n42_primitives::consensus::Proposal {
                 view,
                 block_hash: block,
-                justify_qc: tc.high_qc.clone(),
+                justify_qc: justify.clone(),
                 proposer: u32::from(proposer),
                 signature,
                 prepare_qc: None,
@@ -875,9 +884,9 @@ fn offer_after_tc(node: &mut Node, tc: &TimeoutCertificate, block: B256) -> Vec<
             },
         )))
         .unwrap();
-    let parent_hash = match tc.high_qc.view {
+    let parent_hash = match justify.view {
         0 => identity().genesis_hash,
-        _ => tc.high_qc.block_hash,
+        _ => justify.block_hash,
     };
     engine
         .process_event(ConsensusEvent::BlockImportedWithParent {
@@ -1185,10 +1194,11 @@ async fn v14_1_a_stall_does_not_silence_the_members() {
 }
 
 /// The members of a new chain waited without a floor until TC(9) took them to
-/// view 16. Floor 0 is refused then, as after a lost record, and one common floor
-/// above the view that the refusals name starts the chain: it votes in view 24.
+/// view 16. The view change saves a snapshot, and beside it a start refuses every
+/// floor before anything else is checked (F6). Only a member killed before that save
+/// takes a floor above the view that the refusal names; it votes in view 24.
 #[tokio::test]
-async fn v14_1_a_new_chain_that_waited_starts_with_one_floor_above_its_certificates() {
+async fn v14_1_a_new_chain_that_waited_takes_no_floor_beside_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let genesis = QuorumCertificate::genesis();
     let tc9 = quorum_tc(9, [0, 1, 2], genesis.clone());
@@ -1203,7 +1213,17 @@ async fn v14_1_a_new_chain_that_waited_starts_with_one_floor_above_its_certifica
             .unwrap();
         waiting.orch.engine.on_timeout().unwrap();
         assert!(waiting.orch.engine.is_abstaining());
+        let snapshot = waiting.orch.build_snapshot();
+        assert_eq!(snapshot.current_view, 16);
         drop(waiting);
+        for floor in [0, 17, 1_000] {
+            let refused = refuse_floor_for_lost_vote_log(&path, Some(floor), Some(&snapshot));
+            let error = refused.unwrap_err().to_string();
+            assert!(
+                error.contains("every member needs a new data directory"),
+                "{error}"
+            );
+        }
         for floor in [0, 16] {
             let error = floor_check(&path, Some(floor)).unwrap_err().to_string();
             assert!(error.contains("least accepted floor is 17"), "{error}");

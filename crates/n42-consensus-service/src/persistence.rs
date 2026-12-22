@@ -898,9 +898,11 @@ pub fn check_cp1_vote_floor(
     let (Some(q), VoteFloorPlan::Floor(floor)) = (cp1_q, plan) else {
         return Ok(());
     };
-    // A journal that only ever abstained holds no floor either.
+    // A journal that only ever abstained holds no floor either, nor does a log
+    // that only carries the new-key marker.
     if let JournalState::Present(record) = journal
         && record.vote_floor != n42_consensus::VOTE_FLOOR_UNKNOWN
+        && !record.is_empty()
     {
         return Ok(());
     }
@@ -1021,20 +1023,36 @@ pub fn refuse_floor_for_lost_vote_log(
             return Ok(());
         }
     }
-    Err(io::Error::new(
+    let lost = if absent {
+        "missing or empty"
+    } else {
+        "it holds no vote and no floor, or an earlier start abstained on it"
+    };
+    Err(floor_beside_snapshot_error(
+        vote_log_path,
+        floor,
+        lost,
+        snapshot.current_view,
+        voted,
+    ))
+}
+
+/// Why no floor is accepted for a lost vote log beside a snapshot, and what to do.
+fn floor_beside_snapshot_error(
+    vote_log_path: &Path,
+    floor: u64,
+    lost: &str,
+    snapshot_view: u64,
+    voted: u64,
+) -> io::Error {
+    io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but the vote log {} is lost ({}) while the consensus snapshot is there (view {}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. Start this member in a new data directory with a floor above everything its key ever signed (floor 0 only if the whole chain is new and no key ever voted: then every member needs a new data directory); or start here without a floor, and the node abstains until it has collected one from the other members (not possible while {} is there: a start without that floor is refused)",
+            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. Start this member in a new data directory with a floor above everything its key ever signed (floor 0 only if the whole chain is new and no key ever voted: then every member needs a new data directory); or start here without a floor, and the node abstains until it has collected one from the other members (not possible while {} is there: a start without that floor is refused)",
             vote_log_path.display(),
-            if absent {
-                "missing or empty"
-            } else {
-                "it holds no vote and no floor, or an earlier start abstained on it"
-            },
-            snapshot.current_view,
             vote_floor_request_path(vote_log_path).display(),
         ),
-    ))
+    )
 }
 
 /// The traces of taking part that a start finds beside its vote log.
@@ -1044,8 +1062,24 @@ pub struct StoredViews {
     /// when nothing above genesis is stored.
     pub block: Option<u64>,
     /// The highest view this member entered by its entry record, or timed out
-    /// in by its timeout-count record (0: neither). The key may have voted there.
+    /// in by its timeout-count record (0: neither). Both are written only when the
+    /// key is about to sign, or on entering a view above 1, so view 1 counts.
     pub entered: u64,
+    /// The entry record or the timeout-count record is there and does not read, or
+    /// not completely: it may have named a higher view.
+    pub damaged: bool,
+    /// The view of the consensus snapshot; `None` without one. A snapshot is also
+    /// written by a member that signed nothing, so view 1 there is no trace.
+    pub snapshot: Option<u64>,
+}
+
+impl StoredViews {
+    /// The highest view that this member is known to have been in.
+    fn reached(&self) -> u64 {
+        let snapshot = self.snapshot.filter(|view| *view > 1).unwrap_or(0);
+        // The first entry record is written in view 1.
+        self.entered.max(snapshot).max(u64::from(self.damaged))
+    }
 }
 
 /// What [`check_stored_views`] makes of a start.
@@ -1070,20 +1104,22 @@ impl CheckedStart {
     }
 }
 
-/// V14-1 item 5a (devlog-294): a start without a vote record holds its operator
-/// floor against every other trace that the member took part, and refuses one
-/// that is not above the highest view found, floor 0 included. "Floor 0" states
+/// V14-1 items 5a and 5b (devlog-294): a start without a vote record holds its
+/// operator floor against every other trace that the member took part, and refuses
+/// one that is not above the highest view found, floor 0 included. "Floor 0" states
 /// that no key of the chain ever signed; a start script that still carries it
 /// says so again after the record is lost. No record: the journal is missing, or
-/// an earlier start abstained on it without collecting a floor. View 1 entered is
-/// no trace: every member starts there.
+/// an earlier start abstained on it without collecting a floor. A record that is
+/// written only when the key signs is a trace whatever its view, view 1 included.
 ///
 /// A log that only carries the new-key marker may be an old copy. If a block is
-/// stored beside it, it counts as no record: a floor is checked, and a start
-/// without one abstains. Otherwise the start goes on and does not vote up to the
-/// view it entered, where the key may have voted; a member that is really new
-/// loses that view only. A start with any other record is not checked, nor is one
-/// that has no record and no floor.
+/// stored beside it, or a record of the views entered is damaged, it counts as no
+/// record: a floor is checked, and a start without one abstains. Beside a snapshot
+/// no floor is accepted then, as for any lost log
+/// ([`refuse_floor_for_lost_vote_log`]). Otherwise the start goes on and does not
+/// vote up to the view it reached, where the key may have voted; a member that is
+/// really new loses that view only. A start with any other record is not checked,
+/// nor is one that has no record and no floor.
 ///
 /// An error of `stored` (an unreadable header, or one without a view) refuses
 /// every floor. The check finds a wrong floor, it does not prove a right one: the
@@ -1100,7 +1136,7 @@ pub fn check_stored_views(
     abstain_path: bool,
     stored: impl FnOnce() -> Result<StoredViews, String>,
 ) -> io::Result<CheckedStart> {
-    let unchecked = CheckedStart {
+    let unchecked = |journal| CheckedStart {
         journal,
         hold_through: 0,
     };
@@ -1112,32 +1148,28 @@ pub fn check_stored_views(
         {
             false
         }
-        JournalState::Present(_) => return Ok(unchecked),
+        JournalState::Present(_) => return Ok(unchecked(journal)),
     };
     if operator_floor.is_none() && !marked_new {
-        return Ok(unchecked);
+        return Ok(unchecked(journal));
     }
     let stored = stored();
     if marked_new
-        && let Ok(StoredViews {
-            block: None,
-            entered,
-        }) = stored
+        && let Ok(views) = &stored
+        && views.block.is_none()
+        && !views.damaged
     {
         return Ok(CheckedStart {
             journal,
-            hold_through: entered,
+            hold_through: views.reached(),
         });
     }
     let Some(floor) = operator_floor else {
-        // A marked empty log beside stored blocks (or headers that cannot be
-        // read): not this key's log.
+        // A marked empty log beside traces that it does not explain: not this
+        // key's log.
         if abstain_path {
-            tracing::warn!(target: "n42::cl::vote_log", ?stored, "the vote log says that this key starts new, but blocks are stored here; it counts as no vote record");
-            return Ok(CheckedStart {
-                journal: JournalState::Missing,
-                hold_through: 0,
-            });
+            tracing::warn!(target: "n42::cl::vote_log", ?stored, "the vote log says that this key starts new, but blocks or a damaged record are stored here; it counts as no vote record");
+            return Ok(unchecked(JournalState::Missing));
         }
         let views = stored.map_err(|error| {
             io::Error::new(
@@ -1147,24 +1179,50 @@ pub fn check_stored_views(
         })?;
         return Ok(CheckedStart {
             journal,
-            hold_through: views.block.unwrap_or(0).max(views.entered),
+            hold_through: views.block.unwrap_or(0).max(views.reached()),
         });
     };
     let reason = match stored {
-        Ok(StoredViews { block, entered }) => {
-            let entered = if entered > 1 { entered } else { 0 };
-            let highest = block.unwrap_or(0).max(entered);
-            if floor > highest || highest == 0 {
-                return Ok(unchecked);
+        Ok(StoredViews {
+            snapshot: Some(view),
+            ..
+        }) if marked_new && abstain_path => {
+            finish_vote_floor_request(vote_log_path)?;
+            return Err(floor_beside_snapshot_error(
+                vote_log_path,
+                floor,
+                "it says that this key starts new, but blocks or a damaged record are stored here",
+                view,
+                0,
+            ));
+        }
+        Ok(mut views) => {
+            if !abstain_path {
+                // Such a node's floor is raised to the snapshot's view instead
+                // ([`raise_floor_to_snapshot`]).
+                views.snapshot = None;
             }
-            let found = if block == Some(highest) {
+            let highest = views.block.unwrap_or(0).max(views.reached());
+            if floor > highest || highest == 0 {
+                return Ok(unchecked(match marked_new {
+                    true => JournalState::Missing,
+                    false => journal,
+                }));
+            }
+            let found = if views.block == Some(highest) {
                 "stores a block or certificate of"
             } else {
                 "holds a record that this key was in"
             };
+            let damaged = match views.damaged {
+                true => {
+                    " (view_entry.bin or timeout_count.bin is damaged and may have named a higher one)"
+                }
+                false => "",
+            };
             let least = highest.saturating_add(1);
             format!(
-                "this node {found} view {highest}; the least accepted floor is {least}, and it must also be above every view this key ever signed. If the whole chain is new and its members only waited without a floor, start every member with the same floor: the highest least accepted floor that any of them names ({least} here)"
+                "this node {found} view {highest}{damaged}; the least accepted floor is {least}. View {highest} is only the least that is known: give a floor above every view that this key may ever have signed in. The member then casts no vote and makes no proposal up to the floor, and sends no view report until a certificate covers it. That works while there is no consensus snapshot (consensus_state.json) here; beside one every floor is refused, and the member needs a new data directory with such a floor, or a start without one"
             )
         }
         Err(error) => format!(
@@ -1180,7 +1238,7 @@ pub fn check_stored_views(
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but there is no vote record beside {} and {reason}. Floor 0 is only for the very first start of a new chain: remove it from the start script afterwards.{ways_out}",
+            "vote floor {floor} was given, but there is no vote record beside {} and {reason}. Floor 0 is only for the very first start of a new chain: remove it from the start script afterwards. If the whole chain is new and no key ever voted, start every member in a new data directory with floor 0.{ways_out}",
             vote_log_path.display()
         ),
     ))
@@ -1573,6 +1631,14 @@ fn decode_timeout_count(bytes: &[u8]) -> Option<(u64, u32)> {
     let view = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
     let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
     Some((view, count))
+}
+
+/// Whether the timeout-count record is there and does not read.
+pub fn timeout_count_damaged(vote_log_path: &Path) -> bool {
+    match std::fs::read(timeout_count_path(vote_log_path)) {
+        Ok(bytes) => decode_timeout_count(&bytes).is_none(),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 /// Reads the timeout-count journal beside `vote_log_path`: the view of the
@@ -2238,6 +2304,9 @@ mod tests {
                 vote_floor,
             })
         };
+        // So is a log that only carries the new-key marker.
+        let marked = JournalState::Present(VoteLogRecord::default());
+        assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(11), marked, Some(10)).is_err());
         let unknown = journal(n42_consensus::VOTE_FLOOR_UNKNOWN);
         assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(11), unknown, Some(10)).is_err());
         assert!(check_cp1_vote_floor(VoteFloorPlan::Floor(12), unknown, Some(10)).is_ok());
@@ -2286,7 +2355,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vote_log.bin");
         let check = |journal, floor, stored: Result<Option<u64>, String>| {
-            let stored = stored.map(|block| StoredViews { block, entered: 0 });
+            let stored = stored.map(|block| StoredViews { block, ..Default::default() });
             check_stored_views(&path, journal, floor, true, || stored)
                 .map_err(|error| error.to_string())
         };
@@ -2330,7 +2399,7 @@ mod tests {
     }
 
     /// The view the key entered counts like a stored block, for floor 0 too and
-    /// after an abstention too. View 1 is where every member starts.
+    /// after an abstention too.
     #[test]
     fn a_floor_without_a_record_must_be_above_the_entered_view() {
         let dir = tempfile::tempdir().unwrap();
@@ -2341,7 +2410,7 @@ mod tests {
         });
         for journal in [JournalState::Missing, abstained] {
             let check = |floor, block, entered| {
-                let stored = || Ok(StoredViews { block, entered });
+                let stored = || Ok(StoredViews { block, entered, ..Default::default() });
                 check_stored_views(&path, journal, Some(floor), true, stored)
                     .map_err(|error| error.to_string())
             };
@@ -2350,13 +2419,20 @@ mod tests {
                     let error = check(floor, block, 16).unwrap_err();
                     assert!(error.contains("this key was in view 16"), "{error}");
                     assert!(error.contains("least accepted floor is 17"), "{error}");
-                    assert!(error.contains("every member with the same floor"), "{error}");
+                    assert!(error.contains("above every view that this key may ever"), "{error}");
+                    assert!(error.contains("beside one every floor is refused"), "{error}");
+                    assert!(error.contains("every member in a new data directory"), "{error}");
                 }
             }
             check(17, None, 16).unwrap();
             check(17, Some(8), 16).unwrap();
             assert!(check(17, Some(17), 16).unwrap_err().contains("certificate of view 17"));
-            check(0, None, 1).unwrap();
+            // View 1 counts like any other (5b).
+            for floor in [0, 1] {
+                let error = check(floor, None, 1).unwrap_err();
+                assert!(error.contains("least accepted floor is 2"), "{error}");
+            }
+            check(2, None, 1).unwrap();
             check(0, None, 0).unwrap();
         }
     }
@@ -2373,7 +2449,7 @@ mod tests {
             let plan = plan_vote_floor(checked.journal, floor, abstain_path);
             io::Result::Ok(checked.hold(plan))
         };
-        let views = |block, entered| Ok(StoredViews { block, entered });
+        let views = |block, entered| Ok(StoredViews { block, entered, ..Default::default() });
         // Really new.
         assert_eq!(start(None, true, views(None, 0)).unwrap(), VoteFloorPlan::None);
         assert_eq!(start(Some(0), true, views(None, 0)).unwrap(), VoteFloorPlan::Floor(0));
@@ -2598,7 +2674,7 @@ mod tests {
             floored_start(&path, Some(30), Some("opened")).unwrap();
             let journal = classify_journal(&path).unwrap();
             assert_eq!(journal, JournalState::Missing);
-            let stored = || Ok(StoredViews { block: Some(40), entered: 0 });
+            let stored = || Ok(StoredViews { block: Some(40), ..Default::default() });
             check_stored_views(&path, journal, Some(30), abstain_path, stored)
                 .unwrap_err();
             let next = floored_start(&path, None, None);

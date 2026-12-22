@@ -16,13 +16,18 @@
 //!
 //! Two records tell which views this member was in, and it may have voted there
 //! ([`StoredViews::entered`]): the certificate in `view_entry.bin` (written before
-//! the first signature in a view) and `timeout_count.bin`.
+//! the first signature in a view, view 1 included) and the last counted Timeout, in
+//! `timeout_count.bin` and in the snapshot. A file of
+//! the two that is there but does not read is a trace too ([`StoredViews::damaged`]).
+//! So is one damaged slot of `view_entry.bin` beside a valid one: it may be the newer.
 //!
 //! The checkpoint (`cp1-anchor.json`, and the next block beside it, at or below its
-//! `q`) has its own, stricter bound: `q + 2`, `check_cp1_vote_floor`. The views in
-//! `consensus_state.json` beside its certificates are not read: on Profile 1 a
-//! snapshot without a vote record refuses every floor
-//! (`refuse_floor_for_lost_vote_log`), elsewhere the floor is raised to its view.
+//! `q`) has its own, stricter bound: `q + 2`, `check_cp1_vote_floor`.
+//!
+//! The snapshot's own view ([`StoredViews::snapshot`]) matters beside a vote log
+//! that only carries the new-key marker: an old copy of it hides a vote in that view.
+//! Beside a lost log Profile 1 refuses every floor before this check
+//! (`refuse_floor_for_lost_vote_log`), and elsewhere the floor is raised to its view.
 
 use alloy_consensus::Header;
 use n42_chainspec::profile1::Profile1Header;
@@ -30,7 +35,7 @@ use n42_consensus::{EntryCertificate, Gov5NativeHeader};
 use n42_consensus_service::block_journal::BlockJournal;
 use n42_consensus_service::native_header_store::NativeHeaderStore;
 use n42_consensus_service::persistence::{self, ConsensusSnapshot, StoredViews};
-use n42_consensus_service::view_entry::load_view_entry;
+use n42_consensus_service::view_entry::{SlotState, load_view_entry};
 use n42_network::gov5_header_view;
 use reth_provider::{BlockNumReader, HeaderProvider};
 use std::path::Path;
@@ -48,8 +53,7 @@ pub struct StoredFiles<'a> {
 }
 
 /// Everything the operator floor is held against. `enter` is `enter()` under
-/// the chain's leader schedule. A damaged entry or timeout-count record reads as
-/// absent, as it does everywhere else.
+/// the chain's leader schedule.
 pub fn stored_views<P>(
     provider: &P,
     files: &StoredFiles<'_>,
@@ -58,14 +62,24 @@ pub fn stored_views<P>(
 where
     P: BlockNumReader + HeaderProvider<Header = Header>,
 {
-    let entry = load_view_entry(files.vote_log_path).certificate();
+    let loaded = load_view_entry(files.vote_log_path);
+    let damaged_entry = loaded.present
+        && (loaded.best.is_none()
+            || loaded
+                .slots
+                .iter()
+                .any(|slot| matches!(slot, SlotState::Damaged(_))));
+    let entry = loaded.certificate();
     let timed_out = persistence::load_timeout_count(files.vote_log_path);
     Ok(StoredViews {
         block: highest_stored_view(provider, files)?,
         entered: entry
             .as_ref()
             .map_or(0, enter)
-            .max(timed_out.map_or(0, |(view, _)| view)),
+            .max(timed_out.map_or(0, |(view, _)| view))
+            .max(files.snapshot.map_or(0, |saved| saved.timeout_count_view)),
+        damaged: damaged_entry || persistence::timeout_count_damaged(files.vote_log_path),
+        snapshot: files.snapshot.map(|snapshot| snapshot.current_view),
     })
 }
 
@@ -167,7 +181,8 @@ mod tests {
     use alloy_primitives::B256;
     use n42_consensus::VoteLogWriter;
     use n42_consensus_service::persistence::{
-        FileVoteLog, JournalState, check_stored_views, classify_journal, encode_committed_head,
+        FileVoteLog, JournalState, VoteFloorPlan, check_cp1_vote_floor, check_stored_views,
+        classify_journal, encode_committed_head,
     };
     use n42_primitives::consensus::{QuorumCertificate, TimeoutCertificate};
 
@@ -382,6 +397,245 @@ mod tests {
         start(21).unwrap();
     }
 
+    /// The vote floor part of a Profile-1 start, in the order of `main.rs`, up to
+    /// the plan that is journalled. The chain database is empty; `q` is the
+    /// checkpoint's highest certificate view.
+    fn node_start(
+        path: &Path,
+        floor: Option<u64>,
+        snapshot: Option<&ConsensusSnapshot>,
+        q: Option<u64>,
+    ) -> Result<VoteFloorPlan, String> {
+        let text = |error: std::io::Error| error.to_string();
+        let journal = classify_journal(path).map_err(text)?;
+        let journal = persistence::journal_beside_snapshot(journal, snapshot);
+        persistence::refuse_floor_for_lost_vote_log(path, floor, snapshot).map_err(text)?;
+        if let Some(floor) = floor {
+            check_cp1_vote_floor(VoteFloorPlan::Floor(floor), journal, q)?;
+        }
+        persistence::begin_vote_floor_request(path, journal, floor).map_err(text)?;
+        let schedule = n42_consensus::LeaderSchedule {
+            tenure: 8,
+            rotate_on_timeout_from: Some(0),
+        };
+        let files = StoredFiles {
+            vote_log_path: path,
+            native_headers: None,
+            block_journal: None,
+            snapshot,
+        };
+        let provider = reth_provider::noop::NoopProvider::default();
+        let checked = check_stored_views(path, journal, floor, true, || {
+            stored_views(&provider, &files, |cert| match cert {
+                EntryCertificate::Tc(tc) => schedule.view_after_tc(tc.view, 0),
+                EntryCertificate::Qc(qc) => qc.view + 1,
+                EntryCertificate::Jc(jc) => jc.enter(),
+            })
+        })
+        .map_err(text)?;
+        let plan = checked.hold(persistence::plan_vote_floor(checked.journal, floor, true));
+        let view = snapshot.map(|snapshot| snapshot.current_view);
+        let plan = persistence::raise_floor_to_snapshot(plan, checked.journal, view);
+        check_cp1_vote_floor(plan, checked.journal, q)?;
+        Ok(plan)
+    }
+
+    /// The vote log of a member started with floor 0 that signed nothing yet.
+    fn marked_log(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("vote_log.bin");
+        drop(FileVoteLog::open(path.clone()).unwrap());
+        persistence::record_new_key(&path).unwrap();
+        path
+    }
+
+    fn snapshot_in(view: u64, lock: u64) -> ConsensusSnapshot {
+        ConsensusSnapshot {
+            current_view: view,
+            ..snapshot(lock, 0)
+        }
+    }
+
+    fn enter_by(path: &Path, cert: EntryCertificate) {
+        let log = FileVoteLog::open(path.to_owned()).unwrap();
+        log.record_view_entry(&cert).unwrap();
+    }
+
+    /// The key voted in view 16 and an old copy of its marked log came back. The
+    /// entry record is lost or old; the snapshot, saved on entering 16, shows it.
+    #[test]
+    fn a_marked_log_beside_a_snapshot_holds_votes_through_its_view() {
+        for old_entry in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = marked_log(&dir);
+            if old_entry {
+                enter_by(&path, EntryCertificate::Qc(qc(8)));
+            }
+            let snapshot = snapshot_in(16, 0);
+            let start = |floor| node_start(&path, floor, Some(&snapshot), None);
+            // QC(8) names a stored block: no record at all. Else held through 16.
+            let expected = match old_entry {
+                true => VoteFloorPlan::Abstain,
+                false => VoteFloorPlan::Floor(16),
+            };
+            assert_eq!(start(None), Ok(expected));
+            if old_entry {
+                for floor in [0, 9, 1_000] {
+                    let error = start(Some(floor)).unwrap_err();
+                    assert!(error.contains("new data directory"), "{error}");
+                }
+            } else {
+                assert_eq!(start(Some(0)), Ok(VoteFloorPlan::Floor(16)));
+            }
+        }
+        // TC(1) enters 8, the snapshot says 16.
+        let dir = tempfile::tempdir().unwrap();
+        let path = marked_log(&dir);
+        enter_by(&path, EntryCertificate::Tc(Box::new(tc(1))));
+        let snapshot = snapshot_in(16, 0);
+        for floor in [None, Some(0)] {
+            let plan = node_start(&path, floor, Some(&snapshot), None);
+            assert_eq!(plan, Ok(VoteFloorPlan::Floor(16)));
+        }
+    }
+
+    /// Members of a new chain stopped cleanly before anything was signed, and
+    /// started again by the same script: the snapshot alone refuses nothing.
+    #[test]
+    fn a_new_chain_restarted_with_its_first_script_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = marked_log(&dir);
+        let snapshot = snapshot_in(1, 0);
+        let start = |floor| node_start(&path, floor, Some(&snapshot), None);
+        assert_eq!(start(Some(0)), Ok(VoteFloorPlan::Floor(0)));
+        assert_eq!(start(None), Ok(VoteFloorPlan::None));
+    }
+
+    /// A marked log copied into a datadir made from a checkpoint is no record:
+    /// the checkpoint's bound holds.
+    #[test]
+    fn a_marked_log_does_not_lift_the_checkpoint_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = marked_log(&dir);
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_lock_ext(&qc(40), None).unwrap();
+        drop(log);
+        let start = |floor| node_start(&path, floor, None, Some(40));
+        let error = start(Some(41)).unwrap_err();
+        assert!(error.contains("below q + 2 = 42"), "{error}");
+        assert_eq!(start(Some(42)), Ok(VoteFloorPlan::Floor(42)));
+        persistence::finish_vote_floor_request(&path).unwrap();
+        assert_eq!(start(None), Ok(VoteFloorPlan::Abstain));
+    }
+
+    /// An entry record is written just before the first signature, in view 1 at the
+    /// earliest. A file without a valid slot says so much, and refuses floor 0.
+    #[test]
+    fn a_damaged_entry_record_is_a_trace() {
+        let good = |seq| {
+            let cert = EntryCertificate::Tc(Box::new(tc(1)));
+            n42_consensus_service::view_entry::encode_slot(seq, &cert).unwrap()
+        };
+        let mut torn = good(1);
+        torn.truncate(60);
+        let mut newer_damaged = good(1);
+        newer_damaged.resize(n42_consensus_service::view_entry::SLOT_SIZE, 0);
+        newer_damaged.extend_from_slice(&good(2)[..60]);
+        // The older slot is valid and enters 8.
+        for (bytes, least) in [(Vec::new(), 2), (torn, 2), (newer_damaged, 9)] {
+            for marked in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("vote_log.bin");
+                if marked {
+                    marked_log(&dir);
+                }
+                let entry = n42_consensus_service::view_entry::view_entry_path(&path);
+                std::fs::write(entry, &bytes).unwrap();
+                let start = |floor| node_start(&path, floor, None, None);
+                for floor in [0, least - 1] {
+                    let error = start(Some(floor)).unwrap_err();
+                    let least = format!("least accepted floor is {least}");
+                    assert!(error.contains(&least), "{error}");
+                }
+                assert_eq!(start(Some(least)), Ok(VoteFloorPlan::Floor(least)));
+                let _ = persistence::finish_vote_floor_request(&path);
+                assert_eq!(start(None), Ok(VoteFloorPlan::Abstain));
+            }
+        }
+    }
+
+    /// The key voted, or timed out, in view 1 and lost only its vote log. Without a
+    /// snapshot a floor from 2 up starts it; beside one, view 1 included, none does.
+    #[test]
+    fn a_signature_in_view_1_is_a_trace() {
+        for timed_out in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = marked_log(&dir);
+            enter_by(&path, EntryCertificate::Qc(QuorumCertificate::genesis()));
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            if timed_out {
+                log.record_timeout_count(1, 1).unwrap();
+                log.record_timeout(1).unwrap();
+            } else {
+                log.record_vote(1).unwrap();
+            }
+            drop(log);
+            std::fs::remove_file(&path).unwrap();
+            for floor in [0, 1] {
+                let error = node_start(&path, Some(floor), None, None).unwrap_err();
+                assert!(error.contains("least accepted floor is 2"), "{error}");
+            }
+            for floor in [2, 9] {
+                let plan = node_start(&path, Some(floor), None, None);
+                assert_eq!(plan, Ok(VoteFloorPlan::Floor(floor)));
+                persistence::finish_vote_floor_request(&path).unwrap();
+            }
+            let snapshot = snapshot_in(1, 0);
+            for floor in [0, 2, 9] {
+                let error = node_start(&path, Some(floor), Some(&snapshot), None).unwrap_err();
+                assert!(
+                    error.contains("No floor is accepted in this data directory"),
+                    "{error}"
+                );
+            }
+            let plan = node_start(&path, None, Some(&snapshot), None);
+            assert_eq!(plan, Ok(VoteFloorPlan::Abstain));
+        }
+    }
+
+    /// A new chain that only waited: every view change saved a snapshot, so no
+    /// floor is accepted, a common one neither. New data directories start it.
+    #[test]
+    fn members_that_waited_need_new_data_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        enter_by(&path, EntryCertificate::Tc(Box::new(tc(9))));
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+            .unwrap();
+        let snapshot = snapshot_in(16, 0);
+        for floor in [0, 17, 1_000] {
+            let error = node_start(&path, Some(floor), Some(&snapshot), None).unwrap_err();
+            assert!(
+                error.contains("every member needs a new data directory"),
+                "{error}"
+            );
+        }
+        let plan = node_start(&path, None, Some(&snapshot), None);
+        assert_eq!(plan, Ok(VoteFloorPlan::Abstain));
+        let new = tempfile::tempdir().unwrap().path().join("vote_log.bin");
+        let plan = node_start(&new, Some(0), None, None);
+        assert_eq!(plan, Ok(VoteFloorPlan::Floor(0)));
+    }
+
+    fn tc(view: u64) -> TimeoutCertificate {
+        TimeoutCertificate {
+            view,
+            aggregate_signature: qc(view).aggregate_signature,
+            signers: Default::default(),
+            high_qc: QuorumCertificate::genesis(),
+        }
+    }
+
     /// A block of `view` on genesis, made durable as an R2 vote does it.
     fn journal_block(journal: &BlockJournal, view: u64) {
         use alloy_rpc_types_engine::{ExecutionData, ExecutionPayload, ExecutionPayloadSidecar};
@@ -421,6 +675,7 @@ mod tests {
                 Ok(StoredViews {
                     block: Some(40),
                     entered: 0,
+                    ..Default::default()
                 })
             })
         };

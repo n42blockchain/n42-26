@@ -1,7 +1,8 @@
 //! The shared vectors for members that lose their vote record, schema
 //! `n42-v14-lost-records-3`; the file is a byte-exact copy of
 //! `vectors-next/lost-records-3.json`. Every step runs against this node's
-//! engine, its responder and its requester.
+//! engine, its responder and its requester. `lost-records-view-1.json` holds the two
+//! cases of rule 5b, a vote and a Timeout in view 1.
 
 use super::*;
 use n42_network::view_report::{EnterRule, check_report};
@@ -11,6 +12,10 @@ use sha2::{Digest, Sha256};
 const VECTORS: &str =
     include_str!("../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records.json");
 const VECTORS_SHA256: &str = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b643b8b9328760c97";
+const VIEW_1: &str = include_str!(
+    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-view-1.json"
+);
+const VIEW_1_SHA256: &str = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -166,12 +171,18 @@ async fn run(vector: &Value) {
                 "{at}"
             );
         } else if let Some(offered) = step["offered"].as_str() {
-            // Blocks A and B are offered in the view TC(9) enters.
-            assert_eq!(view, Some(16), "{at}");
-            let tc = quorum_tc(9, [0, 1, 2], vote_qc(8));
-            let votes = offer_after_tc(nodes[member].as_mut().unwrap(), &tc, block(offered));
+            // Blocks A and B are offered in view 1, or in the view TC(9) enters.
+            let node = nodes[member].as_mut().unwrap();
+            let view = view.unwrap();
+            let votes = if view == 1 {
+                offer(node, 1, &QuorumCertificate::genesis(), block(offered))
+            } else {
+                assert_eq!(view, 16, "{at}");
+                let tc = quorum_tc(9, [0, 1, 2], vote_qc(8));
+                offer_after_tc(node, &tc, block(offered))
+            };
             let expected = match step["votes"].as_bool().unwrap() {
-                true => vec![(16, block(offered))],
+                true => vec![(view, block(offered))],
                 false => vec![],
             };
             assert_eq!(votes, expected, "{at}");
@@ -207,21 +218,126 @@ async fn run(vector: &Value) {
     }
 }
 
-fn vectors() -> Vec<Value> {
-    let digest = Sha256::digest(VECTORS.as_bytes());
-    assert_eq!(alloy_primitives::hex::encode(digest), VECTORS_SHA256);
-    let file: Value = serde_json::from_str(VECTORS).unwrap();
-    assert_eq!(file["schema"], "n42-v14-lost-records-3");
+fn vectors(file: &str, sha256: &str, schema: &str) -> Vec<Value> {
+    let digest = Sha256::digest(file.as_bytes());
+    assert_eq!(alloy_primitives::hex::encode(digest), sha256);
+    let file: Value = serde_json::from_str(file).unwrap();
+    assert_eq!(file["schema"], schema);
     assert_eq!(file["setup"]["members"], N);
     assert_eq!(file["setup"]["leader_tenure"], tenure8().tenure);
-    let vectors = file["vectors"].as_array().unwrap().clone();
+    file["vectors"].as_array().unwrap().clone()
+}
+
+/// The fourth case covers the trace rule (`check_stored_views`), not the rest of
+/// a start: beside a snapshot every floor is refused before it.
+#[tokio::test]
+async fn v14_1_lost_records_vectors() {
+    let vectors = vectors(VECTORS, VECTORS_SHA256, "n42-v14-lost-records-3");
     assert_eq!(vectors.len(), 4);
-    vectors
+    for vector in vectors {
+        run(&vector).await;
+    }
 }
 
 #[tokio::test]
-async fn v14_1_lost_records_vectors() {
-    for vector in vectors() {
+async fn v14_1_lost_records_in_view_1_vectors() {
+    let vectors = vectors(VIEW_1, VIEW_1_SHA256, "n42-v14-lost-records-view-1");
+    assert_eq!(vectors.len(), 2);
+    for vector in vectors {
         run(&vector).await;
+    }
+}
+
+/// A block of view 1 is imported and a quorum's PrepareQC for it arrives.
+fn prepare_view_1(member: &mut Node) {
+    let engine = &mut member.orch.engine;
+    let qc = vote_qc(1);
+    let block_hash = qc.block_hash;
+    engine
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash,
+            parent_hash: identity().genesis_hash,
+        })
+        .unwrap();
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+            n42_primitives::consensus::PrepareQC {
+                view: 1,
+                block_hash,
+                qc,
+            },
+        )))
+        .unwrap();
+}
+
+/// Rule 5b through the accepted starts: a member that voted, or timed out, in view
+/// 1 and lost only its vote log votes, commit-votes and proposes there no more. A
+/// Timeout stays allowed, and it sends no view report until a certificate covers
+/// its floor. Member 0 leads view 1.
+#[tokio::test]
+async fn v14_1_a_floor_above_view_1_is_a_way_out() {
+    let genesis = QuorumCertificate::genesis();
+    let new = tempfile::tempdir().unwrap();
+    let mut new = tenure8_member(1, &log_of(&new, 1), Some(0));
+    prepare_view_1(&mut new);
+    assert_eq!(new.orch.engine.last_commit_voted_view(), 1, "a new member");
+    for (index, timed_out, floor) in [
+        (1, false, 2),
+        (1, true, 2),
+        (1, false, 9),
+        (1, true, 9),
+        (0, true, 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = log_of(&dir, index);
+        let mut member = tenure8_member(index, &path, Some(0));
+        if timed_out {
+            member.orch.engine.on_timeout().unwrap();
+        } else {
+            assert_eq!(
+                offer(&mut member, 1, &genesis, block("A")),
+                [(1, block("A"))]
+            );
+        }
+        drop(member);
+        std::fs::remove_file(&path).unwrap();
+        for refused in [0, 1] {
+            let error = floor_check(&path, Some(refused)).unwrap_err().to_string();
+            assert!(error.contains("least accepted floor is 2"), "{error}");
+        }
+
+        let mut member = tenure8_member(index, &path, Some(floor));
+        assert_eq!(member.orch.engine.current_view(), 1);
+        if index == 0 {
+            assert!(member.orch.engine.may_propose(1).is_err());
+        } else {
+            assert_eq!(offer(&mut member, 1, &genesis, block("B")), []);
+        }
+        prepare_view_1(&mut member);
+        assert_eq!(member.orch.engine.last_commit_voted_view(), 0);
+        while member.orch.output_rx.try_recv().is_ok() {}
+        // Timeout(1) goes out below the floor (AM43).
+        member.orch.engine.on_timeout().unwrap();
+        let sent: Vec<_> = std::iter::from_fn(|| member.orch.output_rx.try_recv().ok()).collect();
+        assert!(sent.iter().any(|output| matches!(
+            output,
+            EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(timeout)) if timeout.view == 1
+        )));
+        assert!(!sent.iter().any(|output| matches!(
+            output,
+            EngineOutput::SendToValidator(
+                _,
+                ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)
+            )
+        )));
+
+        let (asker, nonce) = (PeerId::random(), B256::repeat_byte(7));
+        assert_eq!(answer(&mut member, asker, nonce).await, None);
+        let tc = quorum_tc(9, [0, 1, 2], vote_qc(1));
+        assert_eq!(
+            offer_after_tc(&mut member, &tc, block("B")),
+            [(16, block("B"))]
+        );
+        assert!(answer(&mut member, asker, nonce).await.is_some());
     }
 }
