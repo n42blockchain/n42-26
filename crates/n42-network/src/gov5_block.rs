@@ -102,6 +102,12 @@ impl Gov5BlockError {
 /// name a block at all — an empty response, a truncated frame, a garbage
 /// payload — because there is then nothing to attribute a rejection to.
 pub fn attributable_hash(encoded: &[u8]) -> Option<B256> {
+    header_link(encoded).map(|(hash, _)| hash)
+}
+
+/// The hash [`attributable_hash`] gives and the parent hash its header names,
+/// without decoding the body.
+pub fn header_link(encoded: &[u8]) -> Option<(B256, B256)> {
     let mut payload = encoded;
     let outer = RlpHeader::decode(&mut payload).ok()?;
     if !outer.list || outer.payload_length != payload.len() {
@@ -111,12 +117,16 @@ pub fn attributable_hash(encoded: &[u8]) -> Option<B256> {
     // Confirm it parses as a header before trusting the hash: otherwise any
     // leading list item would masquerade as one. A Profile-1 block carries
     // the 24-element header.
-    if Gov5NativeHeader::decode(header_rlp).is_err()
-        && n42_chainspec::profile1::Profile1Header::decode(header_rlp).is_err()
-    {
-        return None;
-    }
-    Some(keccak256(header_rlp))
+    let parent = match Gov5NativeHeader::decode(header_rlp) {
+        Ok(header) => header.header.parent_hash,
+        Err(_) => {
+            n42_chainspec::profile1::Profile1Header::decode(header_rlp)
+                .ok()?
+                .header
+                .parent_hash
+        }
+    };
+    Some((keccak256(header_rlp), parent))
 }
 
 /// Decodes a served or gossiped block in either wire layout: the gov5 one or
@@ -2153,6 +2163,8 @@ mod tests {
         let good = block_fixture(calculate_transaction_root::<TxEnvelope>(&[]));
         let expected = decode_gov5_block_rlp(&good).unwrap().block_hash;
         assert_eq!(attributable_hash(&good), Some(expected));
+        let parent = decode_wire_block_rlp(&good).unwrap().header.parent_hash;
+        assert_eq!(header_link(&good), Some((expected, parent)));
 
         // Same header, wrong transaction root commitment: decoding fails, but
         // the bytes still identify which block they claim to be.

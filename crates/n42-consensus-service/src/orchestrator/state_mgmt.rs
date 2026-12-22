@@ -575,20 +575,12 @@ impl ConsensusService {
             }
         }
         self.gov5_ancestry_stall_probe = Some((now, self.head_block_hash));
-        let mut cached_parents = Vec::new();
-        for (height, (_, rlp, _)) in &self.h2_v4_catchup_blocks {
-            let below = height.saturating_sub(1);
-            if below <= self.head_block_number || self.h2_v4_catchup_blocks.contains_key(&below) {
-                continue;
-            }
-            if let Ok(block) = self.decode_wire_block(rlp)
-                && self
-                    .pending_block_data
-                    .contains_key(&block.header.parent_hash)
-            {
-                cached_parents.push(block.header.parent_hash);
-            }
-        }
+        let cached_parents: Vec<B256> = self
+            .unlinked_h2_v4_catchup_parents()
+            .into_iter()
+            .map(|(_, parent)| parent)
+            .filter(|parent| self.pending_block_data.contains_key(parent))
+            .collect();
         if cached_parents.is_empty() {
             return;
         }

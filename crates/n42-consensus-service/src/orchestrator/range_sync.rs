@@ -735,17 +735,7 @@ impl ConsensusService {
     /// parent of every staged block whose parent is neither staged nor the
     /// execution head.
     fn resume_reverse_walk(&mut self) {
-        let mut missing = Vec::new();
-        for (height, (source, rlp, _)) in &self.h2_v4_catchup_blocks {
-            let below = height.saturating_sub(1);
-            if below <= self.head_block_number || self.h2_v4_catchup_blocks.contains_key(&below) {
-                continue;
-            }
-            if let Ok(block) = self.decode_wire_block(rlp) {
-                missing.push((*source, block.header.parent_hash));
-            }
-        }
-        for (source, parent) in missing {
+        for (source, parent) in self.unlinked_h2_v4_catchup_parents() {
             self.request_h2_v4_gov5_block(source, parent);
         }
     }

@@ -1830,7 +1830,7 @@ impl ConsensusService {
             || self
                 .h2_v4_block_numbers
                 .get(&block_hash)
-                .is_some_and(|height| self.h2_v4_catchup_blocks.contains_key(height))
+                .is_some_and(|height| self.h2_v4_catchup_holds(*height, block_hash))
             || self.h2_v4_fetch_requested_at.contains_key(&block_hash)
         {
             return;
@@ -2043,8 +2043,12 @@ impl ConsensusService {
             );
             return false;
         }
-        self.h2_v4_catchup_blocks
-            .insert(height, (source, rlp, authenticated_view));
+        if self.h2_v4_catchup_keeps_parent(height, &rlp, authenticated_view) {
+            debug!(target: "n42::interop::h2v4", height, "sibling of a staged block's parent not staged");
+        } else {
+            self.h2_v4_catchup_blocks
+                .insert(height, (source, rlp, authenticated_view));
+        }
         if activate {
             self.h2_v4_catchup_active = true;
         }
@@ -2060,6 +2064,90 @@ impl ConsensusService {
             );
         }
         true
+    }
+
+    /// Whether the block staged at `height` is `hash`. Bytes that name no
+    /// block count as it: they are not fetched again.
+    fn h2_v4_catchup_holds(&self, height: u64, hash: B256) -> bool {
+        self.h2_v4_catchup_blocks
+            .get(&height)
+            .is_some_and(|(_, rlp, _)| {
+                n42_network::gov5_attributable_hash(rlp).is_none_or(|staged| staged == hash)
+            })
+    }
+
+    /// Whether the block staged at `height` stays although `rlp` came for the
+    /// same height: it is the parent of the block staged above it, and `rlp`
+    /// is a sibling from no later view than that child. Copies of an abandoned
+    /// sibling then cannot break a linked suffix again and again.
+    fn h2_v4_catchup_keeps_parent(&self, height: u64, rlp: &[u8], view: u64) -> bool {
+        let (Some((_, held, _)), Some((_, child, child_view))) = (
+            self.h2_v4_catchup_blocks.get(&height),
+            height
+                .checked_add(1)
+                .and_then(|above| self.h2_v4_catchup_blocks.get(&above)),
+        ) else {
+            return false;
+        };
+        let Some((_, parent)) = n42_network::gov5_header_link(child) else {
+            return false;
+        };
+        view <= *child_view
+            && n42_network::gov5_attributable_hash(rlp) != Some(parent)
+            && n42_network::gov5_attributable_hash(held) == Some(parent)
+    }
+
+    /// `(source, parent)` of every staged block whose parent is neither
+    /// staged, nor executed here, nor at or below the head.
+    fn unlinked_h2_v4_catchup_parents(&self) -> Vec<(PeerId, B256)> {
+        let mut missing = Vec::new();
+        let mut below: Option<(u64, Option<B256>)> = None;
+        for (&height, (source, rlp, _)) in &self.h2_v4_catchup_blocks {
+            let link = n42_network::gov5_header_link(rlp);
+            let staged_parent = below.filter(|(at, _)| at.checked_add(1) == Some(height));
+            if let Some((_, parent)) = link
+                && height.saturating_sub(1) > self.head_block_number
+                && staged_parent.is_none_or(|(_, hash)| hash.is_some_and(|hash| hash != parent))
+                && !self.executed_above_head(parent, height.saturating_sub(1))
+            {
+                missing.push((*source, parent));
+            }
+            below = Some((height, link.map(|(hash, _)| hash)));
+        }
+        missing
+    }
+
+    /// Whether reth validated block `hash` of height `number` above the head:
+    /// it was executed here and is not committed yet.
+    fn executed_above_head(&self, hash: B256, number: u64) -> bool {
+        number > self.head_block_number
+            && (self.replayed_side_blocks.get(&hash) == Some(&number)
+                || (self.eager_execution_validated.contains(&hash)
+                    && self.h2_v4_block_numbers.get(&hash) == Some(&number)))
+    }
+
+    /// The highest block executed here above the head that the block staged
+    /// one height up builds on.
+    fn executed_h2_v4_catchup_base(&self) -> Option<(u64, B256)> {
+        let eager = self
+            .eager_execution_validated
+            .iter()
+            .filter_map(|hash| Some((*self.h2_v4_block_numbers.get(hash)?, *hash)));
+        let replayed = self
+            .replayed_side_blocks
+            .iter()
+            .map(|(hash, number)| (*number, *hash));
+        eager
+            .chain(replayed)
+            .filter(|(number, hash)| {
+                *number > self.head_block_number
+                    && number
+                        .checked_add(1)
+                        .and_then(|above| self.h2_v4_catchup_blocks.get(&above))
+                        .and_then(|(_, rlp, _)| n42_network::gov5_header_link(rlp))
+                        .is_some_and(|(_, parent)| parent == *hash)
+            })
+            .max()
     }
 
     fn ready_h2_v4_bound_blocks_in_height_order(&self) -> Vec<B256> {
@@ -2105,7 +2193,11 @@ impl ConsensusService {
         // and perform the full hash-chain validation only once that boundary
         // is present.
         let expected_first_height = base_number.checked_add(1)?;
-        let (&first_height, (_, oldest_rlp, _)) = self.h2_v4_catchup_blocks.first_key_value()?;
+        // Blocks at or below the base are not part of a suffix above it.
+        let (&first_height, (_, oldest_rlp, _)) = self
+            .h2_v4_catchup_blocks
+            .range(expected_first_height..)
+            .next()?;
         if first_height != expected_first_height {
             return None;
         }
@@ -2142,7 +2234,21 @@ impl ConsensusService {
     }
 
     async fn release_ready_h2_v4_catchup_blocks(&mut self) -> bool {
-        self.release_ready_h2_v4_catchup_blocks_from(self.head_block_number, self.head_block_hash)
+        if self
+            .release_ready_h2_v4_catchup_blocks_from(self.head_block_number, self.head_block_hash)
+            .await
+        {
+            return true;
+        }
+        // The suffix may build on a block that was executed here and not
+        // committed (a prepared lock), whose height a sibling may hold.
+        if !self.h2_v4_catchup_active {
+            return false;
+        }
+        let Some((number, hash)) = self.executed_h2_v4_catchup_base() else {
+            return false;
+        };
+        self.release_ready_h2_v4_catchup_blocks_from(number, hash)
             .await
     }
 
@@ -2433,13 +2539,17 @@ impl ConsensusService {
         // several future Proposal/QC messages can arrive together and populate
         // the binding map while Reth is still behind. The only safe live
         // boundary is the durable execution head itself.
-        // The one exception: a block the AM35 journal replay validated above
-        // the head (an uncommitted lock). Reth holds it, but the replay does
-        // not move forkchoice to an uncommitted block, so without this its
-        // child would wait for a parent no peer is asked for.
+        // The one exception: a block reth validated above the head, live or
+        // in the AM35 journal replay (an uncommitted lock). Reth holds it, but
+        // forkchoice does not move to an uncommitted block, so without this
+        // its child would wait for a parent no peer is asked for.
         let missing_parent = block.header.number > 0
             && block.header.parent_hash != self.head_block_hash
-            && !self.parent_is_replayed_side_block(&block);
+            && !self.parent_is_replayed_side_block(&block)
+            && !self.executed_above_head(
+                block.header.parent_hash,
+                block.header.number.saturating_sub(1),
+            );
         // Retain even the direct successor until execution advances. If several
         // authenticated bodies are released from a backlogged consensus batch,
         // the successor may be handled asynchronously just before its child
@@ -14960,6 +15070,9 @@ mod tests {
     /// A staged direct successor of the head does not bound range catch-up.
     mod range_short_replies_live_commits;
     mod range_staged_head_successor;
+
+    /// Liveness F1: a sibling staged at the height of a missing parent.
+    mod catchup_sibling;
 
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
     /// start through the catch-up import, then its stored copy is removed.
