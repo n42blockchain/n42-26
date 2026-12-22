@@ -317,8 +317,28 @@ struct PersistedQmdbWalRecord {
 #[derive(Serialize)]
 struct PersistedQmdbWalRecordRef<'a> {
     block_hash: B256,
-    block: &'a StoredQmdbBlock,
+    block: StoredQmdbBlockRef<'a>,
 }
+
+/// Borrowing twin of [`StoredQmdbBlock`], field for field.
+#[derive(Serialize)]
+struct StoredQmdbBlockRef<'a> {
+    parent_hash: B256,
+    root: B256,
+    operations: &'a [QmdbOperation],
+}
+
+/// Whether a commit encodes its WAL frame beside the root computation (perf,
+/// `N42_WAL_FRAME_OVERLAP=1`, default off).
+#[cfg(not(test))]
+fn frame_overlap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_WAL_FRAME_OVERLAP").is_ok_and(|v| v == "1"))
+}
+
+/// Below this a frame is encoded faster than a thread starts.
+#[cfg(not(test))]
+const FRAME_OVERLAP_MIN_OPERATIONS: usize = 4_096;
 
 /// Persistent WAL handle. Appends are serialized through their own mutex,
 /// independent of `state`, so a block's write and fsync never block candidate
@@ -394,6 +414,8 @@ pub struct Gov5QmdbStateRootStore {
     read_overlap: AtomicBool,
     #[cfg(test)]
     read_spawn_failure: AtomicBool,
+    #[cfg(test)]
+    frame_overlap: AtomicBool,
 }
 
 /// Read views [`Gov5QmdbStateRootStore::enable_read_views`] keeps whatever
@@ -668,6 +690,8 @@ impl Gov5QmdbStateRootStore {
             read_overlap: AtomicBool::new(true),
             #[cfg(test)]
             read_spawn_failure: AtomicBool::new(false),
+            #[cfg(test)]
+            frame_overlap: AtomicBool::new(false),
         })
     }
 
@@ -1344,6 +1368,7 @@ impl Gov5QmdbStateRootStore {
         } else {
             None
         };
+        let operations_ref: &[QmdbOperation] = &operations;
         let mut compute = || {
             let candidate = if prepared_matches {
                 let prepared = state.prepared.take().expect("matched candidate");
@@ -1361,35 +1386,59 @@ impl Gov5QmdbStateRootStore {
                 .record(compute_started.elapsed().as_secs_f64() * 1_000.0);
             candidate
         };
-        let (candidate, prebuilt_read_view) = if let Some(parent) = read_parent {
+        // The frame names the header's root. It is used only once the computed
+        // root is that one, and written where it always is, after admission.
+        let encode_ahead = expected_root.filter(|_| {
+            #[cfg(test)]
+            let on = self.frame_overlap.load(Ordering::Relaxed);
+            #[cfg(not(test))]
+            let on = frame_overlap_enabled() && operation_count >= FRAME_OVERLAP_MIN_OPERATIONS;
+            on && self.persistence_path.is_some()
+        });
+        let (candidate, prebuilt_read_view, prebuilt_frame) = if read_parent.is_some()
+            || encode_ahead.is_some()
+        {
             std::thread::scope(|scope| {
+                // A thread that does not start leaves the frame to the
+                // ordinary place below.
+                let encoder = encode_ahead.and_then(|root| {
+                    std::thread::Builder::new()
+                        .name("qmdb-frame-ahead".into())
+                        .spawn_scoped(scope, move || {
+                            self.encode_wal_parts(block_hash, parent_hash, root, operations_ref)
+                        })
+                        .ok()
+                });
                 // At most one coordinator per serialized store commit; all
                 // index work stays on the existing bounded read pool. Scoped
                 // joining also keeps the borrowed delta alive on every error.
-                let spawn = || {
+                let spawn = |parent: Arc<QmdbReadView>| {
                     std::thread::Builder::new()
                         .name("qmdb-read-overlap".into())
-                        .spawn_scoped(scope, || {
+                        .spawn_scoped(scope, move || {
                             let started = std::time::Instant::now();
                             let view = Arc::new(parent.with_operations(
                                 block_hash,
                                 expected_root.unwrap_or_default(),
-                                &operations,
+                                operations_ref,
                             ));
                             (view, started.elapsed())
                         })
                 };
                 #[cfg(test)]
-                let worker = if self.read_spawn_failure.load(Ordering::Relaxed) {
-                    Err(std::io::Error::other("injected read worker spawn failure"))
-                } else {
-                    spawn()
-                };
+                let worker = read_parent.map(|parent| {
+                    if self.read_spawn_failure.load(Ordering::Relaxed) {
+                        Err(std::io::Error::other("injected read worker spawn failure"))
+                    } else {
+                        spawn(parent)
+                    }
+                });
                 #[cfg(not(test))]
-                let worker = spawn();
+                let worker = read_parent.map(spawn);
                 let candidate = compute();
                 let view = match worker {
-                    Ok(worker) => {
+                    None => None,
+                    Some(Ok(worker)) => {
                         let (view, elapsed) = worker
                             .join()
                             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -1401,15 +1450,20 @@ impl Gov5QmdbStateRootStore {
                             .increment(1);
                         Some(view)
                     }
-                    Err(_) => {
+                    Some(Err(_)) => {
                         metrics::counter!("n42_qmdb_read_view_overlap_total", "outcome" => "spawn_failed").increment(1);
                         None
                     }
                 };
-                (candidate, view)
+                let frame = encoder.map(|encoder| {
+                    encoder
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                });
+                (candidate, view, frame)
             })
         } else {
-            (compute(), None)
+            (compute(), None, None)
         };
         let (root, undo) = match candidate {
             Ok(candidate) => candidate,
@@ -1461,7 +1515,9 @@ impl Gov5QmdbStateRootStore {
         // Frame the record while the operations are still ours to borrow, so
         // a record that cannot be encoded never enters `blocks`. The write and
         // fsync happen after the lock is released.
-        let frame = match self.encode_wal_frame(block_hash, &stored) {
+        let framed_ahead = prebuilt_frame.is_some();
+        let frame = prebuilt_frame.unwrap_or_else(|| self.encode_wal_frame(block_hash, &stored));
+        let frame = match frame {
             Ok(frame) => frame,
             Err(error) => {
                 if let Some(undo) = &undo {
@@ -1572,6 +1628,7 @@ impl Gov5QmdbStateRootStore {
                 state_lock_wait_ms = ms(lock_started, lock_acquired),
                 compute_ms = ms(compute_started, candidate_done),
                 read_view_ms = ms(candidate_done, read_view_done),
+                framed_ahead,
                 frame_ms = ms(read_view_done, wal_started),
                 wal_ms = ms(wal_started, publish_started),
                 publish_ms = ms(publish_started, done),
@@ -2101,6 +2158,17 @@ impl Gov5QmdbStateRootStore {
         block_hash: B256,
         block: &StoredQmdbBlock,
     ) -> Result<Option<Vec<u8>>, Gov5QmdbStateRootError> {
+        self.encode_wal_parts(block_hash, block.parent_hash, block.root, &block.operations)
+    }
+
+    /// [`Self::encode_wal_frame`] of a block still in parts.
+    fn encode_wal_parts(
+        &self,
+        block_hash: B256,
+        parent_hash: B256,
+        root: B256,
+        operations: &[QmdbOperation],
+    ) -> Result<Option<Vec<u8>>, Gov5QmdbStateRootError> {
         if self.persistence_path.is_none() {
             return Ok(None);
         }
@@ -2114,6 +2182,11 @@ impl Gov5QmdbStateRootStore {
                 ));
             }
         }
+        let block = StoredQmdbBlockRef {
+            parent_hash,
+            root,
+            operations,
+        };
         let payload = bincode::serialize(&PersistedQmdbWalRecordRef { block_hash, block })
             .map_err(|error| Gov5QmdbStateRootError::Persistence(error.to_string()))?;
         if payload.len() > QMDB_WAL_MAX_RECORD_BYTES {
@@ -3240,7 +3313,11 @@ mod tests {
     #[test]
     fn overlapping_read_view_errors_never_publish_and_can_retry() {
         use metrics_util::debugging::DebuggingRecorder;
-        for failure in ["root", "duplicate", "missing_parent", "encode", "write"] {
+        let mut logs = Vec::new();
+        for (failure, framed_ahead) in ["root", "duplicate", "missing_parent", "encode", "write"]
+            .into_iter()
+            .flat_map(|failure| [(failure, false), (failure, true)])
+        {
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
             let _guard = metrics::set_default_local_recorder(&recorder);
@@ -3248,6 +3325,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("read-overlap.bin");
             let store = persistent_store(&base_store, &snapshot, &path);
+            store.frame_overlap.store(framed_ahead, Ordering::Relaxed);
+            let wal_len = || std::fs::metadata(wal_path(&path)).unwrap().len();
+            let empty_wal = wal_len();
             let base = store.base_block_hash();
             store
                 .enable_read_views(std::num::NonZeroUsize::new(2).unwrap())
@@ -3278,6 +3358,7 @@ mod tests {
                     .is_err(),
                 "{failure}"
             );
+            assert_eq!(wal_len(), empty_wal, "{failure}: nothing stays in the WAL");
             assert!(!store.contains(hash).unwrap());
             assert!(store.read_view_for(hash).unwrap().is_none());
             assert_eq!(store.state.lock().unwrap().tree_at, base);
@@ -3304,6 +3385,7 @@ mod tests {
                 assert_eq!(pinned.value(&op.key), None);
             }
             drop(store);
+            logs.push(std::fs::read(wal_path(&path)).unwrap());
             let reopened = persistent_store(&base_store, &snapshot, &path);
             assert_eq!(reopened.root_for(hash).unwrap(), Some(root));
             let recovered = reopened.prepare_read_view(hash).unwrap().unwrap();
@@ -3311,6 +3393,11 @@ mod tests {
                 assert_eq!(recovered.value(&op.key), op.value.as_deref());
             }
         }
+        assert!(logs[0].len() > 8192);
+        assert!(
+            logs.iter().all(|log| *log == logs[0]),
+            "a frame made ahead is the frame made in place"
+        );
     }
 
     #[test]
@@ -5682,7 +5769,11 @@ mod tests {
         .unwrap();
         let borrowed = bincode::serialize(&PersistedQmdbWalRecordRef {
             block_hash,
-            block: &block,
+            block: StoredQmdbBlockRef {
+                parent_hash: block.parent_hash,
+                root: block.root,
+                operations: &block.operations,
+            },
         })
         .unwrap();
         assert_eq!(owned, borrowed);

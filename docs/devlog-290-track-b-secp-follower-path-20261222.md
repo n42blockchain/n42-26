@@ -84,4 +84,8 @@ Raw notes: `/data/n42-build/perf/n42-26/TB*-*.md`, `DESIGN-follower-chain-202612
   may pay for them: the leg has to look at persistence too. File: `n42-node/src/import_keys.rs`.
 - **Problem found by a test:** a dropped run was cancelled only when the worker pool freed it, so a busy pool let it work on for nobody.
   It is now cancelled at the drop. The run was already out of reach, so no block could have used it.
-- Next: WAL frame encoding beside the QMDB compute, then reuse of the decoded transactions (reth patch).
+- **WAL frame beside the root compute (`N42_WAL_FRAME_OVERLAP=1`).** A commit of 4096 operations or more encodes its QMDB frame on a second thread
+  while the root is computed. The frame names the header's root, so it is used only when the computed root is that one; the write and fsync stay
+  where they were, after admission. A thread that does not start leaves the encoding to the old place. The test compares the WAL bytes of both ways.
+  File: `n42-node/src/qmdb_state_root.rs`.
+- Next: reuse of the decoded transactions (reth patch).
