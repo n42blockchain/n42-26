@@ -409,21 +409,34 @@ impl ConsensusEngine {
             proposal.block_hash,
             &proposal.validator_changes,
         );
-        if !self
-            .signing_profile
-            .verify_single(pk, &prop_msg, &proposal.signature)
-        {
-            return Err(ConsensusError::InvalidSignature {
-                view,
-                validator_index: proposal.proposer,
+        let proposal_commitment = B256::from(*blake3::hash(&prop_msg).as_bytes());
+        // The tracker holds verified messages of this view only: the same
+        // message under the same signature is not verified again.
+        let signature_known = self
+            .proposal_equivocation_tracker
+            .get(&proposal.proposer)
+            .is_some_and(|(commitment, _, first)| {
+                *commitment == proposal_commitment
+                    && first.signature == proposal.signature.to_bytes()
             });
+        if !signature_known {
+            #[cfg(test)]
+            super::state_machine::count_verification();
+            if !self
+                .signing_profile
+                .verify_single(pk, &prop_msg, &proposal.signature)
+            {
+                return Err(ConsensusError::InvalidSignature {
+                    view,
+                    validator_index: proposal.proposer,
+                });
+            }
         }
 
         // Track the exact signed message rather than only block_hash: validator
         // changes are part of the signature domain and two different change
         // sets for the same block are also equivocation. Record only after BLS
         // verification so a forged first message cannot poison the tracker.
-        let proposal_commitment = B256::from(*blake3::hash(&prop_msg).as_bytes());
         let signed = SignedMessage {
             signed: prop_msg,
             signature: proposal.signature.to_bytes(),
@@ -457,6 +470,31 @@ impl ConsensusEngine {
             .entry(proposal.proposer)
             .or_insert((proposal_commitment, proposal.block_hash, signed));
 
+        // A repeated copy of the pending proposal may carry any genuine QC,
+        // and one block and view have a QC per signer subset. A copy counts
+        // by its justify's block and view alone, so of a repeated copy only
+        // a justify that is not kept yet and not below the lock is verified.
+        let safe = self.round_state.is_safe_to_vote(&proposal.justify_qc);
+        let locked_view = self.round_state.locked_qc().view;
+        let unsafe_justify = ConsensusError::SafetyViolation {
+            qc_view: proposal.justify_qc.view,
+            locked_view,
+        };
+        let justify = (proposal.justify_qc.block_hash, proposal.justify_qc.view);
+        let pending = self
+            .pending_proposal
+            .as_ref()
+            .filter(|pending| pending.view == view && pending.block_hash == proposal.block_hash);
+        let repeated = pending.is_some();
+        let justify_kept = proposal.justify_qc.view > 0
+            && pending.is_some_and(|pending| {
+                (pending.justify_block, pending.justify_view) == justify
+                    || pending.alt_justifies.contains(&justify)
+            });
+        if repeated && !safe {
+            return Err(unsafe_justify);
+        }
+
         // Verify the justify_qc's aggregate BLS signature to prevent a Byzantine leader
         // from injecting a forged QC that manipulates honest nodes' locked_qc.
         // A view-0 justify is the genesis QC or refused
@@ -464,31 +502,34 @@ impl ConsensusEngine {
         // Uses verify_qc_any_domain_or_known because justify_qc may be either a
         // prepare QC or commit QC. Exact locally persisted QCs remain usable after
         // restart even when their validator-changes signing-domain cache is empty.
-        self.verify_justify(&proposal.justify_qc).map_err(|e| {
-            tracing::warn!(target: "n42::cl::proposal",
-                view, proposer = proposal.proposer, qc_view = proposal.justify_qc.view,
-                "rejecting proposal with invalid justify_qc: {e}"
-            );
-            e
-        })?;
-        if proposal.justify_qc.view > 0 {
-            self.note_verified_qc(&proposal.justify_qc);
+        if !justify_kept {
+            self.verify_justify(&proposal.justify_qc).map_err(|e| {
+                tracing::warn!(target: "n42::cl::proposal",
+                    view, proposer = proposal.proposer, qc_view = proposal.justify_qc.view,
+                    "rejecting proposal with invalid justify_qc: {e}"
+                );
+                e
+            })?;
+            if proposal.justify_qc.view > 0 {
+                self.note_verified_qc(&proposal.justify_qc);
+            }
+            if !safe {
+                return Err(unsafe_justify);
+            }
+            // Only a QC verified here may become the lock.
+            self.round_state.update_locked_qc(&proposal.justify_qc);
         }
-
-        if !self.round_state.is_safe_to_vote(&proposal.justify_qc) {
-            return Err(ConsensusError::SafetyViolation {
-                qc_view: proposal.justify_qc.view,
-                locked_view: self.round_state.locked_qc().view,
-            });
-        }
-
-        self.round_state.update_locked_qc(&proposal.justify_qc);
         // The proposer's signature and the justify verified, and the
         // proposal is safe: its own block is authenticated for its view.
         self.note_verified_binding(proposal.block_hash, view);
 
-        // Chained mode: process piggybacked PrepareQC if present.
-        if let Some(ref piggybacked_qc) = proposal.prepare_qc {
+        // Chained mode: process piggybacked PrepareQC if present. In a
+        // repeated copy one at or below the lock would change nothing.
+        if let Some(ref piggybacked_qc) = proposal.prepare_qc
+            && !(repeated && piggybacked_qc.view <= self.round_state.locked_qc().view)
+        {
+            #[cfg(test)]
+            super::state_machine::count_verification();
             let verification = self
                 .resolve_qc_validator_set(piggybacked_qc)
                 .and_then(|set| {

@@ -350,6 +350,30 @@ mod tests {
         assert_eq!(block_time_verdict(u64::MAX, u64::MAX), Accept);
     }
 
+    /// Copies of one signed proposal that differ in the justify are two
+    /// messages to gossip: both are accepted and neither is the other's
+    /// duplicate, so the later one reaches the engine too.
+    #[test]
+    fn copies_of_a_proposal_with_another_justify_are_not_duplicates() {
+        let genesis = B256::repeat_byte(0x42);
+        let signature = n42_primitives::BlsSecretKey::random().unwrap().sign(b"x");
+        let ids = [7u64, 8].map(|justify| {
+            let copy = H2Message::Proposal(H2Proposal {
+                view: 9,
+                block_hash: B256::repeat_byte(9),
+                justify_qc: qc(justify),
+                proposer: 0,
+                signature: signature.clone(),
+                prepare_qc: None,
+                tx_root_hash: B256::ZERO,
+            });
+            assert!(h2_fields_in_range(&copy).is_ok());
+            let data = crate::h2_wire::encode_message(&copy).unwrap();
+            crate::gossipsub::message_id_parts(genesis, "consensus", &data)
+        });
+        assert_ne!(ids[0], ids[1]);
+    }
+
     #[test]
     fn am36_proposal_and_decide_view_relations() {
         let signature = n42_primitives::BlsSecretKey::random().unwrap().sign(b"x");

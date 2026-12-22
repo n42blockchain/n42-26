@@ -15110,6 +15110,9 @@ mod tests {
     /// Liveness F1: a sibling staged at the height of a missing parent.
     mod catchup_sibling;
 
+    /// A relayed proposal copy with another justify reaches the engine.
+    mod proposal_justify_copies;
+
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
     /// start through the catch-up import, then its stored copy is removed.
     mod cp1_next_block;
