@@ -389,6 +389,57 @@ fn enter(node: &mut Node, timed_out: u64) {
     );
 }
 
+/// The step of the file that differs here: in view 24, C on QC(8) with the lock on B
+/// of view 16. The proposal is refused, so there is no Round-1 vote.
+fn assert_c_is_refused_by_the_lock(member: &mut Node, at: &str) {
+    enter(member, 16);
+    let engine = &mut member.orch.engine;
+    let message = engine
+        .signing_profile()
+        .proposal_message(24, block("C"), &None);
+    let signature = engine.signing_profile().sign(&test_key(3), &message);
+    let refused = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+        n42_primitives::consensus::Proposal {
+            view: 24,
+            block_hash: block("C"),
+            justify_qc: vote_qc(8),
+            proposer: 3,
+            signature,
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        },
+    )));
+    assert!(
+        matches!(
+            refused,
+            Err(n42_consensus::error::ConsensusError::SafetyViolation {
+                qc_view: 8,
+                locked_view: 16
+            })
+        ),
+        "{at}: {refused:?}"
+    );
+    let voted = std::iter::from_fn(|| member.orch.output_rx.try_recv().ok()).any(|output| {
+        matches!(
+            output,
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
+        )
+    });
+    assert!(!voted, "{at}");
+}
+
+/// Every file of the member's directory with its content.
+fn files_beside(vote_log_path: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(vote_log_path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
 /// Rule 5e on the two roads a floor can take here after the certificate: a start
 /// with an operator floor on what the abstaining member wrote (refused at or below
 /// the view it was in), and the floor of the view reports in the running engine
@@ -434,7 +485,13 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
                 true
             } else {
                 drop(member);
+                let before = files_beside(&path);
                 let accepted = floor_check(&path, Some(given)).is_ok();
+                assert_eq!(
+                    files_beside(&path),
+                    before,
+                    "{at}: the check writes nothing"
+                );
                 assert!(accepted || case["may_be_refused"] == true, "{at}");
                 member = tenure8_member(1, &path, accepted.then_some(given));
                 assert_eq!(accepted, given > 16, "{at}");
@@ -450,6 +507,7 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
             enter(&mut member, 9);
             assert_eq!(votes_for(&mut member, "B"), in_16, "{at}, restarted");
             assert_eq!(member.orch.engine.locked_qc().view, 16, "{at}");
+            assert_c_is_refused_by_the_lock(&mut member, &at);
 
             drop(member);
             let mut member = tenure8_member(1, &path, None);
@@ -462,4 +520,91 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
             assert_eq!(votes_for(&mut member, "C"), in_24, "{at}");
         }
     }
+}
+
+/// Rule 5e at a restart with a snapshot written after TC(9): beside a snapshot every
+/// operator floor is refused (F6), 17 as well, and nothing is written. The start
+/// without one abstains in view 16 and casts no vote there or in view 24.
+#[tokio::test]
+async fn v14_1_a_late_operator_floor_beside_a_snapshot_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = log_of(&dir, 1);
+    let mut member = tenure8_member(1, &path, Some(0));
+    enter(&mut member, 9);
+    assert_eq!(
+        offer(&mut member, 16, &vote_qc(8), block("A")),
+        [(16, block("A"))]
+    );
+    lose_record(member, &path);
+    let mut member = tenure8_member(1, &path, None);
+    enter(&mut member, 9);
+    let engine = &member.orch.engine;
+    let snapshot = crate::persistence::ConsensusSnapshot {
+        version: 5,
+        current_view: engine.current_view(),
+        locked_qc: engine.locked_qc().clone(),
+        last_committed_qc: QuorumCertificate::genesis(),
+        consecutive_timeouts: 0,
+        timeout_count_view: 0,
+        scheduled_epoch_transition: None,
+        authorized_verifiers: Vec::new(),
+        committed_block_count: 0,
+        last_voted_view: engine.last_voted_view(),
+        last_commit_voted_view: engine.last_commit_voted_view(),
+        current_epoch_validators: None,
+        execution_validated_head_view: 0,
+        execution_validated_head_hash: B256::ZERO,
+    };
+    drop(member);
+    assert_eq!((snapshot.current_view, snapshot.last_voted_view), (16, 0));
+    let before = files_beside(&path);
+    for floor in [0, 15, 16, 17] {
+        let refused = refuse_floor_for_lost_vote_log(&path, Some(floor), Some(&snapshot));
+        assert!(refused.is_err(), "floor {floor}");
+        assert_eq!(files_beside(&path), before, "floor {floor}");
+    }
+    refuse_floor_for_lost_vote_log(&path, None, Some(&snapshot)).unwrap();
+    let mut member = restarted_member(1, &path, 16, snapshot.locked_qc.clone());
+    assert!(member.orch.engine.is_abstaining());
+    assert_eq!(votes_for(&mut member, "B"), 0);
+    drop(member);
+    let mut member = restarted_member(1, &path, 16, snapshot.locked_qc);
+    assert!(member.orch.engine.is_abstaining());
+    enter(&mut member, 16);
+    assert_eq!(votes_for(&mut member, "C"), 0);
+}
+
+/// A real round with the certificate in the middle: two members answered from
+/// genesis, then TC(9) brings the asker to view 16, then the third answer completes
+/// the round. The reports' own floor is 8.
+#[tokio::test]
+async fn v14_1_a_certificate_inside_a_report_round_raises_its_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = log_of(&dir, 1);
+    let mut asker = tenure8_member(1, &path, None);
+    let mut others: Vec<Node> = [0, 2, 3]
+        .into_iter()
+        .map(|index| {
+            let mut node = responder(index, 1, QuorumCertificate::genesis());
+            node.orch.engine.set_leader_schedule(tenure8());
+            node
+        })
+        .collect();
+    let peers: Vec<PeerId> = others.iter().map(|node| node.peer).collect();
+    connect(&mut asker, &peers).await;
+    asker.orch.init_view_report_requester();
+    asker.orch.start_view_report_round();
+    let nonce = requests(&mut asker)[0].1;
+    for (number, node) in others.iter_mut().enumerate() {
+        if number == 2 {
+            assert!(asker.orch.engine.is_abstaining());
+            enter(&mut asker, 9);
+        }
+        let body = answer(node, asker.peer, nonce).await.unwrap();
+        deliver(&mut asker, node.peer, nonce, body).await;
+    }
+    assert!(!asker.orch.engine.is_abstaining());
+    assert_eq!(asker.orch.engine.vote_floor(), 16);
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 16);
+    assert_eq!(votes_for(&mut asker, "B"), 0);
 }

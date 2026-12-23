@@ -749,7 +749,7 @@ fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let ancestors = number.saturating_sub(255).max(1);
     if ancestors < number {
         println!(
-            "WARNING: 1 of the {} headers {ancestors}..={number} that BLOCKHASH may ask for is known; a block that asks for an older one is not executed on this datadir until {} blocks follow the head",
+            "WARNING: only 1 of the {} headers {ancestors}..={number} that BLOCKHASH may ask for is known. If one of the next {} blocks asks for an older one, this datadir stops before that block for good: import a later head into a new datadir then",
             number - ancestors + 1,
             number - ancestors
         );

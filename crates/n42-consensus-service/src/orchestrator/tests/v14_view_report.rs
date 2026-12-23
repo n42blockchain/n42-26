@@ -1055,8 +1055,10 @@ fn restarted_member(
     );
     engine.set_timeout_floor(record.last_timeout_view);
     engine.set_leader_schedule(tenure8());
-    if let VoteFloorPlan::Floor(floor) = plan_vote_floor(journal, None, true) {
-        engine.set_vote_floor(floor);
+    match plan_vote_floor(journal, None, true) {
+        VoteFloorPlan::Floor(floor) => engine.set_vote_floor(floor),
+        VoteFloorPlan::Abstain => engine.abstain_without_vote_floor(),
+        VoteFloorPlan::None => {}
     }
     crate::view_entry::restore_view_entry(&mut engine, path, journal);
     node(engine, output_rx)

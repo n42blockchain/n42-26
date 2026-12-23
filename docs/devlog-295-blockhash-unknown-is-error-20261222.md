@@ -60,6 +60,16 @@ number found, the number needed and the lowest missing block.
 The gov5 head import (`--header`, chain 94) has the head's header only. It is not a bundle, so it is not refused; it
 prints a warning with the two numbers. Before patch 23 such a node executed a BLOCKHASH of an older block to zero.
 
+What that means for such a datadir (found by review, by reading; Profile 1 refuses this import and is not affected):
+
+- If a block among the next 255 asks for a header it lacks, the node stops before that block for good. Nothing fills
+  in headers below the head; range catch-up tries again after each cool-down, and a restart does not help. When that
+  block is also the locked one, the journal replay refuses the start. It needs a new datadir from a later head.
+- If more than f members start this way at the same head, one such transaction can stop the chain: their builders fail
+  on it, and they cannot import it from another leader. Before, they agreed on the wrong zero. So start at most f
+  members of a chain this way within 256 blocks, or use a checkpoint bundle. Not changed in the builder: skipping the
+  transaction would help only where every leader lacks the header.
+
 ## Tests
 
 - reth `evm/src/database.rs`: `None` and the zero hash are fatal errors. Both failed before the change.

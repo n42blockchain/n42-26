@@ -121,8 +121,8 @@ impl ConsensusEngine {
         }
         // Never below the view the engine is in: the reports may have been
         // answered before a certificate brought it here, and what this key
-        // signed in this view before the loss is not known. Costs at most
-        // this view's vote.
+        // signed in this view before the loss is not known. Costs the
+        // votes of this view and, for its leader, the proposal.
         let floor = floor
             .max(self.round_state.vote_floor())
             .max(self.round_state.current_view());
