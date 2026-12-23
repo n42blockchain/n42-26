@@ -18,14 +18,14 @@ fn testdata(file: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn raw(value: &Value) -> Vec<u8> {
+pub(super) fn raw(value: &Value) -> Vec<u8> {
     hex::decode(value.as_str().unwrap()).unwrap()
 }
 
-struct V1 {
-    vector: Value,
-    block1: Vec<u8>,
-    block2: Vec<u8>,
+pub(super) struct V1 {
+    pub(super) vector: Value,
+    pub(super) block1: Vec<u8>,
+    pub(super) block2: Vec<u8>,
 }
 
 /// The vote clock of the tests that read it, in unix seconds.
@@ -37,7 +37,7 @@ fn vote_clock() -> u64 {
     VOTE_CLOCK.load(Ordering::SeqCst)
 }
 
-fn v1() -> (V1, Profile1ImportGate) {
+pub(super) fn v1() -> (V1, Profile1ImportGate) {
     let vector = testdata("header_profile_v1.json");
     let (_, config, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
     let gate = Profile1ImportGate::new(&config, genesis).unwrap();
@@ -104,7 +104,7 @@ fn block_data(header: &[u8], view: u64) -> (B256, BlockDataBroadcast) {
 
 /// gov5's wire form `[header, txs, verifiers, rewards]` of an empty block
 /// whose rewards are `devBlockReward` to `coinbase` and to the faucet (A8).
-fn gov5_wire_block(header: &[u8], coinbase: alloy_primitives::Address) -> Vec<u8> {
+pub(super) fn gov5_wire_block(header: &[u8], coinbase: alloy_primitives::Address) -> Vec<u8> {
     use alloy_rlp::Encodable;
     let faucet: alloy_primitives::Address =
         "0x42e9819036f61bF665D5f727E8C03121f12f586e".parse().unwrap();
@@ -1161,20 +1161,20 @@ async fn phase_b_check_outcomes_reach_the_engine() {
 }
 
 /// An execution layer whose deferred check answers from a script.
-struct ScriptedCheck {
+pub(super) struct ScriptedCheck {
     outcomes: std::sync::Mutex<VecDeque<crate::deferred_check::DeferredCheck>>,
     checked: std::sync::Mutex<Vec<B256>>,
 }
 
 impl ScriptedCheck {
-    fn new(outcomes: Vec<crate::deferred_check::DeferredCheck>) -> Arc<Self> {
+    pub(super) fn new(outcomes: Vec<crate::deferred_check::DeferredCheck>) -> Arc<Self> {
         Arc::new(Self {
             outcomes: std::sync::Mutex::new(outcomes.into()),
             checked: std::sync::Mutex::new(Vec::new()),
         })
     }
 
-    fn checked(&self) -> Vec<B256> {
+    pub(super) fn checked(&self) -> Vec<B256> {
         self.checked.lock().unwrap().clone()
     }
 }

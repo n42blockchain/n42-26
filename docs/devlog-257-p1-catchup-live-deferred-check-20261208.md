@@ -40,3 +40,11 @@ Date: 2026-12-08. Branch `fix/p1-catchup-live-deferred-check`, base main 104df49
   - receipts `logs: null` in `Gov5RpcCompatLayer`;
   - IPC through the middleware (#145);
   - arming base_eff on restart (decided with the AM42 transport work).
+
+## 2026-12-22: the first block after a snapshot start
+
+- After a start from a CP1 bundle the head is the pivot. The anchor above it is executed but has no CommitQC before the first commit, so the first block can come as the child of a block above the head. The catch-up importer runs the check for it (above), and a child of a block executed above the head goes through the follower import (`executed_above_head`). No node code changed.
+- New tests, `orchestrator::tests::first_block_vote`: from the anchor QC, the Gov5 bodies and the signed proposal to the published vote.
+  - Both blocks released as ancestry: one check for the proposed block, one vote. With the call of `spawn_catchup_deferred_check` removed the test fails with no vote.
+  - The anchor already executed by the follower import: one vote.
+  - The check refuses the block, or cannot decide: no vote.

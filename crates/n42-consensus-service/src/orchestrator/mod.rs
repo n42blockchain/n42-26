@@ -15503,6 +15503,10 @@ mod tests {
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
     /// start through the catch-up import, then its stored copy is removed.
     mod cp1_next_block;
+
+    /// The first block after a snapshot start gets its Round-1 vote in its
+    /// own view, also through the catch-up importer.
+    mod first_block_vote;
 }
 
 #[cfg(test)]
