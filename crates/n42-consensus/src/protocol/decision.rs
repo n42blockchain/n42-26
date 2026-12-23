@@ -14,6 +14,10 @@ impl ConsensusEngine {
         let current_view = self.round_state.current_view();
         if decide.commit_qc.view <= self.round_state.locked_qc().view {
             self.keep_commit_while_abstaining(&decide.commit_qc);
+            if self.may_be_new_commit(&decide.commit_qc) && self.verify_stale_decide(decide).is_ok()
+            {
+                self.note_verified_qc(&decide.commit_qc);
+            }
             tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
             return;
         }

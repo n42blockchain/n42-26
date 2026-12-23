@@ -492,6 +492,9 @@ pub struct ConsensusEngine {
     /// whether it was already reported in `proposed_block_bindings`. A
     /// second, different proposal of the view changes nothing here.
     pub(super) first_signed_proposals: std::collections::BTreeMap<ViewNumber, (B256, bool)>,
+    /// The last verified certificates, newest last: each is tried once as a
+    /// commit (ruling 60).
+    pub(super) seen_qcs: std::collections::VecDeque<QuorumCertificate>,
     /// Blocks named by a proposal and not taken by the outer node yet; at
     /// most one for each near view.
     proposed_block_bindings: Vec<(B256, ViewNumber)>,
@@ -665,6 +668,7 @@ impl ConsensusEngine {
             held_self_commit_vote: None,
             verified_block_bindings: Vec::new(),
             first_signed_proposals: Default::default(),
+            seen_qcs: Default::default(),
             proposed_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
             committed_head_view: 0,
@@ -804,6 +808,7 @@ impl ConsensusEngine {
             held_self_commit_vote: None,
             verified_block_bindings: Vec::new(),
             first_signed_proposals: Default::default(),
+            seen_qcs: Default::default(),
             proposed_block_bindings: Vec::new(),
             durable_locked_qc,
             committed_head_view: 0,
@@ -1391,6 +1396,11 @@ impl ConsensusEngine {
         self.note_verified_binding(qc.block_hash, qc.view);
         self.keep_certificate_while_abstaining(qc);
         self.keep_commit_while_abstaining(qc);
+        // Ruling 60: a commit counts by whatever message it comes.
+        if self.may_be_new_commit(qc) {
+            self.note_seen_qc(qc);
+            self.offer_commit(qc);
+        }
     }
 
     /// AM38 item 1 (N3): adopts the QCs a late message carries. A message
@@ -1447,6 +1457,7 @@ impl ConsensusEngine {
         qc.view > self.round_state.current_view()
             || qc.view > self.round_state.locked_qc().view
             || self.round_state.abstaining()
+            || self.may_be_new_commit(qc)
     }
 
     /// Whether `msg` is a Timeout or a Proposal whose sender's signature does
@@ -1498,6 +1509,12 @@ impl ConsensusEngine {
         let enters = qc.view > view;
         if qc.view == 0 || (!enters && qc.view <= self.round_state.locked_qc().view) {
             self.keep_commit_while_abstaining(qc);
+            if !prepare_only
+                && self.may_be_new_commit(qc)
+                && self.verify_qc_any_domain_or_known(qc).is_ok()
+            {
+                self.note_verified_qc(qc);
+            }
             return;
         }
         let verified = if prepare_only {
@@ -1510,6 +1527,9 @@ impl ConsensusEngine {
         if let Err(error) = verified {
             tracing::debug!(target: "n42::cl::engine", qc_view = qc.view, %error, "ignoring a QC that does not verify");
             return;
+        }
+        if prepare_only {
+            self.note_seen_qc(qc);
         }
         self.note_verified_qc(qc);
         if enters {
@@ -1553,8 +1573,10 @@ impl ConsensusEngine {
     ///
     /// A commit that conflicts with the committed head becomes the durable
     /// lock only after the flag that stops this node's votes is on disk; one
-    /// not decided yet only if the marker file is there (a restart then holds
-    /// its votes), else once it is decided (`retry_pending_committed_heads`).
+    /// not decided yet only if the marker file is there, else once it is decided
+    /// (`retry_pending_committed_heads`). A restart takes the undecided commit
+    /// as the committed head, asks for its header, and checks the marker's commit
+    /// against it; without a marker nothing would show the conflict.
     /// Until then the durable lock and the snapshot stay as they are.
     pub(super) fn advance_durable_lock_on_commit(&mut self, commit_qc: &QuorumCertificate) {
         if self.record_committed_head_on_commit(commit_qc) {
@@ -1592,9 +1614,11 @@ impl ConsensusEngine {
     /// and proposing for good (it never continues on the old marker).
     /// Returns whether the commit may become the durable lock now.
     fn record_committed_head_on_commit(&mut self, commit_qc: &QuorumCertificate) -> bool {
+        self.tell_lock();
         if commit_qc.view <= self.committed_head_view {
-            // Below C: a restart's C stays above this lock.
-            return true;
+            // Below C: offered when its certificate was noted
+            // (`note_verified_qc`), and placed by headers.
+            return !self.committed_head.diverged() || self.committed_head.divergence_durable();
         }
         // devlog-283 point 3: a verified commit that does not extend C never
         // overwrites the marker; the resolver has recorded the divergence.
@@ -1644,13 +1668,21 @@ impl ConsensusEngine {
     /// first). Runs before every committed-head verdict at a vote site, on
     /// the re-check tick and after an import or check.
     pub(super) fn retry_pending_committed_heads(&mut self) {
-        for commit_qc in self.committed_head.redecide_pending() {
-            // The lock follows only for this engine's own commits, never for
-            // a start source above its lock (and maybe above its view).
-            if self.record_committed_head_on_commit(&commit_qc)
-                && commit_qc.view <= self.round_state.locked_qc().view
-            {
-                self.raise_durable_lock(&commit_qc);
+        // A second turn places the lower ones against a C that moved.
+        for _ in 0..2 {
+            self.tell_lock();
+            let ready = self.committed_head.redecide_pending();
+            self.raise_lock_to_known_commit();
+            if ready.is_empty() {
+                break;
+            }
+            for commit_qc in ready {
+                // The durable lock does not go above the lock in memory.
+                if self.record_committed_head_on_commit(&commit_qc)
+                    && commit_qc.view <= self.round_state.locked_qc().view
+                {
+                    self.raise_durable_lock(&commit_qc);
+                }
             }
         }
     }

@@ -185,9 +185,7 @@ impl ConsensusEngine {
         // devlog-283: the new block (on the lock's block) must extend the
         // committed head; a wait proposes nothing now, the next build
         // attempt asks again.
-        let head = self
-            .committed_head
-            .child_verdict(self.round_state.locked_qc().block_hash);
+        let head = self.committed_head_child_verdict();
         if head != crate::committed_head::Verdict::Allow {
             return Err(ProposeRefusal::CommittedHead(head));
         }

@@ -171,6 +171,17 @@ fn commit(node: &mut Node, view: u64) -> QuorumCertificate {
     commit_qc_for(view, block_hash)
 }
 
+/// The ticket that `node` asks for, when its end is due.
+fn ticket(node: &mut Node) -> Option<u64> {
+    node.orch.drive_abstention_end();
+    std::iter::from_fn(|| node.priority.try_recv().ok())
+        .filter_map(|command| match command {
+            NetworkCommand::MarkArrivals { ticket } => Some(ticket),
+            _ => None,
+        })
+        .last()
+}
+
 /// The floor that the member collected and doesn't sign by yet (ruling 52 (h)).
 fn collected(node: &Node) -> Option<u64> {
     assert!(node.orch.engine.is_abstaining());
@@ -397,6 +408,395 @@ async fn v14_1_floor_from_three_members_is_journalled_and_final() {
     assert_eq!((restart.view, restart.unverified_lock), (9, None));
     restarted.orch.init_view_report_requester();
     assert!(!restarted.orch.view_report_collecting());
+}
+
+/// A member that never had a snapshot has one before it takes the collected floor,
+/// so before a commit can end the abstention. Without it no floor is taken.
+#[tokio::test]
+async fn v14_1_the_first_snapshot_is_on_disk_before_the_floor_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("consensus_state.json");
+    let mut requester = abstaining_node(&dir.path().join("vote_log.bin"));
+    requester.orch = requester.orch.with_state_persistence(state.clone());
+    requester.orch.save_first_snapshot().unwrap();
+    let mut responders = [1, 2, 3].map(|i| responder(i, 1, QuorumCertificate::genesis()));
+    let peers: Vec<PeerId> = responders.iter().map(|r| r.peer).collect();
+    connect(&mut requester, &peers).await;
+    requester.orch.init_view_report_requester();
+    let blocked = dir.path().join("consensus_state.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    full_round(&mut requester, &mut responders).await;
+    assert_eq!((collected(&requester), state.exists()), (None, false));
+    std::fs::remove_dir(&blocked).unwrap();
+    full_round(&mut requester, &mut responders).await;
+    assert_eq!((collected(&requester), state.exists()), (Some(2), true));
+    assert!(requester.orch.engine.is_abstaining());
+}
+
+/// [`started_with`] no operator floor.
+fn started_in(dir: &std::path::Path) -> Result<Node, String> {
+    started_with(dir, None)
+}
+
+/// Member 0 started on the files in `dir`, with the checks of `bin/n42-node` in
+/// their order; it collects when it abstains.
+fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<Node, String> {
+    use crate::persistence as p;
+    let text = |error: std::io::Error| error.to_string();
+    let path = dir.join("vote_log.bin");
+    let state = dir.join("consensus_state.json");
+    let snapshot = p::load_consensus_state(&state).map_err(text)?;
+    p::refuse_restore_corruption_marker(&path)?;
+    p::refuse_cut_vote_log(&path).map_err(text)?;
+    let journal = classify_journal(&path).map_err(text)?;
+    p::refuse_votes_without_snapshot(&path, snapshot.as_ref()).map_err(text)?;
+    p::refuse_missing_lock_file(&path)?;
+    let journal = p::journal_beside_snapshot(journal, snapshot.as_ref());
+    // The network service is told here.
+    let may_abstain = !journal.rules_out_abstention();
+    p::refuse_older_vote_log(&path, operator_floor).map_err(text)?;
+    refuse_floor_for_lost_vote_log(&path, operator_floor, snapshot.as_ref()).map_err(text)?;
+    p::begin_vote_floor_request(&path, journal, operator_floor).map_err(text)?;
+    let log = Arc::new(FileVoteLog::open(path.clone()).map_err(text)?);
+    let record = load_vote_log(&path).map_err(text)?;
+    let lock = load_durable_lock(&path).map_err(text)?;
+    let view = snapshot
+        .as_ref()
+        .map_or(0, |snapshot| snapshot.current_view);
+    let checked = check_stored_views(&path, journal, operator_floor, true, || {
+        Ok(StoredViews {
+            snapshot: snapshot.as_ref().map(|snapshot| snapshot.current_view),
+            ..Default::default()
+        })
+    })
+    .map_err(text)?;
+    let genesis = QuorumCertificate::genesis;
+    let (snapshot_lock, committed) = snapshot.map_or_else(
+        || (genesis(), genesis()),
+        |snapshot| (snapshot.locked_qc, snapshot.last_committed_qc),
+    );
+    let (output_tx, output_rx) = mpsc::channel(64);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        0,
+        test_key(0),
+        EpochManager::new(validator_set()),
+        60_000,
+        120_000,
+        output_tx,
+        view.max(1),
+        p::restart_lock(snapshot_lock, lock, record.last_commit_voted_view)?,
+        committed,
+        0,
+        record.last_voted_view,
+        record.last_commit_voted_view,
+        log.clone(),
+    );
+    engine.set_timeout_floor(record.last_timeout_view);
+    match checked.hold(plan_vote_floor(checked.journal, operator_floor, true)) {
+        VoteFloorPlan::Abstain => {
+            begin_abstention(&mut engine, log.as_ref(), &path, 0, view).map_err(text)?;
+        }
+        VoteFloorPlan::Floor(floor) => {
+            log.record_vote_floor(floor).unwrap();
+            if floor == 0 {
+                record_new_key(&path).map_err(text)?;
+            }
+            engine.set_vote_floor(floor);
+        }
+        VoteFloorPlan::None => {}
+    }
+    assert!(may_abstain || !engine.is_abstaining());
+    crate::view_entry::restore_view_entry(&mut engine, &path, journal);
+    let mut member = node(engine, output_rx);
+    member.orch = member.orch.with_state_persistence(state);
+    member.orch.restore_restart_view().unwrap();
+    member.orch.save_first_snapshot().map_err(text)?;
+    member.orch.init_view_report_requester();
+    member.orch.engine.wait_for_arrived_messages();
+    Ok(member)
+}
+
+/// A log that only carries the new-key mark, beside stored blocks, is no record of
+/// this key: the start abstains, so the journal does not rule that out before.
+#[test]
+fn v14_1_a_new_key_mark_beside_stored_blocks_does_not_rule_abstention_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    drop(FileVoteLog::open(path.clone()).unwrap());
+    record_new_key(&path).unwrap();
+    let journal = classify_journal(&path).unwrap();
+    assert!(
+        matches!(journal, crate::persistence::JournalState::Present(record) if record.is_empty())
+    );
+    let checked = check_stored_views(&path, journal, None, true, || {
+        Ok(StoredViews {
+            block: Some(5),
+            ..Default::default()
+        })
+    })
+    .unwrap();
+    let plan = checked.hold(plan_vote_floor(checked.journal, None, true));
+    assert_eq!(plan, VoteFloorPlan::Abstain);
+    assert!(!journal.rules_out_abstention());
+}
+
+/// Members 1, 2 and 3; member 2 holds the certificate of `view`.
+fn three_reporters(view: u64) -> [Node; 3] {
+    let held = match view {
+        0 => QuorumCertificate::genesis(),
+        view => vote_qc(view),
+    };
+    [
+        responder(1, 1, QuorumCertificate::genesis()),
+        responder(2, view + 1, held),
+        responder(3, 1, QuorumCertificate::genesis()),
+    ]
+}
+
+async fn collect_from(member: &mut Node, reporters: &mut [Node; 3]) {
+    let peers = reporters.each_ref().map(|reporter| reporter.peer);
+    connect(member, &peers).await;
+    full_round(member, reporters).await;
+}
+
+/// The member is killed when its first snapshot is written and the floor is not
+/// taken, or taken in memory only. The next start abstains again without a floor,
+/// collects a new one, and a commit above that ends the abstention.
+#[tokio::test]
+async fn v14_1_a_kill_between_the_first_snapshot_and_the_floor_collects_again() {
+    for floor_taken in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let state = dir.path().join("consensus_state.json");
+        let mut member = started_in(dir.path()).unwrap();
+        assert!(!state.exists());
+        if floor_taken {
+            collect_from(&mut member, &mut three_reporters(0)).await;
+            assert_eq!(collected(&member), Some(2));
+        } else {
+            member.orch.snapshot_before_vote_floor().unwrap();
+            assert_eq!(collected(&member), None);
+        }
+        drop(member);
+        assert!(state.exists());
+        assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
+
+        let mut member = started_in(dir.path()).expect("it starts");
+        assert_eq!(collected(&member), None);
+        assert_eq!(member.orch.engine.vote_floor(), 0);
+        assert!(member.orch.view_report_collecting());
+        collect_from(&mut member, &mut three_reporters(5)).await;
+        assert_eq!(collected(&member), Some(7));
+        assert_eq!(ticket(&mut member), None);
+        commit(&mut member, 8);
+        let asked = ticket(&mut member).expect("the end is due");
+        assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
+        for data in [false, true] {
+            assert!(member.orch.engine.is_abstaining());
+            member.orch.note_arrivals_handed_up(asked, data, true);
+            member.orch.drive_abstention_end();
+        }
+        assert!(!member.orch.engine.is_abstaining());
+        assert_eq!(load_vote_log(&path).unwrap().vote_floor, 9);
+    }
+}
+
+/// A lost message drops the collected floor beside the first snapshot. The member
+/// collects a new one, with or without a restart between, and never without the
+/// snapshot on disk; the end needs a commit above the new floor.
+#[tokio::test]
+async fn v14_1_a_dropped_floor_is_collected_again_beside_the_first_snapshot() {
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let state = dir.path().join("consensus_state.json");
+        let recorded = || load_vote_log(&path).unwrap().vote_floor;
+        let mut member = started_in(dir.path()).unwrap();
+        collect_from(&mut member, &mut three_reporters(5)).await;
+        assert_eq!((collected(&member), state.exists()), (Some(7), true));
+        commit(&mut member, 8);
+        let asked = ticket(&mut member).expect("the end is due");
+        for data in [false, true] {
+            member.orch.note_arrivals_handed_up(asked, data, data);
+        }
+        member.orch.drive_abstention_end();
+        assert_eq!((collected(&member), recorded()), (None, VOTE_FLOOR_UNKNOWN));
+        assert!(member.orch.view_report_collecting());
+
+        let mut reporters = three_reporters(20);
+        if restart {
+            drop(member);
+            member = started_in(dir.path()).expect("it starts");
+            assert_eq!((collected(&member), recorded()), (None, VOTE_FLOOR_UNKNOWN));
+            assert!(member.orch.view_report_collecting());
+            collect_from(&mut member, &mut reporters).await;
+        } else {
+            std::fs::remove_file(&state).unwrap();
+            let blocked = dir.path().join("consensus_state.json.tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            drain(&mut member.commands);
+            full_round(&mut member, &mut reporters).await;
+            assert_eq!((collected(&member), state.exists()), (None, false));
+            std::fs::remove_dir(&blocked).unwrap();
+            full_round(&mut member, &mut reporters).await;
+        }
+        assert_eq!((collected(&member), state.exists()), (Some(22), true));
+        assert_eq!(ticket(&mut member), None, "8 is not above 22");
+        commit(&mut member, 23);
+        let asked = ticket(&mut member).expect("the end is due");
+        for data in [false, true] {
+            member.orch.note_arrivals_handed_up(asked, data, true);
+        }
+        member.orch.drive_abstention_end();
+        assert!(!member.orch.engine.is_abstaining());
+        assert_eq!(recorded(), 24);
+    }
+}
+
+/// What a member signs, by kind.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Signed {
+    votes: Vec<(u64, B256)>,
+    commit_votes: Vec<u64>,
+    proposals: Vec<u64>,
+    report: bool,
+}
+
+/// Nothing is committed: genesis is the committed head of `member`. It gets a valid
+/// proposal on genesis with its import, in the view after TC(`others`), then the
+/// PrepareQC, then a block of its own in the view after TC(`own`), which it leads,
+/// then a request for a report.
+async fn signs_on_genesis(member: &mut Node, others: u64, own: u64) -> Signed {
+    use crate::committed_head_resolver::{HashBoundLinks, MarkerResolver};
+    use n42_consensus::committed_head::{CommittedHeadResolver, Marker};
+    let genesis_hash = identity().genesis_hash;
+    let raw = n42_consensus::Gov5NativeHeader::from_header(alloy_consensus::Header {
+        parent_hash: genesis_hash,
+        number: 1,
+        timestamp: others,
+        ..Default::default()
+    })
+    .encode();
+    let block = alloy_primitives::keccak256(&raw);
+    let raw: Arc<[u8]> = raw.into();
+    let links = HashBoundLinks::new(move |hash: &B256| (*hash == block).then(|| raw.clone()));
+    let resolver = Arc::new(
+        MarkerResolver::new(Marker::Genesis { hash: genesis_hash }, links)
+            .with_reseed(identity(), validator_set())
+            .with_store_head(Box::new(move || Some((0, genesis_hash)))),
+    );
+    let engine = &mut member.orch.engine;
+    engine.set_committed_head_resolver(resolver.clone());
+    engine.set_leader_schedule(tenure8());
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+
+    let genesis = QuorumCertificate::genesis;
+    let tc = quorum_tc(others, [1, 2, 3], genesis());
+    let mut signed = Signed {
+        votes: offer_after_tc(member, &tc, block),
+        ..Default::default()
+    };
+    let engine = &mut member.orch.engine;
+    let view = engine.current_view();
+    engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+            n42_primitives::consensus::PrepareQC {
+                view,
+                block_hash: block,
+                qc: vote_qc_for(view, block),
+            },
+        )))
+        .unwrap();
+    engine
+        .process_view_cert_tc(quorum_tc(own, [1, 2, 3], genesis()))
+        .unwrap();
+    let mine = B256::repeat_byte(0xD1);
+    let _ = engine.process_event(ConsensusEvent::BlockReady(mine, None));
+    engine.recheck_committed_head().unwrap();
+    engine.enter_known_commit().unwrap();
+    assert_eq!(resolver.committed_view(), None);
+    assert_eq!(resolver.marker(), Marker::Genesis { hash: genesis_hash });
+    while let Ok(output) = member.orch.output_rx.try_recv() {
+        match output {
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(vote)) => {
+                signed.votes.push((vote.view, vote.block_hash));
+            }
+            EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(vote)) => {
+                signed.commit_votes.push(vote.view);
+            }
+            EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(proposal)) => {
+                signed.proposals.push(proposal.view);
+            }
+            _ => {}
+        }
+    }
+    let nonce = B256::repeat_byte(0x4E);
+    signed.report = answer(member, PeerId::random(), nonce).await.is_some();
+    signed
+}
+
+/// Before the first commit genesis is the committed head, but no commit above a
+/// collected floor: the member signs nothing in the views above it, not after a
+/// restart and not after a new round of reports, and it goes on abstaining. One
+/// with floor 0 and a sound record signs.
+#[tokio::test]
+async fn v14_1_genesis_as_the_committed_head_ends_no_abstention() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut member = started_in(dir.path()).unwrap();
+    // No report names a certificate, so the lock stays genesis.
+    collect_from(&mut member, &mut three_reporters(0)).await;
+    for (start, others, own) in [("first", 9, 24), ("restart", 32, 56), ("new round", 64, 88)] {
+        if start != "first" {
+            drop(member);
+            member = started_in(dir.path()).expect("it starts");
+        }
+        if start == "new round" {
+            collect_from(&mut member, &mut three_reporters(0)).await;
+        }
+        let floor = member.orch.engine.collected_floor();
+        assert_eq!(floor.is_some(), start != "restart");
+        assert!(floor.is_none_or(|floor| floor > 0 && floor < tenure8().view_after_tc(others, 0)));
+        let signed = signs_on_genesis(&mut member, others, own).await;
+        assert_eq!(signed, Signed::default(), "{start}");
+        assert_eq!(ticket(&mut member), None, "{start}: no end is due");
+        assert!(!member.orch.engine.end_abstention(), "{start}");
+        assert!(member.orch.engine.is_abstaining(), "{start}");
+        assert_eq!(member.orch.engine.collected_floor(), floor, "{start}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut member = started_with(dir.path(), Some(0)).unwrap();
+    let signed = signs_on_genesis(&mut member, 9, 24).await;
+    assert_eq!(signed.votes.len(), 1);
+    assert_eq!(signed.votes[0].0, 16);
+    assert_eq!(
+        (signed.commit_votes, signed.proposals),
+        (vec![16], vec![32])
+    );
+    assert!(signed.report);
+}
+
+/// An abstaining member without a snapshot is killed twice and then stopped
+/// cleanly: each start is accepted and abstains, and the last one collects.
+#[tokio::test]
+async fn v14_1_an_abstaining_member_without_a_snapshot_restarts_again_and_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let state = dir.path().join("consensus_state.json");
+    for _ in 0..3 {
+        let member = started_in(dir.path()).expect("it starts");
+        assert_eq!(collected(&member), None);
+        assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
+        assert!(!state.exists());
+    }
+    let member = started_in(dir.path()).expect("it starts");
+    member.orch.save_shutdown_state();
+    drop(member);
+    assert!(state.exists());
+    let mut member = started_in(dir.path()).expect("it starts after a clean stop");
+    assert_eq!(collected(&member), None);
+    collect_from(&mut member, &mut three_reporters(5)).await;
+    assert_eq!(collected(&member), Some(7));
 }
 
 /// One full round: every member of `responders` answers `requester`.

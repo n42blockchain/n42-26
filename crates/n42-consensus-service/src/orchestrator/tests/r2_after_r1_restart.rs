@@ -51,11 +51,30 @@ fn engine_at(
     last_commit_voted_view: u64,
     vote_log: &Path,
 ) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+    member_at(
+        ME,
+        view,
+        lock,
+        last_voted_view,
+        last_commit_voted_view,
+        vote_log,
+    )
+}
+
+/// [`engine_at`] for member `me`.
+fn member_at(
+    me: u8,
+    view: u64,
+    lock: QuorumCertificate,
+    last_voted_view: u64,
+    last_commit_voted_view: u64,
+    vote_log: &Path,
+) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
     let (output_tx, output_rx) = mpsc::channel(256);
     let lock_view = lock.view;
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
-        u32::from(ME),
-        test_key(ME),
+        u32::from(me),
+        test_key(me),
         EpochManager::new(vset()),
         60_000,
         120_000,
@@ -223,6 +242,9 @@ fn restart_with(
 ) -> Result<ConsensusService, String> {
     let state = state_dir.join("consensus_state.json");
     let snapshot = load_consensus_state(&state).unwrap().expect("snapshot");
+    if guard {
+        persistence::refuse_missing_lock_file(vote_log)?;
+    }
     let record = load_vote_log(vote_log).unwrap();
     let durable = load_durable_lock(vote_log).unwrap();
     let last_voted_view = snapshot.last_voted_view.max(record.last_voted_view);
@@ -915,11 +937,29 @@ async fn follower_and_resynced_member_starts_are_not_refused() {
         (dir, log)
     };
     let (_kept, kept_log) = journal_at(16);
+    let refusal = try_restart(state_dir.path(), &kept_log)
+        .err()
+        .expect("an old journal without its lock file");
+    assert!(refusal.contains("view 16"), "{refusal}");
+    let old_lock = {
+        let (engine, _rx) = engine_at(16, QuorumCertificate::genesis(), 0, 0, &vote_log);
+        qc(&engine, 16, P14)
+    };
+    n42_consensus::VoteLogWriter::record_lock(
+        &FileVoteLog::open(kept_log.clone()).unwrap(),
+        &old_lock,
+    )
+    .unwrap();
     assert!(
         try_restart(state_dir.path(), &kept_log).is_ok(),
-        "re-synced, old journal kept"
+        "re-synced, old journal and lock kept"
     );
     let (_ahead, ahead_log) = journal_at(70);
+    n42_consensus::VoteLogWriter::record_lock(
+        &FileVoteLog::open(ahead_log.clone()).unwrap(),
+        &old_lock,
+    )
+    .unwrap();
     let refusal = try_restart(state_dir.path(), &ahead_log)
         .err()
         .expect("a kept journal above the bundle's lock");
@@ -2115,4 +2155,446 @@ async fn review2_an_older_marked_log_beside_the_kept_lock_does_not_resign_round1
         persistence::plan_vote_floor(journal, None, false),
         persistence::VoteFloorPlan::Floor(17)
     );
+}
+
+/// A member that commit-voted in view 14 on lock 14, both on disk, as a run
+/// that stopped in view 15 leaves it.
+async fn voted_in_14(state_dir: &Path, vote_log: &Path) -> (ConsensusService, QuorumCertificate) {
+    use n42_consensus::VoteLogWriter;
+    let (probe, _) = engine_at(1, QuorumCertificate::genesis(), 0, 0, vote_log);
+    let q14 = qc(&probe, 14, P14);
+    let log = FileVoteLog::open(vote_log.to_path_buf()).unwrap();
+    log.record_lock(&q14).unwrap();
+    log.record_vote(14).unwrap();
+    log.record_commit_vote(14).unwrap();
+    let (engine, rx) = engine_at(15, q14.clone(), 14, 14, vote_log);
+    let orch = service(engine, rx, &state_dir.join("consensus_state.json"));
+    orch.save_consensus_state();
+    (orch, q14)
+}
+
+/// The member goes to `view` by a TC on `high` and gets a proposal there on that
+/// certificate's block. Returns the Round-1 votes it signs.
+async fn votes_in(orch: &mut ConsensusService, view: u64, high: QuorumCertificate) -> Vec<u64> {
+    let next = new_view(&orch.engine, view - 1, high.clone());
+    event(orch, ConsensusMessage::NewView(next));
+    let block = B256::repeat_byte(0x77);
+    let parent = high.block_hash;
+    let p = proposal(&orch.engine, view, block, high);
+    event(orch, ConsensusMessage::Proposal(p));
+    let _ = orch
+        .engine
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash: block,
+            parent_hash: parent,
+        });
+    pump_votes(orch).await.0
+}
+
+/// The start compares the lock with the last CommitVote only. Views left by
+/// Timeout alone put the timeout view above the lock: the member starts, with
+/// the snapshot from before the timeouts and with the one saved after them.
+#[tokio::test]
+async fn a_member_starts_after_timeouts_above_its_lock() {
+    for saved_after in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let vote_log = dir.path().join("vote_log.bin");
+        let (mut orch, q14) = voted_in_14(dir.path(), &vote_log).await;
+        for view in [15, 16] {
+            for _ in 0..2 {
+                orch.engine.on_timeout().unwrap();
+                pump(&mut orch).await;
+            }
+            if view == 15 {
+                let next = new_view(&orch.engine, 15, q14.clone());
+                event(&mut orch, ConsensusMessage::NewView(next));
+                pump(&mut orch).await;
+            }
+        }
+        if saved_after {
+            orch.save_shutdown_state();
+        }
+        drop(orch);
+        let record = load_vote_log(&vote_log).unwrap();
+        assert_eq!(record.last_timeout_view, 16);
+        assert_eq!(record.last_commit_voted_view, 14);
+        let mut restarted = try_restart(dir.path(), &vote_log).expect("it starts");
+        assert_eq!(restarted.engine.locked_qc().view, 14);
+        assert_eq!(restarted.engine.last_timeout_view(), 16);
+        assert_eq!(votes_in(&mut restarted, 18, q14).await, vec![18]);
+    }
+}
+
+/// An operator's vote floor far above the lock is journalled by one start, in
+/// the order of main.rs. The next starts, without the floor given, are not
+/// refused and keep it.
+#[tokio::test]
+async fn a_member_starts_after_an_operator_floor_above_its_lock() {
+    use n42_consensus::VoteLogWriter;
+    use persistence::VoteFloorPlan;
+    const FLOOR: u64 = 500;
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let (_, q14) = voted_in_14(dir.path(), &vote_log).await;
+    for (operator_floor, view) in [(Some(FLOOR), 501), (None, 502), (None, 503)] {
+        let snapshot = load_consensus_state(&dir.path().join("consensus_state.json")).unwrap();
+        let journal = persistence::classify_journal(&vote_log).unwrap();
+        persistence::refuse_older_vote_log(&vote_log, operator_floor).unwrap();
+        persistence::refuse_floor_for_lost_vote_log(&vote_log, operator_floor, snapshot.as_ref())
+            .unwrap();
+        persistence::begin_vote_floor_request(&vote_log, journal, operator_floor).unwrap();
+        let plan = persistence::plan_vote_floor(journal, operator_floor, true);
+        assert_eq!(plan, VoteFloorPlan::Floor(FLOOR));
+        let log = FileVoteLog::open(vote_log.clone()).unwrap();
+        log.record_vote_floor(FLOOR).unwrap();
+        persistence::finish_vote_floor_request(&vote_log).unwrap();
+        drop(log);
+        let record = load_vote_log(&vote_log).unwrap();
+        assert_eq!(
+            (record.vote_floor, record.last_commit_voted_view),
+            (FLOOR, 14)
+        );
+        let mut restarted = try_restart(dir.path(), &vote_log).expect("it starts");
+        assert_eq!(restarted.engine.vote_floor(), FLOOR);
+        assert_eq!(
+            votes_in(&mut restarted, view, q14.clone()).await,
+            vec![view]
+        );
+        restarted.save_shutdown_state();
+    }
+}
+
+/// A member that has cast Round-1 votes and Timeouts only holds no lock file
+/// yet: it starts, on the genesis lock.
+#[tokio::test]
+async fn a_member_starts_without_a_lock_file_before_its_first_commit_vote() {
+    use n42_consensus::VoteLogWriter;
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let (engine, rx) = engine_at(1, QuorumCertificate::genesis(), 0, 0, &vote_log);
+    let mut orch = service(engine, rx, &dir.path().join("consensus_state.json"));
+    orch.save_consensus_state();
+    let log = FileVoteLog::open(vote_log.clone()).unwrap();
+    log.record_vote(1).unwrap();
+    for _ in 0..3 {
+        orch.engine.on_timeout().unwrap();
+        pump(&mut orch).await;
+    }
+    drop(orch);
+    let record = load_vote_log(&vote_log).unwrap();
+    assert_eq!((record.last_voted_view, record.last_timeout_view), (1, 1));
+    assert_eq!(record.last_commit_voted_view, 0);
+    assert!(!persistence::durable_lock_path(&vote_log).exists());
+    let mut restarted = try_restart(dir.path(), &vote_log).expect("it starts");
+    assert_eq!(restarted.engine.locked_qc().view, 0);
+    let q1 = qc(&restarted.engine, 1, P14);
+    assert_eq!(votes_in(&mut restarted, 2, q1).await, vec![2]);
+}
+
+/// The vote log holds a CommitVote, the snapshot is older and the lock file is
+/// gone: the start is refused, and nothing is written in the file's place.
+#[tokio::test]
+async fn a_member_without_its_lock_file_after_a_commit_vote_is_refused() {
+    use n42_consensus::VoteLogWriter;
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let (orch, _) = voted_in_14(dir.path(), &vote_log).await;
+    let q16 = qc(&orch.engine, 16, C);
+    drop(orch);
+    let log = FileVoteLog::open(vote_log.clone()).unwrap();
+    log.record_lock(&q16).unwrap();
+    log.record_vote(16).unwrap();
+    log.record_commit_vote(16).unwrap();
+    drop(log);
+    let started = try_restart(dir.path(), &vote_log).expect("with the file it starts");
+    assert_eq!(started.engine.locked_qc().view, 16);
+    drop(started);
+    let lock_file = persistence::durable_lock_path(&vote_log);
+    std::fs::remove_file(&lock_file).unwrap();
+    let refusal = try_restart(dir.path(), &vote_log).err().expect("refused");
+    assert!(refusal.contains("view 16"), "{refusal}");
+    assert!(!lock_file.exists());
+}
+
+/// The snapshot's own lock is high enough: a lost lock file is refused all the
+/// same.
+#[tokio::test]
+async fn a_lost_lock_file_is_refused_beside_a_high_enough_snapshot_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let (orch, q14) = voted_in_14(dir.path(), &vote_log).await;
+    drop(orch);
+    let snapshot = load_consensus_state(&dir.path().join("consensus_state.json"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.locked_qc, q14);
+    std::fs::remove_file(persistence::durable_lock_path(&vote_log)).unwrap();
+    let refusal = try_restart(dir.path(), &vote_log).err().expect("refused");
+    assert!(refusal.contains("view 14"), "{refusal}");
+}
+
+/// Seven members, two of them faulty, commit block C in view 16 with three sound
+/// signers. A fork from block 14 in view 23 gets the two sound members that did
+/// not sign, and the faulty ones: four votes. A signer whose lock went back to
+/// 14 would be the fifth, a quorum. It does not start.
+#[tokio::test]
+async fn a_signer_with_a_lowered_lock_would_complete_a_fork() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let vote_log = log_dir.path().join("vote_log.bin");
+    let (old, _, voted) = commit_vote_in_16(state_dir.path(), &vote_log).await;
+    let faulty = 2;
+    let mut votes = faulty;
+    for me in [0u8, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("vote_log.bin");
+        let (probe, _) = engine_at(1, QuorumCertificate::genesis(), 0, 0, &log);
+        let q14 = qc(&probe, 14, P14);
+        let (engine, rx) = member_at(me, 15, q14.clone(), 14, 0, &log);
+        let mut orch = service(engine, rx, &dir.path().join("consensus_state.json"));
+        votes += votes_in(&mut orch, 23, q14).await.len();
+    }
+    assert_eq!(votes, 4);
+    let q14 = {
+        let (probe, _) = engine_at(1, QuorumCertificate::genesis(), 0, 0, &vote_log);
+        qc(&probe, 14, P14)
+    };
+    for (snapshot, lock) in [
+        (&old.snapshot, old.lock.as_deref()),
+        (&old.snapshot, None),
+        (&voted.snapshot, None),
+    ] {
+        Disk::write(snapshot, lock, &voted.journal, state_dir.path(), &vote_log);
+        assert!(try_restart(state_dir.path(), &vote_log).is_err());
+    }
+    let quorum = vset().quorum_size();
+    for (disk, fork) in [(&old, true), (&voted, false)] {
+        Disk::write(
+            &disk.snapshot,
+            disk.lock.as_deref(),
+            &voted.journal,
+            state_dir.path(),
+            &vote_log,
+        );
+        let mut signer = restart_unguarded(state_dir.path(), &vote_log);
+        let with_signer = votes + votes_in(&mut signer, 23, q14.clone()).await.len();
+        assert_eq!(with_signer >= quorum, fork);
+    }
+}
+
+/// A Profile-1 start of member `me` as main.rs orders it, with or without a
+/// snapshot, on the files in `dir`.
+fn start(me: u8, dir: &Path) -> Result<ConsensusService, String> {
+    let vote_log = dir.join("vote_log.bin");
+    let state = dir.join("consensus_state.json");
+    let snapshot = load_consensus_state(&state).unwrap();
+    persistence::refuse_cut_vote_log(&vote_log).map_err(|error| error.to_string())?;
+    let journal = persistence::classify_journal(&vote_log).map_err(|error| error.to_string())?;
+    persistence::refuse_votes_without_snapshot(&vote_log, snapshot.as_ref())
+        .map_err(|error| error.to_string())?;
+    persistence::refuse_missing_lock_file(&vote_log)?;
+    let journal = persistence::journal_beside_snapshot(journal, snapshot.as_ref());
+    // A new directory gets the operator's floor 0.
+    let floor = snapshot.is_none().then_some(0);
+    persistence::refuse_older_vote_log(&vote_log, floor).map_err(|error| error.to_string())?;
+    let log = FileVoteLog::open(vote_log.clone()).unwrap();
+    let record = load_vote_log(&vote_log).unwrap();
+    let durable = load_durable_lock(&vote_log).unwrap();
+    let genesis = QuorumCertificate::genesis;
+    let commit_view = record.last_commit_voted_view;
+    let (view, lock) = match &snapshot {
+        Some(snapshot) => (
+            snapshot.current_view,
+            persistence::restart_lock(snapshot.locked_qc.clone(), durable, commit_view)?,
+        ),
+        None => (1, durable.unwrap_or_else(genesis)),
+    };
+    let voted = record.last_voted_view;
+    let (mut engine, rx) = member_at(me, view, lock, voted, commit_view, &vote_log);
+    if let Some(snapshot) = &snapshot {
+        engine.set_proposal_floor(snapshot.current_view);
+    }
+    engine.set_timeout_floor(record.last_timeout_view);
+    if persistence::plan_vote_floor(journal, floor, true) == persistence::VoteFloorPlan::Abstain {
+        persistence::begin_abstention(&mut engine, &log, &vote_log, 0, view).unwrap();
+    }
+    let mut orch = service(engine, rx, &state);
+    orch.restore_restart_view().unwrap();
+    orch.save_first_snapshot()
+        .map_err(|error| error.to_string())?;
+    Ok(orch)
+}
+
+/// The names and bytes of the files in `dir`.
+fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// A new directory; the member votes in view 1, as the leader or a follower, and
+/// stops before anything but the vote wrote a file. It starts again and votes.
+#[tokio::test]
+async fn a_stop_after_the_first_vote_in_view_1_starts_again() {
+    for me in [1u8, ME] {
+        let dir = tempfile::tempdir().unwrap();
+        let vote_log = dir.path().join("vote_log.bin");
+        let mut orch = start(me, dir.path()).unwrap();
+        let b1 = B256::repeat_byte(0x11);
+        let _ = orch
+            .engine
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: b1,
+                parent_hash: B256::repeat_byte(0x42),
+            });
+        if me == 1 {
+            orch.engine
+                .process_event(ConsensusEvent::BlockReady(b1, None))
+                .unwrap();
+        } else {
+            let p = proposal(&orch.engine, 1, b1, QuorumCertificate::genesis());
+            event(&mut orch, ConsensusMessage::Proposal(p));
+        }
+        assert_eq!(load_vote_log(&vote_log).unwrap().last_voted_view, 1, "{me}");
+        drop(orch);
+
+        let mut again = start(me, dir.path()).expect("it starts");
+        assert_eq!(again.engine.last_voted_view(), 1);
+        let q1 = qc(&again.engine, 1, b1);
+        assert_eq!(votes_in(&mut again, 2, q1).await, vec![2], "{me}");
+    }
+}
+
+/// A vote on record and no snapshot: the start is refused and writes nothing.
+#[test]
+fn votes_on_record_without_a_snapshot_are_refused_and_nothing_is_written() {
+    use n42_consensus::VoteLogWriter;
+    for commit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let vote_log = dir.path().join("vote_log.bin");
+        let (probe, _) = engine_at(1, QuorumCertificate::genesis(), 0, 0, &vote_log);
+        let log = FileVoteLog::open(vote_log).unwrap();
+        log.record_lock(&qc(&probe, 14, P14)).unwrap();
+        log.record_vote(14).unwrap();
+        if commit {
+            log.record_commit_vote(14).unwrap();
+        }
+        drop((probe, log));
+        let before = files(dir.path());
+        let refusal = start(ME, dir.path()).err().expect("refused");
+        assert!(refusal.contains("no consensus snapshot"), "{refusal}");
+        assert_eq!(files(dir.path()), before);
+    }
+}
+
+/// The first snapshot cannot be written: no start, and nothing was signed.
+#[test]
+fn a_first_snapshot_that_cannot_be_written_refuses_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("consensus_state.json.tmp")).unwrap();
+    assert!(start(ME, dir.path()).is_err());
+    let vote_log = dir.path().join("vote_log.bin");
+    assert!(load_vote_log(&vote_log).unwrap().is_empty());
+    std::fs::remove_dir(dir.path().join("consensus_state.json.tmp")).unwrap();
+    assert!(start(ME, dir.path()).is_ok());
+}
+
+/// A stop between creating the vote log and filling it leaves 0 bytes: nothing is
+/// recorded. A new directory starts and gets its snapshot; beside a snapshot the
+/// log is lost and the member abstains; beside a lock file it is refused.
+#[test]
+fn an_empty_vote_log_records_nothing() {
+    use n42_consensus::VoteLogWriter;
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let state = dir.path().join("consensus_state.json");
+    std::fs::write(&vote_log, []).unwrap();
+    // The network service counts such a start as one that may abstain.
+    let journal = crate::persistence::classify_journal(&vote_log).unwrap();
+    assert!(!journal.rules_out_abstention());
+    let orch = start(ME, dir.path()).expect("it starts");
+    assert!(!orch.engine.is_abstaining());
+    assert!(state.exists());
+    drop(orch);
+
+    std::fs::write(&vote_log, []).unwrap();
+    let orch = start(ME, dir.path()).expect("it starts");
+    assert!(orch.engine.is_abstaining());
+    drop(orch);
+    // The same again, now with the record of that loss beside it.
+    std::fs::write(&vote_log, []).unwrap();
+    let orch = start(ME, dir.path()).expect("it starts");
+    assert!(orch.engine.is_abstaining());
+    let log = FileVoteLog::open(vote_log.clone()).unwrap();
+    log.record_lock(&qc(&orch.engine, 14, P14)).unwrap();
+    drop((orch, log));
+    std::fs::write(&vote_log, []).unwrap();
+    let before = files(dir.path());
+    let refusal = start(ME, dir.path()).err().expect("refused");
+    assert!(refusal.contains("partial"), "{refusal}");
+    assert_eq!(files(dir.path()), before);
+}
+
+/// Only Timeouts on record and no snapshot: the member starts, gets the snapshot,
+/// and keeps the timeout floor.
+#[tokio::test]
+async fn timeouts_on_record_without_a_snapshot_start_and_keep_their_floor() {
+    use n42_consensus::VoteLogWriter;
+    let dir = tempfile::tempdir().unwrap();
+    let vote_log = dir.path().join("vote_log.bin");
+    let log = FileVoteLog::open(vote_log.clone()).unwrap();
+    log.record_timeout(1).unwrap();
+    drop(log);
+    let mut orch = start(ME, dir.path()).expect("it starts");
+    let state = dir.path().join("consensus_state.json");
+    let snapshot = load_consensus_state(&state).unwrap().expect("written");
+    assert_eq!((snapshot.current_view, snapshot.last_voted_view), (1, 0));
+    assert_eq!(orch.engine.last_timeout_view(), 1);
+    let p = proposal(&orch.engine, 1, B, QuorumCertificate::genesis());
+    event(&mut orch, ConsensusMessage::Proposal(p));
+    import(&mut orch, B);
+    assert!(
+        pump_votes(&mut orch).await.0.is_empty(),
+        "no vote in view 1"
+    );
+    let q1 = qc(&orch.engine, 1, P14);
+    assert_eq!(votes_in(&mut orch, 2, q1).await, vec![2]);
+}
+
+/// An abstaining member signs nothing and gets no first snapshot.
+#[test]
+fn an_abstaining_member_writes_no_first_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("consensus_state.json");
+    let vote_log = dir.path().join("vote_log.bin");
+    let (mut engine, rx) = engine_at(1, QuorumCertificate::genesis(), 0, 0, &vote_log);
+    engine.abstain_without_vote_floor();
+    service(engine, rx, &state).save_first_snapshot().unwrap();
+    assert!(!state.exists());
+}
+
+/// Before it takes a vote floor an abstaining member has its snapshot on disk, but
+/// not beside a vote on record.
+#[test]
+fn an_abstaining_member_has_a_snapshot_before_its_floor_and_never_beside_a_vote() {
+    for (voted, commit_voted) in [(0, 0), (5, 0), (0, 5)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("consensus_state.json");
+        let vote_log = dir.path().join("vote_log.bin");
+        let (mut engine, rx) = engine_at(
+            6,
+            QuorumCertificate::genesis(),
+            voted,
+            commit_voted,
+            &vote_log,
+        );
+        engine.abstain_without_vote_floor();
+        let written = service(engine, rx, &state).snapshot_before_vote_floor();
+        let sound = voted.max(commit_voted) == 0;
+        assert_eq!((written.is_ok(), state.exists()), (sound, sound));
+    }
 }

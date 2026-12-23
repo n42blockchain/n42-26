@@ -478,8 +478,8 @@ impl ConsensusService {
         }
         let ReceivedBlock { hash, view, .. } = block;
         self.note_sealed_header(hash, view);
-        // A block that was not pushed comes from the Gov5 path, which takes
-        // only named ones.
+        // A block that was not pushed comes from the Gov5 path, which hands on
+        // only named ones and holds the others.
         if !block.pushed || self.unnamed.is_named(&hash) {
             self.start_named_block(block);
             return;

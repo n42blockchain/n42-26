@@ -123,6 +123,9 @@ pub(crate) struct UnverifiedAtRestore {
     /// The record's extension marked the lock unverified (read by the
     /// Profile-1 start guard, which ignores the other fields).
     record_marked: bool,
+    /// The restored lock, in memory and on disk, whose signature did not verify
+    /// at this start, whatever its view: no evidence for the committed-head rule.
+    head_rule_unchecked: Vec<QuorumCertificate>,
 }
 
 /// The result of checking a restored QC from the state at hand.
@@ -187,6 +190,7 @@ impl ConsensusEngine {
         // the restored lock is that record's QC (native only; Profile 1 and
         // the other profiles ignore it, the Profile-1 guard excepted).
         let recheck_lock = self.apply_restored_lock_record(&lock);
+        self.check_restored_locks_for_head_rule();
         let mut entry_qc: Option<QuorumCertificate> = None;
         let mut unverified_lock = None;
         let mut unverified_committed = None;
@@ -451,6 +455,43 @@ impl ConsensusEngine {
         marks.lock.as_ref() == Some(qc) || marks.committed.as_ref() == Some(qc)
     }
 
+    /// Checks the restored lock, in memory and on disk, for the committed-head
+    /// rule. The lock itself stays as it is.
+    fn check_restored_locks_for_head_rule(&mut self) {
+        if !self.committed_head.enforced() {
+            return;
+        }
+        let mut locks = vec![self.round_state.locked_qc().clone()];
+        if self.durable_locked_qc != locks[0] {
+            locks.push(self.durable_locked_qc.clone());
+        }
+        for lock in locks.into_iter().filter(|lock| lock.view > 0) {
+            let reason = match self.check_restored_qc(&lock) {
+                Checked::Verified => continue,
+                Checked::Uncheckable(reason) => reason,
+                Checked::Failed(error) => error.to_string(),
+            };
+            tracing::error!(
+                target: "n42::cl::committed_head",
+                view = lock.view,
+                block_hash = %lock.block_hash,
+                %reason,
+                "the restored lock does not verify: votes and proposals wait while it is the \
+                 lock, and nothing is concluded from it"
+            );
+            self.unverified_at_restore.head_rule_unchecked.push(lock);
+        }
+    }
+
+    /// Whether the committed-head rule may use `lock` as a verified certificate.
+    pub(super) fn lock_is_checked(&self, lock: &QuorumCertificate) -> bool {
+        !self.unverified_at_restore(lock)
+            && !self
+                .unverified_at_restore
+                .head_rule_unchecked
+                .contains(lock)
+    }
+
     /// AM50 item 4: the view of the lock while it is unverified at restore
     /// (no proposal is made until it is verified).
     pub fn unverified_lock_view(&self) -> Option<ViewNumber> {
@@ -556,7 +597,12 @@ impl ConsensusEngine {
             };
             if outcome == Some(true) {
                 match term {
-                    Term::Lock => self.unverified_at_restore.lock = None,
+                    Term::Lock => {
+                        self.unverified_at_restore.lock = None;
+                        self.unverified_at_restore
+                            .head_rule_unchecked
+                            .retain(|lock| lock != &qc);
+                    }
                     Term::Committed => self.unverified_at_restore.committed = None,
                 }
                 // Verified: held again (an entry certificate).

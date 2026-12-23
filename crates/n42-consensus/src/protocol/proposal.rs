@@ -511,6 +511,7 @@ impl ConsensusEngine {
                         qc_view = piggybacked_qc.view,
                         "accepted piggybacked PrepareQC from proposal"
                     );
+                    self.note_seen_qc(piggybacked_qc);
                     self.note_verified_qc(piggybacked_qc);
                     // AM48 1.2: the carrier is this view's proposal, so a QC
                     // up to the view is taken in place. A QC above it enters
@@ -668,9 +669,13 @@ impl ConsensusEngine {
 
         let qc_set = self.resolve_qc_validator_set(&pqc.qc)?;
         super::quorum::verify_qc_with_profile(&pqc.qc, qc_set, self.signing_profile)?;
+        self.note_seen_qc(&pqc.qc);
         self.note_verified_qc(&pqc.qc);
         self.round_state.update_locked_qc(&pqc.qc);
         self.round_state.enter_pre_commit();
+        if self.lock_forks_from(&pqc.qc) {
+            return Ok(());
+        }
 
         if !self.is_local_validator_active_for_view(view) {
             tracing::debug!(
@@ -935,6 +940,9 @@ impl ConsensusEngine {
         }
         self.retry_withheld_certificate();
 
+        // devlog-283: an import can resolve a held vote's ancestry, and its header
+        // may carry a commit: both before the votes that wait for it.
+        self.committed_head.note_block(block_hash);
         self.release_import_gated_vote(block_hash)?;
 
         // The commit vote held for this block's execution (Profile 1).
@@ -948,9 +956,6 @@ impl ConsensusEngine {
             tracing::info!(target: "n42::interop::h2v4", view = held.view, %block_hash, "block executed, casting the held commit vote");
             self.process_prepare_qc(held)?;
         }
-        // devlog-283: an import can resolve a held vote's ancestry, and a
-        // resolver with no verified C may find one on the walk from it.
-        self.committed_head.note_block(block_hash);
         self.retry_pending_committed_heads();
         self.recheck_committed_head()
     }
@@ -1027,9 +1032,9 @@ impl ConsensusEngine {
             return Ok(());
         }
         self.checked_parents.insert(block_hash, parent_hash);
-        self.release_import_gated_vote(block_hash)?;
-        // devlog-283: a checked parent can resolve a held vote's ancestry.
+        // devlog-283: as after an import.
         self.committed_head.note_block(block_hash);
+        self.release_import_gated_vote(block_hash)?;
         self.retry_pending_committed_heads();
         self.recheck_committed_head()
     }

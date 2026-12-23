@@ -11,6 +11,7 @@
 //! QMDB execution base from the pivot instead of from block zero.
 
 use alloy_primitives::B256;
+use n42_consensus_service::committed_head_resolver::AnchorRecord;
 use n42_node::qmdb_state_root::{Gov5QmdbStateRootStore, QmdbBaseIdentity, base_file_path};
 use std::path::{Path, PathBuf};
 
@@ -82,6 +83,37 @@ pub fn require_anchor_qc(
     Err(format!(
         "CP1 anchor QC not adopted: {reason}; refusing to start with the genesis lock. To recover, keep this data directory aside and initialise a new one from a bundle, with a vote floor above every view this key may ever have signed in, Timeouts included; one member at a time"
     ))
+}
+
+/// The anchor Commit QC's two uses at a Profile-1 start.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct StartAnchor {
+    /// For the engine's QC jump: only while the restored lock is genesis.
+    pub adopt: Option<n42_primitives::consensus::QuorumCertificate>,
+    /// As a source of the committed head: at every start, `Err` when the record
+    /// is there and cannot be used. A member that cast its first commit vote has
+    /// a lock and may still have seen no commit but the anchor (ruling 60).
+    pub committed: Option<AnchorRecord>,
+}
+
+/// Sorts the anchor for the start: `bound` is
+/// [`Cp1Anchor::read_bound_anchor_qc`], `committed` is
+/// [`Cp1Anchor::read_committed_anchor`]. With a genesis lock the rules of
+/// [`require_anchor_qc`] hold for `bound`; another lock does not ask for it.
+#[allow(dead_code)]
+pub fn start_anchor(
+    bound: Result<Option<n42_primitives::consensus::QuorumCertificate>, String>,
+    committed: Option<AnchorRecord>,
+    genesis_lock: bool,
+    bundle_start: bool,
+) -> Result<StartAnchor, String> {
+    let adopt = if genesis_lock {
+        require_anchor_qc(bound, bundle_start)?
+    } else {
+        None
+    };
+    Ok(StartAnchor { adopt, committed })
 }
 
 impl Cp1Anchor {
@@ -165,34 +197,13 @@ impl Cp1Anchor {
         Ok(anchor)
     }
 
-    /// The anchor Commit QC to seed a start with, read only when it binds to
-    /// the snapshot this node holds; `Ok(None)` when there is no record or it
-    /// carries no QC. `Err` gives the reason it does not bind; the node then
-    /// refuses the start, as it does for a record without a QC.
-    ///
-    /// The QC binds when all of these hold:
-    /// - the record is at most [`CP1_ANCHOR_SEED_MAX_BYTES`] (checked before
-    ///   it is read) and parses;
-    /// - its chain id and genesis are this node's;
-    /// - its pivot P, hash(P) and the state root after P are the node's QMDB
-    ///   execution base (`qmdb_base`), and hash(P) is the node's canonical
-    ///   block P;
-    /// - the anchor block links to that head: when the node holds the anchor
-    ///   block's number, its canonical block there is the anchor block;
-    ///   otherwise the anchor block is P+1, and it is the block the init
-    ///   verified as P's child (`next_block_hash`);
-    /// - the QC decodes and names the recorded anchor block and view.
-    ///
-    /// The engine verifies the QC's signatures again before it moves the view.
-    /// (Used by the node, not by the init binary.)
-    #[allow(dead_code)]
-    pub fn read_bound_anchor_qc(
+    /// The record when it is of this chain and carries an anchor QC; a bounded
+    /// read.
+    fn read_with_qc(
         data_dir: &Path,
         chain_id: u64,
         genesis_hash: B256,
-        qmdb_base: Option<(u64, B256, B256)>,
-        canonical_hash: impl Fn(u64) -> Option<B256>,
-    ) -> Result<Option<n42_primitives::consensus::QuorumCertificate>, String> {
+    ) -> Result<Option<Self>, String> {
         use std::io::Read as _;
         let path = Self::path(data_dir);
         let file = match std::fs::File::open(&path) {
@@ -231,6 +242,86 @@ impl Cp1Anchor {
                 anchor.chain_id, anchor.genesis_hash
             ));
         }
+        Ok(Some(anchor))
+    }
+
+    /// The anchor Commit QC as a source of the committed head: chain id, genesis
+    /// and the QC count (the seed verifies its signatures), not what this node
+    /// holds at its height. `None` without a record or a QC in it, `Err` when it
+    /// cannot be read.
+    ///
+    /// Another canonical block at that height is an ERROR line and no
+    /// divergence: forkchoice also moves to uncommitted blocks. With the anchor
+    /// as C no vote goes to that block or above it. A fetched block below the
+    /// stored head is not executed, so only the block journal leads the node back.
+    #[allow(dead_code)]
+    pub fn read_committed_anchor(
+        data_dir: &Path,
+        chain_id: u64,
+        genesis_hash: B256,
+        canonical_hash: impl Fn(u64) -> Option<B256>,
+    ) -> Option<AnchorRecord> {
+        let anchor = match Self::read_with_qc(data_dir, chain_id, genesis_hash) {
+            Ok(anchor) => anchor?,
+            Err(error) => {
+                return Some(AnchorRecord {
+                    height: None,
+                    view: None,
+                    qc: Err(error),
+                });
+            }
+        };
+        let (number, block) = (anchor.anchor_block_number, anchor.anchor_block_hash);
+        if let Some(held) = canonical_hash(number).filter(|held| *held != block) {
+            tracing::error!(
+                target: "n42::cl::committed_head",
+                number,
+                anchor = %block,
+                canonical = %held,
+                "the canonical block at the CP1 anchor's height is not the committed one: no vote \
+                 and no proposal goes to its chain. If the anchor's block is not in this node's \
+                 block journal the node cannot return by itself and needs the operator (ruling 60)"
+            );
+        }
+        let qc = anchor.anchor_quorum_certificate();
+        Some(AnchorRecord {
+            height: Some(number),
+            view: Some(anchor.anchor_qc_view),
+            qc: qc.map_err(|error| error.to_string()).transpose()?,
+        })
+    }
+
+    /// The anchor Commit QC to seed a start with, read only when it binds to
+    /// the snapshot this node holds; `Ok(None)` when there is no record or it
+    /// carries no QC. `Err` gives the reason it does not bind; the node then
+    /// refuses the start, as it does for a record without a QC.
+    ///
+    /// The QC binds when all of these hold:
+    /// - the record is at most [`CP1_ANCHOR_SEED_MAX_BYTES`] (checked before
+    ///   it is read) and parses;
+    /// - its chain id and genesis are this node's;
+    /// - its pivot P, hash(P) and the state root after P are the node's QMDB
+    ///   execution base (`qmdb_base`), and hash(P) is the node's canonical
+    ///   block P;
+    /// - the anchor block links to that head: when the node holds the anchor
+    ///   block's number, its canonical block there is the anchor block;
+    ///   otherwise the anchor block is P+1, and it is the block the init
+    ///   verified as P's child (`next_block_hash`);
+    /// - the QC decodes and names the recorded anchor block and view.
+    ///
+    /// The engine verifies the QC's signatures again before it moves the view.
+    /// (Used by the node, not by the init binary.)
+    #[allow(dead_code)]
+    pub fn read_bound_anchor_qc(
+        data_dir: &Path,
+        chain_id: u64,
+        genesis_hash: B256,
+        qmdb_base: Option<(u64, B256, B256)>,
+        canonical_hash: impl Fn(u64) -> Option<B256>,
+    ) -> Result<Option<n42_primitives::consensus::QuorumCertificate>, String> {
+        let Some(anchor) = Self::read_with_qc(data_dir, chain_id, genesis_hash)? else {
+            return Ok(None);
+        };
         let base = (
             anchor.pivot_number,
             anchor.pivot_hash,

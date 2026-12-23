@@ -1461,6 +1461,11 @@ pub struct ConsensusService {
     /// that same peer forever prevents either Rust node from reaching a Gov
     /// peer that already has the missing parent.
     h2_v4_fetch_failed_peers: BTreeMap<B256, (Instant, HashSet<PeerId>)>,
+    /// When an expired fetch of a hash was last warned about.
+    h2_v4_fetch_warned_at: HashMap<B256, Instant>,
+    /// The missing header the committed-head rule asks for now. It may be the
+    /// execution head's own, which no other request asks for.
+    committed_head_gap: Option<B256>,
     /// Accepted Gov5 block-by-hash commands awaiting a body. The network layer
     /// has its own bounded request table, but capacity/cooldown suppression is
     /// intentionally non-blocking; this orchestrator-owned deadline guarantees
@@ -1503,6 +1508,8 @@ pub struct ConsensusService {
     committed_head_recheck_at: Option<Instant>,
     /// What an abstaining engine waits for before its abstention ends.
     arrivals: abstention::ArrivalWait,
+    /// When each peer was last asked for its highest CommitQC.
+    commit_asked: HashMap<PeerId, Instant>,
     /// Lower-priority: data events (BlockData, TX, Sync, Peers)
     net_event_rx: mpsc::Receiver<NetworkEvent>,
     output_rx: mpsc::Receiver<EngineOutput>,
@@ -1910,7 +1917,7 @@ impl ConsensusService {
         {
             return;
         }
-        if block_hash == self.head_block_hash
+        if self.is_held_head(block_hash)
             || self.h2_v4_unbound_blocks.contains_key(&block_hash)
             || self
                 .h2_v4_block_numbers
@@ -1950,6 +1957,22 @@ impl ConsensusService {
         }
     }
 
+    /// Whether `block_hash` is the execution head and nothing of it is missing.
+    fn is_held_head(&self, block_hash: B256) -> bool {
+        block_hash == self.head_block_hash && self.committed_head_gap != Some(block_hash)
+    }
+
+    /// Whether an expired fetch of `block_hash` is warned about now: once a minute.
+    fn warns_of_fetch(&mut self, block_hash: B256, now: Instant) -> bool {
+        self.h2_v4_fetch_warned_at
+            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        if self.h2_v4_fetch_warned_at.contains_key(&block_hash) {
+            return false;
+        }
+        self.h2_v4_fetch_warned_at.insert(block_hash, now);
+        true
+    }
+
     fn retry_expired_h2_v4_fetches(&mut self) {
         let now = Instant::now();
         self.release_due_h2_v4_fetches(now);
@@ -1964,7 +1987,7 @@ impl ConsensusService {
         for (block_hash, previous_peer) in expired {
             self.h2_v4_fetch_requested_at.remove(&block_hash);
             if self.h2_v4_fetch_fulfilled_recently(block_hash, now)
-                || block_hash == self.head_block_hash
+                || self.is_held_head(block_hash)
                 || self.pending_block_data.contains_key(&block_hash)
                 || self.h2_v4_unbound_blocks.contains_key(&block_hash)
             {
@@ -2001,14 +2024,16 @@ impl ConsensusService {
             }
             if let Some(retry_peer) = retry_peer {
                 counter!("n42_h2_v4_block_fetch_deadline_retries_total").increment(1);
-                warn!(
-                    target: "n42::interop::h2v4",
-                    %block_hash,
-                    %previous_peer,
-                    %retry_peer,
-                    attempted = attempted.len(),
-                    "authenticated Gov5 block fetch deadline expired; retrying"
-                );
+                if self.warns_of_fetch(block_hash, now) {
+                    warn!(
+                        target: "n42::interop::h2v4",
+                        %block_hash,
+                        %previous_peer,
+                        %retry_peer,
+                        attempted = attempted.len(),
+                        "authenticated Gov5 block fetch deadline expired; retrying (said once a minute)"
+                    );
+                }
                 self.request_h2_v4_gov5_block(retry_peer, block_hash);
             } else {
                 self.h2_v4_fetch_requested_at
@@ -4483,6 +4508,8 @@ impl ConsensusService {
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
+            h2_v4_fetch_warned_at: HashMap::new(),
+            committed_head_gap: None,
             h2_v4_fetch_requested_at: HashMap::new(),
             h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff::default(),
             gov5_execution_pull_rounds: 0,
@@ -4496,6 +4523,7 @@ impl ConsensusService {
             arrivals: Default::default(),
             held_commit_retry_at: None,
             committed_head_recheck_at: None,
+            commit_asked: HashMap::new(),
             net_event_rx,
             output_rx,
             el: None,
@@ -4799,6 +4827,8 @@ impl ConsensusService {
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
+            h2_v4_fetch_warned_at: HashMap::new(),
+            committed_head_gap: None,
             h2_v4_fetch_requested_at: HashMap::new(),
             h2_v4_fetch_backoff: crate::fetch_backoff::FetchBackoff::default(),
             gov5_execution_pull_rounds: 0,
@@ -4812,6 +4842,7 @@ impl ConsensusService {
             arrivals: Default::default(),
             held_commit_retry_at: None,
             committed_head_recheck_at: None,
+            commit_asked: HashMap::new(),
             net_event_rx,
             output_rx,
             el: Some(el),
@@ -4970,6 +5001,9 @@ impl ConsensusService {
     /// every start path.
     pub(super) fn enter_start_view(&mut self) {
         self.adopt_cp1_anchor_qc();
+        if let Err(error) = self.engine.enter_known_commit() {
+            warn!(target: "n42::cl::committed_head", %error, "the entry on the start's commit failed");
+        }
         self.view_cert_on_start_view();
     }
 
@@ -6063,7 +6097,7 @@ impl ConsensusService {
 
             let committed_head_recheck_at = arm(
                 &mut self.committed_head_recheck_at,
-                self.engine.committed_head_holding(),
+                self.h2_v4_identity.is_some() || self.engine.committed_head_holding(),
                 COMMITTED_HEAD_RECHECK,
             );
             let committed_head_timer = async {
@@ -6210,10 +6244,16 @@ impl ConsensusService {
 
                 _ = &mut committed_head_timer => {
                     self.committed_head_recheck_at = None;
+                    if let Err(error) = self.engine.enter_known_commit() {
+                        warn!(target: "n42::cl::committed_head", %error,
+                            "the entry on a verified commit failed");
+                    }
+                    self.ask_for_commit();
                     if let Err(error) = self.engine.recheck_committed_head() {
                         warn!(target: "n42::cl::committed_head", %error,
                             "re-check of the vote held by the committed-head rule failed");
                     }
+                    self.fetch_committed_head_gap();
                 }
 
                 // A block becomes durable without an event.
@@ -7226,6 +7266,8 @@ impl ConsensusService {
                         self.request_h2_v4_gov5_block(peer_id, qc.block_hash);
                     }
                     self.fetch_withheld_block();
+                    self.fetch_committed_head_gap();
+                    self.ask_for_commit();
                 }
 
                 if self.pending_leader_build_mode_for_current_view().is_some() {
@@ -11540,6 +11582,41 @@ mod tests {
             assert_eq!(mock.new_payload_hashes(), expected, "parent view {parent_view}");
             assert_eq!(orch.h2_v4_parent_view_limits.is_empty(), admitted);
         }
+    }
+
+    /// A pulled block that only its child names, without a certificate of its own,
+    /// gives the execution head the view of its own header: not 0, and not the view
+    /// of the commit above it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pulled_parent_gives_the_execution_head_its_header_view() {
+        let (mut orch, mut cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+        // The child is refused, so the head stays at the parent.
+        let refused = PayloadStatusEnum::Invalid {
+            validation_error: "refused".to_string(),
+        };
+        let mock = Arc::new(MockExecutionLayer::with_new_payload_statuses(
+            [PayloadStatusEnum::Valid, refused],
+            PayloadStatusEnum::Valid,
+        ));
+        orch.el = Some(mock.clone());
+        orch.async_finalize_fcu = false;
+        let number = orch.head_block_number;
+        let (parent, parent_rlp) = test_gov5_block_rlp(orch.head_block_hash, number + 1, 12);
+        let (child, child_rlp) = test_gov5_block_rlp(parent, number + 2, 13);
+        orch.remember_h2_v4_block_view(child, 15);
+        note_test_commit(&mut orch, 15, child);
+        orch.handle_h2_v4_gov5_block(peer, child_rlp, None).await;
+        assert_eq!(orch.h2_v4_block_views.get(&parent), Some(&0));
+        assert!(drain_commands(&mut cmd_rx).iter().any(|command| matches!(
+            command,
+            NetworkCommand::RequestGov5BlockByHash { block_hash, .. } if *block_hash == parent
+        )));
+
+        orch.handle_h2_v4_gov5_block(peer, parent_rlp, Some(parent)).await;
+        assert_eq!(mock.new_payload_hashes(), vec![parent, child]);
+        assert_eq!(mock.fcu_heads(), vec![parent]);
+        assert_eq!((orch.head_block_hash, orch.head_block_number), (parent, number + 1));
+        assert_eq!(orch.execution_validated_head_view, 12);
     }
 
     /// The last case of `lost-records-late-floor-4.json` (rule 5e iii): a child

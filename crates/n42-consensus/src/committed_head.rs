@@ -12,12 +12,9 @@ use alloy_primitives::B256;
 /// The marker as the resolver sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Marker {
-    /// No verified commit exists and the node knows no block above height 1:
-    /// only a first block (height 1, on genesis) may be voted or proposed.
-    /// Anything higher waits for a verified C (second review, finding 1: a
-    /// node rebuilt from an empty datadir must not vote on a synced chain
-    /// before it has one).
-    Genesis,
+    /// No block is committed yet: C is the genesis block, a commit of height
+    /// 0. Every block whose chain leads down to it extends C (ruling 60).
+    Genesis { hash: B256 },
     /// C: the committed block and its view. Its height comes from its
     /// header (the marker file does not store it).
     Committed { hash: B256, view: u64 },
@@ -43,6 +40,31 @@ pub trait ChainView {
     /// The parent and height of a block the node knows (stored, imported
     /// or checked); `None` when the node does not know the block.
     fn link(&self, block: B256) -> Option<Link>;
+
+    /// The ancestor at `target` of `block` (at `height >= target`), over at most
+    /// `max_walk` parent links a call.
+    fn ancestor(
+        &self,
+        mut block: B256,
+        mut height: u64,
+        target: u64,
+        max_walk: u64,
+    ) -> Result<B256, Wait> {
+        if height - target > max_walk {
+            return Err(Wait::WalkTooLong);
+        }
+        while height > target {
+            let link = self.link(block).ok_or(Wait::MissingLink)?;
+            if link.height != height {
+                // A header whose height disagrees with its child's is not a link
+                // the walk can trust: wait rather than guess.
+                return Err(Wait::MissingLink);
+            }
+            block = link.parent;
+            height -= 1;
+        }
+        Ok(block)
+    }
 }
 
 /// Why a vote is refused for good.
@@ -66,15 +88,14 @@ pub enum Wait {
     HeadUnknown,
     /// A link on the walk from the block down to C's height is missing.
     MissingLink,
-    /// The walk is longer than the bound.
+    /// The walk is not through yet: the next call goes on with it.
     WalkTooLong,
-    /// Marker [`Marker::Genesis`] and the block is above height 1: no
-    /// verified commit yet.
-    NoCommitYet,
     /// A verified commit whose relation to C is not decided yet (its block's
-    /// links have not reached this node) is pending: votes and proposals wait
-    /// until it is decided (12-17 ruling).
+    /// links have not reached this node) is pending: a block that is not shown
+    /// to extend it or the lock's block waits (ruling 60, amendment 1).
     PendingCommit,
+    /// The restored lock does not verify.
+    UncheckedLock,
 }
 
 /// The verdict for one block.
@@ -96,8 +117,8 @@ impl Verdict {
             Verdict::Wait(Wait::HeadUnknown) => "head_unknown",
             Verdict::Wait(Wait::MissingLink) => "missing_link",
             Verdict::Wait(Wait::WalkTooLong) => "walk_too_long",
-            Verdict::Wait(Wait::NoCommitYet) => "no_commit_yet",
             Verdict::Wait(Wait::PendingCommit) => "pending_commit",
+            Verdict::Wait(Wait::UncheckedLock) => "unchecked_lock",
         }
     }
 }
@@ -122,16 +143,15 @@ pub fn verdict(
     parent: Option<B256>,
     max_walk: u64,
 ) -> Verdict {
-    let head = match marker {
-        Marker::Genesis => return genesis_verdict(chain, block, parent),
-        Marker::Unavailable => return Verdict::Wait(Wait::MarkerUnavailable),
-        Marker::Diverged { .. } => return Verdict::Refuse(Refuse::Diverged),
-        Marker::Committed { hash, .. } => hash,
+    let head = match head_of(marker) {
+        Ok(head) => head,
+        Err(verdict) => return verdict,
     };
     if block == head {
         return Verdict::Allow;
     }
-    let Some(head_height) = chain.link(head).map(|link| link.height) else {
+    let parent = parent.map(|parent| named_parent(marker, parent));
+    let Some(head_height) = head_height(marker, chain, head) else {
         return Verdict::Wait(Wait::HeadUnknown);
     };
     // The block's own link: from the chain, or from the parent the caller
@@ -156,14 +176,14 @@ pub fn verdict(
     };
     if link.height <= head_height {
         // At or below C: allowed only as C's ancestor.
-        return match ancestor_at(chain, head, head_height, link.height, max_walk) {
+        return match chain.ancestor(head, head_height, link.height, max_walk) {
             Ok(ancestor) if ancestor == block => Verdict::Allow,
             Ok(_) => Verdict::Refuse(Refuse::NotAncestorOfHead),
             Err(wait) => Verdict::Wait(wait),
         };
     }
     // Above C: the block's ancestor at C's height must be C.
-    match ancestor_at(chain, link.parent, link.height - 1, head_height, max_walk) {
+    match chain.ancestor(link.parent, link.height - 1, head_height, max_walk) {
         Ok(ancestor) if ancestor == head => Verdict::Allow,
         Ok(_) => Verdict::Refuse(Refuse::ConflictsWithHead),
         Err(wait) => Verdict::Wait(wait),
@@ -178,24 +198,15 @@ pub fn child_verdict(
     parent: B256,
     max_walk: u64,
 ) -> Verdict {
-    let head = match marker {
-        Marker::Genesis => {
-            // The child is a first block only on genesis (the genesis lock
-            // names B256::ZERO; a stored genesis header is at height 0).
-            return match parent_height(chain, parent) {
-                Some(0) => Verdict::Allow,
-                Some(_) => Verdict::Wait(Wait::NoCommitYet),
-                None => Verdict::Wait(Wait::MissingLink),
-            };
-        }
-        Marker::Unavailable => return Verdict::Wait(Wait::MarkerUnavailable),
-        Marker::Diverged { .. } => return Verdict::Refuse(Refuse::Diverged),
-        Marker::Committed { hash, .. } => hash,
+    let head = match head_of(marker) {
+        Ok(head) => head,
+        Err(verdict) => return verdict,
     };
+    let parent = named_parent(marker, parent);
     if parent == head {
         return Verdict::Allow;
     }
-    let Some(head_height) = chain.link(head).map(|link| link.height) else {
+    let Some(head_height) = head_height(marker, chain, head) else {
         return Verdict::Wait(Wait::HeadUnknown);
     };
     let Some(parent_link) = chain.link(parent) else {
@@ -206,57 +217,36 @@ pub fn child_verdict(
         // ancestor (it does not exist yet).
         return Verdict::Refuse(Refuse::NotAncestorOfHead);
     }
-    match ancestor_at(chain, parent, parent_link.height, head_height, max_walk) {
+    match chain.ancestor(parent, parent_link.height, head_height, max_walk) {
         Ok(ancestor) if ancestor == head => Verdict::Allow,
         Ok(_) => Verdict::Refuse(Refuse::ConflictsWithHead),
         Err(wait) => Verdict::Wait(wait),
     }
 }
 
-/// The height of a parent: 0 for the genesis lock's `B256::ZERO`.
-fn parent_height(chain: &dyn ChainView, parent: B256) -> Option<u64> {
-    if parent == B256::ZERO {
-        return Some(0);
-    }
-    chain.link(parent).map(|link| link.height)
-}
-
-/// Marker [`Marker::Genesis`]: only a first block (height 1) is allowed.
-fn genesis_verdict(chain: &dyn ChainView, block: B256, parent: Option<B256>) -> Verdict {
-    let height = match chain.link(block) {
-        Some(link) => Some(link.height),
-        None => parent.and_then(|parent| parent_height(chain, parent).map(|h| h + 1)),
-    };
-    match height {
-        Some(1) => Verdict::Allow,
-        Some(_) => Verdict::Wait(Wait::NoCommitYet),
-        None => Verdict::Wait(Wait::MissingLink),
+/// C's block, or the verdict of a marker that names none.
+fn head_of(marker: Marker) -> Result<B256, Verdict> {
+    match marker {
+        Marker::Genesis { hash } | Marker::Committed { hash, .. } => Ok(hash),
+        Marker::Unavailable => Err(Verdict::Wait(Wait::MarkerUnavailable)),
+        Marker::Diverged { .. } => Err(Verdict::Refuse(Refuse::Diverged)),
     }
 }
 
-/// The ancestor at `target` of `block` (at `height >= target`), walking
-/// parent links.
-fn ancestor_at(
-    chain: &dyn ChainView,
-    mut block: B256,
-    mut height: u64,
-    target: u64,
-    max_walk: u64,
-) -> Result<B256, Wait> {
-    if height - target > max_walk {
-        return Err(Wait::WalkTooLong);
+/// C's height: 0 for genesis, whose header need not be stored.
+fn head_height(marker: Marker, chain: &dyn ChainView, head: B256) -> Option<u64> {
+    match marker {
+        Marker::Genesis { .. } => Some(0),
+        _ => chain.link(head).map(|link| link.height),
     }
-    while height > target {
-        let link = chain.link(block).ok_or(Wait::MissingLink)?;
-        if link.height != height {
-            // A header whose height disagrees with its child's is not a link
-            // the walk can trust: wait rather than guess.
-            return Err(Wait::MissingLink);
-        }
-        block = link.parent;
-        height -= 1;
+}
+
+/// The parent as a caller names it: the genesis lock names `B256::ZERO`.
+fn named_parent(marker: Marker, parent: B256) -> B256 {
+    match marker {
+        Marker::Genesis { hash } if parent == B256::ZERO => hash,
+        _ => parent,
     }
-    Ok(block)
 }
 
 /// What the engine consults at every gated vote and proposal site.
@@ -307,6 +297,39 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     /// [`Marker::Unavailable`] resolver may find a verified C on the walk
     /// down from it.
     fn note_block(&self, _hash: B256) {}
+    /// The engine's lock, told before every question: a verified certificate, or
+    /// the genesis one.
+    fn note_lock(&self, _lock: &n42_primitives::consensus::QuorumCertificate) {}
+    /// Whether this resolver has a committed head at all.
+    fn enforced(&self) -> bool {
+        false
+    }
+    /// Whether no commit is known and votes wait for one.
+    fn wants_commit(&self) -> bool {
+        false
+    }
+    /// A verified CommitQC from any road. [`Self::redecide_pending`] hands it
+    /// back when it is placed.
+    fn offer_commit(&self, _qc: &n42_primitives::consensus::QuorumCertificate) {}
+    /// The highest verified commit seen, placed or not. The lock is never below
+    /// it.
+    fn known_commit(&self) -> Option<n42_primitives::consensus::QuorumCertificate> {
+        None
+    }
+    /// Two verified certificates of one view name different blocks: the alarm.
+    fn note_fork(
+        &self,
+        _held: &n42_primitives::consensus::QuorumCertificate,
+        _other: &n42_primitives::consensus::QuorumCertificate,
+    ) {
+    }
+    /// The block to fetch before anything on `block` can be decided, with its
+    /// certified view (0: not known): C itself, or the first unknown block on
+    /// the walk from `block` down to C. `B256::ZERO` asks for no walk, but for
+    /// the block a check of a start source waits for.
+    fn missing_link(&self, _block: B256, _parent: Option<B256>) -> Option<(B256, u64)> {
+        None
+    }
 }
 
 /// The resolver's answer before a verified commit becomes C.
@@ -403,53 +426,99 @@ mod tests {
         }
     }
 
-    /// Genesis (no verified commit yet) allows a first block only; anything
-    /// higher waits for a verified C (second review, finding 1). An
-    /// unavailable marker waits; a diverged one refuses everything.
+    const GENESIS: Marker = Marker::Genesis { hash: G };
+    const G: B256 = B256::repeat_byte(0x6E);
+
+    /// Blocks `c(1)..=c(20)` on genesis `G`, whose own header is not stored.
+    fn c(n: u64) -> B256 {
+        B256::left_padding_from(&[0xC0, n as u8])
+    }
+    fn first_chain() -> Chain {
+        let mut chain = sample();
+        for height in 1..=20 {
+            let parent = if height == 1 { G } else { c(height - 1) };
+            chain.links.insert(c(height), Link { parent, height });
+        }
+        chain
+    }
+
+    /// Before the first commit every block whose chain leads down to genesis
+    /// may be voted for and built on, however many of them are uncommitted.
     #[test]
-    fn genesis_allows_a_first_block_only_and_an_unavailable_marker_waits() {
-        let chain = sample();
+    fn genesis_is_the_commit_of_height_zero() {
+        let chain = first_chain();
+        let new = B256::repeat_byte(0x77);
+        for n in 1..=20 {
+            assert_eq!(verdict(GENESIS, &chain, c(n), None, 64), Verdict::Allow);
+            assert_eq!(child_verdict(GENESIS, &chain, c(n), 64), Verdict::Allow);
+            assert_eq!(
+                verdict(GENESIS, &chain, new, Some(c(n)), 64),
+                Verdict::Allow,
+                "placed by its parent"
+            );
+        }
+        for parent in [G, B256::ZERO] {
+            assert_eq!(
+                verdict(GENESIS, &chain, new, Some(parent), 64),
+                Verdict::Allow,
+                "a first block, also on the genesis lock"
+            );
+            assert_eq!(child_verdict(GENESIS, &chain, parent, 64), Verdict::Allow);
+        }
         assert_eq!(
-            verdict(Marker::Genesis, &chain, b(1), None, 64),
-            Verdict::Allow
+            verdict(GENESIS, &chain, c(20), None, 5),
+            Verdict::Wait(Wait::WalkTooLong)
+        );
+    }
+
+    #[test]
+    fn a_chain_on_another_genesis_is_refused_and_a_gap_waits() {
+        // The sample chain stands on the hash b(0).
+        let mut chain = first_chain();
+        for n in [1, 2, 12] {
+            assert_eq!(
+                verdict(GENESIS, &chain, b(n), None, 64),
+                Verdict::Refuse(Refuse::ConflictsWithHead)
+            );
+            assert_eq!(
+                child_verdict(GENESIS, &chain, b(n), 64),
+                Verdict::Refuse(Refuse::ConflictsWithHead)
+            );
+        }
+        let other = B256::repeat_byte(0x6F);
+        chain.links.insert(
+            other,
+            Link {
+                parent: B256::ZERO,
+                height: 0,
+            },
         );
         assert_eq!(
-            verdict(
-                Marker::Genesis,
-                &chain,
-                B256::repeat_byte(0x77),
-                Some(B256::ZERO),
-                64
-            ),
-            Verdict::Allow,
-            "a first block on the genesis lock"
+            verdict(GENESIS, &chain, other, None, 64),
+            Verdict::Refuse(Refuse::NotAncestorOfHead)
         );
         assert_eq!(
-            verdict(Marker::Genesis, &chain, f(12), None, 64),
-            Verdict::Wait(Wait::NoCommitYet)
+            child_verdict(GENESIS, &chain, other, 64),
+            Verdict::Refuse(Refuse::ConflictsWithHead)
         );
+        chain.links.remove(&c(5));
         assert_eq!(
-            verdict(
-                Marker::Genesis,
-                &chain,
-                B256::repeat_byte(0x77),
-                Some(b(5)),
-                64
-            ),
-            Verdict::Wait(Wait::NoCommitYet)
-        );
-        assert_eq!(
-            verdict(Marker::Genesis, &chain, B256::repeat_byte(0x77), None, 64),
+            verdict(GENESIS, &chain, c(9), None, 64),
             Verdict::Wait(Wait::MissingLink)
         );
         assert_eq!(
-            child_verdict(Marker::Genesis, &chain, B256::ZERO, 64),
-            Verdict::Allow
+            child_verdict(GENESIS, &chain, c(9), 64),
+            Verdict::Wait(Wait::MissingLink)
         );
         assert_eq!(
-            child_verdict(Marker::Genesis, &chain, b(1), 64),
-            Verdict::Wait(Wait::NoCommitYet)
+            verdict(GENESIS, &chain, B256::repeat_byte(0x77), None, 64),
+            Verdict::Wait(Wait::MissingLink)
         );
+    }
+
+    #[test]
+    fn a_diverged_marker_refuses_and_an_unavailable_one_waits() {
+        let chain = sample();
         let diverged = Marker::Diverged {
             head: b(12),
             commit: f(12),
@@ -588,10 +657,6 @@ mod tests {
         assert_eq!(
             child_verdict(at(12), &chain, B256::repeat_byte(0x99), 64),
             Verdict::Wait(Wait::MissingLink)
-        );
-        assert_eq!(
-            child_verdict(Marker::Genesis, &chain, f(14), 64),
-            Verdict::Wait(Wait::NoCommitYet)
         );
         assert_eq!(
             child_verdict(Marker::Unavailable, &chain, b(12), 64),

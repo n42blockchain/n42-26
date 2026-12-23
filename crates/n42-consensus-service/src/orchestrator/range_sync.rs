@@ -404,6 +404,9 @@ impl ConsensusService {
             Gov5CommitQcOutcome::Found(payload) => payload,
             Gov5CommitQcOutcome::Refused { code, message } => {
                 debug!(target: "n42::interop::range", %source, number = request.number, code, %message, "commit_qc refused");
+                if request.is_highest() {
+                    return;
+                }
                 self.range_catchup.note_commit_qc_failed(
                     source,
                     request.number,
@@ -413,6 +416,9 @@ impl ConsensusService {
             }
             Gov5CommitQcOutcome::Failed { error, unsupported } => {
                 debug!(target: "n42::interop::range", %source, number = request.number, %error, unsupported, "commit_qc failed");
+                if request.is_highest() {
+                    return;
+                }
                 if unsupported {
                     self.range_catchup.note_commit_qc_unsupported(source);
                 } else {
@@ -455,6 +461,9 @@ impl ConsensusService {
             Err(CommitQcRejection::Fault(reason)) => {
                 counter!("n42_commit_qc_faults_total", "reason" => reason).increment(1);
                 warn!(target: "n42::interop::range", %source, number = request.number, reason, "commit_qc reply failed verification");
+                if request.is_highest() {
+                    return;
+                }
                 self.range_catchup.note_commit_qc_failed(
                     source,
                     request.number,
@@ -463,6 +472,9 @@ impl ConsensusService {
             }
             Err(CommitQcRejection::NotAnchor(check)) => {
                 debug!(target: "n42::interop::range", %source, number = request.number, ?check, "commit_qc reply is not an anchor here");
+                if request.is_highest() {
+                    return;
+                }
                 // No fault, but no anchor either: a status-driven run counts
                 // it like a refusal, so a peer cannot keep its hint alive
                 // with prepare-domain or unknown-epoch answers.
@@ -605,6 +617,9 @@ impl ConsensusService {
                 warn!(target: "n42::interop::range", qc_view = native.view, %error, "adopting the fetched commit QC failed");
             }
         }
+        // Ruling 60: it is a source of the committed head too, also below the
+        // lock.
+        self.engine.offer_commit(&native);
     }
 
     pub(super) async fn on_range_reply_decoded(

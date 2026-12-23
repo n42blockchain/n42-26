@@ -624,6 +624,15 @@ impl JournalState {
     }
 }
 
+/// [`load_vote_log`], where an empty file records nothing, like an absent one: a
+/// stop between creating the log and filling it leaves one.
+fn load_vote_log_or_empty(path: &Path) -> io::Result<VoteLogRecord> {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0) {
+        return Ok(VoteLogRecord::default());
+    }
+    load_vote_log(path)
+}
+
 /// AM43: what the consensus journal holds at start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalState {
@@ -686,12 +695,7 @@ pub fn refuse_cut_vote_log(vote_log_path: &Path) -> io::Result<()> {
 /// operator said that this key starts new, and every signature since then would
 /// be in this log.
 pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
-    let empty_file = std::fs::metadata(vote_log_path).is_ok_and(|meta| meta.len() == 0);
-    let record = if empty_file {
-        VoteLogRecord::default()
-    } else {
-        load_vote_log(vote_log_path)?
-    };
+    let record = load_vote_log_or_empty(vote_log_path)?;
     let lock = load_durable_lock(vote_log_path)?;
     if !record.is_empty() || load_new_key(vote_log_path)? {
         return Ok(JournalState::Present(record));
@@ -934,7 +938,7 @@ pub fn refuse_older_vote_log(
     let Some(loss) = load_vote_record_loss(vote_log_path)? else {
         return Ok(());
     };
-    let log = load_vote_log(vote_log_path)?;
+    let log = load_vote_log_or_empty(vote_log_path)?;
     let new_key = load_new_key(vote_log_path)?;
     let unknown = log.vote_floor == n42_consensus::VOTE_FLOOR_UNKNOWN;
     let no_record = log.is_empty() && !new_key;
@@ -1193,6 +1197,30 @@ pub fn plan_vote_floor(
         None if stored > 0 => VoteFloorPlan::Floor(stored),
         None => VoteFloorPlan::None,
     }
+}
+
+/// A start writes its first snapshot before anything is signed, so a vote log that
+/// names a vote beside no snapshot has lost it. Timeouts alone do not refuse: their
+/// floor is restored.
+/// Call before anything is written.
+pub fn refuse_votes_without_snapshot(
+    vote_log_path: &Path,
+    snapshot: Option<&ConsensusSnapshot>,
+) -> io::Result<()> {
+    if snapshot.is_some() {
+        return Ok(());
+    }
+    let record = load_vote_log_or_empty(vote_log_path)?;
+    if record.last_voted_view == 0 && record.last_commit_voted_view == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "vote log records R1 view {} / R2 view {} but no consensus snapshot exists; refusing unsafe fresh start",
+            record.last_voted_view, record.last_commit_voted_view
+        ),
+    ))
 }
 
 /// A Profile-1 validator that lost its vote log but not its snapshot does not
@@ -1797,6 +1825,25 @@ pub fn restart_lock(
     Ok(lock)
 }
 
+/// Ruling 60, amendment 1, point 3 (ii): the lock file is on disk before the
+/// first CommitVote is recorded, so a vote log that names one beside no lock
+/// file has lost it, whatever the snapshot's lock is. Round-1 votes and Timeouts
+/// alone need none. Call before anything is written.
+pub fn refuse_missing_lock_file(vote_log_path: &Path) -> Result<(), String> {
+    let voted = load_vote_log_or_empty(vote_log_path)
+        .map_err(|error| error.to_string())?
+        .last_commit_voted_view;
+    let lock = load_durable_lock(vote_log_path).map_err(|error| error.to_string())?;
+    if voted == 0 || lock.is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "the vote log records a CommitVote in view {voted} but the durable lock {} is missing; do not \
+         delete files, and never put a copy back; {NEW_DIRECTORY_HELP}",
+        durable_lock_path(vote_log_path).display()
+    ))
+}
+
 /// Picks the lock a restart must honour.
 pub fn higher_lock(
     snapshot_lock: QuorumCertificate,
@@ -2273,6 +2320,28 @@ impl VoteLogWriter for FileVoteLog {
             .lock()
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
         let path = durable_lock_path(&self.path);
+        // Never down: the higher lock on disk covers the vote or the commit
+        // this one is written for, so the caller goes on.
+        match load_durable_lock(&self.path) {
+            Ok(Some(on_disk)) if on_disk.view > qc.view => {
+                tracing::warn!(target: "n42::am35", view = qc.view, on_disk = on_disk.view,
+                    "durable lock not lowered: a higher one is on disk");
+                return Ok(());
+            }
+            Ok(Some(on_disk))
+                if on_disk.view == qc.view && on_disk.block_hash != qc.block_hash =>
+            {
+                return Err(ConsensusError::VoteLogFsync(format!(
+                    "the durable lock of view {} names block {}, not {}: kept, no vote",
+                    qc.view, on_disk.block_hash, qc.block_hash
+                )));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(target: "n42::am35", view = qc.view, path = %path.display(), %error,
+                    "the durable lock on disk cannot be read any more: replaced by the lock held now");
+            }
+        }
         let tmp_path = path.with_extension("bin.tmp");
         let mut tmp = File::create(&tmp_path).map_err(map_io_err)?;
         tmp.write_all(&bytes).map_err(map_io_err)?;
@@ -2955,6 +3024,28 @@ mod tests {
         std::fs::write(&path, [0u8; 41]).unwrap();
         let error = classify_journal(&path).unwrap_err().to_string();
         assert!(!error.contains("remove the vote log"), "{error}");
+    }
+
+    /// The lock on disk never goes down; the caller is not refused. A record of
+    /// the same view is rewritten, an unreadable one replaced.
+    #[test]
+    fn the_durable_lock_is_never_lowered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        let on_disk = || load_durable_lock_record(&path).unwrap().unwrap();
+        log.record_lock(&lock_at(9)).unwrap();
+        log.record_lock(&lock_at(4)).unwrap();
+        assert_eq!(on_disk().0, lock_at(9));
+        let ext = n42_consensus::DurableLockExt::default();
+        log.record_lock_ext(&lock_at(9), Some(&ext)).unwrap();
+        let rewritten = n42_consensus::RestoredLockExt::Present(ext);
+        assert_eq!(on_disk(), (lock_at(9), rewritten));
+        log.record_lock(&lock_at(10)).unwrap();
+        assert_eq!(on_disk().0, lock_at(10));
+        std::fs::write(durable_lock_path(&path), b"torn").unwrap();
+        log.record_lock(&lock_at(4)).unwrap();
+        assert_eq!(on_disk().0, lock_at(4));
     }
 
     /// Floor 0 is a statement that survives a restart before the first

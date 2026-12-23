@@ -9526,6 +9526,24 @@ mod tests {
         }
     }
 
+    /// A reply with a CommitQC that this node asked for is not lost silently.
+    #[test]
+    fn an_asked_commit_carries_a_certificate() {
+        let event = NetworkEvent::Gov5CommitQcResponse {
+            source: PeerId::random(),
+            request: CommitQcRequest {
+                number: 0,
+                hash: B256::ZERO,
+            },
+            outcome: Gov5CommitQcOutcome::Failed {
+                error: String::new(),
+                unsupported: false,
+            },
+        };
+        assert!(event_carries_certificates(&event));
+        assert!(event_uses_data_backlog(&event));
+    }
+
     #[test]
     fn test_claimed_validator_index_parses_expected_format() {
         assert_eq!(claimed_validator_index("n42/1.0.0/v7"), Some(7));

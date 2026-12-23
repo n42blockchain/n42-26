@@ -374,7 +374,15 @@ impl ConsensusService {
         };
         match rounds.record(nonce, counted.member, counted.cert_view, counted.enter) {
             RecordOutcome::Completed(floor) => {
-                match self.engine.adopt_view_report_floor(floor.floor) {
+                let taken = self
+                    .snapshot_before_vote_floor()
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        self.engine
+                            .adopt_view_report_floor(floor.floor)
+                            .map_err(|e| e.to_string())
+                    });
+                match taken {
                     Ok(Some(effective)) => {
                         info!(
                             target: "n42::cl::rejoin",
@@ -401,7 +409,13 @@ impl ConsensusService {
                     Err(e) => {
                         // Not taken: keep abstaining and collect again.
                         error!(target: "n42::cl::rejoin", floor = floor.floor, error = %e, "V14-1: the collected floor was not taken; still abstaining");
-                        rounds.reset();
+                        if let Some(rounds) = self
+                            .view_report
+                            .as_mut()
+                            .and_then(|node| node.rounds.as_mut())
+                        {
+                            rounds.reset();
+                        }
                     }
                 }
             }

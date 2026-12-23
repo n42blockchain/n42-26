@@ -118,6 +118,7 @@ impl ConsensusEngine {
         }
         let set = self.resolve_qc_validator_set(qc)?;
         super::quorum::verify_qc_with_profile(qc, set, self.signing_profile)?;
+        self.note_seen_qc(qc);
         self.note_verified_qc(qc);
         self.jump_to_verified_qc(qc, qc.view, QcDomain::Unknown)
     }

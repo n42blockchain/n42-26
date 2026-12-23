@@ -242,6 +242,13 @@ impl ConsensusEngine {
                 "leader already commit-voted or timed out in this view (E7a); suppressing R2 self-vote");
             return Ok(());
         }
+        if self
+            .prepare_qc
+            .as_ref()
+            .is_some_and(|qc| self.lock_forks_from(qc))
+        {
+            return Ok(());
+        }
         // devlog-283: the leader's own commit vote must extend the committed
         // head too.
         if !self.committed_head_gate("leader_commit_vote", view, block_hash, || {

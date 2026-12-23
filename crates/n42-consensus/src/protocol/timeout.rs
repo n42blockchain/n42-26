@@ -744,6 +744,9 @@ impl ConsensusEngine {
         // Nothing to adopt: skip the BLS work for the common duplicate copy.
         if high_qc.view <= self.round_state.locked_qc().view {
             self.keep_commit_while_abstaining(high_qc);
+            if self.may_be_new_commit(high_qc) && self.verify_stale_tc(target, tc).is_ok() {
+                self.note_verified_qc(high_qc);
+            }
             return;
         }
         match self.verify_stale_tc(target, tc) {

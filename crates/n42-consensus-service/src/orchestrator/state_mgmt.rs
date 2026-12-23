@@ -1,3 +1,4 @@
+use super::unnamed::NamedBy;
 use super::{BlockDataBroadcast, CommittedBlock, ConsensusService};
 use crate::persistence::{self, ConsensusSnapshot};
 use alloy_primitives::B256;
@@ -57,6 +58,10 @@ const DEFAULT_SYNC_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 const MIN_COMMITTED_BLOCKS: usize = 64;
 
 const MAX_SYNC_BLOCKS: usize = 128;
+
+/// How soon a peer is asked again for its highest CommitQC while none is known
+/// here.
+const COMMIT_ASK_EVERY: Duration = Duration::from_secs(2);
 
 fn sync_response_fits_frame(response: &BlockSyncResponse) -> bool {
     bincode::serialized_size(response)
@@ -193,6 +198,52 @@ impl ConsensusService {
         if let Some(ref staking_sink) = self.staking_sink {
             staking_sink.save();
         }
+    }
+
+    /// Writes and syncs the first snapshot of a data directory. The node calls it
+    /// after the restart view is set and before anything is signed; an error
+    /// refuses the start. A snapshot that is there stays, and an abstaining
+    /// member, which signs nothing, writes none.
+    pub fn save_first_snapshot(&self) -> std::io::Result<()> {
+        if self.engine.is_abstaining() {
+            return Ok(());
+        }
+        self.write_first_snapshot()
+    }
+
+    /// The first snapshot of an abstaining member: on disk before it takes a vote
+    /// floor, since a commit above the floor ends the abstention and a vote can
+    /// follow in the same event. Never beside a vote on record: a start refuses
+    /// that directory.
+    pub(super) fn snapshot_before_vote_floor(&self) -> std::io::Result<()> {
+        let voted = self
+            .engine
+            .last_voted_view()
+            .max(self.engine.last_commit_voted_view());
+        if voted > 0
+            && let Some(path) = &self.state_file
+            && !path.try_exists()?
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("a vote in view {voted} is on record and no consensus snapshot exists"),
+            ));
+        }
+        self.write_first_snapshot()
+    }
+
+    fn write_first_snapshot(&self) -> std::io::Result<()> {
+        let Some(path) = &self.state_file else {
+            return Ok(());
+        };
+        if path.try_exists()? {
+            return Ok(());
+        }
+        let snapshot = self.build_snapshot();
+        persistence::save_consensus_state(path, &snapshot)?;
+        self.note_persisted_view(snapshot.current_view);
+        info!(target: "n42::cl::sync", view = snapshot.current_view, "first consensus snapshot written");
+        Ok(())
     }
 
     /// Persists consensus state on shutdown, including consecutive_timeouts.
@@ -553,8 +604,82 @@ impl ConsensusService {
         let peer = peers[(self.gov5_execution_pull_rounds as usize) % peers.len()];
         self.gov5_execution_pull_rounds = self.gov5_execution_pull_rounds.wrapping_add(1);
         self.remember_h2_v4_block_view(block_hash, view);
-        self.unnamed.note_certified(block_hash);
+        self.name_block(block_hash, NamedBy::Certificate);
+        if self.h2_v4_unbound_blocks.contains_key(&block_hash) {
+            self.unnamed.note_released();
+        }
         self.request_h2_v4_gov5_block(peer, block_hash);
+    }
+
+    /// Ruling 60: asks a connected peer, in turn, for the committed head's block
+    /// when it is not here, or for the block missing between it (genesis before
+    /// the first commit) and the held vote's or the lock's block. On every
+    /// re-check tick and when a peer connects, also while no vote is held. A
+    /// request in flight or a body already held is not asked for again, and a
+    /// far gap stays with the range client.
+    pub(super) fn fetch_committed_head_gap(&mut self) {
+        if self.h2_v4_identity.is_none() {
+            return;
+        }
+        let gap = self.engine.committed_head_missing_link();
+        self.committed_head_gap = gap.map(|(block_hash, _)| block_hash);
+        let Some((block_hash, view)) = gap else {
+            return;
+        };
+        if view == 0 && self.range_catchup.is_active() {
+            return;
+        }
+        let mut peers: Vec<PeerId> = self.connected_peers.iter().copied().collect();
+        if peers.is_empty() {
+            return;
+        }
+        peers.sort();
+        let peer = peers[(self.gov5_execution_pull_rounds as usize) % peers.len()];
+        self.gov5_execution_pull_rounds = self.gov5_execution_pull_rounds.wrapping_add(1);
+        // View 0: only its child names it.
+        if view > 0 || !self.h2_v4_block_views.contains_key(&block_hash) {
+            self.remember_h2_v4_block_view(block_hash, view);
+        }
+        if view > 0 {
+            // A checked certificate gave the view.
+            self.name_block(block_hash, NamedBy::Certificate);
+        } else if self.engine.committed_head_held_block() != Some(block_hash) {
+            // A block below names it: the commit's, the lock's or an executed
+            // one's child. A held vote's own block has its proposal's word only.
+            self.name_block(block_hash, NamedBy::Descendant);
+        }
+        if self.h2_v4_unbound_blocks.contains_key(&block_hash) {
+            self.unnamed.note_released();
+        }
+        self.request_h2_v4_gov5_block(peer, block_hash);
+    }
+
+    /// Ruling 60: while no commit is known here, asks every connected peer for its
+    /// highest CommitQC, at once when it connects and again every
+    /// [`COMMIT_ASK_EVERY`].
+    pub(super) fn ask_for_commit(&mut self) {
+        if self.h2_v4_identity.is_none() {
+            return;
+        }
+        if !self.engine.wants_commit() {
+            self.commit_asked.clear();
+            return;
+        }
+        self.commit_asked
+            .retain(|peer, _| self.connected_peers.contains(peer));
+        for peer in &self.connected_peers {
+            if self
+                .commit_asked
+                .get(peer)
+                .is_some_and(|at| at.elapsed() < COMMIT_ASK_EVERY)
+            {
+                continue;
+            }
+            self.commit_asked.insert(*peer, Instant::now());
+            if let Err(error) = self.network.request_gov5_commit_qc(*peer, 0, B256::ZERO) {
+                debug!(target: "n42::cl::committed_head", %peer, %error, "could not ask for a CommitQC");
+            }
+        }
     }
 
     /// Re-arms the gov5 execution pull while execution stays behind. Called

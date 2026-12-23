@@ -152,11 +152,19 @@ impl ConsensusEngine {
             // is not known.
             let floor = floor
                 .max(engine.round_state.vote_floor())
-                .max(engine.entered_or_entering_view())
+                .max(engine.entered_or_known_view())
                 .max(engine.collected_floor.unwrap_or(0));
             engine.collected_floor = Some(floor);
             Ok(Some(floor))
         })
+    }
+
+    /// The view entered or being entered, or the one after the highest commit that
+    /// the committed-head rule knows and the engine has not entered yet.
+    fn entered_or_known_view(&self) -> ViewNumber {
+        let known = self.committed_head.known_commit();
+        self.entered_or_entering_view()
+            .max(known.map_or(0, |qc| qc.view.saturating_add(1)))
     }
 
     /// The floor collected from view reports while this node still abstains.
@@ -267,7 +275,7 @@ impl ConsensusEngine {
         // No vote in a view that this node was in before it could sign, nor in
         // one that this key is seen to have signed in.
         let floor = collected
-            .max(self.entered_or_entering_view())
+            .max(self.entered_or_known_view())
             .max(self.abstention.own_timeout_view);
         if let Err(error) = self.vote_log.record_vote_floor(floor) {
             tracing::error!(target: "n42::cl::rejoin", floor, %error, "V14-1: failed to journal the vote floor; still abstaining");

@@ -446,6 +446,66 @@ fn the_cp1_anchor_qc_seeds_only_when_bound_to_the_node_snapshot() {
     );
 }
 
+/// As a source of the committed head the anchor needs the chain, the genesis and
+/// its QC only: a node whose canonical block at its height is another one still
+/// offers it. A record that cannot be read is not an absent one.
+#[test]
+fn the_anchor_names_its_commit_whatever_block_is_canonical_there() {
+    let run = Run::new(3, 1);
+    let written = run.init(&[], &["PATH", "HOME"]).unwrap();
+    let genesis_hash = run.fixture.chain.genesis_hash;
+    let read = |chain_id, held: Option<B256>| {
+        cp1_anchor::Cp1Anchor::read_committed_anchor(
+            &written.node_dir,
+            chain_id,
+            genesis_hash,
+            |_| held,
+        )
+    };
+    for held in [None, Some(B256::repeat_byte(4))] {
+        let record = read(1144, held).unwrap();
+        assert_eq!(record.height, Some(4));
+        assert_eq!(record.view, Some(written.anchor.anchor_qc_view));
+        let qc = record.qc.unwrap();
+        assert_eq!(qc.block_hash, written.anchor.anchor_block_hash);
+    }
+    let error = read(1145, None).unwrap().qc.unwrap_err();
+    assert!(error.contains("this node runs chain 1145"), "{error}");
+    // A QC that does not decode leaves its view and height known.
+    let mut record = written.anchor.clone();
+    record.anchor_qc = Some(serde_json::json!("0x0102"));
+    record.write(&written.node_dir).unwrap();
+    let got = read(1144, None).unwrap();
+    assert_eq!(got.view, Some(written.anchor.anchor_qc_view));
+    assert!(got.qc.is_err());
+    let path = cp1_anchor::Cp1Anchor::path(&written.node_dir);
+    std::fs::write(&path, b"{").unwrap();
+    let got = read(1144, None).unwrap();
+    assert!(got.qc.is_err() && got.view.is_none());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(read(1144, None), None);
+}
+
+/// Fixed bytes of a record as the init writes it now: it must be read, and its
+/// QC must verify under the fixture's genesis set. A red test here is a changed
+/// format: nodes started from the old record would wait.
+#[test]
+fn the_stored_anchor_record_is_still_read_and_verified() {
+    use n42_consensus::protocol::quorum::{ConsensusSigningProfile, verify_commit_qc_with_profile};
+    let fixture = Fixture::new(3, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let text = include_str!("../testdata/cp1_anchor_record_v1.json");
+    std::fs::write(cp1_anchor::Cp1Anchor::path(dir.path()), text).unwrap();
+    let genesis_hash = fixture.chain.genesis_hash;
+    let record =
+        cp1_anchor::Cp1Anchor::read_committed_anchor(dir.path(), 1144, genesis_hash, |_| None)
+            .unwrap();
+    assert_eq!(record.height, Some(4));
+    let qc = record.qc.unwrap();
+    let profile = ConsensusSigningProfile::H2V4(fixture.chain.identity());
+    verify_commit_qc_with_profile(&qc, &fixture.chain.validators, &B256::ZERO, profile).unwrap();
+}
+
 #[test]
 fn a_validly_signed_anchor_qc_on_an_unlinked_block_is_not_adopted() {
     // A bundle with the same pivot whose anchor QC names block P+2: validly
@@ -870,6 +930,43 @@ fn a_bundle_start_needs_its_bound_anchor_qc() {
         assert!(error.contains("CP1 anchor QC not adopted"), "{error}");
         assert!(error.contains(reason), "{error}");
         assert!(error.contains("a vote floor above every view"), "{error}");
+    }
+}
+
+/// The committed head is offered the anchor at every start, also one that cannot
+/// be read; the engine adopts it only while its lock is genesis and it binds.
+#[test]
+fn the_anchor_is_a_committed_head_source_beside_any_lock() {
+    use cp1_anchor::{StartAnchor, start_anchor};
+    use n42_consensus_service::committed_head_resolver::AnchorRecord;
+    let qc = n42_primitives::consensus::QuorumCertificate::genesis();
+    let bound = || Ok(Some(qc.clone()));
+    let read = Some(AnchorRecord::from(qc.clone()));
+    let unread = AnchorRecord {
+        height: None,
+        view: None,
+        qc: Err("not JSON".to_owned()),
+    };
+    assert_eq!(
+        start_anchor(bound(), read.clone(), true, true),
+        Ok(StartAnchor {
+            adopt: Some(qc.clone()),
+            committed: read.clone(),
+        })
+    );
+    for unbound in [bound(), Ok(None), Err("not P+1".to_owned())] {
+        if unbound != bound() {
+            start_anchor(unbound.clone(), read.clone(), true, true).unwrap_err();
+        }
+        for committed in [read.clone(), None, Some(unread.clone())] {
+            assert_eq!(
+                start_anchor(unbound.clone(), committed.clone(), false, true),
+                Ok(StartAnchor {
+                    adopt: None,
+                    committed,
+                })
+            );
+        }
     }
 }
 

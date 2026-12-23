@@ -321,3 +321,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-300-unnamed-blocks-20261223](docs/devlog-300-unnamed-blocks-20261223.md) — Profile 1: at most one block per near view is executed before a signed proposal, a certificate or a certified child names it
 - [devlog-303-rocksdb-write-wait-20261223](docs/devlog-303-rocksdb-write-wait-20261223.md) — a RocksDB write does not wait on the memtable budget; what bounds the memory instead
 - [devlog-304-floor-covers-arrived-messages-20261223](docs/devlog-304-floor-covers-arrived-messages-20261223.md) — an abstaining validator handles every message that has arrived before it signs again; the vote floor covers what they show
+- [devlog-305-first-commit-20261223](docs/devlog-305-first-commit-20261223.md) — before the first commit genesis is the committed head; at a start the highest verified source counts and lower ones never hold a vote

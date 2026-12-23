@@ -1411,3 +1411,99 @@ async fn the_true_body_comes_while_other_bytes_wait() {
         assert!(t.voted(blocks[1].hash()), "{road}");
     }
 }
+
+/// Names one block as the one the committed-head rule waits for.
+#[derive(Debug)]
+struct Gap(B256, u64);
+
+impl n42_consensus::committed_head::CommittedHeadResolver for Gap {
+    fn verdict(&self, _: B256, _: Option<B256>) -> n42_consensus::committed_head::Verdict {
+        n42_consensus::committed_head::Verdict::Allow
+    }
+    fn child_verdict(&self, _: B256) -> n42_consensus::committed_head::Verdict {
+        n42_consensus::committed_head::Verdict::Allow
+    }
+    fn missing_link(&self, _: B256, _: Option<B256>) -> Option<(B256, u64)> {
+        Some((self.0, self.1))
+    }
+}
+
+/// The block that the committed-head rule asks for is named, by its certificate
+/// or by its child: a body held here runs, pushed or sent as a Gov5 block.
+#[tokio::test]
+async fn the_block_the_committed_head_waits_for_runs_when_it_is_held() {
+    for view in [1, 0] {
+        for pushed in [true, false] {
+            let mut t = fleet(1, 1, false);
+            let blocks = t.blocks(1, 2);
+            t.push(&blocks[0]).await;
+            if pushed {
+                t.push(&blocks[1]).await;
+                // The first body of a view runs unnamed; the second is dropped or
+                // held, so its body is put where one waits for its name.
+                let rlp = gov5_wire_block(&blocks[1].encode(), blocks[1].header.beneficiary);
+                t.orch
+                    .h2_v4_unbound_blocks
+                    .insert(blocks[1].hash(), (t.peer, rlp));
+            } else {
+                t.gov5(&blocks[1], false).await;
+            }
+            t.settle().await;
+            assert_eq!(t.el.started(), [blocks[0].hash()]);
+            assert!(t.orch.h2_v4_unbound_blocks.contains_key(&blocks[1].hash()));
+            t.orch
+                .engine
+                .set_committed_head_resolver(Arc::new(Gap(blocks[1].hash(), view)));
+            t.orch.fetch_committed_head_gap();
+            t.settle().await;
+            assert_eq!(
+                t.el.started(),
+                [blocks[0].hash(), blocks[1].hash()],
+                "view {view}, pushed {pushed}"
+            );
+        }
+    }
+}
+
+/// Makes the member withhold the certificate of `block` in `view`.
+fn withhold(t: &mut Fleet, dir: &std::path::Path, view: u64, block: B256) {
+    let (journal, _) =
+        crate::block_journal::BlockJournal::open(dir.join("blocks.journal")).unwrap();
+    let log = crate::persistence::FileVoteLog::open(dir.join("vote_log.bin"))
+        .unwrap()
+        .with_block_journal(Arc::new(journal));
+    t.orch.engine.set_vote_log(Arc::new(log));
+    let entry = n42_consensus::EntryCertificate::Qc(t.qc(view, block));
+    t.orch.engine.restore_view_entry(Some(entry), true);
+    t.orch.restore_restart_view().unwrap();
+    assert!(t.orch.engine.withholds_certificate());
+}
+
+/// The block of a withheld certificate is named by it: a body held here runs, and
+/// a child that waited for it goes on.
+#[tokio::test]
+async fn the_block_of_a_withheld_certificate_runs_when_it_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = fleet(1, 1, false);
+    let blocks = t.blocks(1, 2);
+    t.push(&blocks[0]).await;
+    t.gov5(&blocks[1], false).await;
+    t.settle().await;
+    assert_eq!(t.el.started(), [blocks[0].hash()]);
+    withhold(&mut t, dir.path(), 1, blocks[1].hash());
+    t.orch.fetch_withheld_block();
+    t.settle().await;
+    assert_eq!(t.el.started(), [blocks[0].hash(), blocks[1].hash()]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = fleet(2, 1, true);
+    let blocks = chain(&t, 2, |n| n + 1);
+    t.propose(2, blocks[1].hash()).await;
+    t.gov5(&blocks[1], false).await;
+    t.settle().await;
+    withhold(&mut t, dir.path(), 1, blocks[0].hash());
+    assert!(t.orch.unnamed.holds(&blocks[1].hash()));
+    t.orch.fetch_withheld_block();
+    assert!(!t.orch.unnamed.holds(&blocks[1].hash()));
+    assert!(t.fetches().contains(&blocks[0].hash()));
+}

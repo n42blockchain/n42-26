@@ -3067,6 +3067,14 @@ fn main() {
                 vote_log_path.display()
             )
         })?;
+        if !observer_mode {
+            persistence::refuse_votes_without_snapshot(&vote_log_path, snapshot.as_ref())
+                .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        }
+        if profile1_node && !observer_mode && !follower_mode {
+            persistence::refuse_missing_lock_file(&vote_log_path)
+                .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        }
         let journal_state = if profile1_node {
             persistence::journal_beside_snapshot(journal_state, snapshot.as_ref())
         } else {
@@ -5077,16 +5085,9 @@ fn main() {
                     engine.set_timeout_floor(last_timeout_view_from_disk);
                     engine
                 } else {
-                    // A timeout view alone does not refuse the start: Timeouts
-                    // may precede the first snapshot (AM43 rule 3, AM42 item
-                    // 1); its floor is restored below.
-                    if last_voted_view_from_disk != 0 || last_commit_voted_view_from_disk != 0 {
-                        return Err(eyre::eyre!(
-                            "vote log records R1 view {} / R2 view {} but no consensus snapshot exists; refusing unsafe fresh start",
-                            last_voted_view_from_disk,
-                            last_commit_voted_view_from_disk
-                        ));
-                    }
+                    // Votes on record were refused above
+                    // (`refuse_votes_without_snapshot`); a timeout view alone is
+                    // restored below.
                     info!(target: "n42::cli", "no consensus snapshot found, starting fresh");
                     let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
                         my_index,
@@ -5298,20 +5299,30 @@ fn main() {
                 // the floor above is journalled before it, and a snapshot
                 // carries the durable lock, which stays genesis until this
                 // node's first CommitVote or commit (AM35).
-                let cp1_anchor_qc = if profile1_node && consensus_engine.locked_qc().view == 0 {
-                    cp1_anchor::require_anchor_qc(
+                // The committed head is offered the anchor at every start.
+                let cp1_anchor_qc = if profile1_node {
+                    let chain_id = full_node.provider.chain_spec().chain().id();
+                    let canonical = |number| full_node.provider.block_hash(number).ok().flatten();
+                    cp1_anchor::start_anchor(
                         cp1_anchor::Cp1Anchor::read_bound_anchor_qc(
                             &data_dir,
-                            full_node.provider.chain_spec().chain().id(),
+                            chain_id,
                             genesis_hash,
                             qmdb_execution_base,
-                            |number| full_node.provider.block_hash(number).ok().flatten(),
+                            canonical,
                         ),
+                        cp1_anchor::Cp1Anchor::read_committed_anchor(
+                            &data_dir,
+                            chain_id,
+                            genesis_hash,
+                            canonical,
+                        ),
+                        consensus_engine.locked_qc().view == 0,
                         cp1_start.is_some(),
                     )
                     .map_err(|error| eyre::eyre!(error))?
                 } else {
-                    None
+                    cp1_anchor::StartAnchor::default()
                 };
 
                 let tx_chan_size = if low_mem { 256 } else { 4096 };
@@ -5643,7 +5654,7 @@ fn main() {
                             },
                             snapshot_commit: seed_snapshot_commit.clone(),
                             lock: durable_lock_record.as_ref().map(|(qc, _)| qc.clone()),
-                            cp1_anchor: cp1_anchor_qc.clone(),
+                            cp1_anchor: cp1_anchor_qc.committed.clone(),
                             head: (consensus_head_number > 0).then_some(consensus_head_hash),
                             chain_has_blocks: consensus_head_number > 0,
                         };
@@ -5685,13 +5696,17 @@ fn main() {
                                 .with_reseed(identity, initial_validator_set.clone())
                                 .with_store_head(store_head)
                                 .with_divergence_flag(divergence_flag)
-                                // 12-17 ruling: the other verified sources
-                                // (above C: pending, decided from the own
-                                // store at once; below: conflict check).
+                                .with_start(seed.commit, inputs.head)
+                                .with_anchor_height(
+                                    cp1_anchor_qc.committed.as_ref().and_then(|at| at.height),
+                                )
+                                // Ruling 60: C is the highest verified
+                                // source; the others are checked against it
+                                // and hold no vote.
                                 .with_seed_sources(seed.others),
                         ));
                     }
-                    if let Some(qc) = cp1_anchor_qc.clone() {
+                    if let Some(qc) = cp1_anchor_qc.adopt.clone() {
                         orchestrator = orchestrator.with_cp1_anchor_qc(qc);
                     }
                     // CP1 next-block amendment: block P+1 stored by the
@@ -5945,6 +5960,12 @@ fn main() {
                     &restart,
                     orchestrator.restored_lock_record_marked(),
                 )?;
+                // Before the orchestrator runs, so before the first vote.
+                if !follower_mode {
+                    orchestrator.save_first_snapshot().map_err(|e| {
+                        eyre::eyre!("refusing to start: cannot write the first consensus snapshot: {e}")
+                    })?;
+                }
                 let orchestrator = orchestrator;
 
                 task_executor.spawn_critical_task(
@@ -6951,6 +6972,28 @@ mod am50_start_guard_tests {
         assert!(body.find("persistence::operator_vote_floor_from_env()").unwrap() < refused);
         assert!(refused < body.find("persistence::begin_vote_floor_request(").unwrap());
         assert!(refused < body.find("persistence::FileVoteLog::open(").unwrap());
+        // Votes without a snapshot are refused before anything is written, and
+        // the first snapshot is written before the orchestrator runs.
+        let unsaved = body
+            .find("persistence::refuse_votes_without_snapshot(")
+            .expect("missing snapshot refused");
+        assert!(unsaved < refused);
+        assert!(body[..unsaved].trim_end().ends_with("if !observer_mode {"));
+        let first = body
+            .find("orchestrator.save_first_snapshot()")
+            .expect("first snapshot wired");
+        assert!(restart < first);
+        assert!(first < restart + body[restart..].find("orchestrator.run().await").unwrap());
+        // So does a lost lock file.
+        let lost = body
+            .find("persistence::refuse_missing_lock_file(")
+            .expect("lock file check wired");
+        assert!(
+            body[..lost]
+                .trim_end()
+                .ends_with("if profile1_node && !observer_mode && !follower_mode {")
+        );
+        assert!(lost < refused);
         // The stored header views are checked before the floor is planned and
         // journalled (devlog-294).
         let stored = body
@@ -7049,7 +7092,17 @@ mod am50_start_guard_tests {
         assert!(journalled < end && end < set);
         // The CP1 anchor is required by the restored lock, not by a missing
         // journal or snapshot (devlog-289).
-        assert!(body.contains("if profile1_node && consensus_engine.locked_qc().view == 0 {"));
+        let anchor = body.find("let cp1_anchor_qc = if profile1_node {").unwrap();
+        let read: String = body[anchor..].split_whitespace().collect();
+        let end = read.find("StartAnchor::default()").unwrap();
+        assert!(
+            read[..end].contains("),consensus_engine.locked_qc().view==0,cp1_start.is_some(),)")
+        );
+        // The committed head is offered it at every start (ruling 60).
+        assert!(body.contains("cp1_anchor: cp1_anchor_qc.committed.clone(),"));
+        assert!(body.contains(".with_start(seed.commit, inputs.head)"));
+        assert!(body.contains("cp1_anchor_qc.committed.as_ref().and_then(|at| at.height),"));
+        assert!(body.contains("if let Some(qc) = cp1_anchor_qc.adopt.clone() {"));
         let restore = body.find("orchestrator.restore_restart_view()").unwrap();
         let guard = body
             .find("refuse_profile1_unverified_restart(\n                    profile1_node,")
