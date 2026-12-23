@@ -57,18 +57,37 @@ with a block-number override far above the head.
 counts first: block P+1 may ask for P-255..=P (1..=P on a shorter chain, block 0 is the genesis), and the refusal names the
 number found, the number needed and the lowest missing block.
 
-The gov5 head import (`--header`, chain 94) has the head's header only. It is not a bundle, so it is not refused; it
-prints a warning with the two numbers. Before patch 23 such a node executed a BLOCKHASH of an older block to zero.
+### The gov5 head import (`--header`, chain 94)
 
-What that means for such a datadir (found by review, by reading; Profile 1 refuses this import and is not affected):
+It used to write the head's header only, so the first block that asked for an older hash stopped such a node for good:
+nothing fills in headers below the head, catch-up tries again after each cool-down, and a restart does not help. With
+more than f members in that state one transaction can stop the chain (before patch 23 they agreed on the wrong zero).
+Profile 1 refuses this import and was never affected. Now:
 
-- If a block among the next 255 asks for a header it lacks, the node stops before that block for good. Nothing fills
-  in headers below the head; range catch-up tries again after each cool-down, and a restart does not help. When that
-  block is also the locked one, the journal replay refuses the start. It needs a new datadir from a later head.
-- If more than f members start this way at the same head, one such transaction can stop the chain: their builders fail
-  on it, and they cannot import it from another leader. Before, they agreed on the wrong zero. So start at most f
-  members of a chain this way within 256 blocks, or use a checkpoint bundle. Not changed in the builder: skipping the
-  transaction would help only where every leader lacks the header.
+- `--ancestor-headers FILE` takes gov5's canonical header RLPs, one hex string per line, in any order: every block
+  max(1, N-255)..=N-1 for head N. Each is decoded and must re-encode to itself, and they must link by hash up to the
+  head's parent. They are stored with their real hash and are found by hash. They get no body indices, unlike the
+  ancestors of a bundle: their bodies are unknown, and JSON-RPC must not show them as empty blocks.
+- Without the file, with a header missing, or with a broken link, the init is refused before the datadir is touched. The
+  message has the number found, the number needed, the range, the lowest missing block and the way out.
+- `--allow-missing-ancestor-headers` goes on without them, with a warning. It is for a node that does not vote.
+- An init on a datadir that is already at the head compares the stored hashes too: a datadir written without the
+  ancestors does not get them later, and says so.
+
+### A node that may vote does not start on such a datadir
+
+`n42_node::header_window`. A node that is neither an observer nor a follower reads the stored hashes of max(1, H-255)..=H
+for its head H and refuses to start when one is absent or zero. There is no marker: datadirs of the old import are
+caught, and the check passes by itself once the head is 255 blocks past the import.
+
+- It runs before the node command, on a read-only open of the database and the static files, so before the vote log, the
+  floor request and the engine. reth's builder does not give out the database it opens; hence the extra open, which is
+  closed again before reth opens it.
+- H is the `Finish` checkpoint, the block reth starts from. An append syncs the static files before the database commit,
+  and an unwind cuts them after it, so the headers reach H. If they do not, H is where they end: reth unwinds to there.
+- A file or a database that cannot be read as a crash left it does not refuse the start. The check then runs after reth has
+  repaired the datadir, before the engine and consensus start. It also runs there when the repair changed the head. In
+  this one case the vote log file and a floor request can exist already; nothing has been signed.
 
 ## Tests
 
@@ -80,13 +99,26 @@ What that means for such a datadir (found by review, by reading; Profile 1 refus
   layer that gives the engine's literal answer. The observer's imports, the transaction-pool prewarm and the two
   start-up roads were checked by reading only.
 - `bin/n42-node/src/cp1/tests.rs`: 255 headers, a gap, a header named twice, chains shorter than the window.
+- `scripts/test_apply_reth_patches.py`: `check-reth-source.sh` prints the patch set it matched and stops with both hashes
+  at another one; the lock names the patches of this repository.
+- `init_snapshot_tests.rs`: the head import on a small gov5 chain, each refusal with no datadir left behind, every hash
+  read back, the switch; the start check on no datadir, genesis only, a short chain, a long chain, a bundle import, an old
+  head import up to the block where it passes, and what a crash leaves.
 
 ## On merge
 
-The patch set has 23 patches, sha256 `5c997d971fe369068b6e60bf49211bcd1b30e9163571ba4530d4d458f9bcbe18`; the adapted source
-listing is `d97d585c404b07f624b033d91de9a4f2a8fc074b1fc8a992a6dcc92585eab8af`. Its entry in `reth-source.lock` has no
-commit, because the adapted branch no longer exists (devlog-281).
+The patch set has 23 patches, sha256 `e39e134197b38a89ad82e15feff86b8964314508e5725378abe0791f0edd8eea`; the adapted source
+listing is `cf8f8d01e6f4227adcdc0372602b10566ee5b7bc82f000d307a71bf71be271a6`. `reth-source.lock` has the first as
+`patch_set_sha256`; `check-reth-source.sh` computes it from `patches/` and stops with both values when they differ. The
+last patch has no commit in the lock, because the adapted branch no longer exists (devlog-281).
 
-The shared adapted source and the lock must change together: `check-reth-source.sh` refuses 22 patches against the new
-lock and 23 against the old one. A build of an older branch over the patched source gets the new behaviour as well, so a
-pin that must stay as it was needs a source with 22 patches.
+The patch adds the constant `reth_evm::database::UNKNOWN_BLOCK_HASH_IS_ERROR`, and `n42-node` asserts it at compile time.
+A build against a source with 22 patches fails:
+
+```
+error[E0425]: cannot find value `UNKNOWN_BLOCK_HASH_IS_ERROR` in module `reth_evm::database`
+```
+
+The source with 22 patches (`.artifacts/pin-mx7702b/reth`) stays as it is for the pin 675a9448. The source of main is
+`.artifacts/reth-p23/reth`, with the worktrees beside it. The other way round is not caught by the compiler: an older
+branch builds over 23 patches and gets the new behaviour, but its `check-reth-source.sh` refuses that source.
