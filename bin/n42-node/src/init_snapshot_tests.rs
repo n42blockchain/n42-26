@@ -1092,6 +1092,20 @@ fn the_start_check_after_a_crash() {
     assert_eq!(check_datadir(datadir.0.db_ref(), &datadir.1).unwrap(), None);
 }
 
+/// A first start that died after it made the database file and before it made the
+/// tables: nothing is refused, reth makes the tables at the next start.
+#[test]
+fn the_start_check_leaves_a_database_without_tables_to_reth() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let args = || reth_db::mdbx::DatabaseArguments::new(Default::default());
+    drop(reth_db::create_db(&db, args()).unwrap());
+    assert!(db.join("mdbx.dat").exists());
+    let checked =
+        n42_node::header_window::check_datadir_at(&db, args(), &dir.path().join("static_files"));
+    assert_eq!(checked.unwrap(), None);
+}
+
 /// A gov5 chain of `number` empty blocks with what the head import reads.
 struct Gov5Chain {
     root: tempfile::TempDir,

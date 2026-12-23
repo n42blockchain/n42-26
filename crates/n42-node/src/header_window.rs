@@ -135,10 +135,21 @@ pub fn check_datadir_at(
 
 /// [`check_datadir_at`] on an open database.
 pub fn check_datadir<DB: Database>(db: &DB, static_files: &Path) -> eyre::Result<Option<u64>> {
-    let committed = {
-        let tx = db.tx()?;
-        tx.get::<tables::StageCheckpoints>(StageId::Finish.to_string())?
-            .map_or(0, |checkpoint| checkpoint.block_number)
+    // A first start that died before reth made its tables leaves a database
+    // without them; reth makes them at the next start.
+    let finish = db
+        .tx()
+        .and_then(|tx| tx.get::<tables::StageCheckpoints>(StageId::Finish.to_string()));
+    let committed = match finish {
+        Ok(checkpoint) => checkpoint.map_or(0, |checkpoint| checkpoint.block_number),
+        Err(error) => {
+            tracing::warn!(
+                target: "n42::node",
+                %error,
+                "the database names no head before reth opens it; the BLOCKHASH window is checked after that"
+            );
+            return Ok(None);
+        }
     };
     // A new datadir or genesis only: an empty window, and no file to open.
     if committed == 0 {

@@ -122,3 +122,10 @@ error[E0425]: cannot find value `UNKNOWN_BLOCK_HASH_IS_ERROR` in module `reth_ev
 The source with 22 patches (`.artifacts/pin-mx7702b/reth`) stays as it is for the pin 675a9448. The source of main is
 `.artifacts/reth-p23/reth`, with the worktrees beside it. The other way round is not caught by the compiler: an older
 branch builds over 23 patches and gets the new behaviour, but its `check-reth-source.sh` refuses that source.
+
+## After the second review
+
+- A database file without tables (a first start that died while it made them) no longer refuses the start; the check runs
+  after reth has made them.
+- `apply-reth-patches.sh` refuses when its list of patches and the lock's differ, and its check counts untracked files: a
+  tree with an extra source file does not pass.

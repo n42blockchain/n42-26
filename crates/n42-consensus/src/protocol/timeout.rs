@@ -135,6 +135,7 @@ impl ConsensusEngine {
             // this arm to the implementation). An entry that does not join
             // keeps the arm the entry made (unanchored when this member
             // already sent a Timeout at or above the view).
+            self.note_entering(recovery_view);
             self.advance_to_view(recovery_view)?;
             // Buffered certificates may already have advanced beyond the
             // target. Do not time out that newer view on this older report.

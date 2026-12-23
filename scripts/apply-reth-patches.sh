@@ -45,6 +45,20 @@ names=(
     reth-p1-logs-bloom
     reth-blockhash-unknown-is-error
 )
+# The list above and the lock must name the same series, or a patch that only the
+# lock knows would be neither applied nor checked.
+if ! python3 - "$script_dir/../reth-source.lock" "${names[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+series = [patch["name"] for patch in json.loads(Path(sys.argv[1]).read_text())["patch_series"]]
+sys.exit(series != sys.argv[2:])
+PY
+then
+    echo "The patch list in $0 and patch_series in reth-source.lock differ." >&2
+    exit 1
+fi
 # Later patches may edit lines an earlier patch introduced, so a patch cannot
 # always be reversed on its own against the final tree. Reverse the whole
 # series in opposite order on a temporary index that mirrors the tracked
@@ -54,16 +68,9 @@ series_reverses_to_base() {
     base_tree=$(git -C "$reth_dir" rev-parse "$base_revision^{tree}" 2>/dev/null) || return 1
     index=$(mktemp "${TMPDIR:-/tmp}/n42-reth-check.XXXXXX")
     GIT_INDEX_FILE="$index" git -C "$reth_dir" read-tree HEAD
-    GIT_INDEX_FILE="$index" git -C "$reth_dir" add -u
-    # Files the series creates are untracked on a patched base checkout.
-    local name path
-    for name in "${names[@]}"; do
-        while IFS=$'\t' read -r _ _ path; do
-            if [[ -n "${path:-}" && -e "$reth_dir/$path" ]]; then
-                GIT_INDEX_FILE="$index" git -C "$reth_dir" add -- "$path"
-            fi
-        done < <(git -C "$reth_dir" apply --numstat "$patch_dir/$name.patch")
-    done
+    # Untracked files count as well: those that the series creates, and any
+    # other one makes the tree differ from the base (ignored files do not).
+    GIT_INDEX_FILE="$index" git -C "$reth_dir" add -A
     for ((i = ${#names[@]} - 1; i >= 0; i--)); do
         if ! GIT_INDEX_FILE="$index" git -C "$reth_dir" apply --cached --reverse \
             "$patch_dir/${names[i]}.patch" 2>/dev/null; then
