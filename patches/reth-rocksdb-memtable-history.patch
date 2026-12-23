@@ -28,7 +28,7 @@ index f40520a30..65210c55b 100644
  };
  pub(crate) use provider::{PendingRocksDBBatches, RocksDBWriteCtx};
 diff --git a/crates/storage/provider/src/providers/rocksdb/provider.rs b/crates/storage/provider/src/providers/rocksdb/provider.rs
-index f0d5b50fb..52c177bea 100644
+index f0d5b50fb..f8cbbf090 100644
 --- a/crates/storage/provider/src/providers/rocksdb/provider.rs
 +++ b/crates/storage/provider/src/providers/rocksdb/provider.rs
 @@ -110,6 +110,16 @@ pub struct RocksDBTableStats {
@@ -48,8 +48,14 @@ index f0d5b50fb..52c177bea 100644
  /// Database-level statistics for `RocksDB`.
  ///
  /// Contains both per-table statistics and DB-level metrics like WAL size.
-@@ -189,6 +199,60 @@ const DEFAULT_WRITE_BUFFER_SIZE: usize = 128 << 20;
- /// memtable arena usage exceeds the budget.
+@@ -185,10 +195,65 @@ const DEFAULT_WRITE_BUFFER_SIZE: usize = 128 << 20;
+ 
+ /// Default total `RocksDB` memtable memory budget across column families (4 GiB).
+ ///
+-/// This is a soft limit; with write stalls enabled, `RocksDB` waits for flushes once
+-/// memtable arena usage exceeds the budget.
++/// This is a soft limit: `RocksDB` starts flushes as memtable arena usage nears it, and writes
++/// do not wait for them.
  const DEFAULT_WRITE_BUFFER_MANAGER_SIZE: usize = 4 * 1024 * 1024 * 1024;
  
 +/// Default N42 memtable budget across column families (512 MiB), see [`memtable_budget`].
@@ -75,9 +81,10 @@ index f0d5b50fb..52c177bea 100644
 +/// check history, still charged to the manager, so a node's memtables grow towards
 +/// `2 x 128 MiB` per column family even when it writes little. With a budget, the write buffer
 +/// manager is the budget, each column family's memtable is `budget / 32` (1 to 128 MiB) and
-+/// its history is bounded by [`BOUNDED_MEMTABLE_HISTORY`]. At most one flushed memtable per
-+/// column family then stays charged, which keeps it well under half the budget, so a write
-+/// stalled on the budget always ends with a flush.
++/// its history is bounded by [`BOUNDED_MEMTABLE_HISTORY`]. A single `WriteBatch` goes into one
++/// memtable per column family whatever its size, so large batches can exceed the budget.
++/// Writes are held back while `max_write_buffer_number` memtables of a column family wait to
++/// be flushed, or by too many L0 files or pending compactions; those waits end with the work.
 +fn memtable_budget() -> Option<usize> {
 +    parse_memtable_budget(std::env::var("N42_ROCKSDB_MEMTABLE_MB").ok().as_deref())
 +}
@@ -109,7 +116,18 @@ index f0d5b50fb..52c177bea 100644
  /// Default buffer capacity for compression in batches.
  /// 4 KiB matches common block/page sizes and comfortably holds typical history values,
  /// reducing the first few reallocations without over-allocating.
-@@ -219,6 +283,10 @@ pub struct RocksDBBuilder {
+@@ -197,8 +262,8 @@ const DEFAULT_COMPRESS_BUF_CAPACITY: usize = 4096;
+ /// Default auto-commit threshold for batch writes (512 MiB).
+ ///
+ /// When a batch exceeds this size, it is automatically committed to prevent OOM
+-/// during large bulk writes. Keep this below the `RocksDB` write buffer manager
+-/// budget so stalls can recover without waiting on a single large flush.
++/// during large bulk writes. It bounds what one commit adds to the memtables; writes do not
++/// wait for the write buffer manager's budget.
+ /// The consistency check on startup heals any crash that occurs between auto-commits.
+ const DEFAULT_AUTO_COMMIT_THRESHOLD: usize = 512 * 1024 * 1024;
+ 
+@@ -219,6 +284,10 @@ pub struct RocksDBBuilder {
      log_level: rocksdb::LogLevel,
      block_cache: Cache,
      read_only: bool,
@@ -120,7 +138,7 @@ index f0d5b50fb..52c177bea 100644
  }
  
  impl fmt::Debug for RocksDBBuilder {
-@@ -227,6 +295,7 @@ impl fmt::Debug for RocksDBBuilder {
+@@ -227,6 +296,7 @@ impl fmt::Debug for RocksDBBuilder {
              .field("path", &self.path)
              .field("column_families", &self.column_families)
              .field("enable_metrics", &self.enable_metrics)
@@ -128,7 +146,7 @@ index f0d5b50fb..52c177bea 100644
              .finish()
      }
  }
-@@ -243,6 +312,31 @@ impl RocksDBBuilder {
+@@ -243,6 +313,31 @@ impl RocksDBBuilder {
              log_level: rocksdb::LogLevel::Info,
              block_cache: cache,
              read_only: false,
@@ -160,7 +178,7 @@ index f0d5b50fb..52c177bea 100644
          }
      }
  
-@@ -262,6 +356,7 @@ impl RocksDBBuilder {
+@@ -262,6 +357,7 @@ impl RocksDBBuilder {
          log_level: rocksdb::LogLevel,
          cache: &Cache,
          enable_statistics: bool,
@@ -168,16 +186,17 @@ index f0d5b50fb..52c177bea 100644
      ) -> Options {
          // Follow recommend tuning guide from RocksDB wiki, see https://github.com/facebook/rocksdb/wiki/Setup-Options-and-Basic-Tuning
          let table_options = Self::default_table_options(cache);
-@@ -273,7 +368,7 @@ impl RocksDBBuilder {
+@@ -273,7 +369,8 @@ impl RocksDBBuilder {
          options.set_max_background_jobs(DEFAULT_MAX_BACKGROUND_JOBS);
          options.set_bytes_per_sync(DEFAULT_BYTES_PER_SYNC);
          let write_buffer_manager =
 -            WriteBufferManager::new_write_buffer_manager(DEFAULT_WRITE_BUFFER_MANAGER_SIZE, true);
-+            WriteBufferManager::new_write_buffer_manager(write_buffer_manager_size, true);
++            // Writes do not wait for the budget: reaching it only starts flushes.
++            WriteBufferManager::new_write_buffer_manager(write_buffer_manager_size, false);
          options.set_write_buffer_manager(&write_buffer_manager);
  
          options.set_bottommost_compression_type(DBCompressionType::Zstd);
-@@ -433,20 +528,35 @@ impl RocksDBBuilder {
+@@ -433,20 +530,35 @@ impl RocksDBBuilder {
  
      /// Builds the [`RocksDBProvider`].
      pub fn build(self) -> ProviderResult<RocksDBProvider> {
@@ -216,7 +235,7 @@ index f0d5b50fb..52c177bea 100644
                  ColumnFamilyDescriptor::new(name.clone(), cf_options)
              })
              .collect();
-@@ -483,10 +593,13 @@ impl RocksDBBuilder {
+@@ -483,10 +595,13 @@ impl RocksDBBuilder {
                      "Preserving unknown column families"
                  );
                  cf_descriptors.extend(unknown_column_families.into_iter().map(|name| {
@@ -234,7 +253,7 @@ index f0d5b50fb..52c177bea 100644
                  }));
              }
          }
-@@ -793,6 +906,29 @@ impl RocksDBProviderInner {
+@@ -793,6 +908,29 @@ impl RocksDBProviderInner {
          stats
      }
  
@@ -264,7 +283,7 @@ index f0d5b50fb..52c177bea 100644
      /// Returns database-level statistics including per-table stats and WAL size.
      fn db_stats(&self) -> RocksDBStats {
          RocksDBStats { tables: self.table_stats(), wal_size_bytes: self.wal_size_bytes() }
-@@ -1195,6 +1331,12 @@ impl RocksDBProvider {
+@@ -1195,6 +1333,12 @@ impl RocksDBProvider {
          self.0.table_stats()
      }
  
@@ -277,7 +296,7 @@ index f0d5b50fb..52c177bea 100644
      /// Returns the total size of WAL (Write-Ahead Log) files in bytes.
      ///
      /// This scans the `RocksDB` directory for `.log` files and sums their sizes.
-@@ -3451,6 +3593,181 @@ mod tests {
+@@ -3451,6 +3595,221 @@ mod tests {
          type Value = Vec<u8>;
      }
  
@@ -390,6 +409,46 @@ index f0d5b50fb..52c177bea 100644
 +        assert_eq!(provider.get::<TestTable2>(1).unwrap().map(|v| v.len()), Some(64 << 10));
 +    }
 +
++    /// A batch of more than half the budget is written whatever the batches before it left in
++    /// memory: a write does not wait for the budget.
++    #[test]
++    fn test_large_batches_do_not_wait_for_the_memtable_budget() {
++        const BATCHES: u64 = 6;
++        const PER_BATCH: u64 = 18 << 4;
++        let temp_dir = TempDir::new().unwrap();
++        let provider = RocksDBBuilder::new(temp_dir.path())
++            .with_table::<TestTable>()
++            .with_memtable_budget(Some(32 << 20))
++            .build()
++            .unwrap();
++        let writer = provider.clone();
++        let (done_tx, done_rx) = std::sync::mpsc::channel();
++        std::thread::spawn(move || {
++            let value = vec![7u8; 64 << 10];
++            for n in 0..BATCHES {
++                writer
++                    .write_batch(|batch| {
++                        for k in 0..PER_BATCH {
++                            batch.put::<TestTable>(n * PER_BATCH + k, &value)?;
++                        }
++                        Ok(())
++                    })
++                    .unwrap();
++                let _ = done_tx.send(n);
++            }
++        });
++        // On a thread, so that a write which never returns fails the test and does not hang it.
++        for n in 0..BATCHES {
++            assert_eq!(
++                done_rx.recv_timeout(std::time::Duration::from_secs(60)),
++                Ok(n),
++                "batch {n} was not written"
++            );
++        }
++        let last = BATCHES * PER_BATCH - 1;
++        assert_eq!(provider.get::<TestTable>(last).unwrap().map(|v| v.len()), Some(64 << 10));
++    }
++
 +    /// The memtable usage sums the reth tables' memtables, flushed history included.
 +    #[test]
 +    fn test_memtable_usage_counts_reth_tables() {
@@ -459,7 +518,7 @@ index f0d5b50fb..52c177bea 100644
      #[test]
      fn test_reopens_with_unknown_column_family() {
          let temp_dir = TempDir::new().unwrap();
-@@ -3627,7 +3944,12 @@ mod tests {
+@@ -3627,7 +3986,12 @@ mod tests {
      fn test_statistics_level_skips_timers() {
          let temp_dir = TempDir::new().unwrap();
          let cache = Cache::new_lru_cache(1 << 20);
