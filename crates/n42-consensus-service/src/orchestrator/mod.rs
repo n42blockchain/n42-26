@@ -5742,8 +5742,8 @@ impl ConsensusService {
             .await;
 
         self.seed_committed_heights();
-        // The results the next block is checked against, before the journal's
-        // siblings and new ones can push them out.
+        // The results the next block is checked against, before new siblings
+        // can push them out.
         for hash in [
             self.engine.last_committed_qc().block_hash,
             self.head_block_hash,
@@ -8666,7 +8666,7 @@ mod tests {
         let commit_qc = QuorumCertificate::genesis();
         orch.handle_engine_output(EngineOutput::BlockCommitted {
             view: 1,
-            block_hash: B256::repeat_byte(0xDD),
+            block_hash: B256::repeat_byte(0xD7),
             commit_qc,
             validator_changes: None,
         })
@@ -8678,10 +8678,26 @@ mod tests {
             "agreement alone must not advance the execution head"
         );
         assert_eq!(orch.committed_block_count, 1);
+        // No other test of this process uses this hash.
         assert!(
-            n42_consensus::executed_fields_held(&B256::repeat_byte(0xDD)),
+            n42_consensus::executed_fields_held(&B256::repeat_byte(0xD7)),
             "the committed block's result is held once it is executed"
         );
+    }
+
+    /// Every child of the applied head is checked against its result.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_applied_head_holds_its_result() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        // No other test of this process uses this hash.
+        let head = B256::repeat_byte(0xD6);
+        assert!(!n42_consensus::executed_fields_held(&head));
+        orch.advance_execution_validated_head(1, head, "test");
+        assert_eq!(orch.head_block_hash, head);
+        assert!(n42_consensus::executed_fields_held(&head));
     }
 
     #[tokio::test(flavor = "current_thread")]
