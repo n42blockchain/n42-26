@@ -247,6 +247,62 @@ async fn replay_moves_forkchoice_only_to_the_committed_block() {
     assert_eq!(orch.head_block_hash, committed);
 }
 
+/// The replayed committed block counts in the view of its CommitQC. The view in
+/// the journal record came with the block data; taken for the executed head, a
+/// very high one would make every later commit look stale.
+#[tokio::test]
+async fn a_far_record_view_of_the_committed_block_does_not_make_later_commits_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = B256::repeat_byte(0x10);
+    let committed = B256::repeat_byte(0xC1);
+    journal_blocks(dir.path(), vec![head], &[(head, committed, 1, u64::MAX - 1)]);
+    let (journal, _) = BlockJournal::open(dir.path().join(BLOCK_JOURNAL_FILE)).unwrap();
+    journal.set_persisted_chain(persisted_chain(vec![head]));
+    let sk = test_key(0x21);
+    let validator_set = ValidatorSet::new(
+        &[ValidatorInfo {
+            address: Address::with_last_byte(1),
+            bls_public_key: sk.public_key(),
+            p2p_peer_id: None,
+        }],
+        0,
+    );
+    let mut qc = QuorumCertificate::genesis();
+    qc.view = 1;
+    qc.block_hash = committed;
+    let (output_tx, output_rx) = mpsc::channel(1024);
+    let engine = ConsensusEngine::with_recovered_state(
+        0,
+        sk,
+        EpochManager::new(validator_set),
+        60_000,
+        120_000,
+        output_tx,
+        2,
+        qc.clone(),
+        qc,
+        0,
+        0,
+    );
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(64);
+    let mock_el = Arc::new(MockExecutionLayer::new(
+        PayloadStatusEnum::Valid,
+        PayloadStatusEnum::Valid,
+    ));
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx)
+        .with_block_journal(Arc::new(journal));
+    orch.el = Some(mock_el.clone());
+    orch.head_block_hash = head;
+
+    assert_eq!(orch.replay_block_journal().await.unwrap(), 1);
+    assert_eq!(orch.head_block_hash, committed);
+    assert_eq!(orch.execution_validated_head_view, 1);
+    let next = B256::repeat_byte(0xC2);
+    orch.advance_execution_validated_head(2, next, "test");
+    assert_eq!(orch.head_block_hash, next, "the next commit is not stale");
+}
+
 /// Journals `blocks` (parent, hash, number, view) with the EL persisted at
 /// `persisted`, as a node does before its R2 votes.
 fn journal_blocks(dir: &std::path::Path, persisted: Vec<B256>, blocks: &[(B256, B256, u64, u64)]) {

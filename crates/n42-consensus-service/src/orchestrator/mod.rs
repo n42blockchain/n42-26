@@ -582,6 +582,16 @@ pub struct BlockDataBroadcast {
     pub native_header_rlp: Option<Vec<u8>>,
 }
 
+/// The view in the native header known for `hash`; `None` without one.
+fn native_header_view(hash: &B256) -> Option<u64> {
+    let raw = n42_consensus::gov5_native_header_rlp(hash)?;
+    let header = match n42_chainspec::profile1::Profile1Header::decode(&raw) {
+        Ok(native) => native.header,
+        Err(_) => n42_consensus::Gov5NativeHeader::decode(&raw).ok()?.header,
+    };
+    n42_network::gov5_header_view(&header).ok()
+}
+
 fn remember_direct_native_header(hash: B256, raw: &[u8]) -> bool {
     // The direct path may win the race against native block gossip. Only
     // register a canonical header whose own hash matches this envelope; the
@@ -1337,6 +1347,10 @@ pub struct ConsensusService {
     /// H2-authenticated block hash -> consensus view. Gov5 block gossip is not
     /// executed until one of these bindings exists.
     h2_v4_block_views: BTreeMap<B256, u64>,
+    /// Header view of the lowest child that asked for a parent still bound to
+    /// the sentinel 0: the parent's own header view cannot lie above it. An
+    /// entry lives as long as the sentinel does.
+    h2_v4_parent_view_limits: HashMap<B256, u64>,
     /// Insertion order for the bounded binding map above. `BTreeMap::pop_first`
     /// is hash order, not age order: once the map reached capacity, a live
     /// low-valued block hash could otherwise evict itself immediately and
@@ -1991,11 +2005,15 @@ impl ConsensusService {
             self.h2_v4_block_view_order.push_back(block_hash);
         }
         self.h2_v4_block_views.insert(block_hash, view);
+        if view != 0 {
+            self.h2_v4_parent_view_limits.remove(&block_hash);
+        }
         while self.h2_v4_block_views.len() > MAX_H2_V4_BLOCK_BINDINGS {
             let Some(oldest) = self.h2_v4_block_view_order.pop_front() else {
                 break;
             };
             self.h2_v4_block_views.remove(&oldest);
+            self.h2_v4_parent_view_limits.remove(&oldest);
         }
     }
 
@@ -2503,6 +2521,18 @@ impl ConsensusService {
             warn!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, bound_view, header_view, "rejected Gov5 block whose header view is newer than its H2 certificate");
             return;
         }
+        // The hash of a transitively authenticated parent is certain, but its
+        // header names its own view, and no certificate was seen for it. A
+        // parent is made before its child.
+        if bound_view == 0
+            && let Some(limit) = self.h2_v4_parent_view_limits.get(&block.block_hash).copied()
+            && header_view > limit
+        {
+            counter!("n42_h2_v4_blocks_rejected_total", "reason" => "parent_header_view")
+                .increment(1);
+            warn!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, header_view, child_header_view = limit, "rejected Gov5 parent whose header view is newer than its child's");
+            return;
+        }
         // A producer can prepare several headers in one view and propose them
         // in successive views. The verified H2 binding, when present, orders
         // these executions; the immutable header view is only its lower bound.
@@ -2578,6 +2608,12 @@ impl ConsensusService {
                 .contains_key(&block.header.parent_hash)
             {
                 self.remember_h2_v4_block_view(block.header.parent_hash, 0);
+            }
+            if self.h2_v4_block_views.get(&block.header.parent_hash) == Some(&0) {
+                self.h2_v4_parent_view_limits
+                    .entry(block.header.parent_hash)
+                    .and_modify(|limit| *limit = (*limit).min(header_view))
+                    .or_insert(header_view);
             }
             // A far gap goes to the range client instead of a block-by-block
             // reverse walk; it hands the gap back if it stops.
@@ -4198,6 +4234,7 @@ impl ConsensusService {
             halt: None,
             committed_heights: Default::default(),
             h2_v4_block_views: BTreeMap::new(),
+            h2_v4_parent_view_limits: HashMap::new(),
             h2_v4_block_view_order: VecDeque::new(),
             h2_v4_block_numbers: BTreeMap::new(),
             h2_v4_unbound_blocks: BTreeMap::new(),
@@ -4507,6 +4544,7 @@ impl ConsensusService {
             halt: None,
             committed_heights: Default::default(),
             h2_v4_block_views: BTreeMap::new(),
+            h2_v4_parent_view_limits: HashMap::new(),
             h2_v4_block_view_order: VecDeque::new(),
             h2_v4_block_numbers: BTreeMap::new(),
             h2_v4_unbound_blocks: BTreeMap::new(),
@@ -6891,7 +6929,7 @@ impl ConsensusService {
             }
             NetworkEvent::BlockAnnouncement { source, data } => {
                 tracing::debug!(target: "n42::cl::orchestrator", %source, bytes = data.len(), "received block data broadcast");
-                self.handle_block_data(data).await;
+                self.handle_pushed_block_data(data).await;
             }
             NetworkEvent::Gov5Block { source, rlp } if self.h2_v4_identity.is_some() => {
                 self.handle_h2_v4_gov5_block(source, rlp, None).await;
@@ -11105,6 +11143,37 @@ mod tests {
         assert_eq!(mock.new_payload_hashes(), vec![parent_hash, child_hash]);
         assert_eq!(orch.head_block_hash, child_hash);
         assert_eq!(orch.head_block_number, number + 2);
+    }
+
+    /// A fetched parent is certain by its hash, but its header names its own
+    /// view. One above the child's is refused before execution and staging.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_parent_whose_header_view_is_above_its_childs_is_refused() {
+        for (parent_view, admitted) in [(u64::MAX - 1, false), (13, false), (12, true), (11, true)]
+        {
+            let (mut orch, _cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+            let mock = Arc::new(MockExecutionLayer::new(
+                PayloadStatusEnum::Valid,
+                PayloadStatusEnum::Valid,
+            ));
+            orch.el = Some(mock.clone());
+            orch.async_finalize_fcu = false;
+            let number = orch.head_block_number;
+            let (parent_hash, parent_rlp) =
+                test_gov5_block_rlp(orch.head_block_hash, number + 1, parent_view);
+            let (child_hash, child_rlp) = test_gov5_block_rlp(parent_hash, number + 2, 12);
+            // Certified in a later view than its header names.
+            orch.remember_h2_v4_block_view(child_hash, 14);
+            note_test_commit(&mut orch, 14, child_hash);
+            orch.handle_h2_v4_gov5_block(peer, child_rlp, None).await;
+            assert_eq!(orch.h2_v4_parent_view_limits.get(&parent_hash), Some(&12));
+
+            orch.handle_h2_v4_gov5_block(peer, parent_rlp, Some(parent_hash))
+                .await;
+            let expected = if admitted { vec![parent_hash, child_hash] } else { vec![] };
+            assert_eq!(mock.new_payload_hashes(), expected, "parent view {parent_view}");
+            assert_eq!(orch.h2_v4_parent_view_limits.is_empty(), admitted);
+        }
     }
 
     /// While a reverse walk waits for a parent, a later block that arrives as

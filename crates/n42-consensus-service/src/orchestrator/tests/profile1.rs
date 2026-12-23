@@ -161,6 +161,48 @@ async fn follower_import_admits_v1_and_refuses_every_import_refusal() {
     }
 }
 
+/// The view of pushed block data is the sender's own claim, and the block
+/// journal writes it to disk before any certificate names the block: a view
+/// beyond the window, or another one than the header's, is refused before the
+/// data is staged. The refusal leaves no trace: the same block with its right
+/// view is taken afterwards.
+#[tokio::test]
+async fn pushed_block_data_with_a_wrong_view_is_not_staged_and_the_block_stays_welcome() {
+    let (f, gate) = v1();
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, _) = crate::block_journal::BlockJournal::open(
+        dir.path().join(crate::block_journal::BLOCK_JOURNAL_FILE),
+    )
+    .unwrap();
+    let journal = Arc::new(journal);
+    let mut orch = profile1_orchestrator(gate).with_block_journal(journal.clone());
+    let current = orch.engine.current_view();
+    let (hash, honest) = block_data(&f.block1, 1);
+
+    let push = |view: u64, with_header: bool| {
+        let mut forged = honest.clone();
+        forged.view = view;
+        if !with_header {
+            forged.native_header_rlp = None;
+        }
+        bincode::serialize(&forged).unwrap()
+    };
+    let window = current + n42_consensus::FUTURE_VIEW_WINDOW;
+    for view in [u64::MAX, u64::MAX - 1, window + 1, window, 2, 0] {
+        orch.handle_pushed_block_data(push(view, true)).await;
+        assert!(!orch.pending_block_data.contains_key(&hash), "view {view} is cached");
+        assert!(!journal.holds(&hash), "view {view} is staged for the journal");
+    }
+    // The header is known by now; a copy without it is judged by the same view.
+    orch.handle_pushed_block_data(push(2, false)).await;
+    assert!(!journal.holds(&hash), "a push without its header is staged");
+
+    orch.handle_pushed_block_data(bincode::serialize(&honest).unwrap())
+        .await;
+    assert!(orch.pending_block_data.contains_key(&hash), "the right view is refused");
+    assert!(journal.holds(&hash));
+}
+
 #[tokio::test]
 async fn follower_import_without_the_parent_is_held_back() {
     let (f, gate) = v1();

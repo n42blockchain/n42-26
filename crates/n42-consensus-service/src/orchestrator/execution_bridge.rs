@@ -1,4 +1,6 @@
-use super::{BlobSidecarBroadcast, BlockDataBroadcast, ConsensusService, EagerImportDone};
+use super::{
+    BlobSidecarBroadcast, BlockDataBroadcast, ConsensusService, EagerImportDone, FUTURE_VIEW_WINDOW,
+};
 use crate::blob_port::BlobStorePort;
 use crate::el::{BuiltBlock, ExecutionLayer, ExecutionPath, ResolveKind};
 use crate::exec_cache::ExecutionOutputCache;
@@ -999,7 +1001,51 @@ impl ConsensusService {
     /// Safety: HotStuff-2 safety depends on the QC chain, not execution results.
     /// The leader already executed the block when building it.  If execution fails
     /// at finalization time, the node will detect the inconsistency and trigger sync.
+    /// Block data built here from an authenticated Gov5 block: its view is the
+    /// block's consensus binding, which may lie above the header's view (a
+    /// re-proposed block).
     pub(super) async fn handle_block_data(&mut self, data: Vec<u8>) {
+        self.handle_block_data_from(data, false).await;
+    }
+
+    /// Block data as a peer pushed it. Its view is the peer's own claim, and
+    /// the block journal writes it to disk with the block before any proposal
+    /// or certificate names the hash, so it is checked first
+    /// ([`Self::pushed_view_refusal`]). A refused push leaves no trace: the
+    /// block is taken when a proposal or certificate names it.
+    pub(super) async fn handle_pushed_block_data(&mut self, data: Vec<u8>) {
+        self.handle_block_data_from(data, true).await;
+    }
+
+    /// Why the view of pushed block data cannot be right: beyond every view a
+    /// message may name here, or not the view in the block's own header.
+    /// `header_view` is `None` where no native header is known.
+    fn pushed_view_refusal(
+        current_view: u64,
+        view: u64,
+        header_view: Option<u64>,
+    ) -> Option<&'static str> {
+        if view > current_view.saturating_add(FUTURE_VIEW_WINDOW) {
+            Some("beyond_window")
+        } else if header_view.is_some_and(|header_view| header_view != view) {
+            Some("not_the_header_view")
+        } else {
+            None
+        }
+    }
+
+    /// Logs and counts a refused push; true when the block must be dropped.
+    fn refuse_pushed_view(&self, hash: B256, view: u64, header_view: Option<u64>) -> bool {
+        let current_view = self.engine.current_view();
+        let Some(reason) = Self::pushed_view_refusal(current_view, view, header_view) else {
+            return false;
+        };
+        metrics::counter!("n42_block_data_view_refused_total", "reason" => reason).increment(1);
+        warn!(target: "n42::cl::exec_bridge", %hash, view, current_view, ?header_view, reason, "pushed block data refused: its view cannot be right");
+        true
+    }
+
+    async fn handle_block_data_from(&mut self, data: Vec<u8>, pushed: bool) {
         debug!(target: "n42::cl::exec_bridge", bytes = data.len(), "handle_block_data called");
         let mut data = data;
         let mut broadcast: BlockDataBroadcast = match bincode::deserialize(&data) {
@@ -1009,6 +1055,9 @@ impl ConsensusService {
                 return;
             }
         };
+        if pushed && self.refuse_pushed_view(broadcast.block_hash, broadcast.view, None) {
+            return;
+        }
         // A frame-referenced payload is put back into the full form here, so
         // everything below, and every later reader of the cached bytes, sees
         // an ordinary block. Without the frames nothing is cached for this
@@ -1075,6 +1124,13 @@ impl ConsensusService {
             && !super::remember_direct_native_header(hash, raw)
         {
             warn!(target: "n42::cl::exec_bridge", %hash, "block data carries an invalid native header");
+            return;
+        }
+        // The header is bound to the hash by now, whether it came with this
+        // push or was known before.
+        if pushed
+            && self.refuse_pushed_view(hash, broadcast.view, super::native_header_view(&hash))
+        {
             return;
         }
         let payload_len = broadcast.payload_json.len();

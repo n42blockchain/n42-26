@@ -120,6 +120,7 @@ impl ConsensusService {
         }
         let started = std::time::Instant::now();
         let committed_hash = self.engine.last_committed_qc().block_hash;
+        let committed_qc_view = self.engine.last_committed_qc().view;
         let locked_hash = self.engine.locked_qc().block_hash;
         let el_head_number = self.head_block_number;
         // The blocks consensus rests on, and (below) their journalled
@@ -341,7 +342,10 @@ impl ConsensusService {
         let committed = replayed
             .iter()
             .find(|block| block.hash == committed_hash)
-            .map(|block| (block.view, block.number));
+            // The view is the CommitQC's, as for a live commit. The record's
+            // view is the one the block data came with; a higher one would make
+            // every later commit look stale (`advance_execution_validated_head`).
+            .map(|block| (committed_qc_view, block.number));
         if let Some((view, number)) = committed {
             let forkchoice = self.fcu_state(committed_hash, committed_hash);
             match el
