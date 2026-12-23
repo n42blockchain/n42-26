@@ -2802,7 +2802,7 @@ impl Gov5QmdbStateRootJob {
     ) -> ProviderResult<StateRootJobOutcome> {
         use n42_consensus::deferred_depth::{CarriedError, ParentLink, expected_fields};
         let carried = n42_consensus::ExecutedFields::carried_by(block.header());
-        let Some(parent_fields) = n42_consensus::executed_fields(&block.parent_hash) else {
+        let Some(parent_fields) = n42_consensus::parent_executed_fields(&block.parent_hash) else {
             metrics::counter!("n42_deferred_import_total", "outcome" => "parent_unknown")
                 .increment(1);
             return Err(ProviderError::other(Gov5QmdbStateRootError::Persistence(format!(

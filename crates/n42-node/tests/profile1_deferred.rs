@@ -969,9 +969,27 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             checker.check(&payload_of(&next, &[])),
             DeferredCheck::Checked
         );
-        valid(
+        let block = valid(
             import(&next, &[]),
             "the head's next child after the restart",
+        );
+        // The locked block: neither committed nor the applied head, and every
+        // proposal is another child of it while no view gets a quorum. (The
+        // harness executes only on its canonical chain; nothing is held.)
+        make_head(&block, Vec::new());
+        let locked = next;
+        let locked_view = 28 + siblings;
+        for view in locked_view + 1..=locked_view + siblings {
+            let child = child_of(&locked, locked_view, view)?;
+            valid(
+                import(&child, &[]),
+                &format!("child of the locked block in view {view}"),
+            );
+        }
+        let child = child_of(&locked, locked_view, locked_view + siblings + 1)?;
+        assert_eq!(
+            checker.check(&payload_of(&child, &[])),
+            DeferredCheck::Checked
         );
         Ok(())
     })?;

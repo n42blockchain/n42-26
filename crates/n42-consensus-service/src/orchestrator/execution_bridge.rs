@@ -2171,7 +2171,7 @@ const PROFILE1_PARENT_RESULT_WAIT: std::time::Duration = std::time::Duration::fr
 async fn profile1_parent_result(parent: B256) -> Option<n42_consensus::ExecutedFields> {
     let deadline = Instant::now() + PROFILE1_PARENT_RESULT_WAIT;
     loop {
-        if let Some(fields) = n42_consensus::executed_fields(&parent) {
+        if let Some(fields) = n42_consensus::parent_executed_fields(&parent) {
             return Some(fields);
         }
         if Instant::now() >= deadline {

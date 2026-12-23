@@ -199,6 +199,14 @@ struct Sidecar {
 }
 
 impl Sidecar {
+    /// Cuts the file back to its last whole record: half a one (a full disk)
+    /// would make every later one unreadable.
+    fn cut_unfinished(&mut self) -> std::io::Result<()> {
+        let good = (FILE_HEADER_LEN + self.records * RECORD_LEN) as u64;
+        self.file.set_len(good)?;
+        self.file.seek(SeekFrom::Start(good)).map(drop)
+    }
+
     fn io(&self, source: std::io::Error) -> ExecutedFieldsError {
         ExecutedFieldsError::Io {
             path: self.path.clone(),
@@ -208,10 +216,21 @@ impl Sidecar {
 
     fn append(&mut self, hash: &B256, fields: &ExecutedFields) -> Result<(), ExecutedFieldsError> {
         let record = encode_record(hash, fields);
-        self.file
+        if let Err(error) = self
+            .file
             .write_all(&record)
             .and_then(|()| self.file.sync_data())
-            .map_err(|error| self.io(error))?;
+        {
+            if let Err(cut) = self.cut_unfinished() {
+                tracing::error!(
+                    target: "n42::executed_fields",
+                    path = %self.path.display(),
+                    %cut,
+                    "could not cut an unfinished record off the executed-fields log"
+                );
+            }
+            return Err(self.io(error));
+        }
         self.records += 1;
         Ok(())
     }
@@ -530,15 +549,37 @@ impl ExecutedFieldsRegistry {
             .into_iter()
             .partition(|(hash, _)| self.is_kept(hash));
         // The pinned and the held blocks first, each once, then the newest of
-        // the other records.
+        // the other records. A kept result the file has lost is written again
+        // from memory.
         let mut seen = std::collections::HashSet::new();
         let mut keep: Vec<_> = kept
             .into_iter()
             .filter(|(hash, _)| seen.insert(*hash))
             .collect();
+        for hash in self.pinned.iter().chain(&self.heads).chain(&self.commits) {
+            if let Some(fields) = self.get(hash)
+                && seen.insert(*hash)
+            {
+                keep.push((*hash, fields));
+            }
+        }
         keep.extend_from_slice(&tail[tail.len().saturating_sub(KEEP_DURABLE)..]);
         self.sidecar = Some(write_log(&path, genesis_hash, &keep)?);
         Ok(())
+    }
+
+    /// The result of block `hash`, needed as a parent's: to build or to check
+    /// a child. It becomes the newest in the eviction order, so a block whose
+    /// children keep coming (the locked one, while no view gets a quorum)
+    /// outlasts them, though it is neither committed nor the applied head.
+    pub fn get_as_parent(&mut self, hash: &B256) -> Option<ExecutedFields> {
+        let (number, fields) = self.by_hash.get(hash).copied()?;
+        if self.order.remove(&number).is_some() {
+            self.next += 1;
+            self.by_hash.insert(*hash, (self.next, fields));
+            self.order.insert(self.next, *hash);
+        }
+        Some(fields)
     }
 
     /// The result filed for block `hash`.
@@ -654,6 +695,12 @@ pub fn remember_executed_fields(
 /// The result filed for block `hash` in the process registry.
 pub fn executed_fields(hash: &B256) -> Option<ExecutedFields> {
     with_registry(|registry| registry.get(hash))
+}
+
+/// The result of block `hash` as the parent of a block to build or to check
+/// (see [`ExecutedFieldsRegistry::get_as_parent`]).
+pub fn parent_executed_fields(hash: &B256) -> Option<ExecutedFields> {
+    with_registry(|registry| registry.get_as_parent(hash))
 }
 
 /// Holds the result of a committed block in the process registry (see
@@ -1064,9 +1111,87 @@ mod tests {
         let oldest = filed - (KEEP + HELD) as u64 + 1;
         assert!((oldest..=filed).all(|n| registry.contains(&hash(n))));
         assert_eq!(registry.len(), KEEP + HELD);
-        // A block held as a head only is not released by commits.
         assert!(registry.is_held(&hash(filed - HELD as u64 + 1)));
         assert!(!registry.is_held(&hash(filed - HELD as u64)));
+        // Released as a commit, still held as a head.
+        for n in 1..=(HELD + KEEP + 1) as u64 {
+            registry.insert(hash(0x10_0000 + n), fields(n as u8)).unwrap();
+            registry.hold_commit(hash(0x10_0000 + n));
+        }
+        assert!(registry.contains(&hash(filed)));
+    }
+
+    /// The locked block is neither committed nor the applied head, and while
+    /// no view gets a quorum every proposal is another child of it.
+    #[test]
+    fn a_parent_in_use_outlasts_its_children() {
+        let mut registry = ExecutedFieldsRegistry::new();
+        let (locked, unused) = (hash(0x5405), hash(0x5406));
+        registry.insert(locked, fields(0x54)).unwrap();
+        registry.insert(unused, fields(0x55)).unwrap();
+        for n in 1..=(3 * KEEP as u64) {
+            assert_eq!(registry.get_as_parent(&locked), Some(fields(0x54)));
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        assert!(!registry.contains(&unused));
+        assert_eq!(registry.len(), KEEP);
+        assert_eq!(registry.get_as_parent(&unused), None);
+    }
+
+    /// A pinned or held result the file has lost (a damaged record) is
+    /// written again from memory by the next compaction.
+    #[test]
+    fn a_compaction_restores_kept_records_the_file_has_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        let head = hash(0x5407);
+        registry.insert(GENESIS, fields(1)).unwrap();
+        registry.insert(head, fields(0x54)).unwrap();
+        registry.hold_head(head);
+        let mut bytes = std::fs::read(&path).unwrap();
+        for record in 0..2 {
+            bytes[FILE_HEADER_LEN + record * RECORD_LEN + 40] ^= 1;
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(&bytes))
+            .unwrap();
+        for n in 1..=(COMPACT_AT as u64) {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        drop(registry);
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert_eq!(registry.get(&GENESIS), Some(fields(1)));
+        assert_eq!(registry.hold_head_from_log(head).unwrap(), Some(fields(0x54)));
+    }
+
+    /// An append that fails leaves whole records only, and the next one can
+    /// be read back.
+    #[test]
+    fn an_append_after_a_failed_one_is_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        registry.insert(hash(1), fields(1)).unwrap();
+        // A file opened for reading refuses the write.
+        let writable = std::mem::replace(
+            &mut registry.sidecar.as_mut().unwrap().file,
+            File::open(&path).unwrap(),
+        );
+        assert!(registry.insert(hash(2), fields(2)).is_err());
+        assert!(!registry.contains(&hash(2)));
+        // What a full disk leaves behind, and its removal.
+        let sidecar = registry.sidecar.as_mut().unwrap();
+        sidecar.file = writable;
+        sidecar.file.write_all(&[7; RECORD_LEN / 2]).unwrap();
+        sidecar.cut_unfinished().unwrap();
+        registry.insert(hash(2), fields(2)).unwrap();
+        drop(registry);
+        let registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert_eq!(registry.get(&hash(1)), Some(fields(1)));
+        assert_eq!(registry.get(&hash(2)), Some(fields(2)));
     }
 
     /// Blocks commit by their certificates while execution stalls: none of

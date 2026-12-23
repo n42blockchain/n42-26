@@ -42,7 +42,7 @@ pub use deferred_mismatch::{
 };
 pub use executed_fields::{
     CarriedMismatch, ExecutedFields, ExecutedFieldsError, RestartError, carried_mismatch, executed_fields, record_carried_mismatch, require_head_result, install_executed_fields_log, install_executed_fields_log_pinned,
-    executed_fields_held, hold_executed_fields, hold_head_result, remember_executed_fields, wait_for_executed_fields,
+    executed_fields_held, hold_executed_fields, hold_head_result, parent_executed_fields, remember_executed_fields, wait_for_executed_fields,
 };
 pub use gov5_native_header::{
     Gov5NativeHeader, Gov5NativeHeaderError, NativeHeaderBackend, cached_gov5_native_header_rlp,
