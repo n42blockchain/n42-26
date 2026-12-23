@@ -33,12 +33,18 @@ be missing while the log had it: the start now holds it beside the head and the 
 replay, and the loop does the same once for each lock learned later (a node that stopped before it held the certificate of a
 block it had executed). A compaction keeps every result that is in memory, whatever its place in the file.
 
+**Found by the fourth review.** The locks went into the queue of the applied heads: with a quorum back and local execution
+standing still, 128 locks pushed the head's result out, the fault the commits had before. The lock now has a place of its
+own, given up when it moves. And a lock can move before the block is executed here; each such look-up read and checked the
+whole log (up to 4,096 records) under the registry's mutex. The registry now knows which blocks the log has.
+
 **Tests.** `the_heads_result_outlasts_its_executed_children` (a compaction and a restart),
 `commits_without_execution_do_not_push_the_head_out`, `released_blocks_leave_in_the_order_they_were_filed`,
 `a_compaction_keeps_a_held_record_that_left_memory`, `an_applied_head_holds_its_result`,
 `a_parent_in_use_outlasts_its_children`, `a_compaction_restores_kept_records_the_file_has_lost`,
 `an_append_after_a_failed_one_is_readable`,
-`a_parent_in_use_is_in_the_log_after_a_compaction`, `a_start_holds_the_results_the_next_block_needs`, `a_lock_that_moved_holds_its_result`, and in `profile1_deferred.rs`: 257 different children
+`a_parent_in_use_is_in_the_log_after_a_compaction`, `a_start_holds_the_results_the_next_block_needs`, `a_lock_that_moved_holds_its_result`,
+`locks_without_execution_do_not_push_the_head_out`, `a_lock_holds_its_result_until_it_moves`, and in `profile1_deferred.rs`: 257 different children
 of one head are executed through the engine, then the next child is checked, then the same after a restart from the log, then 257 children
 of a block that is only locked.
 

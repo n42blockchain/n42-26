@@ -31,7 +31,7 @@
 //! from a descendant's header on a voting node.
 
 use alloy_primitives::{B256, Bloom};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -196,6 +196,8 @@ struct Sidecar {
     file: File,
     genesis_hash: B256,
     records: usize,
+    /// The blocks with a record: a look-up of any other need not read the log.
+    known: HashSet<B256>,
     /// An append failed and may have left half a record behind.
     unfinished: bool,
 }
@@ -231,6 +233,7 @@ impl Sidecar {
             return Err(self.io(error));
         }
         self.records += 1;
+        self.known.insert(*hash);
         Ok(())
     }
 }
@@ -276,6 +279,7 @@ fn write_log(
         file,
         genesis_hash,
         records: entries.len(),
+        known: entries.iter().map(|(hash, _)| *hash).collect(),
         unfinished: false,
     })
 }
@@ -322,6 +326,10 @@ pub struct ExecutedFieldsRegistry {
     /// here before its result is filed. Apart from the heads: blocks commit
     /// without execution, and while it stalls they must not push the head out.
     commits: VecDeque<B256>,
+    /// The locked block: a parent of the next block though it is neither
+    /// committed nor the applied head. Apart from the heads for the same
+    /// reason as the commits.
+    lock: Option<B256>,
     sidecar: Option<Sidecar>,
 }
 
@@ -383,12 +391,14 @@ impl ExecutedFieldsRegistry {
             });
         }
         let mut records = 0;
+        let mut known = HashSet::new();
         let mut good = FILE_HEADER_LEN;
         for record in bytes[FILE_HEADER_LEN..].chunks(RECORD_LEN) {
             let Some((hash, fields)) = decode_record(record) else {
                 break;
             };
             registry.insert_in_memory(hash, fields);
+            known.insert(hash);
             records += 1;
             good += RECORD_LEN;
         }
@@ -411,6 +421,7 @@ impl ExecutedFieldsRegistry {
             file,
             genesis_hash,
             records,
+            known,
             unfinished: false,
         });
         Ok(registry)
@@ -456,6 +467,17 @@ impl ExecutedFieldsRegistry {
         self.held_changed(hash, released);
     }
 
+    /// Holds the result of `hash`, the locked block, against eviction and
+    /// compaction until the lock moves, read back from the log if need be.
+    pub fn hold_lock_from_log(
+        &mut self,
+        hash: B256,
+    ) -> Result<Option<ExecutedFields>, ExecutedFieldsError> {
+        let released = self.lock.replace(hash).filter(|old| *old != hash);
+        self.held_changed(hash, released);
+        self.load_from_log(hash)
+    }
+
     fn held_changed(&mut self, hash: B256, released: Option<B256>) {
         self.reorder(hash);
         if let Some(released) = released {
@@ -478,6 +500,7 @@ impl ExecutedFieldsRegistry {
     fn load_from_log(&mut self, hash: B256) -> Result<Option<ExecutedFields>, ExecutedFieldsError> {
         if !self.by_hash.contains_key(&hash)
             && let Some(sidecar) = &self.sidecar
+            && sidecar.known.contains(&hash)
             && let Some(fields) = read_records(&sidecar.path)?
                 .into_iter()
                 .rev()
@@ -490,7 +513,7 @@ impl ExecutedFieldsRegistry {
 
     /// Whether block `hash` is held.
     pub fn is_held(&self, hash: &B256) -> bool {
-        self.heads.contains(hash) || self.commits.contains(hash)
+        self.heads.contains(hash) || self.commits.contains(hash) || self.lock == Some(*hash)
     }
 
     /// Whether block `hash` is pinned.
@@ -553,12 +576,12 @@ impl ExecutedFieldsRegistry {
         // the other records, last those in memory in their order there: a
         // restart loads them again. A result the file has lost is written
         // from memory.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut keep: Vec<_> = kept
             .into_iter()
             .filter(|(hash, _)| seen.insert(*hash))
             .collect();
-        for hash in self.pinned.iter().chain(&self.heads).chain(&self.commits) {
+        for hash in self.pinned.iter().chain(&self.heads).chain(&self.commits).chain(&self.lock) {
             if let Some(fields) = self.get(hash)
                 && seen.insert(*hash)
             {
@@ -677,6 +700,7 @@ pub fn install_executed_fields_log_pinned(
         earlier.sort_unstable_by_key(|(number, ..)| *number);
         let heads = std::mem::take(&mut registry.heads);
         let commits = std::mem::take(&mut registry.commits);
+        let lock = registry.lock.take();
         *registry = opened;
         for hash in commits {
             registry.hold_commit(hash);
@@ -684,6 +708,9 @@ pub fn install_executed_fields_log_pinned(
         }
         for hash in heads {
             registry.hold_head_from_log(hash)?;
+        }
+        if let Some(hash) = lock {
+            registry.hold_lock_from_log(hash)?;
         }
         for (_, hash, fields) in earlier {
             registry.insert(hash, fields)?;
@@ -731,10 +758,23 @@ pub fn executed_fields_held(hash: &B256) -> bool {
 /// Holds the result of an applied head in the process registry, read back
 /// from the log if need be, and returns it.
 pub fn hold_head_result(hash: B256) -> Option<ExecutedFields> {
-    let found = with_registry(|registry| registry.hold_head_from_log(hash));
+    found_in_log(hash, with_registry(|registry| registry.hold_head_from_log(hash)))
+}
+
+/// Holds the result of the locked block in the process registry (see
+/// [`ExecutedFieldsRegistry::hold_lock_from_log`]) and returns it, if this
+/// node has executed the block.
+pub fn hold_lock_result(hash: B256) -> Option<ExecutedFields> {
+    found_in_log(hash, with_registry(|registry| registry.hold_lock_from_log(hash)))
+}
+
+fn found_in_log(
+    hash: B256,
+    found: Result<Option<ExecutedFields>, ExecutedFieldsError>,
+) -> Option<ExecutedFields> {
     FILED.notify_all();
     found.unwrap_or_else(|error| {
-        tracing::error!(target: "n42::executed_fields", %hash, %error, "could not look for the head's result in the log");
+        tracing::error!(target: "n42::executed_fields", %hash, %error, "could not look for the block's result in the log");
         None
     })
 }
@@ -1257,6 +1297,56 @@ mod tests {
             registry.hold_head_from_log(hash(head)).unwrap(),
             Some(fields(head as u8))
         );
+    }
+
+    /// The quorum is back while this node's execution stands still: blocks are
+    /// locked and committed, and none becomes the applied head.
+    #[test]
+    fn locks_without_execution_do_not_push_the_head_out() {
+        let mut registry = ExecutedFieldsRegistry::new();
+        let head = hash(1);
+        registry.insert(head, fields(1)).unwrap();
+        registry.hold_head(head);
+        for n in 1..=(KEEP as u64 + 1) {
+            registry.insert(hash(0x1000 + n), fields(n as u8)).unwrap();
+        }
+        for n in 1..=(2 * HELD as u64) {
+            registry.hold_lock_from_log(hash(0x2000 + n)).unwrap();
+            registry.hold_commit(hash(0x2000 + n));
+        }
+        assert_eq!(registry.get_as_parent(&head), Some(fields(1)));
+    }
+
+    /// The locked block's result is read back from the log, stays while its
+    /// children are executed, and goes once the lock has moved on.
+    #[test]
+    fn a_lock_holds_its_result_until_it_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        let locked = hash(1);
+        registry.insert(locked, fields(1)).unwrap();
+        for n in 1..=(KEEP as u64) {
+            registry.insert(hash(0x1000 + n), fields(n as u8)).unwrap();
+        }
+        assert!(!registry.contains(&locked), "in the log only");
+        assert_eq!(
+            registry.hold_lock_from_log(locked).unwrap(),
+            Some(fields(1))
+        );
+        for n in 1..=(COMPACT_AT as u64) {
+            registry.insert(hash(0x2000 + n), fields(n as u8)).unwrap();
+        }
+        assert_eq!(registry.get(&locked), Some(fields(1)));
+        drop(registry);
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert_eq!(
+            registry.hold_lock_from_log(locked).unwrap(),
+            Some(fields(1)),
+            "the compaction kept it"
+        );
+        assert_eq!(registry.hold_lock_from_log(hash(0x9999)).unwrap(), None);
+        assert!(!registry.is_held(&locked));
     }
 
     /// A block executed long before it commits is in the log only by then.
