@@ -22,7 +22,7 @@ mod timeout;
 pub mod view_entry;
 pub mod view_timer_anchor;
 mod vote_floor;
-pub use vote_floor::{NEW_DIRECTORY_HELP, START_OVER_HELP};
+pub use vote_floor::{NEW_DIRECTORY_HELP, START_OVER_HELP, waiting_for_a_commit};
 mod voting;
 mod withheld;
 

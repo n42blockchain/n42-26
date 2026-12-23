@@ -5744,7 +5744,7 @@ impl ConsensusService {
         self.seed_committed_heights();
 
         // V14-1: an abstaining start collects its vote floor from signed
-        // view reports.
+        // view reports, then waits for a commit above it (ruling 52 (h)).
         self.init_view_report_requester();
 
         loop {

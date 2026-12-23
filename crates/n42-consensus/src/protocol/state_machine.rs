@@ -540,6 +540,10 @@ pub struct ConsensusEngine {
     pub(super) round1_vote_justify_views: BoundedFifoMap<ViewNumber, (B256, ViewNumber)>,
     /// AM43 interim: when the abstain line was last logged.
     pub(super) last_abstain_log: Option<std::time::Instant>,
+    /// The highest floor collected from view reports while abstaining; the
+    /// abstention ends with a commit above it (ruling 52 (h)). Not kept over a
+    /// restart, which collects again.
+    pub(super) collected_floor: Option<ViewNumber>,
     /// V14-1: the highest-view TC this engine formed or verified, served in
     /// view reports next to the lock and the CommitQC.
     pub(super) highest_verified_tc: Option<n42_primitives::consensus::TimeoutCertificate>,
@@ -662,6 +666,7 @@ impl ConsensusEngine {
             seal_in_flight: false,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
+            collected_floor: None,
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
@@ -796,6 +801,7 @@ impl ConsensusEngine {
             seal_in_flight: false,
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
+            collected_floor: None,
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
@@ -1776,6 +1782,7 @@ impl ConsensusEngine {
             ConsensusEvent::BlockDataStaged(block_hash) => self.on_block_data_staged(block_hash),
         };
         self.recheck_unverified_at_restore()?;
+        self.try_end_abstention();
         result
     }
 
@@ -13396,10 +13403,10 @@ mod tests {
 
     // ── AM43 interim: operator floor or abstain ──
 
-    /// AM43 interim: a journal-less start without the operator floor never
-    /// votes (R1 or R2) and never proposes, but its Timeouts go out.
+    /// A start without its journal and without the operator floor signs nothing
+    /// (ruling 52 (h)): no vote (R1 or R2), no proposal, no Timeout.
     #[test]
-    fn am43_abstaining_node_never_votes_or_proposes_but_times_out() {
+    fn am43_abstaining_node_signs_nothing() {
         let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
         engine.abstain_without_vote_floor();
         assert!(engine.is_abstaining());
@@ -13423,8 +13430,16 @@ mod tests {
         assert!(e7a_votes(&outputs).is_empty(), "no R1 vote");
         assert_eq!(e7a_commit_votes(&outputs), 0, "no CommitVote");
 
+        // Its timer, the repeat, the AM42 announce, and a join by f+1 others.
         engine.on_timeout().unwrap();
-        assert_eq!(am42_timeouts(&drain(&mut rx)), vec![1], "Timeouts go out");
+        engine.on_timeout().unwrap();
+        assert_eq!(
+            engine.announce_timeout().unwrap(),
+            crate::protocol::RejoinEntry::Silent
+        );
+        assert_eq!(am42_timeouts(&drain(&mut rx)), Vec::<u64>::new());
+        assert_eq!(engine.signed_watermark(), 0);
+        assert!(engine.sign_consensus_message(b"any").is_err());
 
         // Leader of a later view: no proposal either.
         let (mut leader, _, _, mut rx) = make_engine(4, 1);
@@ -13486,94 +13501,122 @@ mod tests {
         assert_eq!(engine.vote_floor(), 15);
     }
 
-    /// V14-1: an abstaining engine takes the view-report floor once. It is
-    /// journalled before anything else, the abstention ends, the node votes
-    /// only above it, and no later floor changes it.
+    /// The Decide of `view` for a block that is here.
+    fn commit_with_block(
+        engine: &mut ConsensusEngine,
+        view: u64,
+        sks: &[n42_primitives::BlsSecretKey],
+        vs: &ValidatorSet,
+    ) {
+        let block_hash = B256::repeat_byte(view as u8);
+        engine
+            .process_event(ConsensusEvent::BlockImported(block_hash))
+            .unwrap();
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
+                n42_primitives::consensus::Decide {
+                    view,
+                    block_hash,
+                    commit_qc: build_test_commit_qc(view, block_hash, sks, vs, &[0, 1, 2]),
+                    validator_changes_hash: B256::ZERO,
+                },
+            )))
+            .unwrap();
+    }
+
+    /// Ruling 52 (h): the floor from view reports ends nothing by itself. The
+    /// commit above it does: its block, then the lock, then the floor are
+    /// written. No later round changes the floor then.
     #[test]
-    fn v14_1_view_report_floor_is_journalled_once_and_ends_abstention() {
-        let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+    fn v14_1_a_commit_above_the_collected_floor_ends_the_abstention() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 3);
         let log = Arc::new(RecordingVoteLog::default());
         engine.set_vote_log(log.clone());
         engine.abstain_without_vote_floor();
-        // Genesis-only W0: floor 2.
         assert_eq!(engine.adopt_view_report_floor(2).unwrap(), Some(2));
+        commit_with_block(&mut engine, 2, &sks, &vs);
+        assert!(engine.is_abstaining(), "a commit at the floor");
+        // A later round with a higher floor; a lower one changes nothing.
+        assert_eq!(engine.adopt_view_report_floor(9).unwrap(), Some(9));
+        assert_eq!(engine.adopt_view_report_floor(4).unwrap(), Some(9));
+        commit_with_block(&mut engine, 9, &sks, &vs);
+        assert!(engine.is_abstaining());
+        assert_eq!(engine.vote_floor(), 0);
+        assert!(!log.0.lock().unwrap().iter().any(|call| call.starts_with("floor")));
+
+        log.0.lock().unwrap().clear();
+        commit_with_block(&mut engine, 10, &sks, &vs);
         assert!(!engine.is_abstaining());
-        assert_eq!(engine.vote_floor(), 2);
-        assert_eq!(*log.0.lock().unwrap(), vec!["floor:2".to_string()]);
-        // Final: neither raised nor lowered, nothing journalled.
+        // The member is in 11 since before it could sign.
+        assert_eq!(engine.vote_floor(), 11);
+        assert_eq!(engine.locked_qc().view, 10);
+        let calls = log.0.lock().unwrap().clone();
+        let at = |call: &str| calls.iter().position(|c| c == call).unwrap();
+        assert!(at("block:10") < at("floor:11"), "{calls:?}");
+        assert!(at("lock:10") < at("floor:11"), "{calls:?}");
         assert_eq!(engine.adopt_view_report_floor(50).unwrap(), None);
-        assert_eq!(engine.adopt_view_report_floor(0).unwrap(), None);
-        assert_eq!(engine.vote_floor(), 2);
-        assert_eq!(log.0.lock().unwrap().len(), 1);
-        // No vote at the floor (view 1 <= 2).
+        assert_eq!(engine.vote_floor(), 11);
+    }
+
+    /// A commit above the floor whose block is not here ends nothing.
+    #[test]
+    fn v14_1_the_block_of_the_commit_is_needed() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.abstain_without_vote_floor();
+        engine.adopt_view_report_floor(2).unwrap();
+        let block_hash = B256::repeat_byte(5);
         engine
-            .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
-                e7a_native_proposal(1, B256::repeat_byte(0x49), 1, &sks),
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
+                n42_primitives::consensus::Decide {
+                    view: 5,
+                    block_hash,
+                    commit_qc: build_test_commit_qc(5, block_hash, &sks, &vs, &[0, 1, 2]),
+                    validator_changes_hash: B256::ZERO,
+                },
             )))
             .unwrap();
-        assert!(e7a_votes(&drain(&mut rx)).is_empty(), "no vote at the floor");
-
-        // A floor already held is not lowered by the report's.
-        let (mut engine, _, _, _rx) = make_engine(4, 0);
-        engine.set_vote_floor(9);
-        engine.abstain_without_vote_floor();
-        assert_eq!(engine.adopt_view_report_floor(4).unwrap(), Some(9));
-        assert_eq!(engine.vote_floor(), 9);
+        assert!(engine.is_abstaining());
+        engine
+            .process_event(ConsensusEvent::BlockImported(block_hash))
+            .unwrap();
+        assert!(!engine.is_abstaining());
     }
 
     /// An abstaining member that a certificate brought to view 16 takes the
-    /// reports' floor there. Its key may have signed in 16 before the loss,
-    /// so no floor lets it vote in 16; it votes in the first view above the
-    /// floor it took.
+    /// reports' floor there. Its key may have signed in 16 before the loss, so
+    /// the floor covers 16, and only a commit above it lets the member vote, in
+    /// the views after the one it is in then.
     #[test]
     fn v14_1_view_report_floor_is_at_least_the_current_view() {
         for (floor, effective) in [(0, 16), (15, 16), (16, 16), (17, 17)] {
             // Leaders: 16 -> member 0, 17 -> 1, 18 -> 2; this node is 3.
             let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
-            let log = Arc::new(RecordingVoteLog::default());
-            engine.set_vote_log(log.clone());
             engine.abstain_without_vote_floor();
             let hash = |view: u64| B256::repeat_byte(view as u8);
             let qc = |view| build_test_prepare_qc(view, hash(view), &sks, &vs, &[0, 1, 2]);
             engine.adopt_view_report_qc(&qc(15)).unwrap();
             assert_eq!(engine.current_view(), 16);
-            assert_eq!(engine.adopt_view_report_floor(floor).unwrap(), Some(effective));
-            assert_eq!(engine.vote_floor(), effective);
-            assert!(
-                log.0.lock().unwrap().contains(&format!("floor:{effective}")),
-                "the raised floor is the journalled one"
+            assert_eq!(
+                engine.adopt_view_report_floor(floor).unwrap(),
+                Some(effective)
             );
-            drain(&mut rx);
-
             let mut voted = Vec::new();
-            let mut commit_voted = Vec::new();
-            for view in 16..=18u64 {
-                let mut proposal =
-                    e7a_native_proposal(view, hash(view), (view % 4) as u32, &sks);
-                proposal.justify_qc = qc(view - 1);
-                deliver_proposal(&mut engine, proposal).unwrap();
-                let mut outputs = drain(&mut rx);
-                engine
-                    .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
-                        n42_primitives::consensus::PrepareQC {
-                            view,
-                            block_hash: hash(view),
-                            qc: qc(view),
-                        },
-                    )))
-                    .unwrap();
-                outputs.extend(drain(&mut rx));
-                voted.extend(e7a_votes(&outputs).into_iter().map(|(view, _)| view));
-                if e7a_commit_votes(&outputs) > 0 {
-                    commit_voted.push(view);
+            for view in 16..=22u64 {
+                // The leader's own proposal is left out: this node leads 19.
+                if view % 4 != 3 {
+                    let mut proposal =
+                        e7a_native_proposal(view, hash(view), (view % 4) as u32, &sks);
+                    proposal.justify_qc = qc(view - 1);
+                    deliver_proposal(&mut engine, proposal).unwrap();
                 }
-                engine.adopt_view_report_qc(&qc(view)).unwrap();
+                commit_with_block(&mut engine, view, &sks, &vs);
                 assert_eq!(engine.current_view(), view + 1);
-                drain(&mut rx);
+                assert_eq!(engine.is_abstaining(), view <= effective, "{floor} {view}");
+                voted.extend(e7a_votes(&drain(&mut rx)).into_iter().map(|(view, _)| view));
             }
-            let expected: Vec<u64> = (effective + 1..=18).collect();
+            // The commit of effective + 1 ends it; the member is then in + 2.
+            let expected: Vec<u64> = (effective + 3..=22).filter(|view| view % 4 != 3).collect();
             assert_eq!(voted, expected, "Round-1 votes, report floor {floor}");
-            assert_eq!(commit_voted, expected, "CommitVotes, report floor {floor}");
         }
     }
 

@@ -5076,7 +5076,8 @@ fn main() {
                 // floor N42_CONSENSUS_VOTE_FLOOR when given; without it the
                 // node abstains, journalled before any message it signs, and
                 // (Profile 1, V14-1) the orchestrator collects N0 from signed
-                // view reports and journals the floor VAT(N0) over the marker.
+                // view reports. The floor VAT(N0) is journalled over the marker
+                // once a commit above it is held here (ruling 52 (h)).
                 let abstain_path =
                     profile1_node && !observer_mode && consensus_engine.validator_count() > 1;
                 // An operator floor without a vote record must be above every
@@ -5102,7 +5103,12 @@ fn main() {
                         |cert| engine.entry_enter(cert),
                     )
                 };
-                if header_profile == N42HeaderProfile::Gov5H2 && !observer_mode && !follower_mode {
+                // A follower signs nothing, but its directory may become a
+                // member's: a floor given to it is checked as well.
+                if header_profile == N42HeaderProfile::Gov5H2
+                    && !observer_mode
+                    && (!follower_mode || operator_vote_floor.is_some())
+                {
                     checked_start = persistence::check_stored_views(
                         &vote_log_path,
                         journal_state,
@@ -6822,6 +6828,11 @@ mod am50_start_guard_tests {
         let stored = body
             .find("persistence::check_stored_views(")
             .expect("stored view check wired");
+        // A follower's floor too, but a follower without one starts as before.
+        let guard: String = body[..stored].split_whitespace().collect();
+        assert!(guard.ends_with(
+            "&&!observer_mode&&(!follower_mode||operator_vote_floor.is_some()){checked_start="
+        ));
         assert!(stored < body.find("persistence::plan_vote_floor(").unwrap());
         let journalled = body.find("vote_log.record_vote_floor(floor)").unwrap();
         assert!(stored < journalled);

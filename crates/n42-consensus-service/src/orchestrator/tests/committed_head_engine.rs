@@ -840,20 +840,14 @@ fn an_undecided_conflicting_commit_never_becomes_the_restart_head() {
     }
 }
 
-/// The view-report floor makes no lock durable that conflicts with C, or
-/// that a restart without a marker file would take as C.
+/// The abstention does not end by a commit that conflicts with C, or whose
+/// relation to C is undecided while there is no marker file (a restart would
+/// take its lock as C).
 #[test]
-fn a_report_floor_does_not_persist_a_conflicting_or_undecided_commit_lock() {
+fn an_abstention_does_not_end_by_a_conflicting_or_undecided_commit() {
     let (store, main, fork44) = chain_with_a_fork();
     let unknown = B256::repeat_byte(0x77);
-    for (block, commit_domain, taken) in [
-        (main[46], true, true),
-        (main[45], true, true),
-        (fork44, true, false),
-        (fork44, false, false),
-        (unknown, true, false),
-        (unknown, false, true),
-    ] {
+    for (block, ends) in [(main[46], true), (fork44, false), (unknown, false)] {
         let dir = tempfile::tempdir().unwrap();
         let resolver = Arc::new(MarkerResolver::new(
             Marker::Committed {
@@ -864,38 +858,14 @@ fn a_report_floor_does_not_persist_a_conflicting_or_undecided_commit_lock() {
         ));
         let (mut engine, _rx) = engine_at(60, dir.path().join("vote_log.bin"), resolver);
         engine.abstain_without_vote_floor();
-        let report = qc(&engine, 70, block, commit_domain);
-        engine.adopt_view_report_qc(&report).unwrap();
-        assert_eq!(engine.locked_qc().view, 70);
-        let floor = engine.adopt_view_report_floor(72);
-        assert_eq!(floor.is_ok(), taken, "{block} {commit_domain}");
-        assert_eq!(engine.is_abstaining(), !taken);
-        assert_eq!(lock_on_disk(dir.path()), taken.then_some((70, block)));
+        assert_eq!(engine.adopt_view_report_floor(72).unwrap(), Some(72));
+        engine
+            .process_event(ConsensusEvent::BlockImported(block))
+            .unwrap();
+        commit(&mut engine, 73, block);
+        assert_eq!(engine.is_abstaining(), !ends, "{block}");
+        if ends {
+            assert_eq!(lock_on_disk(dir.path()), Some((73, block)));
+        }
     }
-}
-
-/// With a commit still undecided and no marker file, not even a Round-1 lock
-/// above it becomes durable: the snapshot that lock lets through would name
-/// the undecided commit, and a restart would take it as C.
-#[test]
-fn a_report_floor_waits_for_an_undecided_commit_without_a_marker_file() {
-    let (store, main, fork44) = chain_with_a_fork();
-    store.lock().unwrap().remove(&fork44).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let resolver = Arc::new(MarkerResolver::new(
-        Marker::Committed {
-            hash: main[45],
-            view: 60,
-        },
-        links_of(&store),
-    ));
-    let (mut engine, _rx) = engine_at(60, dir.path().join("vote_log.bin"), resolver.clone());
-    engine.abstain_without_vote_floor();
-    commit(&mut engine, 61, fork44);
-    assert_eq!(resolver.pending(), vec![(61, fork44)]);
-    let report = qc(&engine, 70, B256::repeat_byte(0x77), false);
-    engine.adopt_view_report_qc(&report).unwrap();
-    assert!(engine.adopt_view_report_floor(72).is_err());
-    assert!(engine.is_abstaining());
-    assert_eq!(lock_on_disk(dir.path()), None);
 }

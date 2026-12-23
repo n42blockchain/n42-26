@@ -1,19 +1,21 @@
 //! The shared vectors for members that lose their vote record, schema
-//! `n42-v14-lost-records-3`; the file is a byte-exact copy of
-//! `vectors-next/lost-records-3.json`. Every step runs against this node's
+//! `n42-v14-lost-records-5`; the file is a byte-exact copy of
+//! `vectors-next/lost-records-5.json`. Every step runs against this node's
 //! engine, its responder and its requester. `lost-records-view-1.json` holds the two
 //! cases of rule 5b, a vote and a Timeout in view 1, and
 //! `lost-records-late-floor-4.json` those of rule 5e, a floor that comes after a
 //! certificate brought the member back to a view it signed in, or while it enters it.
 
 use super::*;
+use crate::block_journal::BlockJournal;
+use crate::block_journal::tests::{FixedPersisted, execution};
 use n42_network::view_report::{EnterRule, check_report};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const VECTORS: &str =
     include_str!("../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records.json");
-const VECTORS_SHA256: &str = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b643b8b9328760c97";
+const VECTORS_SHA256: &str = "595a260742cc88e5f8779da53333d128dc026bd6cc3798b84c68d23996622bc2";
 const VIEW_1: &str = include_str!(
     "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-view-1.json"
 );
@@ -30,6 +32,8 @@ fn block(name: &str) -> B256 {
         "A" => B256::repeat_byte(0xA1),
         "B" => B256::repeat_byte(0xB2),
         "C" => B256::repeat_byte(0xC3),
+        "D" => B256::repeat_byte(0xD4),
+        "E" => B256::repeat_byte(0xE5),
         other => panic!("unknown block {other}"),
     }
 }
@@ -85,12 +89,63 @@ async fn round(asker: &mut Node, others: &mut [(u8, &mut Node)]) -> (Value, u64)
     (Value::Object(answers), counted)
 }
 
-/// The floor the member took from the reports, null while it abstains.
+/// The floor the member has: the one it signs by, or the one collected from the
+/// reports. Null for an abstaining member without one.
 fn floor(node: &Node) -> Value {
     match node.orch.engine.is_abstaining() {
-        true => Value::Null,
+        true => json!(node.orch.engine.collected_floor()),
         false => json!(node.orch.engine.vote_floor()),
     }
+}
+
+/// A restart of member 1 with its block journal, as `bin/n42-node` does it.
+fn with_journal(path: &std::path::Path, operator_floor: Option<u64>) -> (Node, Arc<BlockJournal>) {
+    let (journal, _) = BlockJournal::open(path.with_file_name("blocks.journal")).unwrap();
+    journal.set_persisted_chain(Arc::new(FixedPersisted(std::sync::Mutex::new(vec![
+        identity().genesis_hash,
+    ]))));
+    let journal = Arc::new(journal);
+    let mut node = tenure8_member_with(1, path, operator_floor, Some(Arc::clone(&journal)));
+    node.orch
+        .engine
+        .set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+    node.orch.restore_restart_view().unwrap();
+    (node, journal)
+}
+
+/// The block's data is here and executed. The engine learns of an import whether the
+/// blocks before it are here or not; that is the journal's to say.
+fn has_block(node: &mut Node, journal: &BlockJournal, name: &str) {
+    let (parent, number, view) = match name {
+        "P" => (identity().genesis_hash, 1, 8),
+        "C" => (block("P"), 2, 32),
+        "D" => (block("C"), 3, 33),
+        "E" => (block("D"), 4, 41),
+        other => panic!("no lineage of {other}"),
+    };
+    let data = execution(parent, block(name), number, 1);
+    journal.stage_execution(block(name), view, number, &data);
+    node.orch
+        .engine
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash: block(name),
+            parent_hash: parent,
+        })
+        .unwrap();
+}
+
+/// The Timeouts that a timer expiry sends: `(view, view of the high QC)`.
+fn timer_expires(node: &mut Node) -> Vec<(u64, u64)> {
+    while node.orch.output_rx.try_recv().is_ok() {}
+    node.orch.engine.on_timeout().unwrap();
+    std::iter::from_fn(|| node.orch.output_rx.try_recv().ok())
+        .filter_map(|output| match output {
+            EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(timeout)) => {
+                Some((timeout.view, timeout.high_qc.view))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Runs one vector, every step as written (its `without_the_rule` part is the
@@ -110,6 +165,11 @@ async fn run(vector: &Value) {
             }
         })
         .collect();
+    let steps = vector["steps"].as_array().unwrap();
+    // The vectors on the end of the abstention: member 1 keeps its blocks.
+    let keeps_blocks = steps.iter().any(|step| step["has_block"].is_string());
+    let mut journal = None;
+    let mut held: Vec<&str> = Vec::new();
 
     for (number, step) in vector["steps"].as_array().unwrap().iter().enumerate() {
         let at = format!("{name}, step {number}: {step}");
@@ -131,7 +191,36 @@ async fn run(vector: &Value) {
 
         let member = step["member"].as_u64().unwrap() as usize;
         let path = log_of(&dir, member as u8);
-        if let Some(start) = step["restarts_with"].as_object() {
+        let starts = step["loses_record"] == true
+            || step["restarts"] == true
+            || step["operator_floor"].is_u64();
+        if keeps_blocks && starts {
+            let node = nodes[member].take().unwrap();
+            drop(journal.take());
+            match step["loses_record"] == true {
+                true => lose_record(node, &path),
+                false => drop(node),
+            }
+            let (mut node, blocks) = with_journal(&path, step["operator_floor"].as_u64());
+            // The vector goes on without giving the blocks again: the start
+            // replays the stored ones, which verifies the restored certificate.
+            if step["operator_floor"].is_u64() {
+                for name in &held {
+                    has_block(&mut node, &blocks, name);
+                }
+            } else {
+                held.clear();
+            }
+            nodes[member] = Some(node);
+            journal = Some(blocks);
+        } else if let Some(name) = step["has_block"].as_str() {
+            let journal = journal.as_ref().unwrap();
+            has_block(nodes[member].as_mut().unwrap(), journal, name);
+            held.push(name);
+        } else if let Some(given) = step["collected_floor"].as_u64() {
+            let engine = &mut nodes[member].as_mut().unwrap().orch.engine;
+            engine.adopt_view_report_floor(given).unwrap();
+        } else if let Some(start) = step["restarts_with"].as_object() {
             // A start with a vote record, in a view above its certificate.
             drop(nodes[member].take());
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -193,11 +282,29 @@ async fn run(vector: &Value) {
                 false => vec![],
             };
             assert_eq!(votes, expected, "{at}");
-        } else if step["signs"] == "Timeout" {
-            let engine = &mut nodes[member].as_mut().unwrap().orch.engine;
-            assert_eq!(Some(engine.current_view()), view, "{at}");
-            engine.on_timeout().unwrap();
-            assert_eq!(Some(engine.signed_watermark()), view, "{at}");
+        } else if let Some(signs) = step.get("signs") {
+            let node = nodes[member].as_mut().unwrap();
+            assert_eq!(Some(node.orch.engine.current_view()), view, "{at}");
+            let before = node.orch.engine.signed_watermark();
+            let sent = timer_expires(node);
+            let after = node.orch.engine.signed_watermark();
+            if signs.is_null() {
+                assert!(sent.is_empty() && after == before, "{at}: {sent:?}");
+            } else {
+                assert_eq!((sent.len(), Some(sent[0].0)), (1, view), "{at}");
+                assert_eq!(Some(after), view, "{at}");
+                if let Some(high_qc) = step["high_qc_view"].as_u64() {
+                    assert_eq!(sent[0].1, high_qc, "{at}");
+                }
+            }
+        } else if step["receives"] == "CommitQC" {
+            let node = nodes[member].as_mut().unwrap();
+            decide(node, view.unwrap(), block(step["block"].as_str().unwrap()));
+            assert_eq!(
+                json!(node.orch.engine.current_view()),
+                step["enters"],
+                "{at}"
+            );
         } else {
             let engine = &mut nodes[member].as_mut().unwrap().orch.engine;
             let view = view.unwrap();
@@ -222,6 +329,20 @@ async fn run(vector: &Value) {
             }
             assert_eq!(json!(engine.current_view()), step["enters"], "{at}");
         }
+        let Some(node) = nodes[member].as_ref() else {
+            continue;
+        };
+        let engine = &node.orch.engine;
+        if let Some(abstains) = step["abstains"].as_bool() {
+            assert_eq!(engine.is_abstaining(), abstains, "{at}");
+        }
+        if let Some(lock) = step["lock_at_least"].as_u64() {
+            assert!(engine.locked_qc().view >= lock, "{at}");
+        }
+        if let Some(least) = step["floor_at_least"].as_u64() {
+            assert!(engine.vote_floor() >= least, "{at}");
+            assert!(load_vote_log(&path).unwrap().vote_floor >= least, "{at}");
+        }
     }
 }
 
@@ -239,8 +360,8 @@ fn vectors(file: &str, sha256: &str, schema: &str) -> Vec<Value> {
 /// a start: beside a snapshot every floor is refused before it.
 #[tokio::test]
 async fn v14_1_lost_records_vectors() {
-    let vectors = vectors(VECTORS, VECTORS_SHA256, "n42-v14-lost-records-3");
-    assert_eq!(vectors.len(), 4);
+    let vectors = vectors(VECTORS, VECTORS_SHA256, "n42-v14-lost-records-5");
+    assert_eq!(vectors.len(), 10);
     for vector in vectors {
         run(&vector).await;
     }
@@ -503,7 +624,10 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
                     std::fs::remove_dir(&entry_record).unwrap();
                     enter(&mut member, 9);
                 }
-                true
+                // The member goes on abstaining (ruling 52 (h)), and the restart
+                // below collects again.
+                assert!(member.orch.engine.is_abstaining(), "{at}");
+                false
             } else {
                 drop(member);
                 let before = files_beside(&path);
@@ -533,11 +657,11 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
             drop(member);
             let mut member = tenure8_member(1, &path, None);
             enter(&mut member, 16);
-            let in_24 = match taken {
-                true => "votes_in_view_24_if_taken",
-                false => "votes_in_view_24_if_refused",
+            let in_24 = match (by_reports, taken) {
+                (true, _) => 0,
+                (_, true) => case["votes_in_view_24_if_taken"].as_u64().unwrap(),
+                _ => case["votes_in_view_24_if_refused"].as_u64().unwrap(),
             };
-            let in_24 = case[in_24].as_u64().unwrap();
             assert_eq!(votes_for(&mut member, "C"), in_24, "{at}");
         }
     }
@@ -712,7 +836,12 @@ async fn v14_1_a_reports_floor_covers_the_view_in_the_loss_record() {
         assert_eq!(floor, Some(88), "{loss:?}");
         assert_eq!(
             load_vote_record_loss(&path).unwrap(),
-            Some(VoteRecordLoss::Floor(88))
+            Some(VoteRecordLoss::Abstaining(88))
+        );
+        commit(&mut member, 89);
+        assert_eq!(
+            load_vote_record_loss(&path).unwrap(),
+            Some(VoteRecordLoss::Floor(90))
         );
         drop(member);
         refuse_older_vote_log(&path, None).unwrap();
@@ -800,8 +929,6 @@ async fn v14_1_a_certificate_inside_a_report_round_raises_its_floor() {
         let body = answer(node, asker.peer, nonce).await.unwrap();
         deliver(&mut asker, node.peer, nonce, body).await;
     }
-    assert!(!asker.orch.engine.is_abstaining());
-    assert_eq!(asker.orch.engine.vote_floor(), 16);
-    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 16);
+    assert_eq!(collected(&asker), Some(16));
     assert_eq!(votes_for(&mut asker, "B"), 0);
 }

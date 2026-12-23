@@ -17,8 +17,10 @@
 //! Requester: a Profile-1 validator that starts abstaining (AM43: journal
 //! missing and no operator floor) asks every member in rounds. The first
 //! round with 2f+1 distinct other members counted gives the floor `VAT(N0)`
-//! (`W0 + 2` at tenure 1), which the engine journals over the "unknown
-//! floor" marker before it may vote; the floor is final from then on.
+//! (`W0 + 2` at tenure 1), and the rounds end. The engine signs nothing until
+//! it holds a commit above that floor with its blocks (ruling 52 (h)); only then
+//! it journals the floor over the "unknown floor" marker. A restart before that
+//! collects again.
 
 use super::ConsensusService;
 use alloy_primitives::B256;
@@ -336,8 +338,8 @@ impl ConsensusService {
         };
         if let Err(error) = adopted {
             warn!(target: "n42::cl::rejoin", %peer, %error, "V14-1: adopting the report's QC failed; the report is not counted, still abstaining");
-            // A floor must not end the abstention with the lock of a counted
-            // report left out; the next round asks again.
+            // No floor is collected with the lock of a counted report left out;
+            // the next round asks again.
             return;
         }
         let Some(rounds) = self
@@ -360,6 +362,9 @@ impl ConsensusService {
                             "{}",
                             floor_log_line(&floor)
                         );
+                        if self.engine.is_abstaining() {
+                            info!(target: "n42::cl::rejoin", vote_floor = effective, "V14-1: {}", n42_consensus::waiting_for_a_commit());
+                        }
                         if let Some(node) = self.view_report.as_mut() {
                             node.rounds = None;
                         }
@@ -371,8 +376,8 @@ impl ConsensusService {
                         }
                     }
                     Err(e) => {
-                        // Not journalled: keep abstaining and collect again.
-                        error!(target: "n42::cl::rejoin", floor = floor.floor, error = %e, "V14-1: failed to journal the vote floor; still abstaining");
+                        // Not taken: keep abstaining and collect again.
+                        error!(target: "n42::cl::rejoin", floor = floor.floor, error = %e, "V14-1: the collected floor was not taken; still abstaining");
                         rounds.reset();
                     }
                 }

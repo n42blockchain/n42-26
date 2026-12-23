@@ -216,6 +216,7 @@ impl ConsensusEngine {
         if !crate::validator::certifiable_view(view)
             || !self.is_local_validator_active_for_view(view)
             || self.round_state.last_timeout_view() > view
+            || self.round_state.abstaining()
         {
             return Ok(RejoinEntry::Silent);
         }

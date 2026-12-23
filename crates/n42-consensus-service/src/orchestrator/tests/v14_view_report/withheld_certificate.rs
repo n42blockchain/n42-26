@@ -601,14 +601,16 @@ async fn r52_nothing_is_withheld_with_the_block_or_the_lock() {
         write_record(&path, &record);
         let (mut member, _) = start(&path, LONG);
         let engine = &member.orch.engine;
-        assert_eq!(engine.locked_qc().view, 25, "{with_block}");
+        // With its block here the record's QC is the lock again.
+        let lock = if with_block { 26 } else { 25 };
+        assert_eq!(engine.locked_qc().view, lock, "{with_block}");
         assert!(!engine.withholds_certificate(), "{with_block}");
         assert!(reports(&mut member).await, "{with_block}");
     }
 }
 
-/// An abstaining member gives up its view like any other, but it doesn't know what it
-/// signed before: it answers nothing, whatever its vote log says now.
+/// An abstaining member doesn't know what it signed before: it answers nothing, and
+/// its own timer signs nothing either (ruling 52 (h)).
 #[tokio::test]
 async fn r52_an_abstaining_member_answers_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -620,7 +622,7 @@ async fn r52_an_abstaining_member_answers_nothing() {
     assert!(member.orch.engine.is_abstaining());
     assert!(member.orch.engine.withholds_certificate());
     member.orch.engine.on_timeout().unwrap();
-    assert_eq!(sent(&mut member).len(), 1, "its Timeout of 27");
+    assert!(sent(&mut member).is_empty());
     give(&mut member, timeout(1, 26, qc(25)));
     assert!(sent(&mut member).is_empty());
 }

@@ -250,14 +250,20 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
             // Profile 1: the repeat comes every base, not every timeout(c).
             self.arm_timeout_repeat_timer(view);
-            let timeout_msg = self.sign_and_emit_timeout(view)?;
+            let timeout_msg = if self.round_state.abstaining() {
+                None
+            } else {
+                Some(self.sign_and_emit_timeout(view)?)
+            };
 
             // The view's first signing counts this node's own Timeout
             // (`give_up_view`). When that signing failed (the journal write
             // or the broadcast), this repeat is the first Timeout the node
             // signs in the view and nothing has counted it: count it now,
             // once, so a TC can form here from it and 2f others.
-            let counted = match self.count_own_timeout(view, timeout_msg) {
+            let counted = match timeout_msg
+                .and_then(|timeout_msg| self.count_own_timeout(view, timeout_msg))
+            {
                 Some(Ok(())) => return Ok(()),
                 // The count failed: the quorum check below still runs (it
                 // is the retry of a TC whose formation failed earlier).
@@ -311,6 +317,11 @@ impl ConsensusEngine {
         self.timeout_collector
             .get_or_insert_with(|| TimeoutCollector::new(view, n_validators));
 
+        // Ruling 52 (h): the view is left, but no Timeout is signed. The others
+        // form the TC; a floor needs 2f+1 of them anyway.
+        if self.round_state.abstaining() {
+            return Ok(());
+        }
         let timeout_msg = self.sign_and_emit_timeout(view)?;
         // AM42 item 5: the Timeout was emitted above, before it is counted
         // here; a TC it completes moves the view, and the message (naming
@@ -815,8 +826,10 @@ impl ConsensusEngine {
         // Outputs first: a full output channel leaves lock, epoch and view
         // as they were, and the next timeout retries. VAT's leader still
         // sends NewView(VAT) when it enters a later view (AM48 1.3).
+        // An abstaining leader signs no NewView either (ruling 52 (h)); every
+        // member forms this TC from the Timeouts themselves.
         let is_leader = self.is_leader_for_view(next_view);
-        let new_view_slot = if is_leader {
+        let new_view_slot = if is_leader && !self.round_state.abstaining() {
             Some(self.reserve_output("BroadcastMessage")?)
         } else {
             None

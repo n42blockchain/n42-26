@@ -4,14 +4,15 @@
 //! validator whose journal is absent votes only when the operator floor
 //! (`N42_CONSENSUS_VOTE_FLOOR`, rule 7) is set; the floor is then that value,
 //! raised by any floor the journal already holds. Without it the node
-//! abstains: it sends Timeouts but never votes or proposes. The floor (or
-//! the "no floor" marker) is journalled before any message the node signs,
-//! and no proposal is made at or below the floor.
+//! abstains: it signs nothing. The floor (or the "no floor" marker) is
+//! journalled before any message the node signs, and no proposal is made at or
+//! below the floor.
 //!
-//! V14-1 (signed view report) ends the abstention: the orchestrator collects
-//! N0, the highest `enter(cert)`, from 2f+1 other members' nonce-signed
-//! reports and hands the floor `VAT(N0)` (`W0 + 2` at tenure 1) to
-//! [`ConsensusEngine::adopt_view_report_floor`], which journals it first.
+//! V14-1 (signed view report): the orchestrator collects N0, the highest
+//! `enter(cert)`, from 2f+1 other members' nonce-signed reports and hands the
+//! floor `VAT(N0)` (`W0 + 2` at tenure 1) to
+//! [`ConsensusEngine::adopt_view_report_floor`]. The abstention ends with a
+//! commit above that floor (ruling 52 (h)).
 
 use alloy_primitives::B256;
 use n42_primitives::BlsSignature;
@@ -46,6 +47,13 @@ pub const START_OVER_HELP: &str = "If the whole chain starts over: only if no ke
 pub fn abstain_ways_out() -> String {
     format!(
         "waiting for view reports from 2f+1 other members that hold a vote record; a member without one sends none. No floor is accepted in this data directory once it holds a consensus snapshot. If the reports cannot come: (1) existing chain: {NEW_DIRECTORY_HELP}; (2) brand-new chain: {START_OVER_HELP}"
+    )
+}
+
+/// What a node waits for that has its floor from the view reports.
+pub fn waiting_for_a_commit() -> String {
+    format!(
+        "the vote floor is collected; waiting for a CommitQC of a view above it, with its block and all blocks before it. The other members must make that commit: where 2f+1 of them do not vote (collecting members and absent ones together are more than f), it never comes. Then the floor must come from the operator: {NEW_DIRECTORY_HELP}"
     )
 }
 
@@ -86,7 +94,8 @@ impl ConsensusEngine {
     }
 
     /// AM43 interim: the journal is absent and no operator floor is set.
-    /// The node casts no vote and proposes nothing; Timeouts still go out.
+    /// The node signs nothing at all, Timeouts included (ruling 52 (h)): a
+    /// Timeout stays valid for ever and could hide a lock that this key lost.
     /// The caller has journalled [`crate::VOTE_FLOOR_UNKNOWN`].
     pub fn abstain_without_vote_floor(&mut self) {
         self.round_state.set_abstaining(true);
@@ -97,94 +106,91 @@ impl ConsensusEngine {
         self.round_state.abstaining()
     }
 
-    /// V14-1: the floor `VAT(N0)` from a completed view-report round. Only
-    /// an abstaining engine takes it, once: the floor (raised by any floor
-    /// already held, and to the view entered or being entered) is journalled over
-    /// [`crate::VOTE_FLOOR_UNKNOWN`] before the engine may vote, and from then on it is final. A lock adopted from
-    /// the reports is made durable first; a failed write of either leaves the
-    /// engine abstaining. Returns the floor
-    /// set, or `None` when the engine was not abstaining.
+    /// V14-1: the floor `VAT(N0)` from a completed view-report round, raised by
+    /// a floor already held and to the view entered or being entered. Only an
+    /// abstaining engine takes it. It doesn't end the abstention by itself
+    /// (ruling 52 (h)): this key may have locked on a QC that no report names.
+    /// It ends with a commit above the highest floor collected
+    /// ([`Self::try_end_abstention`]), so nothing is written here: a restart
+    /// before that collects again. Returns the floor kept, or `None` when the
+    /// engine was not abstaining.
     pub fn adopt_view_report_floor(
         &mut self,
         floor: ViewNumber,
     ) -> ConsensusResult<Option<ViewNumber>> {
         // AM50 item 3a (second review N2).
-        self.with_restore_recheck(|engine| engine.adopt_view_report_floor_unguarded(floor))
+        self.with_restore_recheck(|engine| {
+            if !engine.round_state.abstaining() {
+                return Ok(None);
+            }
+            // Never below the view the engine is in or could enter on a
+            // certificate it holds, nor below a view named on its disk (rule
+            // 5e): the reports may have been answered before a certificate
+            // brought it here, and what this key signed there before the loss
+            // is not known.
+            let floor = floor
+                .max(engine.round_state.vote_floor())
+                .max(engine.entered_or_entering_view())
+                .max(engine.collected_floor.unwrap_or(0));
+            engine.collected_floor = Some(floor);
+            engine.try_end_abstention();
+            Ok(Some(floor))
+        })
     }
 
-    fn adopt_view_report_floor_unguarded(
-        &mut self,
-        floor: ViewNumber,
-    ) -> ConsensusResult<Option<ViewNumber>> {
-        if !self.round_state.abstaining() {
-            return Ok(None);
+    /// The floor collected from view reports while this node still abstains.
+    pub fn collected_floor(&self) -> Option<ViewNumber> {
+        self.collected_floor
+    }
+
+    /// Ruling 52 (h): the abstention ends once this node holds, all durable, a
+    /// CommitQC of a view above the highest floor collected and its block with
+    /// every block before it. Every lock that this key may have lost lies at or
+    /// below the floor, so behind that commit. The CommitQC is the durable lock
+    /// before the floor is written, and the floor before anything is signed. If
+    /// a write fails the node goes on abstaining and tries again with the next
+    /// event.
+    pub(super) fn try_end_abstention(&mut self) {
+        let Some(collected) = self.collected_floor else {
+            return;
+        };
+        let commit = self.round_state.last_committed_qc().clone();
+        if !self.round_state.abstaining()
+            || commit.view <= collected
+            || self.unverified_at_restore(&commit)
+            || !self.imported_blocks.contains(&commit.block_hash)
+        {
+            return;
         }
-        // Never below the view the engine is in or could enter on a certificate
-        // it holds, nor below a view named on its disk (rule 5e): the reports
-        // may have been answered before a certificate brought it here, and what
-        // this key signed there before the loss is not known. Costs the votes
-        // of those views and, for their leader, the proposal.
-        let floor = floor
-            .max(self.round_state.vote_floor())
-            .max(self.entered_or_entering_view());
-        // The lock taken from the reports is durable before the floor: with
-        // the floor journalled a restart no longer abstains and asks for no
-        // reports, so it must find this lock and not the older one. A crash
-        // between the two writes abstains again. As with a CommitQC
-        // (`advance_durable_lock_on_commit`) the lock's block may not be here.
-        let lock = self.round_state.locked_qc().clone();
-        if lock.view > self.durable_locked_qc.view {
-            self.check_lock_against_committed_head(&lock)?;
-            let ext = self.durable_lock_ext(&lock);
-            self.vote_log.record_lock_ext(&lock, ext.as_ref())?;
-            self.durable_locked_qc = lock;
+        match self
+            .vote_log
+            .ensure_block_durable(commit.view, commit.block_hash)
+        {
+            Ok(crate::BlockDurability::Durable) => {}
+            Ok(crate::BlockDurability::Unavailable { missing }) => {
+                tracing::debug!(target: "n42::cl::rejoin", view = commit.view, %missing, "abstaining: a block of the commit above the floor is not here yet");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(target: "n42::cl::rejoin", view = commit.view, %error, "abstaining: the block of the commit above the floor was not written");
+                return;
+            }
         }
-        self.vote_log.record_vote_floor(floor)?;
+        self.advance_durable_lock_on_commit(&commit);
+        if self.durable_locked_qc.view < commit.view {
+            return;
+        }
+        // No vote in a view that this node was in before it could sign.
+        let floor = collected.max(self.entered_or_entering_view());
+        if let Err(error) = self.vote_log.record_vote_floor(floor) {
+            tracing::error!(target: "n42::cl::rejoin", floor, %error, "V14-1: failed to journal the vote floor; still abstaining");
+            return;
+        }
+        self.round_state.update_locked_qc(&commit);
         self.round_state.raise_vote_floor(floor);
         self.round_state.set_abstaining(false);
-        Ok(Some(floor))
-    }
-
-    /// Whether the reports' lock may become durable. Refused, and the node
-    /// goes on abstaining, when it conflicts with the committed head, and,
-    /// while no marker file is there, when it is a CommitQC not decided yet
-    /// or another commit is still undecided: a restart would take that commit
-    /// (from the lock, or from the snapshot this lock would let through) as
-    /// its committed head. A Round-1 lock never becomes the committed head,
-    /// so its block may be missing.
-    fn check_lock_against_committed_head(&self, lock: &QuorumCertificate) -> ConsensusResult<()> {
-        use crate::committed_head::Verdict;
-        let refuse = |reason: &str| {
-            Err(crate::error::ConsensusError::InvalidQC {
-                view: lock.view,
-                reason: format!("the view reports' lock is not made durable: {reason}"),
-            })
-        };
-        // The relation of a child of the lock's block to C: C itself and its
-        // descendants are allowed.
-        let verdict = self.committed_head.child_verdict(lock.block_hash);
-        match verdict {
-            Verdict::Allow => Ok(()),
-            Verdict::Refuse(_) => refuse(verdict.label()),
-            Verdict::Wait(_) if self.vote_log.has_committed_head() => Ok(()),
-            Verdict::Wait(_) if self.committed_head.pending_commits() > 0 => {
-                refuse("another commit is not decided yet")
-            }
-            Verdict::Wait(_) => {
-                let commit_domain = super::quorum::verify_commit_qc_with_profile(
-                    lock,
-                    self.resolve_qc_validator_set(lock)?,
-                    &B256::ZERO,
-                    self.signing_profile,
-                )
-                .is_ok();
-                if commit_domain {
-                    refuse(verdict.label())
-                } else {
-                    Ok(())
-                }
-            }
-        }
+        self.collected_floor = None;
+        tracing::info!(target: "n42::cl::rejoin", collected, commit_view = commit.view, vote_floor = floor, "V14-1: the abstention ends with a commit above the collected floor");
     }
 
     /// V14-1: a QC from a counted view report (verified by the requester
@@ -280,7 +286,12 @@ impl ConsensusEngine {
         }
         self.last_abstain_log = Some(now);
         tracing::warn!(target: "n42::cl::rejoin", view = self.round_state.current_view(), "{ABSTAIN_LOG}");
-        tracing::warn!(target: "n42::cl::rejoin", "{}", abstain_ways_out());
+        match self.collected_floor {
+            Some(floor) => {
+                tracing::warn!(target: "n42::cl::rejoin", floor, "{}", waiting_for_a_commit())
+            }
+            None => tracing::warn!(target: "n42::cl::rejoin", "{}", abstain_ways_out()),
+        }
     }
 }
 

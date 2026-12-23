@@ -126,11 +126,74 @@ fn floor_check(
     })
 }
 
+/// CommitQC(`view`) for `block_hash`, signed by all but member 0.
+fn commit_qc_for(view: u64, block_hash: B256) -> QuorumCertificate {
+    let message = n42_primitives::consensus::h2_v4_commit_signing_message(
+        identity(),
+        view,
+        block_hash,
+        B256::ZERO,
+    );
+    let signatures: Vec<_> = (1..N).map(|i| test_key(i).sign_h2_v4(&message)).collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    QuorumCertificate {
+        view,
+        block_hash,
+        aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap(),
+        signers: (0..N).map(|i| i != 0).collect(),
+    }
+}
+
+/// The Decide of `view` for `block_hash` comes in.
+fn decide(node: &mut Node, view: u64, block_hash: B256) {
+    node.orch
+        .engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
+            n42_primitives::consensus::Decide {
+                view,
+                block_hash,
+                commit_qc: commit_qc_for(view, block_hash),
+                validator_changes_hash: B256::ZERO,
+            },
+        )))
+        .unwrap();
+}
+
+/// A block of `view` is imported and committed. Returns its CommitQC.
+fn commit(node: &mut Node, view: u64) -> QuorumCertificate {
+    let block_hash = vote_qc(view).block_hash;
+    node.orch
+        .engine
+        .process_event(ConsensusEvent::BlockImported(block_hash))
+        .unwrap();
+    decide(node, view, block_hash);
+    commit_qc_for(view, block_hash)
+}
+
+/// The floor that the member collected and doesn't sign by yet (ruling 52 (h)).
+fn collected(node: &Node) -> Option<u64> {
+    assert!(node.orch.engine.is_abstaining());
+    node.orch.engine.collected_floor()
+}
+
 /// [`abstaining_node`] for member `index`, with the operator floor given.
 fn started_member(index: u8, vote_log_path: &std::path::Path, operator_floor: Option<u64>) -> Node {
+    started_member_with(index, vote_log_path, operator_floor, None)
+}
+
+fn started_member_with(
+    index: u8,
+    vote_log_path: &std::path::Path,
+    operator_floor: Option<u64>,
+    journal: Option<Arc<crate::block_journal::BlockJournal>>,
+) -> Node {
     let checked = floor_check(vote_log_path, operator_floor).unwrap();
     let lock = load_durable_lock_record(vote_log_path).unwrap();
-    let log = Arc::new(FileVoteLog::open(vote_log_path.to_path_buf()).unwrap());
+    let mut log = FileVoteLog::open(vote_log_path.to_path_buf()).unwrap();
+    if let Some(journal) = journal {
+        log = log.with_block_journal(journal);
+    }
+    let log = Arc::new(log);
     let (output_tx, output_rx) = mpsc::channel(64);
     let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
         u32::from(index),
@@ -300,26 +363,37 @@ async fn v14_1_floor_from_three_members_is_journalled_and_final() {
         deliver(&mut requester, peers[i], nonce2, body).await;
     }
 
-    // W0 = 5 (member 2's QC), floor 7, journalled over the marker.
-    let engine = &requester.orch.engine;
-    assert!(!engine.is_abstaining());
-    assert_eq!(engine.vote_floor(), 7);
-    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 7);
+    // W0 = 5 (member 2's QC), floor 7. The member abstains until a commit
+    // above it; a restart before that collects again.
+    assert_eq!(collected(&requester), Some(7));
     assert!(!requester.orch.view_report_collecting());
     assert_eq!(requester.orch.view_report_round_deadline(), None);
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
+    drop(requester);
+    let mut requester = abstaining_node(&path);
+    assert_eq!(collected(&requester), None);
+    requester.orch.init_view_report_requester();
+    connect(&mut requester, &peers).await;
+    full_round(&mut requester, &mut responders).await;
+    assert_eq!(collected(&requester), Some(7));
+
+    // The floor covers the view that the commit led to.
+    let committed = commit(&mut requester, 8);
+    assert!(!requester.orch.engine.is_abstaining());
+    assert_eq!(requester.orch.engine.vote_floor(), 9);
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 9);
     drop(requester);
 
     // Restart without the knob: the journalled floor holds; no collection.
     let mut restarted = abstaining_node(&path);
     assert!(!restarted.orch.engine.is_abstaining());
-    assert_eq!(restarted.orch.engine.vote_floor(), 7);
-    // The lock taken from member 2's report is durable with the floor: the
-    // node votes above 7 with it, not with the genesis lock.
-    assert_eq!(load_durable_lock(&path).unwrap(), Some(vote_qc(5)));
-    assert_eq!(restarted.orch.engine.locked_qc(), &vote_qc(5));
-    assert_eq!(restarted.orch.engine.durable_locked_qc(), &vote_qc(5));
+    assert_eq!(restarted.orch.engine.vote_floor(), 9);
+    // The commit that ended the abstention is the durable lock.
+    assert_eq!(load_durable_lock(&path).unwrap().as_ref(), Some(&committed));
+    assert_eq!(restarted.orch.engine.locked_qc(), &committed);
+    assert_eq!(restarted.orch.engine.durable_locked_qc(), &committed);
     let restart = restarted.orch.restore_restart_view().unwrap();
-    assert_eq!((restart.view, restart.unverified_lock), (6, None));
+    assert_eq!((restart.view, restart.unverified_lock), (9, None));
     restarted.orch.init_view_report_requester();
     assert!(!restarted.orch.view_report_collecting());
 }
@@ -334,44 +408,45 @@ async fn full_round(requester: &mut Node, responders: &mut [Node]) {
     }
 }
 
-/// The abstention does not end while the lock from the reports cannot be
-/// written, or while a report's QC cannot be adopted.
+/// No floor is collected while a report's QC can't be adopted, and the abstention
+/// doesn't end while the lock of the commit above the floor can't be written.
 #[tokio::test]
-async fn v14_1_no_floor_without_the_reports_lock() {
-    for blocked in ["locked_qc.bin.tmp", "view_entry.bin"] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vote_log.bin");
-        let mut requester = abstaining_node(&path);
-        let mut responders = [
-            responder(1, 1, QuorumCertificate::genesis()),
-            responder(2, 6, vote_qc(5)),
-            responder(3, 1, QuorumCertificate::genesis()),
-        ];
-        let peers: Vec<PeerId> = responders.iter().map(|r| r.peer).collect();
-        connect(&mut requester, &peers).await;
-        requester.orch.init_view_report_requester();
+async fn v14_1_no_end_of_the_abstention_without_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let mut requester = abstaining_node(&path);
+    let mut responders = [
+        responder(1, 1, QuorumCertificate::genesis()),
+        responder(2, 6, vote_qc(5)),
+        responder(3, 1, QuorumCertificate::genesis()),
+    ];
+    let peers: Vec<PeerId> = responders.iter().map(|r| r.peer).collect();
+    connect(&mut requester, &peers).await;
+    requester.orch.init_view_report_requester();
+    // A directory in the file's place makes its write fail.
+    let entry = dir.path().join("view_entry.bin");
+    std::fs::create_dir(&entry).unwrap();
+    full_round(&mut requester, &mut responders).await;
+    assert_eq!(collected(&requester), None);
+    std::fs::remove_dir(&entry).unwrap();
+    full_round(&mut requester, &mut responders).await;
+    assert_eq!(collected(&requester), Some(7));
 
-        // A directory in the file's place makes its write fail.
-        std::fs::create_dir(dir.path().join(blocked)).unwrap();
-        full_round(&mut requester, &mut responders).await;
-        assert!(requester.orch.engine.is_abstaining(), "{blocked}");
-        assert_eq!(
-            load_vote_log(&path).unwrap().vote_floor,
-            VOTE_FLOOR_UNKNOWN,
-            "{blocked}"
-        );
-        assert_eq!(load_durable_lock(&path).unwrap(), None, "{blocked}");
-
-        std::fs::remove_dir(dir.path().join(blocked)).unwrap();
-        full_round(&mut requester, &mut responders).await;
-        assert!(!requester.orch.engine.is_abstaining(), "{blocked}");
-        assert_eq!(load_vote_log(&path).unwrap().vote_floor, 7, "{blocked}");
-        assert_eq!(
-            load_durable_lock(&path).unwrap(),
-            Some(vote_qc(5)),
-            "{blocked}"
-        );
-    }
+    let lock = dir.path().join("locked_qc.bin.tmp");
+    std::fs::create_dir(&lock).unwrap();
+    let committed = commit(&mut requester, 8);
+    assert_eq!(collected(&requester), Some(7));
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
+    assert_eq!(load_durable_lock(&path).unwrap(), None);
+    std::fs::remove_dir(&lock).unwrap();
+    // The next event tries again.
+    let engine = &mut requester.orch.engine;
+    engine
+        .process_event(ConsensusEvent::BlockImported(committed.block_hash))
+        .unwrap();
+    assert!(!engine.is_abstaining());
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 9);
+    assert_eq!(load_durable_lock(&path).unwrap(), Some(committed));
 }
 
 /// The node's vote log; notes the lock on disk when the floor is written.
@@ -479,19 +554,21 @@ async fn v14_1_an_abstaining_start_beside_a_snapshot_collects_its_floor() {
     connect(&mut requester, &peers).await;
     requester.orch.init_view_report_requester();
     full_round(&mut requester, &mut responders).await;
+    assert_eq!(collected(&requester), Some(11));
+    assert!(with_floor().is_err(), "a stop here does not open the way");
+    let committed = commit(&mut requester, 12);
     assert!(!requester.orch.engine.is_abstaining());
-    assert_eq!(requester.orch.engine.vote_floor(), 11);
     assert_eq!(
         *log.floors.lock().unwrap(),
-        [(11, Some(vote_qc(9)))],
-        "the reported lock is on disk when the floor is written"
+        [(13, Some(committed))],
+        "the commit is the lock on disk when the floor is written"
     );
-    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 11);
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 13);
     with_floor().unwrap();
     let journal = classify_journal(&path).unwrap();
     assert_eq!(
         plan_vote_floor(journal, None, true),
-        VoteFloorPlan::Floor(11)
+        VoteFloorPlan::Floor(13)
     );
 }
 
@@ -514,10 +591,8 @@ async fn v14_1_genesis_only_fleet_gives_floor_2() {
         let body = answer(responder, requester.peer, nonce).await.unwrap();
         deliver(&mut requester, peers[i], nonce, body).await;
     }
-    assert!(!requester.orch.engine.is_abstaining());
-    assert_eq!(requester.orch.engine.vote_floor(), 2);
-    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 2);
-    assert_eq!(load_durable_lock(&path).unwrap(), None, "no lock to write");
+    assert_eq!(collected(&requester), Some(2));
+    assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
 }
 
 #[tokio::test]
@@ -641,8 +716,7 @@ async fn v14_1_unbacked_member_withholds_its_report_until_an_entry_backs_it() {
         .await
         .expect("a backed member answers");
     deliver(&mut requester, peers[0], nonce, body).await;
-    assert!(!requester.orch.engine.is_abstaining());
-    assert_eq!(requester.orch.engine.vote_floor(), 15, "W0 = 13, floor 15");
+    assert_eq!(collected(&requester), Some(15), "W0 = 13, floor 15");
 }
 
 fn tenure8() -> LeaderSchedule {
@@ -746,10 +820,7 @@ async fn v14_1_tenure8_reports_by_max_enter_and_the_floor_is_vat_of_n0() {
             i + 1
         );
     }
-    let engine = &requester.orch.engine;
-    assert!(!engine.is_abstaining());
-    assert_eq!(engine.vote_floor(), 64, "VAT(57) at tenure 8");
-    assert_eq!(load_vote_log(&path).unwrap().vote_floor, 64);
+    assert_eq!(collected(&requester), Some(64), "VAT(57) at tenure 8");
 }
 
 /// A member backed only by a JC that has no wire form (a repeated
@@ -834,9 +905,18 @@ fn lose_record(node: Node, path: &std::path::Path) {
 
 /// A start of `member` under tenure 8, as `bin/n42-node` does it.
 fn tenure8_member(member: u8, path: &std::path::Path, operator_floor: Option<u64>) -> Node {
+    tenure8_member_with(member, path, operator_floor, None)
+}
+
+fn tenure8_member_with(
+    member: u8,
+    path: &std::path::Path,
+    operator_floor: Option<u64>,
+    blocks: Option<Arc<crate::block_journal::BlockJournal>>,
+) -> Node {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let journal = classify_journal(path).unwrap();
-    let mut node = started_member(member, path, operator_floor);
+    let mut node = started_member_with(member, path, operator_floor, blocks);
     node.orch.engine.set_leader_schedule(tenure8());
     crate::view_entry::restore_view_entry(&mut node.orch.engine, path, journal);
     node
@@ -1003,8 +1083,7 @@ async fn v14_1_two_lost_records_give_no_second_round1_vote() {
             // and covers the vote.
             let answered = collect(&mut m0, &mut [&mut m1, &mut slow, &mut liar]).await;
             assert_eq!(answered, 3, "{name}");
-            assert!(!m0.orch.engine.is_abstaining(), "{name}");
-            assert!(m0.orch.engine.vote_floor() >= view, "{name}");
+            assert!(collected(&m0) >= Some(view), "{name}");
         }
 
         lose_record(m1, &paths[1]);
@@ -1017,17 +1096,14 @@ async fn v14_1_two_lost_records_give_no_second_round1_vote() {
             continue;
         }
 
-        // The chain moves past member 0's floor: it answers again, and
+        // The chain commits past member 0's floor: it answers again, and
         // member 1 gets a floor above everything its key signed.
-        let floor = m0.orch.engine.vote_floor();
-        m0.orch
-            .engine
-            .adopt_view_report_qc(&vote_qc(floor))
-            .unwrap();
+        let floor = collected(&m0).unwrap();
+        commit(&mut m0, floor + 1);
+        assert!(!m0.orch.engine.is_abstaining(), "{name}");
         let answered = collect(&mut m1, &mut [&mut m0, &mut slow, &mut liar]).await;
         assert_eq!(answered, 3, "{name}");
-        assert!(!m1.orch.engine.is_abstaining(), "{name}");
-        assert!(m1.orch.engine.vote_floor() > floor, "{name}");
+        assert!(collected(&m1) > Some(floor), "{name}");
     }
 }
 
@@ -1132,7 +1208,7 @@ async fn v14_1_a_new_chain_is_started_by_a_statement_not_by_abstaining_members()
             }
             Some(_) => {
                 assert_eq!(answered, 3);
-                assert_eq!((engine.is_abstaining(), engine.vote_floor()), (false, 8));
+                assert_eq!(engine.collected_floor(), Some(8));
             }
         }
     }
@@ -1198,8 +1274,7 @@ async fn v14_1_a_stall_does_not_silence_the_members() {
     let mut wiped = tenure8_member(0, &path, None);
     let mut others: Vec<&mut Node> = nodes.iter_mut().collect();
     assert_eq!(collect(&mut wiped, &mut others).await, 3);
-    let engine = &wiped.orch.engine;
-    assert_eq!((engine.is_abstaining(), engine.vote_floor()), (false, 24));
+    assert_eq!(collected(&wiped), Some(24));
 }
 
 /// The members of a new chain waited without a floor until TC(9) took them to

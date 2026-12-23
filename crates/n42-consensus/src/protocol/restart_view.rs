@@ -592,6 +592,13 @@ impl ConsensusEngine {
         if let Some(error) = self.restore_corruption() {
             return Err(error);
         }
+        // Ruling 52 (h). The callers don't come here while abstaining; this
+        // is the one place that no signature gets round.
+        if self.round_state.abstaining() {
+            return Err(ConsensusError::VoteLogFsync(
+                "this node abstains and signs nothing".to_string(),
+            ));
+        }
         Ok(self.signing_profile.sign(&self.secret_key, message))
     }
 

@@ -84,7 +84,11 @@ impl ConsensusEngine {
             self.offer_held_certificates();
             return;
         }
-        if qc.view == 0 || self.names_held_qc(qc) || self.vote_log.block_is_durable(qc.block_hash) {
+        if qc.view == 0 || self.names_held_qc(qc) {
+            return;
+        }
+        if self.vote_log.block_is_durable(qc.block_hash) {
+            self.lock_on_restored_certificate(&cert);
             return;
         }
         tracing::warn!(
@@ -169,7 +173,28 @@ impl ConsensusEngine {
         if let Some(withheld) = self.view_entry.withheld.take() {
             tracing::info!(target: "n42::cl::view_entry", view, %block_hash, vouched,
                 "ruling 52: the withheld certificate is let go");
+            self.lock_on_restored_certificate(&withheld.cert);
             self.offer_entry_certificate(withheld.cert);
+        }
+    }
+
+    /// The PrepareQC that a restored certificate carries is this node's lock again
+    /// once its block is durable here, as it was before the restart: the node sent
+    /// no CommitVote for it, or the QC would be the durable lock.
+    fn lock_on_restored_certificate(&mut self, cert: &EntryCertificate) {
+        let Some(qc) = named_qc(cert) else {
+            return;
+        };
+        if qc.view <= self.round_state.locked_qc().view {
+            return;
+        }
+        let verified = self
+            .resolve_qc_validator_set(qc)
+            .and_then(|set| super::quorum::verify_qc_with_profile(qc, set, self.signing_profile));
+        match verified {
+            Ok(()) => self.round_state.update_locked_qc(qc),
+            Err(error) => tracing::warn!(target: "n42::cl::view_entry", view = qc.view, %error,
+                "the QC of the restored certificate does not verify; it is not taken as the lock"),
         }
     }
 

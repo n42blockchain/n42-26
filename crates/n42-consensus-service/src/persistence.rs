@@ -816,7 +816,8 @@ const VOTE_RECORD_LOSS_TAG: &str = "N42 vote record lost v1 ";
 pub enum VoteRecordLoss {
     /// The node abstains; it knew of this view when it began to.
     Abstaining(u64),
-    /// It got this floor afterwards.
+    /// It got this floor afterwards, from the operator or by a commit above the
+    /// floor collected from view reports (ruling 52 (h)).
     Floor(u64),
 }
 
@@ -1154,8 +1155,8 @@ pub enum VoteFloorPlan {
     /// This floor; journal it before consensus starts.
     Floor(u64),
     /// AM43 interim: no floor source. Journal
-    /// [`n42_consensus::VOTE_FLOOR_UNKNOWN`] and abstain: Timeouts only,
-    /// no vote and no proposal.
+    /// [`n42_consensus::VOTE_FLOOR_UNKNOWN`] and abstain: nothing is signed,
+    /// Timeouts included.
     Abstain,
 }
 
@@ -1189,7 +1190,8 @@ pub fn plan_vote_floor(
 /// start on an operator floor: what the key signed after the snapshot is
 /// unknown, and nothing here can check the floor against it. Without an
 /// operator floor the start goes on: it abstains and collects its floor from
-/// view reports (AM43, V14-1), and that floor bounds what the key signed.
+/// view reports (AM43, V14-1), and that floor bounds what the key signed. It
+/// signs again once it holds a commit above that floor (ruling 52 (h)).
 /// Call before the vote log is opened (opening creates it).
 ///
 /// Lost: the file is absent or empty (every start creates it before the first
@@ -1441,7 +1443,7 @@ pub fn check_stored_views(
     };
     let ways_out = if abstain_path {
         finish_vote_floor_request(vote_log_path)?;
-        " Start without a floor: the node abstains until it has collected one from the other members. If too few answer:"
+        " Start without a floor: the node abstains until it has collected one from the other members and holds a commit above it. If too few answer, or that commit never comes:"
     } else {
         " To recover:"
     };
