@@ -49,7 +49,7 @@ pub use gov5_native_header::{
     forget_withheld_gov5_native_header, gov5_native_header_rlp, gov5_native_header_withheld,
     install_native_header_backend, release_gov5_native_header, remember_gov5_native_header,
     remember_withheld_gov5_native_header, servable_gov5_native_header_rlp,
-    remembered_gov5_native_header, remembered_profile1_header,
+    remembered_gov5_native_header, remembered_profile1_header, stored_profile1_header,
 };
 pub use gov5_rewards::{
     Gov5Reward, Gov5RewardError, check_profile1_reward_withdrawals, gov5_dev_reward_withdrawals,

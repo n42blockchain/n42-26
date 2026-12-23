@@ -57,6 +57,6 @@ next child is checked before and after a restart; then 257 children of a block t
 locked child is checked and imported.
 
 **Not covered.** The Profile-1 header gate keeps 4,096 headers, oldest out first: after about nine hours of stall with an
-executed sibling in every view it refuses further children of the head until a restart. The engine test's restart resets the
+executed sibling in every view it refuses further children of the head until a restart (mended in devlog-297). The engine test's restart resets the
 results only; it plays no journal replay. Reth's tree of executed side blocks and the QMDB index have no bound by count; both keep the head. As before,
 a damaged record in the middle of the log makes the next start cut the log there.

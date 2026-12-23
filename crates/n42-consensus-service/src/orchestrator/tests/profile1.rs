@@ -1654,6 +1654,16 @@ async fn journal_replay_admits_a_child_of_a_persisted_block_above_the_seeded_hea
     let gate = orch.profile1.as_ref().unwrap();
     assert!(gate.header(&block1).is_some(), "the persisted block's header is held");
     assert!(gate.header(&block2).is_some(), "the locked block is admitted");
+
+    // Neither the gate nor a store has block 1: the journal's copy serves.
+    let (_, fresh) = v1();
+    orch.profile1 = Some(fresh.with_executed(|_| None));
+    assert!(orch.profile1_admit_hash(block2, Some(&f.block2), "test"));
+    // Without a journal the parent stays unknown.
+    let (_, fresh) = v1();
+    orch.profile1 = Some(fresh.with_executed(|_| None));
+    orch.block_journal = None;
+    assert!(!orch.profile1_admit_hash(block2, Some(&f.block2), "test"));
 }
 
 /// VIEW 816 (mx7702b): the live proposal block reached execution through

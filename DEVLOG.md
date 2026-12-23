@@ -314,3 +314,4 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
 - [devlog-296-hold-head-result-20261223](docs/devlog-296-hold-head-result-20261223.md) — results are looked up in the log when memory no longer has them, and the log drops only what is older than the applied head (open point 54)
+- [devlog-297-header-gate-store-20261223](docs/devlog-297-header-gate-store-20261223.md) — the Profile-1 header gate reads a header its memory has let go from the store, or from the block journal, by hash

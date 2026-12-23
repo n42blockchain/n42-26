@@ -70,7 +70,7 @@ impl ConsensusService {
     /// the header gate, from the record's native header or, failing that, the
     /// one its block data carries. A header that does not hash to the record
     /// is ignored (its children then fail closed as before).
-    fn profile1_seed_persisted_record(&mut self, record: &crate::block_journal::JournalRecord) {
+    pub(super) fn profile1_seed_persisted_record(&mut self, record: &crate::block_journal::JournalRecord) {
         let Some(gate) = self.profile1.as_mut() else {
             return;
         };

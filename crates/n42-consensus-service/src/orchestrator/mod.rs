@@ -2365,6 +2365,40 @@ impl ConsensusService {
         n42_network::decode_block_rlp_for(rlp, self.profile1.is_some())
     }
 
+    /// Runs `admit` on the header gate (`Ok` on every other chain). A parent
+    /// that neither the gate nor the header store holds may be the block this
+    /// node is locked on, executed and not committed: the block journal has it.
+    fn profile1_admit(
+        &mut self,
+        admit: impl Fn(
+            &mut crate::profile1_header::Profile1ImportGate,
+        ) -> Result<B256, crate::profile1_header::Profile1Refusal>,
+    ) -> Result<(), crate::profile1_header::Profile1Refusal> {
+        use crate::profile1_header::Profile1Refusal::ParentUnknown;
+        let Some(gate) = self.profile1.as_mut() else {
+            return Ok(());
+        };
+        let refusal = match admit(gate) {
+            Ok(_) => return Ok(()),
+            Err(refusal) => refusal,
+        };
+        let ParentUnknown { parent, .. } = refusal else {
+            return Err(refusal);
+        };
+        let record = match self.block_journal.as_ref().map(|journal| journal.get(&parent)) {
+            Some(Ok(Some(record))) => record,
+            Some(Err(error)) => {
+                error!(target: "n42::profile1", %parent, %error, "the block journal cannot be read for a parent's header");
+                return Err(refusal);
+            }
+            _ => return Err(refusal),
+        };
+        self.profile1_seed_persisted_record(&record);
+        self.profile1
+            .as_mut()
+            .map_or(Ok(()), |gate| admit(gate).map(|_| ()))
+    }
+
     /// Profile 1: admits the header of `hash` through the gate, from `raw`
     /// or from the remembered encoding. `true` on every other chain. A
     /// refused header is logged with its rule id and must not be imported or
@@ -2375,10 +2409,7 @@ impl ConsensusService {
         raw: Option<&[u8]>,
         path: &'static str,
     ) -> bool {
-        let Some(gate) = self.profile1.as_mut() else {
-            return true;
-        };
-        gate.admit_known(hash, raw)
+        self.profile1_admit(|gate| gate.admit_known(hash, raw))
             .map_err(|refusal| crate::profile1_header::log_profile1_refusal(hash, path, &refusal))
             .is_ok()
     }
@@ -2392,10 +2423,7 @@ impl ConsensusService {
         raw: Option<&[u8]>,
         path: &'static str,
     ) -> bool {
-        let Some(gate) = self.profile1.as_mut() else {
-            return true;
-        };
-        gate.admit_live_known(hash, raw)
+        self.profile1_admit(|gate| gate.admit_live_known(hash, raw))
             .map_err(|refusal| crate::profile1_header::log_profile1_refusal(hash, path, &refusal))
             .is_ok()
     }
@@ -2407,10 +2435,7 @@ impl ConsensusService {
         block: &n42_network::Gov5GossipBlock,
         path: &'static str,
     ) -> bool {
-        let Some(gate) = self.profile1.as_mut() else {
-            return true;
-        };
-        gate.admit_live_block(block)
+        self.profile1_admit(|gate| gate.admit_live_block(block))
             .map_err(|refusal| {
                 crate::profile1_header::log_profile1_refusal(block.block_hash, path, &refusal)
             })
@@ -2423,10 +2448,7 @@ impl ConsensusService {
         block: &n42_network::Gov5GossipBlock,
         path: &'static str,
     ) -> bool {
-        let Some(gate) = self.profile1.as_mut() else {
-            return true;
-        };
-        gate.admit_block(block)
+        self.profile1_admit(|gate| gate.admit_block(block))
             .map_err(|refusal| {
                 crate::profile1_header::log_profile1_refusal(block.block_hash, path, &refusal)
             })

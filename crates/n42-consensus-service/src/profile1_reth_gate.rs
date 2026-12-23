@@ -481,6 +481,39 @@ mod tests {
         assert_eq!(parent.header.number, views.len() as u64);
     }
 
+    /// The import gate's walk to a QC's block goes on through headers that
+    /// only the store has; without them it stays undecided.
+    #[test]
+    fn the_ancestry_walk_goes_on_through_stored_headers() {
+        static STORED: std::sync::OnceLock<Vec<Profile1Header>> = std::sync::OnceLock::new();
+        let f = fixture();
+        let (_, config, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let mut chain = vec![child(&f, &f.gate, &genesis, 1, None)];
+        for view in 2..=4 {
+            let qc = Some((1, chain[0].hash()));
+            chain.push(child(&f, &f.gate, chain.last().unwrap(), view, qc));
+        }
+        let tip = chain.pop().unwrap();
+        let parent = chain.last().unwrap().clone();
+        STORED.set(chain).unwrap();
+        let admit = |executed: fn(&B256) -> Option<Profile1Header>| {
+            let mut gate =
+                crate::profile1_header::Profile1ImportGate::new(&config, genesis.clone())
+                    .unwrap()
+                    .with_executed(executed);
+            gate.seed(parent.clone());
+            gate.admit(tip.clone())
+        };
+        let stored: fn(&B256) -> Option<Profile1Header> = |hash| {
+            STORED.get().unwrap().iter().find(|header| header.hash() == *hash).cloned()
+        };
+        assert_eq!(admit(stored).unwrap(), tip.hash());
+        assert!(matches!(
+            admit(|_| None),
+            Err(Profile1Refusal::AncestryUnknown { .. })
+        ));
+    }
+
     /// The hook's verdicts: a header reth holds under a hash it does not
     /// bind to (here its Ethereum hash; equally a non-zero
     /// `mobileRegistryRoot` not remembered yet) is `Unbound`, retryable; a
