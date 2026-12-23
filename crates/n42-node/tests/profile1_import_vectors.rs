@@ -19,12 +19,11 @@
 //! `committeeLink`; `committee_evidence_with_the_node_pool` runs the node's
 //! real pool on it.
 //!
-//! `P1_IMPORT_ALL=1` runs every vector, each in its own process (the
-//! executed-fields registry and the installed Profile-1 configuration are
-//! process-wide); `P1_IMPORT_OUT` names the JSON results file;
-//! `P1_IMPORT_VECTORS` names the vector file (default: this branch's r5
-//! copy). Without `P1_IMPORT_ALL` only the gate, block-size and
-//! saturation tests run.
+//! `all_vectors_through_the_import` runs every vector, each in its own
+//! process (the executed-fields registry and the installed Profile-1
+//! configuration are process-wide), and asserts each outcome;
+//! `P1_IMPORT_OUT` names a JSON results file; `P1_IMPORT_VECTORS` names
+//! another vector file (default: the r5 copy here).
 //!
 //! Schema 4 gives each vector its expected IMPORT outcome (`import.result`:
 //! accept / refuse, no id), which binds; the vote `expected` is the vote
@@ -622,7 +621,8 @@ fn import_in_child(exe: &std::path::Path, name: &str, env: &[(&str, &str)]) -> V
         .unwrap_or_else(|| {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let tail: String = stderr.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
-            serde_json::json!({ "result": "refuse", "error": format!("the import panicked: {tail}") })
+            // Neither accept nor refuse: agrees with no vector.
+            serde_json::json!({ "result": "panic", "error": format!("the import panicked: {tail}") })
         })
 }
 
@@ -654,7 +654,7 @@ fn block_size_at_import_is_the_wire_length() {
 /// accept vector is refused the same way (the pool decides, not the label).
 #[test]
 fn committee_evidence_with_the_node_pool() {
-    if std::env::var("P1_IMPORT_ONLY").is_ok() || std::env::var("P1_IMPORT_ALL").is_err() {
+    if std::env::var("P1_IMPORT_ONLY").is_ok() {
         return;
     }
     let exe = std::env::current_exe().expect("this test binary");
@@ -662,6 +662,12 @@ fn committee_evidence_with_the_node_pool() {
         let verdict = import_in_child(&exe, name, &[("P1_IMPORT_POOL", "1")]);
         println!("POOL {name}: {verdict}");
         assert_eq!(verdict["result"], "refuse", "{verdict}");
+        assert!(
+            verdict["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("Consensus(Other(Mismatch {")),
+            "{verdict}"
+        );
     }
 }
 
@@ -818,14 +824,14 @@ fn saturation_vectors_post_state_root() {
     }
 }
 
-/// Every vector through the import, each in its own process; writes the
-/// per-vector results to `P1_IMPORT_OUT` (when set) and prints the vectors
-/// whose import outcome is not the vector's `import.result` (schema 4; the
-/// vote `expected.result` for an older file), and the saturation vectors
-/// whose post state is not the vector's. Open vectors (r4) are reported.
+/// Every vector through the import, each in its own process: its import
+/// outcome is the vector's `import.result` (schema 4; the vote
+/// `expected.result` for an older file), and a saturation vector's post
+/// state is the vector's. Open vectors (r4) are reported; r5 has none.
+/// Writes the per-vector results to `P1_IMPORT_OUT` (when set).
 #[test]
 fn all_vectors_through_the_import() {
-    if std::env::var("P1_IMPORT_ONLY").is_ok() || std::env::var("P1_IMPORT_ALL").is_err() {
+    if std::env::var("P1_IMPORT_ONLY").is_ok() {
         return;
     }
     let file = vectors();
@@ -833,6 +839,7 @@ fn all_vectors_through_the_import() {
     let mut results = Vec::new();
     let (mut refused_accepts, mut accepted_refuses) = (Vec::new(), Vec::new());
     let (mut agree, mut open, mut post_state_differs) = (0, Vec::new(), Vec::new());
+    let mut panicked = Vec::new();
     for vector in file["vectors"].as_array().expect("vectors") {
         let name = vector["name"].as_str().expect("name");
         let import = import_in_child(&exe, name, &[]);
@@ -841,6 +848,7 @@ fn all_vectors_through_the_import() {
         let got = import["result"].as_str().expect("result").to_string();
         println!("{name}: expected import {expected_import} (vote {expected}), import {got}");
         match (expected_import, got.as_str()) {
+            (_, "panic") => panicked.push(name.to_string()),
             ("accept", "refuse") => refused_accepts.push(name.to_string()),
             ("refuse", "accept") => accepted_refuses.push(name.to_string()),
             ("open", _) => {
@@ -851,7 +859,8 @@ fn all_vectors_through_the_import() {
                 println!("POST STATE DIFFERS {name}: {import}");
                 post_state_differs.push(name.to_string());
             }
-            _ => agree += 1,
+            ("accept", "accept") | ("refuse", "refuse") => agree += 1,
+            other => panic!("{name}: outcomes {other:?}"),
         }
         let expected_set = match &vector["expected"]["check"] {
             Value::String(id) => vec![Value::from(id.clone())],
@@ -870,12 +879,13 @@ fn all_vectors_through_the_import() {
     }
     println!(
         "import: {agree} agree, {} differ, {} open",
-        accepted_refuses.len() + refused_accepts.len() + post_state_differs.len(),
+        accepted_refuses.len() + refused_accepts.len() + post_state_differs.len() + panicked.len(),
         open.len()
     );
     println!("POST STATE DIFFERS on these vectors: {post_state_differs:?}");
     println!("IMPORT ACCEPTS these refuse vectors: {accepted_refuses:?}");
     println!("IMPORT REFUSES these accept vectors: {refused_accepts:?}");
+    println!("IMPORT PANICS on these vectors: {panicked:?}");
     if let Ok(out) = std::env::var("P1_IMPORT_OUT") {
         let raw = std::fs::read(vectors_path()).expect("the vector file");
         let sha = {
@@ -891,6 +901,7 @@ fn all_vectors_through_the_import() {
             "agree": agree,
             "importAcceptsRefuseVectors": accepted_refuses,
             "importRefusesAcceptVectors": refused_accepts,
+            "importPanics": panicked,
             "postStateDiffers": post_state_differs,
             "open": open,
             "client": std::env::var("P1_IMPORT_CLIENT").unwrap_or_else(|_| "n42-26".into()),
@@ -901,5 +912,14 @@ fn all_vectors_through_the_import() {
             serde_json::to_string_pretty(&report).expect("json") + "\n",
         )
         .expect("write the results");
+    }
+    let none: [String; 0] = [];
+    assert_eq!(accepted_refuses, none, "the import accepts these");
+    assert_eq!(refused_accepts, none, "the import refuses these");
+    assert_eq!(post_state_differs, none, "another post state");
+    assert_eq!(panicked, none, "the import panicked");
+    assert_eq!(agree + open.len(), results.len());
+    if file["schema"] == "n42-p1-includability-vectors-5" {
+        assert_eq!((agree, open.len()), (171, 0), "every r5 vector");
     }
 }

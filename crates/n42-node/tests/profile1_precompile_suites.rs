@@ -39,7 +39,8 @@
 //! test-vectors.json` (CC0). The public vector files are not committed
 //! (go-ethereum's are LGPL-3.0, and the BLS MSM files are several MB); each
 //! directory has a `MANIFEST.tsv` (`path`, `url`, `sha256`) checked here, and
-//! the test is skipped when its variable is unset:
+//! the test is skipped when its variable is unset, or fails then where
+//! `N42_REQUIRE_CORPORA=1` is set:
 //!
 //! - `N42_PRECOMPILE_VECTORS`: the 60 files every Profile-1 client runs,
 //!   go-ethereum 91bc0a94 `core/vm/testdata/precompiles` (29, `geth/`) and
@@ -83,6 +84,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+#[path = "common/corpora.rs"]
+mod corpora;
 
 /// Directory of the downloaded vector suites (see the module docs).
 const VECTORS_ENV: &str = "N42_PRECOMPILE_VECTORS";
@@ -1283,9 +1287,9 @@ fn profile1_ecrecover_cross_client_probes() {
 // The downloaded suites.
 
 /// A vector directory with every file of its `MANIFEST.tsv` (`path`, `url`,
-/// `sha256`) checked; `None` when `env` is unset.
+/// `sha256`) checked; `None` when `env` is unset ([`corpora::directory`]).
 fn vectors(env: &str) -> Option<(PathBuf, BTreeMap<String, String>)> {
-    let root = PathBuf::from(std::env::var_os(env)?);
+    let root = corpora::directory(env)?;
     let manifest = std::fs::read_to_string(root.join("MANIFEST.tsv")).expect("MANIFEST.tsv");
     let mut sources = BTreeMap::new();
     for line in manifest.lines().skip(1) {
@@ -1561,7 +1565,6 @@ const REPORT_HEADER: &str = "| file | vectors | pass | fail | not includable (ca
 #[test]
 fn profile1_precompile_public_suites() {
     let Some((root, sources)) = vectors(VECTORS_ENV) else {
-        eprintln!("{VECTORS_ENV} is unset: the public precompile suites are skipped");
         return;
     };
     let p1 = P1::new();
@@ -1703,7 +1706,6 @@ fn profile1_precompile_public_suites() {
 #[test]
 fn profile1_precompile_appendix_suites() {
     let Some((root, sources)) = vectors("N42_PRECOMPILE_VECTORS_EXTRA") else {
-        eprintln!("N42_PRECOMPILE_VECTORS_EXTRA is unset: the appendix suites are skipped");
         return;
     };
     let p1 = P1::new();

@@ -6,10 +6,8 @@
 //! entry record) with real BLS certificates over four validators, then runs
 //! [`ConsensusEngine::restore_restart_view`].
 //!
-//! The restart rows of the shared vote-order table (rs main fa0ba9c98,
-//! `crates/n42/h2-consensus/testdata/profile1/AM48/vote_order.json`,
-//! sha256 a1138061a7e40e8f180648d56ee699747af4dfce9c5448aaaad4bf243b7f761b)
-//! are inlined below with their values. n42-26 refuses a snapshot with
+//! The restart rows of the shared vote-order table are read from its file
+//! ([`vote_order_vector`]). n42-26 refuses a snapshot with
 //! `C.view > L.view` at load (`ConsensusSnapshot::validate`), so the three
 //! rows with C above L are reached only here, on the engine alone.
 
@@ -28,6 +26,7 @@ use super::quorum::{ConsensusSigningProfile, VoteCollector};
 use super::restart_view::{RestartView, RestartViewSource};
 use super::state_machine::{ConsensusEngine, ConsensusEvent, EngineOutput};
 use super::view_entry::EntryCertificate;
+use super::vote_order_vector;
 use crate::EpochManager;
 use crate::error::ConsensusResult;
 use crate::validator::ValidatorSet;
@@ -346,96 +345,75 @@ impl Node {
 
 /// One restart row of the shared table: `None` = refuse to start.
 struct Row {
-    name: &'static str,
+    name: String,
     r: Restored,
     restart_view: Option<ViewNumber>,
 }
 
-/// The restart rows of the shared vote-order table, inlined (sha256
-/// a1138061…761b). Each row's `entry_view` is the persisted view or above.
-const TABLE: [Row; 10] = {
-    const fn r(
-        persisted: ViewNumber,
-        lock: ViewNumber,
-        committed: ViewNumber,
-        entry: ViewNumber,
-        (lvv, lcvv, tv): (ViewNumber, ViewNumber, ViewNumber),
-        lock_verifies: bool,
-        committed_verifies: bool,
-    ) -> Restored {
-        Restored {
-            persisted,
-            lock,
-            committed,
-            entry: Some(entry),
-            lvv,
-            lcvv,
-            tv,
-            lock_verifies,
-            committed_verifies,
-        }
+/// The restart rows of the shared vote-order table. A record the row says
+/// nothing about (`lock_verifies` / `committed_verifies` absent) doesn't
+/// verify here, so a check the row doesn't ask for would show.
+fn table() -> Vec<Row> {
+    let verifies = |row: &serde_json::Value, field: &str| match &row[field] {
+        serde_json::Value::Null => false,
+        value => value.as_bool().expect(field),
+    };
+    vote_order_vector::section("restart_rows", 10)
+        .iter()
+        .map(|row| {
+            let (lvv, lcvv, tv) = vote_order_vector::watermarks(row);
+            Row {
+                name: vote_order_vector::name(row),
+                r: Restored {
+                    persisted: vote_order_vector::view(row, "persisted_view"),
+                    lock: vote_order_vector::view(row, "lock_view"),
+                    committed: vote_order_vector::view(row, "committed_view"),
+                    entry: Some(vote_order_vector::view(row, "entry_view")),
+                    lvv,
+                    lcvv,
+                    tv,
+                    lock_verifies: verifies(row, "lock_verifies"),
+                    committed_verifies: verifies(row, "committed_verifies"),
+                },
+                restart_view: match row.get("restart_view").expect("restart_view") {
+                    serde_json::Value::Null => None,
+                    view => Some(view.as_u64().expect("a view")),
+                },
+            }
+        })
+        .collect()
+}
+
+/// The table's merge of the persisted view and the entry view. This node
+/// keeps each in one record, so the two sides are its snapshot and its entry
+/// record: whichever is ahead, it restarts at the row's result.
+#[test]
+fn shared_table_merge_view_and_entry() {
+    let rows = vote_order_vector::section("merge_rows", 3);
+    let row = rows
+        .iter()
+        .find(|row| vote_order_vector::name(row) == "merge_view_and_entry")
+        .unwrap();
+    let view = vote_order_vector::view;
+    let result = &row["result"];
+    assert_eq!(view(result, "persisted_view"), view(result, "entry_view"));
+    for (snapshot, entry) in [(&row["a"], &row["b"]), (&row["b"], &row["a"])] {
+        let r = Restored {
+            entry: Some(view(entry, "entry_view")),
+            ..Restored::at(view(snapshot, "persisted_view"))
+        };
+        let mut node = Node::restored_with(0, r, h2_v4(), EpochManager::new);
+        let restart = node.restart().unwrap();
+        assert_eq!(restart.view, view(result, "persisted_view"), "{r:?}");
     }
-    [
-        Row {
-            name: "restart_checkpoint_lags_vote",
-            r: r(15, 14, 13, 15, (16, 14, 0), true, true),
-            restart_view: Some(16),
-        },
-        Row {
-            name: "restart_checkpoint_lags_timeout",
-            r: r(15, 14, 13, 15, (15, 14, 16), true, true),
-            restart_view: Some(16),
-        },
-        Row {
-            name: "restart_entry_journal_ahead",
-            r: r(15, 14, 13, 17, (15, 15, 0), true, true),
-            restart_view: Some(17),
-        },
-        Row {
-            name: "restart_lock_above_view_verified",
-            r: r(5, 8, 4, 5, (5, 5, 0), true, true),
-            restart_view: Some(9),
-        },
-        Row {
-            name: "restart_lock_above_view_unverifiable",
-            r: r(5, 8, 4, 5, (5, 5, 0), false, true),
-            restart_view: None,
-        },
-        Row {
-            name: "restart_no_repair_no_reverify",
-            // Neither L nor C is above V: a record that would not verify is
-            // never re-verified.
-            r: r(15, 14, 13, 15, (15, 14, 0), false, false),
-            restart_view: Some(15),
-        },
-        Row {
-            name: "restart_commit_vote_highest",
-            r: r(15, 14, 13, 15, (15, 16, 0), true, true),
-            restart_view: Some(16),
-        },
-        Row {
-            name: "restart_committed_above_view_verified",
-            r: r(5, 4, 8, 5, (5, 5, 0), true, true),
-            restart_view: Some(9),
-        },
-        Row {
-            name: "restart_committed_above_view_unverifiable",
-            r: r(5, 4, 8, 5, (5, 5, 0), true, false),
-            restart_view: None,
-        },
-        Row {
-            name: "restart_lock_and_committed_above",
-            r: r(5, 8, 9, 5, (5, 5, 0), true, true),
-            restart_view: Some(10),
-        },
-    ]
-};
+}
 
 /// Under H2-v4 (gov5's commit domain is the zero hash too): every row as
-/// the shared table has it.
+/// the shared table has it. For `restart_committed_above_view_unverifiable` a
+/// client may refuse or start without installing C; this node refuses.
 #[test]
 fn shared_table_restart_rows() {
-    for row in TABLE {
+    for row in table() {
         let mut node = Node::restored_with(0, row.r, h2_v4(), EpochManager::new);
         let result = node.restart();
         match row.restart_view {
@@ -609,19 +587,19 @@ fn am50_view(r: &Restored) -> ViewNumber {
 /// Every other row is as under H2-v4.
 #[test]
 fn shared_table_restart_rows_native() {
-    for row in TABLE {
+    for row in table() {
         let mut node = Node::restored(0, row.r);
         let restart = node
             .restart()
             .unwrap_or_else(|e| panic!("{}: native starts: {e}", row.name));
-        let name = row.name;
+        let name = &row.name;
         match row.restart_view {
             Some(view) => {
                 assert_eq!(restart.view, view, "{name}");
                 assert_eq!(restart.unverified_lock, None, "{name}");
                 assert_eq!(restart.unverified_committed, None, "{name}");
             }
-            None if !row.r.lock_verifies => {
+            None if row.r.lock > row.r.persisted => {
                 assert_eq!(
                     (restart.view, restart.source, restart.unverified_lock),
                     (

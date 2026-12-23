@@ -15,7 +15,9 @@
 //!     carries their requests hash (AM25). The EIP-8282 switch stays off (the
 //!     default on a Profile-1 genesis), as on every native chain;
 //! (b) block 2 resealed with any one of the five carried fields changed is
-//!     Invalid, and so are V5's `deferred` refusals;
+//!     Invalid, and so are V5's `deferred` refusals; its `import` ones stop
+//!     at the header gate, and its `vote` one is refused by the vote's clock
+//!     bound at the file's `nowUnix` alone;
 //! (c) a block whose parent's result is not filed is not refused: the import
 //!     fails with a provider error, which reth does not remember, and
 //!     succeeds once the result is filed;
@@ -41,6 +43,7 @@ use alloy_primitives::{Address, B256, Bloom};
 use n42_chainspec::profile1::{PROFILE1_REQUESTS_HASH, Profile1Config, Profile1Header};
 use n42_consensus::{ExecutedFields, N42HeaderProfile};
 use n42_consensus_service::deferred_check::DeferredCheck;
+use n42_consensus_service::profile1_header::{Profile1HeaderInvalid, check_profile1_vote_time};
 use n42_execution::N42EvmConfig;
 use n42_node::{
     engine_types::N42EngineTypes, engine_validator::N42EngineValidator,
@@ -417,6 +420,7 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         }
         assert_eq!(undecodable, ["requestsHash absent"]);
 
+        let mut refused_by = std::collections::BTreeMap::from([("import", undecodable.len())]);
         let mut chain: Vec<ExecutedBlock<N42Primitives>> = Vec::new();
         let mut parent = genesis_header.clone();
         for (index, (block, header)) in blocks.iter().zip(&headers).enumerate() {
@@ -426,7 +430,9 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             let parent_result = n42_consensus::executed_fields(&parent.hash()).expect("filed");
 
             // V5's refusals at this height: `deferred` ones are Invalid, the
-            // `import` ones never reach the engine.
+            // `import` ones never reach the engine, and the `vote` one is
+            // block 3 itself, which the vote's clock refuses at the file's
+            // `nowUnix` and which imports below.
             for refusal in v5["refusals"].as_array().unwrap() {
                 // Undecodable refusals are judged once, before the chain.
                 let Ok(refused) = Profile1Header::decode(&hex_bytes(&refusal["rlp"])) else {
@@ -436,7 +442,9 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                     continue;
                 }
                 let what = format!("V5 refusal {}", refusal["name"]);
-                match refusal["check"].as_str().unwrap() {
+                let check = refusal["check"].as_str().unwrap();
+                *refused_by.entry(check).or_default() += 1;
+                match check {
                     "deferred" => {
                         invalid_by_deferred_check(import(&refused, &transactions(block)), &what)
                     }
@@ -444,7 +452,25 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                         matches!(import(&refused, &transactions(block)), Verdict::Gate(_)),
                         "{what}"
                     ),
-                    _ => {}
+                    "vote" => {
+                        assert_eq!(&refused, header, "{what}: accepted on import");
+                        assert_eq!(refusal["expectedError"], "ErrProfile1TimeFuture");
+                        let now = refusal["nowUnix"].as_u64().unwrap();
+                        assert_eq!(
+                            check_profile1_vote_time(&refused, now),
+                            Err(Profile1HeaderInvalid::TimeFuture {
+                                time: refused.header.timestamp,
+                                bound: now + 2
+                            }),
+                            "{what}"
+                        );
+                        assert_eq!(
+                            check_profile1_vote_time(&refused, now + 1),
+                            Ok(()),
+                            "{what}: only the clock"
+                        );
+                    }
+                    other => panic!("{what}: unknown check {other}"),
                 }
                 assert_eq!(store.root_for(refused.hash())?, None, "{what}");
                 assert_eq!(
@@ -568,6 +594,11 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             chain.push(imported);
             parent = header.clone();
         }
+        assert_eq!(
+            refused_by,
+            [("deferred", 6), ("import", 10), ("vote", 1)].into(),
+            "every V5 refusal was judged"
+        );
         assert_eq!(chain.len(), 8);
         // AM25: block 7 produced the two requests; block 8 carries their hash.
         assert_eq!(

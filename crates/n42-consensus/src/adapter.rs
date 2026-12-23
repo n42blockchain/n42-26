@@ -1402,6 +1402,131 @@ mod tests {
         assert!(result.unwrap().is_none());
     }
 
+    /// `refusedConfigs` of gov5's reward vectors: each `change`, made to the
+    /// genesis that loads, is refused by the Profile-1 genesis loader for that
+    /// change.
+    #[test]
+    fn gov5_p1_reward_vectors_refused_configs() {
+        use serde_json::{Value, json};
+        let file: Value = serde_json::from_slice(include_bytes!(
+            "../testdata/profile1/gov5/rewards/p1_reward_vectors.json"
+        ))
+        .unwrap();
+        let base: Value = serde_json::from_str(include_str!(
+            "../../n42-chainspec/testdata/profile1/V1/genesis_8s.json"
+        ))
+        .unwrap();
+        n42_chainspec::profile1::profile1_chain_spec(&base).unwrap();
+        // (name, the file's change, the JSON pointer of the changed object,
+        // the key, its new value or none, what the refusal says)
+        type Change = (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            Option<Value>,
+            &'static str,
+        );
+        let changes: [Change; 8] = [
+            (
+                "faucet-absent",
+                "config.hotstuff.devFaucetAddress removed",
+                "/config/hotstuff",
+                "devFaucetAddress",
+                None,
+                "devFaucetAddress\" missing",
+            ),
+            (
+                "faucet-zero",
+                "config.hotstuff.devFaucetAddress = 0x0000000000000000000000000000000000000000",
+                "/config/hotstuff",
+                "devFaucetAddress",
+                Some(json!(Address::ZERO)),
+                "devFaucetAddress is mandatory and must not be the zero address",
+            ),
+            (
+                "reward-not-whole-gwei",
+                "config.hotstuff.devBlockReward = \"1000000001\" (wei, not a whole number of gwei)",
+                "/config/hotstuff",
+                "devBlockReward",
+                Some(json!("1000000001")),
+                "is not a whole number of gwei",
+            ),
+            (
+                "reward-above-max-gwei",
+                "config.hotstuff.devBlockReward = \"18446744073709551616000000000\" (2^64 gwei)",
+                "/config/hotstuff",
+                "devBlockReward",
+                Some(json!("18446744073709551616000000000")),
+                "exceeds 2^64-1 gwei",
+            ),
+            (
+                "reward-json-number",
+                "config.hotstuff.devBlockReward written as a JSON number",
+                "/config/hotstuff",
+                "devBlockReward",
+                Some(json!(1_000_000_000_000_000_000u64)),
+                "devBlockReward: JSON number",
+            ),
+            (
+                "apos-section",
+                "config.apos present (the staking reward module)",
+                "/config",
+                "apos",
+                Some(json!({})),
+                "unknown or legacy): apos",
+            ),
+            (
+                "eth-el-compat",
+                "config.hotstuff.ethELCompat = true (native rewards off)",
+                "/config/hotstuff",
+                "ethELCompat",
+                Some(json!(true)),
+                "unknown or legacy): ethELCompat",
+            ),
+            (
+                "fork-after-genesis",
+                "config.shanghaiTime = 1 (every fork must be 0)",
+                "/config",
+                "shanghaiTime",
+                Some(json!(1)),
+                "config.shanghaiTime must be the JSON number 0",
+            ),
+        ];
+        let listed: Vec<(&str, &str)> = file["refusedConfigs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap(), c["change"].as_str().unwrap()))
+            .collect();
+        let ours: Vec<(&str, &str)> = changes.iter().map(|c| (c.0, c.1)).collect();
+        assert_eq!(listed, ours);
+        for (name, _, object, key, value, says) in changes {
+            let mut genesis = base.clone();
+            let object = genesis
+                .pointer_mut(object)
+                .and_then(Value::as_object_mut)
+                .unwrap();
+            match value {
+                Some(value) => object.insert(key.into(), value),
+                None => object.remove(key),
+            };
+            let error = n42_chainspec::profile1::profile1_chain_spec(&genesis)
+                .map(|_| ())
+                .expect_err(name)
+                .to_string();
+            assert!(error.contains(says), "{name}: {error}");
+        }
+        // The same for a number a JSON reader holds exactly.
+        let mut genesis = base;
+        genesis["config"]["hotstuff"]["devBlockReward"] = json!(1_000_000_000);
+        let error = n42_chainspec::profile1::profile1_chain_spec(&genesis)
+            .map(|_| ())
+            .expect_err("a JSON number")
+            .to_string();
+        assert!(error.contains("devBlockReward"), "{error}");
+    }
+
     /// gov5's P1 reward vectors (`testdata/profile1/gov5/rewards`, a
     /// byte-exact copy of gov5 4fadc0a8): every vector through this node's
     /// derivation (list, per-item RLP, flat root) and through the import

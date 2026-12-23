@@ -17,7 +17,8 @@ and verified the digests.
 
 `profile1_precompile_public_suites` runs the 60 upstream files that every Profile-1 client runs (2843 vectors). They are
 not committed, because go-ethereum's testdata is LGPL-3.0 and the BLS MSM files are several MB. The test reads them from
-the directory named by `N42_PRECOMPILE_VECTORS` and skips when it is unset. That directory holds `geth/<file>`,
+the directory named by `N42_PRECOMPILE_VECTORS` and skips when it is unset (with
+`N42_REQUIRE_CORPORA=1` it fails then). That directory holds `geth/<file>`,
 `eest/<path>` and a `MANIFEST.tsv` (`path`, `url`, `sha256`, tab-separated, with a header line), and the test checks every
 file against it. To reproduce, download each file below from its raw URL into that layout.
 

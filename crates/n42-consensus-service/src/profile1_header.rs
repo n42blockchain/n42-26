@@ -1423,8 +1423,15 @@ mod tests {
                     validate_profile1_header(&header, &f.block1, &rules, f.is_ancestor())
                         .expect("a vote-time refusal imports");
                     let now = refusal["nowUnix"].as_u64().unwrap();
-                    let error = check_profile1_vote_time(&header, now).expect_err(name);
-                    eprintln!("{name}: {error}");
+                    assert_eq!(refusal["expectedError"], "ErrProfile1TimeFuture");
+                    assert_eq!(
+                        check_profile1_vote_time(&header, now),
+                        Err(Profile1HeaderInvalid::TimeFuture {
+                            time: header.header.timestamp,
+                            bound: now + 2
+                        }),
+                        "{name}"
+                    );
                     checked += 1;
                 }
                 "execution" => {

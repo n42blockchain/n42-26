@@ -167,3 +167,25 @@ n42-rs main 的 AM39 第 2 条终稿：`init` 及所有从创世文件初始化 
   `Cli::parse()` 之后、`run` 之前，对带 Profile-1 chain spec 的所有命令执行检查，只豁免从不以 RW 打开的
   `dump-genesis`、`p2p`、`export-era`、`re-execute`（`db` 子命令的读写权限在 reth 内部私有，整体纳入）。
   因为在命令运行前检查，早于任何 datadir 打开。
+
+## 共享向量按原文回放（2026-12-23，仅测试）
+
+设计：测试读向量文件里的 `steps`、`error`、`outcome`，不再只比较用例名与接受/拒绝；手抄的表换成文件本身并校验 sha256；
+只打印的结果改为断言；缺语料在要求语料的环境里算失败。未改生产代码。
+
+- V6（`crates/n42-consensus-service/tests/profile1_v6.rs`）：`round1_gate`、`round1_refused_block`、`round2_gate`、
+  `lock_moves_to_higher_justify` 按原步骤回放，引擎与节点一致地要求 deferred check。唯一允许的差异：Round-1 票还要等本节点自己导入该块，
+  即“最迟在自己导入之后投 1 票”。19 个用例都核对 `input`、`steps`、`outcome`；错误文字不同的 8 个集中在 `OUR_ERRORS` 一张表里。
+  未核对：`round1_refused_block` 的日志与计数器（引擎之外）。
+- AM48 `vote_order.json`（`crates/n42-consensus/testdata/profile1/rs/AM48/`）：16 行签名、10 行重启、3 行合并全部由文件驱动，
+  含 `round1_not_current_view`；水位合并在真实的 vote log 上做。`restart_committed_above_view_unverifiable` 允许两种结果，本节点拒绝启动。
+- V5 的 `vote` 拒绝用文件的 `nowUnix` 判断，V1 的同名用例要求正是该错误；未知的 `check` 值使测试失败。
+- 奖励向量的 8 个 `refusedConfigs` 逐个改在创世上，各以对应原因被拒。
+- CP1 next-block v2/v3：在 `state.jsonl` 与 `qmdb.bin` 上执行 P+1，`parent_post_state_root`、`expected_p1_execution` 五个字段及 P+2 携带的值一致。
+- r5 的 171 条导入结果每次都跑并断言（debug 约 95 秒）；子进程 panic 不再算作“拒绝”。
+- `N42_REQUIRE_CORPORA=1` 时，`N42_GOV5_ECRECOVER_CORPUS`、`N42_PRECOMPILE_VECTORS`、`N42_PRECOMPILE_VECTORS_EXTRA`
+  任一未设即失败。
+- 新引擎测试：锁在 PrepareQC(16) 的成员拒绝视图 24 中基于 QC(8) 的提案；收到该块经验证的 PrepareQC(24) 后锁为 24，投一张 CommitVote、不投 Round-1 票，
+  已执行则立即投，否则执行后投。
+
+结果：没有一条向量变红。

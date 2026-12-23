@@ -14930,6 +14930,88 @@ mod tests {
         assert!(engine.round1_vote_evidence(block));
     }
 
+    /// A member locked on PrepareQC(16) refuses the proposal of view 24 on
+    /// QC(8): no Round-1 vote, also once the block is checked and executed. A
+    /// verified PrepareQC(24) for that block is above its lock and becomes the
+    /// lock, and the member casts one CommitVote in 24, at once if it has
+    /// executed the block, else as soon as it has.
+    #[test]
+    fn a_higher_prepare_qc_for_a_refused_proposal_moves_the_lock_and_gets_the_commit_vote() {
+        let count = |rx: &mut mpsc::Receiver<EngineOutput>| {
+            let (mut round1, mut commit) = (0, Vec::new());
+            while let Ok(output) = rx.try_recv() {
+                match output {
+                    EngineOutput::SendToValidator(_, message)
+                    | EngineOutput::BroadcastMessage(message) => match message {
+                        ConsensusMessage::Vote(_) => round1 += 1,
+                        ConsensusMessage::CommitVote(v) => commit.push((v.view, v.block_hash)),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            (round1, commit)
+        };
+        let prepare_qc = |qc: &QuorumCertificate| {
+            ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC {
+                view: qc.view,
+                block_hash: qc.block_hash,
+                qc: qc.clone(),
+            }))
+        };
+        for executed_first in [true, false] {
+            let (mut engine, sks, vs, mut rx, _log) = jqc_engine(4, 16, 15, 24);
+            engine.set_round1_check_required(true);
+            let (b, c, parent) = (
+                B256::repeat_byte(0x16),
+                B256::repeat_byte(0x24),
+                B256::repeat_byte(0x08),
+            );
+            let qc8 = am33_qc(&engine, 8, parent, false, &sks, &vs);
+            let qc16 = am33_qc(&engine, 16, b, false, &sks, &vs);
+            let qc24 = am33_qc(&engine, 24, c, false, &sks, &vs);
+
+            engine.process_event(prepare_qc(&qc16)).unwrap();
+            assert_eq!(engine.locked_qc(), &qc16);
+            let leader = engine.leader_index_for_view(24);
+            let new_view = am33_new_view(&engine, 24, 23, leader, &sks, &vs);
+            engine.process_event(new_view).unwrap();
+            assert_eq!(engine.current_view(), 24);
+
+            let proposal = v131_proposal(&engine, 24, c, qc8, &sks);
+            let refused = engine.process_event(ConsensusEvent::Message(
+                ConsensusMessage::Proposal(proposal),
+            ));
+            assert!(
+                matches!(
+                    refused,
+                    Err(ConsensusError::SafetyViolation {
+                        qc_view: 8,
+                        locked_view: 16
+                    })
+                ),
+                "{refused:?}"
+            );
+            gap1_checked(&mut engine, c, parent);
+            if executed_first {
+                gap1_import(&mut engine, c, parent);
+            }
+            assert_eq!(engine.locked_qc(), &qc16, "the lock stays");
+            assert_eq!(count(&mut rx), (0, vec![]), "no vote for C");
+
+            engine.process_event(prepare_qc(&qc24)).unwrap();
+            assert_eq!(engine.locked_qc(), &qc24);
+            if !executed_first {
+                assert_eq!(count(&mut rx), (0, vec![]), "C is not executed");
+                gap1_import(&mut engine, c, parent);
+            }
+            assert_eq!(count(&mut rx), (0, vec![(24, c)]), "one CommitVote");
+            engine.process_event(prepare_qc(&qc24)).unwrap();
+            gap1_import(&mut engine, c, parent);
+            assert_eq!(count(&mut rx), (0, vec![]), "once only");
+        }
+    }
+
     // ── AM36 item 5 in the engine: a proposal whose justify QC is not for an
     // earlier view is refused; its verified QC goes the way of a QC received
     // on its own (rule A) ──

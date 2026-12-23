@@ -4,8 +4,9 @@
 //!
 //! The corpus is not committed here; point `N42_GOV5_ECRECOVER_CORPUS` at a
 //! directory holding `vectors.json` and `block-fixture.json`. The test checks
-//! their SHA-256 against the values gov5 announced and is skipped (passes
-//! with a note) when the variable is unset.
+//! their SHA-256 against the values gov5 announced. With the variable unset
+//! it is passed over with a note, or fails where `N42_REQUIRE_CORPORA=1` is
+//! set.
 //!
 //! - `vectors.json`: each cell calls 0x01 directly (evm2's system-call entry,
 //!   gas exactly 3000): the output and the gas spent.
@@ -33,14 +34,17 @@ use reth_evm::{
 use reth_primitives_traits::{RecoveredBlock, SignedTransaction};
 use serde_json::Value;
 use sha2::Digest;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
+
+#[path = "common/corpora.rs"]
+mod corpora;
 
 const VECTORS_SHA256: &str = "33e245b9c131c6e99ce59624be10fa10049e01db0bdc36162ccd022b9cf343af";
 const BLOCK_SHA256: &str = "b558882d5ec2b725df4bd24f2f44b71f54ae178b2e9eb65f0405535d3678162a";
 
 fn corpus(name: &str, sha256: &str) -> Option<Value> {
-    let dir = std::env::var_os("N42_GOV5_ECRECOVER_CORPUS")?;
-    let raw = std::fs::read(PathBuf::from(dir).join(name)).expect("corpus file");
+    let dir = corpora::directory("N42_GOV5_ECRECOVER_CORPUS")?;
+    let raw = std::fs::read(dir.join(name)).expect("corpus file");
     assert_eq!(hex::encode(sha2::Sha256::digest(&raw)), sha256, "{name} as gov5 shipped it");
     Some(serde_json::from_slice(&raw).expect("json"))
 }
@@ -98,7 +102,6 @@ fn gov5_ecrecover_state_corpus() {
         corpus("vectors.json", VECTORS_SHA256),
         corpus("block-fixture.json", BLOCK_SHA256),
     ) else {
-        println!("N42_GOV5_ECRECOVER_CORPUS unset: corpus not run");
         return;
     };
     assert_eq!(vectors["schema"], "n42-ecrecover-state-2");

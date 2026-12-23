@@ -19,7 +19,15 @@
 //! - Sizes: QC, Decide, NewView at n = 4, 100 (gov5's full Decide and NewView
 //!   verified against its 100 keys) and 512.
 //! - Verdicts: each of gov5's 19 cases replayed on a Profile-1 engine built
-//!   from the vector's four validators.
+//!   from the vector's four validators, with the file's `input`, `steps`,
+//!   `error` and `outcome` ([`V6::case`], [`V6::refused_as_written`]). The
+//!   four cases with import and check steps run on the engine as the node
+//!   sets it up (the deferred check required).
+//!
+//! One allowed difference: this client casts the Round-1 vote only after its
+//! own import of the block as well. Where the file has "1 vote" at the check
+//! or at the parent's import, the vote is here at the latest after the own
+//! import, and never before the file's.
 
 use alloy_primitives::B256;
 use n42_chainspec::ValidatorInfo;
@@ -193,7 +201,94 @@ impl V6 {
     fn quorum_keys(&self) -> Vec<BlsSecretKey> {
         self.sks[..3].to_vec()
     }
+
+    /// [`Self::engine`] as the running node sets it up: the Round-1 vote
+    /// waits for the deferred check.
+    fn node_engine(&self, me: u32) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+        let (mut engine, rx) = self.engine(me);
+        engine.set_round1_check_required(true);
+        (engine, rx)
+    }
+
+    fn verdict(&self, case: &str) -> &Value {
+        self.json["verdicts"]
+            .as_array()
+            .expect("verdicts")
+            .iter()
+            .find(|v| v["case"] == case)
+            .expect(case)
+    }
+
+    /// The file's case is the one the test replays: its input, its steps in
+    /// order and its outcome.
+    fn case(&self, case: &str, input: &str, steps: &[&str], outcome: &str) {
+        let v = self.verdict(case);
+        assert_eq!(v["input"], input, "{case}: input");
+        assert_eq!(v["steps"], steps.join("; "), "{case}: steps");
+        assert_eq!(v["outcome"], outcome, "{case}: outcome");
+    }
+
+    /// `got` is the file's `error` for a refused case, or this node's wording
+    /// of it ([`OUR_ERRORS`]).
+    fn refused_as_written(&self, case: &str, got: &str) {
+        let v = self.verdict(case);
+        assert_eq!(v["verdict"], "refused", "{case}");
+        let theirs = v["error"].as_str().expect("error");
+        let want = match OUR_ERRORS.iter().find(|(name, ..)| *name == case) {
+            Some((_, text, ours)) => {
+                assert_eq!(theirs, *text, "{case}: the file's error");
+                *ours
+            }
+            None => theirs,
+        };
+        assert_eq!(got, want, "{case}");
+    }
 }
+
+/// The refused cases whose error this node words differently: the case, the
+/// file's `error`, this node's.
+const OUR_ERRORS: &[(&str, &str, &str)] = &[
+    (
+        "proposal_justify_foreign_set",
+        "invalid quorum certificate for view 1: CommitQC aggregated signature verification failed",
+        "invalid quorum certificate for view 1: aggregated signature verification failed (tried both prepare and commit domains)",
+    ),
+    (
+        "prepare_qc_foreign_set",
+        "invalid quorum certificate for view 2: QC aggregated signature verification failed",
+        "invalid quorum certificate for view 2: aggregated signature verification failed",
+    ),
+    (
+        "prepare_qc_legacy_domain",
+        "invalid quorum certificate for view 2: QC aggregated signature verification failed",
+        "invalid quorum certificate for view 2: aggregated signature verification failed",
+    ),
+    (
+        "prepare_qc_commit_domain",
+        "invalid quorum certificate for view 2: QC aggregated signature verification failed",
+        "invalid quorum certificate for view 2: aggregated signature verification failed",
+    ),
+    (
+        "decide_prepare_domain",
+        "invalid quorum certificate for view 2: CommitQC aggregated signature verification failed",
+        "invalid quorum certificate for view 2: commit QC aggregated signature verification failed",
+    ),
+    (
+        "decide_foreign_set",
+        "invalid quorum certificate for view 2: CommitQC aggregated signature verification failed",
+        "invalid quorum certificate for view 2: commit QC aggregated signature verification failed",
+    ),
+    (
+        "decide_wrong_width",
+        "profile 1: certificate does not match the genesis validator set: view 2 bitmap 5, set 4",
+        "invalid quorum certificate for view 2: signer bitmap length 5 does not match authorized validator set length 4",
+    ),
+    (
+        "tc_wrong_next_view",
+        "invalid timeout certificate for view 10800: TC view does not precede the NewView view",
+        "invalid timeout certificate for view 10800: NewView for view 10802 carries a TC for view 10800, which leads to view 10801",
+    ),
+];
 
 /// Three keys of a set that is not the genesis set.
 fn foreign_keys() -> Vec<BlsSecretKey> {
@@ -577,13 +672,169 @@ fn executed(block: B256, parent: B256) -> ConsensusEvent {
     }
 }
 
-/// `round1_gate`: proposal_v2 to validator 0. The proposal alone casts no
-/// vote, nor does block data without this node's execution (a bare
+/// The deferred proposal check of `block`, on `parent`, passed.
+fn checked(block: B256, parent: B256) -> ConsensusEvent {
+    ConsensusEvent::BlockChecked {
+        block_hash: block,
+        parent_hash: parent,
+    }
+}
+
+/// `round1_gate` as written, on the engine as the node sets it up. The file
+/// has the vote at the parent's import; here it comes at the latest after the
+/// own import of the block (the allowed difference, see the module docs).
+#[test]
+fn v6_round1_gate() {
+    let v6 = load();
+    v6.case(
+        "round1_gate",
+        "proposal_v2 to validator 0 at view 2",
+        &[
+            "header known -> 0 votes",
+            "deferred check passed -> 0 votes (parent unimported)",
+            "parent imported -> 1 vote",
+        ],
+        "prepare_vote_v2 is cast only after the static header check, the deferred proposal check and the parent's import",
+    );
+    let (mut engine, mut rx) = v6.node_engine(0);
+    let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
+    let ConsensusMessage::Proposal(p) = &proposal else {
+        panic!("a proposal")
+    };
+    let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+    engine
+        .process_event(ConsensusEvent::Message(proposal))
+        .expect("accepted");
+    assert_eq!(votes(&outputs(&mut rx)).len(), 0, "header known");
+    engine
+        .process_event(checked(block, parent))
+        .expect("checked");
+    assert_eq!(votes(&outputs(&mut rx)).len(), 0, "check passed");
+    engine
+        .process_event(executed(parent, v6.identity.genesis_hash))
+        .expect("the parent's import");
+    let mut cast = votes(&outputs(&mut rx));
+    assert_eq!(cast.len(), 0, "this client also waits for its own import");
+    engine
+        .process_event(executed(block, parent))
+        .expect("the own import");
+    cast.extend(votes(&outputs(&mut rx)));
+    assert_eq!(cast.len(), 1, "1 vote, at the latest after the own import");
+    let H2Message::Vote(want) = v6.wire("prepare_vote_v2") else {
+        panic!("a vote")
+    };
+    assert_eq!(cast[0].signature, want.signature, "prepare_vote_v2");
+}
+
+/// `round1_refused_block` as written: parent and block imported, no passing
+/// check, no vote. The missing vote is not an error of the engine, so the
+/// file's `error` has no text here; that the check is what is missing is
+/// shown by the vote its pass then releases.
+#[test]
+fn v6_round1_refused_block() {
+    let v6 = load();
+    v6.case(
+        "round1_refused_block",
+        "proposal_v2 whose block fails the deferred proposal check (or the static header check)",
+        &["parent and block imported, no passing check"],
+        "no prepare vote; the refusal is logged with its ErrProfile1* reason and counted in n42_blocks_refused_total{reason}",
+    );
+    let v = v6.verdict("round1_refused_block");
+    assert_eq!(v["verdict"], "refused");
+    assert_eq!(
+        v["error"],
+        "not voted: the block has no passing deferred proposal check"
+    );
+    for refusal in [false, true] {
+        let (mut engine, mut rx) = v6.node_engine(0);
+        let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
+        let ConsensusMessage::Proposal(p) = &proposal else {
+            panic!("a proposal")
+        };
+        let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+        engine
+            .process_event(ConsensusEvent::Message(proposal))
+            .expect("accepted");
+        if refusal {
+            engine
+                .process_event(ConsensusEvent::BlockRefused(block))
+                .expect("the check failed");
+        }
+        engine
+            .process_event(executed(parent, v6.identity.genesis_hash))
+            .expect("the parent's import");
+        engine
+            .process_event(executed(block, parent))
+            .expect("the own import");
+        assert!(votes(&outputs(&mut rx)).is_empty(), "refusal {refusal}");
+        engine
+            .process_event(checked(block, parent))
+            .expect("checked");
+        assert_eq!(
+            votes(&outputs(&mut rx)).len(),
+            usize::from(!refusal),
+            "refusal {refusal}: only the pass was missing"
+        );
+    }
+}
+
+/// `round2_gate` as written: with the PrepareQC, the check and the parent's
+/// import cast no commit vote; the own execution of block 2 casts one. The
+/// PrepareQC comes before the file's steps or between them.
+#[test]
+fn v6_round2_gate() {
+    let v6 = load();
+    v6.case(
+        "round2_gate",
+        "prepare_qc_v2 to validator 0 at view 2",
+        &[
+            "block checked + parent imported -> 0 commit votes",
+            "block imported (own execution) -> 1",
+        ],
+        "commit_vote_v2 is cast only after this node's own execution of block 2",
+    );
+    for qc_first in [true, false] {
+        let (mut engine, mut rx) = v6.node_engine(0);
+        let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
+        let ConsensusMessage::Proposal(p) = &proposal else {
+            panic!("a proposal")
+        };
+        let (block, parent) = (p.block_hash, p.justify_qc.block_hash);
+        let pqc = v6
+            .engine_message(v6.wire("prepare_qc_v2"))
+            .expect("bridged");
+        let mut events = vec![
+            checked(block, parent),
+            executed(parent, v6.identity.genesis_hash),
+        ];
+        events.insert(if qc_first { 0 } else { 2 }, ConsensusEvent::Message(pqc));
+        engine
+            .process_event(ConsensusEvent::Message(proposal))
+            .expect("accepted");
+        for event in events {
+            engine.process_event(event).expect("processed");
+        }
+        assert_eq!(engine.locked_qc().view, 2, "locked on the PrepareQC");
+        assert_eq!(commit_votes(&outputs(&mut rx)).len(), 0, "not executed");
+        engine
+            .process_event(executed(block, parent))
+            .expect("the own execution");
+        let cast = commit_votes(&outputs(&mut rx));
+        assert_eq!(cast.len(), 1, "the own execution");
+        let H2Message::CommitVote(want) = v6.wire("commit_vote_v2") else {
+            panic!("a commit vote")
+        };
+        assert_eq!(cast[0].signature, want.signature, "commit_vote_v2");
+    }
+}
+
+/// Our own steps beside `round1_gate`, without the deferred check:
+/// proposal_v2 to validator 0. The proposal alone casts no vote, nor does block data without this node's execution (a bare
 /// `BlockImported`, which n42-26 sends for cached data); the execution of the
 /// block on its parent does, and the vote is gov5's prepare_vote_v2 byte for
 /// byte.
 #[test]
-fn v6_round1_gate() {
+fn round1_waits_for_the_own_execution() {
     let v6 = load();
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
@@ -633,11 +884,11 @@ fn v6_round1_gate() {
     );
 }
 
-/// `round1_refused_block`: a block the execution layer refuses gets no
-/// import event, so no prepare vote; a block executed on a parent other than
+/// Our own steps beside `round1_refused_block`: a block the execution layer
+/// refuses gets no import event, so no prepare vote; a block executed on a parent other than
 /// the justify block gets none either (AM19).
 #[test]
-fn v6_round1_refused_block() {
+fn round1_needs_an_execution_on_the_justify_block() {
     let v6 = load();
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
@@ -664,10 +915,11 @@ fn v6_round1_refused_block() {
     );
 }
 
-/// `round2_gate`: prepare_qc_v2 casts no commit vote until this node's own
-/// execution of block 2; then gov5's commit_vote_v2.
+/// Our own steps beside `round2_gate`: prepare_qc_v2 casts no commit vote on
+/// block data alone; this node's execution of block 2 casts gov5's
+/// commit_vote_v2, in all its bytes.
 #[test]
-fn v6_round2_gate() {
+fn round2_waits_for_the_own_execution() {
     let v6 = load();
     let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
@@ -750,6 +1002,22 @@ fn refused(engine: &mut ConsensusEngine, message: ConsensusMessage) -> String {
 #[test]
 fn v6_proposal_refusals() {
     let v6 = load();
+    for (case, input) in [
+        (
+            "proposal_wrong_proposer",
+            "proposal_v2 signed by validator 3 (not leader(2))",
+        ),
+        (
+            "proposal_vote_domain_signature",
+            "proposal_v2 signed in the vote domain",
+        ),
+        (
+            "proposal_justify_foreign_set",
+            "proposal_v2 justified by a QC of a foreign 4-member set",
+        ),
+    ] {
+        v6.case(case, input, &["deliver"], "no vote");
+    }
     let H2Message::Proposal(p) = v6.wire("proposal_v2") else {
         panic!("a proposal")
     };
@@ -762,11 +1030,7 @@ fn v6_proposal_refusals() {
         &mut engine,
         resigned_proposal(&v6, 3, &proposal_preimage, |_| {}),
     );
-    println!("proposal_wrong_proposer: {err}");
-    assert!(
-        err.contains("invalid proposer: expected validator 2, got 3 in view 2"),
-        "{err}"
-    );
+    v6.refused_as_written("proposal_wrong_proposer", &err);
     assert!(votes(&outputs(&mut rx)).is_empty());
 
     let (mut engine, mut rx) = v6.engine(0);
@@ -774,11 +1038,7 @@ fn v6_proposal_refusals() {
         &mut engine,
         resigned_proposal(&v6, 2, &vote_preimage, |_| {}),
     );
-    println!("proposal_vote_domain_signature: {err}");
-    assert!(
-        err.contains("invalid BLS signature from validator 2 in view 2"),
-        "{err}"
-    );
+    v6.refused_as_written("proposal_vote_domain_signature", &err);
     assert!(votes(&outputs(&mut rx)).is_empty());
 
     let (mut engine, mut rx) = v6.engine(0);
@@ -791,11 +1051,7 @@ fn v6_proposal_refusals() {
             p.justify_qc.aggregate_signature = foreign.clone()
         }),
     );
-    println!("proposal_justify_foreign_set: {err}");
-    assert!(
-        err.contains("invalid quorum certificate for view 1"),
-        "{err}"
-    );
+    v6.refused_as_written("proposal_justify_foreign_set", &err);
     assert!(votes(&outputs(&mut rx)).is_empty());
     assert_eq!(engine.locked_qc().view, 0, "the lock did not move");
 }
@@ -807,6 +1063,18 @@ fn v6_proposal_refusals() {
 #[test]
 fn v6_lock_rules() {
     let v6 = load();
+    v6.case(
+        "lock_refuses_lower_justify",
+        "view 3 proposal (leader 3) justified by the view-1 QC while locked on the view-2 PrepareQC",
+        &["lock = PrepareQC(view 2, block 2)", "deliver"],
+        "refused: justify.view < locked.view",
+    );
+    v6.case(
+        "lock_moves_to_higher_justify",
+        "view 3 proposal (leader 3) of a block on block 2, justified by the view-2 PrepareQC while locked at view 1",
+        &["deliver", "block 2 imported", "block checked"],
+        "accepted; the lock moves to view 2 and the prepare vote is cast",
+    );
     let H2Message::Proposal(p2) = v6.wire("proposal_v2") else {
         panic!("a proposal")
     };
@@ -831,7 +1099,7 @@ fn v6_lock_rules() {
         v6.engine_message(wire).expect("bridged")
     };
     // A node that saw proposal_v2 and prepare_qc_v2: locked at view 2.
-    let (mut engine, _rx) = v6.engine(0);
+    let (mut engine, mut rx) = v6.engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     engine
         .process_event(ConsensusEvent::Message(proposal))
@@ -852,17 +1120,20 @@ fn v6_lock_rules() {
         .process_event(ConsensusEvent::Message(decide))
         .expect("decide_v2");
     assert_eq!((engine.current_view(), engine.locked_qc().view), (3, 2));
+    let _ = outputs(&mut rx);
     let err = refused(&mut engine, proposal3(view1_qc.clone()));
-    println!("lock_refuses_lower_justify: {err}");
-    assert!(
-        err.contains("safety violation") && err.contains("1") && err.contains("2"),
-        "{err}"
-    );
+    v6.refused_as_written("lock_refuses_lower_justify", &err);
+    engine
+        .process_event(executed(block3, p2.block_hash))
+        .expect("the execution");
+    assert!(votes(&outputs(&mut rx)).is_empty(), "no vote in view 3");
 
     // Locked at view 1 (proposal_v2 seen, no PrepareQC yet): the view-3
-    // proposal justified by the view-2 PrepareQC is accepted, the lock moves,
-    // and the prepare vote follows the execution.
-    let (mut engine, mut rx) = v6.engine(0);
+    // proposal justified by the view-2 PrepareQC is accepted and the lock
+    // moves; block 2 is imported and block 3 checked, and the prepare vote is
+    // there at the latest after the own import of block 3 (the allowed
+    // difference, see the module docs).
+    let (mut engine, mut rx) = v6.node_engine(0);
     let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
     engine
         .process_event(ConsensusEvent::Message(proposal))
@@ -878,14 +1149,20 @@ fn v6_lock_rules() {
     );
     assert_eq!(engine.locked_qc().view, 2, "the lock moved to view 2");
     engine
+        .process_event(executed(p2.block_hash, view1_qc.block_hash))
+        .expect("block 2 imported");
+    assert!(votes(&outputs(&mut rx)).is_empty(), "block 3 not checked");
+    engine
+        .process_event(checked(block3, p2.block_hash))
+        .expect("block 3 checked");
+    let mut cast = votes(&outputs(&mut rx));
+    assert_eq!(cast.len(), 0, "this client also waits for its own import");
+    engine
         .process_event(executed(block3, p2.block_hash))
-        .expect("the execution");
-    assert!(
-        votes(&outputs(&mut rx))
-            .iter()
-            .any(|v| v.view == 3 && v.block_hash == block3),
-        "the prepare vote for view 3"
-    );
+        .expect("the own import");
+    cast.extend(votes(&outputs(&mut rx)));
+    let cast: Vec<_> = cast.iter().map(|v| (v.view, v.block_hash)).collect();
+    assert_eq!(cast, [(3, block3)], "the prepare vote for view 3");
 }
 
 /// `prepare_qc_foreign_set`, `prepare_qc_legacy_domain`,
@@ -918,18 +1195,20 @@ fn v6_prepare_qc_refusals() {
             decide.commit_qc.aggregate_signature.clone(),
         ),
     ];
-    for (name, aggregate) in cases {
+    let inputs = [
+        "prepare_qc_v2 aggregated by a foreign 4-member set",
+        "prepare_qc_v2 aggregated over the legacy (pre-H2-v4) preimage",
+        "prepare_qc_v2 carrying the commit-domain aggregate of decide_v2",
+    ];
+    for ((name, aggregate), input) in cases.into_iter().zip(inputs) {
+        v6.case(name, input, &["deliver"], "no commit vote");
         let mut bad = pqc.clone();
         bad.qc.aggregate_signature = aggregate;
         // The certificate check itself.
         let err = verify_qc_with_profile(&engine_qc(&bad.qc), &v6.set, v6.profile)
             .expect_err(name)
             .to_string();
-        println!("{name}: {err}");
-        assert!(
-            err.contains("invalid quorum certificate for view 2"),
-            "{name}: {err}"
-        );
+        v6.refused_as_written(name, &err);
         // And on the engine, at the view it is for, with the block executed.
         let (mut engine, mut rx) = v6.engine(0);
         let proposal = v6.engine_message(v6.wire("proposal_v2")).expect("bridged");
@@ -943,9 +1222,7 @@ fn v6_prepare_qc_refusals() {
         let message = v6
             .engine_message(H2Message::PrepareQc(bad))
             .expect("bridged");
-        let result = engine.process_event(ConsensusEvent::Message(message));
-        println!("{name} on the engine: {result:?}");
-        assert!(result.is_err(), "{name}: refused");
+        v6.refused_as_written(name, &refused(&mut engine, message));
         assert!(
             commit_votes(&outputs(&mut rx)).is_empty(),
             "{name}: no commit vote"
@@ -959,6 +1236,30 @@ fn v6_prepare_qc_refusals() {
 #[test]
 fn v6_decide_verdicts() {
     let v6 = load();
+    for (case, input, outcome) in [
+        (
+            "decide_valid",
+            "decide_v2",
+            "block 2 committed; view advances to 3",
+        ),
+        (
+            "decide_prepare_domain",
+            "decide_v2 carrying the vote-domain aggregate of prepare_qc_v2",
+            "not committed",
+        ),
+        (
+            "decide_foreign_set",
+            "decide_v2 aggregated by a foreign 4-member set",
+            "not committed",
+        ),
+        (
+            "decide_wrong_width",
+            "decide_v2 with a 5-bit signer bitmap (not the genesis set's width)",
+            "not committed (ErrProfile1CertSet)",
+        ),
+    ] {
+        v6.case(case, input, &["deliver"], outcome);
+    }
     let H2Message::Decide(decide) = v6.wire("decide_v2") else {
         panic!("a Decide")
     };
@@ -996,12 +1297,7 @@ fn v6_decide_verdicts() {
             &mut engine,
             v6.engine_message(H2Message::Decide(bad)).expect("bridged"),
         );
-        println!("{name}: {err}");
-        assert!(
-            err.contains("invalid quorum certificate for view 2")
-                && err.to_lowercase().contains("commit qc"),
-            "{name}: {err}"
-        );
+        v6.refused_as_written(name, &err);
         assert!(
             !outputs(&mut rx)
                 .iter()
@@ -1021,13 +1317,7 @@ fn v6_decide_verdicts() {
         &mut engine,
         v6.engine_message(H2Message::Decide(bad)).expect("bridged"),
     );
-    println!("decide_wrong_width: {err}");
-    assert!(
-        err.contains("invalid quorum certificate for view 2")
-            && err.contains("bitmap length 5")
-            && err.contains("set length 4"),
-        "{err}"
-    );
+    v6.refused_as_written("decide_wrong_width", &err);
     assert!(
         !outputs(&mut rx)
             .iter()
@@ -1050,6 +1340,30 @@ fn new_view_with(v6: &V6, edit: impl FnOnce(&mut h2_wire::H2NewView)) -> Consens
 #[test]
 fn v6_timeout_certificate_verdicts() {
     let v6 = load();
+    v6.case(
+        "tc_epoch_boundary_follower",
+        "newview_tc_epoch_boundary to validator 0 at view 1",
+        &["deliver"],
+        "accepted; view 10801 (the epoch boundary, set unchanged: the genesis set); lock = the TC's highQC (view 2)",
+    );
+    v6.case(
+        "tc_foreign_set",
+        "newview_tc_epoch_boundary with a TC aggregated by a foreign set",
+        &["deliver"],
+        "view unchanged",
+    );
+    v6.case(
+        "tc_wrong_next_view",
+        "a NewView for view 10802 carrying the TC of view 10800",
+        &["deliver"],
+        "view unchanged",
+    );
+    v6.case(
+        "tc_leader_proposes_on_high_qc",
+        "newview_tc_epoch_boundary to the leader of the boundary view, then a block is ready",
+        &["deliver", "EventBlockReady"],
+        "proposal_after_tc justified by the highest QC the TC carries",
+    );
     let H2Message::NewView(nv) = v6.wire("newview_tc_epoch_boundary") else {
         panic!("a NewView")
     };
@@ -1072,6 +1386,7 @@ fn v6_timeout_certificate_verdicts() {
     engine
         .process_event(ConsensusEvent::Message(new_view_with(&v6, |_| {})))
         .expect("tc_epoch_boundary_follower");
+    assert_eq!((engine.current_view(), engine.locked_qc().view), (10801, 2));
     assert_eq!(engine.current_view(), nv.view);
     assert_eq!(engine.locked_qc().view, nv.timeout_certificate.high_qc.view);
     assert_eq!(engine.validator_count(), 4, "the genesis set");
@@ -1086,13 +1401,7 @@ fn v6_timeout_certificate_verdicts() {
             nv.timeout_certificate.aggregate_signature = foreign
         }),
     );
-    println!("tc_foreign_set: {err}");
-    assert!(
-        err.contains(
-            "invalid timeout certificate for view 10800: aggregated signature verification failed"
-        ),
-        "{err}"
-    );
+    v6.refused_as_written("tc_foreign_set", &err);
     assert_eq!(engine.current_view(), 1, "view unchanged");
 
     // A NewView for view 10802 (signed by its leader) carrying the TC of 10800.
@@ -1111,12 +1420,7 @@ fn v6_timeout_certificate_verdicts() {
             );
         }),
     );
-    println!("tc_wrong_next_view: {err}");
-    assert!(
-        err.contains("invalid timeout certificate for view 10800")
-            && err.contains("leads to view 10801"),
-        "{err}"
-    );
+    v6.refused_as_written("tc_wrong_next_view", &err);
     assert_eq!(engine.current_view(), 1, "view unchanged");
 
     // The leader of the boundary view proposes on the TC's highQC: gov5's

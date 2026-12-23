@@ -7,11 +7,10 @@
 //! and that a moved view is backed by a durable entry record written before
 //! the move (F8).
 //!
-//! The commit rows of the shared vote-order table (rs main fa0ba9c98,
-//! `crates/n42/h2-consensus/testdata/profile1/AM48/vote_order.json`,
-//! sha256 a1138061a7e40e8f180648d56ee699747af4dfce9c5448aaaad4bf243b7f761b)
-//! are inlined below and run through the CommitVote cast before leaving V
-//! on its QC. The RoundState half of the table is `round::vote_watermark_table`.
+//! The sign rows of the shared vote-order table are read from its file
+//! ([`vote_order_vector`]): the commit rows run through the CommitVote cast
+//! before leaving V on its QC, the round1 rows through a Proposal. Our own
+//! rows on RoundState alone are `round::vote_watermark_table`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +32,7 @@ use super::quorum::{
 use super::round::RoundState;
 use super::state_machine::{ConsensusEngine, ConsensusEvent, EngineOutput};
 use super::view_entry::EntryCertificate;
+use super::vote_order_vector;
 use crate::error::ConsensusResult;
 use crate::validator::ValidatorSet;
 use crate::vote_log::VoteLogWriter;
@@ -1163,28 +1163,41 @@ fn unchecked_bad_signature_copy_first_does_not_shadow_the_genuine_one() {
     );
 }
 
-/// The commit rows of the shared vote-order table, at the engine: a node
-/// in view `node_view` with the row's watermarks receives Timeout(16)
-/// carrying PrepareQC(15) (property-2 rows: the node is already in 16 and
-/// the QC is below its view). `signs` is whether CommitVote(15) goes out.
+/// The sign rows of the shared vote-order table, at the engine: a node in
+/// view `node_view` with the row's watermarks.
+///
+/// A `commit` row receives Timeout(16) carrying PrepareQC(15) (property-2
+/// row: the node is already in 16 and the QC is below its view); `signs` is
+/// whether CommitVote(15) goes out. A `round1` row receives the leader's
+/// Proposal(15) on QC(14) for an executed block; `signs` is whether
+/// Vote(15) goes out.
 #[test]
-fn vote_order_table_commit_rows_before_leaving() {
-    // (name, lvv, lcvv, tv, node_view, signs), from vote_order.json.
-    #[rustfmt::skip]
-    let rows: [(&str, ViewNumber, ViewNumber, ViewNumber, ViewNumber, bool); 9] = [
-        ("commit_after_own_round1_same_view", 15, 14,  0, 15, true),
-        ("commit_without_round1",             14, 14,  0, 15, true),
-        ("commit_repeat_view",                15, 15,  0, 15, false),
-        ("commit_after_timeout_same_view",    15, 14, 15, 15, false),
-        ("commit_below_higher_round1",        16, 14,  0, 15, false),
-        ("commit_below_higher_timeout",       15, 14, 16, 15, false),
-        ("commit_below_higher_commit_vote",   14, 16,  0, 15, false),
-        ("commit_not_current_view",           14, 14,  0, 16, false),
-        // Not a table row: the same message with nothing in the way, as the
-        // control for the last one.
-        ("control_fresh_15",                   0,  0,  0, 15, true),
-    ];
-    for (name, lvv, lcvv, tv, node_view, signs) in rows {
+fn vote_order_table_sign_rows() {
+    let mut rows: Vec<_> = vote_order_vector::section("sign_rows", 16)
+        .iter()
+        .map(|row| {
+            assert_eq!(vote_order_vector::view(&row["incoming"], "view"), 15);
+            let commit = match row["incoming"]["kind"].as_str() {
+                Some("commit") => true,
+                Some("round1") => false,
+                other => panic!("kind {other:?}"),
+            };
+            (
+                vote_order_vector::name(row),
+                commit,
+                vote_order_vector::watermarks(row),
+                vote_order_vector::view(row, "node_view"),
+                row["signs"].as_bool().expect("signs"),
+            )
+        })
+        .collect();
+    assert_eq!(rows.iter().filter(|row| row.1).count(), 8, "commit rows");
+    // Not table rows: the same messages with nothing in the way, as the
+    // controls for the property-2 rows.
+    for commit in [false, true] {
+        rows.push(("control_fresh_15".into(), commit, (0, 0, 0), 15, true));
+    }
+    for (name, commit, (lvv, lcvv, tv), node_view, signs) in rows {
         let probe = Node::at(0, node_view, 0);
         let busy = [
             probe.engine.leader_index_of_view(15),
@@ -1203,15 +1216,32 @@ fn vote_order_table_commit_rows_before_leaving() {
         );
         node.engine.round_state.record_timeout(tv);
         node.engine
-            .process_event(ConsensusEvent::BlockImported(hash(15)))
+            .process_event(ConsensusEvent::BlockImportedWithParent {
+                block_hash: hash(15),
+                parent_hash: hash(14),
+            })
             .unwrap();
         node.drain();
+        if !commit {
+            let p = proposal(15, node.qc(14), None, busy[0], &node.sks);
+            let _ = node.deliver(ConsensusMessage::Proposal(p));
+            let outputs = node.drain();
+            let votes = outputs
+                .iter()
+                .filter(|o| {
+                    matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(v)) if v.view == 15)
+                })
+                .count();
+            assert_eq!(votes, usize::from(signs), "{name}: {outputs:?}");
+            assert_eq!(node.engine.current_view(), node_view, "{name}");
+            continue;
+        }
         let msg = timeout(16, (index + 1) % 4, node.qc(15), &node.sks);
         let _ = node.deliver(ConsensusMessage::Timeout(msg));
         let outputs = node.drain();
         assert_eq!(
-            Node::commit_votes(&outputs, 15) == 1,
-            signs,
+            Node::commit_votes(&outputs, 15),
+            usize::from(signs),
             "{name}: {outputs:?}"
         );
         assert!(node.engine.current_view() >= 16, "{name}");

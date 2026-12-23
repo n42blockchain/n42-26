@@ -93,6 +93,7 @@ The tests read r5:
 - `crates/n42-node/tests/profile1_import_vectors.rs`. Its default file is r5.
   `saturation_vectors_post_state_root` asserts import, the saturated balance and
   `expectedPostStateRoot`.
+  `all_vectors_through_the_import` asserts the `import.result` of all 171.
 
 `n42_26_import_results_r5_pin_2d323a1.json` (results schema 3, which adds `expectedPostStateRoot`
 and `postStateAgrees`): 171 of 171 agree. r4 and its result file are unchanged.
