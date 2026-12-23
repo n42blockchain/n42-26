@@ -648,6 +648,31 @@ fn h2_p1() -> EmitRoute {
     }
 }
 
+/// The leader's own validation cannot execute the sealed block (a hash that
+/// BLOCKHASH asks for is not held here): no proposal, no copy leaves, nothing
+/// is reported imported, and the block is not remembered as bad.
+#[tokio::test]
+async fn h2_p1_a_sealed_block_this_node_cannot_execute_is_not_proposed() {
+    let Leader {
+        mut orch,
+        el,
+        network,
+    } = journal_leader(2, 1);
+    orch.do_trigger_payload_build(None).await;
+    let unknown = super::blockhash::UnknownHash::on_every_block(el);
+    orch.el = Some(unknown.clone());
+    let emitted = emit_with(&mut orch, &network, 2, B256::repeat_byte(0xE7), h2_p1()).await;
+    let [sealed] = unknown.refused()[..] else {
+        panic!("validated once: {:?}", unknown.refused());
+    };
+    assert_eq!(emitted.hash, None, "no proposal was asked for");
+    assert!(emitted.published.is_empty(), "{:?}", emitted.published);
+    assert!(!emitted.fed_back);
+    assert!(proposals(&mut orch).is_empty());
+    assert!(orch.eager_import_done_rx.try_recv().is_err());
+    assert!(!orch.bad_blocks.should_skip(sealed, "test"));
+}
+
 /// Control: the sealed block is validated locally, proposed, then
 /// published (Gov5 copy included) and reported imported.
 #[tokio::test]

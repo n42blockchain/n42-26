@@ -29,6 +29,7 @@ PATCH_NAMES = (
     "reth-rocksdb-memtable-history",
     "reth-sealed-header-stored-hash",
     "reth-p1-logs-bloom",
+    "reth-blockhash-unknown-is-error",
 )
 
 

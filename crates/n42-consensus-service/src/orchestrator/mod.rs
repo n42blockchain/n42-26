@@ -15125,6 +15125,10 @@ mod tests {
     /// Liveness F1: a sibling staged at the height of a missing parent.
     mod catchup_sibling;
 
+    /// A block this node could not execute because it does not hold a hash
+    /// BLOCKHASH asked for: no verdict, no vote, no halt, imported later.
+    mod blockhash;
+
     /// CP1 next-block amendment: block P+1 from the bundle is executed at
     /// start through the catch-up import, then its stored copy is removed.
     mod cp1_next_block;

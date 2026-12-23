@@ -1,0 +1,58 @@
+diff --git a/crates/evm/evm/src/database.rs b/crates/evm/evm/src/database.rs
+index 7179d8d..40ecde6 100644
+--- a/crates/evm/evm/src/database.rs
++++ b/crates/evm/evm/src/database.rs
+@@ -56,6 +56,17 @@ impl<DB> DerefMut for StateProviderDatabase<DB> {
+     }
+ }
+ 
++/// The hash of block `number` from the reader's answer, or an error when the node does not hold it.
++///
++/// The EVM asks only for a number inside the 256-block window of `BLOCKHASH`, where every block has
++/// a hash. Standing zero in for an unknown one would execute the block to another state than every
++/// other node; an error stops the execution without a verdict on the block. The zero hash is no
++/// answer either: it is what a placeholder header below a snapshot's first real one is stored with.
++#[cfg(feature = "std")]
++fn known_block_hash(number: u64, hash: Option<B256>) -> Result<B256, ProviderError> {
++    hash.filter(|hash| !hash.is_zero()).ok_or_else(|| ProviderError::HeaderNotFound(number.into()))
++}
++
+ #[cfg(feature = "std")]
+ impl<DB> Database for StateProviderDatabase<DB>
+ where
+@@ -77,7 +88,7 @@ where
+ 
+     fn get_block_hash(&mut self, number: &Word) -> Result<B256, Self::Error> {
+         let number = number.saturating_to::<u64>();
+-        Ok(self.0.block_hash(number)?.unwrap_or_default())
++        known_block_hash(number, self.0.block_hash(number)?)
+     }
+ }
+ 
+@@ -87,9 +98,24 @@ mod tests {
+     use reth_storage_api::{noop::NoopProvider, StateProvider};
+ 
+     #[test]
+-    fn missing_block_hash_returns_zero() {
++    fn missing_block_hash_is_a_fatal_error() {
+         let mut native =
+             StateProviderDatabase::new(NoopProvider::mainnet().into_evm_state_provider());
+-        assert_eq!(native.get_block_hash(&Word::from(42)).unwrap(), B256::ZERO);
++        let error = native.get_block_hash(&Word::from(42)).unwrap_err();
++        assert_eq!(error.to_string(), "no header found for Number(42)");
++        // No verdict on the block or the transaction: the execution stops.
++        fn is_fatal<D: Database>(_: &D, error: &D::Error) -> bool {
++            D::is_fatal(error)
++        }
++        assert!(is_fatal(&native, &error));
++    }
++
++    #[test]
++    fn only_a_real_hash_is_known() {
++        let hash = B256::repeat_byte(7);
++        assert_eq!(known_block_hash(42, Some(hash)).unwrap(), hash);
++        for unknown in [None, Some(B256::ZERO)] {
++            assert!(known_block_hash(42, unknown).is_err(), "{unknown:?}");
++        }
+     }
+ }

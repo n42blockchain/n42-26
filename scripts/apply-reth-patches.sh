@@ -43,6 +43,7 @@ names=(
     reth-rocksdb-memtable-history
     reth-sealed-header-stored-hash
     reth-p1-logs-bloom
+    reth-blockhash-unknown-is-error
 )
 # Later patches may edit lines an earlier patch introduced, so a patch cannot
 # always be reversed on its own against the final tree. Reverse the whole

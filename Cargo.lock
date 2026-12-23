@@ -7356,6 +7356,7 @@ dependencies = [
  "reth-chainspec",
  "reth-consensus",
  "reth-consensus-common",
+ "reth-db",
  "reth-db-api",
  "reth-db-common",
  "reth-engine-primitives",
