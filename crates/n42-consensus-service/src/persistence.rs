@@ -635,6 +635,32 @@ fn partial_journal_help() -> String {
     )
 }
 
+/// Profile-1 nodes have written 32 bytes since 81e5dfaf (pin 675a9448 has it), so a
+/// log of 8, 16 or 24 bytes is taken for a file that was cut off, not for an older
+/// format. Only development builds before that wrote less.
+/// [`load_vote_log`] would read the fields after the cut as 0 (the views given
+/// up, the vote floor) and the key could sign there again. Refused; an empty
+/// file is not: [`classify_journal`] takes it for a lost log.
+///
+/// Call before the vote log is opened (opening extends it to 32 bytes).
+pub fn refuse_cut_vote_log(vote_log_path: &Path) -> io::Result<()> {
+    let len = match std::fs::metadata(vote_log_path) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if len == 0 || len >= VOTE_LOG_BYTES {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "the vote log {} is cut off: {len} bytes, and this node writes {VOTE_LOG_BYTES}. What the missing part said is unknown. Never put a copy of vote_log.bin or of this directory back: a copy does not hold what the key signed after it. {NEW_DIRECTORY_HELP}",
+            vote_log_path.display()
+        ),
+    ))
+}
+
 /// AM43 rule 5: classifies the journal beside `vote_log_path` before the
 /// vote log is opened (opening creates it). An unreadable or wrongly sized
 /// vote log, a damaged durable lock, a damaged journal-open marker, or a

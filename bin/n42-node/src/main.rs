@@ -3027,6 +3027,11 @@ fn main() {
         // until an operator repairs the state and clears it.
         persistence::refuse_restore_corruption_marker(&vote_log_path)
             .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        // A vote log that was cut off reads like an older, shorter format.
+        if profile1_node && !observer_mode {
+            persistence::refuse_cut_vote_log(&vote_log_path)
+                .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        }
         // AM43: classify the consensus journal before opening the vote log
         // (opening creates it). A damaged or partial journal stops here.
         let journal_state = persistence::classify_journal(&vote_log_path).map_err(|e| {
@@ -6785,6 +6790,16 @@ mod am50_start_guard_tests {
             .find("persistence::raise_floor_to_snapshot(")
             .expect("floor raised");
         assert!(raised < body.find("vote_log.record_vote_floor(floor)").unwrap());
+        // A cut-off vote log is refused before anything reads or extends it.
+        let cut = body
+            .find("persistence::refuse_cut_vote_log(")
+            .expect("cut log refused");
+        assert!(
+            body[..cut]
+                .trim_end()
+                .ends_with("if profile1_node && !observer_mode {")
+        );
+        assert!(cut < body.find("persistence::classify_journal(").unwrap());
         // Profile 1 refuses a floor for a lost vote log before anything
         // records the floor or creates a log.
         let refused = body

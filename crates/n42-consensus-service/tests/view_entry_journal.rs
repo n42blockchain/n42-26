@@ -1136,3 +1136,66 @@ fn a_fresh_datadir_is_a_fresh_start() {
     assert!(!load.present);
     assert!(engine.view_reports_backed());
 }
+
+/// What a start makes of the vote log: `refused`, `lost` (no record: it
+/// abstains, or a floor is checked), or the four fields that it goes on with.
+fn read_as(state: io::Result<JournalState>) -> String {
+    match state {
+        Err(_) => "refused".into(),
+        Ok(JournalState::Missing) => "lost".into(),
+        Ok(JournalState::Present(r)) => format!(
+            "{} {} {} {}",
+            r.last_voted_view, r.last_commit_voted_view, r.last_timeout_view, r.vote_floor
+        ),
+    }
+}
+
+/// A vote log that is missing, emptied or cut off, in a directory where the key
+/// voted up to 18, gave up view 20 and has the floor 24. The pin takes a cut at a
+/// field for an older format and forgets what came after it; the tree refuses.
+#[test]
+fn a_vote_log_that_was_cut_off_is_refused_on_profile1() {
+    use n42_consensus_service::persistence::{classify_journal as tree, refuse_cut_vote_log};
+    for (len, with_lock, pin, now) in [
+        (None, true, "refused", "refused"),
+        (None, false, "lost", "lost"),
+        (Some(0), true, "refused", "refused"),
+        (Some(0), false, "lost", "lost"),
+        (Some(5), true, "refused", "refused"),
+        (Some(8), true, "18 18 0 0", "refused"),
+        (Some(16), true, "18 17 0 0", "refused"),
+        (Some(16), false, "18 17 0 0", "refused"),
+        (Some(20), true, "refused", "refused"),
+        (Some(24), true, "18 17 20 0", "refused"),
+        (Some(24), false, "18 17 20 0", "refused"),
+        (Some(31), true, "refused", "refused"),
+        (Some(32), true, "18 17 20 24", "18 17 20 24"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        if with_lock {
+            log.record_lock(&signed_qc(17)).unwrap();
+        }
+        log.record_vote(18).unwrap();
+        log.record_commit_vote(17).unwrap();
+        log.record_timeout(20).unwrap();
+        log.record_vote_floor(24).unwrap();
+        drop(log);
+        match len {
+            None => std::fs::remove_file(&path).unwrap(),
+            Some(len) => std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(len)
+                .unwrap(),
+        }
+        let at = format!("{len:?} bytes, lock: {with_lock}");
+        assert_eq!(read_as(classify_journal(&path)), pin, "pin, {at}");
+        let start = refuse_cut_vote_log(&path).and_then(|()| tree(&path));
+        assert_eq!(read_as(start), now, "tree, {at}");
+        let left = std::fs::metadata(&path).ok().map(|meta| meta.len());
+        assert_eq!(left, len, "a refused start changes nothing, {at}");
+    }
+}
