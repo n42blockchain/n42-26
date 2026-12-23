@@ -17,12 +17,13 @@ memory is looked up by its hash, and what is read back must hash to the hash ask
 Genesis is in no store, so it stays in memory. A header that can't be found is refused as before, and the refusal isn't
 remembered. A read is about 1 KiB; the journal's is a whole block, after which the header is in memory again.
 
-**The store is complete now.** It was filled from the registry only, so a block that committed after a long stall, or after a flood
+**The store misses less.** It was filled from the registry only, so a block that committed after a long stall, or after a flood
 of gossiped headers (they are remembered before their seal is checked), could be missing for good. The writer now makes the header
-from reth's, with the zero registry root and the hash check that serving uses.
+from reth's, with the zero registry root and the hash check that serving uses. A write that fails is only logged, and a sweep covers
+the last 8,192 blocks. An observer has no journal, only the store and its own results.
 
 **A node's own blocks** are executed before any gate sees them, so their result doesn't prove that they were admitted. An own block
-is therefore read back from the store only; else it goes through the gate's rules, as before. A block the gate refused for good is
+is therefore not read back by its result; it goes through the gate's rules, as before, now with the journal behind them. A block the gate refused for good is
 never read back.
 
 **Alternatives.** Holding the head's, the lock's and the committed blocks' headers in memory: rejected for the results in 296,
@@ -45,5 +46,5 @@ without a result is no parent), `the_ancestry_walk_goes_on_through_stored_header
 `a_forgotten_header_is_made_from_reths`. Each source and each place that asks was taken out once, 12 in all; a test failed each time.
 
 **Not covered.** The walk runs before the seal is checked, so an unsealed header with a real old QC can cost up to 256 small reads
-when the chain below the head is out of memory. The vote checks don't ask the journal: it would take 4,096 admissions between a
+when the chain below the head is out of memory. The checks of a vote for another member's block don't ask the journal: it would take 4,096 admissions between a
 block's import and its vote.

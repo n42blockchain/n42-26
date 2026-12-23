@@ -2473,11 +2473,17 @@ impl ConsensusService {
     pub(super) fn profile1_vote_allowed(&mut self, hash: B256, view: u64) -> bool {
         // AM38 item 6: the justify view of the proposal the engine voted on.
         let justify_view = self.engine.round1_vote_justify_view(view, &hash);
+        // The leader's vote on its own block: admit the header it sealed. One
+        // that is refused is unknown to the checks below.
+        if let Err(refusal) = self.profile1_admit(|gate| match gate.own_sealed(&hash) {
+            Some(header) => gate.admit(header),
+            None => Ok(hash),
+        }) {
+            crate::profile1_header::log_profile1_refusal(hash, "own_block", &refusal);
+        }
         let Some(gate) = self.profile1.as_mut() else {
             return true;
         };
-        // The leader's vote on its own block: admit the header it sealed.
-        gate.admit_own_sealed(hash);
         if let Err(refusal) = gate.check_vote(&hash) {
             crate::profile1_header::log_profile1_refusal(hash, "round1_vote", &refusal);
             return false;

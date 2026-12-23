@@ -1101,16 +1101,19 @@ impl Profile1ImportGate {
     /// the native-header registry only when the seal verifies under this
     /// gate's own key, and is then admitted under the same rules as any other.
     pub fn admit_own_sealed(&mut self, hash: B256) -> bool {
-        if self.admitted.contains_key(&hash) {
-            return true;
+        match self.own_sealed(&hash) {
+            Some(header) => self.admit(header).is_ok(),
+            None => self.admitted.contains_key(&hash),
         }
-        if self.seal_key.is_none() {
-            return false;
+    }
+
+    /// The header of a block sealed under this gate's own key that the gate
+    /// has not admitted yet.
+    pub(crate) fn own_sealed(&self, hash: &B256) -> Option<Profile1Header> {
+        if self.seal_key.is_none() || self.admitted.contains_key(hash) {
+            return None;
         }
-        let Some(header) = n42_consensus::remembered_profile1_header(&hash) else {
-            return false;
-        };
-        self.sealed_here(&header) && self.admit(header).is_ok()
+        n42_consensus::remembered_profile1_header(hash).filter(|header| self.sealed_here(header))
     }
 
     /// Admits the header of a block decoded from the gov5 wire with

@@ -1704,6 +1704,24 @@ async fn the_walk_to_the_qcs_block_finds_uncommitted_blocks_in_the_journal() {
     assert!(!admit(&mut orch), "one of the two");
     durable(2);
     assert!(admit(&mut orch));
+
+    // The leader of the tip's view admits its own block when it votes.
+    let (f, gate) = v1();
+    let key = (0..4)
+        .map(|index| {
+            let bytes: [u8; 32] = raw(&f.vector["validators"][index]["blsSecretKey"])
+                .try_into()
+                .unwrap();
+            n42_primitives::BlsSecretKey::from_bytes(&bytes).unwrap()
+        })
+        .find(|key| chain[4].verify_seal(&key.public_key()).is_ok())
+        .expect("a validator sealed it");
+    n42_consensus::remember_gov5_native_header(&tip);
+    let mut gate = gate.with_stored(|_| None).with_seal_key(Arc::new(key));
+    gate.seed(chain[3].clone());
+    orch.profile1 = Some(gate);
+    orch.profile1_vote_allowed(chain[4].hash(), 5);
+    assert!(orch.profile1.as_ref().unwrap().header(&chain[4].hash()).is_some());
 }
 
 /// VIEW 816 (mx7702b): the live proposal block reached execution through
