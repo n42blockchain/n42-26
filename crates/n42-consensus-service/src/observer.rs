@@ -2408,6 +2408,60 @@ mod tests {
         assert!(observer.gov5_finality.is_empty());
     }
 
+    /// Each of the observer's three ways to a new head holds that head's result,
+    /// which the check of the next block reads.
+    #[tokio::test]
+    async fn every_new_head_of_the_observer_holds_its_result() {
+        // Numbers no other test of this process uses: the registry is shared.
+        let start = 0x5400;
+        let (mut observer, _commands, _priority) = test_observer();
+        observer.head_block_hash = numbered_hash(start);
+
+        cache_live_block(&mut observer, start + 1, false);
+        observer.record_gov5_finality(numbered_hash(start + 1), 1, PeerId::random());
+        observer.advance_gov5_catchup_from_cache();
+        observer.drive_gov5_finalized_catchup().await;
+        assert_eq!(observer.head_block_hash, numbered_hash(start + 1));
+        assert!(
+            n42_consensus::executed_fields_held(&numbered_hash(start + 1)),
+            "finalized catch-up"
+        );
+
+        cache_live_block(&mut observer, start + 2, true);
+        observer.gov5_finality.insert(
+            numbered_hash(start + 2),
+            Gov5FinalityRecord {
+                view: 2,
+                source: PeerId::random(),
+            },
+        );
+        observer.drive_gov5_live_import().await;
+        assert_eq!(observer.head_block_hash, numbered_hash(start + 2));
+        assert!(
+            n42_consensus::executed_fields_held(&numbered_hash(start + 2)),
+            "live import"
+        );
+
+        let hash = numbered_hash(start + 3);
+        let data = test_execution_data(numbered_hash(start + 2), hash, start + 3);
+        let broadcast = BlockDataBroadcast {
+            block_hash: hash,
+            view: 3,
+            payload_json: crate::orchestrator::compress_payload(
+                &serde_json::to_vec(&data).unwrap(),
+            ),
+            timestamp: 1,
+            execution_output: None,
+            leader_ready_unix_ms: 0,
+            native_header_rlp: None,
+        };
+        observer
+            .import_block_data(broadcast, Some(QuorumCertificate::genesis()))
+            .await;
+        assert_eq!(observer.head_block_hash, hash);
+        assert!(n42_consensus::executed_fields_held(&hash), "import by sync");
+    }
+
     #[test]
     fn block_fetch_deduplicates_requests_and_retries_after_the_deadline() {
         let (mut observer, _commands, mut priority) = test_observer();

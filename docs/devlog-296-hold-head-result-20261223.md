@@ -55,4 +55,6 @@ the lock moves is reported (ERROR) and not tried again until the next lock or a 
 of one head are executed through the engine, then the next child is checked, then the same after a restart from the log, then 257 children
 of a block that is only locked.
 
-**Not covered.** No test fails when the holds of the observer are taken out. Reth's tree of executed side blocks and the QMDB index have no bound by count; both keep the head.
+`every_new_head_of_the_observer_holds_its_result` fails when any of the observer's three holds is taken out.
+
+**Not covered.** Reth's tree of executed side blocks and the QMDB index have no bound by count; both keep the head.
