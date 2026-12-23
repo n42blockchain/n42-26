@@ -2609,10 +2609,13 @@ impl ConsensusService {
             {
                 self.remember_h2_v4_block_view(block.header.parent_hash, 0);
             }
+            // The highest of its children counts: a child is not checked against
+            // its parent yet, so a wrong low view in one must not shut the parent
+            // out for the others. Each child's view is bounded by its own binding.
             if self.h2_v4_block_views.get(&block.header.parent_hash) == Some(&0) {
                 self.h2_v4_parent_view_limits
                     .entry(block.header.parent_hash)
-                    .and_modify(|limit| *limit = (*limit).min(header_view))
+                    .and_modify(|limit| *limit = (*limit).max(header_view))
                     .or_insert(header_view);
             }
             // A far gap goes to the range client instead of a block-by-block
@@ -2801,6 +2804,10 @@ impl ConsensusService {
         view: u64,
         advancing: bool,
     ) -> bool {
+        // Rule 5e, as in `record_eager_import_completion`.
+        if self.engine.is_abstaining() {
+            self.engine.note_stored_view(view);
+        }
         if advancing {
             self.advance_catchup_head(block_hash, block_number, block_timestamp, view).await;
         }
@@ -11174,6 +11181,31 @@ mod tests {
             assert_eq!(mock.new_payload_hashes(), expected, "parent view {parent_view}");
             assert_eq!(orch.h2_v4_parent_view_limits.is_empty(), admitted);
         }
+    }
+
+    /// A child with a wrong low view in its header does not shut its parent out for
+    /// an honest child.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_child_with_a_low_view_does_not_shut_its_parent_out() {
+        let (mut orch, _cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+        let mock = Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        ));
+        orch.el = Some(mock.clone());
+        orch.async_finalize_fcu = false;
+        let number = orch.head_block_number;
+        let (parent_hash, parent_rlp) =
+            test_gov5_block_rlp(orch.head_block_hash, number + 1, 10);
+        for (header_view, bound) in [(5, 11), (12, 14)] {
+            let (child_hash, child_rlp) = test_gov5_block_rlp(parent_hash, number + 2, header_view);
+            orch.remember_h2_v4_block_view(child_hash, bound);
+            note_test_commit(&mut orch, bound, child_hash);
+            orch.handle_h2_v4_gov5_block(peer, child_rlp, None).await;
+        }
+        assert_eq!(orch.h2_v4_parent_view_limits.get(&parent_hash), Some(&12));
+        orch.handle_h2_v4_gov5_block(peer, parent_rlp, Some(parent_hash)).await;
+        assert_eq!(mock.new_payload_hashes().first(), Some(&parent_hash));
     }
 
     /// While a reverse walk waits for a parent, a later block that arrives as

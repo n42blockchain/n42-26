@@ -850,6 +850,39 @@ pub fn store_vote_record_loss(vote_log_path: &Path, loss: VoteRecordLoss) -> io:
     n42_jmt::snapshot::sync_parent_directory(&path)
 }
 
+/// Starts the abstention of a validator that lost its vote record and has no floor
+/// from the operator. `stored` is [`StoredViews::for_reports_floor`],
+/// `snapshot_view` the consensus snapshot's view (0: none). Returns the highest view
+/// known here, an earlier loss record's included; the engine is told it, so a floor
+/// from view reports is never below the record (rule 5e).
+///
+/// The record beside the log is written first: a vote log from before the loss, put
+/// back later, is refused by it ([`refuse_older_vote_log`]).
+pub fn begin_abstention(
+    engine: &mut n42_consensus::ConsensusEngine,
+    vote_log: &dyn VoteLogWriter,
+    vote_log_path: &Path,
+    stored: u64,
+    snapshot_view: u64,
+) -> io::Result<u64> {
+    let recorded = match load_vote_record_loss(vote_log_path)? {
+        Some(VoteRecordLoss::Abstaining(view) | VoteRecordLoss::Floor(view)) => view,
+        None => 0,
+    };
+    let known = stored
+        .max(snapshot_view)
+        .max(engine.current_view())
+        .max(engine.locked_qc().view)
+        .max(recorded);
+    engine.note_stored_view(known);
+    store_vote_record_loss(vote_log_path, VoteRecordLoss::Abstaining(known))?;
+    vote_log
+        .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+        .map_err(io::Error::other)?;
+    engine.abstain_without_vote_floor();
+    Ok(known)
+}
+
 /// The abstention of a validator that lost its vote record is a mark in the vote
 /// log. A log from before the loss, put back by hand, has no such mark and
 /// looks like a full record, but it does not hold what the key signed between
@@ -1202,6 +1235,11 @@ pub struct StoredViews {
     /// The highest view of a stored block or of a certificate for one; `None`
     /// when nothing above genesis is stored.
     pub block: Option<u64>,
+    /// The highest view that a stored header names or a stored certificate leads
+    /// to (0: none). Unlike `block` without the view a journal record was filed
+    /// under: that one was the sender's claim before pushed views were bounded, and
+    /// a floor taken from it could silence this key for good.
+    pub named: u64,
     /// The highest view this member entered by its entry record, or timed out
     /// in by its timeout-count record (0: neither). Both are written only when the
     /// key is about to sign, or on entering a view above 1, so view 1 counts.
@@ -1215,9 +1253,9 @@ pub struct StoredViews {
 }
 
 impl StoredViews {
-    /// The highest view that anything stored here names.
-    pub fn highest(&self) -> u64 {
-        self.block.unwrap_or(0).max(self.reached())
+    /// The view a floor from view reports must cover (rule 5e).
+    pub fn for_reports_floor(&self) -> u64 {
+        self.named.max(self.reached())
     }
 
     /// The highest view that this member is known to have been in.

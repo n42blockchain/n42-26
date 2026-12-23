@@ -179,6 +179,10 @@ async fn pushed_block_data_with_a_wrong_view_is_not_staged_and_the_block_stays_w
     let current = orch.engine.current_view();
     let (hash, honest) = block_data(&f.block1, 1);
 
+    let announce = |data: Vec<u8>| NetworkEvent::BlockAnnouncement {
+        source: PeerId::random(),
+        data,
+    };
     let push = |view: u64, with_header: bool| {
         let mut forged = honest.clone();
         forged.view = view;
@@ -189,18 +193,62 @@ async fn pushed_block_data_with_a_wrong_view_is_not_staged_and_the_block_stays_w
     };
     let window = current + n42_consensus::FUTURE_VIEW_WINDOW;
     for view in [u64::MAX, u64::MAX - 1, window + 1, window, 2, 0] {
-        orch.handle_pushed_block_data(push(view, true)).await;
+        orch.handle_network_event(announce(push(view, true))).await;
         assert!(!orch.pending_block_data.contains_key(&hash), "view {view} is cached");
         assert!(!journal.holds(&hash), "view {view} is staged for the journal");
     }
     // The header is known by now; a copy without it is judged by the same view.
-    orch.handle_pushed_block_data(push(2, false)).await;
+    orch.handle_network_event(announce(push(2, false))).await;
     assert!(!journal.holds(&hash), "a push without its header is staged");
 
-    orch.handle_pushed_block_data(bincode::serialize(&honest).unwrap())
+    orch.handle_network_event(announce(bincode::serialize(&honest).unwrap()))
         .await;
     assert!(orch.pending_block_data.contains_key(&hash), "the right view is refused");
     assert!(journal.holds(&hash));
+}
+
+/// Without a native header the window alone bounds a push.
+#[tokio::test]
+async fn a_push_without_a_header_is_bounded_by_the_window() {
+    let (f, _) = v1();
+    let (engine, output_rx) = make_test_engine();
+    let (network, _cmd_rx, _prx) = make_test_network();
+    let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+    let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+    let window = orch.engine.current_view() + n42_consensus::FUTURE_VIEW_WINDOW;
+    for (byte, view, taken) in [(1, window + 1, false), (2, u64::MAX, false), (3, window, true)] {
+        let mut data = block_data(&f.block1, view).1;
+        data.block_hash = B256::repeat_byte(byte);
+        data.native_header_rlp = None;
+        let hash = data.block_hash;
+        orch.handle_network_event(NetworkEvent::BlockAnnouncement {
+            source: PeerId::random(),
+            data: bincode::serialize(&data).unwrap(),
+        })
+        .await;
+        assert_eq!(orch.pending_block_data.contains_key(&hash), taken, "view {view}");
+    }
+}
+
+/// Rule 5e: a block imported while the member abstains is on its disk, so a floor
+/// that comes after it covers the view in its header.
+#[tokio::test]
+async fn an_import_while_abstaining_counts_for_a_later_floor() {
+    for catch_up in [false, true] {
+        let (f, gate) = v1();
+        let mut orch = profile1_orchestrator(gate);
+        orch.engine.abstain_without_vote_floor();
+        let hash = n42_consensus::remember_gov5_native_header(&f.block2);
+        let parent = Profile1Header::decode(&f.block2).unwrap().header.parent_hash;
+        if catch_up {
+            orch.finish_h2_v4_catchup_block(hash, 2, 1, parent, 2, false).await;
+        } else {
+            orch.record_eager_import_completion(hash, 1, parent, 2, false, None);
+        }
+        assert_eq!(orch.engine.current_view(), 1);
+        let floor = orch.engine.adopt_view_report_floor(0).unwrap();
+        assert_eq!(floor, Some(2), "catch-up: {catch_up}");
+    }
 }
 
 #[tokio::test]

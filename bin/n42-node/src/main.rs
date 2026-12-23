@@ -3044,7 +3044,9 @@ fn main() {
             persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
         // A vote log from before the loss of this key's record does not end the
         // abstention (nothing is created yet, so a refusal changes nothing).
-        if !observer_mode && !follower_mode {
+        // A node that signs nothing journals a given floor too, so in the
+        // directory of an abstaining validator it is held to the same record.
+        if (!observer_mode && !follower_mode) || operator_vote_floor.is_some() {
             persistence::refuse_older_vote_log(&vote_log_path, operator_vote_floor)
                 .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
         }
@@ -5148,14 +5150,10 @@ fn main() {
                         info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, cp1_q = ?cp1_q, journal = ?journal_state, "AM43: effective vote floor {floor}");
                     }
                     persistence::VoteFloorPlan::Abstain => {
-                        // First beside the log, then in it: a log from before the
-                        // loss, put back later, is refused by the former.
-                        // A floor from the reports must cover every view that
-                        // is named here (rule 5e). Unreadable: the reports
-                        // alone bound it.
+                        // Unreadable: the reports alone bound the floor.
                         let stored = if header_profile == N42HeaderProfile::Gov5H2 {
                             stored_views(&consensus_engine)
-                                .map(|views| views.highest())
+                                .map(|views| views.for_reports_floor())
                                 .unwrap_or_else(|error| {
                                     warn!(target: "n42::cli", %error, "abstaining: the views stored here cannot be read; the floor rests on the view reports only");
                                     0
@@ -5163,29 +5161,16 @@ fn main() {
                         } else {
                             0
                         };
-                        consensus_engine.note_stored_view(stored);
-                        let known = stored
-                            .max(consensus_engine.current_view())
-                            .max(snapshot.as_ref().map_or(0, |snap| snap.current_view))
-                            .max(consensus_engine.locked_qc().view);
-                        let known = match persistence::load_vote_record_loss(&vote_log_path)
-                            .map_err(|e| eyre::eyre!("{e}"))?
-                        {
-                            Some(persistence::VoteRecordLoss::Abstaining(view)) => known.max(view),
-                            Some(persistence::VoteRecordLoss::Floor(floor)) => known.max(floor),
-                            None => known,
-                        };
-                        persistence::store_vote_record_loss(
-                            &vote_log_path,
-                            persistence::VoteRecordLoss::Abstaining(known),
-                        )
-                        .map_err(|e| eyre::eyre!("failed to record the lost vote record: {e}"))?;
-                        vote_log
-                            .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
-                            .map_err(|e| eyre::eyre!("failed to journal the unknown vote floor: {e}"))?;
                         info!(target: "n42::cli", "AM43: effective vote floor none yet; collecting W0 from view reports (V14-1); the abstain lines name the ways out");
                         // Logs "journal missing, no floor source, abstaining".
-                        consensus_engine.abstain_without_vote_floor();
+                        persistence::begin_abstention(
+                            &mut consensus_engine,
+                            vote_log.as_ref(),
+                            &vote_log_path,
+                            stored,
+                            snapshot.as_ref().map_or(0, |snap| snap.current_view),
+                        )
+                        .map_err(|e| eyre::eyre!("failed to record the lost vote record: {e}"))?;
                     }
                     persistence::VoteFloorPlan::None => {
                         // A start without a journal and a floor writes the lock
@@ -6850,6 +6835,17 @@ mod am50_start_guard_tests {
         // The operator floor's request is durable before the vote log exists,
         // and ends only after the floor is journalled.
         let begin = body.find("persistence::begin_vote_floor_request(").expect("request wired");
+        // The loss record holds for every start that journals a floor, also of a
+        // node that signs nothing; the abstention reads what is stored here.
+        let older = body.find("persistence::refuse_older_vote_log(").expect("loss record wired");
+        assert!(
+            body[..older]
+                .trim_end()
+                .ends_with("|| operator_vote_floor.is_some() {")
+        );
+        assert!(older < begin);
+        let noted = body.find(".map(|views| views.for_reports_floor())").unwrap();
+        assert!(noted < body.find("persistence::begin_abstention(").unwrap());
         // CP1 refuses a floor before it is recorded.
         assert!(body.find("persistence::check_cp1_vote_floor(").unwrap() < begin);
         assert_eq!(body.matches("persistence::check_cp1_vote_floor(").count(), 2);

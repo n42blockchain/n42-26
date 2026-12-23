@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::persistence::{
-    CheckedStart, FileVoteLog, StoredViews, VoteFloorPlan, check_stored_views, classify_journal,
+    CheckedStart, FileVoteLog, StoredViews, VoteFloorPlan, begin_abstention, check_stored_views,
+    classify_journal,
     load_durable_lock, load_durable_lock_record, load_vote_log, plan_vote_floor, record_new_key,
     refuse_floor_for_lost_vote_log,
 };
@@ -141,8 +142,7 @@ fn started_member(index: u8, vote_log_path: &std::path::Path, operator_floor: Op
     }
     match checked.hold(plan_vote_floor(checked.journal, operator_floor, true)) {
         VoteFloorPlan::Abstain => {
-            log.record_vote_floor(VOTE_FLOOR_UNKNOWN).unwrap();
-            engine.abstain_without_vote_floor();
+            begin_abstention(&mut engine, log.as_ref(), vote_log_path, 0, 0).unwrap();
         }
         VoteFloorPlan::Floor(floor) => {
             log.record_vote_floor(floor).unwrap();

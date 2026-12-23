@@ -691,6 +691,34 @@ async fn v14_1_a_certificate_got_while_abstaining_counts_after_a_restart() {
     }
 }
 
+/// The record was lost twice: the loss file names a higher view than anything else
+/// here. A floor from the reports covers it, and the next start takes the log.
+#[tokio::test]
+async fn v14_1_a_reports_floor_covers_the_view_in_the_loss_record() {
+    use crate::persistence::{
+        VoteRecordLoss, load_vote_record_loss, refuse_older_vote_log, store_vote_record_loss,
+    };
+    for loss in [VoteRecordLoss::Floor(88), VoteRecordLoss::Abstaining(88)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = log_of(&dir, 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        store_vote_record_loss(&path, loss).unwrap();
+        let mut member = tenure8_member(1, &path, None);
+        assert_eq!(
+            load_vote_record_loss(&path).unwrap(),
+            Some(VoteRecordLoss::Abstaining(88))
+        );
+        let floor = member.orch.engine.adopt_view_report_floor(70).unwrap();
+        assert_eq!(floor, Some(88), "{loss:?}");
+        assert_eq!(
+            load_vote_record_loss(&path).unwrap(),
+            Some(VoteRecordLoss::Floor(88))
+        );
+        drop(member);
+        refuse_older_vote_log(&path, None).unwrap();
+    }
+}
+
 /// Rule 5e at a restart with a snapshot written after TC(9): beside a snapshot every
 /// operator floor is refused (F6), 17 as well, and nothing is written. The start
 /// without one abstains in view 16 and casts no vote there or in view 24.

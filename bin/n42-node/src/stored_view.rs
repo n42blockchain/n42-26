@@ -71,8 +71,10 @@ where
                 .any(|slot| matches!(slot, SlotState::Damaged(_))));
     let entry = loaded.certificate();
     let timed_out = persistence::load_timeout_count(files.vote_log_path);
+    let stored = highest_stored_view(provider, files)?;
     Ok(StoredViews {
-        block: highest_stored_view(provider, files)?,
+        block: stored.any,
+        named: stored.named,
         entered: entry
             .as_ref()
             .map_or(0, enter)
@@ -83,10 +85,19 @@ where
     })
 }
 
+/// What [`StoredViews`] says about blocks and certificates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Stored {
+    /// `StoredViews::block`.
+    any: Option<u64>,
+    /// `StoredViews::named`.
+    named: u64,
+}
+
 /// The highest view stored anywhere, `None` when nothing above genesis is
 /// stored. Header views are read from the extra data, never derived from the
 /// number. A header that is missing, unreadable or carries no view is an error.
-fn highest_stored_view<P>(provider: &P, files: &StoredFiles<'_>) -> Result<Option<u64>, String>
+fn highest_stored_view<P>(provider: &P, files: &StoredFiles<'_>) -> Result<Stored, String>
 where
     P: BlockNumReader + HeaderProvider<Header = Header>,
 {
@@ -98,7 +109,11 @@ where
         .map_err(error)?
         .max(provider.best_block_number().map_err(error)?);
     let canonical = view_at_tip(tip, || provider.header_by_number(tip).map_err(error))?;
-    Ok(canonical.max(highest_view_in_files(files)?))
+    let files = views_in_files(files)?;
+    Ok(Stored {
+        any: canonical.max(files.any),
+        named: files.named.max(canonical.unwrap_or(0)),
+    })
 }
 
 fn view_at_tip(
@@ -129,8 +144,10 @@ fn native_view(rlp: &[u8]) -> Result<u64, String> {
     header_view(&native.header)
 }
 
-fn highest_view_in_files(files: &StoredFiles<'_>) -> Result<Option<u64>, String> {
+fn views_in_files(files: &StoredFiles<'_>) -> Result<Stored, String> {
     let mut views = Vec::new();
+    // Views filed by a sender's word, where the header beside them says another.
+    let mut claimed = Vec::new();
     if let Some(store) = files.native_headers {
         let headers = store
             .top_headers(HEADER_HEIGHTS)
@@ -146,9 +163,12 @@ fn highest_view_in_files(files: &StoredFiles<'_>) -> Result<Option<u64>, String>
             .records()
             .map_err(|error| format!("the block journal is unreadable: {error}"))?;
         for record in records {
-            views.push(record.view);
-            if let Some(rlp) = record.native_header.as_deref() {
-                views.push(native_view(rlp)?);
+            match record.native_header.as_deref() {
+                Some(rlp) => {
+                    claimed.push(record.view);
+                    views.push(native_view(rlp)?);
+                }
+                None => views.push(record.view),
             }
         }
     }
@@ -171,8 +191,16 @@ fn highest_view_in_files(files: &StoredFiles<'_>) -> Result<Option<u64>, String>
         .map(|qc| qc.view)
         .chain(snapshot);
     // The genesis QC (view 0) names no stored block.
-    views.extend(certified.filter(|view| *view > 0));
-    Ok(views.into_iter().max())
+    let certified = certified.filter(|view| *view > 0).max();
+    let named = views
+        .iter()
+        .copied()
+        .max()
+        .max(certified.map(|view| view.saturating_add(1)));
+    Ok(Stored {
+        any: views.into_iter().chain(claimed).max().max(certified),
+        named: named.unwrap_or(0),
+    })
 }
 
 #[cfg(test)]
@@ -185,6 +213,10 @@ mod tests {
         classify_journal, encode_committed_head,
     };
     use n42_primitives::consensus::{QuorumCertificate, TimeoutCertificate};
+
+    fn highest_view_in_files(files: &StoredFiles<'_>) -> Result<Option<u64>, String> {
+        views_in_files(files).map(|stored| stored.any)
+    }
 
     fn header(number: u64, extra: Vec<u8>) -> Header {
         Header {
@@ -657,12 +689,15 @@ mod tests {
 
     /// A block of `view` on genesis, made durable as an R2 vote does it.
     fn journal_block(journal: &BlockJournal, view: u64) {
+        let header = header(1, n42_network::gov5_header_extra(view, &[]));
+        let hash = header.hash_slow();
+        journal_block_as(journal, header, hash, view);
+    }
+
+    /// Journals a block of `header`, filed under `view`.
+    fn journal_block_as(journal: &BlockJournal, header: Header, hash: B256, view: u64) {
         use alloy_rpc_types_engine::{ExecutionData, ExecutionPayload, ExecutionPayloadSidecar};
-        let block = alloy_consensus::Block::<alloy_consensus::TxEnvelope>::uncle(header(
-            1,
-            n42_network::gov5_header_extra(view, &[]),
-        ));
-        let hash = block.header.hash_slow();
+        let block = alloy_consensus::Block::<alloy_consensus::TxEnvelope>::uncle(header);
         let (payload, _) = ExecutionPayload::from_block_unchecked(hash, &block);
         let data = ExecutionData::new(payload, ExecutionPayloadSidecar::none());
         let genesis = block.header.parent_hash;
@@ -675,6 +710,36 @@ mod tests {
         journal.stage_execution(hash, view, 1, &data);
         journal.ensure_durable(hash).unwrap();
         assert!(journal.is_durable(&hash));
+    }
+
+    /// What a floor from view reports must cover: a certificate counts for the view
+    /// it leads to, a journal record for the view in its header and not for the one
+    /// it was filed under.
+    #[test]
+    fn a_reports_floor_rests_on_headers_and_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_lock_ext(&qc(21), None).unwrap();
+        let (journal, _) = BlockJournal::open(dir.path().join("blocks.journal")).unwrap();
+        let mut files = StoredFiles {
+            vote_log_path: &path,
+            native_headers: None,
+            block_journal: None,
+            snapshot: None,
+        };
+        let stored = views_in_files(&files).unwrap();
+        assert_eq!((stored.any, stored.named), (Some(21), 22));
+
+        let native = Gov5NativeHeader {
+            header: header(1, n42_network::gov5_header_extra(40, &[])),
+            mobile_registry_root: None,
+        };
+        let hash = n42_consensus::remember_gov5_native_header(&native.encode());
+        journal_block_as(&journal, native.header, hash, u64::MAX);
+        files.block_journal = Some(&journal);
+        let stored = views_in_files(&files).unwrap();
+        assert_eq!((stored.any, stored.named), (Some(u64::MAX), 40));
     }
 
     /// The record is lost, the node starts once without a floor (that leaves
