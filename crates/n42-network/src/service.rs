@@ -6409,6 +6409,11 @@ impl NetworkService {
                         )
                     }
                 }
+                // Every participant reads the chain's own topic above. Only a
+                // follower of the Decides still listens on this one.
+                if envelope.message.kind() != crate::h2_wire::H2MessageKind::Decide {
+                    return;
+                }
                 match encode_h2_v4_gossip(&envelope) {
                     Ok(data) => {
                         metrics::counter!("n42_h2_v4_messages_sent_total", "kind" => envelope.message.kind().as_str()).increment(1);

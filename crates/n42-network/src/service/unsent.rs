@@ -454,4 +454,53 @@ mod tests {
         );
         assert_eq!(service.unsent.len(), 0);
     }
+
+    /// A vote goes out on the chain's own topic alone, a Decide on
+    /// `/n42/h2/4` too. Nobody listens here, so what is published is kept.
+    #[tokio::test]
+    async fn only_a_decide_goes_out_on_the_shared_topic_too() {
+        let view = 9;
+        let block_hash = B256::repeat_byte(9);
+        let signature = n42_primitives::BlsSecretKey::key_gen(&[7; 32])
+            .unwrap()
+            .sign(b"any");
+        let messages = [
+            H2Message::Vote(crate::h2_wire::H2Vote {
+                view,
+                block_hash,
+                voter: 1,
+                signature,
+                high_tc: Default::default(),
+            }),
+            H2Message::Decide(crate::h2_wire::H2Decide {
+                view,
+                block_hash,
+                commit_qc: crate::h2_wire::H2QuorumCertificate {
+                    view,
+                    block_hash,
+                    aggregate_signature: vec![1; 96],
+                    signers_bitmap: vec![4, 0, 0x0f],
+                },
+            }),
+        ];
+        for (message, shared) in messages.into_iter().zip([false, true]) {
+            let (mut service, _peer, genesis_hash) = joined(false).await;
+            service.handle_command(NetworkCommand::BroadcastH2V4(H2V4Envelope {
+                identity: H2V4ChainIdentity {
+                    chain_id: 94,
+                    genesis_hash,
+                },
+                changes_hash: B256::ZERO,
+                message,
+            }));
+            let topics: Vec<_> = service
+                .unsent
+                .due(None, None, Instant::now() + FIRST_PAUSE)
+                .into_iter()
+                .map(|entry| entry.topic.hash())
+                .collect();
+            assert!(topics.contains(&gov5_h2_topic(genesis_hash).hash()));
+            assert_eq!(topics.contains(&h2_v4_topic().hash()), shared);
+        }
+    }
 }
