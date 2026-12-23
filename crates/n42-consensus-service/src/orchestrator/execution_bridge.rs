@@ -2171,7 +2171,7 @@ const PROFILE1_PARENT_RESULT_WAIT: std::time::Duration = std::time::Duration::fr
 async fn profile1_parent_result(parent: B256) -> Option<n42_consensus::ExecutedFields> {
     let deadline = Instant::now() + PROFILE1_PARENT_RESULT_WAIT;
     loop {
-        if let Some(fields) = n42_consensus::parent_executed_fields(&parent) {
+        if let Some(fields) = n42_consensus::executed_fields(&parent) {
             return Some(fields);
         }
         if Instant::now() >= deadline {
@@ -2478,7 +2478,7 @@ pub(super) async fn handle_built_payload(
             // The sealed header is withheld from every serving interface
             // until the publish permit; on any other exit it is dropped.
             withheld_seal = Some(WithheldSeal(hash));
-            if let Err(error) = n42_consensus::remember_executed_fields(hash, own) {
+            if let Err(error) = n42_consensus::remember_executed_child(hash, parent, own) {
                 error!(target: "n42::profile1", %hash, %error, "refusing to propose: the block's own execution result cannot be filed");
                 return;
             }

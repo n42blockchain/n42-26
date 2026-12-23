@@ -37,6 +37,11 @@ pub mod sinks;
 pub mod validator_peers;
 pub mod view_entry;
 
+/// The noted heads are one list of 128 for the process: held by the tests that
+/// look at it and by the one that notes more than it keeps.
+#[cfg(test)]
+static NOTED_HEADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub use observer::ObserverOrchestrator;
 pub use orchestrator::ConsensusService;
 pub use replay_import::{

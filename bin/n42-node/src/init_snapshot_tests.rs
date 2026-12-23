@@ -578,6 +578,7 @@ fn a_cp1_restart_finds_the_pivot_fields_after_pruning() {
         for n in 1..=blocks {
             let (hash, fields) = block(tag, n);
             n42_consensus::remember_executed_fields(hash, fields).unwrap();
+            n42_consensus::note_applied_head(hash);
         }
     }
     // A start in a new process.
@@ -626,7 +627,7 @@ fn a_cp1_restart_finds_the_pivot_fields_after_pruning() {
         written.node_dir.join("executed_fields.log"),
     );
     start(&written, fixture).expect("the first start");
-    run_node(2, 4 * KEEP_DURABLE as u64 + 100);
+    run_node(2, 4 * KEEP_DURABLE as u64 + 200);
     assert!(records(&log) < 4 * KEEP_DURABLE, "compacted");
     assert_eq!(
         n42_consensus::executed_fields(&p),
@@ -649,9 +650,10 @@ fn a_cp1_restart_finds_the_pivot_fields_after_pruning() {
     );
     {
         let mut unpinned = ExecutedFieldsRegistry::open(&log, fixture.chain.genesis_hash).unwrap();
-        for n in 1..=(4 * KEEP_DURABLE as u64 + 100) {
+        for n in 1..=(4 * KEEP_DURABLE as u64 + 200) {
             let (hash, fields) = block(3, n);
             unpinned.insert(hash, fields).unwrap();
+            unpinned.note_applied_head(hash);
         }
     }
     assert_eq!(

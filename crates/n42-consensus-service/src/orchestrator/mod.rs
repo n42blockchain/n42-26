@@ -158,15 +158,6 @@ enum LeaderBuildWaitMode {
     Scheduled,
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The locks whose results this thread's orchestrators held, and what the
-    /// registry had for them (it has one place for the lock, shared by all
-    /// tests of the process, so a test cannot ask it afterwards).
-    static HELD_LOCKS: std::cell::RefCell<Vec<(B256, Option<n42_consensus::ExecutedFields>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
 thread_local! {
     // One zstd context per thread. `zstd::bulk::compress`/`decompress` build
     // and tear down a `ZSTD_CCtx`/`ZSTD_DCtx` (window buffers included) on
@@ -1479,8 +1470,6 @@ pub struct ConsensusService {
     network: Arc<dyn ConsensusNetwork>,
     /// High-priority: consensus messages only (Vote, Proposal, PrepareQC, etc.)
     consensus_event_rx: Option<mpsc::Receiver<NetworkEvent>>,
-    /// The locked block whose result was held last.
-    held_lock: B256,
     /// Lower-priority: data events (BlockData, TX, Sync, Peers)
     net_event_rx: mpsc::Receiver<NetworkEvent>,
     output_rx: mpsc::Receiver<EngineOutput>,
@@ -4307,7 +4296,6 @@ impl ConsensusService {
             h2_v4_fetch_fulfilled_at: HashMap::new(),
             network,
             consensus_event_rx: None,
-            held_lock: B256::ZERO,
             net_event_rx,
             output_rx,
             el: None,
@@ -4618,7 +4606,6 @@ impl ConsensusService {
             h2_v4_fetch_fulfilled_at: HashMap::new(),
             network,
             consensus_event_rx: Some(consensus_event_rx),
-            held_lock: B256::ZERO,
             net_event_rx,
             output_rx,
             el: Some(el),
@@ -5713,35 +5700,6 @@ impl ConsensusService {
         self
     }
 
-    /// Holds the results the next blocks are checked against, looked up in the
-    /// whole log: a start loads its newest records only. The locked block is a
-    /// parent of the next block though it is neither committed nor the head;
-    /// the replay leaves it out when the execution layer has persisted it.
-    fn hold_start_results(&mut self) {
-        for hash in [
-            self.engine.last_committed_qc().block_hash,
-            self.head_block_hash,
-        ] {
-            if hash != B256::ZERO {
-                n42_consensus::hold_head_result(hash);
-            }
-        }
-        self.hold_locked_result();
-    }
-
-    /// The same for a lock that moved, once per lock: to a block the execution
-    /// layer already has, so that it is not executed and filed again (a node
-    /// that stopped before it held the certificate of a block it had executed).
-    fn hold_locked_result(&mut self) {
-        let locked = self.engine.locked_qc().block_hash;
-        if locked != self.held_lock && locked != B256::ZERO {
-            self.held_lock = locked;
-            let _result = n42_consensus::hold_lock_result(locked);
-            #[cfg(test)]
-            HELD_LOCKS.with_borrow_mut(|held| held.push((locked, _result)));
-        }
-    }
-
     /// Runs the orchestrator event loop. Never returns under normal operation.
     pub async fn run(mut self) {
         self.enter_start_view();
@@ -5754,8 +5712,9 @@ impl ConsensusService {
             head = %self.head_block_hash,
             "N42 consensus layer initialized"
         );
-
-        self.hold_start_results();
+        // The execution layer's persisted head, before the replay moves on from
+        // it: a later crash can come back to it.
+        n42_consensus::note_applied_head(self.head_block_hash);
 
         // AM35: hand journalled blocks the execution layer lost back to it
         // before this node builds, votes or serves (the leader's first build
@@ -5786,6 +5745,7 @@ impl ConsensusService {
             .await;
 
         self.seed_committed_heights();
+
         // V14-1: an abstaining start collects its vote floor from signed
         // view reports, then waits for a commit above it (ruling 52 (h)).
         self.init_view_report_requester();
@@ -5929,7 +5889,6 @@ impl ConsensusService {
             };
             tokio::pin!(view_report_timer);
 
-            self.hold_locked_result();
             // TC gap R3(b): the next ask after this node's own Timeout.
             self.view_cert_sync_view();
             // AM42 transport: the receiver's window follows the live base.
@@ -8700,7 +8659,7 @@ mod tests {
         let commit_qc = QuorumCertificate::genesis();
         orch.handle_engine_output(EngineOutput::BlockCommitted {
             view: 1,
-            block_hash: B256::repeat_byte(0xD7),
+            block_hash: B256::repeat_byte(0xDD),
             commit_qc,
             validator_changes: None,
         })
@@ -8712,84 +8671,28 @@ mod tests {
             "agreement alone must not advance the execution head"
         );
         assert_eq!(orch.committed_block_count, 1);
-        // No other test of this process uses this hash.
-        assert!(
-            n42_consensus::executed_fields_held(&B256::repeat_byte(0xD7)),
-            "the committed block's result is held once it is executed"
-        );
     }
 
-    /// Every child of the applied head is checked against its result.
+    /// The log of execution results may drop only what is older than the
+    /// applied head: the start and every new head name it.
     #[tokio::test(flavor = "current_thread")]
-    async fn an_applied_head_holds_its_result() {
+    async fn the_start_and_every_applied_head_are_noted() {
+        let _heads = crate::NOTED_HEADS.lock().await;
         let (engine, output_rx) = make_test_engine();
-        let (network, _cmd_rx, _prx) = make_test_network();
-        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
-        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        // No other test of this process uses this hash.
-        let head = B256::repeat_byte(0xD6);
-        assert!(!n42_consensus::executed_fields_held(&head));
-        orch.advance_execution_validated_head(1, head, "test");
-        assert_eq!(orch.head_block_hash, head);
-        assert!(n42_consensus::executed_fields_held(&head));
-    }
-
-    /// Files a result for `block` in the registry of this process.
-    fn file_result(block: B256, gas_used: u64) -> n42_consensus::ExecutedFields {
-        let result = n42_consensus::ExecutedFields {
-            state_root: block,
-            receipts_root: block,
-            logs_bloom: Default::default(),
-            gas_used,
-            requests_hash: block,
-        };
-        n42_consensus::remember_executed_fields(block, result).unwrap();
-        result
-    }
-
-    /// A lock learned after the start is held as well.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_lock_that_moved_holds_its_result() {
-        let (engine, output_rx) = make_test_engine();
-        let (network, _cmd_rx, _prx) = make_test_network();
-        let (_net_event_tx, net_event_rx) = mpsc::channel(8);
-        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        orch.hold_locked_result();
-        // No other test of this process uses this hash.
-        let locked = B256::repeat_byte(0xD3);
-        let mut lock = QuorumCertificate::genesis();
-        lock.view = 7;
-        lock.block_hash = locked;
-        orch.engine
-            .restore_lock_without_snapshot(lock, n42_consensus::RestoredLockExt::Absent);
-        let result = file_result(locked, 7);
-        HELD_LOCKS.take();
-        orch.hold_locked_result();
-        orch.hold_locked_result();
-        assert_eq!(HELD_LOCKS.take(), [(locked, Some(result))], "once per lock");
-    }
-
-    /// The locked one and the head.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_start_holds_the_results_the_next_block_needs() {
-        let (mut engine, output_rx) = make_test_engine();
-        // No other test of this process uses this head.
-        let (locked, head) = (B256::repeat_byte(0xD4), B256::repeat_byte(0xD5));
-        let result = file_result(locked, 8);
-        let mut lock = QuorumCertificate::genesis();
-        lock.view = 7;
-        lock.block_hash = locked;
-        engine.restore_lock_without_snapshot(lock, n42_consensus::RestoredLockExt::Absent);
         let (network, _cmd_rx, _prx) = make_test_network();
         let (net_event_tx, net_event_rx) = mpsc::channel(8);
         let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
-        orch.head_block_hash = head;
+        // No other test of this process uses these hashes.
+        let (start, head) = (B256::repeat_byte(0xD5), B256::repeat_byte(0xD6));
+        assert!(!n42_consensus::is_applied_head(&head));
+        orch.advance_execution_validated_head(1, head, "test");
+        assert!(n42_consensus::is_applied_head(&head));
+        orch.head_block_hash = start;
         drop(net_event_tx);
         tokio::time::timeout(Duration::from_secs(5), orch.run())
             .await
             .expect("the closed channel ends the loop");
-        assert_eq!(HELD_LOCKS.take(), [(locked, Some(result))]);
-        assert!(n42_consensus::executed_fields_held(&head));
+        assert!(n42_consensus::is_applied_head(&start));
     }
 
     #[tokio::test(flavor = "current_thread")]

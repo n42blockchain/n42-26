@@ -443,6 +443,8 @@ impl ObserverOrchestrator {
             head = %self.head_block_hash,
             "Observer mode active — EL sync via reth eth P2P, CL data via GossipSub"
         );
+        // The execution layer's persisted head, before any block moves it.
+        n42_consensus::note_applied_head(self.head_block_hash);
 
         let mut progress_interval = tokio::time::interval(PROGRESS_INTERVAL);
         progress_interval.tick().await; // consume the first immediate tick
@@ -1090,7 +1092,7 @@ impl ObserverOrchestrator {
             }
 
             self.head_block_hash = entry.hash;
-            n42_consensus::hold_head_result(entry.hash);
+            n42_consensus::note_applied_head(entry.hash);
             self.blocks_imported += 1;
             counter!("n42_observer_blocks_imported").increment(1);
             self.gov5_live_blocks.remove(&entry.hash);
@@ -1218,7 +1220,7 @@ impl ObserverOrchestrator {
             }
 
             self.head_block_hash = hash;
-            n42_consensus::hold_head_result(hash);
+            n42_consensus::note_applied_head(hash);
             self.local_view = view;
             self.highest_seen_view = self.highest_seen_view.max(view);
             self.highest_sync_target_view = self.highest_sync_target_view.max(view);
@@ -1354,7 +1356,7 @@ impl ObserverOrchestrator {
                     };
                     if fcu_valid {
                         self.head_block_hash = hash;
-                        n42_consensus::hold_head_result(hash);
+                        n42_consensus::note_applied_head(hash);
                         self.local_view = view;
                         self.blocks_imported += 1;
                         counter!("n42_observer_blocks_imported").increment(1);
@@ -1906,6 +1908,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_gov5_finalized_catchup_imports_one_body_window_then_refetches_forward() {
+        let _heads = crate::NOTED_HEADS.lock().await;
         let block_count = MAX_GOV5_LIVE_PENDING + 513;
         let head = numbered_hash(0);
         let peer = PeerId::random();
@@ -2408,10 +2411,11 @@ mod tests {
         assert!(observer.gov5_finality.is_empty());
     }
 
-    /// Each of the observer's three ways to a new head holds that head's result,
-    /// which the check of the next block reads.
+    /// The observer's start and each of its three ways to a new head name the
+    /// head to the log of execution results.
     #[tokio::test]
-    async fn every_new_head_of_the_observer_holds_its_result() {
+    async fn every_new_head_of_the_observer_is_noted() {
+        let _heads = crate::NOTED_HEADS.lock().await;
         // Numbers no other test of this process uses: the registry is shared.
         let start = 0x5400;
         let (mut observer, _commands, _priority) = test_observer();
@@ -2423,7 +2427,7 @@ mod tests {
         observer.drive_gov5_finalized_catchup().await;
         assert_eq!(observer.head_block_hash, numbered_hash(start + 1));
         assert!(
-            n42_consensus::executed_fields_held(&numbered_hash(start + 1)),
+            n42_consensus::is_applied_head(&numbered_hash(start + 1)),
             "finalized catch-up"
         );
 
@@ -2438,7 +2442,7 @@ mod tests {
         observer.drive_gov5_live_import().await;
         assert_eq!(observer.head_block_hash, numbered_hash(start + 2));
         assert!(
-            n42_consensus::executed_fields_held(&numbered_hash(start + 2)),
+            n42_consensus::is_applied_head(&numbered_hash(start + 2)),
             "live import"
         );
 
@@ -2459,7 +2463,15 @@ mod tests {
             .import_block_data(broadcast, Some(QuorumCertificate::genesis()))
             .await;
         assert_eq!(observer.head_block_hash, hash);
-        assert!(n42_consensus::executed_fields_held(&hash), "import by sync");
+        assert!(n42_consensus::is_applied_head(&hash), "import by sync");
+
+        let (mut observer, _commands, _priority) = test_observer();
+        observer.head_block_hash = numbered_hash(start + 4);
+        observer.run().await; // its event channel is closed
+        assert!(
+            n42_consensus::is_applied_head(&numbered_hash(start + 4)),
+            "start"
+        );
     }
 
     #[test]

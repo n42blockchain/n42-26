@@ -277,7 +277,7 @@ impl DeferredChecker {
         if header.header.parent_hash != parent {
             return DeferredCheck::Refused("the payload's parent is not the header's".into());
         }
-        let Some(parent_fields) = n42_consensus::parent_executed_fields(&parent) else {
+        let Some(parent_fields) = n42_consensus::executed_fields(&parent) else {
             return DeferredCheck::Retry(format!("the result of parent {parent} is not known here"));
         };
         let link = n42_consensus::deferred_depth::ParentLink {

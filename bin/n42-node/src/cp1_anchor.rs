@@ -462,9 +462,8 @@ pub fn open_cp1_qmdb_store(
 /// P is the QMDB execution base: no block this node executes re-derives its
 /// result. Header P+1 carries it, so the import (or build) of P+1 and the
 /// restart check of a head at P read it from the log; the init filed it as
-/// the log's first record. Pinned, it is never evicted from memory (the log
-/// keeps only the newest [`n42_consensus::executed_fields::KEEP`] blocks
-/// there) and every compaction rewrites it, so a restart finds it however
+/// the log's first record. Pinned, it is never evicted from memory and every
+/// compaction rewrites it, so a restart finds it however
 /// many blocks followed P.
 ///
 /// A log that lost it anyway (compacted by a node before the pin) is repaired

@@ -939,31 +939,27 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         );
         assert_eq!((safe, finalized), (range[25].hash(), range[19].hash()));
         // Ruling 54: siblings executed on the head while nothing commits, one
-        // more than memory keeps. The head's next child is still checked and
-        // imported, and the check passes again after a restart.
-        n42_consensus::hold_head_result(head.hash()).expect("the head's result");
+        // more than memory keeps. The head's next child is still checked, also
+        // after a restart, where only the log has the head's result.
+        let restart = || {
+            n42_consensus::executed_fields::reset_executed_fields_registry_for_tests();
+            n42_consensus::install_executed_fields_log(
+                &log_path,
+                genesis_hash,
+                &genesis_header.header,
+            )
+        };
         let siblings = n42_consensus::executed_fields::KEEP as u64 + 1;
         for view in 28..28 + siblings {
             let sibling = child_of(&head, 27, view)?;
             valid(import(&sibling, &[]), &format!("sibling in view {view}"));
-            assert!(n42_consensus::executed_fields(&sibling.hash()).is_some());
         }
         let next = child_of(&head, 27, 28 + siblings)?;
         assert_eq!(
             checker.check(&payload_of(&next, &[])),
             DeferredCheck::Checked
         );
-        n42_consensus::executed_fields::reset_executed_fields_registry_for_tests();
-        n42_consensus::install_executed_fields_log(
-            &log_path,
-            genesis_hash,
-            &genesis_header.header,
-        )?;
-        assert_eq!(n42_consensus::executed_fields(&head.hash()), None);
-        assert!(matches!(
-            checker.check(&payload_of(&next, &[])),
-            DeferredCheck::Retry(_)
-        ));
+        restart()?;
         assert!(n42_consensus::require_head_result(27, head.hash()).is_ok());
         assert_eq!(
             checker.check(&payload_of(&next, &[])),
@@ -973,12 +969,12 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             import(&next, &[]),
             "the head's next child after the restart",
         );
-        // The locked block: neither committed nor the applied head, and every
-        // proposal is another child of it while no view gets a quorum. (The
-        // harness executes only on its canonical chain; nothing is held.)
+        // The locked block A = `next`: the engine has it as its canonical head
+        // though it is not committed, and won't execute it again. Its children
+        // are executed while no view gets a quorum; then one more child B is
+        // locked and the node restarts. B is checked and imported.
         make_head(&block, Vec::new());
-        let locked = next;
-        let locked_view = 28 + siblings;
+        let (locked, locked_view) = (next, 28 + siblings);
         for view in locked_view + 1..=locked_view + siblings {
             let child = child_of(&locked, locked_view, view)?;
             valid(
@@ -987,10 +983,13 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             );
         }
         let child = child_of(&locked, locked_view, locked_view + siblings + 1)?;
+        restart()?;
         assert_eq!(
             checker.check(&payload_of(&child, &[])),
             DeferredCheck::Checked
         );
+        let block = valid(import(&child, &[]), "the locked child after the restart");
+        make_head(&block, Vec::new());
         Ok(())
     })?;
     Ok(())

@@ -552,7 +552,6 @@ impl ConsensusService {
         if self.profile1_check_committed(view, block_hash, Some(&commit_qc)) {
             return;
         }
-        n42_consensus::hold_executed_fields(block_hash);
         // Sync standard 5.2: `commit_qc/1` serves this as the persisted
         // committed QC, next to the QCs in committed headers.
         if self.h2_v4_identity.is_some()
@@ -2032,8 +2031,7 @@ impl ConsensusService {
 
         self.head_block_hash = hash;
         self.execution_validated_head_view = view;
-        // Every child of this head is checked against its result.
-        n42_consensus::hold_head_result(hash);
+        n42_consensus::note_applied_head(hash);
         // JSON-RPC's `latest` follows this head and nothing else.
         self.publish_committed_head();
         if let Some(block_number) = self.h2_v4_block_numbers.remove(&hash) {

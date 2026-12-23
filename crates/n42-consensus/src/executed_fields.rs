@@ -16,9 +16,22 @@
 //! returns. That is before the block's first forkchoice update, so a restart
 //! finds the result of every block reth may have persisted. A torn tail
 //! record (a crash mid-append) is cut off on open. The log is bound to the
-//! chain's genesis hash and compacted to its last [`KEEP_DURABLE`] records.
+//! chain's genesis hash.
 //!
-//! Pinned blocks are exempt from both bounds: genesis, and the pivot of a
+//! The log is the truth and the memory a cache of it: a look-up memory cannot
+//! answer reads the record. A result must therefore stay in the log as long as
+//! a block may be built on or checked against its block, and that is decided
+//! by one mark, the oldest of the last [`HEADS`] applied heads
+//! ([`note_applied_head`]); a head need not be committed, so nothing is dropped
+//! before that many are known. A block's result is
+//! filed after its parent's ([`ExecutedFieldsRegistry::insert_child`] refuses
+//! it otherwise) and keeps its place when it is filed again, so the results of every block above the head (the
+//! locked one, committed ones not executed yet, their ancestors) come after
+//! the head's own record. A compaction drops only records from before the
+//! mark's, and keeps [`KEEP_DURABLE`] of those. While no block commits the log
+//! grows by one record for each executed block and loses none.
+//!
+//! Pinned blocks are exempt: genesis, and the pivot of a
 //! CP1 checkpoint start (the node's QMDB execution base, whose result no
 //! later block re-derives). They are never evicted from memory, and a
 //! compaction rewrites them first. Pins are given when the log is opened,
@@ -31,9 +44,10 @@
 //! from a descendant's header on a voting node.
 
 use alloy_primitives::{B256, Bloom};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -90,20 +104,18 @@ impl ExecutedFields {
     }
 }
 
-/// Blocks kept in memory: a validator needs the parent, a leader the
-/// parent, a restart the persisted head; a few views of forks besides.
-/// Pinned blocks come on top of these.
+/// Blocks kept in memory, pinned blocks besides.
 pub const KEEP: usize = 256;
 
-/// Applied heads held besides [`KEEP`], and as many committed blocks. More
-/// than one: after a crash the execution layer can come back at a head some
-/// blocks below the last one applied.
-pub const HELD: usize = 128;
+/// The last applied heads whose results stay in the log: after a crash the
+/// execution layer can come back at a head some blocks below the last one.
+pub const HEADS: usize = 128;
 
-/// Records the durable log is compacted to, pinned and held blocks besides.
+/// Records a compaction keeps from before the oldest of the last [`HEADS`]
+/// applied heads, pinned blocks besides.
 pub const KEEP_DURABLE: usize = 1024;
 
-/// The log is rewritten to [`KEEP_DURABLE`] records once it holds this many.
+/// The log is rewritten once it holds this many records from before that head.
 const COMPACT_AT: usize = 4 * KEEP_DURABLE;
 
 const MAGIC: &[u8; 8] = b"N42EXF01";
@@ -147,6 +159,14 @@ pub enum ExecutedFieldsError {
         hash: B256,
         /// The first differing field.
         field: &'static str,
+    },
+    /// A block's result was to be filed before its parent's.
+    #[error("block {hash}: the result of its parent {parent} is not filed")]
+    ParentMissing {
+        /// The block.
+        hash: B256,
+        /// Its parent.
+        parent: B256,
     },
 }
 
@@ -196,19 +216,32 @@ struct Sidecar {
     file: File,
     genesis_hash: B256,
     records: usize,
-    /// The blocks with a record: a look-up of any other need not read the log.
-    known: HashSet<B256>,
-    /// An append failed and may have left half a record behind.
-    unfinished: bool,
+    /// The number of each block's record: a look-up reads that one only, and
+    /// none for a block without a record.
+    index: HashMap<B256, usize>,
+    /// The directory's entry for the file is synced. Until then a crash can
+    /// bring back the file before the last rewrite, so nothing more is filed.
+    named: bool,
 }
 
 impl Sidecar {
-    /// Cuts the file back to its last whole record: half a one (a full disk)
-    /// would make every later one unreadable.
-    fn cut_unfinished(&mut self) -> std::io::Result<()> {
-        let good = (FILE_HEADER_LEN + self.records * RECORD_LEN) as u64;
-        self.file.set_len(good)?;
-        self.file.seek(SeekFrom::Start(good)).map(drop)
+    /// Makes the rename that put the file in place durable.
+    fn sync_name(&mut self) -> Result<(), ExecutedFieldsError> {
+        if !self.named {
+            let dir = self
+                .path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|source| ExecutedFieldsError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                })?;
+            self.named = true;
+        }
+        Ok(())
     }
 
     fn io(&self, source: std::io::Error) -> ExecutedFieldsError {
@@ -218,126 +251,103 @@ impl Sidecar {
         }
     }
 
-    fn append(&mut self, hash: &B256, fields: &ExecutedFields) -> Result<(), ExecutedFieldsError> {
-        if self.unfinished {
-            self.cut_unfinished().map_err(|error| self.io(error))?;
-            self.unfinished = false;
-        }
-        let record = encode_record(hash, fields);
-        if let Err(error) = self
-            .file
-            .write_all(&record)
+    /// Writes the record of `hash` and syncs it. The place follows from the
+    /// count of whole records, so what a failed write left behind (half a
+    /// record on a full disk) is written over by the next one. A block that has
+    /// a record already (one that can't be read) gets it at the same place.
+    fn write(&mut self, hash: &B256, fields: &ExecutedFields) -> Result<(), ExecutedFieldsError> {
+        self.sync_name()?;
+        let number = self.index.get(hash).copied().unwrap_or(self.records);
+        self.file
+            .write_all_at(&encode_record(hash, fields), record_offset(number))
             .and_then(|()| self.file.sync_data())
-        {
-            self.unfinished = true;
-            return Err(self.io(error));
-        }
-        self.records += 1;
-        self.known.insert(*hash);
+            .map_err(|error| self.io(error))?;
+        self.index.insert(*hash, number);
+        self.records = self.records.max(number + 1);
         Ok(())
+    }
+
+    /// The result in the record of `hash`; `None` if it has none.
+    fn read(&self, hash: &B256) -> Result<Option<ExecutedFields>, ExecutedFieldsError> {
+        let Some(number) = self.index.get(hash) else {
+            return Ok(None);
+        };
+        let mut record = [0u8; RECORD_LEN];
+        self.file
+            .read_exact_at(&mut record, record_offset(*number))
+            .map_err(|error| self.io(error))?;
+        match decode_record(&record) {
+            Some((found, fields)) if found == *hash => Ok(Some(fields)),
+            _ => Err(self.io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("record {number} is damaged"),
+            ))),
+        }
     }
 }
 
+const fn record_offset(number: usize) -> u64 {
+    (FILE_HEADER_LEN + number * RECORD_LEN) as u64
+}
+
 /// Writes a fresh log holding `entries` at `path` (via a temporary file and
-/// a rename) and opens it for appending.
+/// a rename). The caller makes the rename durable ([`Sidecar::sync_name`]).
 fn write_log(
     path: &Path,
     genesis_hash: B256,
     entries: &[(B256, ExecutedFields)],
 ) -> Result<Sidecar, ExecutedFieldsError> {
-    let io = |source| ExecutedFieldsError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let temporary = path.with_extension("log.tmp");
-    {
-        let mut file = File::create(&temporary).map_err(io)?;
-        let mut bytes = Vec::with_capacity(FILE_HEADER_LEN + entries.len() * RECORD_LEN);
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(genesis_hash.as_slice());
-        for (hash, fields) in entries {
-            bytes.extend_from_slice(&encode_record(hash, fields));
-        }
-        file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(io)?;
+    let mut bytes = Vec::with_capacity(FILE_HEADER_LEN + entries.len() * RECORD_LEN);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(genesis_hash.as_slice());
+    for (hash, fields) in entries {
+        bytes.extend_from_slice(&encode_record(hash, fields));
     }
-    std::fs::rename(&temporary, path).map_err(io)?;
-    // The rename is durable only once its directory is: a failed directory
-    // fsync is an error like a failed file fsync.
-    let dir = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    File::open(dir)
-        .and_then(|dir| dir.sync_all())
+    let temporary = path.with_extension("log.tmp");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, path)?;
+            Ok(file)
+        })
         .map_err(|source| ExecutedFieldsError::Io {
-            path: dir.to_path_buf(),
+            path: path.to_path_buf(),
             source,
         })?;
-    let file = OpenOptions::new().append(true).open(path).map_err(io)?;
     Ok(Sidecar {
         path: path.to_path_buf(),
         file,
         genesis_hash,
         records: entries.len(),
-        known: entries.iter().map(|(hash, _)| *hash).collect(),
-        unfinished: false,
+        index: entries
+            .iter()
+            .enumerate()
+            .map(|(number, (hash, _))| (*hash, number))
+            .collect(),
+        named: false,
     })
-}
-
-/// The whole records of the log at `path`, oldest first.
-fn read_records(path: &Path) -> Result<Vec<(B256, ExecutedFields)>, ExecutedFieldsError> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|mut file| file.read_to_end(&mut bytes))
-        .map_err(|source| ExecutedFieldsError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    Ok(bytes
-        .get(FILE_HEADER_LEN..)
-        .unwrap_or_default()
-        .chunks(RECORD_LEN)
-        .filter_map(decode_record)
-        .collect())
 }
 
 /// The executed-fields registry: the last [`KEEP`] results in memory and,
 /// with a sidecar, every result durably. Pinned blocks are kept in both
-/// whatever their age, and so are the last [`HELD`] heads and the last
-/// [`HELD`] committed blocks: while no block commits, every executed sibling files a result, and
-/// the head's own must outlast them all (without it no child can be checked,
-/// and a restart refuses).
+/// whatever their age.
 #[derive(Debug, Default)]
 pub struct ExecutedFieldsRegistry {
-    /// Each result with its number in the order of filing.
-    by_hash: HashMap<B256, (u64, ExecutedFields)>,
-    /// The number of the next result.
-    next: u64,
-    /// The blocks in memory neither pinned nor held, by filing number: the
-    /// eviction order, which a block released from its hold rejoins at its
-    /// own place.
-    order: BTreeMap<u64, B256>,
+    by_hash: HashMap<B256, ExecutedFields>,
+    /// The unpinned blocks in memory, oldest first: the eviction order.
+    order: VecDeque<B256>,
     /// Blocks never evicted nor compacted away (genesis, a CP1 pivot): a
     /// handful, so a vector.
     pinned: Vec<B256>,
-    /// The last [`HELD`] applied heads, oldest first.
+    /// The last [`HEADS`] applied heads, oldest first.
     heads: VecDeque<B256>,
-    /// The last [`HELD`] committed blocks, oldest first. One may be named
-    /// here before its result is filed. Apart from the heads: blocks commit
-    /// without execution, and while it stalls they must not push the head out.
-    commits: VecDeque<B256>,
-    /// The locked block: a parent of the next block though it is neither
-    /// committed nor the applied head. Apart from the heads for the same
-    /// reason as the commits.
-    lock: Option<B256>,
     sidecar: Option<Sidecar>,
-}
-
-/// Makes `hash` the newest of `held`; returns the block this pushes out.
-fn push_held(held: &mut VecDeque<B256>, hash: B256) -> Option<B256> {
-    held.retain(|known| *known != hash);
-    held.push_back(hash);
-    (held.len() > HELD).then(|| held.pop_front()).flatten()
 }
 
 impl ExecutedFieldsRegistry {
@@ -368,7 +378,9 @@ impl ExecutedFieldsRegistry {
             registry.pin(*hash);
         }
         if !path.exists() {
-            registry.sidecar = Some(write_log(path, genesis_hash, &[])?);
+            let mut sidecar = write_log(path, genesis_hash, &[])?;
+            sidecar.sync_name()?;
+            registry.sidecar = Some(sidecar);
             return Ok(registry);
         }
         let io = |source| ExecutedFieldsError::Io {
@@ -390,19 +402,21 @@ impl ExecutedFieldsRegistry {
                 expected: genesis_hash,
             });
         }
+        let mut index = HashMap::new();
         let mut records = 0;
-        let mut known = HashSet::new();
         let mut good = FILE_HEADER_LEN;
         for record in bytes[FILE_HEADER_LEN..].chunks(RECORD_LEN) {
             let Some((hash, fields)) = decode_record(record) else {
                 break;
             };
             registry.insert_in_memory(hash, fields);
-            known.insert(hash);
+            // An older log can hold a block twice: the first place counts,
+            // before all of the block's descendants.
+            index.entry(hash).or_insert(records);
             records += 1;
             good += RECORD_LEN;
         }
-        let mut file = OpenOptions::new().write(true).open(path).map_err(io)?;
+        let file = OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
         if good != bytes.len() {
             tracing::warn!(
                 target: "n42::executed_fields",
@@ -415,14 +429,14 @@ impl ExecutedFieldsRegistry {
                 .and_then(|()| file.sync_all())
                 .map_err(io)?;
         }
-        file.seek(SeekFrom::End(0)).map_err(io)?;
         registry.sidecar = Some(Sidecar {
             path: path.to_path_buf(),
             file,
             genesis_hash,
             records,
-            known,
-            unfinished: false,
+            index,
+            // Not known of the last process: the first filing syncs it.
+            named: false,
         });
         Ok(registry)
     }
@@ -431,94 +445,8 @@ impl ExecutedFieldsRegistry {
     fn pin(&mut self, hash: B256) {
         if !self.pinned.contains(&hash) {
             self.pinned.push(hash);
-            self.reorder(hash);
+            self.order.retain(|held| *held != hash);
         }
-    }
-
-    /// Whether neither eviction nor compaction may take block `hash`.
-    fn is_kept(&self, hash: &B256) -> bool {
-        self.is_pinned(hash) || self.is_held(hash)
-    }
-
-    /// Puts block `hash` into the eviction order or takes it out, as it is
-    /// kept or not.
-    fn reorder(&mut self, hash: B256) {
-        let Some((number, _)) = self.by_hash.get(&hash) else {
-            return;
-        };
-        if self.is_kept(&hash) {
-            self.order.remove(number);
-        } else {
-            self.order.insert(*number, hash);
-        }
-    }
-
-    /// Holds the result of `hash`, a committed block, against eviction and
-    /// compaction until [`HELD`] newer ones have committed.
-    pub fn hold_commit(&mut self, hash: B256) {
-        let released = push_held(&mut self.commits, hash);
-        self.held_changed(hash, released);
-    }
-
-    /// Holds the result of `hash`, an applied head, against eviction and
-    /// compaction until [`HELD`] newer heads were applied.
-    pub fn hold_head(&mut self, hash: B256) {
-        let released = push_held(&mut self.heads, hash);
-        self.held_changed(hash, released);
-    }
-
-    /// Holds the result of `hash`, the locked block, against eviction and
-    /// compaction until the lock moves, read back from the log if need be. The
-    /// block it moved from becomes the newest in the eviction order: the new
-    /// one is its descendant, and may not have been checked against it yet.
-    pub fn hold_lock_from_log(
-        &mut self,
-        hash: B256,
-    ) -> Result<Option<ExecutedFields>, ExecutedFieldsError> {
-        let released = self.lock.replace(hash).filter(|old| *old != hash);
-        if let Some(released) = &released {
-            self.renew(released);
-        }
-        self.held_changed(hash, released);
-        self.load_from_log(hash)
-    }
-
-    fn held_changed(&mut self, hash: B256, released: Option<B256>) {
-        self.reorder(hash);
-        if let Some(released) = released {
-            self.reorder(released);
-        }
-        self.evict();
-    }
-
-    /// [`Self::hold_head`], with the result read back from the log when memory no
-    /// longer has it: the log goes further back than [`KEEP`].
-    pub fn hold_head_from_log(
-        &mut self,
-        hash: B256,
-    ) -> Result<Option<ExecutedFields>, ExecutedFieldsError> {
-        self.hold_head(hash);
-        self.load_from_log(hash)
-    }
-
-    /// The result of `hash`, read back into memory from the log if need be.
-    fn load_from_log(&mut self, hash: B256) -> Result<Option<ExecutedFields>, ExecutedFieldsError> {
-        if !self.by_hash.contains_key(&hash)
-            && let Some(sidecar) = &self.sidecar
-            && sidecar.known.contains(&hash)
-            && let Some(fields) = read_records(&sidecar.path)?
-                .into_iter()
-                .rev()
-                .find_map(|(known, fields)| (known == hash).then_some(fields))
-        {
-            self.insert_in_memory(hash, fields);
-        }
-        Ok(self.get(&hash))
-    }
-
-    /// Whether block `hash` is held.
-    pub fn is_held(&self, hash: &B256) -> bool {
-        self.heads.contains(hash) || self.commits.contains(hash) || self.lock == Some(*hash)
     }
 
     /// Whether block `hash` is pinned.
@@ -527,21 +455,11 @@ impl ExecutedFieldsRegistry {
     }
 
     fn insert_in_memory(&mut self, hash: B256, fields: ExecutedFields) {
-        let number = match self.by_hash.get(&hash) {
-            Some((number, _)) => *number,
-            None => {
-                self.next += 1;
-                self.next
-            }
-        };
-        self.by_hash.insert(hash, (number, fields));
-        self.reorder(hash);
-        self.evict();
-    }
-
-    fn evict(&mut self) {
+        if self.by_hash.insert(hash, fields).is_none() && !self.pinned.contains(&hash) {
+            self.order.push_back(hash);
+        }
         while self.order.len() > KEEP {
-            if let Some((_, old)) = self.order.pop_first() {
+            if let Some(old) = self.order.pop_front() {
                 self.by_hash.remove(&old);
             }
         }
@@ -549,103 +467,111 @@ impl ExecutedFieldsRegistry {
 
     /// Files `fields` as the result of block `hash`; with a sidecar the
     /// record is on disk when this returns. Filing the same result again is
-    /// a no-op; a different one is refused and the first is kept.
+    /// a no-op; a different one is refused and the first is kept. A record
+    /// that can't be read is written anew.
     pub fn insert(&mut self, hash: B256, fields: ExecutedFields) -> Result<(), ExecutedFieldsError> {
-        if let Some((_, known)) = self.by_hash.get(&hash) {
+        if let Some(known) = self.get(&hash) {
             return match known.first_difference(&fields) {
                 None => Ok(()),
                 Some(field) => Err(ExecutedFieldsError::Conflict { hash, field }),
             };
         }
         if let Some(sidecar) = &mut self.sidecar {
-            sidecar.append(&hash, &fields)?;
+            sidecar.write(&hash, &fields)?;
         }
         self.insert_in_memory(hash, fields);
-        self.compact_if_due()
+        // The result is filed; a rewrite that fails is tried again at the next.
+        if let Err(error) = self.compact_if_due() {
+            tracing::error!(target: "n42::executed_fields", %error, "the executed-fields log could not be compacted");
+        }
+        Ok(())
     }
 
+    /// [`Self::insert`] for a block with a parent, whose result must be here
+    /// already: the order of the log is what a compaction goes by.
+    pub fn insert_child(
+        &mut self,
+        hash: B256,
+        parent: B256,
+        fields: ExecutedFields,
+    ) -> Result<(), ExecutedFieldsError> {
+        if self.get(&parent).is_none() {
+            return Err(ExecutedFieldsError::ParentMissing { hash, parent });
+        }
+        self.insert(hash, fields)
+    }
+
+    /// Marks block `hash` as an applied head: only records from before the
+    /// oldest of the last [`HEADS`] are ever dropped from the log.
+    pub fn note_applied_head(&mut self, hash: B256) {
+        self.heads.retain(|head| *head != hash);
+        self.heads.push_back(hash);
+        if self.heads.len() > HEADS {
+            self.heads.pop_front();
+        }
+    }
+
+    /// Whether `hash` is one of the last [`HEADS`] applied heads.
+    pub fn is_applied_head(&self, hash: &B256) -> bool {
+        self.heads.contains(hash)
+    }
+
+    /// Drops the records [`Self::note_applied_head`] allows to drop.
+    ///
+    /// Nothing before [`HEADS`] heads are known, which are few after a start: a
+    /// head need not be committed (a locked block is imported again to build on
+    /// it), and the blocks that follow can leave it for another child of the
+    /// committed one. Nothing either while one of the heads is a pinned block: a
+    /// CP1 start can file the pivot again after its descendants.
     fn compact_if_due(&mut self) -> Result<(), ExecutedFieldsError> {
         let Some(sidecar) = &self.sidecar else {
             return Ok(());
         };
-        if sidecar.records < COMPACT_AT {
+        if self.heads.len() < HEADS || self.heads.iter().any(|head| self.pinned.contains(head)) {
             return Ok(());
         }
+        let head = self.heads.iter().filter_map(|head| sidecar.index.get(head)).min();
+        let Some(head) = head.copied().filter(|head| *head >= COMPACT_AT) else {
+            return Ok(());
+        };
         let (path, genesis_hash) = (sidecar.path.clone(), sidecar.genesis_hash);
-        // From the log, in order: the memory holds less, and a block held
-        // since its commit may have left it before.
-        let (kept, tail): (Vec<_>, Vec<_>) = read_records(&path)?
-            .into_iter()
-            .partition(|(hash, _)| self.is_kept(hash));
-        // The pinned and the held blocks first, each once, then the newest of
-        // the other records, last those in memory in their order there: a
-        // restart loads them again. A result the file has lost is written
-        // from memory.
-        let mut seen = HashSet::new();
-        let mut keep: Vec<_> = kept
-            .into_iter()
-            .rev() // of two records the later one, as a look-up takes it
-            .filter(|(hash, _)| seen.insert(*hash))
-            .collect();
-        keep.reverse();
-        for hash in self
+        let from = head - KEEP_DURABLE;
+        let mut bytes = vec![0; (sidecar.records - from) * RECORD_LEN];
+        sidecar
+            .file
+            .read_exact_at(&mut bytes, record_offset(from))
+            .map_err(|error| sidecar.io(error))?;
+        // The pinned blocks first, from memory (where they always are once
+        // filed), then the rest in its order.
+        let mut keep: Vec<_> = self
             .pinned
             .iter()
-            .chain(&self.heads)
-            .chain(&self.commits)
-            .chain(&self.lock)
-        {
-            if let Some(fields) = self.get(hash)
-                && seen.insert(*hash)
-            {
-                keep.push((*hash, fields));
-            }
-        }
-        let memory: Vec<_> = self
-            .order
-            .values()
-            .filter_map(|hash| Some((*hash, self.get(hash)?)))
+            .filter_map(|hash| Some((*hash, self.by_hash.get(hash).copied()?)))
             .collect();
-        let tail: Vec<_> = tail
-            .into_iter()
-            .filter(|(hash, _)| !self.contains(hash))
-            .collect();
-        let older = KEEP_DURABLE - memory.len();
-        keep.extend_from_slice(&tail[tail.len().saturating_sub(older)..]);
-        keep.extend_from_slice(&memory);
-        self.sidecar = Some(write_log(&path, genesis_hash, &keep)?);
-        Ok(())
+        // Of a block an older log holds twice only the first record.
+        keep.extend(
+            (from..)
+                .zip(bytes.chunks(RECORD_LEN))
+                .filter_map(|(number, record)| Some((number, decode_record(record)?)))
+                .filter(|(number, (hash, _))| {
+                    sidecar.index.get(hash) == Some(number) && !self.pinned.contains(hash)
+                })
+                .map(|(_, record)| record),
+        );
+        self.sidecar.insert(write_log(&path, genesis_hash, &keep)?).sync_name()
     }
 
-    /// The result of block `hash`, needed as a parent's: to build or to check
-    /// a child. It becomes the newest in the eviction order, so a block whose
-    /// children keep coming (the locked one, while no view gets a quorum)
-    /// outlasts them, though it is neither committed nor the applied head.
-    pub fn get_as_parent(&mut self, hash: &B256) -> Option<ExecutedFields> {
-        self.renew(hash);
-        self.get(hash)
-    }
-
-    /// Makes block `hash` the newest in the eviction order. A kept block is
-    /// not in that order; it takes the new number for when it is released.
-    fn renew(&mut self, hash: &B256) {
-        if let Some((number, _)) = self.by_hash.get_mut(hash) {
-            self.next += 1;
-            let old = std::mem::replace(number, self.next);
-            if self.order.remove(&old).is_some() {
-                self.order.insert(self.next, *hash);
-            }
-        }
-    }
-
-    /// The result filed for block `hash`.
+    /// The result filed for block `hash`, from memory or from the log. A
+    /// record that can't be read is an ERROR in the node's log.
     pub fn get(&self, hash: &B256) -> Option<ExecutedFields> {
-        self.by_hash.get(hash).map(|(_, fields)| *fields)
-    }
-
-    /// Whether a result is filed for block `hash`.
-    pub fn contains(&self, hash: &B256) -> bool {
-        self.by_hash.contains_key(hash)
+        if let Some(fields) = self.by_hash.get(hash) {
+            return Some(*fields);
+        }
+        self.sidecar.as_ref()?.read(hash).unwrap_or_else(|error| {
+            tracing::error!(target: "n42::executed_fields", %hash, %error,
+                "this node has executed the block and can't read its result");
+            None
+        })
     }
 
     /// Blocks held in memory.
@@ -712,27 +638,14 @@ pub fn install_executed_fields_log_pinned(
     let opened = ExecutedFieldsRegistry::open_pinned(path, genesis_hash, pinned)?;
     let loaded = opened.durable_records().unwrap_or_default();
     with_registry(|registry| {
-        let mut earlier: Vec<_> = registry
-            .by_hash
+        let earlier: Vec<_> = registry
+            .pinned
             .iter()
-            .map(|(hash, (number, fields))| (*number, *hash, *fields))
+            .chain(registry.order.iter())
+            .filter_map(|hash| Some((*hash, registry.by_hash.get(hash).copied()?)))
             .collect();
-        earlier.sort_unstable_by_key(|(number, ..)| *number);
-        let heads = std::mem::take(&mut registry.heads);
-        let commits = std::mem::take(&mut registry.commits);
-        let lock = registry.lock.take();
         *registry = opened;
-        for hash in commits {
-            registry.hold_commit(hash);
-            registry.load_from_log(hash)?;
-        }
-        for hash in heads {
-            registry.hold_head_from_log(hash)?;
-        }
-        if let Some(hash) = lock {
-            registry.hold_lock_from_log(hash)?;
-        }
-        for (_, hash, fields) in earlier {
+        for (hash, fields) in earlier {
             registry.insert(hash, fields)?;
         }
         registry.insert(genesis_hash, ExecutedFields::carried_by(genesis))
@@ -752,51 +665,36 @@ pub fn remember_executed_fields(
     filed
 }
 
+/// Files the result of a block this node executed on `parent` (see
+/// [`ExecutedFieldsRegistry::insert_child`]). Every execution goes this way;
+/// [`remember_executed_fields`] is for a block without a parent here (a pivot).
+pub fn remember_executed_child(
+    hash: B256,
+    parent: B256,
+    fields: ExecutedFields,
+) -> Result<(), ExecutedFieldsError> {
+    let filed = with_registry(|registry| registry.insert_child(hash, parent, fields));
+    FILED.notify_all();
+    filed
+}
+
 /// The result filed for block `hash` in the process registry.
 pub fn executed_fields(hash: &B256) -> Option<ExecutedFields> {
     with_registry(|registry| registry.get(hash))
 }
 
-/// The result of block `hash` as the parent of a block to build or to check
-/// (see [`ExecutedFieldsRegistry::get_as_parent`]).
-pub fn parent_executed_fields(hash: &B256) -> Option<ExecutedFields> {
-    with_registry(|registry| registry.get_as_parent(hash))
+/// Marks block `hash` as an applied head in the process registry (see
+/// [`ExecutedFieldsRegistry::note_applied_head`]). Every place that moves the
+/// executed head calls it; a missed call only lets the log grow.
+pub fn note_applied_head(hash: B256) {
+    with_registry(|registry| registry.note_applied_head(hash));
 }
 
-/// Holds the result of a committed block in the process registry (see
-/// [`ExecutedFieldsRegistry::hold_commit`]); the block may not be executed yet.
-pub fn hold_executed_fields(hash: B256) {
-    with_registry(|registry| registry.hold_commit(hash));
-}
-
-/// Whether the process registry holds block `hash`: for the callers' tests.
+/// Whether the process registry knows `hash` as an applied head: for the
+/// callers' tests.
 #[doc(hidden)]
-pub fn executed_fields_held(hash: &B256) -> bool {
-    with_registry(|registry| registry.is_held(hash))
-}
-
-/// Holds the result of an applied head in the process registry, read back
-/// from the log if need be, and returns it.
-pub fn hold_head_result(hash: B256) -> Option<ExecutedFields> {
-    found_in_log(hash, with_registry(|registry| registry.hold_head_from_log(hash)))
-}
-
-/// Holds the result of the locked block in the process registry (see
-/// [`ExecutedFieldsRegistry::hold_lock_from_log`]) and returns it, if this
-/// node has executed the block.
-pub fn hold_lock_result(hash: B256) -> Option<ExecutedFields> {
-    found_in_log(hash, with_registry(|registry| registry.hold_lock_from_log(hash)))
-}
-
-fn found_in_log(
-    hash: B256,
-    found: Result<Option<ExecutedFields>, ExecutedFieldsError>,
-) -> Option<ExecutedFields> {
-    FILED.notify_all();
-    found.unwrap_or_else(|error| {
-        tracing::error!(target: "n42::executed_fields", %hash, %error, "could not look for the block's result in the log");
-        None
-    })
+pub fn is_applied_head(hash: &B256) -> bool {
+    with_registry(|registry| registry.is_applied_head(hash))
 }
 
 /// [`executed_fields`], waiting up to `timeout` for it to be filed: a
@@ -882,10 +780,9 @@ pub enum RestartError {
 /// A restarting node needs its own result for its head: the first block it
 /// builds or checks carries it (design 3.8). It is never adopted from a
 /// header (this node's or a peer's); genesis is filed from its own header
-/// when the log is installed. The whole log is searched, not only the
-/// records a start loads, and the result found is held.
+/// when the log is installed.
 pub fn require_head_result(number: u64, hash: B256) -> Result<ExecutedFields, RestartError> {
-    hold_head_result(hash).ok_or(RestartError::HeadResultMissing { number, hash })
+    executed_fields(&hash).ok_or(RestartError::HeadResultMissing { number, hash })
 }
 
 #[cfg(test)]
@@ -931,9 +828,9 @@ mod tests {
             registry.insert(hash(n), fields(n as u8)).unwrap();
         }
         assert_eq!(registry.len(), KEEP);
-        assert!(!registry.contains(&hash(9)));
-        assert!(registry.contains(&hash(10)));
-        assert!(registry.contains(&hash(KEEP as u64 + 9)));
+        assert!(!registry.by_hash.contains_key(&hash(9)));
+        assert!(registry.by_hash.contains_key(&hash(10)));
+        assert!(registry.by_hash.contains_key(&hash(KEEP as u64 + 9)));
     }
 
     #[test]
@@ -1047,11 +944,12 @@ mod tests {
         assert_eq!(registry.get(&pivot), Some(fields(0xc1)), "the pivot after a restart");
         assert!(registry.is_pinned(&pivot) && registry.is_pinned(&GENESIS));
         assert_eq!(registry.len(), KEEP + 1, "KEEP unpinned blocks plus the pivot");
-        assert!(!registry.contains(&hash(44)));
-        assert!(registry.contains(&hash(45)));
-        // Without the pin the pivot is evicted on open: the old behaviour.
+        assert!(!registry.by_hash.contains_key(&hash(44)));
+        assert!(registry.by_hash.contains_key(&hash(45)));
+        // Without the pin the pivot is in the log only.
         let unpinned = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        assert_eq!(unpinned.get(&pivot), None);
+        assert!(!unpinned.by_hash.contains_key(&pivot));
+        assert_eq!(unpinned.get(&pivot), Some(fields(0xc1)));
     }
 
     /// More than [`COMPACT_AT`] records: the compaction rewrites the pinned
@@ -1069,8 +967,9 @@ mod tests {
         let mut registry = ExecutedFieldsRegistry::open_pinned(&path, GENESIS, &[pivot]).unwrap();
         registry.insert(GENESIS, fields(0x99)).unwrap();
         registry.insert(pivot, fields(0xc2)).unwrap();
-        for n in 1..=(COMPACT_AT as u64 + 100) {
+        for n in 1..=(COMPACT_AT as u64 + 200) {
             registry.insert(hash(n), fields(n as u8)).unwrap();
+            registry.note_applied_head(hash(n));
         }
         // Compacted once: genesis, the pivot, then the newest records.
         assert!(registry.durable_records().unwrap() < COMPACT_AT);
@@ -1082,11 +981,12 @@ mod tests {
         assert_eq!(registry.get(&pivot), Some(fields(0xc2)), "the pivot after compaction and a restart");
         assert_eq!(registry.get(&GENESIS), Some(fields(0x99)));
         // A second compaction keeps them again, once each.
-        for n in (COMPACT_AT as u64 + 101)..=(3 * COMPACT_AT as u64) {
+        for n in (COMPACT_AT as u64 + 201)..=(3 * COMPACT_AT as u64) {
             registry.insert(hash(n), fields(n as u8)).unwrap();
+            registry.note_applied_head(hash(n));
         }
         let records = registry.durable_records().unwrap();
-        assert!(records < COMPACT_AT);
+        assert!(records <= COMPACT_AT + HEADS);
         drop(registry);
         let bytes = std::fs::read(&path).unwrap();
         let held: Vec<_> = bytes[FILE_HEADER_LEN..]
@@ -1132,304 +1032,307 @@ mod tests {
         );
     }
 
-    /// Ruling 54: siblings executed while nothing commits push out neither
-    /// the head's result nor, after a compaction, its record.
-    #[test]
-    fn the_heads_result_outlasts_its_executed_children() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("executed_fields.log");
-        let (head, committed) = (hash(0x5401), hash(0x5402));
+    /// A log at `dir` with results 1..=`blocks`, each an applied head.
+    fn heads_log(dir: &Path, blocks: u64) -> (PathBuf, ExecutedFieldsRegistry) {
+        let path = dir.join("executed_fields.log");
         let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        registry.insert(head, fields(0x54)).unwrap();
-        registry.hold_head(head);
-        // Committed before it is executed here.
-        registry.hold_commit(committed);
-        registry.insert(committed, fields(0x55)).unwrap();
-        for n in 1..=(COMPACT_AT as u64 + KEEP as u64) {
+        for n in 1..=blocks {
             registry.insert(hash(n), fields(n as u8)).unwrap();
+            registry.note_applied_head(hash(n));
         }
-        assert!(
-            registry.durable_records().unwrap() < COMPACT_AT,
-            "compacted"
-        );
-        assert_eq!(registry.get(&head), Some(fields(0x54)));
-        assert_eq!(registry.get(&committed), Some(fields(0x55)));
-        assert_eq!(registry.len(), KEEP + 2);
-        drop(registry);
-
-        // The restart loads the newest records only, and finds the head's.
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        assert_eq!(registry.get(&head), None);
-        assert_eq!(registry.hold_head_from_log(head).unwrap(), Some(fields(0x54)));
-        assert_eq!(registry.hold_head_from_log(hash(0x5403)).unwrap(), None);
-        for n in 1..=(KEEP as u64 + 1) {
-            registry
-                .insert(hash(0x10_0000 + n), fields(n as u8))
-                .unwrap();
-        }
-        assert_eq!(registry.get(&head), Some(fields(0x54)));
+        (path, registry)
     }
 
+    /// Blocks commit: the log keeps the last heads and [`KEEP_DURABLE`] before
+    /// them, and drops what is older.
     #[test]
-    fn released_blocks_leave_in_the_order_they_were_filed() {
+    fn the_log_drops_what_is_older_than_the_last_heads() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = 2 * COMPACT_AT as u64;
+        let (path, registry) = heads_log(dir.path(), blocks);
+        assert!(registry.durable_records().unwrap() <= COMPACT_AT + HEADS);
+        for registry in [registry, ExecutedFieldsRegistry::open(&path, GENESIS).unwrap()] {
+            assert_eq!(registry.get(&hash(1)), None);
+            for n in blocks - (HEADS + KEEP_DURABLE) as u64 + 2..=blocks {
+                assert_eq!(registry.get(&hash(n)), Some(fields(n as u8)));
+            }
+        }
+        assert!(!dir.path().join("executed_fields.log.tmp").exists());
+    }
+
+    /// No block commits for very long: siblings on the head, then a child A of
+    /// the head and very many children of A. Whatever was built on the head
+    /// stays, in this process and after a restart: the head's result, A's (the
+    /// parent of the next locked block) and that of a child nobody uses.
+    #[test]
+    fn a_stall_costs_no_result_from_the_head_on() {
+        let dir = tempfile::tempdir().unwrap();
+        // The next record already makes a compaction due.
+        let head = (COMPACT_AT + HEADS) as u64;
+        let (path, mut registry) = heads_log(dir.path(), head);
+        let (parent, unused) = (hash(0xa000_0001), hash(0xa000_0002));
+        let stall = 2 * COMPACT_AT as u64;
+        for n in 1..=stall {
+            registry.insert(hash(0x1000_0000 + n), fields(n as u8)).unwrap();
+        }
+        registry.insert(parent, fields(0xa1)).unwrap();
+        registry.insert(unused, fields(0xa2)).unwrap();
+        for n in 1..=stall {
+            registry.insert(hash(0x2000_0000 + n), fields(n as u8)).unwrap();
+        }
+        let after_restart = |registry: &ExecutedFieldsRegistry| {
+            assert!(!registry.by_hash.contains_key(&parent), "in the log only");
+            assert_eq!(registry.get(&hash(head)), Some(fields(head as u8)));
+            assert_eq!(registry.get(&parent), Some(fields(0xa1)));
+            assert_eq!(registry.get(&unused), Some(fields(0xa2)));
+        };
+        after_restart(&registry);
+        drop(registry);
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        registry.note_applied_head(hash(head));
+        after_restart(&registry);
+        // The restarted node goes on without a commit.
+        for n in 1..=COMPACT_AT as u64 {
+            registry.insert(hash(0x3000_0000 + n), fields(n as u8)).unwrap();
+        }
+        after_restart(&registry);
+    }
+
+    /// A stall, a restart, and heads replayed above the block the execution
+    /// layer has persisted: the start names that block before the replay, so a
+    /// compaction keeps it for the next crash, which comes back to it.
+    #[test]
+    fn a_crash_after_a_replay_finds_the_persisted_head_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut registry) = heads_log(dir.path(), 1);
+        for n in 2..=2 * COMPACT_AT as u64 {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        let persisted = 0x5000;
+        registry.insert(hash(persisted), fields(5)).unwrap();
+        registry.note_applied_head(hash(persisted));
+        for n in 1..=2 * KEEP_DURABLE as u64 {
+            registry.insert(hash(0x1000_0000 + n), fields(n as u8)).unwrap();
+        }
+        assert_eq!(registry.get(&hash(2)), Some(fields(2)), "not compacted yet");
+        drop(registry);
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        registry.note_applied_head(hash(persisted));
+        for n in 1..HEADS as u64 {
+            registry.insert(hash(0x2000_0000 + n), fields(n as u8)).unwrap();
+            registry.note_applied_head(hash(0x2000_0000 + n));
+        }
+        registry.insert(hash(0x3000_0000), fields(3)).unwrap();
+        assert_eq!(registry.get(&hash(2)), None, "compacted");
+        drop(registry);
+        let registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert_eq!(registry.get(&hash(persisted)), Some(fields(5)));
+        for n in 1..HEADS as u64 {
+            assert!(registry.get(&hash(0x2000_0000 + n)).is_some());
+        }
+    }
+
+    /// The order a compaction goes by: no result before its parent's.
+    #[test]
+    fn a_result_is_refused_before_its_parents() {
         let mut registry = ExecutedFieldsRegistry::new();
-        let filed = 2_000;
-        for n in 1..=filed {
-            registry.insert(hash(n), fields(n as u8)).unwrap();
-            registry.hold_commit(hash(n));
-            registry.hold_head(hash(n));
-            registry.hold_head(hash(n));
-        }
-        // The held blocks and the KEEP filed before them, nothing older.
-        let oldest = filed - (KEEP + HELD) as u64 + 1;
-        assert!((oldest..=filed).all(|n| registry.contains(&hash(n))));
-        assert_eq!(registry.len(), KEEP + HELD);
-        assert!(registry.is_held(&hash(filed - HELD as u64 + 1)));
-        assert!(!registry.is_held(&hash(filed - HELD as u64)));
-        // Released as a commit, still held as a head.
-        for n in 1..=(HELD + KEEP + 1) as u64 {
-            registry.insert(hash(0x10_0000 + n), fields(n as u8)).unwrap();
-            registry.hold_commit(hash(0x10_0000 + n));
-        }
-        assert!(registry.contains(&hash(filed)));
-    }
-
-    /// The locked block is neither committed nor the applied head, and while
-    /// no view gets a quorum every proposal is another child of it.
-    #[test]
-    fn a_parent_in_use_outlasts_its_children() {
-        let mut registry = ExecutedFieldsRegistry::new();
-        let (locked, unused) = (hash(0x5405), hash(0x5406));
-        registry.insert(locked, fields(0x54)).unwrap();
-        registry.insert(unused, fields(0x55)).unwrap();
-        for n in 1..=(3 * KEEP as u64) {
-            assert_eq!(registry.get_as_parent(&locked), Some(fields(0x54)));
-            registry.insert(hash(n), fields(n as u8)).unwrap();
-        }
-        assert!(!registry.contains(&unused));
-        assert_eq!(registry.len(), KEEP);
-        assert_eq!(registry.get_as_parent(&unused), None);
-    }
-
-    /// The use of a parent is known in memory only. The log keeps its result
-    /// through a compaction, and a start finds it by its hash.
-    #[test]
-    fn a_parent_in_use_is_in_the_log_after_a_compaction() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("executed_fields.log");
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        let locked = hash(0x5405);
-        registry.insert(locked, fields(0x54)).unwrap();
-        for n in 1..COMPACT_AT as u64 {
-            registry.get_as_parent(&locked).unwrap();
-            registry.insert(hash(n), fields(n as u8)).unwrap();
-        }
-        assert_eq!(registry.durable_records(), Some(KEEP_DURABLE));
-        for n in 1..=(KEEP as u64) {
-            registry.get_as_parent(&locked).unwrap();
-            registry.insert(hash(0x10_0000 + n), fields(n as u8)).unwrap();
-        }
-        drop(registry);
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        assert!(!registry.contains(&locked));
-        assert_eq!(registry.hold_head_from_log(locked).unwrap(), Some(fields(0x54)));
-    }
-
-    /// A pinned or held result the file has lost (a damaged record) is
-    /// written again from memory by the next compaction.
-    #[test]
-    fn a_compaction_restores_kept_records_the_file_has_lost() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("executed_fields.log");
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        let head = hash(0x5407);
-        registry.insert(GENESIS, fields(1)).unwrap();
-        registry.insert(head, fields(0x54)).unwrap();
-        registry.hold_head(head);
-        let mut bytes = std::fs::read(&path).unwrap();
-        for record in 0..2 {
-            bytes[FILE_HEADER_LEN + record * RECORD_LEN + 40] ^= 1;
-        }
-        OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .and_then(|mut file| file.write_all(&bytes))
-            .unwrap();
-        for n in 1..=(COMPACT_AT as u64) {
-            registry.insert(hash(n), fields(n as u8)).unwrap();
-        }
-        drop(registry);
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        assert_eq!(registry.get(&GENESIS), Some(fields(1)));
-        assert_eq!(registry.hold_head_from_log(head).unwrap(), Some(fields(0x54)));
-    }
-
-    /// An append that fails leaves whole records only, and the next one can
-    /// be read back.
-    #[test]
-    fn an_append_after_a_failed_one_is_readable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("executed_fields.log");
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert!(matches!(
+            registry.insert_child(hash(2), hash(1), fields(2)),
+            Err(ExecutedFieldsError::ParentMissing { .. })
+        ));
+        assert_eq!(registry.get(&hash(2)), None);
         registry.insert(hash(1), fields(1)).unwrap();
+        registry.insert_child(hash(2), hash(1), fields(2)).unwrap();
+        assert_eq!(registry.get(&hash(2)), Some(fields(2)));
+    }
+
+    /// The pivot filed again after its descendants (a CP1 start whose log had
+    /// lost it): as long as it is a head, its place says nothing.
+    #[test]
+    fn nothing_is_dropped_while_a_pinned_block_is_a_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let pivot = hash(0xc0_0003);
+        let mut registry = ExecutedFieldsRegistry::open_pinned(&path, GENESIS, &[pivot]).unwrap();
+        for n in 1..=(COMPACT_AT + KEEP_DURABLE) as u64 {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        registry.insert(pivot, fields(0xc3)).unwrap();
+        registry.note_applied_head(pivot);
+        for n in 1..HEADS as u64 {
+            registry.insert(hash(0x1000_0000 + n), fields(1)).unwrap();
+            registry.note_applied_head(hash(0x1000_0000 + n));
+        }
+        registry.insert(hash(0x2000_0000), fields(1)).unwrap();
+        assert_eq!(registry.get(&hash(1)), Some(fields(1)));
+        // One more head, and the pivot is none any longer.
+        registry.note_applied_head(hash(0x2000_0000));
+        registry.insert(hash(0x2000_0001), fields(1)).unwrap();
+        assert_eq!(registry.get(&hash(1)), None);
+        assert_eq!(registry.get(&pivot), Some(fields(0xc3)));
+    }
+
+    /// The locked block, imported again to build on it, is the head a restart
+    /// begins with, long after the committed one was filed. The others then go
+    /// on with another child of the committed block, whose result is needed.
+    #[test]
+    fn a_restart_on_an_uncommitted_head_keeps_the_committed_ones_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut registry) = heads_log(dir.path(), 1);
+        for n in 2..=COMPACT_AT as u64 {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        let locked = hash(0x5000);
+        registry.insert_child(locked, hash(1), fields(5)).unwrap();
+        registry.note_applied_head(locked);
+        drop(registry);
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        registry.note_applied_head(locked);
+        registry.insert_child(hash(0x5001), locked, fields(6)).unwrap();
+        assert_eq!(registry.get(&hash(1)), Some(fields(1)));
+    }
+
+    /// Of a block an older log holds twice the first place counts, also after a
+    /// compaction.
+    #[test]
+    fn a_compaction_keeps_the_first_of_two_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = COMPACT_AT as u64;
+        let (path, registry) = heads_log(dir.path(), blocks);
+        drop(registry);
+        // What main wrote for a block executed again after it left memory.
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let twice = hash(blocks - 10);
+        file.write_all_at(
+            &encode_record(&twice, &fields((blocks - 10) as u8)),
+            record_offset(COMPACT_AT),
+        )
+        .unwrap();
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        for n in 1..=HEADS as u64 + 1 {
+            registry.insert(hash(0x1000_0000 + n), fields(1)).unwrap();
+            registry.note_applied_head(hash(0x1000_0000 + n));
+        }
+        assert_eq!(registry.get(&hash(1)), None, "compacted");
+        let index = &registry.sidecar.as_ref().unwrap().index;
+        assert_eq!(index[&twice] + 1, index[&hash(blocks - 9)]);
+        assert_eq!(registry.durable_records(), Some(index.len()));
+    }
+
+    /// Nothing is filed while the file's name in its directory is not synced:
+    /// a crash could bring the file before the last rewrite back.
+    #[test]
+    fn nothing_is_filed_until_the_files_name_is_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, registry) = heads_log(dir.path(), 1);
+        drop(registry);
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        let sidecar = registry.sidecar.as_mut().unwrap();
+        assert!(!sidecar.named, "not known after a start");
+        // A directory that can't be opened.
+        sidecar.path = dir.path().join("gone").join("executed_fields.log");
+        for _ in 0..2 {
+            assert!(registry.insert(hash(2), fields(2)).is_err());
+            assert_eq!(registry.get(&hash(2)), None);
+        }
+        registry.sidecar.as_mut().unwrap().path = path;
+        registry.insert(hash(2), fields(2)).unwrap();
+        assert!(registry.sidecar.as_ref().unwrap().named);
+        assert_eq!(registry.durable_records(), Some(2));
+    }
+
+    /// The rewrite of the log fails: the result is filed all the same, and the
+    /// rewrite is made up for.
+    #[test]
+    fn a_failed_compaction_costs_no_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut registry) = heads_log(dir.path(), (COMPACT_AT + HEADS) as u64);
+        // A directory in the temporary file's place.
+        let temporary = path.with_extension("log.tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        registry.insert(hash(0x1000_0001), fields(1)).unwrap();
+        assert_eq!(registry.durable_records(), Some(COMPACT_AT + HEADS + 1));
+        assert_eq!(
+            ExecutedFieldsRegistry::open(&path, GENESIS).unwrap().get(&hash(0x1000_0001)),
+            Some(fields(1))
+        );
+        std::fs::remove_dir(&temporary).unwrap();
+        registry.insert(hash(0x1000_0002), fields(2)).unwrap();
+        assert!(registry.durable_records().unwrap() < COMPACT_AT, "compacted");
+        drop(registry);
+        let registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert_eq!(registry.get(&hash(0x1000_0001)), Some(fields(1)));
+        assert_eq!(registry.get(&hash(0x1000_0002)), Some(fields(2)));
+    }
+
+    /// Without a known head nothing is dropped.
+    #[test]
+    fn a_log_without_a_known_head_only_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        for n in 0..HEADS as u64 {
+            registry.note_applied_head(hash(0xdead_0000 + n));
+        }
+        for n in 0..COMPACT_AT as u64 + 10 {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        assert_eq!(registry.durable_records(), Some(COMPACT_AT + 10));
+        assert_eq!(registry.get(&hash(0)), Some(fields(0)));
+    }
+
+    /// A result only the log has is compared like one in memory.
+    #[test]
+    fn a_result_in_the_log_only_is_not_filed_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_path, mut registry) = heads_log(dir.path(), KEEP as u64 + 1);
+        assert!(!registry.by_hash.contains_key(&hash(1)));
+        registry.insert(hash(1), fields(1)).unwrap();
+        assert_eq!(registry.durable_records(), Some(KEEP + 1));
+        assert!(matches!(
+            registry.insert(hash(1), fields(2)),
+            Err(ExecutedFieldsError::Conflict { .. })
+        ));
+        assert_eq!(registry.get(&hash(1)), Some(fields(1)));
+    }
+
+    /// A damaged record gives no result, never a wrong one; the block executed
+    /// again writes it at its old place, before its descendants.
+    #[test]
+    fn a_damaged_record_is_written_anew_at_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut registry) = heads_log(dir.path(), KEEP as u64 + 1);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&[0xff; 8], record_offset(0) + 40).unwrap();
+        assert_eq!(registry.get(&hash(1)), None);
+        registry.insert(hash(1), fields(1)).unwrap();
+        assert_eq!(registry.durable_records(), Some(KEEP + 1));
+        drop(registry);
+        let registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert_eq!(registry.sidecar.as_ref().unwrap().index[&hash(1)], 0);
+        assert_eq!(registry.get(&hash(1)), Some(fields(1)));
+    }
+
+    /// The next record is written over what a failed write left behind.
+    #[test]
+    fn a_record_after_a_failed_one_is_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut registry) = heads_log(dir.path(), 1);
         // A file opened for reading refuses the write.
         let writable = std::mem::replace(
             &mut registry.sidecar.as_mut().unwrap().file,
             File::open(&path).unwrap(),
         );
         assert!(registry.insert(hash(2), fields(2)).is_err());
-        assert!(!registry.contains(&hash(2)));
+        assert_eq!(registry.get(&hash(2)), None);
         // What a full disk leaves behind.
-        let sidecar = registry.sidecar.as_mut().unwrap();
-        sidecar.file = writable;
-        sidecar.file.write_all(&[7; RECORD_LEN / 2]).unwrap();
+        writable.write_all_at(&[7; RECORD_LEN / 2], record_offset(1)).unwrap();
+        registry.sidecar.as_mut().unwrap().file = writable;
         registry.insert(hash(2), fields(2)).unwrap();
         drop(registry);
         let registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        assert_eq!(registry.get(&hash(1)), Some(fields(1)));
+        assert_eq!(registry.durable_records(), Some(2));
         assert_eq!(registry.get(&hash(2)), Some(fields(2)));
-    }
-
-    /// Blocks commit by their certificates while execution stalls: none of
-    /// them may cost the member the result of the head it stands on.
-    #[test]
-    fn commits_without_execution_do_not_push_the_head_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("executed_fields.log");
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        let head = 400;
-        for n in 1..=head {
-            registry.insert(hash(n), fields(n as u8)).unwrap();
-            registry.hold_commit(hash(n));
-            registry.hold_head(hash(n));
-        }
-        for n in 1..=(4 * HELD as u64) {
-            registry.hold_commit(hash(0x10_0000 + n));
-        }
-        // Siblings above the head besides, up to a compaction.
-        for n in 1..=(COMPACT_AT as u64) {
-            registry.insert(hash(0x20_0000 + n), fields(n as u8)).unwrap();
-        }
-        assert_eq!(registry.get(&hash(head)), Some(fields(head as u8)));
-        drop(registry);
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        assert_eq!(
-            registry.hold_head_from_log(hash(head)).unwrap(),
-            Some(fields(head as u8))
-        );
-    }
-
-    /// The quorum is back while this node's execution stands still: blocks are
-    /// locked and committed, and none becomes the applied head.
-    #[test]
-    fn locks_without_execution_do_not_push_the_head_out() {
-        let mut registry = ExecutedFieldsRegistry::new();
-        let head = hash(1);
-        registry.insert(head, fields(1)).unwrap();
-        registry.hold_head(head);
-        for n in 1..=(KEEP as u64 + 1) {
-            registry.insert(hash(0x1000 + n), fields(n as u8)).unwrap();
-        }
-        for n in 1..=(2 * HELD as u64) {
-            registry.hold_lock_from_log(hash(0x2000 + n)).unwrap();
-            registry.hold_commit(hash(0x2000 + n));
-        }
-        assert_eq!(registry.get_as_parent(&head), Some(fields(1)));
-    }
-
-    /// No view gets a quorum and children of the locked block keep coming; then
-    /// one of them is locked before this node has checked it against its
-    /// parent, whose result it still needs.
-    #[test]
-    fn the_block_a_lock_moved_from_is_still_there_for_the_new_one() {
-        for used_as_parent in [true, false] {
-            let mut registry = ExecutedFieldsRegistry::new();
-            let old = hash(1);
-            registry.insert(old, fields(1)).unwrap();
-            registry.hold_lock_from_log(old).unwrap();
-            for n in 1..=(2 * KEEP as u64) {
-                if used_as_parent {
-                    assert_eq!(registry.get_as_parent(&old), Some(fields(1)));
-                }
-                registry.insert(hash(0x1000 + n), fields(n as u8)).unwrap();
-            }
-            assert_eq!(registry.hold_lock_from_log(hash(0x9999)).unwrap(), None);
-            assert_eq!(registry.get_as_parent(&old), Some(fields(1)));
-            for n in 1..=(KEEP as u64) {
-                registry.insert(hash(0x5000 + n), fields(n as u8)).unwrap();
-            }
-            assert!(!registry.contains(&old), "it is held no longer");
-        }
-    }
-
-    /// The locked block's result is read back from the log, stays while its
-    /// children are executed, and goes once the lock has moved on.
-    #[test]
-    fn a_lock_holds_its_result_until_it_moves() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("executed_fields.log");
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        let locked = hash(1);
-        registry.insert(locked, fields(1)).unwrap();
-        for n in 1..=(KEEP as u64) {
-            registry.insert(hash(0x1000 + n), fields(n as u8)).unwrap();
-        }
-        assert!(!registry.contains(&locked), "in the log only");
-        assert_eq!(
-            registry.hold_lock_from_log(locked).unwrap(),
-            Some(fields(1))
-        );
-        for n in 1..=(COMPACT_AT as u64) {
-            registry.insert(hash(0x2000 + n), fields(n as u8)).unwrap();
-        }
-        assert_eq!(registry.get(&locked), Some(fields(1)));
-        drop(registry);
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        assert_eq!(
-            registry.hold_lock_from_log(locked).unwrap(),
-            Some(fields(1)),
-            "the compaction kept it"
-        );
-        assert_eq!(registry.hold_lock_from_log(hash(0x9999)).unwrap(), None);
-        assert!(!registry.is_held(&locked));
-    }
-
-    /// A block executed long before it commits is in the log only by then.
-    #[test]
-    fn a_compaction_keeps_a_held_record_that_left_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("executed_fields.log");
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        let block = hash(0x5404);
-        registry.insert(block, fields(0x54)).unwrap();
-        for n in 1..=(KEEP as u64) {
-            registry.insert(hash(n), fields(n as u8)).unwrap();
-        }
-        assert!(!registry.contains(&block));
-        registry.hold_commit(block);
-        for n in 1..=(COMPACT_AT as u64) {
-            registry.insert(hash(0x1000 + n), fields(n as u8)).unwrap();
-        }
-        assert!(registry.durable_records().unwrap() < COMPACT_AT, "compacted");
-        assert_eq!(registry.hold_head_from_log(block).unwrap(), Some(fields(0x54)));
-    }
-
-    #[test]
-    fn the_log_is_compacted_to_its_newest_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("executed_fields.log");
-        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        for n in 0..COMPACT_AT as u64 {
-            registry.insert(hash(n), fields(n as u8)).unwrap();
-        }
-        assert_eq!(registry.durable_records(), Some(KEEP_DURABLE));
-        registry.insert(hash(COMPACT_AT as u64), fields(7)).unwrap();
-        drop(registry);
-        let registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
-        assert_eq!(registry.durable_records(), Some(KEEP_DURABLE + 1));
-        assert_eq!(registry.get(&hash(COMPACT_AT as u64)), Some(fields(7)));
-        assert_eq!(registry.get(&hash(COMPACT_AT as u64 - 1)), Some(fields((COMPACT_AT - 1) as u8)));
-        assert!(!dir.path().join("executed_fields.log.tmp").exists());
     }
 
     /// Genesis's own fields from the V1 genesis (A6): its QMDB alloc root,

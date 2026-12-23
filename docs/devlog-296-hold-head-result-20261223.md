@@ -6,55 +6,57 @@ bundle's block P. If more than 256 different children of one head were executed 
 result was pushed out: no child was voted for any more. A restart loaded the last 256 records only and refused with
 "no executed result for head", although the log still had it. After a compaction (1,024 records kept) it was gone for good.
 
-**Change.** `ExecutedFieldsRegistry` holds the last `HELD` = 128 applied heads (`hold_head`) and, apart from them, the last
-128 committed blocks (`hold_commit`) besides the 256, in memory and through every compaction. The service holds a block when it is committed and when it becomes the applied head
-(orchestrator and observer), and both at the start. `require_head_result` searches the whole log before it refuses, and
-holds what it finds.
+**Change.** The log is the truth, the memory a cache of the last 256 results. A look-up that memory can't answer reads the
+block's one record from the log (an index of record numbers is kept, so an unknown block costs no read). A record that
+can't be read is an ERROR in the node's log and never passes as "no result" in silence.
 
-**Why 128 and not only the current head.** After a crash the execution layer can come back at a head some blocks below the
-last one applied; its record must have survived a compaction in between. Considered and dropped: a larger window alone (it
-only moves the limit), and a mark in the log format (the head is known from the consensus state at a start).
+The log then only has to keep what is still needed, and one mark decides that: the applied head. A block is executed on its
+parent's state, so its result is filed after its parent's. Everything above the head (the locked block, committed blocks not
+executed yet, their ancestors) therefore comes after the head's own record. A compaction drops only records from before the
+oldest of the last 128 applied heads, less 1,024 more; before, it dropped all but the newest 1,024 whatever they were. While
+nothing commits, the log grows by one record of 432 bytes for each executed block and loses none (10,800 views a day are
+4.7 MB). Before 128 heads are known nothing is dropped. Every place that moves the head names it (`note_applied_head`: the start and
+every new head, in the orchestrator and in the observer). A call that is missed costs disk space, not a result.
 
-**Found by the review of the first version (d48bf054).** Heads and commits shared one queue: 128 commits without execution
-(blocks commit by their certificate alone) pushed the applied head out, and only a restart brought it back. They now have a
-queue each. A block released from its hold went to the front of the eviction order, so memory kept the oldest results and
-dropped the newer ones; results now carry their filing number and return to their own place. A compaction took held results
-from memory only and lost one that had left it before it committed; it now takes them from the log.
+**The order is enforced in one place.** Both ways a block is executed (the import's state-root job and the leader's build)
+file through `ExecutedFieldsRegistry::insert_child`, which refuses a result whose parent's isn't there. A block filed twice
+keeps its first place, also one whose record was damaged and is written anew. Genesis and a CP1 pivot have no parent here;
+they are pinned, and a pivot can be filed again after its descendants, so while a pinned block is one of the last heads
+nothing is dropped.
 
-**Found by the second review.** The locked block is neither committed nor the applied head, and while no view gets a quorum
-every proposal is another child of it: 256 of them pushed its result out in the same way. A result read as a parent's
-(`parent_executed_fields`: to build or to check a child) now becomes the newest in the eviction order, so a block whose
-children keep coming outlasts them. This needs no knowledge of the lock. A failed append left half a record, which made
-every later record unreadable: the next append first cuts the file back to the last whole one. A compaction writes a held
-or pinned result the file has lost again from memory.
+**After a restart** the list of heads is empty, and nothing is dropped until 128 are known again. A head need not be
+committed: a locked block is imported again to build on it, and a restart can begin there while the others go on with another
+child of the committed block (found by the review of this version). To lose the committed head's result now takes 128 locked
+blocks imported one after another without a commit. The first entry is the head the node starts at, named before the block
+journal's replay: the execution layer's persisted head, or its persisted ancestor if the consensus snapshot is on another
+branch. A compaction after the replay therefore keeps the record of the block the next crash can come back to.
 
-**Found by the third review.** The use as a parent is known in memory only. After a restart the locked block's result could
-be missing while the log had it: the start now holds it beside the head and the committed block, before the journal's
-replay, and the loop does the same once for each lock learned later (a node that stopped before it held the certificate of a
-block it had executed). A compaction keeps every result that is in memory, whatever its place in the file.
+**Why 128 heads.** After a crash the execution layer can come back at a head some blocks below the last one applied.
 
-**Found by the fourth review.** The locks went into the queue of the applied heads: with a quorum back and local execution
-standing still, 128 locks pushed the head's result out, the fault the commits had before. The lock now has a place of its
-own, given up when it moves. And a lock can move before the block is executed here; each such look-up read and checked the
-whole log (up to 4,096 records) under the registry's mutex. The registry now knows which blocks the log has.
+**Mends on the way.** A failed rewrite of the log no longer counts as a failure to file (a leader dropped the block it had
+sealed), and after a rename whose directory could not be synced nothing more is filed until it is; the first filing after a start syncs it
+once, as the last process can have ended in between. A record is written at the place that follows from the count of whole records, so half a record
+left by a full disk is written over and no later one becomes unreadable. A result only the log has is compared when the block
+is executed again: the same one isn't filed twice, a different one is refused, as for a result in memory.
 
-**Found by the fifth review.** A block had no fresh place in the eviction order while it was held. When the lock moved from A to
-a child B that this node had not checked yet, with more than 256 other children filed in between, A's result left memory at
-that moment: B could not be checked, and this node gave no vote on it. A parent's use now counts while the block is held, and
-the block a lock moves from becomes the newest. Of two records of one block a compaction keeps the later, as a look-up does.
-The lock tests look at the result the registry returned, not only at the call. Left as it is: a log that cannot be read when
-the lock moves is reported (ERROR) and not tried again until the next lock or a restart.
+**What this replaces.** The first versions (d48bf054 to f939c09f) held results in memory: the applied heads, the committed
+blocks, the locked block, and an eviction order renewed by each use as a parent. Six reviews each found a case in which a
+result still needed left memory while the log had it, the last one after a restart: the lock had moved from A to its child B,
+more than 256 other children of A had been filed, the start held B only, and the execution layer had A and didn't execute it
+again. The coordinator asked whether the holds were needed at all once the look-up reads the log. They are not; they are gone.
 
-**Tests.** `the_block_a_lock_moved_from_is_still_there_for_the_new_one`, `the_heads_result_outlasts_its_executed_children` (a compaction and a restart),
-`commits_without_execution_do_not_push_the_head_out`, `released_blocks_leave_in_the_order_they_were_filed`,
-`a_compaction_keeps_a_held_record_that_left_memory`, `an_applied_head_holds_its_result`,
-`a_parent_in_use_outlasts_its_children`, `a_compaction_restores_kept_records_the_file_has_lost`,
-`an_append_after_a_failed_one_is_readable`,
-`a_parent_in_use_is_in_the_log_after_a_compaction`, `a_start_holds_the_results_the_next_block_needs`, `a_lock_that_moved_holds_its_result`,
-`locks_without_execution_do_not_push_the_head_out`, `a_lock_holds_its_result_until_it_moves`, and in `profile1_deferred.rs`: 257 different children
-of one head are executed through the engine, then the next child is checked, then the same after a restart from the log, then 257 children
-of a block that is only locked.
+**Tests.** In `executed_fields.rs`: `a_stall_costs_no_result_from_the_head_on` (8,192 siblings on the head and as many on its
+child, a compaction, a restart), `the_log_drops_what_is_older_than_the_last_heads`, `a_log_without_a_known_head_only_grows`,
+`a_crash_after_a_replay_finds_the_persisted_head_again`, `a_result_is_refused_before_its_parents`,
+`a_restart_on_an_uncommitted_head_keeps_the_committed_ones_result`, `a_compaction_keeps_the_first_of_two_records`,
+`a_failed_compaction_costs_no_result`, `nothing_is_filed_until_the_files_name_is_synced`,
+`nothing_is_dropped_while_a_pinned_block_is_a_head`, `a_result_in_the_log_only_is_not_filed_twice`, `a_damaged_record_is_written_anew_at_its_place`,
+`a_record_after_a_failed_one_is_readable`. In the service: `the_start_and_every_applied_head_are_noted`,
+`every_new_head_of_the_observer_is_noted`. Through the engine, in `profile1_deferred.rs`: 257 children of one head, then the
+next child is checked before and after a restart; then 257 children of a block that is only locked, a restart, and the
+locked child is checked and imported.
 
-`every_new_head_of_the_observer_holds_its_result` fails when any of the observer's three holds is taken out.
-
-**Not covered.** Reth's tree of executed side blocks and the QMDB index have no bound by count; both keep the head.
+**Not covered.** The Profile-1 header gate keeps 4,096 headers, oldest out first: after about nine hours of stall with an
+executed sibling in every view it refuses further children of the head until a restart. The engine test's restart resets the
+results only; it plays no journal replay. Reth's tree of executed side blocks and the QMDB index have no bound by count; both keep the head. As before,
+a damaged record in the middle of the log makes the next start cut the log there.
