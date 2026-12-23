@@ -371,6 +371,7 @@ pub fn check_anchor(
     let payload = CommitQcPayload::decode_bounded(&bytes, CP1_MAX_COMMIT_QC_HEADERS)
         .map_err(|error| eyre::eyre!("{COMMIT_QC}: {error}"))?;
     let lowest = p.saturating_sub(CP1_ANCESTORS).max(1);
+    check_blockhash_window(&payload, lowest, p)?;
     let structure = check_commit_qc_reply_bounded(
         &CommitQcRequest {
             number: lowest,
@@ -512,6 +513,30 @@ pub fn check_anchor(
         lowest,
         q,
     })
+}
+
+/// The headers `lowest..=p` are what BLOCKHASH in block P+1, the first block
+/// the new node executes, may ask for (block 0 is the genesis of the
+/// datadir). A node without one of them could not execute that block, so a
+/// bundle that lacks any is refused with the counts, before its chain is
+/// checked. A header that does not decode is left to that check.
+fn check_blockhash_window(payload: &CommitQcPayload, lowest: u64, p: u64) -> eyre::Result<()> {
+    let mut numbers = std::collections::BTreeSet::new();
+    for raw in &payload.headers {
+        let Ok(header) = RawHeader::decode(raw.clone(), COMMIT_QC) else {
+            return Ok(());
+        };
+        numbers.insert(header.number());
+    }
+    let needed = p - lowest + 1;
+    let found = numbers.range(lowest..=p).count() as u64;
+    if let Some(missing) = (lowest..=p).find(|number| !numbers.contains(number)) {
+        eyre::bail!(
+            "{COMMIT_QC} holds {found} of the {needed} headers {lowest}..={p} that BLOCKHASH in block {} may ask for (block {missing} is missing)",
+            p + 1
+        );
+    }
+    Ok(())
 }
 
 /// Section 4.1 and 5: `qmdb.bin` is FMT_03_TOMBSTONE (FMT_01 and FMT_02 are

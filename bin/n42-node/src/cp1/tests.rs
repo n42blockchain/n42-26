@@ -219,13 +219,65 @@ fn a_qc_naming_only_p_is_refused() {
     assert_refused(&fixture, "names block 3");
 }
 
+/// Block P+1 may ask for the hashes of P-255..=P: 256 headers.
+#[test]
+fn a_bundle_without_every_header_of_the_blockhash_window_is_refused() {
+    let p = 260;
+    let fixture = Fixture::new(p, 1);
+    fixture.verify().expect("headers 5..=260 are the whole window");
+
+    // One short at the bottom: 255 headers.
+    fixture::write_payload(&fixture, &fixture.anchor_qc, p + 1, 6);
+    fixture.write_manifest(|_| {});
+    assert_refused(
+        &fixture,
+        "holds 255 of the 256 headers 5..=260 that BLOCKHASH in block 261 may ask for (block 5 is missing)",
+    );
+
+    // A gap in the middle, with a header below the window to keep the count.
+    let numbers = (4..=p + 1).rev().filter(|n| *n != 100);
+    fixture::write_payload_of(&fixture, &fixture.anchor_qc, numbers);
+    fixture.write_manifest(|_| {});
+    assert_refused(
+        &fixture,
+        "holds 255 of the 256 headers 5..=260 that BLOCKHASH in block 261 may ask for (block 100 is missing)",
+    );
+
+    // The same header twice is one header.
+    let numbers = (5..=p + 1).rev().map(|n| if n == 100 { 101 } else { n });
+    fixture::write_payload_of(&fixture, &fixture.anchor_qc, numbers);
+    fixture.write_manifest(|_| {});
+    assert_refused(&fixture, "holds 255 of the 256 headers");
+}
+
+/// A chain shorter than the window needs its blocks 1..=P; the genesis is the
+/// datadir's own.
+#[test]
+fn a_chain_shorter_than_the_blockhash_window_needs_all_its_headers() {
+    for p in [1, 3, 254, 255, 256] {
+        let fixture = Fixture::new(p, 1);
+        fixture
+            .verify()
+            .unwrap_or_else(|error| panic!("P = {p}: {error}"));
+        if p > 1 {
+            fixture::write_payload(&fixture, &fixture.anchor_qc, p + 1, 2);
+            fixture.write_manifest(|_| {});
+            let needle = format!("holds {} of the {p} headers 1..={p} that BLOCKHASH", p - 1);
+            assert_refused(&fixture, &needle);
+        }
+    }
+}
+
 #[test]
 fn the_header_chain_must_hold_p_and_p_plus_1_and_reach_max_p_minus_255_1() {
     // A chain that stops above block 1.
     let fixture = Fixture::new(3, 1);
     fixture::write_payload(&fixture, &fixture.anchor_qc, 4, 2);
     fixture.write_manifest(|_| {});
-    assert_refused(&fixture, "does not reach the requested number");
+    assert_refused(
+        &fixture,
+        "holds 2 of the 3 headers 1..=3 that BLOCKHASH in block 4 may ask for (block 1 is missing)",
+    );
 
     // next-header.rlp is not P+1 of the chain.
     let fixture = Fixture::new(3, 1);

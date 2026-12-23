@@ -314,8 +314,16 @@ fn encode_payload(qc: &H2QuorumCertificate, headers: &[Vec<u8>]) -> Vec<u8> {
 /// Rewrites `commit-qc.bin` with `qc` and the headers from its block down to
 /// `lowest`.
 pub(crate) fn write_payload(fixture: &Fixture, qc: &H2QuorumCertificate, top: u64, lowest: u64) {
-    let raws: Vec<Vec<u8>> = (lowest..=top)
-        .rev()
+    write_payload_of(fixture, qc, (lowest..=top).rev());
+}
+
+/// Rewrites `commit-qc.bin` with `qc` and the headers of `numbers`.
+pub(crate) fn write_payload_of(
+    fixture: &Fixture,
+    qc: &H2QuorumCertificate,
+    numbers: impl Iterator<Item = u64>,
+) {
+    let raws: Vec<Vec<u8>> = numbers
         .map(|n| fixture.headers[n as usize].encode())
         .collect();
     std::fs::write(fixture.path(COMMIT_QC), encode_payload(qc, &raws)).unwrap();

@@ -744,6 +744,16 @@ fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         "head: block {number} {hash} state root {state_root} mobile registry root {:?} timestamp {}",
         native.mobile_registry_root, native.header.timestamp
     );
+    // This mode has the head's header only; the headers below it are written
+    // as placeholders without a hash.
+    let ancestors = number.saturating_sub(255).max(1);
+    if ancestors < number {
+        println!(
+            "WARNING: 1 of the {} headers {ancestors}..={number} that BLOCKHASH may ask for is known; a block that asks for an older one is not executed on this datadir until {} blocks follow the head",
+            number - ancestors + 1,
+            number - ancestors
+        );
+    }
 
     let Environment {
         provider_factory, ..
