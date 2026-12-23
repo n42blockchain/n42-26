@@ -7309,6 +7309,9 @@ pub(super) fn publish_ahead_of_forkchoice(
         && handle.is_decided()
         && hash != B256::ZERO
         && view >= validated_view
+        // A background import holds the validated view of its start; a later
+        // block may have been published since.
+        && handle.current().is_none_or(|head| view >= head.view)
     {
         handle.publish(crate::committed_head::CommittedHead { hash, view });
     }
@@ -9055,6 +9058,9 @@ mod tests {
         publish_ahead_of_forkchoice(Some(&handle), block, 5, 0);
         assert_eq!(handle.current(), Some(CommittedHead { hash: block, view: 5 }));
         publish_ahead_of_forkchoice(Some(&handle), B256::repeat_byte(0x01), 4, 5);
+        assert_eq!(handle.current().map(|head| head.hash), Some(block));
+        // The same from a task whose validated view is an old one.
+        publish_ahead_of_forkchoice(Some(&handle), B256::repeat_byte(0x01), 4, 0);
         assert_eq!(handle.current().map(|head| head.hash), Some(block));
     }
 

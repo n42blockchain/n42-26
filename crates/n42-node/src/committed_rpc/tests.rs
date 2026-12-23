@@ -498,6 +498,33 @@ fn the_resolver_never_moves_back_and_passes_through_without_a_head() {
     assert_eq!(unpublished.latest(), None, "nothing committed yet");
 }
 
+/// A commit is published ahead of its forkchoice update. A request in between
+/// names the block before it, not the one of the last request, which can lie
+/// many blocks back.
+#[test]
+fn between_a_commit_and_its_forkchoice_update_latest_is_the_block_before() {
+    let d1 = D1::new();
+    assert_eq!(d1.tip.latest(), Some(10));
+    // Nobody asks while 11 to 90 commit and become canonical.
+    d1.el_head(90);
+    for number in 11..=90 {
+        d1.commit(number);
+    }
+    // 91 is committed, its forkchoice update is still to come.
+    d1.commit(91);
+    assert_eq!(d1.tip.latest(), Some(90));
+    d1.commit(92);
+    assert_eq!(d1.tip.latest(), Some(90));
+    d1.el_head(92);
+    assert_eq!(d1.tip.latest(), Some(92));
+
+    // The first request ever, in the same gap.
+    let first = CommittedTip::new(Some(d1.head.clone()));
+    first.set_chain(d1.chain.clone());
+    d1.commit(93);
+    assert_eq!(first.latest(), Some(92));
+}
+
 /// (c) every covered entry answers at N while the execution head is B; the
 /// next commit advances them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -685,7 +712,21 @@ async fn filters_poll_up_to_the_committed_head() {
 }
 
 async fn next_item(subscription: &mut jsonrpsee::core::server::Subscription) -> Option<Value> {
-    tokio::time::timeout(Duration::from_millis(300), subscription.next::<Value>())
+    item_within(subscription, Duration::from_millis(300)).await
+}
+
+/// An item that must come: the feed looks again up to a second later.
+async fn sure_item(subscription: &mut jsonrpsee::core::server::Subscription) -> Value {
+    item_within(subscription, Duration::from_secs(10))
+        .await
+        .unwrap()
+}
+
+async fn item_within(
+    subscription: &mut jsonrpsee::core::server::Subscription,
+    wait: Duration,
+) -> Option<Value> {
+    tokio::time::timeout(wait, subscription.next::<Value>())
         .await
         .ok()
         .flatten()
@@ -742,6 +783,77 @@ async fn new_heads_follow_the_committed_head_only() {
         numbers.push(log["blockNumber"].clone());
     }
     assert_eq!(numbers, vec![json!("0xc"), json!("0xd"), json!("0xe")]);
+}
+
+/// A head is published ahead of its forkchoice update. The subscriber gets
+/// it when that is done, not with the next commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_heads_do_not_wait_for_the_next_commit() {
+    let d1 = D1::new();
+    let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
+    let mut heads = module
+        .subscribe_unbounded("eth_subscribe", ["newHeads"])
+        .await
+        .unwrap();
+    d1.commit(12);
+    assert_eq!(next_item(&mut heads).await, None, "12 is not canonical yet");
+    d1.el_head(12);
+    assert_eq!(sure_item(&mut heads).await["hash"], json!(h(11)));
+    assert_eq!(sure_item(&mut heads).await["hash"], json!(h(12)));
+    assert_eq!(next_item(&mut heads).await, None);
+}
+
+/// A subscription that starts between a commit and its forkchoice update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_heads_started_before_the_forkchoice_update_get_that_block() {
+    let d1 = D1::new();
+    let module = d1.tip.pubsub_module(mock_reth(d1.chain.clone()).into());
+    d1.commit(12);
+    let mut heads = module
+        .subscribe_unbounded("eth_subscribe", ["newHeads"])
+        .await
+        .unwrap();
+    d1.el_head(12);
+    let mut last = Some(sure_item(&mut heads).await["hash"].clone());
+    while let Some(head) = next_item(&mut heads).await {
+        last = Some(head["hash"].clone());
+    }
+    assert_eq!(last, Some(json!(h(12))));
+}
+
+/// A canonical head below the one `latest` names is no reason to look again:
+/// a feed that waited for it would never stop.
+#[test]
+fn a_published_head_below_latest_is_not_waited_for() {
+    let d1 = D1::new();
+    d1.commit(12);
+    assert!(!d1.tip.published_head_is_canonical());
+    d1.el_head(12);
+    assert_eq!(d1.tip.latest(), Some(12));
+    d1.commit(11);
+    assert_eq!(d1.tip.latest(), Some(12));
+    assert!(d1.tip.published_head_is_canonical());
+}
+
+/// A log without topics reaches a subscriber with an empty list, not `null`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscribed_log_without_topics_keeps_its_empty_list() {
+    let d1 = D1::new();
+    let mut eth = RpcModule::new(());
+    eth.register_method("eth_getLogs", |_, _, _| {
+        json!([{"blockNumber": "0xb", "topics": []}])
+    })
+    .unwrap();
+    let module = d1.tip.pubsub_module(eth.into());
+    let mut logs = module
+        .subscribe_unbounded("eth_subscribe", ["logs"])
+        .await
+        .unwrap();
+    d1.commit(11);
+    assert_eq!(
+        next_item(&mut logs).await,
+        Some(json!({"blockNumber": "0xb", "topics": []}))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

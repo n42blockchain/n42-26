@@ -9,7 +9,8 @@
 //! resolves `latest` from it (`n42_node::committed_rpc`).
 
 use alloy_primitives::B256;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// A block whose commit was finalized on the execution layer.
@@ -35,17 +36,25 @@ pub enum HeadState {
     Committed(CommittedHead),
 }
 
+/// How many earlier committed heads a handle remembers.
+const EARLIER_HEADS: usize = 64;
+
 /// A cloneable handle to the committed head: one writer (the orchestrator),
 /// any number of readers.
 #[derive(Clone, Debug)]
 pub struct CommittedHeadHandle {
     sender: Arc<watch::Sender<HeadState>>,
+    /// The heads published before the current one, newest first. A head is
+    /// published ahead of the forkchoice update that makes it canonical; until
+    /// then the newest canonical one of these is what `latest` names.
+    earlier: Arc<Mutex<VecDeque<CommittedHead>>>,
 }
 
 impl Default for CommittedHeadHandle {
     fn default() -> Self {
         Self {
             sender: Arc::new(watch::Sender::new(HeadState::Undecided)),
+            earlier: Arc::default(),
         }
     }
 }
@@ -56,6 +65,11 @@ impl CommittedHeadHandle {
         self.sender.send_if_modified(|current| {
             if *current == HeadState::Committed(head) {
                 return false;
+            }
+            if let HeadState::Committed(former) = *current {
+                let mut earlier = self.lock_earlier();
+                earlier.push_front(former);
+                earlier.truncate(EARLIER_HEADS);
             }
             *current = HeadState::Committed(head);
             true
@@ -72,6 +86,17 @@ impl CommittedHeadHandle {
             *current = HeadState::PassThrough;
             true
         });
+    }
+
+    fn lock_earlier(&self) -> std::sync::MutexGuard<'_, VecDeque<CommittedHead>> {
+        self.earlier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The heads published before the current one, newest first.
+    pub fn earlier(&self) -> Vec<CommittedHead> {
+        self.lock_earlier().iter().copied().collect()
     }
 
     /// The current state.

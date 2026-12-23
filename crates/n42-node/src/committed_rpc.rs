@@ -219,6 +219,23 @@ impl CommittedTip {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Whether reth holds the head published last as canonical, at whatever
+    /// height: `latest` then waits for nothing but the next commit.
+    fn published_head_is_canonical(&self) -> bool {
+        let published = self
+            .inner
+            .head
+            .as_ref()
+            .and_then(CommittedHeadHandle::current);
+        published.is_none_or(|head| {
+            self.inner.chain.get().is_some_and(|chain| {
+                chain
+                    .number_of(head.hash)
+                    .is_some_and(|number| chain.hash_of(number) == Some(head.hash))
+            })
+        })
+    }
+
     fn subscribe(&self) -> Option<watch::Receiver<HeadState>> {
         self.inner.head.as_ref().map(CommittedHeadHandle::subscribe)
     }
@@ -283,8 +300,28 @@ impl CommittedTip {
                         metrics::counter!("n42_rpc_committed_head_unresolved_total").increment(1);
                         debug!(target: "n42::rpc", hash = %head.hash,
                             "committed head not found on the execution layer yet; latest stays");
-                        match previous {
-                            Some((_, before)) => before,
+                        // The last head resolved here is the one of the last
+                        // request, which can lie blocks back: name the newest
+                        // earlier head that reth holds as canonical.
+                        let earlier = handle
+                            .earlier()
+                            .into_iter()
+                            .take_while(|earlier| {
+                                previous.is_none_or(|(hash, _)| hash != earlier.hash)
+                            })
+                            .find_map(|earlier| {
+                                let number = chain.number_of(earlier.hash)?;
+                                (chain.hash_of(number) == Some(earlier.hash)
+                                    && previous.is_none_or(|(_, before)| number >= before))
+                                .then_some((earlier.hash, number))
+                            });
+                        match earlier.or(previous) {
+                            Some(found) => {
+                                *resolved = Some(found);
+                                metrics::gauge!("n42_rpc_committed_head_number")
+                                    .set(found.1 as f64);
+                                found.1
+                            }
                             None => return Latest::Unknown,
                         }
                     }
@@ -1348,6 +1385,13 @@ where
     }
 }
 
+/// How soon a subscription looks again whether reth holds the published head
+/// as canonical. Each look that finds nothing new doubles the wait, up to
+/// [`CANONICAL_RECHECK_MAX`]; a commit starts over.
+const CANONICAL_RECHECK: Duration = Duration::from_millis(50);
+/// The longest wait between two looks.
+const CANONICAL_RECHECK_MAX: Duration = Duration::from_secs(1);
+
 /// What a committed-head subscription emits per block.
 #[derive(Clone, Debug)]
 enum Feed {
@@ -1451,8 +1495,11 @@ async fn subscribe_committed(
     let Some(changes) = tip.subscribe() else {
         return Ok(());
     };
+    // Read before the client has its answer: a block committed right after
+    // the answer is one it must get.
+    let emitted = tip.latest();
     let sink = pending.accept().await?;
-    tokio::spawn(pipe_committed(tip, eth, feed, sink, changes));
+    tokio::spawn(pipe_committed(tip, eth, feed, sink, changes, emitted));
     Ok(())
 }
 
@@ -1464,13 +1511,28 @@ async fn pipe_committed(
     feed: Feed,
     sink: SubscriptionSink,
     mut changes: watch::Receiver<HeadState>,
+    mut emitted: Option<u64>,
 ) {
-    let mut emitted = tip.latest();
+    // The head may have been published before the subscription.
+    let mut waiting = true;
+    let mut recheck = CANONICAL_RECHECK;
     loop {
         tokio::select! {
             _ = sink.closed() => return,
-            changed = changes.changed() => if changed.is_err() { return },
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                recheck = CANONICAL_RECHECK;
+            }
+            () = tokio::time::sleep(recheck), if waiting => {
+                recheck = (recheck * 2).min(CANONICAL_RECHECK_MAX);
+            }
         }
+        // The head is published ahead of its forkchoice update, and nothing
+        // wakes this task when that is done. Asked before `latest` is read:
+        // the head may become canonical in between.
+        waiting = !tip.published_head_is_canonical();
         let Some(head) = tip.latest() else {
             continue;
         };
@@ -1479,7 +1541,8 @@ async fn pipe_committed(
             let items = match feed.items_at(&eth, next).await {
                 Ok(items) => items,
                 Err(error) => {
-                    // Retried from this block at the next commit.
+                    // Retried from this block at the next look.
+                    waiting = true;
                     metrics::counter!("n42_rpc_committed_subscription_errors_total").increment(1);
                     warn!(target: "n42::rpc", number = next, %error,
                         "committed-head subscription could not read a committed block");

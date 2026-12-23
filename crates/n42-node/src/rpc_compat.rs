@@ -272,6 +272,22 @@ mod tests {
             json!({"transactionHash": "0x04", "logs": [gov5_log.clone()]})
         );
 
+        // eth_getBlockReceipts: a list of receipts, one with a LOG0 and one
+        // without logs.
+        let receipts = success(json!([
+            {"transactionHash": "0x04", "logs": [log.clone()]},
+            {"transactionHash": "0x05", "logs": []}
+        ]));
+        let value: Value =
+            serde_json::from_str(normalize_response(receipts, true).as_ref()).unwrap();
+        assert_eq!(
+            value["result"],
+            json!([
+                {"transactionHash": "0x04", "logs": [gov5_log.clone()]},
+                {"transactionHash": "0x05", "logs": []}
+            ])
+        );
+
         let logs = success(json!([log]));
         let value: Value = serde_json::from_str(normalize_response(logs, true).as_ref()).unwrap();
         assert_eq!(value["result"], json!([gov5_log]));
