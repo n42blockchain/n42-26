@@ -7,6 +7,14 @@ use reth_cli_commands::init_state::without_evm::setup_without_evm;
 use reth_provider::{HeaderProvider, PruneCheckpointReader};
 use reth_storage_api::ChainStateBlockReader;
 
+/// The default maximum reserves 8 TB of addresses for every open database; the
+/// tests of a machine with many CPUs open more of them at once than fit.
+const DB_MAX_SIZE: &str = "--db.max-size=16GB";
+
+fn small_db() -> reth_db::mdbx::DatabaseArguments {
+    reth_db::mdbx::DatabaseArguments::default().with_geometry_max_size(Some(16 << 30))
+}
+
 struct Run {
     fixture: Fixture,
     genesis: PathBuf,
@@ -39,6 +47,7 @@ impl Run {
             self.datadir().display().to_string(),
             "--bundle".to_owned(),
             self.fixture.dir.path().display().to_string(),
+            DB_MAX_SIZE.to_owned(),
         ];
         argv.extend(extra.iter().map(|s| (*s).to_owned()));
         Args::try_parse_from(argv).unwrap()
@@ -249,12 +258,13 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         // the bundle's q: a floor CP1 accepts (q + 2) passes, one at the
         // pivot's view does not.
         let vote_log = written.node_dir.join("vote_log.bin");
-        let (native_headers, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(
-            written
-                .node_dir
-                .join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
-        )
-        .unwrap();
+        let (native_headers, _) =
+            n42_consensus_service::native_header_store::NativeHeaderStore::open(
+                written
+                    .node_dir
+                    .join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
+            )
+            .unwrap();
         let files = stored_view::StoredFiles {
             vote_log_path: &vote_log,
             native_headers: Some(&native_headers),
@@ -692,6 +702,7 @@ fn cp1_init_stores_the_verified_next_block_of_gov5_vector_v2() {
         datadir.display().to_string(),
         "--bundle".to_owned(),
         vector.bundle().display().to_string(),
+        DB_MAX_SIZE.to_owned(),
     ])
     .unwrap();
     let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
@@ -971,7 +982,7 @@ fn check_closed(datadir: &str) -> eyre::Result<Option<u64>> {
     let datadir = Path::new(datadir);
     n42_node::header_window::check_datadir_at(
         &datadir.join("db"),
-        reth_db::mdbx::DatabaseArguments::default(),
+        small_db(),
         &datadir.join("static_files"),
     )
 }
@@ -1098,11 +1109,13 @@ fn the_start_check_after_a_crash() {
 fn the_start_check_leaves_a_database_without_tables_to_reth() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db");
-    let args = || reth_db::mdbx::DatabaseArguments::new(Default::default());
-    drop(reth_db::create_db(&db, args()).unwrap());
+    drop(reth_db::create_db(&db, small_db()).unwrap());
     assert!(db.join("mdbx.dat").exists());
-    let checked =
-        n42_node::header_window::check_datadir_at(&db, args(), &dir.path().join("static_files"));
+    let checked = n42_node::header_window::check_datadir_at(
+        &db,
+        small_db(),
+        &dir.path().join("static_files"),
+    );
     assert_eq!(checked.unwrap(), None);
 }
 
@@ -1232,7 +1245,7 @@ impl Gov5Chain {
             self.genesis_hash.to_string(),
             self.headers.last().unwrap().hash().to_string(),
         );
-        let mut argv = vec!["n42-init-snapshot".to_owned()];
+        let mut argv = vec!["n42-init-snapshot".to_owned(), DB_MAX_SIZE.to_owned()];
         for (name, value) in [
             ("--chain", self.path("genesis.json")),
             ("--datadir", self.path("datadir")),
