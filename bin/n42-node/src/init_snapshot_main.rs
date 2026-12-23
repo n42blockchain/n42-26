@@ -278,7 +278,7 @@ fn cp1_init(
         verified.dump.empty_without_row()
     );
     println!(
-        "q = {} (highest verified certificate view in the bundle; a vote floor must be >= {})",
+        "q = {} (highest verified certificate view in the bundle; a vote floor must be >= {}, and also above every view that its key may ever have signed in, Timeouts included)",
         anchor.q,
         anchor.q + 2
     );

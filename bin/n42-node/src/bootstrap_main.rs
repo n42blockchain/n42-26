@@ -68,8 +68,8 @@ struct Args {
     /// anything is written: gov5 state whose locked QC is below its Round-2
     /// (CommitVote) watermark, which is always so for v1 state (no vote
     /// clocks; the watermark is closed at the current view). The node's
-    /// lock/journal guard refuses to start from such state; rebuild the
-    /// member by sync from a peer instead.
+    /// lock/journal guard refuses to start from such state; start the member
+    /// in a new data directory instead ([`n42_consensus::NEW_DIRECTORY_HELP`]).
     #[arg(long, requires_all = ["gov5_hotstuff_state_hex", "genesis"])]
     consensus_state_out: Option<PathBuf>,
     /// The chain's genesis file (checkpoint-anchored mode): its chain id must
@@ -214,7 +214,8 @@ fn refuse_profile1_genesis(raw: &serde_json::Value, chain_id: u64) -> eyre::Resu
         return Err(eyre::eyre!(
             "the genesis declares a Profile-1 chain; --consensus-state-out does not serve Profile-1 \
              chains: a Profile-1 member starts at a checkpoint only from a CP1 bundle \
-             (n42-init-snapshot --bundle), or is rebuilt by sync from a peer"
+             (n42-init-snapshot --bundle). For a member that ran before: {}",
+            n42_consensus::NEW_DIRECTORY_HELP
         ));
     }
     let genesis_chain_id = raw
@@ -273,9 +274,10 @@ fn refuse_lock_below_commit_watermark(snapshot: &ConsensusSnapshot) -> eyre::Res
         return Err(eyre::eyre!(
             "gov5 state has its locked QC at view {} below its Round-2 (CommitVote) watermark {} \
              (always so for v1 state, which has no vote clocks); the node's lock/journal guard \
-             refuses to start from it. Unsupported: rebuild this member by sync from a peer",
+             refuses to start from it. Unsupported. Instead, {}",
             snapshot.locked_qc.view,
-            snapshot.last_commit_voted_view
+            snapshot.last_commit_voted_view,
+            n42_consensus::NEW_DIRECTORY_HELP
         ));
     }
     Ok(())
@@ -617,7 +619,7 @@ mod gov5_recovery_tests {
         let error = refuse_lock_below_commit_watermark(&v1)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("rebuild this member by sync"), "{error}");
+        assert!(error.contains(n42_consensus::NEW_DIRECTORY_HELP), "{error}");
         let mut v2 = snapshot_from_gov5_state(&hex::encode(state(true)), 42, &[], 0).unwrap();
         v2.last_commit_voted_view = v2.locked_qc.view;
         refuse_lock_below_commit_watermark(&v2).unwrap();

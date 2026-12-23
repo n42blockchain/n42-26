@@ -80,7 +80,7 @@ pub fn require_anchor_qc(
         Err(error) => error,
     };
     Err(format!(
-        "CP1 anchor QC not adopted: {reason}; refusing to start with the genesis lock. To recover, keep this data directory aside and initialise a new one from a bundle, with a vote floor above every view this key ever signed in"
+        "CP1 anchor QC not adopted: {reason}; refusing to start with the genesis lock. To recover, keep this data directory aside and initialise a new one from a bundle, with a vote floor above every view this key may ever have signed in, Timeouts included; one member at a time"
     ))
 }
 

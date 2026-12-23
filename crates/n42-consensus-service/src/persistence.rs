@@ -1250,7 +1250,7 @@ fn floor_beside_snapshot_error(
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. Start here WITHOUT a floor: the node abstains and collects one from the view reports of the other members, 2f+1 of them. If {} is there, move it away first: that floor was never journalled, nothing was signed under it, and a start without it is refused. If too few answer (a member that lost its own vote record sends no report), {NEW_DIRECTORY_HELP}. {START_OVER_HELP}",
+            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. With more than one validator, start here WITHOUT a floor: the node abstains and collects one from the view reports of the other members, 2f+1 of them. If {} is there, move it away first: a start without that floor is refused while the file is there; the start without one does not need it. If too few answer (a member that lost its own vote record sends no report), or for a single validator: {NEW_DIRECTORY_HELP}. {START_OVER_HELP}",
             vote_log_path.display(),
             vote_floor_request_path(vote_log_path).display(),
         ),
@@ -1515,7 +1515,7 @@ pub fn load_vote_floor_request(vote_log_path: &Path) -> io::Result<Option<u64>> 
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "vote floor request {} is damaged: an earlier start was given a vote floor that may not be journalled. Move the file away and start with {VOTE_FLOOR_FLAG}, never without it and never below any floor given to this node before; if unsure, use the network's highest view + 20",
+                    "vote floor request {} is damaged: an earlier start was given a vote floor that may not be journalled. Move the file away and start with {VOTE_FLOOR_FLAG}, never without it and never below any floor given to this node before; if unsure, use the highest view of an up-to-date member + 60, or this key's highest signed view + 1 if that is higher; if that view is not known, do not start and ask the chain's operations owner",
                     path.display()
                 ),
             )
@@ -1546,7 +1546,7 @@ pub fn begin_vote_floor_request(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "an earlier start was given vote floor {requested} and stopped before journalling it (the journal holds {}); start with {VOTE_FLOOR_FLAG} {requested} or higher (or {VOTE_FLOOR_ENV}). Only if {requested} was a mistake: nothing was signed under it, so move {} away and start with the right floor, never without one and never below any other floor given to this node before; if unsure, use the network's highest view + 20",
+                "an earlier start was given vote floor {requested} and stopped before journalling it (the journal holds {}); start with {VOTE_FLOOR_FLAG} {requested} or higher (or {VOTE_FLOOR_ENV}). Only if {requested} was a mistake: nothing was signed under it, so move {} away and start with the right floor, never without one and never below any other floor given to this node before; if unsure, use the highest view of an up-to-date member + 60, or this key's highest signed view + 1 if that is higher; if that view is not known, do not start and ask the chain's operations owner",
                 match journal {
                     JournalState::Missing => "no record".to_owned(),
                     JournalState::Present(_) if journalled == 0 => "no floor".to_owned(),
@@ -1748,21 +1748,23 @@ fn decode_lock_ext(rest: &[u8]) -> n42_consensus::RestoredLockExt {
 /// bootstrap bundle (`bootstrap.rs`: lock = the bundle's lock, R2 watermark =
 /// its view). A deleted `locked_qc.bin` under a journal with a CommitVote above
 /// the snapshot's lock is refused: the error tells the operator not to delete
-/// files or lower the floor, and to rebuild the member by sync from a peer.
+/// files or lower the floor, and to start the member in a new data directory.
 ///
 /// Unsupported: consensus state written before cacc66e9 (2026-11-02, the
 /// lock made durable before the R2 record) or migrated from a pre-v5
 /// snapshot or an 8-byte vote log. Those migrations set the R2 watermark to
 /// the R1 watermark, which is normally above the lock, and older binaries
 /// wrote the R2 record without `locked_qc.bin`; such a data directory can be
-/// refused with no tampering and is rebuilt by sync from a peer.
+/// refused with no tampering; the member starts in a new data directory.
 pub fn restart_lock(
     snapshot_lock: QuorumCertificate,
     durable_lock: Option<QuorumCertificate>,
     last_commit_voted_view: u64,
 ) -> Result<QuorumCertificate, String> {
-    const REBUILD: &str = "consensus state inconsistent — do not delete files or lower the floor; \
-        rebuild this member by sync from a peer";
+    let rebuild = format!(
+        "consensus state inconsistent — do not delete files or lower the floor, and never put a copy \
+         back; {NEW_DIRECTORY_HELP}"
+    );
     if let Some(durable) = &durable_lock
         && durable.view == snapshot_lock.view
         && durable.view > 0
@@ -1770,7 +1772,7 @@ pub fn restart_lock(
     {
         return Err(format!(
             "refusing start: the snapshot lock and the durable lock (locked_qc.bin) are both at view {} \
-             but certify different blocks ({} and {}); {REBUILD}",
+             but certify different blocks ({} and {}); {rebuild}",
             durable.view, snapshot_lock.block_hash, durable.block_hash
         ));
     }
@@ -1779,7 +1781,7 @@ pub fn restart_lock(
         return Err(format!(
             "refusing start: the restored lock is at view {} (block {}) but the vote journal records a \
              CommitVote in view {last_commit_voted_view}; a lock below the last CommitVote view is never \
-             written by this node; {REBUILD}",
+             written by this node; {rebuild}",
             lock.view, lock.block_hash
         ));
     }
@@ -2390,9 +2392,9 @@ fn write_restore_corruption_marker(path: &Path, view: u64, reason: &str) -> io::
          \n\
          The lock or last committed QC this node restored could not be checked at start and\n\
          FAILED its check later: the consensus state in this data directory is corrupt.\n\
-         The node refuses to start while this file is here. To clear it: repair the consensus\n\
-         state by rebuilding this member by sync from a peer (never restore consensus state\n\
-         from a backup or copy, whole or in part), then move this file out of the data directory.\n"
+         The node refuses to start while this file is here. To go on, never put\n\
+         a backup or copy of consensus files back, whole or in part, but\n\
+         {NEW_DIRECTORY_HELP}.\n"
     );
     let mut file = File::create(path)?;
     file.write_all(text.as_bytes())?;
@@ -2409,12 +2411,12 @@ pub fn refuse_restore_corruption_marker(vote_log_path: &Path) -> Result<(), Stri
     let path = restore_corruption_marker_path(vote_log_path);
     match std::fs::read_to_string(&path) {
         Ok(record) => Err(format!(
-            "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Repair the consensus state by rebuilding this member by sync from a peer (never restore consensus state from a backup or copy, whole or in part), then move the file out of the data directory to start. Record:\n{record}",
+            "AM50: {} records that a QC this node kept unverified at restore failed its check (corruption). Never put a backup or copy of consensus files back, whole or in part. To go on, {NEW_DIRECTORY_HELP}. Record (this advice replaces the one in it):\n{record}",
             path.display()
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(
-            "AM50: the restore corruption marker {} exists but cannot be read ({error}); treat it as present: repair the consensus state, then move the file out of the data directory",
+            "AM50: the restore corruption marker {} exists but cannot be read ({error}); treat it as present. To go on, {NEW_DIRECTORY_HELP}",
             path.display()
         )),
     }
@@ -2565,7 +2567,7 @@ mod tests {
         assert!(error.contains("new data directory"), "{error}");
         // Rule 5c: the normal way first, then what to do when it fails.
         for text in [
-            "Start here WITHOUT a floor: the node abstains and collects one",
+            "With more than one validator, start here WITHOUT a floor: the node abstains and collects one",
             "If too few answer",
             "above every view that its key may ever have signed in, Timeouts included",
             "one common floor, above every view that any member reached",
@@ -3257,7 +3259,7 @@ mod tests {
         assert!(
             refusal.contains("consensus state inconsistent")
                 && refusal.contains("do not delete files or lower the floor")
-                && refusal.contains("rebuild this member by sync from a peer"),
+                && refusal.contains(NEW_DIRECTORY_HELP),
             "{refusal}"
         );
         assert!(restart_lock(QuorumCertificate::genesis(), None, 1).is_err());
@@ -3849,16 +3851,12 @@ mod tests {
         assert_eq!(restore_corruption_marker_path(&vote_log_path), marker);
         let record = std::fs::read_to_string(&marker).unwrap();
         assert!(record.contains("qc_view: 31"), "{record}");
-        assert!(
-            record.contains("move this file out of the data directory"),
-            "{record}"
-        );
+        assert!(record.contains(NEW_DIRECTORY_HELP), "{record}");
         let refusal = refuse_restore_corruption_marker(&vote_log_path).unwrap_err();
         assert!(refusal.contains(&marker.display().to_string()), "{refusal}");
-        assert!(
-            refusal.contains("then move the file out of the data directory"),
-            "{refusal}"
-        );
+        // The record holds the advice too: the refusal must give its own.
+        let (advice, _) = refusal.split_once("Record").unwrap();
+        assert!(advice.contains(NEW_DIRECTORY_HELP), "{refusal}");
         assert!(refusal.contains("qc_view: 31"), "{refusal}");
         // Cleared by the operator: the start goes ahead.
         std::fs::remove_file(&marker).unwrap();

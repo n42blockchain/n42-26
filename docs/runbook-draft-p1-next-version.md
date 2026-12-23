@@ -7,7 +7,7 @@ Not for the pin. Draft for the version that carries the committed-head rule (dev
 1. Do not delete the flag, do not restart-loop, do not rebuild yet; copy the flag, the marker, the vote journal and the node log off the datadir first.
 2. Report at once to the chain's operations owner — removing the flag is the owner's decision, never the operator's alone and never an automated step.
 3. Compare the flag's two blocks and its CommitQC with the committed chain of at least 2f+1 other validators (5 of 7), by hash at both heights.
-4. If this node's own data is wrong: the node is rebuilt by sync under R5 (floor = highest network view + 20, one at a time), and the flag goes with the old datadir; it is not removed in place.
+4. If this node's own data is wrong: the node starts in a new data directory under R5 (floor = the higher of: highest network view + 60; one above every view this key may have signed in, Timeouts included; one at a time), and the flag goes with the old datadir; it is not removed in place.
 5. If two conflicting commits both verify: this is a safety failure — no validator is restarted, rebuilt or upgraded, all evidence is kept, and the owner decides.
 
 A single node's flag does not by itself halt the others; the instruction is to freeze changes.

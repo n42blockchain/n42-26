@@ -1710,7 +1710,7 @@ fn refuse_profile1_foreign_snapshot_set(
     )
     .map_err(|reason| {
         eyre::eyre!(
-            "refusing to start: {} does not belong to this chain: {reason}; a Profile-1 chain runs its genesis set in every epoch (AM5). Restore this node's own consensus_state.json",
+            "refusing to start: {} does not belong to this chain: {reason}; a Profile-1 chain runs its genesis set in every epoch (AM5). If the file is not this node's, start with this node's own, latest data directory. Never put an older copy of a consensus file or directory back",
             state_file.display()
         )
     })
