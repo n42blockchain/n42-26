@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cp1::fixture::{Fixture, genesis_text};
+use reth_cli_commands::init_state::without_evm::setup_without_evm;
 use reth_provider::{HeaderProvider, PruneCheckpointReader};
 use reth_storage_api::ChainStateBlockReader;
 
@@ -894,4 +895,518 @@ fn a_bundle_floor_is_above_every_header_the_init_stores() {
     let pivot = &run.fixture.headers[3].header;
     assert!(stored > Some(n42_network::gov5_header_view(pivot).unwrap()));
     assert!(stored <= Some(written.anchor.q));
+}
+
+/// A datadir under test for the start check of a voting node.
+type Factory = reth_provider::ProviderFactory<
+    reth_node_builder::NodeTypesWithDBAdapter<N42Node, reth_db::DatabaseEnv>,
+>;
+
+fn open(args: Args) -> (Factory, PathBuf) {
+    let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+    let Environment {
+        provider_factory,
+        data_dir,
+        ..
+    } = args
+        .env
+        .init::<N42Node>(AccessRights::RW, runner.runtime())
+        .unwrap();
+    (provider_factory, data_dir.static_files())
+}
+
+/// Appends empty blocks with their real hashes up to `to`, as the node does:
+/// static files first, then the transaction that moves the head.
+fn grow(factory: &Factory, to: u64) {
+    let provider_rw = factory.database_provider_rw().unwrap();
+    let from = provider_rw.last_block_number().unwrap() + 1;
+    let mut parent_hash = provider_rw.block_hash(from - 1).unwrap().unwrap();
+    for number in from..=to {
+        let block = reth_primitives_traits::SealedBlock::<n42_tx_types::Block>::from_sealed_parts(
+            SealedHeader::seal_slow(alloy_consensus::Header {
+                number,
+                parent_hash,
+                ..Default::default()
+            }),
+            Default::default(),
+        )
+        .try_recover()
+        .unwrap();
+        parent_hash = block.hash();
+        provider_rw.insert_block(&block).unwrap();
+        provider_rw
+            .static_file_provider()
+            .latest_writer(StaticFileSegment::Receipts)
+            .unwrap()
+            .increment_block(number)
+            .unwrap();
+    }
+    factory.static_file_provider().commit().unwrap();
+    provider_rw.commit().unwrap();
+    set_head(factory, to);
+}
+
+fn set_head(factory: &Factory, head: u64) {
+    let provider_rw = factory.database_provider_rw().unwrap();
+    provider_rw
+        .save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(head))
+        .unwrap();
+    provider_rw.commit().unwrap();
+}
+
+fn start_check((factory, files): &(Factory, PathBuf)) -> eyre::Result<Option<u64>> {
+    use n42_node::header_window::{check_datadir, check_opened_datadir};
+    let early = check_datadir(factory.db_ref(), files);
+    // The check after the open says the same when it has to look itself.
+    let late = check_opened_datadir(&factory.database_provider_ro().unwrap(), None);
+    assert_eq!(
+        early.as_ref().err().map(ToString::to_string),
+        late.err().map(|error| error.to_string())
+    );
+    early
+}
+
+/// The check as `main` runs it: on closed files, before the node opens them.
+fn check_closed(datadir: &str) -> eyre::Result<Option<u64>> {
+    let datadir = Path::new(datadir);
+    n42_node::header_window::check_datadir_at(
+        &datadir.join("db"),
+        reth_db::mdbx::DatabaseArguments::default(),
+        &datadir.join("static_files"),
+    )
+}
+
+#[test]
+fn the_start_check_passes_every_normal_datadir() {
+    // No datadir at all.
+    let run = Run::new(3, 1);
+    assert_eq!(
+        check_closed(run.datadir().to_str().unwrap()).unwrap(),
+        Some(0)
+    );
+    assert!(!run.datadir().exists());
+    // Genesis only, then a short chain, then one longer than the window.
+    let datadir = open(run.args(&[]));
+    assert_eq!(start_check(&datadir).unwrap(), Some(0));
+    for head in [1, 5, 256, 257, 300] {
+        grow(&datadir.0, head);
+        assert_eq!(start_check(&datadir).unwrap(), Some(head));
+    }
+}
+
+#[test]
+fn the_start_check_passes_a_bundle_import() {
+    for p in [3, 300] {
+        let run = Run::new(p, 1);
+        run.init(&[], &[]).unwrap();
+        let datadir = open(run.args(&[]));
+        assert_eq!(start_check(&datadir).unwrap(), Some(p));
+        grow(&datadir.0, p + 10);
+        assert_eq!(start_check(&datadir).unwrap(), Some(p + 10));
+    }
+}
+
+/// The datadir of a head import from before the ancestor headers: only the
+/// head has its hash.
+fn old_import(number: u64) -> (Run, (Factory, PathBuf)) {
+    let run = Run::new(3, 1);
+    let datadir = open(run.args(&[]));
+    let head = alloy_consensus::Header {
+        number,
+        parent_hash: B256::repeat_byte(9),
+        ..Default::default()
+    };
+    let provider_rw = datadir.0.database_provider_rw().unwrap();
+    setup_without_evm(&provider_rw, SealedHeader::seal_slow(head), |n| {
+        alloy_consensus::Header {
+            number: n,
+            ..Default::default()
+        }
+    })
+    .unwrap();
+    datadir.0.static_file_provider().commit().unwrap();
+    provider_rw.commit().unwrap();
+    (run, datadir)
+}
+
+#[test]
+fn a_voting_node_refuses_an_old_head_import_until_the_window_is_past_it() {
+    let (_run, datadir) = old_import(300);
+    let error = start_check(&datadir).unwrap_err().to_string();
+    for part in [
+        "refusing to start a node that may vote",
+        "holds 1 of the 256 block hashes 45..=300 that BLOCKHASH in block 301",
+        "block 45 is missing",
+        "--ancestor-headers",
+        "until its head is at block 555 or above",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    grow(&datadir.0, 554);
+    let error = start_check(&datadir).unwrap_err().to_string();
+    assert!(error.contains("holds 255 of the 256"), "{error}");
+    assert!(error.contains("block 299 is missing"), "{error}");
+    grow(&datadir.0, 555);
+    assert_eq!(start_check(&datadir).unwrap(), Some(555));
+    // An unwind below that point is caught by the second look.
+    let provider = datadir.0.database_provider_ro().unwrap();
+    n42_node::header_window::check_opened_datadir(&provider, Some(555)).unwrap();
+    drop(provider);
+    set_head(&datadir.0, 500);
+    let provider = datadir.0.database_provider_ro().unwrap();
+    assert!(n42_node::header_window::check_opened_datadir(&provider, Some(555)).is_err());
+}
+
+/// What a crash can leave behind never refuses a normal datadir.
+#[test]
+fn the_start_check_after_a_crash() {
+    use n42_node::header_window::check_datadir;
+    let run = Run::new(3, 1);
+    let datadir = open(run.args(&[]));
+    grow(&datadir.0, 300);
+    // Static files synced, the transaction lost: the database names the head.
+    set_head(&datadir.0, 290);
+    assert_eq!(start_check(&datadir).unwrap(), Some(290));
+    // A database ahead of the static files: reth unwinds to where they end.
+    set_head(&datadir.0, 310);
+    assert_eq!(
+        check_datadir(datadir.0.db_ref(), &datadir.1).unwrap(),
+        Some(300)
+    );
+    // Files cut off by a crash: left to the check after the repair.
+    set_head(&datadir.0, 300);
+    let offsets = std::fs::read_dir(&datadir.1)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            name.contains("headers") && name.ends_with(".off")
+        })
+        .expect("the offsets of the header file");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(offsets)
+        .unwrap();
+    let length = file.metadata().unwrap().len();
+    file.set_len(length - 64).unwrap();
+    assert_eq!(check_datadir(datadir.0.db_ref(), &datadir.1).unwrap(), None);
+}
+
+/// A gov5 chain of `number` empty blocks with what the head import reads.
+struct Gov5Chain {
+    root: tempfile::TempDir,
+    genesis_hash: B256,
+    /// Blocks 1..=N.
+    headers: Vec<Gov5NativeHeader>,
+}
+
+impl Gov5Chain {
+    fn new(number: u64) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let genesis_text = serde_json::json!({
+            "config": {
+                "chainId": 1143, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0,
+                "eip158Block": 0, "byzantiumBlock": 0, "constantinopleBlock": 0,
+                "petersburgBlock": 0, "istanbulBlock": 0, "berlinBlock": 0, "londonBlock": 0
+            },
+            "gasLimit": "0x1c9c380",
+            "difficulty": "0x0",
+            "alloc": { "0x4200000000000000000000000000000000000042": { "balance": "0x64" } }
+        })
+        .to_string();
+        std::fs::write(root.path().join("genesis.json"), &genesis_text).unwrap();
+        let genesis: alloy_genesis::Genesis = serde_json::from_str(&genesis_text).unwrap();
+        let block_zero = alloy_consensus::Header {
+            state_root: B256::from(gov5_qmdb_genesis_tree(&genesis).unwrap().root()),
+            gas_limit: 30_000_000,
+            ..Default::default()
+        };
+        let genesis_hash = block_zero.hash_slow();
+        std::fs::write(
+            root.path().join("genesis.range"),
+            Self::range(&block_zero, genesis_hash),
+        )
+        .unwrap();
+        let mut headers: Vec<Gov5NativeHeader> = Vec::new();
+        for n in 1..=number {
+            headers.push(Gov5NativeHeader {
+                header: alloy_consensus::Header {
+                    number: n,
+                    parent_hash: headers.last().map_or(genesis_hash, Gov5NativeHeader::hash),
+                    state_root: B256::repeat_byte(5),
+                    base_fee_per_gas: Some(0),
+                    blob_gas_used: Some(0),
+                    excess_blob_gas: Some(0),
+                    timestamp: n,
+                    ..Default::default()
+                },
+                // gov5's own shape, which only its codec hashes right.
+                mobile_registry_root: Some(B256::repeat_byte(6)),
+            });
+        }
+        let state = format!(
+            "{{\"root\":\"{}\"}}\n{{\"address\":\"0x4200000000000000000000000000000000000042\",\"balance\":\"0x65\"}}\n",
+            B256::repeat_byte(5)
+        );
+        std::fs::write(root.path().join("state.jsonl"), state).unwrap();
+        std::fs::write(
+            root.path().join("head"),
+            hex::encode(headers.last().unwrap().encode()),
+        )
+        .unwrap();
+        Self {
+            root,
+            genesis_hash,
+            headers,
+        }
+    }
+
+    /// The authenticated range of block zero (`N42FRNG`).
+    fn range(header: &alloy_consensus::Header, hash: B256) -> Vec<u8> {
+        let raw = alloy_rlp::encode(header);
+        let mut block = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: raw.len() + 1,
+        }
+        .encode(&mut block);
+        block.extend_from_slice(&raw);
+        block.push(0xc0);
+        let mut bytes = b"N42FRNG\x01".to_vec();
+        bytes.extend_from_slice(&1143_u64.to_le_bytes());
+        bytes.extend_from_slice(hash.as_slice());
+        for value in [0_u64, 0, 1, 0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [
+            hash,
+            header.parent_hash,
+            header.state_root,
+            header.receipts_root,
+            header.transactions_root,
+        ] {
+            bytes.extend_from_slice(value.as_slice());
+        }
+        for blob in [&raw[..], &block[..], &[][..]] {
+            bytes.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(blob);
+        }
+        let digest = blake3::hash(&bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+        bytes
+    }
+
+    fn head(&self) -> u64 {
+        self.headers.len() as u64
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.root.path().join(name).display().to_string()
+    }
+
+    fn write_ancestors(&self, headers: impl IntoIterator<Item = Gov5NativeHeader>) -> String {
+        let text: String = headers
+            .into_iter()
+            .map(|header| format!("0x{}\n", hex::encode(header.encode())))
+            .collect();
+        std::fs::write(self.path("ancestors"), text).unwrap();
+        self.path("ancestors")
+    }
+
+    fn args(&self, extra: &[&str]) -> Args {
+        let (genesis_hash, head_hash) = (
+            self.genesis_hash.to_string(),
+            self.headers.last().unwrap().hash().to_string(),
+        );
+        let mut argv = vec!["n42-init-snapshot".to_owned()];
+        for (name, value) in [
+            ("--chain", self.path("genesis.json")),
+            ("--datadir", self.path("datadir")),
+            ("--header", self.path("head")),
+            ("--state", self.path("state.jsonl")),
+            ("--expected-hash", head_hash),
+            ("--genesis-range", self.path("genesis.range")),
+            ("--genesis-hash", genesis_hash),
+        ] {
+            argv.extend([name.to_owned(), value]);
+        }
+        argv.extend(extra.iter().map(|s| (*s).to_owned()));
+        Args::try_parse_from(argv).unwrap()
+    }
+
+    fn init(&self, extra: &[&str]) -> eyre::Result<()> {
+        let runner = reth_cli_runner::CliRunner::try_default_runtime()?;
+        run(self.args(extra), runner.runtime(), &[])
+    }
+
+    /// The datadir the import wrote, opened as a node opens it: on the chain
+    /// spec bound to gov5's block zero.
+    fn open(&self) -> (Factory, PathBuf) {
+        let mut args = self.args(&[]);
+        let file = File::open(self.path("genesis.range")).unwrap();
+        let range = decode_finalized_range_stream(file, 1143, self.genesis_hash).unwrap();
+        Arc::make_mut(&mut args.env.chain).genesis_header =
+            SealedHeader::new(range.entries()[0].header().clone(), self.genesis_hash);
+        open(args)
+    }
+}
+
+#[test]
+fn a_head_import_without_its_ancestors_is_refused_before_the_datadir_exists() {
+    let chain = Gov5Chain::new(300);
+    let window = || chain.headers[44..299].to_vec();
+    let refused = |extra: &[&str], parts: &[&str]| {
+        let error = chain.init(extra).unwrap_err().to_string();
+        for part in parts {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert!(!chain.root.path().join("datadir").exists(), "{error}");
+    };
+    refused(
+        &[],
+        &[
+            "no --ancestor-headers file is given",
+            "0 of the 255 headers 45..=299 below head 300",
+            "block 45 is missing",
+            "--allow-missing-ancestor-headers",
+        ],
+    );
+    // One missing in the middle, one at the bottom.
+    for missing in [120, 45] {
+        let file = chain.write_ancestors(
+            window()
+                .into_iter()
+                .filter(|header| header.header.number != missing),
+        );
+        refused(
+            &["--ancestor-headers", &file],
+            &[
+                "254 of the 255 headers 45..=299",
+                &format!("block {missing} is missing"),
+            ],
+        );
+    }
+    // A header of another branch in the place of block 200.
+    let mut other = window();
+    other[155].header.gas_used = 1;
+    let file = chain.write_ancestors(other);
+    refused(
+        &["--ancestor-headers", &file],
+        &[
+            "broken link: block 201 names the parent",
+            "99 of the 255 headers 45..=299 link up to head 300",
+        ],
+    );
+    // Lines that are no canonical header.
+    let good = hex::encode(chain.headers[298].encode());
+    for (line, part) in [
+        ("zz".to_owned(), "line 2: not a hex string"),
+        (
+            good[..good.len() - 2].to_owned(),
+            "line 2: does not decode as a gov5 header",
+        ),
+    ] {
+        std::fs::write(chain.path("ancestors"), format!("{good}\n{line}\n")).unwrap();
+        refused(&["--ancestor-headers", &chain.path("ancestors")], &[part]);
+    }
+}
+
+#[test]
+fn a_head_import_with_its_ancestors_knows_every_hash() {
+    let chain = Gov5Chain::new(300);
+    // Any order, and more than needed.
+    let file = chain.write_ancestors(chain.headers.iter().rev().cloned());
+    chain.init(&["--ancestor-headers", &file]).unwrap();
+    // Again on the same datadir: nothing to do, nothing wrong.
+    chain.init(&["--ancestor-headers", &file]).unwrap();
+    assert_eq!(check_closed(&chain.path("datadir")).unwrap(), Some(300));
+    let datadir = chain.open();
+    {
+        let provider = datadir.0.database_provider_ro().unwrap();
+        for header in &chain.headers[44..] {
+            let number = header.header.number;
+            assert_eq!(provider.block_hash(number).unwrap(), Some(header.hash()));
+            assert_eq!(provider.block_number(header.hash()).unwrap(), Some(number));
+            assert_eq!(
+                provider.header_by_number(number).unwrap().as_ref(),
+                Some(&header.header)
+            );
+            // Only the head reads as a block.
+            use reth_provider::BlockBodyIndicesProvider;
+            assert_eq!(
+                provider.block_body_indices(number).unwrap().is_some(),
+                number == chain.head()
+            );
+        }
+        assert_eq!(provider.block_hash(44).unwrap(), Some(B256::ZERO));
+        assert_eq!(provider.best_block_number().unwrap(), 300);
+        for segment in n42_node::cp1_history::CP1_HISTORY_SEGMENTS {
+            assert_eq!(
+                provider.get_prune_checkpoint(segment).unwrap(),
+                Some(reth_prune_types::PruneCheckpoint::pruned_through(300)),
+            );
+        }
+        // The boundary for older datadirs finds block 45 and lowers nothing.
+        let provider_rw = datadir.0.database_provider_rw().unwrap();
+        assert_eq!(
+            n42_node::cp1_history::backfill_history_boundary(&provider_rw, None, true).unwrap(),
+            None
+        );
+    }
+    assert_eq!(start_check(&datadir).unwrap(), Some(300));
+    grow(&datadir.0, 301);
+    assert_eq!(start_check(&datadir).unwrap(), Some(301));
+}
+
+/// Below block 256 the window ends at block 1; block 1 needs no ancestor.
+#[test]
+fn a_head_import_on_a_short_chain() {
+    let chain = Gov5Chain::new(5);
+    let error = chain.init(&[]).unwrap_err().to_string();
+    assert!(error.contains("0 of the 4 headers 1..=4"), "{error}");
+    let file = chain.write_ancestors(chain.headers[..4].iter().cloned());
+    chain.init(&["--ancestor-headers", &file]).unwrap();
+    assert_eq!(start_check(&chain.open()).unwrap(), Some(5));
+
+    let chain = Gov5Chain::new(1);
+    chain.init(&[]).unwrap();
+    assert_eq!(start_check(&chain.open()).unwrap(), Some(1));
+}
+
+#[test]
+fn a_head_import_with_the_switch_is_no_datadir_for_a_voting_node() {
+    let chain = Gov5Chain::new(300);
+    chain.init(&["--allow-missing-ancestor-headers"]).unwrap();
+    {
+        let datadir = chain.open();
+        let provider = datadir.0.database_provider_ro().unwrap();
+        assert_eq!(provider.block_hash(299).unwrap(), Some(B256::ZERO));
+        assert_eq!(
+            provider.block_hash(300).unwrap(),
+            Some(chain.headers[299].hash())
+        );
+        drop(provider);
+        let error = start_check(&datadir).unwrap_err().to_string();
+        assert!(error.contains("holds 1 of the 256"), "{error}");
+    }
+    let error = check_closed(&chain.path("datadir"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("block 45 is missing"), "{error}");
+    // The ancestors do not get in afterwards.
+    let file = chain.write_ancestors(chain.headers.iter().cloned());
+    let error = chain
+        .init(&["--ancestor-headers", &file])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("use a new datadir"), "{error}");
+    // The switch and the file exclude each other.
+    let help = Args::try_parse_from([
+        "n42-init-snapshot",
+        "--ancestor-headers",
+        "f",
+        "--allow-missing-ancestor-headers",
+    ])
+    .unwrap_err();
+    assert_eq!(help.kind(), clap::error::ErrorKind::ArgumentConflict);
 }

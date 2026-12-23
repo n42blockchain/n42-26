@@ -17,7 +17,12 @@
 //!
 //! - **gov5 applied head** (`--header --state --expected-hash
 //!   --genesis-range --genesis-hash`, chain 94): gov5's `n42-reth-state-dump`
-//!   output, as before.
+//!   output, plus the 255 headers below the head (`--ancestor-headers`),
+//!   which `BLOCKHASH` may ask for. Without them the init is refused before
+//!   the datadir is touched, unless `--allow-missing-ancestor-headers` says
+//!   that this datadir is for a node that does not vote: it stops for good at
+//!   the first block that asks for a hash it lacks, and a node that may vote
+//!   refuses to start on it (`n42_node::header_window`).
 //!
 //! A gov5 chain that was seeded by replay-v2 (chain 94: 13.5 million blocks of
 //! folded mainnet state, empty bodies) cannot be re-executed from block zero,
@@ -43,10 +48,10 @@ use clap::Parser;
 use n42_consensus::{Gov5NativeHeader, remember_gov5_native_header};
 use n42_network::decode_finalized_range_stream;
 use n42_node::N42Node;
+use n42_node::header_window::blockhash_window;
 use n42_node::qmdb_state::{gov5_qmdb_genesis_tree, gov5_replay_execution_genesis};
 use reth_chainspec::EthChainSpec;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
-use reth_cli_commands::init_state::without_evm::setup_without_evm;
 use reth_db_api::{
     cursor::DbCursorRW,
     tables,
@@ -78,7 +83,15 @@ struct Args {
     #[arg(
         long,
         value_name = "DIR",
-        conflicts_with_all = ["header", "state", "expected_hash", "genesis_range", "genesis_hash"]
+        conflicts_with_all = [
+            "header",
+            "state",
+            "expected_hash",
+            "genesis_range",
+            "genesis_hash",
+            "ancestor_headers",
+            "allow_missing_ancestor_headers"
+        ]
     )]
     bundle: Option<PathBuf>,
     /// CP1: the node's data directory (`N42_DATA_DIR`), which receives the
@@ -89,6 +102,20 @@ struct Args {
     /// gov5's canonical header RLP for the applied head (raw or hex).
     #[arg(long, required_unless_present = "bundle")]
     header: Option<PathBuf>,
+    /// gov5's canonical header RLPs below the head, one hex string per line,
+    /// in any order: every block from max(1, N-255) to N-1 for head N. Each
+    /// must re-encode to itself and they must link up to the head's parent
+    /// hash; headers outside that range are ignored. A block after the head
+    /// may ask for their hashes (BLOCKHASH), so without this file the init is
+    /// refused.
+    #[arg(long, value_name = "FILE")]
+    ancestor_headers: Option<PathBuf>,
+    /// Initialise without the headers below the head. The datadir stops for
+    /// good at the first block that asks for one of their hashes (BLOCKHASH);
+    /// a node that may vote refuses to start on it until its head is 255
+    /// blocks past the imported one. Only for a node that does not vote.
+    #[arg(long, conflicts_with = "ancestor_headers")]
+    allow_missing_ancestor_headers: bool,
     /// gov5's reth init-state JSONL: a `{"root": …}` line followed by one
     /// account per line.
     #[arg(long, required_unless_present = "bundle")]
@@ -299,45 +326,11 @@ fn cp1_init(
                 "the datadir is at block {last}; CP1 init needs a datadir without blocks"
             ));
         }
-        let sf = provider_rw.static_file_provider();
-        let below = pivot.0 - 1;
-        for segment in [
-            StaticFileSegment::Transactions,
-            StaticFileSegment::Receipts,
-            StaticFileSegment::TransactionSenders,
-        ] {
-            if sf.get_highest_static_file_block(segment).is_none() {
-                continue;
-            }
-            let mut writer = sf.latest_writer(segment)?;
-            for number in 1..=below {
-                writer.increment_block(number)?;
-            }
-        }
-        {
-            let mut writer = sf.latest_writer(StaticFileSegment::Headers)?;
-            for number in 1..anchor.lowest {
-                writer.append_header(
-                    &alloy_consensus::Header {
-                        number,
-                        ..Default::default()
-                    },
-                    &B256::ZERO,
-                )?;
-            }
-            for ancestor in &anchor.ancestors {
-                writer.append_header(&ancestor.header.header, &ancestor.hash)?;
-            }
-        }
-        // Found by hash too; the dummies below stay unindexed. Each real
-        // header also gets empty body indices: reth reads a header for RPC
-        // as a block (CP1 section 7 serves the real headers from
+        // Each real header also gets empty body indices: reth reads a header
+        // for RPC as a block (CP1 section 7 serves the real headers from
         // `headersFrom`), and the history below P has no transactions. The
         // dummies get none, so nothing reads them as blocks.
         for ancestor in &anchor.ancestors {
-            provider_rw
-                .tx_ref()
-                .put::<tables::HeaderNumbers>(ancestor.hash, ancestor.number())?;
             provider_rw.tx_ref().put::<tables::BlockBodyIndices>(
                 ancestor.number(),
                 reth_db_api::models::StoredBlockBodyIndices {
@@ -346,19 +339,14 @@ fn cp1_init(
                 },
             )?;
         }
-        let head = SealedHeader::new(anchor.pivot.header.header.clone(), pivot.1);
-        let block = reth_primitives_traits::SealedBlock::<n42_tx_types::Block>::from_sealed_parts(
-            head,
-            Default::default(),
-        )
-        .try_recover()
-        .map_err(|error| eyre::eyre!("{error}"))?;
-        provider_rw.insert_block(&block)?;
-        sf.latest_writer(StaticFileSegment::Receipts)?
-            .increment_block(pivot.0)?;
-        for stage in StageId::ALL {
-            provider_rw.save_stage_checkpoint(stage, StageCheckpoint::new(pivot.0))?;
-        }
+        write_chain_at(
+            &provider_rw,
+            anchor
+                .ancestors
+                .iter()
+                .map(|ancestor| (&ancestor.header.header, ancestor.hash)),
+            SealedHeader::new(anchor.pivot.header.header.clone(), pivot.1),
+        )?;
         // P is committed (its Commit QC is the anchor) and its state is the
         // bundle's: the node answers `safe` and `finalized` with P from its
         // first boot, before any forkchoice update. Both keys are written:
@@ -500,6 +488,74 @@ fn cp1_init(
         anchor: record,
         node_dir,
     })
+}
+
+/// Writes the chain of an empty datadir up to `head`: placeholder headers with
+/// the hash zero from block 1, the real `ancestors` (ascending, ending at the
+/// head's parent; may be empty) with their hashes, the head as an empty block,
+/// and every stage checkpointed there. The caller commits.
+///
+/// The ancestors are found by hash too; the placeholders stay unindexed.
+fn write_chain_at<'a, P>(
+    provider_rw: &P,
+    ancestors: impl ExactSizeIterator<Item = (&'a alloy_consensus::Header, B256)> + Clone,
+    head: SealedHeader,
+) -> eyre::Result<()>
+where
+    P: DBProvider<Tx: DbTxMut>
+        + StaticFileProviderFactory<Primitives = n42_tx_types::N42Primitives>
+        + BlockWriter<Block = n42_tx_types::Block>
+        + StageCheckpointWriter,
+{
+    let number = head.number;
+    let lowest = number - ancestors.len() as u64;
+    let sf = provider_rw.static_file_provider();
+    for segment in [
+        StaticFileSegment::Transactions,
+        StaticFileSegment::Receipts,
+        StaticFileSegment::TransactionSenders,
+    ] {
+        if sf.get_highest_static_file_block(segment).is_none() {
+            continue;
+        }
+        let mut writer = sf.latest_writer(segment)?;
+        for block in 1..number {
+            writer.increment_block(block)?;
+        }
+    }
+    {
+        let mut writer = sf.latest_writer(StaticFileSegment::Headers)?;
+        for number in 1..lowest {
+            writer.append_header(
+                &alloy_consensus::Header {
+                    number,
+                    ..Default::default()
+                },
+                &B256::ZERO,
+            )?;
+        }
+        for (header, hash) in ancestors.clone() {
+            writer.append_header(header, &hash)?;
+        }
+    }
+    for (header, hash) in ancestors {
+        provider_rw
+            .tx_ref()
+            .put::<tables::HeaderNumbers>(hash, header.number)?;
+    }
+    let block = reth_primitives_traits::SealedBlock::<n42_tx_types::Block>::from_sealed_parts(
+        head,
+        Default::default(),
+    )
+    .try_recover()
+    .map_err(|error| eyre::eyre!("{error}"))?;
+    provider_rw.insert_block(&block)?;
+    sf.latest_writer(StaticFileSegment::Receipts)?
+        .increment_block(number)?;
+    for stage in StageId::ALL {
+        provider_rw.save_stage_checkpoint(stage, StageCheckpoint::new(number))?;
+    }
+    Ok(())
 }
 
 /// The leaf-form base file the node opens at a CP1 start: the verified tree
@@ -682,6 +738,126 @@ where
     Ok(())
 }
 
+/// A gov5 header below the head, with its real hash.
+struct Gov5Ancestor {
+    raw: Vec<u8>,
+    header: alloy_consensus::Header,
+    hash: B256,
+}
+
+/// The ancestor headers of `--ancestor-headers` that the block after `head`
+/// may ask for, ascending; none (with a warning) under
+/// `--allow-missing-ancestor-headers`. Otherwise the init is refused.
+fn gov5_ancestors(args: &Args, head: &Gov5NativeHeader) -> eyre::Result<Vec<Gov5Ancestor>> {
+    let number = head.header.number;
+    let window = blockhash_window(number);
+    let (lowest, needed) = (*window.start(), number.saturating_sub(*window.start()));
+    let Some(path) = &args.ancestor_headers else {
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+        if !args.allow_missing_ancestor_headers {
+            return Err(missing_ancestors(
+                "no --ancestor-headers file is given:",
+                number,
+                0,
+                lowest,
+            ));
+        }
+        println!(
+            "WARNING: only 1 of the {} headers {lowest}..={number} that BLOCKHASH may ask for is known. If one of the next {needed} blocks asks for an older one, this datadir stops before that block for good: import a later head into a new datadir then. A node that may vote refuses to start on this datadir until its head is at block {} or above",
+            needed + 1,
+            number + 255
+        );
+        return Ok(Vec::new());
+    };
+    let ancestors = read_ancestors(path, head)?;
+    println!(
+        "ancestors: {needed} headers {lowest}..{number} linked to the head, every hash BLOCKHASH may ask for is known"
+    );
+    Ok(ancestors)
+}
+
+fn missing_ancestors(prefix: &str, head: u64, found: u64, missing: u64) -> eyre::Report {
+    let lowest = *blockhash_window(head).start();
+    eyre::eyre!(
+        "{prefix} {found} of the {} headers {lowest}..={} below head {head} that BLOCKHASH may ask for are known (block {missing} is missing). A block that asks for a missing one would stop the node for good. Nothing was written. Export gov5's canonical header RLPs of that whole range, one hex string per line, and pass the file with --ancestor-headers; for a node that does not vote, --allow-missing-ancestor-headers goes on without them",
+        head - lowest,
+        head - 1
+    )
+}
+
+fn read_ancestors(path: &Path, head: &Gov5NativeHeader) -> eyre::Result<Vec<Gov5Ancestor>> {
+    let name = path.display();
+    let number = head.header.number;
+    let window = *blockhash_window(number).start()..number;
+    let text = std::fs::read_to_string(path).map_err(|error| eyre::eyre!("{name}: {error}"))?;
+    let mut headers = std::collections::HashMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let at = index + 1;
+        let raw = hex::decode(line.trim_start_matches("0x"))
+            .map_err(|error| eyre::eyre!("{name} line {at}: not a hex string: {error}"))?;
+        let native = Gov5NativeHeader::decode(&raw).map_err(|error| {
+            eyre::eyre!("{name} line {at}: does not decode as a gov5 header: {error}")
+        })?;
+        if native.encode() != raw {
+            return Err(eyre::eyre!(
+                "{name} line {at}: the header re-encodes differently; refusing to take its hash"
+            ));
+        }
+        if window.contains(&native.header.number) {
+            let hash = native.hash();
+            headers.insert(
+                hash,
+                Gov5Ancestor {
+                    raw,
+                    header: native.header,
+                    hash,
+                },
+            );
+        }
+    }
+    let numbers: std::collections::HashSet<u64> = headers
+        .values()
+        .map(|ancestor| ancestor.header.number)
+        .collect();
+    if let Some(missing) = window.clone().find(|number| !numbers.contains(number)) {
+        return Err(missing_ancestors(
+            &format!("{name}:"),
+            number,
+            numbers.len() as u64,
+            missing,
+        ));
+    }
+    // Down from the head by parent hash: a header of another branch, or one
+    // that was changed, is never reached.
+    let mut ancestors = Vec::with_capacity(numbers.len());
+    let mut parent = head.header.parent_hash;
+    for block in window.clone().rev() {
+        let ancestor = headers
+            .remove(&parent)
+            .filter(|ancestor| ancestor.header.number == block)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "{name}: broken link: block {} names the parent {parent}, and the file has no header of block {block} with that hash. {} of the {} headers {}..={} link up to head {number}. Nothing was written. Export gov5's canonical headers of the range again",
+                    block + 1,
+                    number - 1 - block,
+                    numbers.len(),
+                    window.start,
+                    window.end - 1
+                )
+            })?;
+        parent = ancestor.header.parent_hash;
+        ancestors.push(ancestor);
+    }
+    ancestors.reverse();
+    Ok(ancestors)
+}
+
 fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let header_path = args.header.clone().expect("required by clap");
     let state_path = args.state.clone().expect("required by clap");
@@ -744,15 +920,10 @@ fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         "head: block {number} {hash} state root {state_root} mobile registry root {:?} timestamp {}",
         native.mobile_registry_root, native.header.timestamp
     );
-    // This mode has the head's header only; the headers below it are written
-    // as placeholders without a hash.
-    let ancestors = number.saturating_sub(255).max(1);
-    if ancestors < number {
-        println!(
-            "WARNING: only 1 of the {} headers {ancestors}..={number} that BLOCKHASH may ask for is known. If one of the next {} blocks asks for an older one, this datadir stops before that block for good: import a later head into a new datadir then",
-            number - ancestors + 1,
-            number - ancestors
-        );
+    // Everything about the headers is settled before the datadir is touched.
+    let ancestors = gov5_ancestors(&args, &native)?;
+    for ancestor in &ancestors {
+        remember_gov5_native_header(&ancestor.raw);
     }
 
     let Environment {
@@ -763,13 +934,14 @@ fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         let provider_rw = provider_factory.database_provider_rw()?;
         let last = provider_rw.last_block_number()?;
         if last == 0 && number > 0 {
-            setup_without_evm(
+            // No body indices for the ancestors: their bodies are unknown, so
+            // nothing may read them as (empty) blocks.
+            write_chain_at(
                 &provider_rw,
+                ancestors
+                    .iter()
+                    .map(|ancestor| (&ancestor.header, ancestor.hash)),
                 SealedHeader::new(native.header.clone(), hash),
-                |n| alloy_consensus::Header {
-                    number: n,
-                    ..Default::default()
-                },
             )?;
             // No state history below the snapshot head (see cp1_history).
             n42_node::cp1_history::mark_history_from_snapshot(&provider_rw, number)?;
@@ -789,6 +961,18 @@ fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
             return Err(eyre::eyre!(
                 "canonical hash for block {number} is {stored:?} after setup, expected {hash}"
             ));
+        }
+        // Also on a datadir that already was at the head: one written without
+        // the ancestors does not get them by running the init again.
+        for ancestor in &ancestors {
+            let stored = provider.block_hash(ancestor.header.number)?;
+            if stored != Some(ancestor.hash) {
+                return Err(eyre::eyre!(
+                    "the datadir stores {stored:?} as the hash of block {}, the ancestor header has {}; it was initialised without the ancestor headers: use a new datadir",
+                    ancestor.header.number,
+                    ancestor.hash
+                ));
+            }
         }
     }
 

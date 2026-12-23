@@ -58,11 +58,14 @@ where
 /// started this datadir at, or `None` for a datadir that has the chain
 /// from block 1.
 ///
-/// The native init writes reth's dummy chain below the snapshot head N
-/// (`setup_without_evm`): headers 1..N-1 are stored with the hash zero and
-/// block N is the first stored with its real hash. Every later block is
-/// real, so the dummies are exactly the blocks from 1 below the first
-/// non-zero hash, which a binary search finds. A synced datadir stores
+/// Before it recorded the history boundary itself, the native init wrote
+/// placeholders below the snapshot head N: headers 1..N-1 are stored with
+/// the hash zero and block N is the first stored with its real hash. Every
+/// later block is real, so the dummies are exactly the blocks from 1 below
+/// the first non-zero hash, which a binary search finds. (Since devlog-295 it
+/// stores the headers of the `BLOCKHASH` window below N with their hashes and
+/// this finds the lowest of them; such a datadir already has its boundary at
+/// N, which is never lowered.) A synced datadir stores
 /// block 1 with its real hash. A snapshot at N = 1 writes no dummy and is
 /// not detected (no such chain exists; see devlog-262).
 pub fn native_snapshot_head<P>(provider: &P) -> ProviderResult<Option<u64>>

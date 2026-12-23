@@ -2332,6 +2332,36 @@ fn main() {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
     }
+    // A node that may vote never starts on a datadir without the block hashes
+    // the next block may ask for (an old head import). Read from the database
+    // before the command runs, so before anything of the consensus state is
+    // written; reth's builder does not give out the database it opens.
+    let may_vote = !env_bool("N42_OBSERVER_MODE") && !env_bool("N42_FOLLOWER_MODE");
+    let checked_window_head = match &cli.command {
+        reth_ethereum_cli::Commands::Node(node) if may_vote => {
+            let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
+            match n42_node::header_window::check_datadir_at(
+                &datadir.db(),
+                node.db.database_args(),
+                &datadir.static_files(),
+            ) {
+                Ok(head) => {
+                    // No log subscriber yet.
+                    if head.is_none() {
+                        eprintln!(
+                            "The datadir cannot be read before reth repairs it; the BLOCKHASH window is checked after that"
+                        );
+                    }
+                    head
+                }
+                Err(error) => {
+                    eprintln!("Error: {error:?}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => None,
+    };
     if let Err(err) = cli.run(async move |mut builder, _| {
         let engine_config = builder.config().tree_config();
         validate_immediate_persistence(
@@ -3499,6 +3529,12 @@ fn main() {
                 if let Some((genesis, config)) = &stored_genesis_check {
                     check_profile1_stored_genesis(&node.provider, genesis, config)?;
                     info!(target: "n42::profile1", "stored header 0 carries the AM39 configDigest");
+                }
+                if may_vote {
+                    n42_node::header_window::check_opened_datadir(
+                        &node.provider,
+                        checked_window_head,
+                    )?;
                 }
                 {
                     use reth_provider::{DBProvider, DatabaseProviderFactory};
