@@ -196,6 +196,8 @@ struct Sidecar {
     file: File,
     genesis_hash: B256,
     records: usize,
+    /// An append failed and may have left half a record behind.
+    unfinished: bool,
 }
 
 impl Sidecar {
@@ -215,20 +217,17 @@ impl Sidecar {
     }
 
     fn append(&mut self, hash: &B256, fields: &ExecutedFields) -> Result<(), ExecutedFieldsError> {
+        if self.unfinished {
+            self.cut_unfinished().map_err(|error| self.io(error))?;
+            self.unfinished = false;
+        }
         let record = encode_record(hash, fields);
         if let Err(error) = self
             .file
             .write_all(&record)
             .and_then(|()| self.file.sync_data())
         {
-            if let Err(cut) = self.cut_unfinished() {
-                tracing::error!(
-                    target: "n42::executed_fields",
-                    path = %self.path.display(),
-                    %cut,
-                    "could not cut an unfinished record off the executed-fields log"
-                );
-            }
+            self.unfinished = true;
             return Err(self.io(error));
         }
         self.records += 1;
@@ -277,6 +276,7 @@ fn write_log(
         file,
         genesis_hash,
         records: entries.len(),
+        unfinished: false,
     })
 }
 
@@ -411,6 +411,7 @@ impl ExecutedFieldsRegistry {
             file,
             genesis_hash,
             records,
+            unfinished: false,
         });
         Ok(registry)
     }
@@ -549,7 +550,8 @@ impl ExecutedFieldsRegistry {
             .into_iter()
             .partition(|(hash, _)| self.is_kept(hash));
         // The pinned and the held blocks first, each once, then the newest of
-        // the other records. A kept result the file has lost is written again
+        // the other records, last those in memory in their order there: a
+        // restart loads them again. A result the file has lost is written
         // from memory.
         let mut seen = std::collections::HashSet::new();
         let mut keep: Vec<_> = kept
@@ -563,7 +565,18 @@ impl ExecutedFieldsRegistry {
                 keep.push((*hash, fields));
             }
         }
-        keep.extend_from_slice(&tail[tail.len().saturating_sub(KEEP_DURABLE)..]);
+        let memory: Vec<_> = self
+            .order
+            .values()
+            .filter_map(|hash| Some((*hash, self.get(hash)?)))
+            .collect();
+        let tail: Vec<_> = tail
+            .into_iter()
+            .filter(|(hash, _)| !self.contains(hash))
+            .collect();
+        let older = KEEP_DURABLE - memory.len();
+        keep.extend_from_slice(&tail[tail.len().saturating_sub(older)..]);
+        keep.extend_from_slice(&memory);
         self.sidecar = Some(write_log(&path, genesis_hash, &keep)?);
         Ok(())
     }
@@ -1138,6 +1151,30 @@ mod tests {
         assert_eq!(registry.get_as_parent(&unused), None);
     }
 
+    /// The use of a parent is known in memory only. The log keeps its result
+    /// through a compaction, and a start finds it by its hash.
+    #[test]
+    fn a_parent_in_use_is_in_the_log_after_a_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        let locked = hash(0x5405);
+        registry.insert(locked, fields(0x54)).unwrap();
+        for n in 1..COMPACT_AT as u64 {
+            registry.get_as_parent(&locked).unwrap();
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        assert_eq!(registry.durable_records(), Some(KEEP_DURABLE));
+        for n in 1..=(KEEP as u64) {
+            registry.get_as_parent(&locked).unwrap();
+            registry.insert(hash(0x10_0000 + n), fields(n as u8)).unwrap();
+        }
+        drop(registry);
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert!(!registry.contains(&locked));
+        assert_eq!(registry.hold_head_from_log(locked).unwrap(), Some(fields(0x54)));
+    }
+
     /// A pinned or held result the file has lost (a damaged record) is
     /// written again from memory by the next compaction.
     #[test]
@@ -1182,11 +1219,10 @@ mod tests {
         );
         assert!(registry.insert(hash(2), fields(2)).is_err());
         assert!(!registry.contains(&hash(2)));
-        // What a full disk leaves behind, and its removal.
+        // What a full disk leaves behind.
         let sidecar = registry.sidecar.as_mut().unwrap();
         sidecar.file = writable;
         sidecar.file.write_all(&[7; RECORD_LEN / 2]).unwrap();
-        sidecar.cut_unfinished().unwrap();
         registry.insert(hash(2), fields(2)).unwrap();
         drop(registry);
         let registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();

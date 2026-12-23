@@ -5700,6 +5700,22 @@ impl ConsensusService {
         self
     }
 
+    /// Holds the results the next blocks are checked against, looked up in the
+    /// whole log: a start loads its newest records only. The locked block is a
+    /// parent of the next block though it is neither committed nor the head;
+    /// the replay leaves it out when the execution layer has persisted it.
+    fn hold_start_results(&self) {
+        for hash in [
+            self.engine.last_committed_qc().block_hash,
+            self.engine.locked_qc().block_hash,
+            self.head_block_hash,
+        ] {
+            if hash != B256::ZERO {
+                n42_consensus::hold_head_result(hash);
+            }
+        }
+    }
+
     /// Runs the orchestrator event loop. Never returns under normal operation.
     pub async fn run(mut self) {
         self.enter_start_view();
@@ -5712,6 +5728,8 @@ impl ConsensusService {
             head = %self.head_block_hash,
             "N42 consensus layer initialized"
         );
+
+        self.hold_start_results();
 
         // AM35: hand journalled blocks the execution layer lost back to it
         // before this node builds, votes or serves (the leader's first build
@@ -5742,17 +5760,6 @@ impl ConsensusService {
             .await;
 
         self.seed_committed_heights();
-        // The results the next block is checked against, before new siblings
-        // can push them out.
-        for hash in [
-            self.engine.last_committed_qc().block_hash,
-            self.head_block_hash,
-        ] {
-            if hash != B256::ZERO {
-                n42_consensus::hold_head_result(hash);
-            }
-        }
-
         // V14-1: an abstaining start collects its vote floor from signed
         // view reports, then waits for a commit above it (ruling 52 (h)).
         self.init_view_report_requester();
@@ -8697,6 +8704,28 @@ mod tests {
         assert!(!n42_consensus::executed_fields_held(&head));
         orch.advance_execution_validated_head(1, head, "test");
         assert_eq!(orch.head_block_hash, head);
+        assert!(n42_consensus::executed_fields_held(&head));
+    }
+
+    /// The committed block, the locked one and the head, before the replay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_start_holds_the_results_the_next_block_needs() {
+        let (mut engine, output_rx) = make_test_engine();
+        // No other test of this process uses these hashes.
+        let (locked, head) = (B256::repeat_byte(0xD4), B256::repeat_byte(0xD5));
+        let mut lock = QuorumCertificate::genesis();
+        lock.view = 7;
+        lock.block_hash = locked;
+        engine.restore_lock_without_snapshot(lock, n42_consensus::RestoredLockExt::Absent);
+        let (network, _cmd_rx, _prx) = make_test_network();
+        let (net_event_tx, net_event_rx) = mpsc::channel(8);
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.head_block_hash = head;
+        drop(net_event_tx);
+        tokio::time::timeout(Duration::from_secs(5), orch.run())
+            .await
+            .expect("the closed channel ends the loop");
+        assert!(n42_consensus::executed_fields_held(&locked));
         assert!(n42_consensus::executed_fields_held(&head));
     }
 

@@ -25,15 +25,20 @@ from memory only and lost one that had left it before it committed; it now takes
 every proposal is another child of it: 256 of them pushed its result out in the same way. A result read as a parent's
 (`parent_executed_fields`: to build or to check a child) now becomes the newest in the eviction order, so a block whose
 children keep coming outlasts them. This needs no knowledge of the lock. A failed append left half a record, which made
-every later record unreadable: the file is cut back to the last whole one. A compaction writes a held or pinned result the
-file has lost again from memory.
+every later record unreadable: the next append first cuts the file back to the last whole one. A compaction writes a held
+or pinned result the file has lost again from memory.
+
+**Found by the third review.** The use as a parent is known in memory only. After a restart the locked block's result could
+be missing while the log had it: the start now holds it beside the head and the committed block, before the journal's
+replay. A compaction keeps every result that is in memory, whatever its place in the file.
 
 **Tests.** `the_heads_result_outlasts_its_executed_children` (a compaction and a restart),
 `commits_without_execution_do_not_push_the_head_out`, `released_blocks_leave_in_the_order_they_were_filed`,
 `a_compaction_keeps_a_held_record_that_left_memory`, `an_applied_head_holds_its_result`,
 `a_parent_in_use_outlasts_its_children`, `a_compaction_restores_kept_records_the_file_has_lost`,
-`an_append_after_a_failed_one_is_readable`, and in `profile1_deferred.rs`: 257 different children
+`an_append_after_a_failed_one_is_readable`,
+`a_parent_in_use_is_in_the_log_after_a_compaction`, `a_start_holds_the_results_the_next_block_needs`, and in `profile1_deferred.rs`: 257 different children
 of one head are executed through the engine, then the next child is checked, then the same after a restart from the log, then 257 children
 of a block that is only locked.
 
-**Not covered.** No test fails when the holds at the start of the service or of the observer are taken out. Reth's tree of executed side blocks and the QMDB index have no bound by count; both keep the head.
+**Not covered.** No test fails when the holds of the observer are taken out. Reth's tree of executed side blocks and the QMDB index have no bound by count; both keep the head.
