@@ -57,6 +57,9 @@ use crate::tx_forward::{TxForwardRequest, TxForwardResponse};
 // `maxBlockBytes` (B15, vector V9).
 const MAX_GOV5_GOSSIP_BLOCK_BYTES: usize = 1 << 20;
 
+mod checks;
+mod unsent;
+
 fn gov5_block_fits_gossip(bytes: usize) -> bool {
     bytes <= MAX_GOV5_GOSSIP_BLOCK_BYTES
 }
@@ -1580,6 +1583,11 @@ pub struct NetworkService {
     /// Signature checks finished on the blocking pool, back to this task.
     consensus_msg_checked_tx: mpsc::UnboundedSender<ConsensusMsgChecked>,
     consensus_msg_checked_rx: mpsc::UnboundedReceiver<ConsensusMsgChecked>,
+    /// Checks before a consensus message is passed on or handed up.
+    message_checks: Option<checks::MessageChecks>,
+    unsent: unsent::Unsent,
+    /// Whether messages nobody took are offered again: with the checks on.
+    keep_unsent: bool,
     /// Outbound requests and the peer each went to.
     pending_consensus_msg_sends: HashMap<libp2p::request_response::OutboundRequestId, PeerId>,
     block_announce_topic_hash: gossipsub::TopicHash,
@@ -2179,6 +2187,9 @@ impl NetworkService {
             consensus_msg_slots: crate::consensus_msg::verify_slots(),
             consensus_msg_checked_tx,
             consensus_msg_checked_rx,
+            message_checks: None,
+            unsent: unsent::Unsent::default(),
+            keep_unsent: false,
             pending_consensus_msg_sends: HashMap::new(),
             block_announce_topic_hash,
             mempool_topic_hash,
@@ -2328,6 +2339,28 @@ impl NetworkService {
             .map_err(|e| NetworkError::Listen(e.to_string()))
     }
 
+    /// This node's PeerId.
+    pub fn local_peer_id(&self) -> PeerId {
+        *self.swarm.local_peer_id()
+    }
+
+    /// Drives the swarm until a listen address is ready (tests; before
+    /// [`Self::run`]).
+    #[doc(hidden)]
+    pub async fn wait_for_listen_addr(&mut self, timeout: Duration) -> Option<Multiaddr> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                    self.swarm.select_next_some().await
+                {
+                    break address;
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
     pub fn dial(&mut self, addr: Multiaddr) -> Result<(), NetworkError> {
         self.swarm
             .dial(addr)
@@ -2340,6 +2373,9 @@ impl NetworkService {
 
         let mut reconnect_interval = interval(Duration::from_secs(5));
         reconnect_interval.tick().await;
+        // The top of the loop has work of the clock.
+        let mut wake_interval = interval(checks::WAKE_EVERY);
+        wake_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut dht_refresh_interval = interval(Duration::from_secs(300));
         dht_refresh_interval.tick().await;
@@ -2412,6 +2448,9 @@ impl NetworkService {
                 self.handle_command(cmd);
             }
 
+            self.keep_checks_going();
+            self.offer_unsent(Instant::now());
+
             tokio::select! {
                 // Swarm first after the bounded command burst. If it is not
                 // ready, priority commands still win over the normal lane.
@@ -2443,6 +2482,10 @@ impl NetworkService {
                         }
                     }
                 }
+                (work, found) = checks::finished(&mut self.message_checks) => {
+                    self.finish_check(work, found);
+                }
+                _ = wake_interval.tick() => {}
                 Some(checked) = self.consensus_msg_checked_rx.recv() => {
                     self.finish_consensus_msg(checked);
                 }
@@ -2723,6 +2766,7 @@ impl NetworkService {
                 self.handle_mdns_event(event);
             }
             SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                self.note_connected(peer_id);
                 tracing::info!(%peer_id, "peer connected");
                 metrics::gauge!("n42_active_peer_connections").increment(1.0);
                 self.reconnection.on_connected(&peer_id);
@@ -3275,6 +3319,20 @@ impl NetworkService {
             }
             return;
         }
+        // A consensus message gets its report when its checks are done.
+        let (verdict, event) = match (verdict, event) {
+            (gossipsub::MessageAcceptance::Reject, event) => {
+                (gossipsub::MessageAcceptance::Reject, event)
+            }
+            (verdict, Some(event)) => {
+                let stale = verdict == gossipsub::MessageAcceptance::Ignore;
+                match self.queue_gossip_check(source, &message_id, stale, event) {
+                    Some(event) => (verdict, Some(event)),
+                    None => return,
+                }
+            }
+            nothing => nothing,
+        };
         // Profile 1 (AM36): the router holds the message until this report.
         // Every message gets exactly one, here; only Accept forwards it and
         // hands it to the node.
@@ -3716,6 +3774,16 @@ impl NetworkService {
                     request, channel, ..
                 } => {
                     metrics::counter!("n42_direct_messages_received").increment(1);
+                    if self.profile1.is_some() {
+                        // The native stream carries no message of a Profile-1
+                        // chain, and nothing on it would be checked.
+                        let _ = self
+                            .swarm
+                            .behaviour_mut()
+                            .consensus_direct
+                            .send_response(channel, ConsensusDirectResponse { accepted: false });
+                        return;
+                    }
                     match decode_consensus_message(&request.message_bytes) {
                         Ok(msg) => {
                             // Check if we should relay this proposal to our assigned targets
@@ -4523,10 +4591,12 @@ impl NetworkService {
                             "kind" => message.kind().as_str()
                         )
                         .increment(1);
-                        self.emit_event(NetworkEvent::Gov5H2Message {
-                            source: peer,
-                            message: Box::new(message),
-                        });
+                        if let Some(message) = self.queue_direct_check(peer, message) {
+                            self.emit_event(NetworkEvent::Gov5H2Message {
+                                source: peer,
+                                message: Box::new(message),
+                            });
+                        }
                     }
                     Err(error) => {
                         metrics::counter!("n42_gov5_h2_direct_rejected_total").increment(1);
@@ -5568,6 +5638,33 @@ impl NetworkService {
                     }
                 };
                 let ctx = ReceiveContext { identity, window };
+                if self.message_checks.is_some() {
+                    let admitted = self.consensus_msg_receiver.admit_timeout(
+                        peer,
+                        &request.0,
+                        Instant::now(),
+                        ctx,
+                        &committees,
+                    );
+                    let refused = match admitted {
+                        Err(code) => Some((channel, code)),
+                        Ok((envelope, keys)) => {
+                            let signer = crate::message_checks::claimed_signer(&envelope.message)
+                                .and_then(|signer| keys.get(usize::try_from(signer).ok()?));
+                            match signer {
+                                Some(key) => self
+                                    .queue_request_check(peer, *envelope, key.to_bytes(), channel)
+                                    .err()
+                                    .map(|channel| (channel, self.consensus_msg_receiver.busy())),
+                                None => Some((channel, crate::consensus_msg::RESULT_INVALID)),
+                            }
+                        }
+                    };
+                    if let Some((channel, code)) = refused {
+                        self.answer_consensus_msg(peer, channel, code, "admit");
+                    }
+                    return;
+                }
                 // The receiver picks the keys by the Timeout's view: on
                 // Profile 1 (every serving node) one set for every view.
                 match self.consensus_msg_receiver.receive(
@@ -5731,7 +5828,7 @@ impl NetworkService {
 
     /// The sender: this node's own Timeout to every connected peer not known
     /// to refuse the protocol or backed off for not replying.
-    fn send_consensus_msg(&mut self, envelope: H2V4Envelope) {
+    fn send_consensus_msg(&mut self, envelope: H2V4Envelope, except: Option<PeerId>) {
         if !self.consensus_msg_serving {
             return;
         }
@@ -5747,7 +5844,8 @@ impl NetworkService {
         // geneses) no peer is known as a validator, so a validator filter
         // would send nothing. A follower gives no reply and the sender's
         // back-off skips it after three sends.
-        let connected: Vec<PeerId> = self.swarm.connected_peers().copied().collect();
+        let mut connected: Vec<PeerId> = self.swarm.connected_peers().copied().collect();
+        connected.retain(|peer| Some(*peer) != except);
         let targets = self.consensus_msg_sender.targets(connected, Instant::now());
         for peer in &targets {
             let request_id = self.swarm.behaviour_mut().consensus_msg.send_request(
@@ -6279,6 +6377,10 @@ impl NetworkService {
                 // canonical payload over Gov5's reliable Rotor/direct stream.
                 // Direct delivery is required for leader/vote latency even
                 // while either GossipSub mesh is still converging.
+                let use_time = (
+                    crate::gossipsub::profile1::h2_message_view(&envelope.message),
+                    unsent::Until::of(&envelope.message),
+                );
                 match encode_gov5_gossip_message(&envelope.message) {
                     Ok(data) => {
                         metrics::counter!(
@@ -6286,27 +6388,18 @@ impl NetworkService {
                             "kind" => envelope.message.kind().as_str()
                         )
                         .increment(1);
-                        self.gossipsub_publish(
+                        let sent = self.send_h2_direct(&data);
+                        self.publish_h2(
+                            use_time,
                             gov5_h2_topic(envelope.identity.genesis_hash),
                             data.clone(),
-                            "Gov5 H2-v4 consensus message",
+                            Some(data),
                         );
-                        let direct_peers =
-                            self.h2_v4_direct_peers(&self.gov5_hotstuff_direct_peers);
-                        for peer in &direct_peers {
-                            self.swarm
-                                .behaviour_mut()
-                                .gov5_hotstuff_direct
-                                .send_request(
-                                    peer,
-                                    Gov5HotstuffDirectRequest { data: data.clone() },
-                                );
-                        }
                         metrics::counter!(
                             "n42_gov5_h2_direct_sent_total",
                             "kind" => envelope.message.kind().as_str()
                         )
-                        .increment(direct_peers.len() as u64);
+                        .increment(sent as u64);
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -6319,7 +6412,7 @@ impl NetworkService {
                 match encode_h2_v4_gossip(&envelope) {
                     Ok(data) => {
                         metrics::counter!("n42_h2_v4_messages_sent_total", "kind" => envelope.message.kind().as_str()).increment(1);
-                        self.gossipsub_publish(h2_v4_topic(), data, "H2-v4 consensus message");
+                        self.publish_h2(use_time, h2_v4_topic(), data, None);
                     }
                     Err(error) => {
                         tracing::warn!(target: "n42::interop::h2v4", %error, "failed to encode H2-v4 message")
@@ -6609,7 +6702,7 @@ impl NetworkService {
                     .insert(request_id, (peer, request));
             }
             NetworkCommand::SendConsensusMsg { envelope } => {
-                self.send_consensus_msg(envelope);
+                self.send_consensus_msg(envelope, None);
             }
             NetworkCommand::RequestViewReport { peer, nonce } => {
                 let request_id = self
@@ -7475,7 +7568,7 @@ mod tests {
             signature: n42_primitives::BlsSecretKey::random()
                 .unwrap()
                 .sign(b"honest vote"),
-            high_tc: None,
+            high_tc: crate::h2_wire::H2HighTc::Absent,
         }))
         .unwrap();
 
@@ -8458,7 +8551,7 @@ mod tests {
     /// are all handed up.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn profile1_direct_stream_hands_up_a_high_qc_at_or_above_the_view() {
-        use crate::h2_wire::{H2NewView, H2Timeout, H2TimeoutCertificate, H2Vote};
+        use crate::h2_wire::{H2HighTc, H2NewView, H2Timeout, H2TimeoutCertificate, H2Vote};
         let signature = n42_primitives::BlsSecretKey::random()
             .unwrap()
             .sign(b"am36");
@@ -8474,21 +8567,21 @@ mod tests {
                 high_qc: direct_test_qc(300),
                 sender: 0,
                 signature: signature.clone(),
-                high_tc: None,
+                high_tc: crate::h2_wire::H2HighTc::Absent,
             }),
             H2Message::Timeout(H2Timeout {
                 view: 301,
                 high_qc: direct_test_qc(304),
                 sender: 0,
                 signature: signature.clone(),
-                high_tc: Some(tc(300, 303)),
+                high_tc: H2HighTc::Certificate(tc(300, 303)),
             }),
             H2Message::Vote(H2Vote {
                 view: 302,
                 block_hash: B256::repeat_byte(0x45),
                 voter: 0,
                 signature: signature.clone(),
-                high_tc: Some(tc(301, 305)),
+                high_tc: H2HighTc::Certificate(tc(301, 305)),
             }),
             H2Message::NewView(H2NewView {
                 view: 303,

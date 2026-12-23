@@ -1,0 +1,637 @@
+//! Runs the checks of [`crate::message_checks`] in the network service: a
+//! consensus message of gossip or of a direct stream waits in its deliverer's
+//! queue, is checked on a worker thread, and only then gets its gossip verdict
+//! and goes up to the engine.
+
+use super::*;
+use crate::message_checks::{
+    Admit, After, Before, Budget, Checked, Counted, Engine, EngineMarks, Far, MessageVerifier,
+    PeerQueues, QueueCaps, Road, claimed_signer,
+};
+
+/// Checks that run at the same time.
+const WORKERS: usize = 4;
+/// Failed checks a peer may deliver at once, and per second after that.
+const FAILED_BURST: u32 = 32;
+const FAILED_PER_SECOND: f64 = 3.2;
+/// How often the loop of the service turns at least.
+pub(super) const WAKE_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Debug)]
+pub(super) struct Item {
+    envelope: H2V4Envelope,
+    road: Road,
+    /// The gossip message a verdict is owed for.
+    owed: Option<gossipsub::MessageId>,
+    /// Of a view already left: handed up, never passed on.
+    stale: bool,
+    /// The sender's signature was checked, the certificates were not.
+    sender_checked: bool,
+    /// Of a `/rpc/consensus_msg/1` request.
+    request: Option<Request>,
+    arrived: Instant,
+}
+
+impl Item {
+    /// The road as far as passing on goes: a message of a view already left
+    /// goes no further, so nothing is noted as passed on.
+    const fn way(&self) -> Road {
+        if self.stale { Road::Direct } else { self.road }
+    }
+}
+
+/// A Timeout that came by request.
+#[derive(Debug)]
+pub(super) struct Request {
+    /// The key of its signer in the committee of its view.
+    signer: [u8; 48],
+    /// Where the answer goes, until it is given.
+    channel: Option<libp2p::request_response::ResponseChannel<u8>>,
+}
+
+pub(super) type Work = (PeerId, bool, Item);
+
+/// What a worker found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Found {
+    All(Checked),
+    /// The sender's signature holds; the view is beyond the engine's window
+    /// and the certificates were NOT checked.
+    FarSender,
+}
+
+pub(super) struct MessageChecks {
+    verifier: Arc<dyn MessageVerifier>,
+    marks: Arc<EngineMarks>,
+    /// Peer ids of the configured members. Empty: no list, and every peer is
+    /// treated as a member (slowed, never cut).
+    members: HashSet<PeerId>,
+    queues: PeerQueues<Item>,
+    counted: Counted,
+    budget: Budget,
+    far: Far<Work>,
+    cut: HashSet<PeerId>,
+    running: usize,
+    done_tx: mpsc::UnboundedSender<(Work, Found)>,
+    done_rx: mpsc::UnboundedReceiver<(Work, Found)>,
+    ticked: Instant,
+    pause_logged: HashMap<PeerId, Instant>,
+    /// Members that connected while they were paused.
+    connected_paused: HashSet<PeerId>,
+}
+
+/// The next finished check; never ends when there are none.
+pub(super) async fn finished(checks: &mut Option<MessageChecks>) -> (Work, Found) {
+    if let Some(checks) = checks
+        && let Some(done) = checks.done_rx.recv().await
+    {
+        return done;
+    }
+    std::future::pending().await
+}
+
+impl NetworkService {
+    /// Turns the checks on (Profile 1 with an H2-v4 identity only). `members`
+    /// are the peer ids of the configured members.
+    pub fn check_messages(
+        &mut self,
+        verifier: Arc<dyn MessageVerifier>,
+        marks: Arc<EngineMarks>,
+        members: impl IntoIterator<Item = PeerId>,
+        caps: QueueCaps,
+    ) -> eyre::Result<()> {
+        if self.profile1.is_none() || self.h2_v4_identity.is_none() {
+            return Err(eyre::eyre!(
+                "message checks are for a Profile-1 node with an H2-v4 identity"
+            ));
+        }
+        let me = *self.swarm.local_peer_id();
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        self.message_checks = Some(MessageChecks {
+            verifier,
+            marks,
+            members: members.into_iter().filter(|peer| *peer != me).collect(),
+            queues: PeerQueues::new(caps),
+            counted: Counted::default(),
+            budget: Budget::new(FAILED_BURST, FAILED_PER_SECOND),
+            far: Far::default(),
+            cut: HashSet::new(),
+            running: 0,
+            done_tx,
+            done_rx,
+            ticked: Instant::now(),
+            pause_logged: HashMap::new(),
+            connected_paused: HashSet::new(),
+        });
+        self.keep_unsent = true;
+        Ok(())
+    }
+
+    /// Takes a consensus message of gossip for the checks; gives any other
+    /// event back.
+    pub(super) fn queue_gossip_check(
+        &mut self,
+        peer: PeerId,
+        id: &gossipsub::MessageId,
+        stale: bool,
+        event: NetworkEvent,
+    ) -> Option<NetworkEvent> {
+        let (Some(_), Some(identity)) = (&self.message_checks, self.h2_v4_identity) else {
+            return Some(event);
+        };
+        let (envelope, road) = match event {
+            NetworkEvent::H2V4Message { envelope, .. } => (*envelope, Road::H2V4Topic),
+            NetworkEvent::Gov5H2Message { message, .. } => {
+                (wrapped(identity, *message), Road::Gov5Topic)
+            }
+            other => return Some(other),
+        };
+        self.queue_check(peer, envelope, road, Some(id.clone()), stale, None);
+        None
+    }
+
+    /// Takes a Timeout of a `/rpc/consensus_msg/1` request for the checks;
+    /// gives the channel back when there is no room for it.
+    pub(super) fn queue_request_check(
+        &mut self,
+        peer: PeerId,
+        envelope: H2V4Envelope,
+        signer: [u8; 48],
+        channel: libp2p::request_response::ResponseChannel<u8>,
+    ) -> Result<(), libp2p::request_response::ResponseChannel<u8>> {
+        if !self.has_room(&peer) {
+            return Err(channel);
+        }
+        let request = Request {
+            signer,
+            channel: Some(channel),
+        };
+        self.queue_check(peer, envelope, Road::Request, None, false, Some(request));
+        Ok(())
+    }
+
+    /// Whether one more message of a direct stream fits. Nothing notes such a
+    /// message as seen, so one more than fits is refused before the queue: the
+    /// pause of a member acts on gossip alone.
+    fn has_room(&self, peer: &PeerId) -> bool {
+        self.message_checks.as_ref().is_some_and(|checks| {
+            let caps = checks.queues.caps();
+            let cap = if checks.is_member(peer) {
+                caps.member
+            } else {
+                caps.stranger
+            };
+            !checks.cut.contains(peer) && checks.queues.waiting(peer) < cap
+        })
+    }
+
+    /// Takes a consensus message of a direct stream for the checks; gives it
+    /// back when there are none.
+    pub(super) fn queue_direct_check(
+        &mut self,
+        peer: PeerId,
+        message: H2Message,
+    ) -> Option<H2Message> {
+        let (Some(_), Some(identity)) = (&self.message_checks, self.h2_v4_identity) else {
+            return Some(message);
+        };
+        if !self.has_room(&peer) {
+            metrics::counter!("n42_message_checks_direct_refused_total").increment(1);
+            return None;
+        }
+        self.queue_check(
+            peer,
+            wrapped(identity, message),
+            Road::Direct,
+            None,
+            false,
+            None,
+        );
+        None
+    }
+
+    fn queue_check(
+        &mut self,
+        peer: PeerId,
+        envelope: H2V4Envelope,
+        road: Road,
+        owed: Option<gossipsub::MessageId>,
+        stale: bool,
+        request: Option<Request>,
+    ) {
+        let Some(checks) = self.message_checks.as_mut() else {
+            return;
+        };
+        let member = checks.is_member(&peer);
+        let item = Item {
+            envelope,
+            road,
+            owed,
+            stale,
+            sender_checked: false,
+            request,
+            arrived: Instant::now(),
+        };
+        match checks.queues.push(peer, member, item) {
+            Admit::Queued => {}
+            Admit::Cut => self.cut_peer(peer, "queue"),
+            Admit::Pause => self.pause_member(peer),
+        }
+        self.run_checks();
+    }
+
+    /// The last resort against a member whose queue is full: its messages are
+    /// refused before gossip notes them, and reach this node through others.
+    fn pause_member(&mut self, peer: PeerId) {
+        metrics::counter!("n42_message_checks_member_paused_total").increment(1);
+        let now = Instant::now();
+        if let Some(checks) = self.message_checks.as_mut()
+            && checks
+                .pause_logged
+                .get(&peer)
+                .is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            checks.pause_logged.insert(peer, now);
+            tracing::error!(target: "n42::net::checks", %peer,
+                "ALARM: a configured member sends more consensus messages than can be checked; its gossip is refused until half of them are done (at most one line a minute)");
+        }
+        self.swarm.behaviour_mut().gossipsub.blacklist_peer(&peer);
+    }
+
+    /// Refuses a stranger for good. What it left in its queue is still served.
+    fn cut_peer(&mut self, peer: PeerId, reason: &'static str) {
+        let Some(checks) = self.message_checks.as_mut() else {
+            return;
+        };
+        if checks.cut.len() >= 4096 {
+            // The blacklist of gossipsub keeps them; this set only saves work.
+            checks.cut.clear();
+        }
+        if !checks.cut.insert(peer) {
+            return;
+        }
+        metrics::counter!("n42_message_checks_peer_cut_total", "reason" => reason).increment(1);
+        tracing::warn!(target: "n42::net::checks", %peer, reason,
+            "peer that is no configured member refused and disconnected");
+        self.swarm.behaviour_mut().gossipsub.blacklist_peer(&peer);
+        let _ = self.swarm.disconnect_peer_id(peer);
+    }
+
+    /// Starts checks up to [`WORKERS`]; answers at once what needs none.
+    fn run_checks(&mut self) {
+        loop {
+            let now = Instant::now();
+            let Some(checks) = self.message_checks.as_mut() else {
+                return;
+            };
+            if checks.running >= WORKERS {
+                break;
+            }
+            let budget = &checks.budget;
+            if let Some(work) = checks.far.next(now) {
+                checks.start(work);
+                continue;
+            }
+            let Some((peer, member, item)) = checks.queues.pop(|peer| budget.spent(peer, now))
+            else {
+                break;
+            };
+            let resumed = checks.queues.resumed();
+            let engine = checks.engine();
+            // Only the H2-v4 envelope has this field, and no vote's signature
+            // covers it: refused before anything is noted of the message.
+            let before = (item.envelope.changes_hash == B256::ZERO).then(|| {
+                checks
+                    .counted
+                    .before(&item.envelope.message, item.way(), engine, now)
+            });
+            match before {
+                None => self.refuse((peer, member, item), Checked::BadCertificate),
+                Some(Before::Known(after)) => {
+                    let mut work = (peer, member, item);
+                    self.answer_good(&mut work, after.pass_on);
+                    if after.hand_up {
+                        metrics::counter!("n42_message_checks_handed_up_again_total").increment(1);
+                    }
+                    self.use_good(work, after);
+                }
+                Some(Before::Check) => checks.start((peer, member, item)),
+            }
+            for peer in resumed {
+                self.swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .remove_blacklisted_peer(&peer);
+                // gossipsub told nothing of our topics to a peer that connected
+                // while it was refused, and does not do it later.
+                if let Some(checks) = self.message_checks.as_mut()
+                    && checks.connected_paused.remove(&peer)
+                {
+                    metrics::counter!("n42_message_checks_connected_anew_total").increment(1);
+                    let _ = self.swarm.disconnect_peer_id(peer);
+                }
+            }
+        }
+        if let Some(checks) = &self.message_checks {
+            metrics::gauge!("n42_message_checks_waiting").set(checks.queues.len() as f64);
+            metrics::gauge!("n42_message_checks_paused").set(checks.queues.paused() as f64);
+        }
+    }
+
+    /// A peer connected.
+    pub(super) fn note_connected(&mut self, peer: PeerId) {
+        if let Some(checks) = self.message_checks.as_mut()
+            && checks.queues.is_paused(&peer)
+        {
+            checks.connected_paused.insert(peer);
+        }
+    }
+
+    /// What must not wait for the swarm to fall silent: finished checks and
+    /// the work of the clock. Called in every turn of the service's loop.
+    pub(super) fn keep_checks_going(&mut self) {
+        while let Some((work, found)) = self
+            .message_checks
+            .as_mut()
+            .and_then(|checks| checks.done_rx.try_recv().ok())
+        {
+            self.finish_check(work, found);
+        }
+        let now = Instant::now();
+        if let Some(checks) = self.message_checks.as_mut()
+            && now.duration_since(checks.ticked) >= WAKE_EVERY
+        {
+            checks.ticked = now;
+            checks.counted.prune(checks.marks.view());
+        }
+        self.run_checks();
+    }
+
+    pub(super) fn finish_check(&mut self, mut work: Work, found: Found) {
+        use gossipsub::MessageAcceptance::Ignore;
+        let now = Instant::now();
+        let Some(checks) = self.message_checks.as_mut() else {
+            return;
+        };
+        checks.running -= 1;
+        let checked = match found {
+            Found::All(checked) => checked,
+            Found::FarSender => return self.keep_far(work),
+        };
+        metrics::counter!("n42_message_checks_total", "result" => checked.label()).increment(1);
+        let message = &work.2.envelope.message;
+        if work.2.sender_checked
+            && let Some(signer) = claimed_signer(message)
+        {
+            let view = crate::gossipsub::profile1::h2_message_view(message);
+            checks
+                .far
+                .finished(signer, view, checked == Checked::Good, now);
+        }
+        match checked {
+            Checked::Good if work.2.sender_checked => self.hand_up(work),
+            Checked::Good => {
+                let after = checks
+                    .counted
+                    .after(message, work.2.way(), checks.engine(), now);
+                self.answer_good(&mut work, after.pass_on);
+                self.use_good(work, after);
+            }
+            Checked::BadSender | Checked::BadCertificate => self.refuse(work, checked),
+            Checked::NotYet => {
+                // The set of the view is not known (never on a fixed
+                // membership): the engine buffers it or lets it go, and
+                // nothing is passed on. A Timeout of a request would go up as
+                // one whose signature was checked: not accepted now.
+                if let Some(request) = work.2.request.as_mut() {
+                    if let Some(channel) = request.channel.take() {
+                        let code = self.consensus_msg_receiver.busy();
+                        self.answer_consensus_msg(work.0, channel, code, "checked");
+                    }
+                    return;
+                }
+                self.answer(&mut work, Ignore);
+                self.hand_up(work);
+            }
+        }
+    }
+
+    /// A message that failed: charged to the peer that delivered it.
+    fn refuse(&mut self, mut work: Work, checked: Checked) {
+        let Some(checks) = self.message_checks.as_mut() else {
+            return;
+        };
+        let (peer, member) = (work.0, work.1);
+        let signer = claimed_signer(&work.2.envelope.message);
+        let now = Instant::now();
+        checks.budget.fail(peer, now);
+        let spent = checks.budget.spent(&peer, now);
+        // Beside a right signature a false certificate is refused without
+        // Reject. A PrepareQC and a Decide are nothing but their certificate.
+        let verdict = if checked == Checked::BadCertificate && signer.is_some() {
+            gossipsub::MessageAcceptance::Ignore
+        } else {
+            gossipsub::MessageAcceptance::Reject
+        };
+        tracing::debug!(target: "n42::net::checks", %peer, member, ?checked, ?signer,
+            "consensus message not used");
+        self.answer(&mut work, verdict);
+        if spent && !member {
+            self.cut_peer(peer, "failed checks");
+        }
+    }
+
+    /// A true message of a view the engine is far below: its certificate may
+    /// still move the view, but it is checked at most once a second for each
+    /// signer, and the message is not passed on.
+    fn keep_far(&mut self, mut work: Work) {
+        self.answer(&mut work, gossipsub::MessageAcceptance::Ignore);
+        let (peer, member, mut item) = work;
+        item.owed = None;
+        item.sender_checked = true;
+        let message = &item.envelope.message;
+        let view = crate::gossipsub::profile1::h2_message_view(message);
+        // A vote has no certificate and moves no view: the engine would drop it.
+        let vote = matches!(message, H2Message::Vote(_) | H2Message::CommitVote(_));
+        if let (Some(checks), Some(signer)) =
+            (self.message_checks.as_mut(), claimed_signer(message))
+            && (vote
+                || checks
+                    .far
+                    .wait(signer, peer, view, (peer, member, item))
+                    .is_some())
+        {
+            metrics::counter!("n42_message_checks_far_dropped_total").increment(1);
+        }
+    }
+
+    /// Says a good message again by request and hands it up, as `after` has it;
+    /// a repeat that differs from the copy known here gives way to that one.
+    fn use_good(&mut self, mut work: Work, after: After) {
+        if !after.pass_on_again && !after.hand_up {
+            return;
+        }
+        let message = &mut work.2.envelope.message;
+        let mut has_it = Some(work.0);
+        if let Some(checks) = &self.message_checks
+            && let Some(better) = checks.counted.better(message)
+        {
+            *message = better;
+            // Whoever sent the lower copy may not know this one.
+            has_it = None;
+        }
+        if after.pass_on_again {
+            self.pass_on_again(&work, has_it);
+        }
+        if after.hand_up {
+            self.hand_up(work);
+        }
+    }
+
+    fn hand_up(&mut self, (source, _, item): Work) {
+        let event = if let Some(request) = item.request {
+            NetworkEvent::ConsensusMsgTimeout {
+                source,
+                envelope: Box::new(item.envelope),
+                verified_key: request.signer,
+            }
+        } else if item.road == Road::H2V4Topic {
+            NetworkEvent::H2V4Message {
+                source,
+                envelope: Box::new(item.envelope),
+            }
+        } else {
+            NetworkEvent::Gov5H2Message {
+                source,
+                message: Box::new(item.envelope.message),
+            }
+        };
+        self.emit_event(event);
+    }
+
+    /// Sends a repeated Timeout of another member to every peer that serves
+    /// `/rpc/consensus_msg/1`, but not to the one that has it. What goes on is
+    /// what was checked: the HighTC, which nobody signed, stays behind.
+    fn pass_on_again(&mut self, (_, _, item): &Work, has_it: Option<PeerId>) {
+        let mut envelope = item.envelope.clone();
+        let H2Message::Timeout(timeout) = &mut envelope.message else {
+            return;
+        };
+        if self.my_validator_index == Some(timeout.sender) {
+            return;
+        }
+        timeout.high_tc = Default::default();
+        metrics::counter!("n42_message_checks_passed_on_again_total").increment(1);
+        self.send_consensus_msg(envelope, has_it);
+    }
+
+    /// Answers for a message whose checks all held. What gossip could not pass
+    /// on any more counts as not passed on: the next copy goes.
+    fn answer_good(&mut self, work: &mut Work, pass_on: bool) {
+        let verdict = if pass_on {
+            gossipsub::MessageAcceptance::Accept
+        } else {
+            gossipsub::MessageAcceptance::Ignore
+        };
+        if !self.answer(work, verdict)
+            && pass_on
+            && let Some(checks) = self.message_checks.as_mut()
+        {
+            checks
+                .counted
+                .not_passed_on(&work.2.envelope.message, work.2.way());
+        }
+    }
+
+    /// Gives gossip the verdict owed for a message, or the peer that asked its
+    /// answer: 1 for what gossip rejects, 0 for the rest. Returns whether gossip
+    /// passed it on.
+    fn answer(&mut self, work: &mut Work, verdict: gossipsub::MessageAcceptance) -> bool {
+        let (peer, _, item) = work;
+        metrics::histogram!("n42_message_checks_wait_ms")
+            .record(item.arrived.elapsed().as_secs_f64() * 1000.0);
+        if let Some(channel) = item.request.as_mut().and_then(|r| r.channel.take()) {
+            let taken = verdict != gossipsub::MessageAcceptance::Reject;
+            let code = self.consensus_msg_receiver.finish(taken);
+            self.answer_consensus_msg(*peer, channel, code, "checked");
+        }
+        let Some(id) = &item.owed else {
+            return false;
+        };
+        self.gossip_validation.record(verdict);
+        let label = match verdict {
+            gossipsub::MessageAcceptance::Accept => "accept",
+            gossipsub::MessageAcceptance::Reject => "reject",
+            gossipsub::MessageAcceptance::Ignore => "ignore",
+        };
+        metrics::counter!("n42_profile1_gossip_validation_total",
+            "verdict" => label, "topic" => "h2_checked")
+        .increment(1);
+        let accepted = verdict == gossipsub::MessageAcceptance::Accept;
+        let in_time = self
+            .swarm
+            .behaviour_mut()
+            .gossipsub
+            .report_message_validation_result(id, peer, verdict);
+        if accepted && !in_time {
+            // Out of gossip's cache: this node uses it, but does not pass it on.
+            metrics::counter!("n42_message_checks_late_verdict_total").increment(1);
+        }
+        accepted && in_time
+    }
+}
+
+impl MessageChecks {
+    fn is_member(&self, peer: &PeerId) -> bool {
+        self.members.is_empty() || self.members.contains(peer)
+    }
+
+    pub(super) fn engine(&self) -> Engine {
+        Engine {
+            view: self.marks.view(),
+            lock: self.marks.lock(),
+        }
+    }
+
+    fn start(&mut self, work: Work) {
+        self.running += 1;
+        let (verifier, done) = (self.verifier.clone(), self.done_tx.clone());
+        let engine_view = self.marks.view();
+        tokio::task::spawn_blocking(move || {
+            let check = || {
+                let item = &work.2;
+                let message = &item.envelope.message;
+                let far = claimed_signer(message).is_some()
+                    && crate::gossipsub::profile1::h2_message_view(message)
+                        > engine_view.saturating_add(n42_consensus::FUTURE_VIEW_WINDOW);
+                let sender = if item.sender_checked {
+                    Checked::Good
+                } else {
+                    verifier.sender(&item.envelope)
+                };
+                match sender {
+                    Checked::Good if far && !item.sender_checked => Found::FarSender,
+                    Checked::Good => Found::All(verifier.certificates(&item.envelope)),
+                    other => Found::All(other),
+                }
+            };
+            // A panic must not keep the place of this check for ever.
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+                .unwrap_or_else(|_| {
+                    metrics::counter!("n42_message_checks_panicked_total").increment(1);
+                    tracing::error!(target: "n42::net::checks", peer = %work.0,
+                        "the check of a consensus message panicked; the message is not used");
+                    Found::All(Checked::BadCertificate)
+                });
+            let _ = done.send((work, found));
+        });
+    }
+}
+
+const fn wrapped(identity: H2V4ChainIdentity, message: H2Message) -> H2V4Envelope {
+    H2V4Envelope {
+        identity,
+        changes_hash: B256::ZERO,
+        message,
+    }
+}

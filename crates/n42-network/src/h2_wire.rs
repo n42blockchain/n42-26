@@ -8,15 +8,15 @@
 
 use alloy_primitives::B256;
 use n42_primitives::BlsSignature;
-use n42_primitives::consensus::h2_qc::{
-    H2_QC_MAX_BITMAP as MAX_BITMAP, H2_QC_MAX_SIGNATURE as MAX_SIGNATURE, H2QcWireError,
-};
 /// The QC type and its strict decoder live in `n42-primitives` so a light
 /// client can use them without this crate; the paths here are unchanged.
 pub use n42_primitives::consensus::h2_qc::H2QuorumCertificate;
+use n42_primitives::consensus::h2_qc::{
+    H2_QC_MAX_BITMAP as MAX_BITMAP, H2_QC_MAX_SIGNATURE as MAX_SIGNATURE, H2QcWireError,
+};
 
 const MAX_ENVELOPE_PAYLOAD: usize = 8 * 1024;
-const MAX_QC: usize = 2 * 1024;
+pub(crate) const MAX_QC: usize = 2 * 1024;
 const MAX_HIGH_TC: usize = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,13 +87,65 @@ pub struct H2Proposal {
     pub tx_root_hash: B256,
 }
 
+/// The optional HighTC beside a vote or a Timeout.
+///
+/// The sender does not sign it, so whoever passes the message on can change
+/// it. A damaged one therefore says nothing against the message: it is no
+/// HighTC, and the vote or Timeout beside it counts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum H2HighTc {
+    #[default]
+    Absent,
+    Certificate(H2TimeoutCertificate),
+    /// Bytes that are not a TC, or a TC naming view 2^64-1 (AM34 item 3), kept
+    /// as they came, so that the message re-encodes to the bytes received.
+    Malformed(Vec<u8>),
+}
+
+impl H2HighTc {
+    /// The certificate, if there is one with the right form. Its signature is
+    /// not checked.
+    pub const fn certificate(&self) -> Option<&H2TimeoutCertificate> {
+        match self {
+            Self::Certificate(tc) => Some(tc),
+            Self::Absent | Self::Malformed(_) => None,
+        }
+    }
+
+    fn decode(data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::Absent;
+        }
+        match decode_tc(data) {
+            Ok(tc)
+                if n42_consensus::certifiable_view(tc.view)
+                    && n42_consensus::certifiable_view(tc.high_qc.view) =>
+            {
+                Self::Certificate(tc)
+            }
+            _ => {
+                metrics::counter!("n42_h2_malformed_high_tc_total").increment(1);
+                Self::Malformed(data.to_vec())
+            }
+        }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, H2WireError> {
+        match self {
+            Self::Absent => Ok(Vec::new()),
+            Self::Certificate(tc) => encode_high_tc(tc),
+            Self::Malformed(raw) => Ok(raw.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct H2Vote {
     pub view: u64,
     pub block_hash: B256,
     pub voter: u32,
     pub signature: BlsSignature,
-    pub high_tc: Option<H2TimeoutCertificate>,
+    pub high_tc: H2HighTc,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,7 +161,7 @@ pub struct H2Timeout {
     pub high_qc: H2QuorumCertificate,
     pub sender: u32,
     pub signature: BlsSignature,
-    pub high_tc: Option<H2TimeoutCertificate>,
+    pub high_tc: H2HighTc,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -342,9 +394,9 @@ fn decode_vote_payload(data: &[u8]) -> Result<H2Vote, H2WireError> {
     let signature = read_signature(data, &mut offset)?;
     // Older gov5 messages omitted the optional trailing field.
     let high_tc = if offset == data.len() {
-        None
+        H2HighTc::Absent
     } else {
-        decode_optional_tc(read_bytes_at(data, &mut offset, MAX_HIGH_TC)?)?
+        H2HighTc::decode(read_bytes_at(data, &mut offset, MAX_HIGH_TC)?)
     };
     finish(data, offset)?;
     Ok(H2Vote {
@@ -357,17 +409,13 @@ fn decode_vote_payload(data: &[u8]) -> Result<H2Vote, H2WireError> {
 }
 
 fn encode_vote_payload(value: &H2Vote) -> Result<Vec<u8>, H2WireError> {
-    let high_tc = value.high_tc.as_ref().map(encode_high_tc).transpose()?;
+    let high_tc = value.high_tc.encode()?;
     let mut out = Vec::new();
     out.extend_from_slice(&value.view.to_le_bytes());
     put_limited_bytes(&mut out, value.block_hash.as_slice(), 32)?;
     out.extend_from_slice(&value.voter.to_le_bytes());
     put_signature(&mut out, &value.signature)?;
-    put_limited_bytes(
-        &mut out,
-        high_tc.as_deref().unwrap_or_default(),
-        MAX_HIGH_TC,
-    )?;
+    put_limited_bytes(&mut out, &high_tc, MAX_HIGH_TC)?;
     Ok(out)
 }
 
@@ -398,9 +446,9 @@ fn decode_timeout(data: &[u8]) -> Result<H2Timeout, H2WireError> {
     let sender = read_u32(data, &mut offset)?;
     let signature = read_signature(data, &mut offset)?;
     let high_tc = if offset == data.len() {
-        None
+        H2HighTc::Absent
     } else {
-        decode_optional_tc(read_bytes_at(data, &mut offset, MAX_HIGH_TC)?)?
+        H2HighTc::decode(read_bytes_at(data, &mut offset, MAX_HIGH_TC)?)
     };
     finish(data, offset)?;
     Ok(H2Timeout {
@@ -414,17 +462,13 @@ fn decode_timeout(data: &[u8]) -> Result<H2Timeout, H2WireError> {
 
 fn encode_timeout(value: &H2Timeout) -> Result<Vec<u8>, H2WireError> {
     let high_qc = encode_qc(&value.high_qc)?;
-    let high_tc = value.high_tc.as_ref().map(encode_high_tc).transpose()?;
+    let high_tc = value.high_tc.encode()?;
     let mut out = Vec::new();
     out.extend_from_slice(&value.view.to_le_bytes());
     put_limited_bytes(&mut out, &high_qc, MAX_QC)?;
     out.extend_from_slice(&value.sender.to_le_bytes());
     put_signature(&mut out, &value.signature)?;
-    put_limited_bytes(
-        &mut out,
-        high_tc.as_deref().unwrap_or_default(),
-        MAX_HIGH_TC,
-    )?;
+    put_limited_bytes(&mut out, &high_tc, MAX_HIGH_TC)?;
     Ok(out)
 }
 
@@ -514,14 +558,6 @@ fn encode_qc(value: &H2QuorumCertificate) -> Result<Vec<u8>, H2WireError> {
     Ok(out)
 }
 
-fn decode_optional_tc(data: &[u8]) -> Result<Option<H2TimeoutCertificate>, H2WireError> {
-    if data.is_empty() {
-        Ok(None)
-    } else {
-        decode_tc(data).map(Some)
-    }
-}
-
 fn decode_tc(data: &[u8]) -> Result<H2TimeoutCertificate, H2WireError> {
     let mut offset = 0;
     let view = read_u64(data, &mut offset)?;
@@ -564,7 +600,9 @@ fn encode_high_tc(value: &H2TimeoutCertificate) -> Result<Vec<u8>, H2WireError> 
 }
 
 fn validate_bitmap(bitmap: &[u8]) -> Result<(), H2WireError> {
-    Ok(n42_primitives::consensus::h2_qc::validate_h2_bitmap(bitmap)?)
+    Ok(n42_primitives::consensus::h2_qc::validate_h2_bitmap(
+        bitmap,
+    )?)
 }
 
 fn encode_envelope(kind: H2MessageKind, payload: &[u8]) -> Result<Vec<u8>, H2WireError> {
@@ -841,7 +879,7 @@ mod tests {
         };
         assert_eq!(vote.view, 0x2122_2324_2526_2728);
         assert_eq!(vote.block_hash, B256::repeat_byte(0xbb));
-        assert!(vote.high_tc.is_some());
+        assert!(vote.high_tc.certificate().is_some());
     }
 
     #[test]
@@ -852,10 +890,10 @@ mod tests {
             H2Message::Vote(vote) => vote,
             _ => unreachable!("fixture is a vote"),
         };
-        vote.high_tc
-            .as_mut()
-            .expect("fixture carries HighTC")
-            .aggregate_signature = vec![0; MAX_SIGNATURE + 1];
+        let H2HighTc::Certificate(high_tc) = &mut vote.high_tc else {
+            panic!("fixture carries HighTC");
+        };
+        high_tc.aggregate_signature = vec![0; MAX_SIGNATURE + 1];
         assert_eq!(
             encode_vote(&vote),
             Err(H2WireError::FieldTooLarge {
@@ -863,6 +901,69 @@ mod tests {
                 max: MAX_SIGNATURE,
             })
         );
+    }
+
+    /// A damaged HighTC beside a vote, a commit vote or a Timeout is no HighTC;
+    /// the message decodes, keeps its other fields and re-encodes to the bytes
+    /// received (the H2-v4 envelope compares them). A damaged outer form is
+    /// still refused.
+    #[test]
+    fn a_malformed_high_tc_does_not_spoil_the_message() {
+        let vote = match decode_gov5_gossip_message(
+            &hex::decode(fixture().vote_gossip_hex).expect("fixture hex"),
+        ) {
+            Ok(H2Message::Vote(vote)) => vote,
+            other => panic!("fixture is a vote: {other:?}"),
+        };
+        let high_tc = vote.high_tc.certificate().expect("fixture carries one");
+        let good = encode_tc(high_tc).unwrap();
+        let bitmap_at = 8 + 4 + high_tc.aggregate_signature.len() + 4;
+        let mut wrong_width = good.clone();
+        wrong_width[bitmap_at] = wrong_width[bitmap_at].wrapping_add(64);
+        let mut long_signature = good[..8].to_vec();
+        put_bytes(&mut long_signature, &[1; MAX_SIGNATURE + 1]).unwrap();
+        long_signature.extend_from_slice(&good[bitmap_at - 4..]);
+        let mut last_view = good.clone();
+        last_view[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut last_high_qc = high_tc.clone();
+        last_high_qc.high_qc.view = u64::MAX;
+        let mut trailing = good.clone();
+        trailing.push(0);
+        let damaged = [
+            wrong_width,
+            long_signature,
+            last_view,
+            encode_tc(&last_high_qc).unwrap(),
+            trailing,
+            good[..good.len() - 1].to_vec(),
+            vec![0xff],
+        ];
+        for raw in damaged {
+            let vote = H2Vote {
+                high_tc: H2HighTc::Malformed(raw.clone()),
+                ..vote.clone()
+            };
+            let timeout = H2Message::Timeout(H2Timeout {
+                view: vote.view,
+                high_qc: high_tc.high_qc.clone(),
+                sender: vote.voter,
+                signature: vote.signature.clone(),
+                high_tc: H2HighTc::Malformed(raw),
+            });
+            for message in [
+                H2Message::Vote(vote.clone()),
+                H2Message::CommitVote(vote),
+                timeout,
+            ] {
+                let wire = encode_message(&message).unwrap();
+                assert_eq!(decode_message(&wire).unwrap(), message);
+                assert_eq!(encode_message(&message).unwrap(), wire);
+                assert!(crate::gossipsub::profile1::h2_fields_in_range(&message).is_ok());
+                let mut longer = wire;
+                longer.push(0);
+                assert!(decode_message(&longer).is_err(), "outer form");
+            }
+        }
     }
 
     #[test]

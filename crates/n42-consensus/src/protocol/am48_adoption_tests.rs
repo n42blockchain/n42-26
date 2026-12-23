@@ -355,15 +355,61 @@ fn current_timeout_high_qc() {
     }
 }
 
-/// N7: a current-view Timeout whose sender signature fails still carries
-/// a self-authenticating QC: above V it enters q + 1.
+/// Nothing of a forged message is used: a real QC in a Timeout whose sender
+/// signature fails changes neither lock nor view, whether the Timeout is late,
+/// current, inside the buffering window or beyond it. The same Timeout with
+/// the right signature then counts, so the forged one used nothing up.
 #[test]
-fn current_timeout_bad_signature_high_qc_above_view() {
+fn a_forged_timeout_gives_its_real_qc_to_nobody() {
+    let far = V + super::state_machine::FUTURE_VIEW_WINDOW + 10;
+    for view in [V - 1, V, V + 1, far] {
+        for q in [7, V, 12] {
+            let mut node = Node::follower(5);
+            let good = timeout(view, node.other(), node.qc(q), &node.sks);
+            let mut forged = good.clone();
+            forged.signature = node.sks[0].sign(b"not a timeout");
+            let _ = node.deliver(ConsensusMessage::Timeout(forged));
+            assert_eq!(node.state(), (V, 5, KEPT), "view {view}, q = {q}");
+            node.deliver(ConsensusMessage::Timeout(good)).unwrap();
+            assert_eq!(
+                node.engine.locked_qc().view,
+                q,
+                "the real one: view {view}, q = {q}"
+            );
+        }
+    }
+}
+
+/// The same for a Proposal: late, future, beyond the window, and one refused
+/// because its justify is not below its view.
+#[test]
+fn a_forged_proposal_gives_its_real_qcs_to_nobody() {
+    let far = V + super::state_machine::FUTURE_VIEW_WINDOW + 10;
+    for (view, q) in [(V - 1, 7), (V + 1, 7), (V + 1, V), (far, 12), (V - 1, 12)] {
+        let mut node = Node::follower(5);
+        let leader = node.engine.leader_index_of_view(view);
+        let good = proposal(view, node.qc(q), None, leader, &node.sks);
+        let mut forged = good.clone();
+        forged.signature = node.sks[(leader as usize + 1) % 4].sign(b"not a proposal");
+        let _ = node.deliver(ConsensusMessage::Proposal(forged));
+        assert_eq!(node.state(), (V, 5, KEPT), "view {view}, q = {q}");
+        let _ = node.deliver(ConsensusMessage::Proposal(good));
+        assert_eq!(
+            node.engine.locked_qc().view,
+            q,
+            "the real one: view {view}, q = {q}"
+        );
+    }
+    // A late one with the piggybacked PrepareQC of its own view.
     let mut node = Node::follower(5);
-    let mut msg = timeout(V, node.other(), node.qc(12), &node.sks);
-    msg.signature = node.sks[0].sign(b"not a timeout");
-    assert!(node.deliver(ConsensusMessage::Timeout(msg)).is_err());
-    assert_eq!(node.state(), (13, 12, RESET));
+    let leader = node.engine.leader_index_of_view(8);
+    let good = proposal(8, node.qc(7), Some(node.qc(8)), leader, &node.sks);
+    let mut forged = good.clone();
+    forged.signature = node.sks[(leader as usize + 1) % 4].sign(b"not a proposal");
+    let _ = node.deliver(ConsensusMessage::Proposal(forged));
+    assert_eq!(node.state(), (V, 5, KEPT));
+    let _ = node.deliver(ConsensusMessage::Proposal(good));
+    assert_eq!(node.engine.locked_qc().view, 8);
 }
 
 /// A future Timeout (carrier above V, inside the window): q < V in place
@@ -383,26 +429,14 @@ fn future_timeout_high_qc() {
     }
 }
 
-/// N7 on a future Timeout with a bad sender signature (n42-52's carrier
-/// rule): a QC of V is taken in place, a QC above V still enters q + 1.
-#[test]
-fn future_timeout_bad_signature_qc_of_view() {
-    for (q, expected) in [(V, (V, V, KEPT)), (12, (13, 12, RESET))] {
-        let mut node = Node::follower(5);
-        let mut msg = timeout(V + 1, node.other(), node.qc(q), &node.sks);
-        msg.signature = node.sks[0].sign(b"not a timeout");
-        assert!(node.deliver(ConsensusMessage::Timeout(msg)).is_err());
-        assert_eq!(node.state(), expected, "q = {q}");
-    }
-}
-
 // ── n42-52's carrier rule: a real QC(V) in a carrier that is itself
-// rejected does not move the node; a verified QC above V still does ──
+// rejected does not move the node; from a Timeout or Proposal whose signature
+// fails it is not used at all ──
 
 /// (a) A future Proposal(V + 1, justify QC(V)) with a garbage proposer
-/// signature: in place. The same proposal correctly signed by V + 1's
+/// signature: not used. The same proposal correctly signed by V + 1's
 /// leader moves the node to V + 1; a garbage-signed one whose justify is
-/// above V still enters q + 1.
+/// above V moves nothing either.
 #[test]
 fn carrier_rule_future_proposal() {
     let mut node = Node::follower(5);
@@ -410,7 +444,7 @@ fn carrier_rule_future_proposal() {
     let mut p = proposal(V + 1, node.qc(V), None, leader, &node.sks);
     p.signature = node.sks[(leader as usize + 1) % 4].sign(b"not a proposal");
     let _ = node.deliver(ConsensusMessage::Proposal(p));
-    assert_eq!(node.state(), (V, V, KEPT), "garbage signature, q == V");
+    assert_eq!(node.state(), (V, 5, KEPT), "garbage signature, q == V");
 
     let mut node = Node::follower(5);
     let p = proposal(V + 1, node.qc(V), None, leader, &node.sks);
@@ -426,19 +460,20 @@ fn carrier_rule_future_proposal() {
     let mut p = proposal(13, node.qc(12), None, leader, &node.sks);
     p.signature = node.sks[(leader as usize + 1) % 4].sign(b"not a proposal");
     let _ = node.deliver(ConsensusMessage::Proposal(p));
-    assert_eq!(node.state(), (13, 12, RESET), "garbage signature, q > V");
+    assert_eq!(node.state(), (V, 5, KEPT), "garbage signature, q > V");
 }
 
 /// (b) A Timeout beyond the buffering window carrying QC(V) with a bad
-/// signature: in place; with a valid signature it moves to V + 1; a bad
-/// signature over a QC above V still enters q + 1.
+/// signature: not used; with a valid signature it moves to V + 1; a bad
+/// signature over a QC above V moves nothing either.
 #[test]
 fn carrier_rule_timeout_beyond_window() {
     let far = V + super::state_machine::FUTURE_VIEW_WINDOW + 10;
     for (q, bad, expected) in [
-        (V, true, (V, V, KEPT)),
+        (V, true, (V, 5, KEPT)),
         (V, false, (V + 1, V, RESET)),
-        (12, true, (13, 12, RESET)),
+        (12, true, (V, 5, KEPT)),
+        (12, false, (13, 12, RESET)),
     ] {
         let mut node = Node::follower(5);
         let mut msg = timeout(far, node.other(), node.qc(q), &node.sks);

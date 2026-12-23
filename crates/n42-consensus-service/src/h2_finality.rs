@@ -1,8 +1,10 @@
 //! Read-only verification of chain-bound gov5 H2-v4 consensus traffic.
 
 use alloy_primitives::B256;
+use n42_consensus::protocol::good_signatures::check_once;
 use n42_consensus::protocol::quorum::{ConsensusSigningProfile, commit_changes_hash_admissible};
 use n42_consensus::{LeaderSchedule, ValidatorSet, certifiable_view};
+use n42_network::gossipsub::profile1::h2_message_view;
 use n42_network::h2_v4::{
     H2V4Envelope, commit_signing_message, new_view_signing_message, proposal_signing_message,
     timeout_signing_message, vote_signing_message,
@@ -167,9 +169,12 @@ fn verify_decide_fields(decide: &H2Decide) -> Result<(), H2V4FinalityError> {
 }
 
 /// Cryptographically validates one H2-v4 message without mutating consensus
-/// state. This is the admission gate for mixed-client shadow traffic: sender
-/// signatures, quorum certificates, timeout certificates, leader selection,
-/// and wrapper identities are checked under the Gov5 H2-v4 POP domain.
+/// state: [`verify_h2_v4_sender`], then [`verify_h2_v4_certificates`], under
+/// the Gov5 H2-v4 POP domain.
+///
+/// The HighTC beside a vote or a Timeout is not looked at: no signature
+/// covers it, nothing here uses it, and a false one must not spoil a true
+/// message.
 ///
 /// Leaders and the view a NewView's TC leads to follow `schedule`, the
 /// process's [`n42_consensus::leader_schedule`] in a node; `epoch_length` is
@@ -181,23 +186,101 @@ pub fn verify_h2_v4_shadow_message(
     schedule: LeaderSchedule,
     epoch_length: u64,
 ) -> Result<H2V4ShadowProof, H2V4ShadowError> {
+    verify_h2_v4_sender(envelope, validator_set, schedule)?;
+    verify_h2_v4_certificates(envelope, validator_set, schedule, epoch_length)?;
+    Ok(H2V4ShadowProof {
+        kind: envelope.message.kind(),
+        view: h2_message_view(&envelope.message),
+    })
+}
+
+/// The sender's part: it is the leader where the message is a leader's, and
+/// its signature holds. A PrepareQC and a Decide have no sender.
+pub fn verify_h2_v4_sender(
+    envelope: &H2V4Envelope,
+    validator_set: &ValidatorSet,
+    schedule: LeaderSchedule,
+) -> Result<(), H2V4ShadowError> {
     let identity = envelope.identity;
     let changes_hash = envelope.changes_hash;
-    let (kind, view) = match &envelope.message {
+    let (kind, signer, signature, signed) = match &envelope.message {
         H2Message::Proposal(proposal) => {
-            verify_leader("Proposal", proposal.view, proposal.proposer, validator_set, schedule.tenure)?;
-            verify_single_signature(
+            verify_leader(
+                "Proposal",
+                proposal.view,
+                proposal.proposer,
+                validator_set,
+                schedule.tenure,
+            )?;
+            (
                 "Proposal",
                 proposal.proposer,
                 &proposal.signature,
-                &proposal_signing_message(
+                proposal_signing_message(
                     identity,
                     proposal.view,
                     proposal.block_hash,
                     changes_hash,
-                ),
+                )
+                .to_vec(),
+            )
+        }
+        H2Message::Vote(vote) => (
+            "Vote",
+            vote.voter,
+            &vote.signature,
+            vote_signing_message(identity, vote.view, vote.block_hash).to_vec(),
+        ),
+        H2Message::CommitVote(vote) => {
+            if !zero_changes_hash(identity, changes_hash) {
+                return Err(H2V4ShadowError::NonZeroChangesHash {
+                    component: "CommitVote",
+                });
+            }
+            (
+                "CommitVote",
+                vote.voter,
+                &vote.signature,
+                commit_signing_message(identity, vote.view, vote.block_hash, changes_hash).to_vec(),
+            )
+        }
+        H2Message::Timeout(timeout) => (
+            "Timeout",
+            timeout.sender,
+            &timeout.signature,
+            timeout_signing_message(identity, timeout.view).to_vec(),
+        ),
+        H2Message::NewView(new_view) => {
+            verify_leader(
+                "NewView",
+                new_view.view,
+                new_view.leader,
                 validator_set,
+                schedule.tenure,
             )?;
+            (
+                "NewView",
+                new_view.leader,
+                &new_view.signature,
+                new_view_signing_message(identity, new_view.view).to_vec(),
+            )
+        }
+        H2Message::PrepareQc(_) | H2Message::Decide(_) => return Ok(()),
+    };
+    verify_single_signature(kind, signer, signature, &signed, validator_set)
+}
+
+/// The certificates that belong to the message.
+pub fn verify_h2_v4_certificates(
+    envelope: &H2V4Envelope,
+    validator_set: &ValidatorSet,
+    schedule: LeaderSchedule,
+    epoch_length: u64,
+) -> Result<(), H2V4ShadowError> {
+    let identity = envelope.identity;
+    let changes_hash = envelope.changes_hash;
+    match &envelope.message {
+        H2Message::Proposal(proposal) => {
             verify_embedded_qc(
                 "Proposal JustifyQC",
                 &proposal.justify_qc,
@@ -206,106 +289,31 @@ pub fn verify_h2_v4_shadow_message(
                 validator_set,
                 true,
             )?;
-            if let Some(prepare_qc) = &proposal.prepare_qc {
-                verify_qc(
-                    "Proposal PrepareQC",
-                    prepare_qc,
-                    &[
-                        vote_signing_message(identity, prepare_qc.view, prepare_qc.block_hash)
-                            .as_slice(),
-                    ],
-                    validator_set,
-                )?;
+            if let Some(qc) = &proposal.prepare_qc {
+                let vote = vote_signing_message(identity, qc.view, qc.block_hash);
+                verify_qc("Proposal PrepareQC", qc, &[vote.as_slice()], validator_set)?;
             }
-            (H2MessageKind::Proposal, proposal.view)
+            Ok(())
         }
-        H2Message::Vote(vote) => {
-            verify_single_signature(
-                "Vote",
-                vote.voter,
-                &vote.signature,
-                &vote_signing_message(identity, vote.view, vote.block_hash),
-                validator_set,
-            )?;
-            if let Some(high_tc) = &vote.high_tc {
-                verify_tc(
-                    "Vote HighTC",
-                    high_tc,
-                    identity,
-                    changes_hash,
-                    validator_set,
-                )?;
-            }
-            (H2MessageKind::Vote, vote.view)
-        }
-        H2Message::CommitVote(vote) => {
-            if !zero_changes_hash(identity, changes_hash) {
-                return Err(H2V4ShadowError::NonZeroChangesHash {
-                    component: "CommitVote",
-                });
-            }
-            verify_single_signature(
-                "CommitVote",
-                vote.voter,
-                &vote.signature,
-                &commit_signing_message(identity, vote.view, vote.block_hash, changes_hash),
-                validator_set,
-            )?;
-            if let Some(high_tc) = &vote.high_tc {
-                verify_tc(
-                    "CommitVote HighTC",
-                    high_tc,
-                    identity,
-                    changes_hash,
-                    validator_set,
-                )?;
-            }
-            (H2MessageKind::CommitVote, vote.view)
-        }
+        H2Message::Vote(_) | H2Message::CommitVote(_) => Ok(()),
         H2Message::PrepareQc(prepare) => {
             if prepare.view != prepare.qc.view || prepare.block_hash != prepare.qc.block_hash {
                 return Err(H2V4ShadowError::FieldMismatch {
                     component: "PrepareQC",
                 });
             }
-            let message = vote_signing_message(identity, prepare.view, prepare.block_hash);
-            verify_qc(
-                "PrepareQC",
-                &prepare.qc,
-                &[message.as_slice()],
-                validator_set,
-            )?;
-            (H2MessageKind::PrepareQc, prepare.view)
+            let vote = vote_signing_message(identity, prepare.view, prepare.block_hash);
+            verify_qc("PrepareQC", &prepare.qc, &[vote.as_slice()], validator_set)
         }
-        H2Message::Timeout(timeout) => {
-            verify_single_signature(
-                "Timeout",
-                timeout.sender,
-                &timeout.signature,
-                &timeout_signing_message(identity, timeout.view),
-                validator_set,
-            )?;
-            verify_embedded_qc(
-                "Timeout HighQC",
-                &timeout.high_qc,
-                identity,
-                changes_hash,
-                validator_set,
-                true,
-            )?;
-            if let Some(high_tc) = &timeout.high_tc {
-                verify_tc(
-                    "Timeout HighTC",
-                    high_tc,
-                    identity,
-                    changes_hash,
-                    validator_set,
-                )?;
-            }
-            (H2MessageKind::Timeout, timeout.view)
-        }
+        H2Message::Timeout(timeout) => verify_embedded_qc(
+            "Timeout HighQC",
+            &timeout.high_qc,
+            identity,
+            changes_hash,
+            validator_set,
+            true,
+        ),
         H2Message::NewView(new_view) => {
-            verify_leader("NewView", new_view.view, new_view.leader, validator_set, schedule.tenure)?;
             // AM34: the view after a TC for 2^64-1 is undefined.
             if !certifiable_view(new_view.timeout_certificate.view) {
                 return Err(H2V4ShadowError::LastView {
@@ -322,21 +330,13 @@ pub fn verify_h2_v4_shadow_message(
                     component: "NewView TimeoutCertificate",
                 });
             }
-            verify_single_signature(
-                "NewView",
-                new_view.leader,
-                &new_view.signature,
-                &new_view_signing_message(identity, new_view.view),
-                validator_set,
-            )?;
             verify_tc(
                 "NewView TimeoutCertificate",
                 &new_view.timeout_certificate,
                 identity,
                 changes_hash,
                 validator_set,
-            )?;
-            (H2MessageKind::NewView, new_view.view)
+            )
         }
         H2Message::Decide(decide) => {
             if decide.view != decide.commit_qc.view
@@ -351,18 +351,16 @@ pub fn verify_h2_v4_shadow_message(
                     component: "Decide CommitQC",
                 });
             }
-            let message =
+            let commit =
                 commit_signing_message(identity, decide.view, decide.block_hash, changes_hash);
             verify_qc(
                 "Decide CommitQC",
                 &decide.commit_qc,
-                &[message.as_slice()],
+                &[commit.as_slice()],
                 validator_set,
-            )?;
-            (H2MessageKind::Decide, decide.view)
+            )
         }
-    };
-    Ok(H2V4ShadowProof { kind, view })
+    }
 }
 
 fn verify_leader(
@@ -406,8 +404,11 @@ fn verify_single_signature(
                 index,
                 set_size: validator_set.len(),
             })?;
-    AggregateSignature::verify_h2_v4_aggregate(message, signature, &[public_key])
-        .map_err(|_| H2V4ShadowError::InvalidSignature { component })
+    check_once(&[public_key], message, signature, || {
+        AggregateSignature::verify_h2_v4_aggregate(message, signature, &[public_key]).is_ok()
+    })
+    .then_some(())
+    .ok_or(H2V4ShadowError::InvalidSignature { component })
 }
 
 fn verify_embedded_qc(
@@ -508,7 +509,9 @@ fn verify_qc(
     let signature = BlsSignature::from_bytes(&signature_bytes)
         .map_err(|_| H2V4ShadowError::InvalidSignature { component })?;
     if messages.iter().any(|message| {
-        AggregateSignature::verify_h2_v4_aggregate(message, &signature, &public_keys).is_ok()
+        check_once(&public_keys, message, &signature, || {
+            AggregateSignature::verify_h2_v4_aggregate(message, &signature, &public_keys).is_ok()
+        })
     }) {
         Ok(())
     } else {
@@ -516,11 +519,12 @@ fn verify_qc(
     }
 }
 
+/// The one form every client sends (`qc_to_h2` of the bridge).
 fn is_canonical_genesis_qc(qc: &H2QuorumCertificate) -> bool {
     qc.view == 0
         && qc.block_hash == B256::ZERO
         && qc.aggregate_signature.is_empty()
-        && qc.signers_bitmap == [0, 0]
+        && qc.signers_bitmap.is_empty()
 }
 
 fn canonical_signer_indices(qc: &H2QuorumCertificate, expected_count: usize) -> Option<Vec<u32>> {
@@ -660,7 +664,7 @@ mod tests {
                 view: 0,
                 block_hash: B256::ZERO,
                 aggregate_signature: Vec::new(),
-                signers_bitmap: vec![0, 0],
+                signers_bitmap: Vec::new(),
             },
         }
     }
@@ -784,12 +788,12 @@ mod tests {
                         view: 0,
                         block_hash: B256::ZERO,
                         aggregate_signature: Vec::new(),
-                        signers_bitmap: vec![0, 0],
+                        signers_bitmap: Vec::new(),
                     },
                     sender,
                     signature: keys[sender as usize]
                         .sign_h2_v4(&timeout_signing_message(identity, 5)),
-                    high_tc: Some(tc),
+                    high_tc: n42_network::h2_wire::H2HighTc::Certificate(tc),
                 })),
                 &set,
                 schedule,
@@ -801,7 +805,6 @@ mod tests {
                     ("Decide", shadow_decide),
                     ("PrepareQC", shadow_prepare),
                     ("NewView", shadow_new_view),
-                    ("Timeout HighTC", shadow_timeout_with_high_tc),
                 ] {
                     assert!(
                         matches!(result, Err(H2V4ShadowError::LastView { .. })),
@@ -813,8 +816,9 @@ mod tests {
                 shadow_decide.unwrap();
                 shadow_prepare.unwrap();
                 shadow_new_view.unwrap();
-                shadow_timeout_with_high_tc.unwrap();
             }
+            // Nobody signed the HighTC beside it: it spoils nothing.
+            shadow_timeout_with_high_tc.unwrap();
         }
     }
 
@@ -899,7 +903,7 @@ mod tests {
             view: 0,
             block_hash: B256::ZERO,
             aggregate_signature: Vec::new(),
-            signers_bitmap: vec![0, 0],
+            signers_bitmap: Vec::new(),
         };
         // Ruling A: with the zero changes_hash every kind verifies; with a
         // non-zero one the Commit-domain kinds (CommitVote, Decide) and any
@@ -930,7 +934,7 @@ mod tests {
                 block_hash,
                 voter: 2,
                 signature: keys[2].sign_h2_v4(&vote_signing_message(identity, view, block_hash)),
-                high_tc: None,
+                high_tc: n42_network::h2_wire::H2HighTc::Absent,
             });
             let commit_vote = H2Message::CommitVote(H2Vote {
                 view,
@@ -942,7 +946,7 @@ mod tests {
                     block_hash,
                     changes_hash,
                 )),
-                high_tc: None,
+                high_tc: n42_network::h2_wire::H2HighTc::Absent,
             });
             let prepare = H2Message::PrepareQc(H2PrepareQc {
                 view,
@@ -954,7 +958,7 @@ mod tests {
                 high_qc: genesis_qc.clone(),
                 sender: 2,
                 signature: keys[2].sign_h2_v4(&timeout_signing_message(identity, 6)),
-                high_tc: None,
+                high_tc: n42_network::h2_wire::H2HighTc::Absent,
             });
             let new_view = H2Message::NewView(H2NewView {
                 view: 8,
@@ -973,7 +977,7 @@ mod tests {
                 high_qc: commit_high,
                 sender: 2,
                 signature: keys[2].sign_h2_v4(&timeout_signing_message(identity, 6)),
-                high_tc: None,
+                high_tc: n42_network::h2_wire::H2HighTc::Absent,
             });
 
             let non_zero = changes_hash != B256::ZERO;
@@ -1076,7 +1080,7 @@ mod tests {
                     view: 0,
                     block_hash: B256::ZERO,
                     aggregate_signature: Vec::new(),
-                    signers_bitmap: vec![0, 0],
+                    signers_bitmap: Vec::new(),
                 },
                 proposer: 1,
                 signature: keys[1].sign_h2_v4(&proposal_signing_message(

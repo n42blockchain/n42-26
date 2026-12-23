@@ -202,7 +202,9 @@ pub const fn block_time_verdict(header_time: u64, now_unix: u64) -> Verdict {
 /// inside it -- is a view a certificate may exist for (AM34 item 3: not
 /// 2^64-1); a proposal's justify QC view is below the proposal's view; a
 /// Decide's commit QC view equals its view. Signer bitmap format is checked
-/// by the decoder.
+/// by the decoder, and so are the views of a HighTC: one that is damaged or
+/// out of range is no HighTC and says nothing against the vote or Timeout
+/// beside it ([`crate::h2_wire::H2HighTc`]).
 ///
 /// Stateless: it needs no committee, no current view and no signature check.
 /// Signer bitmaps and BLS signatures are checked by the consensus handler
@@ -233,15 +235,9 @@ pub fn h2_fields_in_range(message: &crate::h2_wire::H2Message) -> Result<(), &'s
                 && qc(&p.justify_qc)
                 && p.prepare_qc.as_ref().is_none_or(qc)
         }
-        H2Message::Vote(v) | H2Message::CommitVote(v) => {
-            n42_consensus::certifiable_view(v.view) && v.high_tc.as_ref().is_none_or(tc)
-        }
+        H2Message::Vote(v) | H2Message::CommitVote(v) => n42_consensus::certifiable_view(v.view),
         H2Message::PrepareQc(p) => n42_consensus::certifiable_view(p.view) && qc(&p.qc),
-        H2Message::Timeout(t) => {
-            n42_consensus::certifiable_view(t.view)
-                && qc(&t.high_qc)
-                && t.high_tc.as_ref().is_none_or(tc)
-        }
+        H2Message::Timeout(t) => n42_consensus::certifiable_view(t.view) && qc(&t.high_qc),
         H2Message::NewView(n) => {
             n42_consensus::certifiable_view(n.view) && tc(&n.timeout_certificate)
         }
@@ -387,7 +383,7 @@ mod tests {
     /// is for the message's own view or a later one stay in range.
     #[test]
     fn am36_a_high_qc_at_or_above_the_view_stays_in_range() {
-        use crate::h2_wire::{H2NewView, H2Timeout, H2TimeoutCertificate, H2Vote};
+        use crate::h2_wire::{H2HighTc, H2NewView, H2Timeout, H2TimeoutCertificate, H2Vote};
         let signature = n42_primitives::BlsSecretKey::random().unwrap().sign(b"x");
         let tc = |view, high| H2TimeoutCertificate {
             view,
@@ -401,14 +397,14 @@ mod tests {
                 high_qc: qc(high),
                 sender: 0,
                 signature: signature.clone(),
-                high_tc: Some(tc(10, high)),
+                high_tc: H2HighTc::Certificate(tc(10, high)),
             });
             let vote = H2Message::Vote(H2Vote {
                 view: 11,
                 block_hash: B256::ZERO,
                 voter: 0,
                 signature: signature.clone(),
-                high_tc: Some(tc(10, high)),
+                high_tc: H2HighTc::Certificate(tc(10, high)),
             });
             let new_view = H2Message::NewView(H2NewView {
                 view: 11,

@@ -1602,13 +1602,22 @@ enum AllowlistGate {
 
 /// A list on a Profile-1 validator runs; it requires `N42_P2P_KEY` (peers
 /// pin this node's peer id; a random identity would be refused by every
-/// list after each restart).
+/// list after each restart). A Profile-1 validator without a list does not
+/// start: any peer that reaches its port could fill its consensus lane. A
+/// test network says so with `N42_PEER_ALLOWLIST_OFF=1`.
 fn allowlist_gate(
     profile1_validator: bool,
     list_empty: bool,
     p2p_key_set: bool,
+    switched_off: bool,
 ) -> eyre::Result<AllowlistGate> {
     match (profile1_validator, list_empty) {
+        (true, false) if switched_off => Err(eyre::eyre!(
+            "N42_PEER_ALLOWLIST_OFF is set together with a peer allowlist: remove one of them"
+        )),
+        (true, true) if !switched_off => Err(eyre::eyre!(
+            "a Profile-1 validator needs the peer allowlist: set N42_PEER_ALLOWLIST_MEMBERS (every validator as <index>=<peer id>); only a test network may start without it, with N42_PEER_ALLOWLIST_OFF=1"
+        )),
         (_, true) => Ok(AllowlistGate::Off),
         (false, false) => Ok(AllowlistGate::Ignored),
         (true, false) if !p2p_key_set => Err(eyre::eyre!(
@@ -4490,6 +4499,7 @@ fn main() {
                     profile1_validator,
                     peer_allowlist.is_empty(),
                     std::env::var_os("N42_P2P_KEY").is_some(),
+                    env_bool("N42_PEER_ALLOWLIST_OFF"),
                 )?;
                 let allowlist_on = allowlist_gate == AllowlistGate::On;
                 match allowlist_gate {
@@ -4630,6 +4640,36 @@ fn main() {
                     net_service
                         .trust_signed_messages_without_peer_bindings()
                         .map_err(|e| eyre::eyre!("Profile-1 unbound validator network: {e}"))?;
+                }
+
+                let engine_marks =
+                    std::sync::Arc::new(n42_network::message_checks::EngineMarks::default());
+                // Known before the engine is built: at view 0 all that comes
+                // meanwhile would be of views too far ahead.
+                if let Some(snapshot) = &snapshot {
+                    engine_marks.set(snapshot.current_view, snapshot.locked_qc.view);
+                }
+                if profile1_max_block_bytes.is_some() && h2_v4_participant {
+                    use n42_consensus_service::message_verifier::{MemberSets, SetVerifier};
+                    // Profile 1 refuses an epoch schedule: one set for every view.
+                    let verifier = SetVerifier::new(MemberSets::fixed(
+                        startup_validator_set.clone(),
+                        consensus_config.epoch_length,
+                    ));
+                    let members = if allowlist_on {
+                        // The operator's own relays too: slowed, never cut.
+                        peer_allowlist.allowed(&local_peer_id)
+                    } else {
+                        Default::default()
+                    };
+                    net_service
+                        .check_messages(
+                            std::sync::Arc::new(verifier),
+                            engine_marks.clone(),
+                            members,
+                            n42_network::message_checks::QueueCaps::default(),
+                        )
+                        .map_err(|e| eyre::eyre!("checks of consensus messages: {e}"))?;
                 }
 
                 let consensus_port: u16 = env_parse("N42_CONSENSUS_PORT").unwrap_or(9400);
@@ -5446,6 +5486,7 @@ fn main() {
                 )
                 .with_tx_pool_bridge(tx_import_tx, tx_broadcast_rx)
                 .with_mobile_packet_tx(mobile_packet_tx)
+                .with_engine_marks(engine_marks)
                 .with_state_persistence(state_file.clone())
                 .with_validator_set(startup_validator_set)
                 .with_blob_store(std::sync::Arc::new(n42_node::blob_port::DiskBlobStorePort(
@@ -6070,27 +6111,35 @@ mod allowlist_gate_tests {
     #[test]
     fn the_list_runs_on_a_profile1_validator_with_a_fixed_identity_only() {
         assert_eq!(
-            allowlist_gate(true, false, true).unwrap(),
+            allowlist_gate(true, false, true, false).unwrap(),
             AllowlistGate::On
         );
-        let refused = allowlist_gate(true, false, false).unwrap_err().to_string();
+        let refused = allowlist_gate(true, false, false, false).unwrap_err().to_string();
         assert!(refused.contains("N42_P2P_KEY"), "{refused}");
         assert_eq!(
-            allowlist_gate(false, false, true).unwrap(),
+            allowlist_gate(false, false, true, false).unwrap(),
             AllowlistGate::Ignored
         );
         assert_eq!(
-            allowlist_gate(false, false, false).unwrap(),
+            allowlist_gate(false, false, false, false).unwrap(),
             AllowlistGate::Ignored
         );
-        for validator in [false, true] {
-            for key in [false, true] {
-                assert_eq!(
-                    allowlist_gate(validator, true, key).unwrap(),
-                    AllowlistGate::Off
-                );
-            }
+        for key in [false, true] {
+            assert_eq!(
+                allowlist_gate(false, true, key, false).unwrap(),
+                AllowlistGate::Off
+            );
+            // A validator needs the list, or the word that it runs without.
+            let refused = allowlist_gate(true, true, key, false)
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("N42_PEER_ALLOWLIST_MEMBERS"), "{refused}");
+            assert_eq!(
+                allowlist_gate(true, true, key, true).unwrap(),
+                AllowlistGate::Off
+            );
         }
+        assert!(allowlist_gate(true, false, true, true).is_err());
         let source = include_str!("main.rs");
         assert_eq!(
             source
@@ -6101,7 +6150,7 @@ mod allowlist_gate_tests {
         );
         assert_eq!(
             source
-                .matches("std::env::var_os(\"N42_P2P_KEY\").is_some(),\n                )?;")
+                .matches("env_bool(\"N42_PEER_ALLOWLIST_OFF\"),\n                )?;")
                 .count(),
             1,
             "the gate's refusal stops the start"

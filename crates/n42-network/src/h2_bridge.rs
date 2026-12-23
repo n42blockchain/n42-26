@@ -16,8 +16,8 @@ use n42_primitives::{
 
 use crate::h2_v4::{H2V4ChainIdentity, H2V4Envelope};
 use crate::h2_wire::{
-    H2Decide, H2Message, H2NewView, H2PrepareQc, H2Proposal, H2QuorumCertificate, H2Timeout,
-    H2TimeoutCertificate, H2Vote,
+    H2Decide, H2HighTc, H2Message, H2NewView, H2PrepareQc, H2Proposal, H2QuorumCertificate,
+    H2Timeout, H2TimeoutCertificate, H2Vote,
 };
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
@@ -203,14 +203,14 @@ pub fn consensus_to_h2_v4(
             block_hash: value.block_hash,
             voter: value.voter,
             signature: value.signature.clone(),
-            high_tc: None,
+            high_tc: H2HighTc::Absent,
         }),
         ConsensusMessage::CommitVote(value) => H2Message::CommitVote(H2Vote {
             view: value.view,
             block_hash: value.block_hash,
             voter: value.voter,
             signature: value.signature.clone(),
-            high_tc: None,
+            high_tc: H2HighTc::Absent,
         }),
         ConsensusMessage::PrepareQC(value) => H2Message::PrepareQc(H2PrepareQc {
             view: value.view,
@@ -222,7 +222,7 @@ pub fn consensus_to_h2_v4(
             high_qc: qc_to_h2(&value.high_qc)?,
             sender: value.sender,
             signature: value.signature.clone(),
-            high_tc: None,
+            high_tc: H2HighTc::Absent,
         }),
         ConsensusMessage::NewView(value) => H2Message::NewView(H2NewView {
             view: value.view,

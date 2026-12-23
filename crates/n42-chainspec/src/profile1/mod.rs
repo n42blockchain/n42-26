@@ -275,6 +275,10 @@ pub const PROFILE1_ALLOWED_ENV: &[(&str, &str)] = &[
         "N42_PEER_ALLOWLIST_EXTRA",
         "flood ruling phase 1: the operator's relays a validator accepts",
     ),
+    (
+        "N42_PEER_ALLOWLIST_OFF",
+        "1 = a validator of a test network starts without the list",
+    ),
     ("N42_CONSENSUS_PORT", "consensus listen port"),
     ("N42_STARHUB_PORT", "mobile hub listen port; 0 = hub off"),
     ("N42_LISTEN_IP", "listen address"),

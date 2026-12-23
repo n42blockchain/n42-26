@@ -22,6 +22,7 @@ pub mod fcu_tags;
 pub mod halt;
 pub mod fetch_backoff;
 pub mod mem_stats;
+pub mod message_verifier;
 pub mod native_header_store;
 pub mod h2_finality;
 pub mod ingest;

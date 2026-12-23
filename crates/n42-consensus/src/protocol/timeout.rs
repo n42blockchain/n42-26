@@ -68,12 +68,8 @@ impl ConsensusEngine {
 
         let pk = view_set.get_public_key(timeout.sender)?;
         if !self.timeout_signature_holds(pk, &timeout, proof) {
-            // N7: the high QC is self-authenticating; adopt it even though
-            // the sender's signature fails. The carrier itself does not
-            // hold, so a QC of the current view is taken in place; only a
-            // QC above the view enters `qc.view + 1` (AM48 1.2, n42-52's
-            // carrier rule).
-            self.adopt_qc_if_higher(&timeout.high_qc, false);
+            // Nothing a forged message carries is used, a real high QC
+            // included.
             return Err(ConsensusError::InvalidSignature {
                 view: timeout.view,
                 validator_index: timeout.sender,
@@ -429,7 +425,7 @@ impl ConsensusEngine {
 
         if timeout.view < view {
             // AM38 item 1 (N3): a late Timeout's high QC may be above the lock.
-            self.adopt_qc_if_higher(&timeout.high_qc, false);
+            self.adopt_late_qcs(&ConsensusMessage::Timeout(timeout), proof);
             return Ok(());
         }
 
@@ -447,9 +443,8 @@ impl ConsensusEngine {
         let view_set = self.validator_set_for_view(view);
         let pk = view_set.get_public_key(timeout.sender)?;
         if !self.timeout_signature_holds(pk, &timeout, proof) {
-            // N7: the high QC is self-authenticating; adopt it even though
-            // the sender's signature fails.
-            self.adopt_qc_if_higher(&timeout.high_qc, false);
+            // Nothing a forged message carries is used, a real high QC
+            // included.
             return Err(ConsensusError::InvalidSignature {
                 view,
                 validator_index: timeout.sender,
@@ -592,10 +587,30 @@ impl ConsensusEngine {
         }
 
         if nv.view <= view {
+            // As for a current one, the leader's signature before anything it
+            // carries. The set of an old view may no longer be known.
+            if self.qc_may_change_state(&nv.timeout_cert.high_qc)
+                && self
+                    .epoch_manager
+                    .known_validator_set_for_view(nv.view)
+                    .is_some()
+                && let Err(error) = self.check_new_view_sender(&nv)
+            {
+                tracing::debug!(target: "n42::cl::timeout", nv_view = nv.view, %error,
+                    "ignoring a stale NewView that its leader did not sign");
+                return Ok(());
+            }
             self.adopt_stale_tc_qc(nv.view, &nv.timeout_cert);
             return Ok(());
         }
 
+        self.check_new_view_sender(&nv)?;
+        self.enter_view_by_received_tc(nv.view, nv.timeout_cert)
+    }
+
+    /// The leader and signature checks of a NewView: Byzantine nodes must not
+    /// be able to forge one.
+    fn check_new_view_sender(&self, nv: &NewView) -> ConsensusResult<()> {
         let new_view_set = self.validator_set_for_view(nv.view);
         let expected_leader = self.leader_in_set(nv.view, new_view_set);
         if nv.leader != expected_leader {
@@ -606,7 +621,6 @@ impl ConsensusEngine {
             });
         }
 
-        // Verify leader's signature to prevent Byzantine nodes from forging NewView messages.
         let pk = new_view_set.get_public_key(nv.leader)?;
         let nv_msg = self.signing_profile.new_view_message(nv.view);
         if !self
@@ -618,8 +632,7 @@ impl ConsensusEngine {
                 validator_index: nv.leader,
             });
         }
-
-        self.enter_view_by_received_tc(nv.view, nv.timeout_cert)
+        Ok(())
     }
 
     /// The TC rule `/rpc/view_cert/1` (TC gap, R4): a TC received by direct

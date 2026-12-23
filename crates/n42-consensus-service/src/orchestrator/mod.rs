@@ -127,6 +127,21 @@ fn h2_v4_catchup_buffer_blocks() -> usize {
 /// BLS multi-pairing. Draining is non-blocking, so this adds no timer latency.
 const CONSENSUS_VOTE_BATCH_MAX: usize = 256;
 
+/// How long the event loop handles consensus messages of the network before
+/// it looks at its timers and this node's own events again. A message costs up
+/// to a few pairing checks, so a full batch could take half a second.
+const CONSENSUS_STEP: Duration = Duration::from_millis(20);
+
+/// Consensus messages taken from the channel and not handled yet, each with
+/// its result of the batch signature check.
+type ConsensusBacklog = VecDeque<(NetworkEvent, Option<Option<AuthenticatedConsensusMessage>>)>;
+
+/// Keeps `at` while `wanted`, or sets it `after` from now; none otherwise.
+fn arm(at: &mut Option<Instant>, wanted: bool, after: Duration) -> Option<Instant> {
+    *at = wanted.then(|| at.unwrap_or_else(|| Instant::now() + after));
+    *at
+}
+
 /// Minimum gossip warm-up before leader proposal attempts.
 const DEFAULT_LEADER_PROPOSE_WARMUP_MS: u64 = 500;
 
@@ -1470,6 +1485,14 @@ pub struct ConsensusService {
     network: Arc<dyn ConsensusNetwork>,
     /// High-priority: consensus messages only (Vote, Proposal, PrepareQC, etc.)
     consensus_event_rx: Option<mpsc::Receiver<NetworkEvent>>,
+    consensus_backlog: ConsensusBacklog,
+    /// Where the engine stands, for the network's checks.
+    engine_marks: Arc<n42_network::message_checks::EngineMarks>,
+    /// When the held R2 vote, and the vote held by the committed-head rule,
+    /// are looked at next: fixed times, since the loop makes its timers anew
+    /// in every step and a relative one would never end under load.
+    held_commit_retry_at: Option<Instant>,
+    committed_head_recheck_at: Option<Instant>,
     /// Lower-priority: data events (BlockData, TX, Sync, Peers)
     net_event_rx: mpsc::Receiver<NetworkEvent>,
     output_rx: mpsc::Receiver<EngineOutput>,
@@ -4337,6 +4360,10 @@ impl ConsensusService {
             h2_v4_fetch_fulfilled_at: HashMap::new(),
             network,
             consensus_event_rx: None,
+            consensus_backlog: VecDeque::new(),
+            engine_marks: Arc::default(),
+            held_commit_retry_at: None,
+            committed_head_recheck_at: None,
             net_event_rx,
             output_rx,
             el: None,
@@ -4647,6 +4674,10 @@ impl ConsensusService {
             h2_v4_fetch_fulfilled_at: HashMap::new(),
             network,
             consensus_event_rx: Some(consensus_event_rx),
+            consensus_backlog: VecDeque::new(),
+            engine_marks: Arc::default(),
+            held_commit_retry_at: None,
+            committed_head_recheck_at: None,
             net_event_rx,
             output_rx,
             el: Some(el),
@@ -4766,6 +4797,21 @@ impl ConsensusService {
             view_jump_throttle: view_jump_throttle::ViewJumpThrottle::default(),
             epoch_stage_failure_warned: None,
         }
+    }
+
+    /// Keeps `marks` at the engine's view and lock, from now on.
+    pub fn with_engine_marks(
+        mut self,
+        marks: Arc<n42_network::message_checks::EngineMarks>,
+    ) -> Self {
+        self.engine_marks = marks;
+        self.set_engine_marks();
+        self
+    }
+
+    fn set_engine_marks(&self) {
+        self.engine_marks
+            .set(self.engine.current_view(), self.engine.locked_qc().view);
     }
 
     pub fn with_exec_output_cache(mut self, cache: Arc<dyn ExecutionOutputCache>) -> Self {
@@ -5820,6 +5866,7 @@ impl ConsensusService {
             // event loop recreates and drops the timer after every selected branch;
             // the checks in the timeout branch are defense-in-depth against a stale
             // timer if that structure changes in the future.
+            self.set_engine_marks();
             let timeout_view = self.engine.current_view();
             let timeout = self.engine.pacemaker().timeout_sleep();
             tokio::pin!(timeout);
@@ -5859,22 +5906,28 @@ impl ConsensusService {
             // AM35: a held R2 vote is retried on a tick, not only when new
             // block data is staged (an ancestor may have arrived on a path
             // that does not stage, or the import may have finished since).
-            let held_commit_vote = self.engine.held_commit_vote_block().is_some();
+            let held_commit_retry_at = arm(
+                &mut self.held_commit_retry_at,
+                self.engine.held_commit_vote_block().is_some(),
+                HELD_COMMIT_VOTE_RETRY,
+            );
             let held_commit_retry_timer = async {
-                if held_commit_vote {
-                    tokio::time::sleep(HELD_COMMIT_VOTE_RETRY).await
-                } else {
-                    std::future::pending::<()>().await
+                match held_commit_retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
                 }
             };
             tokio::pin!(held_commit_retry_timer);
 
-            let committed_head_holding = self.engine.committed_head_holding();
+            let committed_head_recheck_at = arm(
+                &mut self.committed_head_recheck_at,
+                self.engine.committed_head_holding(),
+                COMMITTED_HEAD_RECHECK,
+            );
             let committed_head_timer = async {
-                if committed_head_holding {
-                    tokio::time::sleep(COMMITTED_HEAD_RECHECK).await
-                } else {
-                    std::future::pending::<()>().await
+                match committed_head_recheck_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
                 }
             };
             tokio::pin!(committed_head_timer);
@@ -5996,10 +6049,12 @@ impl ConsensusService {
                 }
 
                 _ = &mut held_commit_retry_timer => {
+                    self.held_commit_retry_at = None;
                     self.retry_held_commit_vote();
                 }
 
                 _ = &mut committed_head_timer => {
+                    self.committed_head_recheck_at = None;
                     if let Err(error) = self.engine.recheck_committed_head() {
                         warn!(target: "n42::cl::committed_head", %error,
                             "re-check of the vote held by the committed-head rule failed");
@@ -6064,38 +6119,9 @@ impl ConsensusService {
                     }
                 }
 
-                // === Priority 4: Consensus network events (high-priority, dedicated channel) ===
-                // Consensus messages (votes, proposals, QCs) are routed to a separate channel
-                // so they are never queued behind high-volume TX/BlockData events.
-                event = async {
-                    match self.consensus_event_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match event {
-                        Some(ev) => {
-                            let mut events = Vec::with_capacity(CONSENSUS_VOTE_BATCH_MAX);
-                            events.push(ev);
-                            if let Some(rx) = self.consensus_event_rx.as_mut() {
-                                while events.len() < CONSENSUS_VOTE_BATCH_MAX {
-                                    match rx.try_recv() {
-                                        Ok(event) => events.push(event),
-                                        Err(_) => break,
-                                    }
-                                }
-                            }
-                            self.handle_consensus_event_batch(events).await;
-                        }
-                        None => {
-                            // Consensus channel closed is not fatal — may be observer mode.
-                            self.consensus_event_rx = None;
-                            debug!(target: "n42::cl::orchestrator", "consensus event channel closed");
-                        }
-                    }
-                }
-
-                // === Priority 5: Block build completion ===
+                // === Priority 4: This node's own events: builds, imports, slot timer ===
+                // Above the network's messages: a queue that others can keep full must
+                // not hold back what this node's own votes and blocks wait for.
                 payload_ready = async {
                     if self.block_ready_rx.is_closed() && self.block_ready_rx.is_empty() {
                         std::future::pending::<Option<PayloadBuildReady>>().await
@@ -6119,20 +6145,6 @@ impl ConsensusService {
                     }
                 }
 
-                // === Priority 6: Data network events (TX forward, block data, sync, peers) ===
-                // Lower priority than consensus — under high TPS these fire thousands of
-                // times per second but should never delay vote/proposal processing.
-                event = self.net_event_rx.recv() => {
-                    match event {
-                        Some(ev) => self.handle_network_event(ev).await,
-                        None => {
-                            info!(target: "n42::cl::orchestrator", "network event channel closed, shutting down orchestrator");
-                            break;
-                        }
-                    }
-                }
-
-                // === Priority 7: Import and build lifecycle ===
                 import_result = async {
                     if self.import_done_rx.is_closed() && self.import_done_rx.is_empty() {
                         std::future::pending::<Option<ImportDone>>().await
@@ -6217,7 +6229,6 @@ impl ConsensusService {
                     }
                 }
 
-                // === Priority 8: Slot timing ===
                 _ = &mut build_timer => {
                     let slot_ts = self.next_slot_timestamp.take();
                     self.next_build_at = None;
@@ -6261,7 +6272,59 @@ impl ConsensusService {
                     self.evaluate_leader_build_wait(slot_ts).await;
                 }
 
-                // === Priority 9: TX forwarding (lowest priority) ===
+                // === Priority 5: Consensus network events (high-priority, dedicated channel) ===
+                // Consensus messages (votes, proposals, QCs) are routed to a separate channel
+                // so they are never queued behind high-volume TX/BlockData events.
+                () = std::future::ready(()), if !self.consensus_backlog.is_empty() => {
+                    // This branch is always ready: without a yield other tasks of the
+                    // thread would wait for the whole backlog.
+                    tokio::task::yield_now().await;
+                    let backlog = std::mem::take(&mut self.consensus_backlog);
+                    self.handle_consensus_events(backlog).await;
+                }
+
+                event = async {
+                    match self.consensus_event_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match event {
+                        Some(ev) => {
+                            let mut events = Vec::with_capacity(CONSENSUS_VOTE_BATCH_MAX);
+                            events.push(ev);
+                            if let Some(rx) = self.consensus_event_rx.as_mut() {
+                                while events.len() < CONSENSUS_VOTE_BATCH_MAX {
+                                    match rx.try_recv() {
+                                        Ok(event) => events.push(event),
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            self.handle_consensus_event_batch(events).await;
+                        }
+                        None => {
+                            // Consensus channel closed is not fatal — may be observer mode.
+                            self.consensus_event_rx = None;
+                            debug!(target: "n42::cl::orchestrator", "consensus event channel closed");
+                        }
+                    }
+                }
+
+                // === Priority 6: Data network events (TX forward, block data, sync, peers) ===
+                // Lower priority than consensus — under high TPS these fire thousands of
+                // times per second but should never delay vote/proposal processing.
+                event = self.net_event_rx.recv() => {
+                    match event {
+                        Some(ev) => self.handle_network_event(ev).await,
+                        None => {
+                            info!(target: "n42::cl::orchestrator", "network event channel closed, shutting down orchestrator");
+                            break;
+                        }
+                    }
+                }
+
+                // === Priority 7: TX forwarding (lowest priority) ===
                 // Under high load, TX events fire thousands of times per second.
                 // Deferring them ensures consensus votes are never delayed by TX buffering.
                 tx_data = async {
@@ -6294,7 +6357,7 @@ impl ConsensusService {
                     self.flush_tx_forward_buffer().await;
                 }
 
-                // === Priority 10: Admin commands (validator reconfig from RPC) ===
+                // === Priority 8: Admin commands (validator reconfig from RPC) ===
                 msg = async {
                     match self.admin_rx.as_mut() {
                         Some(rx) => rx.recv().await,
@@ -6708,10 +6771,8 @@ impl ConsensusService {
         }
 
         if messages.len() < 2 {
-            for event in events {
-                self.handle_network_event(event).await;
-            }
-            self.drain_h2_v4_bound_blocks().await;
+            let events = events.into_iter().map(|event| (event, None)).collect();
+            self.handle_consensus_events(events).await;
             return;
         }
 
@@ -6727,9 +6788,26 @@ impl ConsensusService {
             hints[position] = Some(authenticated);
         }
 
-        for (event, hint) in events.into_iter().zip(hints) {
+        self.handle_consensus_events(events.into_iter().zip(hints).collect())
+            .await;
+    }
+
+    /// Handles `events` in order for at most [`CONSENSUS_STEP`]; the rest
+    /// waits in the backlog, ahead of newer messages, while the event loop
+    /// looks at the timers, the engine's outputs and this node's own
+    /// completions.
+    async fn handle_consensus_events(&mut self, mut events: ConsensusBacklog) {
+        let started = Instant::now();
+        while let Some((event, hint)) = events.pop_front() {
             self.handle_network_event_with_auth(event, hint).await;
+            if started.elapsed() >= CONSENSUS_STEP {
+                break;
+            }
         }
+        if !events.is_empty() {
+            counter!("n42_consensus_step_cut_total").increment(1);
+        }
+        self.consensus_backlog = events;
         self.drain_h2_v4_bound_blocks().await;
     }
 
@@ -15383,6 +15461,9 @@ mod tests {
 
     /// TC gap: `/rpc/view_cert/1` server, client triggers and receipt.
     mod view_cert;
+
+    /// Own completions and timers are not held back by a full network lane.
+    mod own_events_first;
 
     /// No CommitVote below the Round-1 watermark after a stale restart.
     mod r2_after_r1_restart;

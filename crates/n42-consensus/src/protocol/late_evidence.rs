@@ -289,7 +289,31 @@ impl ConsensusEngine {
                     );
                     return Ok(());
                 }
-                Some(kept) if kept.commitment == commitment => return Ok(()),
+                Some(kept) if kept.commitment == commitment => {
+                    // The same content under another signature: one of the two
+                    // is forged. Were the kept one, it would be thrown out at
+                    // the next conflict, and the real first message with it.
+                    if !kept.verified && kept.signature != signature {
+                        let real =
+                            profile.verify_single(&public_key, &kept.signed, &kept.signature);
+                        let late = if real {
+                            LateMessage {
+                                verified: true,
+                                ..kept
+                            }
+                        } else {
+                            LateMessage {
+                                commitment,
+                                block_hash,
+                                signed,
+                                signature,
+                                verified,
+                            }
+                        };
+                        self.late_evidence.late.insert(key, late);
+                    }
+                    return Ok(());
+                }
                 Some(kept) => {
                     if !kept.verified
                         && !profile.verify_single(&public_key, &kept.signed, &kept.signature)

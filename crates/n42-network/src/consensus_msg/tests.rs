@@ -500,7 +500,7 @@ fn another_kind_is_taken_without_a_signature_check() {
             block_hash: B256::repeat_byte(1),
             voter: 1,
             signature: BlsSecretKey::key_gen(&[9; 32]).unwrap().sign(b"x"),
-            high_tc: None,
+            high_tc: crate::h2_wire::H2HighTc::Absent,
         }),
     };
     let bytes = crate::h2_v4::encode_envelope(&envelope).unwrap();
@@ -538,7 +538,7 @@ fn another_kind_is_not_judged_by_its_signer_index() {
             block_hash: B256::repeat_byte(1),
             voter: u32::MAX,
             signature: BlsSecretKey::key_gen(&[9; 32]).unwrap().sign(b"x"),
-            high_tc: None,
+            high_tc: crate::h2_wire::H2HighTc::Absent,
         }),
     };
     let bytes = crate::h2_v4::encode_envelope(&envelope).unwrap();
@@ -610,14 +610,34 @@ fn the_sender_marks_support_only_on_zero() {
     assert!(!sender.supports(&b) && !sender.supports(&c) && !sender.supports(&d));
     assert_eq!(sender.targets([a, b, c, d], now), vec![a, b, c]);
     // Three unanswered sends in a row: skipped until retry_after.
-    for _ in 0..MAX_SEND_FAILURES {
+    let start = now;
+    for n in 0..MAX_SEND_FAILURES {
+        let now = start + CONSENSUS_MSG_REPLY_TIMEOUT * n;
         sender.on_sent(b, None, false, now, retry);
     }
+    let now = start + CONSENSUS_MSG_REPLY_TIMEOUT * (MAX_SEND_FAILURES - 1);
     assert_eq!(sender.targets([a, b], now), vec![a]);
     assert_eq!(sender.targets([a, b], now + retry), vec![a, b]);
     // A reconnect forgets an unsupported peer.
     sender.forget_peer(&d);
     assert_eq!(sender.targets([d], now), vec![d]);
+}
+
+/// One pause of a peer fails every request open to it, the Timeouts of a whole
+/// committee: that is one failure.
+#[test]
+fn a_burst_of_unanswered_sends_counts_once() {
+    let mut sender = ConsensusMsgSender::default();
+    let (peer, start, retry) = (PeerId::random(), Instant::now(), Duration::from_secs(48));
+    for burst in 0..MAX_SEND_FAILURES {
+        let now = start + CONSENSUS_MSG_REPLY_TIMEOUT * burst;
+        assert_eq!(sender.targets([peer], now), vec![peer]);
+        for n in 0..12 {
+            sender.on_sent(peer, None, false, now + Duration::from_millis(n), retry);
+        }
+    }
+    let now = start + CONSENSUS_MSG_REPLY_TIMEOUT * MAX_SEND_FAILURES;
+    assert!(sender.targets([peer], now).is_empty());
 }
 
 /// Ruled 2026-12-09 (n42-52): a receiver that is not ready answers 2, and
@@ -631,7 +651,8 @@ fn the_sender_keeps_a_peer_that_answers_not_ready() {
     let now = Instant::now();
     let retry = Duration::from_secs(48);
     let peer = PeerId::random();
-    for _ in 0..MAX_SEND_FAILURES - 1 {
+    for n in 0..MAX_SEND_FAILURES - 1 {
+        let now = now + CONSENSUS_MSG_REPLY_TIMEOUT * n;
         sender.on_sent(peer, None, false, now, retry);
     }
     for _ in 0..10 * MAX_SEND_FAILURES {
@@ -640,7 +661,8 @@ fn the_sender_keeps_a_peer_that_answers_not_ready() {
         assert!(!sender.supports(&peer));
     }
     // The count restarted: two more unanswered sends do not set it aside.
-    for _ in 0..MAX_SEND_FAILURES - 1 {
+    for n in 0..MAX_SEND_FAILURES - 1 {
+        let now = now + CONSENSUS_MSG_REPLY_TIMEOUT * n;
         sender.on_sent(peer, None, false, now, retry);
     }
     assert_eq!(sender.targets([peer], now), vec![peer]);
@@ -766,7 +788,7 @@ fn a_sender_outside_the_committee_is_answered_one_before_a_slot() {
         assert_eq!(code, RESULT_INVALID, "{free} slots free");
         assert!(!checked, "no signature check");
         assert_eq!(answered, [0, 1, 0]);
-        assert_eq!(entries, 1, "the entry is kept");
+        assert_eq!(entries, 0, "a signer that cannot be costs no entry");
     }
     // The slot is not even asked for: a closed semaphore would refuse.
     {
@@ -801,22 +823,91 @@ fn a_sender_outside_the_committee_is_answered_one_before_a_slot() {
     }
 }
 
-/// [`sender_in_committee`]: the index is below the committee's size; another
-/// kind is never a member's Timeout.
+/// The bytes of a Timeout with another signer index, read back from the
+/// place behind the high QC.
+fn signed_by(timeout: &[u8], signer: u32) -> Vec<u8> {
+    let mut bytes = timeout.to_vec();
+    let at = ENVELOPE_HEADER_LEN + 5 + 8;
+    let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    bytes[at + 4 + len..at + 8 + len].copy_from_slice(&signer.to_le_bytes());
+    let (_, _, read) = peek_limit_key(&bytes).expect("holds its key");
+    assert_eq!(read, Some(signer));
+    bytes
+}
+
+/// One peer passes on the Timeouts of all members of a view, and its own is
+/// not refused for them.
 #[test]
-fn sender_in_committee_bounds() {
+fn the_rate_limit_counts_each_signer_of_a_view() {
     let v = v13();
-    let keys = keys(&v);
-    let sender = usize::try_from(v["sender"]["index"].as_u64().unwrap()).unwrap();
-    let envelope = decode_envelope(
-        &hex_bytes(&v["messages"]["timeout"]["envelope"]),
-        identity(&v),
-    )
-    .expect("V13 timeout");
-    assert!(sender_in_committee(&envelope, &keys));
-    assert!(sender_in_committee(&envelope, &keys[..=sender]));
-    assert!(!sender_in_committee(&envelope, &keys[..sender]));
-    assert!(!sender_in_committee(&envelope, &[]));
+    let (ctx, keys) = (ctx(&v), keys(&v));
+    let slots = verify_slots();
+    let mut receiver = ConsensusMsgReceiver::with_peer_limit(8);
+    let (peer, now) = (PeerId::random(), Instant::now());
+    let own = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+    let me = v["sender"]["index"].as_u64().unwrap() as u32;
+    let others: Vec<_> = (0..keys.len() as u32).filter(|i| *i != me).collect();
+    let mut ask = |bytes: &[u8]| answer(&mut receiver, &slots, peer, bytes, now, ctx, &keys);
+    for signer in &others {
+        assert_eq!(ask(&signed_by(&own, *signer)), RESULT_INVALID, "its check");
+        assert_eq!(ask(&signed_by(&own, *signer)), RESULT_RATE_LIMITED);
+    }
+    assert_eq!(ask(&own), RESULT_TAKEN);
+    assert_eq!(ask(&own), RESULT_RATE_LIMITED);
+}
+
+/// Made-up signers cost their peer no key, and a high QC length that the bytes
+/// do not hold, or above the bound, is answered 1 without an entry.
+#[test]
+fn a_signer_outside_the_committee_fills_no_cap() {
+    let v = v13();
+    let (ctx, keys) = (ctx(&v), keys(&v));
+    let slots = verify_slots();
+    let mut receiver = ConsensusMsgReceiver::with_peer_limit(1);
+    let (peer, now) = (PeerId::random(), Instant::now());
+    let own = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+    for made_up in 0..100 {
+        let bytes = signed_by(&own, keys.len() as u32 + made_up);
+        let got = answer(&mut receiver, &slots, peer, &bytes, now, ctx, &keys);
+        assert_eq!(got, RESULT_INVALID);
+    }
+    for len in [MAX_QC as u32 + 1, u32::MAX, MAX_QC as u32] {
+        let mut bytes = own.clone();
+        let at = ENVELOPE_HEADER_LEN + 5 + 8;
+        bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        let got = answer(&mut receiver, &slots, peer, &bytes, now, ctx, &keys);
+        assert_eq!(got, RESULT_INVALID);
+    }
+    assert_eq!(receiver.rate_limit_entries(), 0);
+    assert_eq!(
+        answer(&mut receiver, &slots, peer, &own, now, ctx, &keys),
+        RESULT_TAKEN
+    );
+    assert_eq!((per_peer_keys(4), per_peer_keys(7)), (16, 28));
+}
+
+/// Where the committee of a view is unknown, nobody can say who is a member:
+/// 100 made-up signers have one entry together.
+#[test]
+fn signers_of_an_unknown_committee_share_one_entry() {
+    let v = v13();
+    let (ctx, slots) = (ctx(&v), verify_slots());
+    let own = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+    let (_, view) = peek_kind_and_view(&own).unwrap();
+    let committees = Committees::Views {
+        first: view + 1,
+        last: u64::MAX,
+        keys: Arc::new(keys(&v)),
+    };
+    let mut receiver = ConsensusMsgReceiver::with_peer_limit(1);
+    let (peer, now) = (PeerId::random(), Instant::now());
+    for made_up in 0..100 {
+        let bytes = signed_by(&own, made_up);
+        let (code, checked) =
+            answer_with(&mut receiver, &slots, peer, &bytes, now, ctx, &committees);
+        assert_eq!((code, checked), (RESULT_RATE_LIMITED, false));
+    }
+    assert_eq!(receiver.rate_limit_entries(), 1);
 }
 
 /// The serving state: only a member (a validator that will run the consensus
@@ -971,12 +1062,17 @@ fn timeout_with(
         },
     };
     timeout.high_qc = qc(high_qc_width, timeout.view - 2);
-    timeout.high_tc = high_tc.map(|(width, qc_width)| crate::h2_wire::H2TimeoutCertificate {
-        view: timeout.view - 1,
-        aggregate_signature: signature.clone(),
-        signers_bitmap: full_bitmap(width),
-        high_qc: qc(qc_width, timeout.view - 3),
-    });
+    timeout.high_tc = match high_tc {
+        None => crate::h2_wire::H2HighTc::Absent,
+        Some((width, qc_width)) => {
+            crate::h2_wire::H2HighTc::Certificate(crate::h2_wire::H2TimeoutCertificate {
+                view: timeout.view - 1,
+                aggregate_signature: signature.clone(),
+                signers_bitmap: full_bitmap(width),
+                high_qc: qc(qc_width, timeout.view - 3),
+            })
+        }
+    };
     crate::h2_v4::encode_envelope(&envelope).unwrap()
 }
 

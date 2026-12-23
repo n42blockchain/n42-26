@@ -4,6 +4,7 @@ mod bounded_fifo;
 mod committed_head_gate;
 mod decision;
 pub mod failed_aggregate_cache;
+pub mod good_signatures;
 mod late_evidence;
 mod pacemaker;
 mod proposal;

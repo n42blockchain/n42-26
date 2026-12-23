@@ -291,7 +291,8 @@ impl ConsensusEngine {
     /// lock update from the proposal, no buffering. Every path a proposal
     /// takes calls it (the message dispatch, and `process_proposal` for the
     /// replay of the future-view buffer). The refusal is decided first; the
-    /// verified justify QC is then handed on as a QC received on its own
+    /// verified justify QC is then, if the proposer's signature holds, handed
+    /// on as a QC received on its own
     /// ([`Self::embedded_qc_of_rejected_proposal`]), and the refusal is
     /// returned whatever that does.
     pub(super) fn refuse_justify_not_below_view(
@@ -309,7 +310,12 @@ impl ConsensusEngine {
                 proposal.justify_qc.view
             ),
         };
-        self.embedded_qc_of_rejected_proposal(&proposal.justify_qc);
+        // Of a forged proposal nothing is used, its real certificate included.
+        if self.qc_may_change_state(&proposal.justify_qc)
+            && !self.signature_refused(&ConsensusMessage::Proposal(proposal.clone()), None)
+        {
+            self.embedded_qc_of_rejected_proposal(&proposal.justify_qc);
+        }
         Err(refusal)
     }
 
@@ -591,7 +597,11 @@ impl ConsensusEngine {
             tracing::debug!(target: "n42::interop::h2v4", view, block_hash = %proposal.block_hash,
                 justify_view = proposal.justify_qc.view,
                 "repeated proposal: keeping its justify as an alternative");
-            if let Some(pending) = self.pending_proposal.as_mut() {
+            // One that is known not to be the block's parent can't be voted with.
+            let fits = self.known_parent(proposal.block_hash).is_none_or(|parent| {
+                parent == B256::ZERO || parent == proposal.justify_qc.block_hash
+            });
+            if fits && let Some(pending) = self.pending_proposal.as_mut() {
                 note_alt_justify(
                     pending,
                     proposal.justify_qc.block_hash,

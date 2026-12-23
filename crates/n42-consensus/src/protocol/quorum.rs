@@ -14,6 +14,7 @@ use n42_primitives::{
 };
 use std::collections::{HashMap, HashSet};
 
+use super::good_signatures;
 use crate::error::{ConsensusError, ConsensusResult};
 use crate::validator::{ValidatorSet, certifiable_view};
 
@@ -119,12 +120,15 @@ impl ConsensusSigningProfile {
         signature: &BlsSignature,
     ) -> bool {
         match self {
-            Self::Native => public_key.verify_prevalidated(message, signature),
+            Self::Native => public_key.verify_prevalidated(message, signature).is_ok(),
             Self::H2V4(_) | Self::Gov5Legacy => {
-                public_key.verify_h2_v4_prevalidated(message, signature)
+                good_signatures::check_once(&[public_key], message, signature, || {
+                    public_key
+                        .verify_h2_v4_prevalidated(message, signature)
+                        .is_ok()
+                })
             }
         }
-        .is_ok()
     }
 
     /// Batch-verifies distinct (message, signature, key) tuples, returning the
@@ -139,7 +143,20 @@ impl ConsensusSigningProfile {
         match self {
             Self::Native => batch_verify_with_fallback(messages, signatures, public_keys),
             Self::H2V4(_) | Self::Gov5Legacy => {
-                batch_verify_h2_v4_with_fallback(messages, signatures, public_keys)
+                // Only what no worker has checked yet.
+                let open: Vec<usize> = (0..messages.len())
+                    .filter(|&i| {
+                        !good_signatures::known(&[public_keys[i]], messages[i], signatures[i])
+                    })
+                    .collect();
+                if open.is_empty() {
+                    return Ok(());
+                }
+                let pick_messages: Vec<_> = open.iter().map(|&i| messages[i]).collect();
+                let pick_signatures: Vec<_> = open.iter().map(|&i| signatures[i]).collect();
+                let pick_keys: Vec<_> = open.iter().map(|&i| public_keys[i]).collect();
+                batch_verify_h2_v4_with_fallback(&pick_messages, &pick_signatures, &pick_keys)
+                    .map_err(|bad| bad.into_iter().map(|at| open[at]).collect())
             }
         }
     }
@@ -151,12 +168,16 @@ impl ConsensusSigningProfile {
         public_keys: &[&BlsPublicKey],
     ) -> bool {
         match self {
-            Self::Native => AggregateSignature::verify_aggregate(message, signature, public_keys),
+            Self::Native => {
+                AggregateSignature::verify_aggregate(message, signature, public_keys).is_ok()
+            }
             Self::H2V4(_) | Self::Gov5Legacy => {
-                AggregateSignature::verify_h2_v4_aggregate(message, signature, public_keys)
+                good_signatures::check_once(public_keys, message, signature, || {
+                    AggregateSignature::verify_h2_v4_aggregate(message, signature, public_keys)
+                        .is_ok()
+                })
             }
         }
-        .is_ok()
     }
 }
 
@@ -406,16 +427,34 @@ impl TimeoutCollector {
         Ok(())
     }
 
-    /// Adds a timeout message that has already been signature-verified by the caller.
+    /// Adds a timeout message whose signature and high QC the caller has verified.
+    /// The signature covers the view alone, so copies may carry different QCs:
+    /// a second copy with a higher one takes the first's place, for the TC to
+    /// carry, and is a duplicate all the same.
     pub fn add_verified_timeout(
         &mut self,
         validator_index: u32,
         signature: BlsSignature,
         high_qc: QuorumCertificate,
     ) -> ConsensusResult<()> {
+        if let Some(held) = self.timeouts.get_mut(&validator_index)
+            && high_qc.view > held.1.view
+        {
+            *held = (signature, high_qc);
+            self.verified.insert(validator_index);
+            return Err(ConsensusError::DuplicateVote {
+                view: self.view,
+                validator_index,
+            });
+        }
         self.add_timeout(validator_index, signature, high_qc)?;
         self.verified.insert(validator_index);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn high_qc_view(&self, validator_index: u32) -> Option<ViewNumber> {
+        self.timeouts.get(&validator_index).map(|(_, qc)| qc.view)
     }
 
     pub fn timeout_count(&self) -> usize {
@@ -1489,6 +1528,40 @@ mod tests {
             }
             other => panic!("expected DuplicateVote, got: {:?}", other),
         }
+    }
+
+    /// A second copy with a higher QC takes the place of the first: the TC
+    /// carries that QC, and the signer counts once.
+    #[test]
+    fn a_tc_carries_the_higher_certificate_of_a_second_copy() {
+        let (sks, vs) = test_validator_set(4);
+        let view = 14u64;
+        let msg = timeout_signing_message(view);
+        let qc = |view| QuorumCertificate {
+            view,
+            ..QuorumCertificate::genesis()
+        };
+        let mut collector = TimeoutCollector::new(view, vs.len());
+        collector
+            .add_verified_timeout(1, sks[1].sign(&msg), qc(3))
+            .unwrap();
+        for (copy, held) in [(9, 9), (6, 9)] {
+            assert!(matches!(
+                collector.add_verified_timeout(1, sks[1].sign(&msg), qc(copy)),
+                Err(ConsensusError::DuplicateVote { .. })
+            ));
+            assert_eq!(collector.high_qc_view(1), Some(held));
+        }
+        assert_eq!(collector.timeout_count(), 1);
+        for i in [0u32, 2] {
+            collector
+                .add_verified_timeout(i, sks[i as usize].sign(&msg), qc(5))
+                .unwrap();
+        }
+        let tc = collector.build_tc(&vs).unwrap();
+        assert_eq!(tc.high_qc.view, 9);
+        assert_eq!(tc.signers.count_ones(), 3);
+        verify_tc(&tc, &vs).unwrap();
     }
 
     #[test]

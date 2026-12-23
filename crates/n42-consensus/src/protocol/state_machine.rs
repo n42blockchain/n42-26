@@ -1332,23 +1332,39 @@ impl ConsensusEngine {
         self.keep_commit_while_abstaining(qc);
     }
 
-    /// AM38 item 1 (N3/N7): adopts the QCs a late message carries. A
-    /// message of a view this node already left is not processed, but its
-    /// QC is self-authenticating and may be above the lock: a late
-    /// Timeout's high QC, a late PrepareQC, and a late Proposal's justify
-    /// and piggybacked PrepareQC. A late Decide and a late NewView adopt
-    /// theirs in `process_decide` and `process_new_view`. The carrier is
-    /// below the view, so AM48 1.2 takes a QC up to the view in place and
-    /// enters `qc.view + 1` above it.
-    pub(super) fn adopt_late_qcs(&mut self, msg: &ConsensusMessage) {
+    /// AM38 item 1 (N3): adopts the QCs a late message carries. A message
+    /// of a view this node already left is not processed, but its QC may be
+    /// above the lock: a late Timeout's high QC, a late PrepareQC, and a
+    /// late Proposal's justify and piggybacked PrepareQC. A Timeout's and a
+    /// Proposal's count only when the sender's signature holds
+    /// ([`Self::signature_refused`]); a PrepareQC has no sender. A late
+    /// Decide and a late NewView adopt theirs in `process_decide` and
+    /// `process_new_view`. The carrier is below the view, so AM48 1.2 takes
+    /// a QC up to the view in place and enters `qc.view + 1` above it.
+    pub(super) fn adopt_late_qcs(
+        &mut self,
+        msg: &ConsensusMessage,
+        proof: Option<AuthenticatedVoteProof>,
+    ) {
         match msg {
-            ConsensusMessage::Timeout(timeout) => self.adopt_qc_if_higher(&timeout.high_qc, false),
+            ConsensusMessage::Timeout(timeout) => {
+                if self.qc_may_change_state(&timeout.high_qc) && !self.signature_refused(msg, proof)
+                {
+                    self.adopt_qc_if_higher(&timeout.high_qc, false);
+                }
+            }
             ConsensusMessage::PrepareQC(pqc) => {
                 if pqc.qc.view == pqc.view && pqc.qc.block_hash == pqc.block_hash {
                     self.adopt_qc_if_higher(&pqc.qc, true);
                 }
             }
             ConsensusMessage::Proposal(proposal) => {
+                let matters = std::iter::once(&proposal.justify_qc)
+                    .chain(proposal.prepare_qc.as_ref())
+                    .any(|qc| self.qc_may_change_state(qc));
+                if !matters || self.signature_refused(msg, proof) {
+                    return;
+                }
                 self.adopt_qc_if_higher(&proposal.justify_qc, false);
                 if let Some(qc) = proposal.prepare_qc.as_ref() {
                     self.adopt_qc_if_higher(qc, true);
@@ -1361,12 +1377,48 @@ impl ConsensusEngine {
         }
     }
 
+    /// Whether [`Self::adopt_qc_if_higher`] could do anything with `qc`. Asked
+    /// before the carrier's signature is checked, so a late message whose QC
+    /// is not above the lock, the usual case, costs no pairing.
+    pub(super) fn qc_may_change_state(&self, qc: &QuorumCertificate) -> bool {
+        // After a restart the lock can be above the view: the QC of the lock
+        // itself then still moves the view.
+        qc.view > self.round_state.current_view()
+            || qc.view > self.round_state.locked_qc().view
+            || self.round_state.abstaining()
+    }
+
+    /// Whether `msg` is a Timeout or a Proposal whose sender's signature does
+    /// not hold (or whose sender cannot be its sender). Nothing such a message
+    /// carries is used, not even a certificate that would verify by itself: a
+    /// forger who copies a real certificate into messages of other members
+    /// must not be able to make this node work or move with them.
+    ///
+    /// `false` when the set of the message's view is not known exactly: the
+    /// signature then cannot be judged. A fixed membership (Profile 1) always
+    /// knows it.
+    pub(super) fn signature_refused(
+        &self,
+        msg: &ConsensusMessage,
+        proof: Option<AuthenticatedVoteProof>,
+    ) -> bool {
+        let view = match msg {
+            ConsensusMessage::Timeout(timeout) => timeout.view,
+            ConsensusMessage::Proposal(proposal) => proposal.view,
+            _ => return false,
+        };
+        self.epoch_manager
+            .known_validator_set_for_view(view)
+            .is_some()
+            && !self.carrier_holds(msg, proof)
+    }
+
     /// AM48 1.2, the one adoption rule for a QC carried by a message this
     /// node does not otherwise process for its QC (a late, stale or refused
-    /// message, a Timeout whose sender signature fails, a reported QC below
-    /// the view). Verifies `qc` (the BLS check runs only when the QC would
-    /// change something, so repeated copies cost nothing) and then, with V
-    /// the current view:
+    /// message, a reported QC below the view). The caller has checked the
+    /// signature of the carrier, if it has one. Verifies `qc` (the BLS check
+    /// runs only when the QC would change something, so repeated copies cost
+    /// nothing) and then, with V the current view:
     ///
     /// - `qc.view <= V`: raises the lock in place when the QC is above it.
     ///   None of these carriers is a verified message for a view above V,
@@ -2001,9 +2053,9 @@ impl ConsensusEngine {
         {
             // Evidence only: a late message never reaches a collector.
             self.note_late_message(&msg, authenticated_proof)?;
-            // AM38 item 1 (N3/N7): a late message's QC may still be above
-            // the lock; verify it and adopt it.
-            self.adopt_late_qcs(&msg);
+            // AM38 item 1 (N3): a late message's QC may still be above the
+            // lock; verify the sender's signature, then the QC, and adopt it.
+            self.adopt_late_qcs(&msg, authenticated_proof);
             if let ConsensusMessage::Timeout(ref timeout) = msg {
                 self.answer_late_timeout(timeout, authenticated_proof)?;
             }
@@ -2100,6 +2152,17 @@ impl ConsensusEngine {
             _ => return Ok(false),
         };
 
+        // The sender's signature first: nothing of a forged message is used.
+        if self.signature_refused(msg, proof) {
+            tracing::debug!(target: "n42::cl::engine",
+                current_view,
+                msg_view,
+                qc_view = qc.view,
+                "not using the QC of a message whose signature fails"
+            );
+            return Ok(false);
+        }
+
         // Proposal/Timeout/NewView can carry either a prepare QC or a commit QC as
         // their justify/high QC, so the view-jump path must accept both domains.
         // For Decide we know the exact changes_hash from the message; for others
@@ -2152,7 +2215,9 @@ impl ConsensusEngine {
         // proposer's or the Timeout sender's signature; a PrepareQC whose QC
         // is of its own view and block). Otherwise the QC is taken in place
         // and the message is buffered or dropped as before. A QC above the
-        // view proves a quorum reached it and jumps whatever carried it.
+        // view proves a quorum reached it and jumps from a PrepareQC of any
+        // form too (a Timeout or Proposal that fails got no further than the
+        // check above).
         if qc.view == current_view && !self.carrier_holds(msg, proof) {
             tracing::debug!(target: "n42::cl::engine",
                 current_view,
@@ -6456,6 +6521,75 @@ mod tests {
         );
     }
 
+    /// A forged late message before, or between, two real conflicting ones
+    /// does not hide them, whether it names another block or the block of the
+    /// first real one.
+    #[test]
+    fn a_forged_late_message_does_not_hide_a_double_signature() {
+        use crate::protocol::quorum::proposal_signing_message;
+        let block = B256::repeat_byte(0xF3);
+        let twin = B256::repeat_byte(0xF4);
+        let other = B256::repeat_byte(0xF5);
+        // The late signer: voter 3 for votes, leader 1's proposals below.
+        type Make = fn(&BlsSecretKey, u32, B256) -> ConsensusEvent;
+        let forged_blocks = [other, block, twin];
+        for (kind, make) in [
+            (EquivocationKind::Vote, late_vote as Make),
+            (EquivocationKind::CommitVote, late_commit_vote as Make),
+        ] {
+            for forged in forged_blocks {
+                for forged_first in [true, false] {
+                    let (mut engine, sks, mut rx) = leader_past_commit_qc(B256::repeat_byte(0xF0));
+                    let bad = make(&sks[0], 3, forged);
+                    let mut events =
+                        vec![make(&sks[3], 3, block), bad, make(&sks[3], 3, twin)];
+                    if forged_first {
+                        events.swap(0, 1);
+                    }
+                    for event in events {
+                        engine.process_event(event).unwrap();
+                    }
+                    assert_eq!(
+                        equivocations(&drain_outputs(&mut rx)),
+                        vec![(1, 3, block, twin, kind)],
+                        "{kind:?}, forged {forged}, first {forged_first}"
+                    );
+                }
+            }
+        }
+        for forged in forged_blocks {
+            for forged_first in [true, false] {
+                let (mut engine, sks, _, mut rx) = make_engine(4, 0);
+                engine.advance_to_view(2).unwrap();
+                drain_outputs(&mut rx);
+                let proposal = |key: usize, hash: B256| {
+                    ConsensusEvent::Message(ConsensusMessage::Proposal(Proposal {
+                        view: 1,
+                        block_hash: hash,
+                        justify_qc: QuorumCertificate::genesis(),
+                        proposer: 1,
+                        signature: sks[key].sign(&proposal_signing_message(1, &hash, &None)),
+                        prepare_qc: None,
+                        tx_root_hash: None,
+                        validator_changes: None,
+                    }))
+                };
+                let mut events = vec![proposal(1, block), proposal(0, forged), proposal(1, twin)];
+                if forged_first {
+                    events.swap(0, 1);
+                }
+                for event in events {
+                    engine.process_event(event).unwrap();
+                }
+                assert_eq!(
+                    equivocations(&drain_outputs(&mut rx)),
+                    vec![(1, 1, block, twin, EquivocationKind::Proposal)],
+                    "forged {forged}, first {forged_first}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn late_messages_outside_the_window_are_ignored_and_dropped() {
         let block = B256::repeat_byte(0x71);
@@ -7654,12 +7788,14 @@ mod tests {
             &block_hash,
             &None,
         );
+        // The signature covers the view, so its leader must have signed it.
+        let leader = engine.leader_index_for_view(forged_message_view);
         let proposal = n42_primitives::consensus::Proposal {
             view: forged_message_view,
             block_hash,
             justify_qc,
-            proposer: 0,
-            signature: sks[0].sign(&msg),
+            proposer: leader,
+            signature: sks[leader as usize].sign(&msg),
             prepare_qc: None,
             tx_root_hash: None,
             validator_changes: None,
@@ -8337,6 +8473,71 @@ mod tests {
         assert_eq!(new_view.timeout_cert.view, timeout_view);
         crate::protocol::quorum::verify_tc(&new_view.timeout_cert, engine.validator_set())
             .expect("future recovery must produce a cryptographically valid TC");
+    }
+
+    /// A copy of a member's Timeout with an older true certificate came first.
+    /// The member's own copy counts for nothing more, but its
+    /// certificate raises the lock and is the one a TC would carry, in the
+    /// current view and in a later one, and no lower copy takes it away.
+    #[test]
+    fn a_second_copy_of_a_timeout_brings_its_higher_certificate() {
+        for ahead in [0, 1] {
+            let (mut engine, sks, vs, _rx) = make_engine(AM33B_N, 0);
+            engine.advance_to_view(5).unwrap();
+            let view = 5 + ahead;
+            let signers = [0, 1, 2, 3, 4];
+            let qc = |v: u64| {
+                build_test_prepare_qc(v, B256::repeat_byte(v as u8), &sks, &vs, &signers)
+            };
+            for (high_qc, highest) in [
+                (QuorumCertificate::genesis(), 0),
+                (qc(3), 3),
+                (qc(2), 3),
+                (qc(4), 4),
+            ] {
+                am33b_deliver(&mut engine, am33b_timeout_with_qc(view, 1, &sks, high_qc));
+                assert_eq!(engine.timeouts_held(view), 1, "ahead {ahead}");
+                let collector = match ahead {
+                    0 => engine.timeout_collector.as_ref(),
+                    _ => engine.future_timeout_collectors.get(&view),
+                };
+                assert_eq!(
+                    collector.unwrap().high_qc_view(1),
+                    Some(highest),
+                    "ahead {ahead}"
+                );
+                assert_eq!(engine.locked_qc().view, highest, "ahead {ahead}");
+            }
+        }
+    }
+
+    /// The same for a NewView: a later copy whose TC has a higher certificate
+    /// raises the lock after the view was entered on the first one.
+    #[test]
+    fn a_second_copy_of_a_new_view_brings_its_higher_certificate() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 0);
+        engine.advance_to_view(5).unwrap();
+        let next = engine.view_after_tc(5);
+        let leader = engine.leader_index_for_view(next);
+        let qc = |v: u64| {
+            build_test_prepare_qc(v, B256::repeat_byte(v as u8), &sks, &vs, &[0, 1, 2])
+        };
+        for (high_qc, lock) in [
+            (QuorumCertificate::genesis(), 0),
+            (qc(3), 3),
+            (qc(2), 3),
+            (qc(4), 4),
+        ] {
+            let signed = crate::protocol::quorum::newview_signing_message(next);
+            let message = ConsensusMessage::NewView(n42_primitives::consensus::NewView {
+                view: next,
+                timeout_cert: am38_tc(5, high_qc, &sks, &vs),
+                leader,
+                signature: sks[leader as usize].sign(&signed),
+            });
+            am33b_deliver(&mut engine, message);
+            assert_eq!((engine.current_view(), engine.locked_qc().view), (next, lock));
+        }
     }
 
     /// A member that is a view ahead may time out in the lower view as well: both
@@ -11633,6 +11834,67 @@ mod tests {
         }
     }
 
+    /// Which copy came first decides nothing while the leader's justify is not
+    /// below the other's: one vote in the same view and no evidence. A true
+    /// justify that is HIGHER than the leader's raises the lock, and then the
+    /// leader's block can't be voted on in this view, whatever the order.
+    #[test]
+    fn swapj_order_of_a_lower_and_of_a_higher_justify() {
+        for p1 in [true, false] {
+            for (other, leader_first, votes) in
+                [(2, false, 1), (2, true, 1), (4, false, 0), (4, true, 0)]
+            {
+                let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+                let block = B256::repeat_byte(0x55);
+                let parent = B256::repeat_byte(0x33);
+                let leaders = am33_qc(&engine, 3, parent, false, &sks, &vs);
+                let other_qc = am33_qc(&engine, other, B256::repeat_byte(0x66), false, &sks, &vs);
+                let mut copies = [other_qc, leaders];
+                if leader_first {
+                    copies.reverse();
+                }
+                for justify in copies {
+                    swapj_send(&mut engine, 5, block, justify, &sks);
+                }
+                vej_import(&mut engine, block, parent);
+                let outputs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                assert!(equivocations(&outputs).is_empty(), "p1={p1} {other}");
+                let cast = outputs
+                    .iter()
+                    .filter(|output| {
+                        matches!(
+                            output,
+                            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    cast, votes,
+                    "p1={p1}, other {other}, leader first {leader_first}"
+                );
+            }
+        }
+    }
+
+    /// A justify that is not the block's parent takes no place once the parent
+    /// is known: any number of them leaves room for the leader's.
+    #[test]
+    fn swapj_a_justify_that_cannot_fit_takes_no_place() {
+        for p1 in [true, false] {
+            let (mut engine, sks, vs, mut rx) = swapj_engine(p1);
+            let block = B256::repeat_byte(0x55);
+            let parent = B256::repeat_byte(0x44);
+            vej_import(&mut engine, block, parent);
+            for hash in 0x61..0x68 {
+                let foreign = am33_qc(&engine, 4, B256::repeat_byte(hash), false, &sks, &vs);
+                swapj_send(&mut engine, 5, block, foreign, &sks);
+            }
+            let leaders = am33_qc(&engine, 4, parent, false, &sks, &vs);
+            swapj_send(&mut engine, 5, block, leaders, &sks);
+            assert_eq!(swapj_r1_votes(&mut rx).len(), 1, "p1={p1}");
+        }
+    }
+
     /// Several kept justifies certify the block's parent (one block, two
     /// views): the vote is cast with the highest. With the lowest, N4 would
     /// withhold it (its view is below the lock the higher copy raised).
@@ -12428,10 +12690,10 @@ mod tests {
         assert_eq!(engine.locked_qc().block_hash, B256::repeat_byte(0x55));
     }
 
-    /// N7: the high QC is self-authenticating; a Timeout whose sender
-    /// signature fails is refused, but its verified QC is adopted.
+    /// A Timeout whose sender signature fails is refused, and its high QC is
+    /// not used although it would verify.
     #[test]
-    fn n7_a_timeout_with_a_bad_sender_signature_still_gives_its_high_qc() {
+    fn a_timeout_with_a_bad_sender_signature_does_not_give_its_high_qc() {
         let (mut engine, sks, vs, _rx, _log) = am38_engine_at(5);
         let qc4 = build_test_prepare_qc(4, B256::repeat_byte(0x44), &sks, &vs, &[0, 1, 2]);
         let msg = crate::protocol::quorum::timeout_signing_message(5);
@@ -12446,7 +12708,8 @@ mod tests {
                 .process_event(ConsensusEvent::Message(forged_sender))
                 .is_err()
         );
-        assert_eq!(engine.locked_qc().view, 4);
+        assert_eq!(engine.locked_qc().view, 0);
+        assert!(engine.take_verified_block_bindings().is_empty());
     }
 
     /// N7 / AM48 1.2: a QC above the current view is never adopted as the
