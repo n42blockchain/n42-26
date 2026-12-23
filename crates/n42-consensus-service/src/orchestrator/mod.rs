@@ -5742,6 +5742,16 @@ impl ConsensusService {
             .await;
 
         self.seed_committed_heights();
+        // The results the next block is checked against, before the journal's
+        // siblings and new ones can push them out.
+        for hash in [
+            self.engine.last_committed_qc().block_hash,
+            self.head_block_hash,
+        ] {
+            if hash != B256::ZERO {
+                n42_consensus::hold_head_result(hash);
+            }
+        }
 
         // V14-1: an abstaining start collects its vote floor from signed
         // view reports, then waits for a commit above it (ruling 52 (h)).
@@ -8668,6 +8678,10 @@ mod tests {
             "agreement alone must not advance the execution head"
         );
         assert_eq!(orch.committed_block_count, 1);
+        assert!(
+            n42_consensus::executed_fields_held(&B256::repeat_byte(0xDD)),
+            "the committed block's result is held once it is executed"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

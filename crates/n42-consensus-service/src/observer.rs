@@ -1090,6 +1090,7 @@ impl ObserverOrchestrator {
             }
 
             self.head_block_hash = entry.hash;
+            n42_consensus::hold_head_result(entry.hash);
             self.blocks_imported += 1;
             counter!("n42_observer_blocks_imported").increment(1);
             self.gov5_live_blocks.remove(&entry.hash);
@@ -1217,6 +1218,7 @@ impl ObserverOrchestrator {
             }
 
             self.head_block_hash = hash;
+            n42_consensus::hold_head_result(hash);
             self.local_view = view;
             self.highest_seen_view = self.highest_seen_view.max(view);
             self.highest_sync_target_view = self.highest_sync_target_view.max(view);
@@ -1352,6 +1354,7 @@ impl ObserverOrchestrator {
                     };
                     if fcu_valid {
                         self.head_block_hash = hash;
+                        n42_consensus::hold_head_result(hash);
                         self.local_view = view;
                         self.blocks_imported += 1;
                         counter!("n42_observer_blocks_imported").increment(1);

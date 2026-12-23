@@ -743,11 +743,13 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
         let mut range: Vec<Profile1Header> = headers[..5].to_vec();
         range.extend([six_sibling.clone(), seven_ok.clone()]);
         let mut parent = seven_ok.clone();
-        for number in 8..=27u64 {
-            let view = number;
+        // An empty child of `parent` (sealed in `parent_view`) in `view`, with
+        // this node's result for the parent carried and the leader's seal.
+        let child_of = |parent: &Profile1Header, parent_view: u64, view: u64| {
+            let number = parent.header.number + 1;
             let leader = (view % config.validators.len() as u64) as usize;
             let coinbase = config.validators[leader].address;
-            let mut header = Profile1Header {
+            let header = Profile1Header {
                 header: Header {
                     parent_hash: parent.hash(),
                     ommers_hash: B256::ZERO,
@@ -758,7 +760,7 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
                     ))),
                     number,
                     gas_limit: config.gas_limit,
-                    timestamp: parent.header.timestamp + 8,
+                    timestamp: parent.header.timestamp + 8 * (view - parent_view),
                     extra_data: n42_chainspec::profile1::profile1_extra(view, &qc),
                     base_fee_per_gas: parent.header.next_block_base_fee(BaseFeeParams::ethereum()),
                     blob_gas_used: Some(0),
@@ -775,7 +777,10 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             };
             let carried =
                 n42_consensus::executed_fields(&parent.hash()).expect("the parent's result");
-            header = carry(&header, &carried, &keys[leader]);
+            eyre::Ok(carry(&header, &carried, &keys[leader]))
+        };
+        for number in 8..=27u64 {
+            let header = child_of(&parent, number - 1, number)?;
             let block = valid(import(&header, &[]), &format!("block {number}"));
             make_head(&block, Vec::new());
             range.push(header.clone());
@@ -933,6 +938,41 @@ async fn v5_deferred_chain_imports_and_every_wrong_carried_field_is_invalid() ->
             Some((20, range[19].hash())),
         );
         assert_eq!((safe, finalized), (range[25].hash(), range[19].hash()));
+        // Ruling 54: siblings executed on the head while nothing commits, one
+        // more than memory keeps. The head's next child is still checked and
+        // imported, and the check passes again after a restart.
+        n42_consensus::hold_head_result(head.hash()).expect("the head's result");
+        let siblings = n42_consensus::executed_fields::KEEP as u64 + 1;
+        for view in 28..28 + siblings {
+            let sibling = child_of(&head, 27, view)?;
+            valid(import(&sibling, &[]), &format!("sibling in view {view}"));
+            assert!(n42_consensus::executed_fields(&sibling.hash()).is_some());
+        }
+        let next = child_of(&head, 27, 28 + siblings)?;
+        assert_eq!(
+            checker.check(&payload_of(&next, &[])),
+            DeferredCheck::Checked
+        );
+        n42_consensus::executed_fields::reset_executed_fields_registry_for_tests();
+        n42_consensus::install_executed_fields_log(
+            &log_path,
+            genesis_hash,
+            &genesis_header.header,
+        )?;
+        assert_eq!(n42_consensus::executed_fields(&head.hash()), None);
+        assert!(matches!(
+            checker.check(&payload_of(&next, &[])),
+            DeferredCheck::Retry(_)
+        ));
+        assert!(n42_consensus::require_head_result(27, head.hash()).is_ok());
+        assert_eq!(
+            checker.check(&payload_of(&next, &[])),
+            DeferredCheck::Checked
+        );
+        valid(
+            import(&next, &[]),
+            "the head's next child after the restart",
+        );
         Ok(())
     })?;
     Ok(())

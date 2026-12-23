@@ -95,7 +95,12 @@ impl ExecutedFields {
 /// Pinned blocks come on top of these.
 pub const KEEP: usize = 256;
 
-/// Records the durable log is compacted to, pinned blocks besides.
+/// Applied heads and committed blocks held besides [`KEEP`], newest last.
+/// More than one: after a crash the execution layer can come back at a head
+/// some blocks below the last one applied.
+pub const HELD: usize = 128;
+
+/// Records the durable log is compacted to, pinned and held blocks besides.
 pub const KEEP_DURABLE: usize = 1024;
 
 /// The log is rewritten to [`KEEP_DURABLE`] records once it holds this many.
@@ -256,17 +261,41 @@ fn write_log(
     })
 }
 
+/// The whole records of the log at `path`, oldest first.
+fn read_records(path: &Path) -> Result<Vec<(B256, ExecutedFields)>, ExecutedFieldsError> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .map_err(|source| ExecutedFieldsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(bytes
+        .get(FILE_HEADER_LEN..)
+        .unwrap_or_default()
+        .chunks(RECORD_LEN)
+        .filter_map(decode_record)
+        .collect())
+}
+
 /// The executed-fields registry: the last [`KEEP`] results in memory and,
 /// with a sidecar, every result durably. Pinned blocks are kept in both
-/// whatever their age.
+/// whatever their age, and so are the last [`HELD`] heads and committed
+/// blocks: while no block commits, every executed sibling files a result, and
+/// the head's own must outlast them all (without it no child can be checked,
+/// and a restart refuses).
 #[derive(Debug, Default)]
 pub struct ExecutedFieldsRegistry {
     by_hash: HashMap<B256, ExecutedFields>,
-    /// The unpinned blocks in memory, oldest first: the eviction order.
+    /// The blocks in memory neither pinned nor held, oldest first: the
+    /// eviction order.
     order: VecDeque<B256>,
     /// Blocks never evicted nor compacted away (genesis, a CP1 pivot): a
     /// handful, so a vector.
     pinned: Vec<B256>,
+    /// The last [`HELD`] heads and committed blocks, oldest first. One may be
+    /// named here before its result is filed.
+    held: VecDeque<B256>,
     sidecar: Option<Sidecar>,
 }
 
@@ -361,15 +390,66 @@ impl ExecutedFieldsRegistry {
         }
     }
 
+    /// Holds the result of `hash`, an applied head or a committed block,
+    /// against eviction and compaction until [`HELD`] newer ones are held.
+    pub fn hold(&mut self, hash: B256) {
+        if self.pinned.contains(&hash) {
+            return;
+        }
+        self.held.retain(|held| *held != hash);
+        self.order.retain(|known| *known != hash);
+        self.held.push_back(hash);
+        while self.held.len() > HELD {
+            // Released: the next to be evicted, being older than the rest.
+            if let Some(old) = self.held.pop_front()
+                && self.by_hash.contains_key(&old)
+            {
+                self.order.push_front(old);
+            }
+        }
+        self.evict();
+    }
+
+    /// [`Self::hold`], with the result read back from the log when memory no
+    /// longer has it: the log goes further back than [`KEEP`].
+    pub fn hold_from_log(
+        &mut self,
+        hash: B256,
+    ) -> Result<Option<ExecutedFields>, ExecutedFieldsError> {
+        self.hold(hash);
+        if !self.by_hash.contains_key(&hash)
+            && let Some(sidecar) = &self.sidecar
+            && let Some(fields) = read_records(&sidecar.path)?
+                .into_iter()
+                .rev()
+                .find_map(|(known, fields)| (known == hash).then_some(fields))
+        {
+            self.insert_in_memory(hash, fields);
+        }
+        Ok(self.get(&hash))
+    }
+
+    /// Whether block `hash` is held.
+    pub fn is_held(&self, hash: &B256) -> bool {
+        self.held.contains(hash)
+    }
+
     /// Whether block `hash` is pinned.
     pub fn is_pinned(&self, hash: &B256) -> bool {
         self.pinned.contains(hash)
     }
 
     fn insert_in_memory(&mut self, hash: B256, fields: ExecutedFields) {
-        if self.by_hash.insert(hash, fields).is_none() && !self.pinned.contains(&hash) {
+        if self.by_hash.insert(hash, fields).is_none()
+            && !self.pinned.contains(&hash)
+            && !self.held.contains(&hash)
+        {
             self.order.push_back(hash);
         }
+        self.evict();
+    }
+
+    fn evict(&mut self) {
         while self.order.len() > KEEP {
             if let Some(old) = self.order.pop_front() {
                 self.by_hash.remove(&old);
@@ -403,23 +483,20 @@ impl ExecutedFieldsRegistry {
         }
         let (path, genesis_hash) = (sidecar.path.clone(), sidecar.genesis_hash);
         // The tail of the log, in order: re-read it, the memory holds less.
-        let mut bytes = Vec::new();
-        File::open(&path)
-            .and_then(|mut file| file.read_to_end(&mut bytes))
-            .map_err(|source| ExecutedFieldsError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        let tail: Vec<_> = bytes[FILE_HEADER_LEN..]
-            .chunks(RECORD_LEN)
-            .filter_map(decode_record)
-            .filter(|(hash, _)| !self.pinned.contains(hash))
+        let kept_apart = |hash: &B256| {
+            self.pinned.contains(hash)
+                || (self.held.contains(hash) && self.by_hash.contains_key(hash))
+        };
+        let tail: Vec<_> = read_records(&path)?
+            .into_iter()
+            .filter(|(hash, _)| !kept_apart(hash))
             .collect();
-        // The pinned blocks first, from memory (where they always are once
-        // filed), then the newest unpinned records.
+        // The pinned and the held blocks first, from memory, then the newest
+        // of the other records.
         let mut keep: Vec<_> = self
             .pinned
             .iter()
+            .chain(self.held.iter())
             .filter_map(|hash| Some((*hash, self.by_hash.get(hash).copied()?)))
             .collect();
         keep.extend_from_slice(&tail[tail.len().saturating_sub(KEEP_DURABLE)..]);
@@ -504,10 +581,15 @@ pub fn install_executed_fields_log_pinned(
         let earlier: Vec<_> = registry
             .pinned
             .iter()
+            .chain(registry.held.iter())
             .chain(registry.order.iter())
             .filter_map(|hash| Some((*hash, registry.by_hash.get(hash).copied()?)))
             .collect();
+        let held = std::mem::take(&mut registry.held);
         *registry = opened;
+        for hash in held {
+            registry.hold_from_log(hash)?;
+        }
         for (hash, fields) in earlier {
             registry.insert(hash, fields)?;
         }
@@ -531,6 +613,29 @@ pub fn remember_executed_fields(
 /// The result filed for block `hash` in the process registry.
 pub fn executed_fields(hash: &B256) -> Option<ExecutedFields> {
     with_registry(|registry| registry.get(hash))
+}
+
+/// Holds the result of a committed block in the process registry (see
+/// [`ExecutedFieldsRegistry::hold`]); the block may not be executed yet.
+pub fn hold_executed_fields(hash: B256) {
+    with_registry(|registry| registry.hold(hash));
+}
+
+/// Whether the process registry holds block `hash`: for the callers' tests.
+#[doc(hidden)]
+pub fn executed_fields_held(hash: &B256) -> bool {
+    with_registry(|registry| registry.is_held(hash))
+}
+
+/// Holds the result of an applied head in the process registry, read back
+/// from the log if need be, and returns it.
+pub fn hold_head_result(hash: B256) -> Option<ExecutedFields> {
+    let found = with_registry(|registry| registry.hold_from_log(hash));
+    FILED.notify_all();
+    found.unwrap_or_else(|error| {
+        tracing::error!(target: "n42::executed_fields", %hash, %error, "could not look for the head's result in the log");
+        None
+    })
 }
 
 /// [`executed_fields`], waiting up to `timeout` for it to be filed: a
@@ -616,9 +721,10 @@ pub enum RestartError {
 /// A restarting node needs its own result for its head: the first block it
 /// builds or checks carries it (design 3.8). It is never adopted from a
 /// header (this node's or a peer's); genesis is filed from its own header
-/// when the log is installed.
+/// when the log is installed. The whole log is searched, not only the
+/// records a start loads, and the result found is held.
 pub fn require_head_result(number: u64, hash: B256) -> Result<ExecutedFields, RestartError> {
-    executed_fields(&hash).ok_or(RestartError::HeadResultMissing { number, hash })
+    hold_head_result(hash).ok_or(RestartError::HeadResultMissing { number, hash })
 }
 
 #[cfg(test)]
@@ -863,6 +969,61 @@ mod tests {
             before,
             "no duplicate genesis record"
         );
+    }
+
+    /// Ruling 54: siblings executed while nothing commits push out neither
+    /// the head's result nor, after a compaction, its record.
+    #[test]
+    fn the_heads_result_outlasts_its_executed_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("executed_fields.log");
+        let (head, committed) = (hash(0x5401), hash(0x5402));
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        registry.insert(head, fields(0x54)).unwrap();
+        registry.hold(head);
+        // Committed before it is executed here.
+        registry.hold(committed);
+        registry.insert(committed, fields(0x55)).unwrap();
+        for n in 1..=(COMPACT_AT as u64 + KEEP as u64) {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+        }
+        assert!(
+            registry.durable_records().unwrap() < COMPACT_AT,
+            "compacted"
+        );
+        assert_eq!(registry.get(&head), Some(fields(0x54)));
+        assert_eq!(registry.get(&committed), Some(fields(0x55)));
+        assert_eq!(registry.len(), KEEP + 2);
+        drop(registry);
+
+        // The restart loads the newest records only, and finds the head's.
+        let mut registry = ExecutedFieldsRegistry::open(&path, GENESIS).unwrap();
+        assert_eq!(registry.get(&head), None);
+        assert_eq!(registry.hold_from_log(head).unwrap(), Some(fields(0x54)));
+        assert_eq!(registry.hold_from_log(hash(0x5403)).unwrap(), None);
+        for n in 1..=(KEEP as u64 + 1) {
+            registry
+                .insert(hash(0x10_0000 + n), fields(n as u8))
+                .unwrap();
+        }
+        assert_eq!(registry.get(&head), Some(fields(0x54)));
+    }
+
+    #[test]
+    fn held_blocks_are_released_oldest_first_and_stay_bounded() {
+        let mut registry = ExecutedFieldsRegistry::new();
+        for n in 1..=(HELD as u64 + 1) {
+            registry.insert(hash(n), fields(n as u8)).unwrap();
+            registry.hold(hash(n));
+            registry.hold(hash(n));
+        }
+        assert!(registry.contains(&hash(1)), "released, not dropped");
+        for n in 1..=(KEEP as u64) {
+            registry.insert(hash(0x1000 + n), fields(n as u8)).unwrap();
+        }
+        assert!(!registry.contains(&hash(1)));
+        assert!(registry.contains(&hash(2)));
+        assert_eq!(registry.len(), KEEP + HELD);
     }
 
     #[test]
