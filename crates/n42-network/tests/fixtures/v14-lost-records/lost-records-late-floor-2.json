@@ -1,6 +1,6 @@
 {
- "schema": "n42-v14-lost-records-late-floor",
- "rule": "An abstaining member may come back to a view by the certificates of others before its operator gives a floor. It may have signed in that view before it lost its record. So a floor that comes later, by whatever road, ends the abstaining only if it covers the member's own view. A lower one is refused (the member goes on abstaining) or raised to that view. Either way the member casts no vote in that view or an earlier one, also after a restart.",
+ "schema": "n42-v14-lost-records-late-floor-2",
+ "rule": "An abstaining member may come back to a view by the certificates of others before its operator gives a floor. It may have signed in that view before it lost its record. So a floor that comes later, by whatever road, ends the abstaining only if it covers the member's own view, and the view that it is just entering, such as while its record is still being written. A lower one is refused (the member goes on abstaining) or raised to the later of them. Either way the member casts no vote in that view or an earlier one, also after a restart.",
  "setup": {
   "members": 4,
   "leader_tenure": 8,
@@ -74,6 +74,74 @@
       }
      ],
      "then": "B is offered in view 16, and its PrepareQC(16). The same again after a restart with what the member wrote. Then TC(16) comes, and C is offered in view 24 with its PrepareQC(24).",
+     "without_the_rule": {
+      "floors": [
+       0,
+       15
+      ],
+      "then": "member 1 votes B in view 16, its second Round-1 vote there"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_floor_that_comes_while_the_view_is_being_entered",
+   "what": "The same, but the floor comes after TC(9) and before the member is in view 16, as its write of that is not durable yet. A client that enters a view in one step has no such moment.",
+   "steps": [
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "is_entering": 16
+    },
+    {
+     "member": 1,
+     "floors": [
+      {
+       "operator_floor": 0,
+       "votes_in_view_16": 0,
+       "may_be_refused": true,
+       "votes_in_view_24_if_taken": 2,
+       "votes_in_view_24_if_refused": 0
+      },
+      {
+       "operator_floor": 15,
+       "votes_in_view_16": 0,
+       "may_be_refused": true,
+       "votes_in_view_24_if_taken": 2,
+       "votes_in_view_24_if_refused": 0
+      },
+      {
+       "operator_floor": 16,
+       "votes_in_view_16": 0,
+       "may_be_refused": true,
+       "votes_in_view_24_if_taken": 2,
+       "votes_in_view_24_if_refused": 0
+      },
+      {
+       "operator_floor": 17,
+       "votes_in_view_16": 0,
+       "may_be_refused": false,
+       "votes_in_view_24_if_taken": 2
+      }
+     ],
+     "then": "The writes become durable, and the member is in view 16. B is offered in view 16, and its PrepareQC(16). The same again after a restart with what the member wrote. Then TC(16) comes, and C is offered in view 24 with its PrepareQC(24).",
      "without_the_rule": {
       "floors": [
        0,

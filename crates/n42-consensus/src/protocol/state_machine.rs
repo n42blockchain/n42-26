@@ -2553,6 +2553,7 @@ impl ConsensusEngine {
         if target_view <= current_view {
             return Ok(false);
         }
+        self.note_entering(target_view);
         if qc.view == current_view && domain == QcDomain::Unknown {
             self.commit_vote_before_leaving(qc);
         }
@@ -13535,6 +13536,18 @@ mod tests {
             assert_eq!(voted, expected, "Round-1 votes, report floor {floor}");
             assert_eq!(commit_voted, expected, "CommitVotes, report floor {floor}");
         }
+    }
+
+    /// The entry into view 16 does not go through (no room for its outputs), so
+    /// the member is still in view 1 when the floor comes; the floor is 16.
+    #[test]
+    fn v14_1_view_report_floor_covers_a_view_whose_entry_failed() {
+        let (mut engine, sks, vs, _rx) = make_engine_with_output_capacity(4, 3, 1);
+        engine.abstain_without_vote_floor();
+        let qc = build_test_prepare_qc(15, B256::repeat_byte(15), &sks, &vs, &[0, 1, 2]);
+        assert!(engine.adopt_view_report_qc(&qc).is_err());
+        assert_eq!(engine.current_view(), 1);
+        assert_eq!(engine.adopt_view_report_floor(0).unwrap(), Some(16));
     }
 
     /// V14-1 deviation 5 / AM38 item 1: a verified QC from a view report

@@ -3,8 +3,8 @@
 //! `vectors-next/lost-records-3.json`. Every step runs against this node's
 //! engine, its responder and its requester. `lost-records-view-1.json` holds the two
 //! cases of rule 5b, a vote and a Timeout in view 1, and
-//! `lost-records-late-floor.json` those of rule 5e, a floor that comes after a
-//! certificate brought the member back to a view it signed in.
+//! `lost-records-late-floor-2.json` those of rule 5e, a floor that comes after a
+//! certificate brought the member back to a view it signed in, or while it enters it.
 
 use super::*;
 use n42_network::view_report::{EnterRule, check_report};
@@ -19,9 +19,9 @@ const VIEW_1: &str = include_str!(
 );
 const VIEW_1_SHA256: &str = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1";
 const LATE_FLOOR: &str = include_str!(
-    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor.json"
+    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-2.json"
 );
-const LATE_FLOOR_SHA256: &str = "2880ffba027e48c05727f2db22fdd6f0c3704a08c43ccee11360293967eccccc";
+const LATE_FLOOR_SHA256: &str = "0f079d709fc9638b0f8d6396c9e111ea4939c5ca0f6249fcde69f9152b02ec1d";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -445,6 +445,11 @@ fn files_beside(vote_log_path: &std::path::Path) -> Vec<(std::path::PathBuf, Vec
 /// the view it was in), and the floor of the view reports in the running engine
 /// (raised to that view).
 ///
+/// In the second vector the floor comes while the view is being entered. The engine
+/// writes the entry record and moves in one call, so that moment exists here only when
+/// the write fails; the certificate is offered again after the floor. An operator floor
+/// cannot come then: it needs a start, and the write that failed left no trace for it.
+///
 /// One step differs from the file. This engine locks on every PrepareQC it receives,
 /// also without a CommitVote of its own, so after PrepareQC(16) for B it refuses C,
 /// which stands on QC(8). The votes in view 24 are therefore counted after one more
@@ -454,17 +459,19 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
     let vectors = vectors(
         LATE_FLOOR,
         LATE_FLOOR_SHA256,
-        "n42-v14-lost-records-late-floor",
+        "n42-v14-lost-records-late-floor-2",
     );
-    assert_eq!(vectors.len(), 1);
-    let steps = vectors[0]["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 5);
-    let floors = steps[4]["floors"].as_array().unwrap();
-    assert_eq!(floors.len(), 4);
-    for case in floors {
-        let given = case["operator_floor"].as_u64().unwrap();
-        for by_reports in [false, true] {
-            let at = format!("floor {given}, by reports: {by_reports}");
+    assert_eq!(vectors.len(), 2);
+    assert_eq!(vectors[0]["steps"][3]["enters"], 16);
+    assert_eq!(vectors[1]["steps"][3]["is_entering"], 16);
+    for (vector, entering, by_reports) in [(0, false, false), (0, false, true), (1, true, true)] {
+        let steps = vectors[vector]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 5);
+        let floors = steps[4]["floors"].as_array().unwrap();
+        assert_eq!(floors.len(), 4);
+        for case in floors {
+            let given = case["operator_floor"].as_u64().unwrap();
+            let at = format!("floor {given}, by reports: {by_reports}, entering: {entering}");
             let dir = tempfile::tempdir().unwrap();
             let path = log_of(&dir, 1);
             let mut member = tenure8_member(1, &path, Some(0));
@@ -475,13 +482,27 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
             );
             lose_record(member, &path);
             let mut member = tenure8_member(1, &path, None);
-            enter(&mut member, 9);
+            let entry_record = path.with_file_name("view_entry.bin");
+            if entering {
+                // A directory in the file's place makes its write fail.
+                std::fs::create_dir(&entry_record).unwrap();
+                let tc = quorum_tc(9, [0, 2, 3], vote_qc(8));
+                let engine = &mut member.orch.engine;
+                assert!(engine.process_view_cert_tc(tc).is_err(), "{at}");
+                assert_eq!(engine.current_view(), 1, "{at}");
+            } else {
+                enter(&mut member, 9);
+            }
             assert!(member.orch.engine.is_abstaining(), "{at}");
 
             let taken = if by_reports {
                 let engine = &mut member.orch.engine;
                 let floor = engine.adopt_view_report_floor(given).unwrap();
                 assert_eq!(floor, Some(given.max(16)), "{at}");
+                if entering {
+                    std::fs::remove_dir(&entry_record).unwrap();
+                    enter(&mut member, 9);
+                }
                 true
             } else {
                 drop(member);

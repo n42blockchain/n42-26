@@ -107,6 +107,11 @@ pub(crate) struct ViewEntryState {
     /// The last view a signature was made in without a durable entry
     /// (logged once per view).
     unbacked_view: ViewNumber,
+    /// The highest view a verified certificate was about to move this node
+    /// to, set before the entry record is written. Above the current view
+    /// only when that entry did not go through (a failed write, a full
+    /// output channel).
+    entering: ViewNumber,
     /// The record read at start (`None`: absent or damaged).
     start_record: Option<EntryCertificate>,
     /// The certificate of the durable record (`durable_enter`), so a QC
@@ -146,6 +151,21 @@ impl ConsensusEngine {
         self.signed_watermark()
             .max(self.proposal_reserved_view())
             .max(self.round_state.vote_floor())
+    }
+
+    /// A verified certificate is about to move this node to `view`. Called
+    /// before anything of the entry can fail.
+    pub(super) fn note_entering(&mut self, view: ViewNumber) {
+        self.view_entry.entering = self.view_entry.entering.max(view);
+    }
+
+    /// The highest view this node is in or was about to enter on a verified
+    /// certificate.
+    pub(super) fn entered_or_entering_view(&self) -> ViewNumber {
+        self.round_state
+            .current_view()
+            .max(self.view_entry.entering)
+            .max(self.view_entry.durable_enter)
     }
 
     /// `enter()` of the record durable in the entry journal (0: none).

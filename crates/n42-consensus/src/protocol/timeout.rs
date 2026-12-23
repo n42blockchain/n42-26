@@ -671,6 +671,7 @@ impl ConsensusEngine {
         self.verify_embedded_qc(&tc.high_qc)?;
         self.note_verified_qc(&tc.high_qc);
         let entry = self.tc_entry(&tc, target);
+        self.note_entering(entry.view);
         // Outputs first: a full output channel leaves lock, epoch and view
         // as they were. Then the entry record (AM48 F8): a failed write
         // leaves them as well, and the held TC too.
@@ -806,6 +807,7 @@ impl ConsensusEngine {
     fn advance_with_tc(&mut self, tc: TimeoutCertificate, next_view: u64) -> ConsensusResult<()> {
         // AM48 1.3: `next_view` is VAT; the HighQC may enter further.
         let entry = self.tc_entry(&tc, next_view);
+        self.note_entering(entry.view);
         tracing::info!(target: "n42::cl::timeout",
             view = tc.view,
             vat = next_view,
