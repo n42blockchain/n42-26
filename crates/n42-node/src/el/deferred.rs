@@ -444,6 +444,43 @@ impl DeferredChecker {
             }))
     }
 
+    /// Whether the contents of `payload` are those of the block whose hash it
+    /// declares. False says nothing about that block, only that these are
+    /// not its contents.
+    ///
+    /// What the hash doesn't cover counts too: the versioned hashes, and the
+    /// indices of the withdrawals. A block whose own transactions don't decode
+    /// or whose rewards are wrong is still that block; the check refuses it.
+    pub fn is_its_block(&self, payload: &ExecutionData) -> bool {
+        use crate::sinks::WithdrawalSource as _;
+        use reth_engine_primitives::PayloadValidator;
+        type Validator<C> = crate::engine_validator::N42EngineValidator<C>;
+        type Types = crate::engine_types::N42EngineTypes;
+        let v1 = payload.payload.as_v1();
+        let binds = match <Validator<ChainSpec> as PayloadValidator<Types>>::convert_payload_to_block(
+            &self.payloads,
+            payload.clone(),
+        ) {
+            Ok(block) => block.hash() == payload.block_hash(),
+            Err(_) => {
+                v1.transactions
+                    .iter()
+                    .any(|raw| n42_tx_types::N42TxEnvelope::decode_2718_exact(raw).is_err())
+                    && crate::engine_validator::profile1_header_binds(payload)
+            }
+        };
+        let Ok(rewards) = crate::sinks::Gov5WithdrawalSource::from_genesis(
+            self.chain_spec.genesis(),
+            v1.fee_recipient,
+        ) else {
+            return binds;
+        };
+        let paid = rewards.withdrawals_for_block(v1.block_number);
+        let body = payload.payload.withdrawals().map_or(&[][..], Vec::as_slice);
+        let to_rewards = n42_consensus::gov5_withdrawals_to_rewards;
+        binds && (body == paid.as_slice() || to_rewards(body) != to_rewards(&paid))
+    }
+
     /// [`Self::check_binding`]: `Err(Err(reason))` when it cannot decide.
     fn check_binding_ids(
         &self,

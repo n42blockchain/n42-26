@@ -212,6 +212,8 @@ impl ConsensusService {
         ) {
             return false;
         }
+        // On Profile 1 only a strict anchor releases blocks: a certificate
+        // stands behind each of them (devlog-300). Do not let a loose one do so.
         // The bound block authenticates its own hash (any consensus binding,
         // hence loose) and links the fetched chain to anchors above it.
         self.range_catchup.note_link(

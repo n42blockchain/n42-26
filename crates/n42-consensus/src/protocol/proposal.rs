@@ -462,6 +462,7 @@ impl ConsensusEngine {
         self.proposal_equivocation_tracker
             .entry(proposal.proposer)
             .or_insert((proposal_commitment, proposal.block_hash, signed));
+        self.note_signed_proposal(view, proposal.block_hash);
 
         // Verify the justify_qc's aggregate BLS signature to prevent a Byzantine leader
         // from injecting a forged QC that manipulates honest nodes' locked_qc.
@@ -490,8 +491,11 @@ impl ConsensusEngine {
 
         self.round_state.update_locked_qc(&proposal.justify_qc);
         // The proposer's signature and the justify verified, and the
-        // proposal is safe: its own block is authenticated for its view.
-        self.note_verified_binding(proposal.block_hash, view);
+        // proposal is safe: its own block is authenticated for its view. On
+        // Profile 1 the first signed proposal of the view named it above.
+        if !self.vote_rules.profile1 {
+            self.note_verified_binding(proposal.block_hash, view);
+        }
 
         // Chained mode: process piggybacked PrepareQC if present.
         if let Some(ref piggybacked_qc) = proposal.prepare_qc {

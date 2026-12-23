@@ -143,6 +143,10 @@ pub trait ConsensusNetwork: Send + Sync {
         block_hash: alloy_primitives::B256,
     ) -> Result<(), NetworkError>;
 
+    /// The body behind a delivered hash is gone again: the next request for
+    /// it goes out.
+    fn rearm_gov5_block_fetch(&self, block_hash: alloy_primitives::B256) -> Result<(), NetworkError>;
+
     /// Broadcast a blob sidecar (standard channel).
     fn broadcast_blob_sidecar(&self, data: Vec<u8>) -> Result<(), NetworkError>;
 
@@ -315,6 +319,10 @@ impl ConsensusNetwork for NetworkHandle {
         NetworkHandle::cancel_gov5_block_fetch_reliable(self, block_hash).await
     }
 
+    fn rearm_gov5_block_fetch(&self, block_hash: alloy_primitives::B256) -> Result<(), NetworkError> {
+        NetworkHandle::rearm_gov5_block_fetch(self, block_hash)
+    }
+
     fn broadcast_blob_sidecar(&self, data: Vec<u8>) -> Result<(), NetworkError> {
         NetworkHandle::broadcast_blob_sidecar(self, data)
     }
@@ -470,6 +478,10 @@ impl ConsensusNetwork for FollowerNetwork {
         block_hash: alloy_primitives::B256,
     ) -> Result<(), NetworkError> {
         self.inner.cancel_gov5_block_fetch_reliable(block_hash).await
+    }
+
+    fn rearm_gov5_block_fetch(&self, block_hash: alloy_primitives::B256) -> Result<(), NetworkError> {
+        self.inner.rearm_gov5_block_fetch(block_hash)
     }
 
     fn broadcast_blob_sidecar(&self, _data: Vec<u8>) -> Result<(), NetworkError> {

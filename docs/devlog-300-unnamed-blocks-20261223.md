@@ -1,0 +1,51 @@
+# devlog-300: at most one block per view is executed before anything names it (Profile 1)
+
+**Purpose.** A block may be executed before its proposal arrives, which saves time. How many such blocks a view may bring is bounded here.
+
+**Rule.** *Near* views go from the engine's current one to the end of the next tenure. A block is *named* when its hash stands in the first
+proposal of its view whose signature was checked (also while that is held for a near later view), in a verified certificate, or as the parent of
+a block that a certificate names, and so on down. A proposal does not name its block's parent; its justify
+is that parent's certificate (the vote rule asks for exactly that) and names it. For each near view one unnamed block is executed, the first that passes the gate; no unnamed block of another view is. A named
+block is executed whatever its header's view.
+
+The rule holds for every Profile-1 node: validator, one that catches up or abstains, and the keyless follower. The observer mode doesn't start on Profile 1.
+
+**Implementation** (`orchestrator/unnamed.rs`).
+- `take_received_block` stands between the header gate and the import. One unnamed block runs at a time; others that have their view's place queue.
+- A pushed block's view is read from its admitted header. The genesis block is admitted by hash but names no view: block data and Gov5 bodies with number 0 are refused.
+- A second block of a view waits: 2 per view, 16 in all, the farthest view gives way. A dropped one is in no list of refused hashes and is
+  fetched by hash once it is named. A waiting block fetches nothing, not its parent either.
+- The contents of a body are compared with the admitted header before anything executes them or
+  judges the block by them (`ExecutionLayer::payload_is_its_block`: every field, the transactions root, the withdrawals' indices); the import of a committed block
+  asks the same. Contents of another block give the place back, the block is asked for again if it is named, and what waits for it goes on waiting. Anything that was handed to the execution
+  layer keeps its place, whatever comes of it. Cost: the payload is converted once more per block.
+- No block starts before its parent. A named one whose parent runs (also as a background import) or waits for a run starts when that run has ended; an
+  unnamed one stays queued while its parent runs, waits or is not here. The parent isn't fetched meanwhile, though a commit has taken its body out of the
+  pending ones. The execution layer answers a child without its parent with Syncing, and nothing tells the vote rule when it executes such a child later.
+- A Gov5 copy of a block that runs or waits here is dropped before its decode. A Gov5 body whose parent runs waits for that run instead of starting the
+  reverse walk. A Gov5 body, asked for or not, that comes while other bytes under its hash wait or are looked at is kept (the first one) until that run ends, and taken if they are refused; a native one isn't kept and costs one fetch. A Gov5 body held for a parent that runs, or waits for a run, stays though its view passes; at most 32 are held.
+- Held Gov5 bodies go on when the parent is named, its run ends or the view changes, at the end of that turn of the loop and not only with the next consensus message. When such a body is
+  dropped, the note that its fetch is done goes too, here and in the network service (`RearmGov5BlockFetch`), so the block can be asked for at once. Of the 512 undecided bodies an unbound one gives way first.
+- What waits for the run of a held block goes when that block is dropped, and goes on when the catch-up executes that block (32 at most).
+- A named block starts at once if its parent has run, otherwise after its held ancestors; a missing parent is fetched first if a certificate names it. A proposed block whose parent is
+  neither here nor named waits, and goes on when a certificate names the parent or the parent's run ends. Names by descent have their own room. In the body caches an unnamed block makes room for
+  a named one, never the other way round.
+- The engine keeps the first signed proposal of each view from the current one on and reports its block when the view is near
+  (`note_signed_proposal`). When a view is entered, that proposal is replayed before others of the view.
+- Two different sealed headers of a view are kept with the time each was seen (64 pairs), one WARN and `n42_sealed_header_pairs_total`.
+  Evidence only: an honest leader that builds anew seals twice.
+
+- Outside Profile 1 no block waits. Three things act there too, for chains with Gov5 bodies: which of the 512 undecided bodies gives way first, blocks named by a view change
+  are taken at once, and bodies whose binding came meanwhile are taken at the end of the loop's turn.
+
+**Alternatives.** Telling other contents by the import's error text: the text differs by header profile. Executing nothing before the proposal: costs every block its head start. A cap on executions at once without one per view:
+it bounds the load at a time, not the work.
+
+**Left.** After a restart a
+view may be used once more. Gov5 copies of blocks nobody named are held undecided (512 at most) and not executed; two of
+them alone give no pair of sealed headers. This node's own blocks are not among the runs: a child that comes while one is still being imported starts beside it.
+The look at the contents converts the payload once more before the import; it takes 0.8 ms for 1,200 transfers and 5.4 ms for 10,000 (medians of 50, release, `look_at_the_contents_of_a_full_block`, a machine with other load), off the loop. A block that the
+execution layer answered with Syncing is taken again at its commit only.
+
+**Tests.** `tests/profile1/unnamed.rs`, tests for the ruling's cases (a) to (p); (l) and (m) propose the last block only, and (k) measures no time from proposal to vote. (k), (n), (o), (p) and (a) with Gov5 bodies guard against too tight a rule and don't prove the bound. The execution layer of the tests answers Syncing for a block whose parent it has not finished. `deferred_check_speed.rs`: contents under another block's hash, against the real validator. `n42-node/tests/profile1_block_contents.rs`: the service with reth's engine validator and the node's deferred check; other rewards or transactions
+under a block's own header, before or after the block: it is imported and voted for in its view.

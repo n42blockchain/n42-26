@@ -263,6 +263,17 @@ impl ExecutionLayer for RethExecutionLayer {
         })
     }
 
+    async fn payload_is_its_block(&self, payload: &ExecutionData) -> bool {
+        let Some(checker) = self.deferred.clone() else {
+            return true;
+        };
+        let payload = payload.clone();
+        // One that could not be asked is judged by the import.
+        tokio::task::spawn_blocking(move || checker.is_its_block(&payload))
+            .await
+            .unwrap_or(true)
+    }
+
     fn runs_deferred_check(&self) -> bool {
         self.deferred.is_some()
     }

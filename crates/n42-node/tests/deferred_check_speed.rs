@@ -285,6 +285,55 @@ fn sender_cache_gives_the_same_verdicts() {
     assert_eq!(cache.get(&alloy_primitives::keccak256(b"none")), None);
 }
 
+/// Contents that are not those of the declared block are told apart from it
+/// before anything executes. A block that is wrong itself is still the block,
+/// and the check refuses it.
+#[test]
+fn contents_under_another_blocks_hash_are_told_apart() {
+    let node = node(4);
+    let txs: Vec<_> = node
+        .keys
+        .iter()
+        .map(|(key, _)| transfer(*key, node.chain_id, 0, 1))
+        .collect();
+    let payload = proposal(&node, &encoded(&txs), 0);
+    assert!(node.checker.is_its_block(&payload));
+
+    type Change = fn(&mut ExecutionData);
+    let changes: [(&str, Change); 7] = [
+        ("time", |p| p.payload.as_v1_mut().timestamp += 1),
+        ("parent", |p| p.payload.as_v1_mut().parent_hash = B256::ZERO),
+        ("gas", |p| p.payload.as_v1_mut().gas_used += 1),
+        ("extra", |p| p.payload.as_v1_mut().extra_data = Bytes::new()),
+        ("no transactions", |p| {
+            p.payload.as_v1_mut().transactions.clear()
+        }),
+        ("a transaction that does not decode", |p| {
+            p.payload.as_v1_mut().transactions[1] = Bytes::from(vec![0x02, 0xc0]);
+        }),
+        ("a withdrawal", |p| {
+            let v2 = p.payload.as_v2_mut().unwrap();
+            v2.withdrawals.push(Default::default());
+        }),
+    ];
+    for (what, change) in changes {
+        let mut forged = payload.clone();
+        change(&mut forged);
+        assert_eq!(forged.block_hash(), payload.block_hash());
+        assert!(!node.checker.is_its_block(&forged), "{what}");
+    }
+
+    let undecodable = proposal(&node, &[Bytes::from(vec![0x02, 0xc0])], 1);
+    assert!(node.checker.is_its_block(&undecodable));
+    assert!(matches!(
+        node.checker.check(&undecodable),
+        DeferredCheck::Refused(_)
+    ));
+    let mut forged = undecodable;
+    forged.payload.as_v1_mut().timestamp += 1;
+    assert!(!node.checker.is_its_block(&forged));
+}
+
 /// Where the check's time goes on a 1200-transaction block (1200 senders),
 /// with no sender cached (today's follower: every sender recovered here and
 /// again by the import) and with the ingress having cached them.
@@ -382,5 +431,34 @@ fn deferred_check_on_a_1200_transaction_block() {
         if let Some(loader) = loader {
             loader.join().unwrap();
         }
+    }
+}
+
+/// The time of the look at a payload's contents, which every received block
+/// of a Profile-1 node passes before its run, for a full block.
+#[test]
+#[ignore = "bench"]
+fn look_at_the_contents_of_a_full_block() {
+    for count in [1_200, 10_000] {
+        let node = node(count);
+        let txs: Vec<_> = node
+            .keys
+            .par_iter()
+            .enumerate()
+            .map(|(n, (key, _))| transfer(*key, node.chain_id, 0, n as u64))
+            .collect();
+        let payload = proposal(&node, &encoded(&txs), 0);
+        let mut times: Vec<_> = (0..50)
+            .map(|_| {
+                let start = Instant::now();
+                assert!(node.checker.is_its_block(&payload));
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        println!(
+            "{count} transactions: median {:?}, longest {:?}",
+            times[25], times[49]
+        );
     }
 }

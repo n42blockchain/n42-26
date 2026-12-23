@@ -1517,6 +1517,17 @@ fn ensure_random_key_allowed(profile1: bool, observer: bool) -> eyre::Result<()>
     Ok(())
 }
 
+/// An observer is no H2-v4 participant. Every Profile-1 node is one, so there is
+/// no observer on Profile 1: its keyless node is the follower.
+fn ensure_observer_takes_no_part(observer: bool, participant: bool) -> eyre::Result<()> {
+    if observer && participant {
+        return Err(eyre::eyre!(
+            "N42_OBSERVER_MODE and N42_GOV5_H2_PARTICIPANT are mutually exclusive"
+        ));
+    }
+    Ok(())
+}
+
 /// Profile 1 (agreed with n42-rs): a validator on a multi-validator
 /// Profile-1 genesis without any `p2p_peer_id` binding trusts BLS-signed
 /// H2-v4 messages instead of transport ids, as the follower does. Mixed
@@ -2615,11 +2626,7 @@ fn main() {
         // from block zero; none of it is configured by the environment (J4).
         let profile1_node = profile1.is_some();
         let h2_v4_participant = env_bool("N42_GOV5_H2_PARTICIPANT") || profile1_node;
-        if observer_mode && h2_v4_participant {
-            return Err(eyre::eyre!(
-                "N42_OBSERVER_MODE and N42_GOV5_H2_PARTICIPANT are mutually exclusive"
-            ));
-        }
+        ensure_observer_takes_no_part(observer_mode, h2_v4_participant)?;
         // H2-v4 participants replace the builder's state root with the QMDB
         // root during Gov5 normalization, so the builder's MPT root is skipped.
         n42_node::payload::set_builder_state_root_replaced(h2_v4_participant);
@@ -6632,6 +6639,22 @@ mod observer_identity_tests {
         // followers have their own (signing-free) handling.
         assert!(!profile1_unbound_validator(true, false, 1, true, false));
         assert!(!profile1_unbound_validator(true, true, 4, true, false));
+    }
+
+    /// Every Profile-1 node is a participant, and an observer is none: the
+    /// observer's import path never runs there.
+    #[test]
+    fn no_observer_starts_on_profile1() {
+        assert!(ensure_observer_takes_no_part(true, true).is_err());
+        assert!(ensure_observer_takes_no_part(true, false).is_ok());
+        assert!(ensure_observer_takes_no_part(false, true).is_ok());
+        let source = include_str!("main.rs");
+        let start: String = [
+            "let h2_v4_participant = env_bool(\"N42_GOV5_H2_PARTICIPANT\") ",
+            "|| profile1_node;\n        ensure_observer_takes_no_part(observer_mode, h2_v4_participant)?;",
+        ]
+        .concat();
+        assert_eq!(source.matches(&start).count(), 1);
     }
 
     #[test]

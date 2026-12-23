@@ -1088,7 +1088,12 @@ pub fn decode_block_rlp_for(
     profile1: bool,
 ) -> Result<Gov5GossipBlock, Gov5BlockError> {
     if profile1 {
-        decode_profile1_block_rlp(encoded)
+        let block = decode_profile1_block_rlp(encoded)?;
+        if block.header.number == 0 {
+            // Every node has the genesis block; it never comes from a peer.
+            return Err(Gov5BlockError::HeaderProfile("block number 0".into()));
+        }
+        Ok(block)
     } else {
         decode_gov5_block_rlp(encoded)
     }
@@ -2200,6 +2205,12 @@ mod tests {
         assert!(decode_profile1_block_rlp(&good).is_ok());
         assert!(decode_block_rlp_for(&good, true).is_ok());
         assert!(decode_wire_block_rlp(&good).is_ok());
+        let mut genesis = header.clone();
+        genesis.header.number = 0;
+        assert!(matches!(
+            decode_block_rlp_for(&encode_profile1_block_rlp(&genesis, &[], &[]), true),
+            Err(Gov5BlockError::HeaderProfile(_))
+        ));
         // The body items after the outer list header.
         let items = {
             let mut payload = good.as_slice();

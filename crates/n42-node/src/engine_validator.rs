@@ -347,19 +347,42 @@ fn bind_gov5_h2_header(
 /// hashes to `expected_hash`: every field, the remembered one included, is
 /// then the header's, which is returned.
 fn bind_profile1_header(block: &N42Block, expected_hash: B256) -> Option<alloy_consensus::Header> {
+    let withdrawals = block.body.withdrawals.as_deref();
+    bind_profile1_fields(
+        block.header.clone(),
+        withdrawals.map_or(&[][..], Vec::as_slice),
+        expected_hash,
+    )
+}
+
+/// Whether the payload's fields and raw transactions are those the Profile-1
+/// header behind its hash commits to; the transactions are not decoded.
+pub(crate) fn profile1_header_binds(payload: &ExecutionData) -> bool {
+    let expected_hash = payload.block_hash();
+    let extra = payload.payload.as_v1().extra_data.clone();
+    let mut payload = payload.clone();
+    payload.payload.set_extra_data(Bytes::new());
+    let Ok(mut block) = payload.into_block_raw() else {
+        return false;
+    };
+    block.header.extra_data = extra;
+    let withdrawals = block.body.withdrawals.as_deref();
+    let withdrawals = withdrawals.map_or(&[][..], Vec::as_slice);
+    bind_profile1_fields(block.header, withdrawals, expected_hash).is_some()
+}
+
+fn bind_profile1_fields(
+    mut header: alloy_consensus::Header,
+    withdrawals: &[alloy_eips::eip4895::Withdrawal],
+    expected_hash: B256,
+) -> Option<alloy_consensus::Header> {
     let mobile_registry_root = n42_consensus::remembered_profile1_header(&expected_hash)
         .map_or(B256::ZERO, |header| header.mobile_registry_root);
-    let mut header = block.header.clone();
     header.difficulty = U256::ZERO;
     header.ommers_hash = B256::ZERO;
     header.slot_number = Some(header.number);
     header.block_access_list_hash = None;
-    let rewards = block
-        .body
-        .withdrawals
-        .as_deref()
-        .map(|withdrawals| gov5_withdrawals_to_rewards(withdrawals))
-        .unwrap_or_default();
+    let rewards = gov5_withdrawals_to_rewards(withdrawals);
     header.withdrawals_root = Some(gov5_native_rewards_root(&rewards));
     let candidate = n42_chainspec::profile1::Profile1Header {
         header,

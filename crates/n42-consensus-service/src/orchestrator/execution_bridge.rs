@@ -1,3 +1,4 @@
+use super::unnamed::ReceivedBlock;
 use super::{
     BlobSidecarBroadcast, BlockDataBroadcast, ConsensusService, EagerImportDone, FUTURE_VIEW_WINDOW,
 };
@@ -1133,7 +1134,21 @@ impl ConsensusService {
         {
             return;
         }
-        let payload_len = broadcast.payload_json.len();
+        // On Profile 1 the view is the admitted header's, never the sender's
+        // word. The genesis block has none and comes from no peer.
+        let header_view = self
+            .profile1
+            .as_ref()
+            .and_then(|gate| gate.header(&hash))
+            .filter(|header| header.header.number > 0)
+            .and_then(|header| header.extra().ok())
+            .map(|extra| extra.view);
+        if self.profile1.is_some() && header_view.is_none() {
+            metrics::counter!("n42_block_data_view_refused_total", "reason" => "no_header_view")
+                .increment(1);
+            debug!(target: "n42::cl::exec_bridge", %hash, "block data refused: its header names no view");
+            return;
+        }
         // The Gov5 fetch is NOT retired here. At this point `hash` is only a
         // self-declared field of an unauthenticated bincode envelope — the
         // payload behind it is not checked against it until the eager import
@@ -1147,7 +1162,8 @@ impl ConsensusService {
         }
         let duplicate_bytes = data.len();
         self.drop_rejected_block_data();
-        let duplicate = self.pending_block_data.contains_key(&hash);
+        let duplicate =
+            self.pending_block_data.contains_key(&hash) || self.unnamed.holds(&hash);
         self.record_timeout_diag_block_data_received(
             broadcast.view,
             hash,
@@ -1172,6 +1188,35 @@ impl ConsensusService {
             return;
         }
 
+        let view = header_view
+            .or_else(|| super::native_header_view(&hash))
+            .unwrap_or(broadcast.view);
+        self.take_received_block(ReceivedBlock {
+            hash,
+            view,
+            broadcast,
+            data,
+            pushed,
+        });
+    }
+
+    /// Caches block data and starts its import beside the vote.
+    pub(super) fn start_received_block(&mut self, block: ReceivedBlock) {
+        let ReceivedBlock {
+            hash,
+            broadcast,
+            data,
+            ..
+        } = block;
+        let payload_len = broadcast.payload_json.len();
+        // Profile 1: reports the end of this run on every way out.
+        let run = self
+            .profile1
+            .is_some()
+            .then(|| self.unnamed.run_guard(hash));
+        if self.pending_block_data.contains_key(&hash) {
+            return;
+        }
         self.pending_executions.remove(&hash);
 
         // Pipeline: follower received block data — create timing entry.
@@ -1254,7 +1299,10 @@ impl ConsensusService {
             let bad_blocks = self.bad_blocks.clone();
             let rejected_block_data = self.rejected_block_data.clone();
             // The cached envelope turned out not to be the block of `hash`.
-            let reject_block_data = move || {
+            let reject_block_data = move |run: &mut Option<super::unnamed::RunGuard>, not_the_block: bool| {
+                if let Some(run) = run.as_mut().filter(|_| not_the_block) {
+                    run.not_the_block();
+                }
                 rejected_block_data
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1273,12 +1321,13 @@ impl ConsensusService {
                 .then(|| self.deferred_check_tx.clone());
             tokio::spawn(async move {
                 let _in_flight = in_flight;
+                let mut run = run;
                 let block_data_at = std::time::Instant::now();
                 let decompress_start = block_data_at;
                 let payload_wire = match super::decompress_payload(&payload_compressed) {
                     Ok(d) => d,
                     Err(_) => {
-                        reject_block_data();
+                        reject_block_data(&mut run, true);
                         return;
                     }
                 };
@@ -1305,7 +1354,7 @@ impl ConsensusService {
                                 Err(retry_error) => {
                                     metrics::counter!("n42_payload_decode_retry_total", "outcome" => "failed").increment(1);
                                     warn!(target: "n42::cl::exec_bridge", %hash, %error, %retry_error, payload_format, "failed to decode execution payload");
-                                    reject_block_data();
+                                    reject_block_data(&mut run, true);
                                     return;
                                 }
                             }
@@ -1319,7 +1368,15 @@ impl ConsensusService {
                         "block-data envelope hash does not match execution payload; dropping"
                     );
                     metrics::counter!("n42_block_data_payload_hash_mismatch_total").increment(1);
-                    reject_block_data();
+                    reject_block_data(&mut run, true);
+                    return;
+                }
+                // Before anything executes the bytes or judges the block by
+                // them.
+                if !eh.payload_is_its_block(&execution_data).await {
+                    warn!(target: "n42::cl::exec_bridge", %hash, "the payload is not the block whose hash it declares; dropping");
+                    metrics::counter!("n42_block_data_payload_hash_mismatch_total").increment(1);
+                    reject_block_data(&mut run, true);
                     return;
                 }
                 let block_ts = execution_data.payload.timestamp();
@@ -1582,8 +1639,9 @@ impl ConsensusService {
                         // Syncing and Accepted leave the data standing: the
                         // parent may only be late. An invalid payload is not
                         // the block a later copy of this hash may carry.
+                        // It may have been executed, so it keeps its place.
                         if matches!(status.status, PayloadStatusEnum::Invalid { .. }) {
-                            reject_block_data();
+                            reject_block_data(&mut run, false);
                         }
                         warn!(target: "n42::cl::exec_bridge", %hash, view, %parent_hash, status = ?status.status, compact_injected, elapsed_ms = import_start.elapsed().as_millis() as u64, "follower eager import: not accepted");
                         if compact_injected {

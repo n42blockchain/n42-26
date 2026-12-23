@@ -11,6 +11,7 @@ mod range_import;
 mod range_sync;
 mod rejoin;
 mod state_mgmt;
+mod unnamed;
 mod view_cert;
 mod view_jump_throttle;
 mod view_report;
@@ -1771,6 +1772,8 @@ pub struct ConsensusService {
     /// execution-ready deadline must not start a second import of a block
     /// that is already being executed: both would run the same block at once.
     eager_imports_in_flight: Arc<std::sync::Mutex<HashSet<B256>>>,
+    /// Profile 1: blocks that arrived before anything named them.
+    unnamed: unnamed::UnnamedBlocks,
     /// Hashes whose cached block data an eager import task found not to be
     /// that block: bytes that do not decompress or decode, a payload of
     /// another hash, or one the engine called invalid. The envelope's hash is
@@ -1855,6 +1858,22 @@ impl ConsensusService {
         self.h2_v4_fetch_fulfilled_at.insert(block_hash, now);
     }
 
+    /// The body of `block_hash` was delivered and is gone again: it can be
+    /// asked for at once. The network keeps a note of its own.
+    fn forget_fulfilled_fetch(&mut self, block_hash: B256) {
+        // The network's note may stand without this one. If it cannot be told
+        // (its lane is full), both notes run out together after 30 s; until
+        // then the next copy or the catch-up brings the body.
+        match self.network.rearm_gov5_block_fetch(block_hash) {
+            Ok(()) => {
+                self.h2_v4_fetch_fulfilled_at.remove(&block_hash);
+            }
+            Err(error) => {
+                warn!(target: "n42::interop::h2v4", %block_hash, %error, "could not re-arm the Gov5 fetch of a dropped body");
+            }
+        }
+    }
+
     fn request_h2_v4_gov5_block(&mut self, peer: PeerId, block_hash: B256) {
         self.request_h2_v4_gov5_block_inner(peer, block_hash, true);
     }
@@ -1870,6 +1889,9 @@ impl ConsensusService {
     ) {
         let now = Instant::now();
         self.drop_rejected_block_data();
+        for dropped in self.unnamed.take_dropped() {
+            self.forget_fulfilled_fetch(dropped);
+        }
         if block_hash == B256::ZERO {
             return;
         }
@@ -2544,10 +2566,18 @@ impl ConsensusService {
         if requested_hash.is_none()
             && !self.h2_v4_catchup_active
             && let Some(hash) = n42_network::gov5_attributable_hash(&rlp)
-            && self.pending_block_data.contains_key(&hash)
+            && self.gov5_copy_adds_nothing(&hash)
         {
             counter!("n42_h2_v4_gov5_block_already_cached_total").increment(1);
-            self.retire_h2_v4_fetch_satisfied_elsewhere(hash).await;
+            // One that waits here may be dropped, and one whose contents were
+            // not looked at may be refused: its fetch goes on.
+            if self.profile1.is_some()
+                && !self.eager_import_block_guard.already_validated(hash)
+            {
+                self.unnamed.keep_body(hash, source, rlp);
+            } else if self.pending_block_data.contains_key(&hash) {
+                self.retire_h2_v4_fetch_satisfied_elsewhere(hash).await;
+            }
             return;
         }
         let block = match self.decode_wire_block(&rlp) {
@@ -2569,7 +2599,22 @@ impl ConsensusService {
             self.h2_v4_unbound_blocks
                 .insert(block.block_hash, (source, rlp));
             while self.h2_v4_unbound_blocks.len() > MAX_H2_V4_UNBOUND_BLOCKS {
-                self.h2_v4_unbound_blocks.pop_first();
+                // Most of these may be bodies that nothing ever names: one that is
+                // bound does not make room for them, and one that goes can be
+                // fetched again.
+                let views = &self.h2_v4_block_views;
+                let unbound = self
+                    .h2_v4_unbound_blocks
+                    .keys()
+                    .find(|hash| !views.contains_key(*hash))
+                    .copied();
+                let Some(out) =
+                    unbound.or_else(|| self.h2_v4_unbound_blocks.keys().next().copied())
+                else {
+                    break;
+                };
+                self.h2_v4_unbound_blocks.remove(&out);
+                self.forget_fulfilled_fetch(out);
             }
             debug!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, number = block.header.number, "holding gov5 block until H2-v4 authenticates its hash");
             return;
@@ -2665,6 +2710,28 @@ impl ConsensusService {
                 block.header.parent_hash,
                 block.header.number.saturating_sub(1),
             );
+        // Profile 1: a proposal alone names no parent. The body waits until a
+        // certificate names the parent, or the parent's run has ended.
+        let parent_runs = !self.h2_v4_catchup_active
+            && self.parent_is_still_to_run(&block.header.parent_hash);
+        if missing_parent
+            && self.profile1.is_some()
+            && (parent_runs
+                || !self.parent_is_named(block.block_hash, block.header.parent_hash))
+        {
+            if self.unnamed.holds(&block.block_hash) {
+                self.unnamed.keep_body(block.block_hash, source, rlp);
+                return;
+            }
+            debug!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, parent = %block.header.parent_hash, parent_runs, "block waits for its parent's run, or for a certificate that names the parent");
+            self.unnamed.hold_child(
+                block.block_hash,
+                block.header.parent_hash,
+                view,
+                unnamed::HeldBody::Gov5(source, rlp),
+            );
+            return;
+        }
         // Retain even the direct successor until execution advances. If several
         // authenticated bodies are released from a backlogged consensus batch,
         // the successor may be handled asynchronously just before its child
@@ -2689,6 +2756,12 @@ impl ConsensusService {
                 .contains_key(&block.header.parent_hash)
             {
                 self.remember_h2_v4_block_view(block.header.parent_hash, 0);
+                // Its body may lie here since before it was bound.
+                self.unnamed.note_released();
+            }
+            // Also one bound before: proposed, it may wait for its own parent.
+            if self.unnamed.names_its_parent(&block.block_hash) {
+                self.name_block(block.header.parent_hash, unnamed::NamedBy::Descendant);
             }
             // The highest of its children counts: a child is not checked against
             // its parent yet, so a wrong low view in one must not shut the parent
@@ -2722,6 +2795,9 @@ impl ConsensusService {
                     "waiting for authenticated Gov5 suffix to reach the durable execution head"
                 );
             }
+        } else if self.profile1.is_some() && self.native_copy_runs(&block.block_hash) {
+            // Those bytes may prove not to be the block. This body is.
+            self.unnamed.keep_body(block.block_hash, source, rlp);
         } else {
             self.process_h2_v4_gov5_block(source, block, view).await;
         }
@@ -2907,6 +2983,7 @@ impl ConsensusService {
             error!(target: "n42::interop::h2v4", %block_hash, view, %error, "could not release execution-gated vote for Gov5 catch-up block");
         }
         self.rerun_deferred_checks_after(block_hash);
+        self.release_after(block_hash);
         true
     }
 
@@ -3046,6 +3123,26 @@ impl ConsensusService {
             Err(error) => {
                 warn!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, %error, "could not encode internal block data")
             }
+        }
+    }
+
+    /// The end of each turn of the loop.
+    async fn release_waiting_bodies(&mut self) {
+        // A child body can arrive while its direct parent is still inside
+        // an asynchronous new_payload/FCU. That child is correctly staged,
+        // but no later network event is guaranteed after the parent moves
+        // the durable execution head. Re-check after every selected
+        // lifecycle event so an execution completion itself releases the
+        // now-contiguous authenticated suffix.
+        self.release_ready_h2_v4_catchup_blocks().await;
+        // Whatever branch or output released them.
+        self.drain_released_gov5_blocks().await;
+    }
+
+    /// Goes on with Gov5 bodies that a named block or an ended run released.
+    async fn drain_released_gov5_blocks(&mut self) {
+        while self.unnamed.take_released() {
+            self.drain_h2_v4_bound_blocks().await;
         }
     }
 
@@ -3276,10 +3373,20 @@ impl ConsensusService {
         }
 
         if self.pending_block_data.len() >= execution_bridge::MAX_PENDING_BLOCK_DATA {
-            let evict_key = self
-                .pending_block_data
-                .keys()
-                .find(|candidate| !protected_hashes.contains(*candidate))
+            // An unnamed block makes room for a named one, never the other
+            // way round.
+            let evictable = || {
+                self.pending_block_data
+                    .keys()
+                    .filter(|candidate| !protected_hashes.contains(*candidate))
+            };
+            let evict_key = evictable()
+                .find(|candidate| self.unnamed.started_unnamed(candidate))
+                .or_else(|| {
+                    evictable()
+                        .next()
+                        .filter(|_| !self.unnamed.started_unnamed(&hash))
+                })
                 .copied();
 
             let Some(evict_key) = evict_key else {
@@ -3370,7 +3477,15 @@ impl ConsensusService {
             }
         };
         if self.recent_block_data.len() >= execution_bridge::MAX_PENDING_BLOCK_DATA {
-            self.recent_block_data.pop_front();
+            let unnamed = self
+                .recent_block_data
+                .iter()
+                .position(|entry| self.unnamed.started_unnamed(&entry.block_hash));
+            match unnamed {
+                Some(index) => drop(self.recent_block_data.remove(index)),
+                None if self.unnamed.started_unnamed(&hash) => return,
+                None => drop(self.recent_block_data.pop_front()),
+            }
         }
         counter!(
             "n42_block_data_copy_avoided_bytes_total",
@@ -4468,6 +4583,7 @@ impl ConsensusService {
             commit_to_build_recorded_parent: None,
             eager_import_block_guard: Arc::default(),
             eager_imports_in_flight: Arc::default(),
+            unnamed: Default::default(),
             rejected_block_data: Arc::default(),
             block_journal: None,
             fast_propose: std::env::var("N42_FAST_PROPOSE")
@@ -4782,6 +4898,7 @@ impl ConsensusService {
             commit_to_build_recorded_parent: None,
             eager_import_block_guard: Arc::default(),
             eager_imports_in_flight: Arc::default(),
+            unnamed: Default::default(),
             rejected_block_data: Arc::default(),
             block_journal: None,
             fast_propose,
@@ -4927,6 +5044,7 @@ impl ConsensusService {
             match n42_network::gov5_header_view(&block.header) {
                 Ok(view) => {
                     self.remember_h2_v4_block_view(hash, view);
+                    self.unnamed.note_certified(hash);
                     self.remember_h2_v4_block_number(hash, number);
                     let source = PeerId::random();
                     if self
@@ -6181,6 +6299,12 @@ impl ConsensusService {
                     }
                 }
 
+                ended = self.unnamed.ended_rx.recv() => {
+                    if let Some(ended) = ended {
+                        self.handle_run_ended(ended);
+                    }
+                }
+
                 checked = self.deferred_check_rx.recv() => {
                     if let Some(done) = checked {
                         self.handle_deferred_check_report(done);
@@ -6316,7 +6440,9 @@ impl ConsensusService {
                 // times per second but should never delay vote/proposal processing.
                 event = self.net_event_rx.recv() => {
                     match event {
-                        Some(ev) => self.handle_network_event(ev).await,
+                        Some(ev) => {
+                            self.handle_network_event(ev).await;
+                        }
                         None => {
                             info!(target: "n42::cl::orchestrator", "network event channel closed, shutting down orchestrator");
                             break;
@@ -6383,13 +6509,7 @@ impl ConsensusService {
             if self.halted() {
                 continue;
             }
-            // A child body can arrive while its direct parent is still inside
-            // an asynchronous new_payload/FCU. That child is correctly staged,
-            // but no later network event is guaranteed after the parent moves
-            // the durable execution head. Re-check after every selected
-            // lifecycle event so an execution completion itself releases the
-            // now-contiguous authenticated suffix.
-            self.release_ready_h2_v4_catchup_blocks().await;
+            self.release_waiting_bodies().await;
         }
 
         info!(target: "n42::cl::orchestrator", view = self.engine.current_view(), "orchestrator shutting down, persisting final state");
@@ -6941,20 +7061,7 @@ impl ConsensusService {
         // Every entry is authenticated by the engine's own check, so
         // it is bound even when the message as a whole was refused
         // later (a verified QC in a proposal refused for safety).
-        let mut verified_bindings = self.engine.take_verified_block_bindings();
-        if self.h2_v4_identity.is_none() {
-            verified_bindings.clear();
-        }
-        verified_bindings.sort_unstable();
-        verified_bindings.dedup();
-        for (block_hash, view) in verified_bindings {
-            self.remember_h2_v4_block_view(block_hash, view);
-            if !self.pending_block_data.contains_key(&block_hash)
-                && !self.h2_v4_unbound_blocks.contains_key(&block_hash)
-            {
-                self.request_h2_v4_gov5_block(source, block_hash);
-            }
-        }
+        self.take_blocks_named_by_the_engine(Some(source));
         match result {
             Ok(()) => {
                 // Release a body as soon as its authenticating message is
@@ -7059,6 +7166,7 @@ impl ConsensusService {
                             continue;
                         }
                         self.remember_h2_v4_block_view(qc.block_hash, qc.view);
+                        self.unnamed.note_certified(qc.block_hash);
                         self.request_h2_v4_gov5_block(peer_id, qc.block_hash);
                     }
                     self.fetch_withheld_block();
@@ -7399,6 +7507,10 @@ mod tests {
         broadcasts: Arc<Mutex<Vec<n42_primitives::ConsensusMessage>>>,
         h2_v4_broadcasts: Arc<Mutex<Vec<n42_network::h2_v4::H2V4Envelope>>>,
         direct_messages: Arc<Mutex<Vec<(n42_network::PeerId, n42_primitives::ConsensusMessage)>>>,
+        /// Every block hash asked of a peer.
+        gov5_fetches: Arc<Mutex<Vec<B256>>>,
+        /// As the network's own note: a delivered hash is not asked for.
+        gov5_delivered: Arc<Mutex<std::collections::HashSet<B256>>>,
         cancelled_gov5_fetches: Arc<Mutex<Vec<B256>>>,
         range_requests: Arc<Mutex<Vec<(n42_network::PeerId, u64, u64)>>>,
         forwarded_tx_batches: Arc<Mutex<Vec<MockTxForward>>>,
@@ -8090,8 +8202,16 @@ mod tests {
         fn request_gov5_block_by_hash(
             &self,
             _peer: n42_network::PeerId,
-            _block_hash: B256,
+            block_hash: B256,
         ) -> Result<(), n42_network::NetworkError> {
+            if !self.gov5_delivered.lock().unwrap().contains(&block_hash) {
+                self.gov5_fetches.lock().unwrap().push(block_hash);
+            }
+            Ok(())
+        }
+
+        fn rearm_gov5_block_fetch(&self, block_hash: B256) -> Result<(), n42_network::NetworkError> {
+            self.gov5_delivered.lock().unwrap().remove(&block_hash);
             Ok(())
         }
 
@@ -8112,6 +8232,7 @@ mod tests {
             &self,
             block_hash: B256,
         ) -> Result<(), n42_network::NetworkError> {
+            self.gov5_delivered.lock().unwrap().insert(block_hash);
             self.cancelled_gov5_fetches
                 .lock()
                 .expect("mock cancelled Gov5 fetches lock")

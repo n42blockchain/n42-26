@@ -212,6 +212,13 @@ pub trait ExecutionLayer: Send + Sync + 'static {
         crate::deferred_check::DeferredCheck::Unsupported
     }
 
+    /// Profile 1: whether the contents of `payload` are those of the block
+    /// whose hash it declares, by that block's admitted header. Asked before
+    /// anything executes or judges the block. True by default: `new_payload` then finds out.
+    async fn payload_is_its_block(&self, _payload: &ExecutionData) -> bool {
+        true
+    }
+
     /// Whether [`Self::deferred_check`] runs the check (never answers
     /// `Unsupported`). On Profile 1 the Round-1 vote then waits for the
     /// check's verdict instead of being released by the import.

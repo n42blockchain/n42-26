@@ -11,6 +11,9 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Blocks nobody has named: how many are executed, and when.
+mod unnamed;
+
 fn testdata(file: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../n42-chainspec/testdata/profile1/V1")
@@ -84,10 +87,16 @@ fn profile1_orchestrator(gate: Profile1ImportGate) -> ConsensusService {
 /// `native_header_rlp`, the payload names the header's hash.
 fn block_data(header: &[u8], view: u64) -> (B256, BlockDataBroadcast) {
     let hash = alloy_primitives::keccak256(header);
-    let parent = Profile1Header::decode(header)
+    let decoded = Profile1Header::decode(header);
+    let parent = decoded
+        .as_ref()
         .map(|header| header.header.parent_hash)
         .unwrap_or_default();
-    let payload_json = serde_json::to_vec(&test_execution_data(parent, hash)).unwrap();
+    let mut payload = test_execution_data(parent, hash);
+    if let Ok(header) = &decoded {
+        payload.payload.as_v1_mut().block_number = header.header.number;
+    }
+    let payload_json = serde_json::to_vec(&payload).unwrap();
     (
         hash,
         BlockDataBroadcast {
@@ -137,6 +146,7 @@ async fn follower_import_admits_v1_and_refuses_every_import_refusal() {
     for (header, view) in [(&f.block1, 1), (&f.block2, 2)] {
         let (hash, broadcast) = block_data(header, view);
         orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
+        orch.drain_run_ends();
         assert!(orch.pending_block_data.contains_key(&hash), "V1 block {view} is cached");
         assert!(orch.profile1.as_ref().unwrap().header(&hash).is_some());
     }
@@ -409,6 +419,7 @@ async fn a_fetched_parent_lies_below_its_child_on_profile1() {
         let (parent, parent_wire) = at_view(parent_view, number + 2, B256::repeat_byte(0x77));
         let (child, child_wire) = at_view(20, number + 3, parent);
         orch.remember_h2_v4_block_view(child, 21);
+        orch.name_block(child, crate::orchestrator::unnamed::NamedBy::Certificate);
         orch.handle_h2_v4_gov5_block(source, child_wire, None).await;
         assert_eq!(orch.h2_v4_block_views.get(&parent), Some(&0));
         orch.handle_h2_v4_gov5_block(source, parent_wire, Some(parent)).await;
@@ -431,6 +442,7 @@ async fn am27_slot_grid_is_checked_on_every_import_path() {
     let mut orch = profile1_orchestrator(gate);
     let (_, broadcast) = block_data(&f.block1, 1);
     orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
+    orch.drain_run_ends();
     for (name, header, admitted) in &variants {
         let (hash, broadcast) = block_data(header, 2);
         orch.handle_block_data(bincode::serialize(&broadcast).unwrap()).await;
@@ -574,6 +586,7 @@ async fn round1_vote_waits_until_the_header_time_is_near() {
     VOTE_CLOCK.store(now, Ordering::SeqCst);
     let (block1_hash, block1_data) = block_data(&f.block1, 1);
     orch.handle_block_data(bincode::serialize(&block1_data).unwrap()).await;
+    orch.drain_run_ends();
     assert!(orch.pending_block_data.contains_key(&block1_hash));
     let (hash, broadcast) = block_data(&header, 2);
     orch.handle_block_data(bincode::serialize(&broadcast).unwrap())
@@ -1889,6 +1902,7 @@ async fn an_empty_beacon_root_and_a_signed_view_0_qc_are_refused_before_the_vote
     let (_, first) = block_data(&f.block1, 1);
     orch.handle_block_data(bincode::serialize(&first).unwrap())
         .await;
+    orch.drain_run_ends();
     for (name, header, admitted) in cases {
         let (hash, broadcast) = block_data(&header, 2);
         orch.handle_block_data(bincode::serialize(&broadcast).unwrap())

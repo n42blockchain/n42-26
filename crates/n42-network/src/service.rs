@@ -711,6 +711,11 @@ pub enum NetworkCommand {
     CancelGov5BlockFetch {
         block_hash: B256,
     },
+    /// The body behind a hash that was delivered is gone again: the next
+    /// request for it goes out, however recent the delivery.
+    RearmGov5BlockFetch {
+        block_hash: B256,
+    },
     SendSyncResponse {
         request_id: u64,
         response: BlockSyncResponse,
@@ -1375,6 +1380,12 @@ impl NetworkHandle {
         block_hash: B256,
     ) -> Result<(), NetworkError> {
         self.send_priority(NetworkCommand::RequestGov5BlockByHash { peer, block_hash })
+    }
+
+    /// Forgets that `block_hash` was delivered. On the lane of the requests,
+    /// so one sent after it finds the note gone.
+    pub fn rearm_gov5_block_fetch(&self, block_hash: B256) -> Result<(), NetworkError> {
+        self.send_priority(NetworkCommand::RearmGov5BlockFetch { block_hash })
     }
 
     /// Request a contiguous block range (range catch-up). Sent on the normal
@@ -3422,7 +3433,7 @@ impl NetworkService {
                         // AM36 rule 1 on profile 1: the whole block decodes in
                         // the chain's 24-element layout before it is forwarded.
                         if profile1 {
-                            let block = match crate::gov5_block::decode_profile1_block_rlp(&rlp) {
+                            let block = match crate::gov5_block::decode_block_rlp_for(&rlp, true) {
                                 Ok(block) => block,
                                 Err(error) => {
                                     metrics::counter!("n42_gov5_blocks_rejected_total", "reason" => "rlp")
@@ -6801,6 +6812,9 @@ impl NetworkService {
                 );
                 self.gov5_committed_qc = Some(wire);
             }
+            NetworkCommand::RearmGov5BlockFetch { block_hash } => {
+                self.recent_gov5_block_fulfilled.remove(&block_hash);
+            }
             NetworkCommand::CancelGov5BlockFetch { block_hash } => {
                 let requests_before = self.pending_gov5_block_requests.len();
                 self.pending_gov5_block_requests
@@ -8858,6 +8872,24 @@ mod tests {
             } => assert_eq!(received, block_hash),
             other => panic!("expected CancelGov5BlockFetch, got {other:?}"),
         }
+    }
+
+    /// A delivered hash is not asked for again, until its body is gone.
+    #[tokio::test]
+    async fn a_rearmed_gov5_fetch_is_no_longer_suppressed() {
+        let (identity, _) = h2_v4_fixture_envelope();
+        let (mut service, handle, ..) = h2_participant_service(identity, 0, HashMap::new());
+        let block_hash = B256::repeat_byte(0x44);
+        let delivered = |service: &mut NetworkService| {
+            let notes = &mut service.recent_gov5_block_fulfilled;
+            gov5_block_fulfilled_recently(notes, block_hash, Instant::now())
+        };
+        service.handle_command(NetworkCommand::CancelGov5BlockFetch { block_hash });
+        assert!(delivered(&mut service));
+        handle.rearm_gov5_block_fetch(block_hash).unwrap();
+        let command = service.priority_rx.try_recv().unwrap();
+        service.handle_command(command);
+        assert!(!delivered(&mut service));
     }
 
     #[test]

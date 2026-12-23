@@ -1058,11 +1058,11 @@ impl Profile1ImportGate {
 
     /// Decodes the exact header encoding behind `hash` and admits it.
     pub fn admit_raw(&mut self, hash: B256, raw: &[u8]) -> Result<B256, Profile1Refusal> {
-        if self.admitted.contains_key(&hash) {
-            return Ok(hash);
-        }
         if alloy_primitives::keccak256(raw) != hash {
             return Err(Profile1Refusal::HeaderUnknown(hash));
+        }
+        if self.admitted.contains_key(&hash) {
+            return Ok(hash);
         }
         let header = match Profile1Header::decode(raw) {
             Ok(header) => header,
@@ -1946,5 +1946,17 @@ mod tests {
                 block.header.withdrawals_root
             );
         }
+    }
+
+    /// Bytes given for an admitted hash are still compared with it.
+    #[test]
+    fn other_bytes_for_an_admitted_hash_are_refused() {
+        let f = Fixture::load();
+        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let mut gate = Profile1ImportGate::new(&config, f.genesis.clone()).unwrap();
+        let hash = f.genesis.hash();
+        assert_eq!(gate.admit_known(hash, Some(&f.genesis.encode())), Ok(hash));
+        let refused = gate.admit_known(hash, Some(b"junk"));
+        assert_eq!(refused, Err(Profile1Refusal::HeaderUnknown(hash)));
     }
 }

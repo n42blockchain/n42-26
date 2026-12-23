@@ -1355,6 +1355,9 @@ mod tests {
             counted.before(&timeout(4), Road::H2V4Topic, AT, now),
             NOTHING
         );
+        // The same when both were in check at once.
+        let after = counted.after(&timeout(4), Road::H2V4Topic, AT, now);
+        assert!(!after.hand_up && !after.pass_on);
         for (raise, high) in (6..11).enumerate() {
             assert_eq!(
                 counted.before(&timeout(high), Road::H2V4Topic, AT, now),

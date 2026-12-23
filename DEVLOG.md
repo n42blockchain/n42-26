@@ -318,3 +318,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-296-hold-head-result-20261223](docs/devlog-296-hold-head-result-20261223.md) — results are looked up in the log when memory no longer has them, and the log drops only what is older than the applied head (open point 54)
 - [devlog-297-header-gate-store-20261223](docs/devlog-297-header-gate-store-20261223.md) — the Profile-1 header gate reads a header its memory has let go from the store, or from the block journal, by hash
 - [devlog-301-rpc-latest-between-commit-and-fcu-20261223](docs/devlog-301-rpc-latest-between-commit-and-fcu-20261223.md) — JSON-RPC `latest` between a commit and its forkchoice update is the block before, not the head of the last request
+- [devlog-300-unnamed-blocks-20261223](docs/devlog-300-unnamed-blocks-20261223.md) — Profile 1: at most one block per near view is executed before a signed proposal, a certificate or a certified child names it

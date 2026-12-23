@@ -487,6 +487,14 @@ pub struct ConsensusEngine {
     /// whose aggregate signature verified. The outer node binds block bodies
     /// only to these, never to a hash a message merely names.
     pub(super) verified_block_bindings: Vec<(B256, ViewNumber)>,
+    /// Profile 1: the block of the first proposal of each view, from the
+    /// current one on, whose leader's signature this engine checked, and
+    /// whether it was already reported in `proposed_block_bindings`. A
+    /// second, different proposal of the view changes nothing here.
+    pub(super) first_signed_proposals: std::collections::BTreeMap<ViewNumber, (B256, bool)>,
+    /// Blocks named by a proposal and not taken by the outer node yet; at
+    /// most one for each near view.
+    proposed_block_bindings: Vec<(B256, ViewNumber)>,
     /// AM35: the highest lock this node has made durable through
     /// `VoteLogWriter::record_lock`, which runs only after the locked block
     /// is durable. The in-memory lock (`round_state.locked_qc()`) moves as
@@ -654,6 +662,8 @@ impl ConsensusEngine {
             held_prepare_qc: None,
             held_self_commit_vote: None,
             verified_block_bindings: Vec::new(),
+            first_signed_proposals: Default::default(),
+            proposed_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
             committed_head_view: 0,
             committed_head: Arc::new(crate::committed_head::AllowAll),
@@ -790,6 +800,8 @@ impl ConsensusEngine {
             held_prepare_qc: None,
             held_self_commit_vote: None,
             verified_block_bindings: Vec::new(),
+            first_signed_proposals: Default::default(),
+            proposed_block_bindings: Vec::new(),
             durable_locked_qc,
             committed_head_view: 0,
             committed_head: Arc::new(crate::committed_head::AllowAll),
@@ -1323,6 +1335,51 @@ impl ConsensusEngine {
             self.verified_block_bindings.remove(0);
         }
         self.verified_block_bindings.push((block_hash, view));
+    }
+
+    /// The last view of the tenure after the one the current view is in.
+    /// Blocks of views from the current one to this are "near": only for
+    /// them is a block taken before a proposal or certificate names it.
+    pub fn near_view_end(&self) -> ViewNumber {
+        let tenure = self.leader_schedule.tenure.max(1);
+        (self.round_state.current_view() / tenure)
+            .saturating_add(2)
+            .saturating_mul(tenure)
+            .saturating_sub(1)
+    }
+
+    /// Profile 1: the leader's signature on a proposal of `view` for
+    /// `block_hash` was checked. The first one names its block, at once for a
+    /// near view and otherwise when the view becomes near. The justify is not
+    /// signed, so whether it holds plays no part.
+    pub(super) fn note_signed_proposal(&mut self, view: ViewNumber, block_hash: B256) {
+        if !self.vote_rules.profile1 || view < self.round_state.current_view() {
+            return;
+        }
+        self.first_signed_proposals
+            .entry(view)
+            .or_insert((block_hash, false));
+        self.name_near_proposals();
+    }
+
+    /// Reports the blocks of the first signed proposals of near views that
+    /// were not reported yet.
+    fn name_near_proposals(&mut self) {
+        let end = self.near_view_end();
+        let mut named = Vec::new();
+        for (view, (block_hash, reported)) in self.first_signed_proposals.range_mut(..=end) {
+            if !std::mem::replace(reported, true) {
+                named.push((*block_hash, *view));
+            }
+        }
+        self.proposed_block_bindings.extend(named);
+    }
+
+    /// Profile 1: the blocks of first signed proposals that became near since
+    /// the last call. A proposal is its leader's word alone, so it names its
+    /// block and not the block's parent.
+    pub fn take_proposed_block_bindings(&mut self) -> Vec<(B256, ViewNumber)> {
+        std::mem::take(&mut self.proposed_block_bindings)
     }
 
     /// N1: records the block a verified QC certifies.
@@ -2474,7 +2531,7 @@ impl ConsensusEngine {
         epochs.is_fixed_membership() || epochs.epoch_for_view(view) == epochs.current_epoch()
     }
 
-    fn refuse_failing_future_proposal(&self, msg: &ConsensusMessage) -> ConsensusResult<bool> {
+    fn refuse_failing_future_proposal(&mut self, msg: &ConsensusMessage) -> ConsensusResult<bool> {
         let ConsensusMessage::Proposal(proposal) = msg else {
             return Ok(false);
         };
@@ -2499,6 +2556,7 @@ impl ConsensusEngine {
             );
             return checked.map(|()| false);
         }
+        self.note_signed_proposal(proposal.view, proposal.block_hash);
         // P2P-OPEN row 3: copies are ranked by their justify view in the
         // buffer, so the justify is verified before it can rank (a forged
         // high one would otherwise push out the genuine copy).
@@ -2510,6 +2568,10 @@ impl ConsensusEngine {
                 "refusing a future proposal whose justify does not verify (not buffered)"
             );
             return Err(error);
+        }
+        if self.vote_rules.profile1 {
+            // The justify names the parent, which the proposal does not.
+            self.note_verified_qc(&proposal.justify_qc);
         }
         Ok(true)
     }
@@ -2956,6 +3018,11 @@ impl ConsensusEngine {
         // any output of the replayed messages.
         self.send_epoch_transition(epoch_transition, epoch_permit);
 
+        // The near views moved with the view: proposals held for them name
+        // their blocks now.
+        self.first_signed_proposals = self.first_signed_proposals.split_off(&new_view);
+        self.name_near_proposals();
+
         // Replay buffered messages for the new view; re-buffer those still in window.
         let drained: Vec<(ViewNumber, ConsensusMessage)> =
             self.future_msg_buffer.drain(..).collect();
@@ -2971,6 +3038,14 @@ impl ConsensusEngine {
 
         if !to_replay.is_empty() {
             tracing::debug!(target: "n42::cl::engine", view = new_view, replaying = to_replay.len(), "replaying buffered future-view messages");
+        }
+
+        // The first signed proposal of the view goes first, so the one the
+        // engine takes is the one that named its block.
+        if let Some((first, _)) = self.first_signed_proposals.get(&new_view) {
+            to_replay.sort_by_key(
+                |msg| matches!(msg, ConsensusMessage::Proposal(p) if p.block_hash != *first),
+            );
         }
 
         for msg in to_replay {
@@ -11524,6 +11599,58 @@ mod tests {
             o,
             EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(p)) if p.view == next_led
         )));
+    }
+
+    /// Profile 1: of two proposals that the leader of the next view signed, the
+    /// first names its block and its justify names the parent. The second names
+    /// nothing, neither on arrival nor when its view is entered.
+    #[test]
+    fn the_first_signed_proposal_of_a_view_names_its_block() {
+        let (mut engine, sks, vs, mut rx, _log) = am38_engine_at(5);
+        enable_test_h2(&mut engine);
+        engine.set_vote_rules(crate::VoteRules::PROFILE1);
+        let parent = B256::repeat_byte(0x33);
+        let justify = am33_qc(&engine, 3, parent, false, &sks, &vs);
+        let leader = engine.leader_index_for_view(6);
+        let blocks = [B256::repeat_byte(0x61), B256::repeat_byte(0x62)];
+        let mut certified = Vec::new();
+        for block in blocks {
+            let message = engine.signing_profile.proposal_message(6, block, &None);
+            let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                Proposal {
+                    view: 6,
+                    block_hash: block,
+                    justify_qc: justify.clone(),
+                    proposer: leader,
+                    signature: engine.signing_profile.sign(&sks[leader as usize], &message),
+                    prepare_qc: None,
+                    tx_root_hash: None,
+                    validator_changes: None,
+                },
+            )));
+            certified.extend(engine.take_verified_block_bindings());
+        }
+        assert_eq!(engine.current_view(), 5);
+        assert_eq!(engine.take_proposed_block_bindings(), [(blocks[0], 6)]);
+        assert!(certified.contains(&(parent, 3)), "{certified:?}");
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
+                n42_primitives::consensus::Decide {
+                    view: 5,
+                    block_hash: B256::repeat_byte(0x55),
+                    commit_qc: am33_qc(&engine, 5, B256::repeat_byte(0x55), true, &sks, &vs),
+                    validator_changes_hash: B256::ZERO,
+                },
+            )))
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        assert_eq!(engine.current_view(), 6);
+        assert_eq!(engine.take_proposed_block_bindings(), []);
+        let certified = engine.take_verified_block_bindings();
+        assert!(
+            certified.iter().all(|(block, _)| !blocks.contains(block)),
+            "{certified:?}"
+        );
     }
 
     /// AM38 item 6: the engine records the justify view behind each

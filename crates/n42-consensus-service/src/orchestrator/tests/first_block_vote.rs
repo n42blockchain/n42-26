@@ -129,7 +129,10 @@ impl Member {
 
     /// Turns of the event loop until nothing arrives for half a second.
     async fn settle(&mut self) {
+        let mut quiet = 0;
         loop {
+            self.orch.drain_run_ends();
+            self.orch.release_waiting_bodies().await;
             while let Ok(output) = self.orch.output_rx.try_recv() {
                 self.orch.handle_engine_output(output).await;
             }
@@ -140,15 +143,18 @@ impl Member {
                 Some((hash, timestamp, parent, number, staking, diff)) =
                     self.orch.eager_import_done_rx.recv() =>
                 {
+                    quiet = 0;
                     self.orch
                         .handle_eager_import_done(hash, timestamp, parent, number, staking, diff)
                         .await;
                 }
                 Some(done) = self.orch.deferred_check_rx.recv() => {
+                    quiet = 0;
                     self.orch.handle_deferred_check_report(done);
                 }
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                    if self.orch.output_rx.is_empty() {
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    quiet += 1;
+                    if quiet >= 10 && self.orch.output_rx.is_empty() {
                         return;
                     }
                 }

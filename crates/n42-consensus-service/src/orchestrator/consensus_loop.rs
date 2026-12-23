@@ -332,6 +332,7 @@ impl ConsensusService {
             }
             EngineOutput::ViewChanged { new_view } => {
                 self.handle_view_changed(new_view).await;
+                self.take_blocks_named_by_the_engine(None);
                 // TC gap R3: any view change cancels every pending ask.
                 self.view_cert_sync_view();
                 // The engine emits EpochTransition only when membership
@@ -1680,6 +1681,11 @@ impl ConsensusService {
             counter!("n42_block_data_payload_hash_mismatch_total").increment(1);
             return (ImportOutcome::Invalid, 0);
         }
+        if !engine_handle.payload_is_its_block(&execution_data).await {
+            warn!(target: "n42::cl::consensus_loop", %block_hash, "bg import: the payload is not the block whose hash it declares");
+            counter!("n42_block_data_payload_hash_mismatch_total").increment(1);
+            return (ImportOutcome::Invalid, 0);
+        }
         // Read from the hash-bound payload: `broadcast.timestamp` sits outside
         // the block hash, so a relay can change it on an honest block.
         let block_timestamp = execution_data.payload.timestamp();
@@ -2095,12 +2101,15 @@ impl ConsensusService {
             info!(target: "n42::cl::consensus_loop", %hash, view, "background import completed, updating head");
             self.advance_execution_validated_head(view, hash, "background import");
             self.mark_async_commit_finalized(view, hash);
+            // After the head has moved: a block on it has its parent then.
+            self.release_after(hash);
             if block_timestamp > 0 {
                 self.last_committed_timestamp = self.last_committed_timestamp.max(block_timestamp);
             }
             self.enqueue_mobile_packet(hash, view, "background import completed")
                 .await;
         } else {
+            self.release_after(hash);
             let committed = self
                 .committed_blocks
                 .iter()
@@ -2133,8 +2142,9 @@ impl ConsensusService {
             }
             counter!("n42_bg_import_failures_total").increment(1);
             // Clear the queue — parent failed so children would fail too.
-            for (_, queued_hash, _) in self.bg_import_queue.drain(..) {
+            for (_, queued_hash, _) in std::mem::take(&mut self.bg_import_queue) {
                 self.bg_import_hashes.remove(&queued_hash);
+                self.release_after(queued_hash);
             }
             let sync_from = if committed {
                 self.execution_catchup_floor()

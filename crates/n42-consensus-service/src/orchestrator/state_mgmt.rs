@@ -553,6 +553,7 @@ impl ConsensusService {
         let peer = peers[(self.gov5_execution_pull_rounds as usize) % peers.len()];
         self.gov5_execution_pull_rounds = self.gov5_execution_pull_rounds.wrapping_add(1);
         self.remember_h2_v4_block_view(block_hash, view);
+        self.unnamed.note_certified(block_hash);
         self.request_h2_v4_gov5_block(peer, block_hash);
     }
 
