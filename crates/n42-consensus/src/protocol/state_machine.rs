@@ -1991,6 +1991,9 @@ impl ConsensusEngine {
             // AM38 item 1 (N3/N7): a late message's QC may still be above
             // the lock; verify it and adopt it.
             self.adopt_late_qcs(&msg);
+            if let ConsensusMessage::Timeout(ref timeout) = msg {
+                self.answer_late_timeout(timeout, authenticated_proof)?;
+            }
             if let ConsensusMessage::Proposal(ref proposal) = msg
                 && self.recover_late_committed_proposal(proposal)?
             {

@@ -71,13 +71,22 @@ pub trait PersistedChain: Send + Sync {
     /// Hash of the persisted canonical block at `number`, for `number` at or
     /// below [`Self::persisted_number`].
     fn persisted_hash(&self, number: u64) -> Option<B256>;
+
+    /// The number of the block `hash`, if the execution layer knows it (it
+    /// need not be persisted).
+    fn number_of(&self, _hash: B256) -> Option<u64> {
+        None
+    }
 }
+
+type NumberOf = Box<dyn Fn(B256) -> Option<u64> + Send + Sync>;
 
 /// A [`PersistedChain`] built from two closures over the execution layer's
 /// provider, so the node binary need not name the provider type here.
 pub struct FnPersistedChain<N, H> {
     number: N,
     hash: H,
+    number_of: Option<NumberOf>,
 }
 
 impl<N, H> FnPersistedChain<N, H>
@@ -86,7 +95,20 @@ where
     H: Fn(u64) -> Option<B256> + Send + Sync,
 {
     pub const fn new(number: N, hash: H) -> Self {
-        Self { number, hash }
+        Self {
+            number,
+            hash,
+            number_of: None,
+        }
+    }
+
+    /// Adds the lookup of a block's number by its hash.
+    pub fn with_number_of(
+        mut self,
+        number_of: impl Fn(B256) -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.number_of = Some(Box::new(number_of));
+        self
     }
 }
 
@@ -101,6 +123,10 @@ where
 
     fn persisted_hash(&self, number: u64) -> Option<B256> {
         (self.hash)(number)
+    }
+
+    fn number_of(&self, hash: B256) -> Option<u64> {
+        self.number_of.as_ref().and_then(|lookup| lookup(hash))
     }
 }
 
@@ -487,6 +513,17 @@ impl BlockJournal {
         self.lock().durable.contains_key(hash)
     }
 
+    /// Whether `hash` is durable in the journal, or the execution layer's
+    /// persisted canonical block at its height. Writes nothing.
+    pub fn is_durable_or_persisted(&self, hash: B256) -> bool {
+        if self.is_durable(&hash) {
+            return true;
+        }
+        self.persisted_chain()
+            .and_then(|chain| chain.number_of(hash))
+            .is_some_and(|number| self.is_persisted(hash, number))
+    }
+
     /// Whether data for `hash` is staged or durable here.
     pub fn holds(&self, hash: &B256) -> bool {
         let inner = self.lock();
@@ -845,7 +882,7 @@ impl BlockJournal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::orchestrator::BlockDataBroadcast;
     use alloy_primitives::{Address, Bloom, Bytes, U256};
@@ -864,9 +901,20 @@ mod tests {
         fn persisted_hash(&self, number: u64) -> Option<B256> {
             self.0.lock().unwrap().get(number as usize).copied()
         }
+
+        fn number_of(&self, hash: B256) -> Option<u64> {
+            let chain = self.0.lock().unwrap();
+            let at = chain.iter().position(|held| *held == hash)?;
+            Some(at as u64)
+        }
     }
 
-    fn execution(parent: B256, hash: B256, number: u64, txs: usize) -> ExecutionData {
+    pub(crate) fn execution(
+        parent: B256,
+        hash: B256,
+        number: u64,
+        txs: usize,
+    ) -> ExecutionData {
         ExecutionData::new(
             ExecutionPayload::V1(ExecutionPayloadV1 {
                 parent_hash: parent,
@@ -953,6 +1001,25 @@ mod tests {
         );
         assert_eq!(record.block_data, *data);
         assert_eq!(journal.records().unwrap(), vec![record]);
+    }
+
+    #[test]
+    fn a_block_is_durable_in_the_journal_or_in_the_persisted_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, _) = open(dir.path());
+        assert!(!journal.is_durable_or_persisted(h(0)), "no chain known");
+        journal.set_persisted_chain(persisted(&[h(0)]));
+        assert!(journal.is_durable_or_persisted(h(0)));
+        journal.stage_data(h(1), 7, block_data(h(0), h(1), 1, 7));
+        assert!(!journal.is_durable_or_persisted(h(1)), "staged only");
+        journal.ensure_durable(h(1)).unwrap();
+        assert!(journal.is_durable_or_persisted(h(1)));
+
+        // Known to the execution layer, but above its persisted head.
+        let ahead = FnPersistedChain::new(|| Some(1), |number| Some(h(number as u8)))
+            .with_number_of(|hash| Some(u64::from(hash[0])));
+        journal.set_persisted_chain(Arc::new(ahead));
+        assert!(!journal.is_durable_or_persisted(h(2)));
     }
 
     #[test]

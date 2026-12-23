@@ -309,6 +309,7 @@ impl ConsensusEngine {
         // N3: the start bookkeeping held the marked QCs before they were
         // marked; drop them from it.
         self.exclude_unverified_from_view_entry();
+        self.withhold_restored_certificate();
         Ok(result)
     }
 

@@ -535,6 +535,27 @@ impl ConsensusService {
         started
     }
 
+    /// Ruling 52 (e): asks a connected peer, in turn, for the block of the
+    /// certificate this node withholds. Repeated with this node's Timeouts; a
+    /// request in flight or a body already held is not asked for again.
+    pub(super) fn fetch_withheld_block(&mut self) {
+        if self.h2_v4_identity.is_none() {
+            return;
+        }
+        let Some((block_hash, view)) = self.engine.withheld_block() else {
+            return;
+        };
+        let mut peers: Vec<PeerId> = self.connected_peers.iter().copied().collect();
+        if peers.is_empty() {
+            return;
+        }
+        peers.sort();
+        let peer = peers[(self.gov5_execution_pull_rounds as usize) % peers.len()];
+        self.gov5_execution_pull_rounds = self.gov5_execution_pull_rounds.wrapping_add(1);
+        self.remember_h2_v4_block_view(block_hash, view);
+        self.request_h2_v4_gov5_block(peer, block_hash);
+    }
+
     /// Re-arms the gov5 execution pull while execution stays behind. Called
     /// on every view change: a pull whose fetch retired without moving the
     /// execution head (a peer answered with a body already held, the deadline

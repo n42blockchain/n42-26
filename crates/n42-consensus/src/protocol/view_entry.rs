@@ -98,7 +98,7 @@ pub enum ViewEntryStart {
 #[derive(Debug, Default)]
 pub(crate) struct ViewEntryState {
     /// The held certificate with the largest `enter()`, and that value.
-    best: Option<(ViewNumber, EntryCertificate)>,
+    pub(super) best: Option<(ViewNumber, EntryCertificate)>,
     /// `enter()` of the record durable in the entry journal (0: none).
     durable_enter: ViewNumber,
     /// `enter()` of the best certificate durable at start (the snapshot's
@@ -113,11 +113,15 @@ pub(crate) struct ViewEntryState {
     /// output channel).
     entering: ViewNumber,
     /// The record read at start (`None`: absent or damaged).
-    start_record: Option<EntryCertificate>,
+    pub(super) start_record: Option<EntryCertificate>,
     /// The certificate of the durable record (`durable_enter`), so a QC
     /// unverified at restore does not back view reports (AM50; PR #170
     /// second review N3).
     durable_cert: Option<EntryCertificate>,
+    /// The start record while its block may be lost (ruling 52).
+    pub(super) withheld: Option<super::withheld::WithheldCertificate>,
+    /// Answers to late Timeouts (ruling 52 (e)).
+    pub(super) late_answers: super::withheld::LateAnswers,
 }
 
 impl ConsensusEngine {
@@ -226,7 +230,9 @@ impl ConsensusEngine {
     /// AM50 (PR #170 second review N3): a durable record that is a QC
     /// unverified at restore backs nothing until it is verified.
     pub fn view_reports_backed(&self) -> bool {
-        if self.round_state.abstaining() {
+        // Ruling 52 (f): the best certificate left would understate the views
+        // this node has been in.
+        if self.round_state.abstaining() || self.withholds_certificate() {
             return false;
         }
         let durable = match self.view_entry.durable_cert.as_ref() {
@@ -343,6 +349,7 @@ impl ConsensusEngine {
             })?;
             self.view_entry.durable_enter = enter;
             self.view_entry.durable_cert = Some(cert.clone());
+            self.view_entry.withheld = None;
         }
         self.offer_entry_certificate(cert);
         Ok(())
@@ -369,6 +376,7 @@ impl ConsensusEngine {
             })?;
             self.view_entry.durable_enter = enter;
             self.view_entry.durable_cert = Some(cert.clone());
+            self.view_entry.withheld = None;
         }
         if self
             .view_entry

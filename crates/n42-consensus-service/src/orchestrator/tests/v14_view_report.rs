@@ -23,6 +23,7 @@ use n42_primitives::consensus::{
 
 mod halts;
 mod lost_records;
+mod withheld_certificate;
 
 const N: u8 = 4;
 
@@ -66,11 +67,13 @@ struct Node {
     commands: mpsc::Receiver<NetworkCommand>,
     peer: PeerId,
     _outputs_tx: mpsc::Sender<NetworkEvent>,
+    /// Requests for blocks go this way.
+    priority: mpsc::Receiver<NetworkCommand>,
 }
 
 fn node(engine: ConsensusEngine, output_rx: mpsc::Receiver<EngineOutput>) -> Node {
     let (cmd_tx, commands) = mpsc::channel(64);
-    let (priority_tx, _priority_rx) = mpsc::channel(64);
+    let (priority_tx, priority) = mpsc::channel(64);
     let (net_tx, net_rx) = mpsc::channel(64);
     let orch = ConsensusService::new(
         engine,
@@ -85,6 +88,7 @@ fn node(engine: ConsensusEngine, output_rx: mpsc::Receiver<EngineOutput>) -> Nod
         commands,
         peer: PeerId::random(),
         _outputs_tx: net_tx,
+        priority,
     }
 }
 

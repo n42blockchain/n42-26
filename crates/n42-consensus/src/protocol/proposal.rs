@@ -919,6 +919,7 @@ impl ConsensusEngine {
         } else {
             self.imported_parents.remove(&block_hash);
         }
+        self.retry_withheld_certificate();
 
         self.release_import_gated_vote(block_hash)?;
 

@@ -208,6 +208,7 @@ impl ConsensusService {
             && timeout.sender == self.engine.my_index()
         {
             self.view_cert_on_own_timeout(timeout.view);
+            self.fetch_withheld_block();
             // AM42 transport: every send of this node's Timeout (the first,
             // each repeat every base, a restart's re-send) also goes over
             // `/rpc/consensus_msg/1`, which gossip's duplicate caches do not

@@ -5464,6 +5464,7 @@ fn main() {
                     // under a synced commit and need no journal entry.
                     let number_provider = full_node.provider.clone();
                     let hash_provider = full_node.provider.clone();
+                    let number_of_provider = full_node.provider.clone();
                     let startup_persisted = best_block_number;
                     journal.set_persisted_chain(Arc::new(
                         n42_consensus_service::block_journal::FnPersistedChain::new(
@@ -5478,7 +5479,10 @@ fn main() {
                                 )
                             },
                             move |number| hash_provider.block_hash(number).ok().flatten(),
-                        ),
+                        )
+                        .with_number_of(move |hash| {
+                            number_of_provider.block_number(hash).ok().flatten()
+                        }),
                     ));
                     orchestrator = orchestrator.with_block_journal(Arc::clone(journal));
                 }

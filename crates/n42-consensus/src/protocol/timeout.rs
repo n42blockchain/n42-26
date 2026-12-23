@@ -109,9 +109,7 @@ impl ConsensusEngine {
             // include an honest validator. Join that bounded, known view;
             // this does not install a QC or TC and does not commit a block.
             let threshold = view_set.fault_tolerance() as usize + 1;
-            if !collector.has_quorum(threshold)
-                || local_timeout_index.is_none()
-            {
+            if !collector.has_quorum(threshold) || local_timeout_index.is_none() {
                 return Ok(false);
             }
             let recovery_view = recovery_timeout.view;
@@ -165,12 +163,12 @@ impl ConsensusEngine {
     }
 
     /// Verifies a QC embedded in a timeout or NewView message.
-    /// Genesis QC (view 0) is exempt only when our own locked_qc is also genesis —
-    /// i.e., the chain has just started and no real QC exists yet.
     ///
-    /// Allowing any network message to carry a view=0 QC unconditionally would let
-    /// an attacker forge a genesis QC and use it to regress our locked_qc back to
-    /// view 0, violating HotStuff-2's safety monotonicity invariant.
+    /// The genesis QC (view 0, zero block hash, no signer) certifies nothing and
+    /// needs no signature: an honest member that is locked on nothing yet reports
+    /// it, and its Timeout counts like any other (ruling 52 (e)), whatever this
+    /// node's lock. It can't lower that lock: only a QC of a higher view replaces
+    /// one. Any other QC of view 0 is refused.
     ///
     /// The R2 commit-domain fallback in `verify_qc_any_domain` reads the
     /// cached `changes_hash` for this QC's block; on cache miss it falls back
@@ -181,14 +179,12 @@ impl ConsensusEngine {
         qc: &n42_primitives::consensus::QuorumCertificate,
     ) -> ConsensusResult<()> {
         if qc.view == 0 {
-            // Only accept a genesis QC if our own locked_qc is still at genesis.
-            // Once we have advanced past genesis, any incoming view=0 QC is suspicious.
-            if self.round_state.locked_qc().view == 0 {
+            if qc.block_hash == alloy_primitives::B256::ZERO && qc.signers.not_any() {
                 return Ok(());
             }
             return Err(crate::error::ConsensusError::InvalidQC {
                 view: 0,
-                reason: "genesis QC rejected: local locked_qc has already advanced".to_string(),
+                reason: "a QC of view 0 that is not the genesis QC".to_string(),
             });
         }
         self.verify_qc_any_domain_or_known(qc)
@@ -203,6 +199,7 @@ impl ConsensusEngine {
 
     fn on_timeout_unguarded(&mut self) -> ConsensusResult<()> {
         self.check_signing_profile()?;
+        self.retry_withheld_certificate();
         let view = self.round_state.current_view();
 
         // AM34 item 3: a TC for the last view is invalid, so no timeout is

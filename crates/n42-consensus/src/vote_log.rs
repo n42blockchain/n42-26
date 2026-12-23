@@ -113,6 +113,12 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         Ok(BlockDurability::Durable)
     }
 
+    /// Whether `block_hash` and its ancestors are durable on this node now;
+    /// writes nothing (ruling 52 (a)).
+    fn block_is_durable(&self, _block_hash: B256) -> bool {
+        true
+    }
+
     /// Whether a readable committed-head marker is on disk. A restart then
     /// takes its C from the marker and holds every vote until a higher commit
     /// is decided against it; without one the highest verified commit it

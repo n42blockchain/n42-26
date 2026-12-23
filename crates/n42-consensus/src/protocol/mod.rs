@@ -24,6 +24,7 @@ pub mod view_timer_anchor;
 mod vote_floor;
 pub use vote_floor::{NEW_DIRECTORY_HELP, START_OVER_HELP};
 mod voting;
+mod withheld;
 
 pub use pacemaker::{Pacemaker, SlotAnchor};
 pub use propose_gate::ProposeRefusal;

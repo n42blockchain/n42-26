@@ -6939,6 +6939,7 @@ impl ConsensusService {
                         self.remember_h2_v4_block_view(qc.block_hash, qc.view);
                         self.request_h2_v4_gov5_block(peer_id, qc.block_hash);
                     }
+                    self.fetch_withheld_block();
                 }
 
                 if self.pending_leader_build_mode_for_current_view().is_some() {

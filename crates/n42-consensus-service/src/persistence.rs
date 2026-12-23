@@ -2110,6 +2110,12 @@ impl VoteLogWriter for FileVoteLog {
         self.record_at(0, view, "vote_persisted", None)
     }
 
+    fn block_is_durable(&self, block_hash: B256) -> bool {
+        self.block_journal
+            .as_ref()
+            .is_none_or(|journal| journal.is_durable_or_persisted(block_hash))
+    }
+
     fn ensure_block_durable(
         &self,
         view: u64,
