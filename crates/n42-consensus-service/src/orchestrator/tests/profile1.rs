@@ -382,6 +382,41 @@ async fn catchup_import_refuses_before_new_payload() {
     );
 }
 
+/// Rule 5e (iii): a fetched parent of the same view as its child is refused on
+/// Profile 1, one below it is taken.
+#[tokio::test]
+async fn a_fetched_parent_lies_below_its_child_on_profile1() {
+    let (f, _) = v1();
+    let coinbase = Profile1Header::decode(&f.block2).unwrap().header.beneficiary;
+    let at_view = |view: u64, number: u64, parent: B256| {
+        let mut header = Profile1Header::decode(&f.block2).unwrap();
+        header.header.number = number;
+        header.header.parent_hash = parent;
+        let mut extra = header.header.extra_data.to_vec();
+        extra[4..12].copy_from_slice(&view.to_le_bytes());
+        header.header.extra_data = extra.into();
+        (header.hash(), gov5_wire_block(&header.encode(), coinbase))
+    };
+    for (parent_view, taken) in [(20, false), (19, true)] {
+        let mut orch = profile1_orchestrator(v1().1);
+        orch.el = Some(Arc::new(MockExecutionLayer::new(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+        )));
+        let source = n42_network::PeerId::random();
+        let number = orch.head_block_number;
+        // The parent's own parent is missing too, so nothing is executed here.
+        let (parent, parent_wire) = at_view(parent_view, number + 2, B256::repeat_byte(0x77));
+        let (child, child_wire) = at_view(20, number + 3, parent);
+        orch.remember_h2_v4_block_view(child, 21);
+        orch.handle_h2_v4_gov5_block(source, child_wire, None).await;
+        assert_eq!(orch.h2_v4_block_views.get(&parent), Some(&0));
+        orch.handle_h2_v4_gov5_block(source, parent_wire, Some(parent)).await;
+        let expected = if taken { parent_view } else { 0 };
+        assert_eq!(orch.h2_v4_block_views.get(&parent), Some(&expected));
+    }
+}
+
 /// AM27 (B4): the slot-grid checks hold on every orchestrator import path:
 /// follower import (block data), sync import and the authenticated catch-up
 /// import (reverse walk and range client). Off-grid and same-slot variants of

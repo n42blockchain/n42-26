@@ -3,7 +3,7 @@
 //! `vectors-next/lost-records-3.json`. Every step runs against this node's
 //! engine, its responder and its requester. `lost-records-view-1.json` holds the two
 //! cases of rule 5b, a vote and a Timeout in view 1, and
-//! `lost-records-late-floor-3.json` those of rule 5e, a floor that comes after a
+//! `lost-records-late-floor-4.json` those of rule 5e, a floor that comes after a
 //! certificate brought the member back to a view it signed in, or while it enters it.
 
 use super::*;
@@ -19,9 +19,9 @@ const VIEW_1: &str = include_str!(
 );
 const VIEW_1_SHA256: &str = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1";
 const LATE_FLOOR: &str = include_str!(
-    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-3.json"
+    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-4.json"
 );
-const LATE_FLOOR_SHA256: &str = "1d9a4d12dcad5c66d4463d5ea07aade9d02283aa169448a42f25abb6837e5144";
+const LATE_FLOOR_SHA256: &str = "96092417cf78e08ccbb125ecd04eef67a5e79b0646877197e5256fc68962e99b";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -459,9 +459,9 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
     let vectors = vectors(
         LATE_FLOOR,
         LATE_FLOOR_SHA256,
-        "n42-v14-lost-records-late-floor-3",
+        "n42-v14-lost-records-late-floor-4",
     );
-    assert_eq!(vectors.len(), 5);
+    assert_eq!(vectors.len(), 6);
     assert_eq!(vectors[0]["steps"][3]["enters"], 16);
     assert_eq!(vectors[1]["steps"][3]["is_entering"], 16);
     for (vector, entering, by_reports) in [(0, false, false), (0, false, true), (1, true, true)] {
@@ -548,7 +548,7 @@ fn late_floors(name: &str, votes: &str) -> Vec<(u64, u64, bool)> {
     let vectors = vectors(
         LATE_FLOOR,
         LATE_FLOOR_SHA256,
-        "n42-v14-lost-records-late-floor-3",
+        "n42-v14-lost-records-late-floor-4",
     );
     let vector = vectors
         .iter()

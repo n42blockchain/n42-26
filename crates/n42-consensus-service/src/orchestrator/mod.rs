@@ -582,6 +582,19 @@ pub struct BlockDataBroadcast {
     pub native_header_rlp: Option<Vec<u8>>,
 }
 
+/// The highest header view a fetched parent may have, from one child. A parent is
+/// made before its child: on Profile 1 `parent.view <= justify.view < child.view`
+/// (AM38 item 6), so it lies below; the early devnet profile may repeat a view.
+/// View 0 in a child's header says nothing, so what bounds the child itself bounds
+/// the parent (rule 5e iii). A child with an unreadable view is refused before this.
+const fn parent_view_limit(child_view: u64, child_bound: u64, profile1: bool) -> u64 {
+    match child_view {
+        0 => child_bound,
+        view if profile1 => view - 1,
+        view => view,
+    }
+}
+
 /// The view in the native header known for `hash`; `None` without one.
 fn native_header_view(hash: &B256) -> Option<u64> {
     let raw = n42_consensus::gov5_native_header_rlp(hash)?;
@@ -1347,9 +1360,9 @@ pub struct ConsensusService {
     /// H2-authenticated block hash -> consensus view. Gov5 block gossip is not
     /// executed until one of these bindings exists.
     h2_v4_block_views: BTreeMap<B256, u64>,
-    /// Header view of the lowest child that asked for a parent still bound to
-    /// the sentinel 0: the parent's own header view cannot lie above it. An
-    /// entry lives as long as the sentinel does.
+    /// The highest header view allowed for a parent still bound to the
+    /// sentinel 0 ([`parent_view_limit`]), the highest over the children that
+    /// asked for it. An entry lives as long as the sentinel does.
     h2_v4_parent_view_limits: HashMap<B256, u64>,
     /// Insertion order for the bounded binding map above. `BTreeMap::pop_first`
     /// is hash order, not age order: once the map reached capacity, a live
@@ -2524,13 +2537,17 @@ impl ConsensusService {
         // The hash of a transitively authenticated parent is certain, but its
         // header names its own view, and no certificate was seen for it. A
         // parent is made before its child.
+        let own_limit = self
+            .h2_v4_parent_view_limits
+            .get(&block.block_hash)
+            .copied();
         if bound_view == 0
-            && let Some(limit) = self.h2_v4_parent_view_limits.get(&block.block_hash).copied()
+            && let Some(limit) = own_limit
             && header_view > limit
         {
             counter!("n42_h2_v4_blocks_rejected_total", "reason" => "parent_header_view")
                 .increment(1);
-            warn!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, header_view, child_header_view = limit, "rejected Gov5 parent whose header view is newer than its child's");
+            warn!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, header_view, limit, "rejected Gov5 parent whose header view does not fit its child's");
             return;
         }
         // A producer can prepare several headers in one view and propose them
@@ -2613,10 +2630,16 @@ impl ConsensusService {
             // its parent yet, so a wrong low view in one must not shut the parent
             // out for the others. Each child's view is bounded by its own binding.
             if self.h2_v4_block_views.get(&block.header.parent_hash) == Some(&0) {
+                let child_bound = match bound_view {
+                    0 => own_limit.unwrap_or(0),
+                    bound => bound,
+                };
+                let from_child =
+                    parent_view_limit(header_view, child_bound, self.profile1.is_some());
                 self.h2_v4_parent_view_limits
                     .entry(block.header.parent_hash)
-                    .and_modify(|limit| *limit = (*limit).max(header_view))
-                    .or_insert(header_view);
+                    .and_modify(|limit| *limit = (*limit).max(from_child))
+                    .or_insert(from_child);
             }
             // A far gap goes to the range client instead of a block-by-block
             // reverse walk; it hands the gap back if it stops.
@@ -11181,6 +11204,99 @@ mod tests {
             assert_eq!(mock.new_payload_hashes(), expected, "parent view {parent_view}");
             assert_eq!(orch.h2_v4_parent_view_limits.is_empty(), admitted);
         }
+    }
+
+    /// The last case of `lost-records-late-floor-4.json` (rule 5e iii): a child
+    /// whose header view is 0 or unreadable lifts no bound for its parent. With 0
+    /// the bound of the child itself, here the certified view, stays in force. The
+    /// unreadable child is refused as early as the decode.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_child_without_a_view_lifts_no_bound_for_its_parent() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-4.json"
+        ))
+        .unwrap();
+        let vector = file["vectors"].as_array().unwrap().last().unwrap();
+        assert_eq!(vector["name"], "a_child_without_a_view_lifts_no_bound");
+        let certified = vector["steps"][1]["view"].as_u64().unwrap();
+        let mut cases: Vec<(Option<u64>, u64, bool)> = vector["steps"][2]["pulls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|case| {
+                (
+                    case["view_of_Q"].as_u64(),
+                    case["view_of_R"].as_u64().unwrap(),
+                    case["stores_R"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(cases.len(), 4);
+        cases.extend([
+            (Some(0), certified + 1, false),
+            (Some(0), certified - 1, true),
+        ]);
+        for (child_view, parent_view, stored) in cases {
+            let at = format!("Q {child_view:?}, R {parent_view}");
+            let (mut orch, _cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+            let mock = Arc::new(MockExecutionLayer::new(
+                PayloadStatusEnum::Valid,
+                PayloadStatusEnum::Valid,
+            ));
+            orch.el = Some(mock.clone());
+            orch.async_finalize_fcu = false;
+            orch.execution_validated_head_view = 0;
+            let number = orch.head_block_number;
+            let (r, r_rlp) = test_gov5_block_rlp(orch.head_block_hash, number + 1, parent_view);
+            let (q, q_rlp) = match child_view {
+                Some(view) => test_gov5_block_rlp(r, number + 2, view),
+                None => {
+                    // Without the magic no view can be read from the header.
+                    let (_, mut rlp) = test_gov5_block_rlp(r, number + 2, 9);
+                    let at = rlp.windows(4).position(|bytes| bytes == b"N42H").unwrap();
+                    rlp[at] = b'X';
+                    (n42_network::gov5_attributable_hash(&rlp).unwrap(), rlp)
+                }
+            };
+            orch.remember_h2_v4_block_view(q, certified);
+            orch.handle_h2_v4_gov5_block(peer, q_rlp, None).await;
+            assert_eq!(
+                orch.h2_v4_block_views.contains_key(&r),
+                child_view.is_some(),
+                "{at}: an unreadable child asks for no parent"
+            );
+            orch.handle_h2_v4_gov5_block(peer, r_rlp, Some(r)).await;
+            assert_eq!(mock.new_payload_hashes().contains(&r), stored, "{at}");
+        }
+    }
+
+    /// The bound goes on through a second child without a view, and Profile 1 wants
+    /// the parent below its child.
+    #[test]
+    fn the_limit_of_a_parents_view() {
+        for profile1 in [false, true] {
+            assert_eq!(parent_view_limit(0, 9, profile1), 9);
+            assert_eq!(parent_view_limit(0, 0, profile1), 0);
+        }
+        assert_eq!(parent_view_limit(9, 14, false), 9);
+        assert_eq!(parent_view_limit(9, 14, true), 8);
+        assert_eq!(parent_view_limit(1, 14, true), 0);
+    }
+
+    /// Two children in a row without a view: the certified view still bounds the
+    /// grandparent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_bound_goes_through_a_parent_without_a_view() {
+        let (mut orch, _cmd_rx, peer, _committed_hash) = gov5_lag_orchestrator(true);
+        let number = orch.head_block_number;
+        let (r, _) = test_gov5_block_rlp(orch.head_block_hash, number + 1, 8);
+        let (q, q_rlp) = test_gov5_block_rlp(r, number + 2, 0);
+        let (p, p_rlp) = test_gov5_block_rlp(q, number + 3, 0);
+        orch.remember_h2_v4_block_view(p, 9);
+        orch.handle_h2_v4_gov5_block(peer, p_rlp, None).await;
+        assert_eq!(orch.h2_v4_parent_view_limits.get(&q), Some(&9));
+        orch.handle_h2_v4_gov5_block(peer, q_rlp, Some(q)).await;
+        assert_eq!(orch.h2_v4_parent_view_limits.get(&r), Some(&9));
     }
 
     /// A child with a wrong low view in its header does not shut its parent out for
