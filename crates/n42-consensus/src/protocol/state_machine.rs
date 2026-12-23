@@ -1318,6 +1318,7 @@ impl ConsensusEngine {
     /// N1: records the block a verified QC certifies.
     pub(super) fn note_verified_qc(&mut self, qc: &QuorumCertificate) {
         self.note_verified_binding(qc.block_hash, qc.view);
+        self.keep_certificate_while_abstaining(qc);
     }
 
     /// AM38 item 1 (N3/N7): adopts the QCs a late message carries. A
@@ -8320,6 +8321,41 @@ mod tests {
         assert_eq!(new_view.timeout_cert.view, timeout_view);
         crate::protocol::quorum::verify_tc(&new_view.timeout_cert, engine.validator_set())
             .expect("future recovery must produce a cryptographically valid TC");
+    }
+
+    /// A member that is a view ahead may time out in the lower view as well: both
+    /// its Timeouts count, each for its own view, whichever arrives first.
+    #[test]
+    fn a_timeout_counts_beside_a_higher_one_of_the_same_sender() {
+        for higher_first in [false, true] {
+            let (mut engine, sks, _vs, _rx) = make_engine(7, 0);
+            let view = engine.current_view();
+            let timeout = |view: u64, sender: u32| {
+                ConsensusEvent::Message(ConsensusMessage::Timeout(TimeoutMessage {
+                    view,
+                    high_qc: QuorumCertificate::genesis(),
+                    sender,
+                    signature: sks[sender as usize].sign(&timeout_signing_message(view)),
+                }))
+            };
+            let order = match higher_first {
+                true => [view + 1, view],
+                false => [view, view + 1],
+            };
+            for timed_out in order {
+                engine.process_event(timeout(timed_out, 6)).unwrap();
+            }
+            let at = format!("higher first: {higher_first}");
+            assert_eq!(engine.timeouts_held(view), 1, "{at}");
+            assert_eq!(engine.timeouts_held(view + 1), 1, "{at}");
+            for sender in 1..5 {
+                engine.process_event(timeout(view, sender)).unwrap();
+            }
+            assert!(
+                engine.current_view() > view,
+                "{at}: five Timeouts, the ahead member's included, end the view"
+            );
+        }
     }
 
     #[test]

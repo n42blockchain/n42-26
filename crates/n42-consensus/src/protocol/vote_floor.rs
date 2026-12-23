@@ -119,11 +119,11 @@ impl ConsensusEngine {
         if !self.round_state.abstaining() {
             return Ok(None);
         }
-        // Never below the view the engine is in, or was about to enter when
-        // the entry failed (rule 5e): the reports may have been answered
-        // before a certificate brought it here, and what this key signed in
-        // that view before the loss is not known. Costs the votes of that
-        // view and, for its leader, the proposal.
+        // Never below the view the engine is in or could enter on a certificate
+        // it holds, nor below a view named on its disk (rule 5e): the reports
+        // may have been answered before a certificate brought it here, and what
+        // this key signed there before the loss is not known. Costs the votes
+        // of those views and, for their leader, the proposal.
         let floor = floor
             .max(self.round_state.vote_floor())
             .max(self.entered_or_entering_view());

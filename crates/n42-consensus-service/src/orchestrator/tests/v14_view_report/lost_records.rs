@@ -3,7 +3,7 @@
 //! `vectors-next/lost-records-3.json`. Every step runs against this node's
 //! engine, its responder and its requester. `lost-records-view-1.json` holds the two
 //! cases of rule 5b, a vote and a Timeout in view 1, and
-//! `lost-records-late-floor-2.json` those of rule 5e, a floor that comes after a
+//! `lost-records-late-floor-3.json` those of rule 5e, a floor that comes after a
 //! certificate brought the member back to a view it signed in, or while it enters it.
 
 use super::*;
@@ -19,9 +19,9 @@ const VIEW_1: &str = include_str!(
 );
 const VIEW_1_SHA256: &str = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1";
 const LATE_FLOOR: &str = include_str!(
-    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-2.json"
+    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-3.json"
 );
-const LATE_FLOOR_SHA256: &str = "0f079d709fc9638b0f8d6396c9e111ea4939c5ca0f6249fcde69f9152b02ec1d";
+const LATE_FLOOR_SHA256: &str = "1d9a4d12dcad5c66d4463d5ea07aade9d02283aa169448a42f25abb6837e5144";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -459,9 +459,9 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
     let vectors = vectors(
         LATE_FLOOR,
         LATE_FLOOR_SHA256,
-        "n42-v14-lost-records-late-floor-2",
+        "n42-v14-lost-records-late-floor-3",
     );
-    assert_eq!(vectors.len(), 2);
+    assert_eq!(vectors.len(), 5);
     assert_eq!(vectors[0]["steps"][3]["enters"], 16);
     assert_eq!(vectors[1]["steps"][3]["is_entering"], 16);
     for (vector, entering, by_reports) in [(0, false, false), (0, false, true), (1, true, true)] {
@@ -539,6 +539,130 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
             };
             let in_24 = case[in_24].as_u64().unwrap();
             assert_eq!(votes_for(&mut member, "C"), in_24, "{at}");
+        }
+    }
+}
+
+/// The floors of case `name` in the late-floor file: `(floor, votes, may be refused)`.
+fn late_floors(name: &str, votes: &str) -> Vec<(u64, u64, bool)> {
+    let vectors = vectors(
+        LATE_FLOOR,
+        LATE_FLOOR_SHA256,
+        "n42-v14-lost-records-late-floor-3",
+    );
+    let vector = vectors
+        .iter()
+        .find(|vector| vector["name"] == name)
+        .unwrap();
+    let floors = vector["steps"].as_array().unwrap().last().unwrap()["floors"]
+        .as_array()
+        .unwrap();
+    floors
+        .iter()
+        .map(|case| {
+            (
+                case["operator_floor"].as_u64().unwrap(),
+                case[votes].as_u64().unwrap(),
+                case["may_be_refused"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Rule 5e, third case: the PrepareQC of the member's own view is held without a
+/// move and leads to view 17. The reports' floor covers 17; an operator floor comes
+/// with a restart, which finds the QC in the entry record.
+#[tokio::test]
+async fn v14_1_a_late_floor_covers_the_view_after_the_certificate_of_its_own() {
+    let name = "a_floor_that_comes_after_the_certificate_of_its_own_view";
+    let floors = late_floors(name, "votes_in_view_17");
+    assert_eq!(
+        floors.iter().map(|case| case.0).collect::<Vec<_>>(),
+        [0, 15, 16]
+    );
+    for (given, votes, may_be_refused) in floors {
+        for by_reports in [true, false] {
+            let at = format!("floor {given}, by reports: {by_reports}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = log_of(&dir, 1);
+            let mut member = tenure8_member(1, &path, None);
+            enter(&mut member, 9);
+            assert_eq!(votes_for(&mut member, "A"), 0, "{at}");
+            assert_eq!(member.orch.engine.current_view(), 16, "{at}");
+            if by_reports {
+                let floor = member.orch.engine.adopt_view_report_floor(given).unwrap();
+                assert_eq!(floor, Some(17), "{at}");
+            } else {
+                drop(member);
+                assert!(
+                    floor_check(&path, Some(given)).is_err() && may_be_refused,
+                    "{at}"
+                );
+                member = tenure8_member(1, &path, None);
+                assert!(member.orch.engine.is_abstaining(), "{at}");
+                enter(&mut member, 9);
+            }
+            let sent = offer(&mut member, 17, &vote_qc_for(16, block("A")), block("C"));
+            assert_eq!(member.orch.engine.current_view(), 17, "{at}");
+            assert_eq!(sent.len() as u64, votes, "{at}");
+        }
+    }
+}
+
+/// Rule 5e, fourth case: a stored block names view 16, and the member has not been
+/// there since the loss. The check of an operator floor against stored headers is
+/// tested with the real files in `bin/n42-node` (`stored_view.rs`).
+#[tokio::test]
+async fn v14_1_a_reports_floor_covers_the_view_of_a_stored_block() {
+    let name = "a_floor_that_a_block_on_the_disk_contradicts";
+    for (given, votes, _) in late_floors(name, "votes_in_view_16") {
+        let dir = tempfile::tempdir().unwrap();
+        let path = log_of(&dir, 1);
+        let mut member = tenure8_member(1, &path, None);
+        member.orch.engine.note_stored_view(16);
+        let floor = member.orch.engine.adopt_view_report_floor(given).unwrap();
+        assert_eq!(floor, Some(16), "floor {given}");
+        assert_eq!(member.orch.engine.current_view(), 1);
+        enter(&mut member, 9);
+        assert_eq!(votes_for(&mut member, "B"), votes, "floor {given}");
+        drop(member);
+        let mut member = tenure8_member(1, &path, None);
+        enter(&mut member, 9);
+        assert_eq!(
+            votes_for(&mut member, "B"),
+            votes,
+            "floor {given}, restarted"
+        );
+    }
+}
+
+/// Rule 5e, fifth case: a higher floor stops a vote that is recorded and not sent.
+/// The engine records and sends in one call and takes a higher operator floor only at
+/// a start, so the moment exists here only as a stop between the two: the record names
+/// view 16, no vote left.
+#[tokio::test]
+async fn v14_1_a_higher_floor_stops_a_recorded_vote_that_was_not_sent() {
+    for (given, votes, _) in late_floors(
+        "a_higher_floor_stops_what_is_on_its_way",
+        "votes_in_view_16",
+    ) {
+        for commit_vote in [false, true] {
+            let at = format!("floor {given}, commit vote: {commit_vote}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = log_of(&dir, 1);
+            let mut member = tenure8_member(1, &path, Some(0));
+            enter(&mut member, 9);
+            drop(member);
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            match commit_vote {
+                true => log.record_commit_vote(16).unwrap(),
+                false => log.record_vote(16).unwrap(),
+            }
+            drop(log);
+            let mut member = tenure8_member(1, &path, Some(given));
+            assert_eq!(member.orch.engine.vote_floor(), given, "{at}");
+            enter(&mut member, 9);
+            assert_eq!(votes_for(&mut member, "B"), votes, "{at}");
         }
     }
 }

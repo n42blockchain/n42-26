@@ -2167,6 +2167,13 @@ impl ConsensusService {
         has_staking_target: bool,
         state_diff: Option<n42_execution::state_diff::StateDiff>,
     ) {
+        // Rule 5e: a header on this node's disk counts for a floor that comes
+        // after it.
+        if self.engine.is_abstaining()
+            && let Some(view) = super::native_header_view(&hash)
+        {
+            self.engine.note_stored_view(view);
+        }
         if let Some(journal) = self.block_journal.as_ref() {
             journal.note_lineage(hash, parent_hash, block_number);
             // AM35: journal the validated block off the event loop now, so

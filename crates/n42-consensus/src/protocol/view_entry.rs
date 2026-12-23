@@ -159,13 +159,44 @@ impl ConsensusEngine {
         self.view_entry.entering = self.view_entry.entering.max(view);
     }
 
-    /// The highest view this node is in or was about to enter on a verified
-    /// certificate.
+    /// A header or a certificate on this node's disk names `view`: an
+    /// abstaining node may have signed there before it lost its record, so a
+    /// floor that comes later covers it (rule 5e).
+    pub fn note_stored_view(&mut self, view: ViewNumber) {
+        self.note_entering(view);
+    }
+
+    /// The highest view this node is in, was about to enter, or could enter on
+    /// a certificate that it holds; and every view noted from its disk
+    /// ([`Self::note_stored_view`]). A PrepareQC of the current view is held
+    /// without a move, and leads to the next view.
     pub(super) fn entered_or_entering_view(&self) -> ViewNumber {
+        let after = |qc: &QuorumCertificate| match qc.view {
+            0 => 0,
+            view => view.saturating_add(1),
+        };
         self.round_state
             .current_view()
             .max(self.view_entry.entering)
             .max(self.view_entry.durable_enter)
+            .max(self.view_entry.best.as_ref().map_or(0, |(enter, _)| *enter))
+            .max(after(self.round_state.locked_qc()))
+            .max(after(self.round_state.last_committed_qc()))
+    }
+
+    /// While this node abstains, a verified QC that leads above its view is
+    /// written as the entry record at once: an operator floor comes with a
+    /// restart, which must still know how far this key may have been (rule 5e).
+    /// A failed write leaves the QC known in memory only.
+    pub(super) fn keep_certificate_while_abstaining(&mut self, qc: &QuorumCertificate) {
+        if !self.round_state.abstaining() || qc.view < self.round_state.current_view() {
+            return;
+        }
+        self.note_entering(qc.view.saturating_add(1));
+        if let Err(error) = self.journal_view_entry(EntryCertificate::Qc(qc.clone())) {
+            tracing::warn!(target: "n42::cl::view_entry", qc_view = qc.view, %error,
+                "abstaining: a verified QC was not written; a restart does not know it");
+        }
     }
 
     /// `enter()` of the record durable in the entry journal (0: none).

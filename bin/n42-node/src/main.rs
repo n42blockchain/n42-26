@@ -5082,24 +5082,25 @@ fn main() {
                     journal: journal_state,
                     hold_through: 0,
                 };
+                let stored_views = |engine: &n42_consensus::ConsensusEngine| {
+                    stored_view::stored_views(
+                        &full_node.provider,
+                        &stored_view::StoredFiles {
+                            vote_log_path: &vote_log_path,
+                            native_headers: native_header_store.as_deref(),
+                            block_journal: block_journal.as_deref(),
+                            snapshot: snapshot.as_ref(),
+                        },
+                        |cert| engine.entry_enter(cert),
+                    )
+                };
                 if header_profile == N42HeaderProfile::Gov5H2 && !observer_mode && !follower_mode {
                     checked_start = persistence::check_stored_views(
                         &vote_log_path,
                         journal_state,
                         operator_vote_floor,
                         abstain_path,
-                        || {
-                            stored_view::stored_views(
-                                &full_node.provider,
-                                &stored_view::StoredFiles {
-                                    vote_log_path: &vote_log_path,
-                                    native_headers: native_header_store.as_deref(),
-                                    block_journal: block_journal.as_deref(),
-                                    snapshot: snapshot.as_ref(),
-                                },
-                                |cert| consensus_engine.entry_enter(cert),
-                            )
-                        },
+                        || stored_views(&consensus_engine),
                     )
                     .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
                 }
@@ -5149,8 +5150,22 @@ fn main() {
                     persistence::VoteFloorPlan::Abstain => {
                         // First beside the log, then in it: a log from before the
                         // loss, put back later, is refused by the former.
-                        let known = consensus_engine
-                            .current_view()
+                        // A floor from the reports must cover every view that
+                        // is named here (rule 5e). Unreadable: the reports
+                        // alone bound it.
+                        let stored = if header_profile == N42HeaderProfile::Gov5H2 {
+                            stored_views(&consensus_engine)
+                                .map(|views| views.highest())
+                                .unwrap_or_else(|error| {
+                                    warn!(target: "n42::cli", %error, "abstaining: the views stored here cannot be read; the floor rests on the view reports only");
+                                    0
+                                })
+                        } else {
+                            0
+                        };
+                        consensus_engine.note_stored_view(stored);
+                        let known = stored
+                            .max(consensus_engine.current_view())
                             .max(snapshot.as_ref().map_or(0, |snap| snap.current_view))
                             .max(consensus_engine.locked_qc().view);
                         let known = match persistence::load_vote_record_loss(&vote_log_path)

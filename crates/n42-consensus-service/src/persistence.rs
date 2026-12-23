@@ -1215,6 +1215,11 @@ pub struct StoredViews {
 }
 
 impl StoredViews {
+    /// The highest view that anything stored here names.
+    pub fn highest(&self) -> u64 {
+        self.block.unwrap_or(0).max(self.reached())
+    }
+
     /// The highest view that this member is known to have been in.
     fn reached(&self) -> u64 {
         let snapshot = self.snapshot.filter(|view| *view > 1).unwrap_or(0);
