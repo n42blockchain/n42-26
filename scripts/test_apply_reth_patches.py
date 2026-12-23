@@ -129,6 +129,48 @@ class ApplyRethPatchesTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(path.read_text(), "// cached output\n// transaction root extension\n")
 
+    def invoke_copy(self, series):
+        """The script in a repository whose lock names `series` (None: no lock)."""
+        repo = self.root / "copy"
+        (repo / "scripts").mkdir(parents=True)
+        shutil.copy(SCRIPT, repo / "scripts" / SCRIPT.name)
+        if series is not None:
+            lock = {"patch_series": [{"name": name} for name in series]}
+            (repo / "reth-source.lock").write_text(json.dumps(lock))
+        env = os.environ | {"N42_RETH_PATCH_DIR": str(self.patches), "N42_RETH_BASE_REVISION": self.base}
+        script = repo / "scripts" / SCRIPT.name
+        return subprocess.run(["bash", str(script), str(self.reth)], env=env, text=True, capture_output=True)
+
+    def test_a_lock_that_names_another_series_is_refused_without_changes(self):
+        before = self.contents()
+        result = self.invoke_copy([*PATCH_NAMES, "reth-only-in-the-lock"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differ", result.stderr)
+        self.assertEqual(self.contents(), before)
+
+    def test_a_missing_lock_is_named(self):
+        before = self.contents()
+        result = self.invoke_copy(None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reth-source.lock is missing", result.stderr)
+        self.assertEqual(self.contents(), before)
+
+    def test_the_same_series_in_the_lock_is_accepted(self):
+        result = self.invoke_copy(PATCH_NAMES)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_check_only_refuses_an_extra_untracked_file(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        env = os.environ | {
+            "N42_RETH_PATCH_DIR": str(self.patches),
+            "N42_RETH_BASE_REVISION": self.base,
+            "N42_RETH_CHECK_ONLY": "1",
+        }
+        command = ["bash", str(SCRIPT), str(self.reth)]
+        self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+        (self.reth / "src/extra.rs").write_text("// not from a patch\n")
+        self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+
     def test_unknown_descendant_is_refused_without_changes(self):
         subprocess.run(["git", "-C", str(self.reth), "commit", "--allow-empty", "-qm", "unknown change"], check=True)
         before = self.contents()

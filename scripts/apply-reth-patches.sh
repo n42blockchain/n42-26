@@ -47,6 +47,10 @@ names=(
 )
 # The list above and the lock must name the same series, or a patch that only the
 # lock knows would be neither applied nor checked.
+if [[ ! -r "$script_dir/../reth-source.lock" ]]; then
+    echo "$script_dir/../reth-source.lock is missing; the patch list cannot be checked against it." >&2
+    exit 1
+fi
 if ! python3 - "$script_dir/../reth-source.lock" "${names[@]}" <<'PY'
 import json
 import sys

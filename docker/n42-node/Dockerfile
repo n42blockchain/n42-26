@@ -9,12 +9,14 @@ FROM rust:1.97.1-bookworm AS builder
 WORKDIR /build
 
 # Install build dependencies
-RUN apt-get update && apt-get install -y cmake clang libclang-dev pkg-config libssl-dev \
+RUN apt-get update && apt-get install -y cmake clang libclang-dev pkg-config libssl-dev git python3 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy reth and apply the same cache API patch used by CI.
 COPY reth/ /build/reth/
 COPY n42-26/patches/ /build/n42-26/patches/
+# The script compares its patch list with the lock.
+COPY n42-26/reth-source.lock /build/n42-26/reth-source.lock
 COPY n42-26/scripts/apply-reth-patches.sh /build/n42-26/scripts/apply-reth-patches.sh
 RUN bash /build/n42-26/scripts/apply-reth-patches.sh /build/reth
 
