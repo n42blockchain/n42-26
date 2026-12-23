@@ -44,6 +44,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "../corpus.rs"]
+mod corpus;
+
 #[derive(Parser, Debug)]
 #[command(about = "W2: presigned ERC-20 transfer calls over the binary ingest")]
 struct Args {
@@ -128,6 +131,21 @@ struct Args {
     /// for blocks that refer to it, without pooling it.
     #[arg(long)]
     hold_ingest: Option<String>,
+    /// Common line "G": send the signed corpus files of this directory
+    /// (`corpus-0.bin` ..) instead of signing. Each file is one group: its
+    /// transactions go in the file's order, one batch at a time (or
+    /// `--group-depth`), on one connection. `--chain-id` must be the corpus's.
+    #[arg(long, requires = "corpus_txs_per_file")]
+    corpus: Option<std::path::PathBuf>,
+    /// Files of the corpus to send from (all of them, for a comparable leg).
+    #[arg(long, default_value_t = 48)]
+    corpus_files: usize,
+    /// Senders in each file, sending in turn.
+    #[arg(long, default_value_t = 166)]
+    corpus_senders: usize,
+    /// Transactions taken from the start of each file; whole batches.
+    #[arg(long)]
+    corpus_txs_per_file: Option<usize>,
 }
 
 /// Header bit of a hold batch (see `--hold-ingest`).
@@ -485,14 +503,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &args.vector {
         return check_vector(path);
     }
-    if args.batch_size == 0 || !args.senders.is_multiple_of(args.batch_size) {
+    if args.corpus.is_none()
+        && (args.batch_size == 0 || !args.senders.is_multiple_of(args.batch_size))
+    {
         return Err("--batch-size must be nonzero and divide --senders".into());
     }
     if args.start_nonce + args.nonces > args.pertx {
         return Err("nonces past --pertx would reuse g".into());
     }
     let started = Instant::now();
-    let keys: Vec<PrivateKeySigner> = (0..args.senders as u64)
+    let signing = if args.corpus.is_some() { 0 } else { args.senders as u64 };
+    let keys: Vec<PrivateKeySigner> = (0..signing)
         .into_par_iter()
         .map(|i| sender_key(args.offset, i))
         .collect();
@@ -517,51 +538,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_fee: args.max_fee,
         priority_fee: args.priority_fee,
     };
-    let groups = args.senders / args.batch_size;
-    let batches: Vec<Vec<u8>> = (args.start_nonce..args.start_nonce + args.nonces)
-        .flat_map(|nonce| (0..groups).map(move |group| (nonce, group)))
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .map(|(nonce, group)| {
-            let signed: Vec<(Vec<u8>, Address)> = (group * args.batch_size
-                ..(group + 1) * args.batch_size)
-                .map(|sender| {
-                    let g = sender as u64 * args.pertx + nonce;
-                    (set.signed(&keys[sender], g), keys[sender].address())
+    // Batch `round * groups + group` is the `round`-th of its group.
+    let (batches, groups, rounds) = match &args.corpus {
+        Some(dir) => {
+            let corpus = corpus::load(
+                dir,
+                args.corpus_files,
+                args.corpus_senders,
+                args.corpus_txs_per_file.unwrap_or_default(),
+                args.batch_size,
+                args.chain_id,
+            )?;
+            (corpus.batches, corpus.files, corpus.rounds)
+        }
+        None => {
+            let groups = args.senders / args.batch_size;
+            let batches: Vec<Vec<u8>> = (args.start_nonce..args.start_nonce + args.nonces)
+                .flat_map(|nonce| (0..groups).map(move |group| (nonce, group)))
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .map(|(nonce, group)| {
+                    let signed: Vec<(Vec<u8>, Address)> = (group * args.batch_size
+                        ..(group + 1) * args.batch_size)
+                        .map(|sender| {
+                            let g = sender as u64 * args.pertx + nonce;
+                            (set.signed(&keys[sender], g), keys[sender].address())
+                        })
+                        .collect();
+                    encode_batch(&signed)
                 })
                 .collect();
-            encode_batch(&signed)
-        })
-        .collect();
+            (batches, groups, args.nonces as usize)
+        }
+    };
     let total_txs = batches.len() as u64 * args.batch_size as u64;
     if let Some(sizes) = &args.recover_bench {
         return recover_bench(&batches, total_txs, sizes);
     }
-    let mut tokens = [0u64; 16];
-    for sender in 0..args.senders as u64 {
-        for nonce in args.start_nonce..args.start_nonce + args.nonces {
-            tokens[token_index(sender * args.pertx + nonce) as usize] += 1;
+    if let Some(dir) = &args.corpus {
+        eprintln!(
+            "corpus {}: the first {} transactions of each of {groups} files, {total_txs} in all, read in {:.1}s; \
+             chain {}, senders claimed from each file's first round",
+            dir.display(),
+            rounds * args.batch_size,
+            started.elapsed().as_secs_f64(),
+            args.chain_id,
+        );
+    } else {
+        let mut tokens = [0u64; 16];
+        for sender in 0..args.senders as u64 {
+            for nonce in args.start_nonce..args.start_nonce + args.nonces {
+                tokens[token_index(sender * args.pertx + nonce) as usize] += 1;
+            }
         }
+        eprintln!(
+            "presigned {} batches ({total_txs} txs) in {:.1}s; chain {} max_fee {} priority {} gas {}; \
+             token 0 share {:.2}%",
+            batches.len(),
+            started.elapsed().as_secs_f64(),
+            args.chain_id,
+            args.max_fee,
+            args.priority_fee,
+            if args.plain_transfers {
+                21_000
+            } else {
+                GAS_LIMIT
+            },
+            if args.plain_transfers {
+                0.0
+            } else {
+                100.0 * tokens[0] as f64 / total_txs as f64
+            }
+        );
     }
-    eprintln!(
-        "presigned {} batches ({total_txs} txs) in {:.1}s; chain {} max_fee {} priority {} gas {}; \
-         token 0 share {:.2}%",
-        batches.len(),
-        started.elapsed().as_secs_f64(),
-        args.chain_id,
-        args.max_fee,
-        args.priority_fee,
-        if args.plain_transfers {
-            21_000
-        } else {
-            GAS_LIMIT
-        },
-        if args.plain_transfers {
-            0.0
-        } else {
-            100.0 * tokens[0] as f64 / total_txs as f64
-        }
-    );
 
     let batches = Arc::new(batches);
     // `--hold-ingest`: one sender per endpoint; each batch goes to every one of
@@ -617,6 +666,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let deferred = Arc::new(AtomicU64::new(0));
     let stopped_groups = Arc::new(AtomicU64::new(0));
     let past_refusal = Arc::new(AtomicU64::new(0));
+    // Batches the node took only a part of: their senders have a gap.
+    let short = Arc::new(AtomicU64::new(0));
     let depth = args.group_depth.max(1);
     let send_started = Instant::now();
     let workers: Vec<_> = connections
@@ -626,8 +677,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (batches, accepted, deferred) =
                 (batches.clone(), accepted.clone(), deferred.clone());
             let (stopped_groups, past_refusal) = (stopped_groups.clone(), past_refusal.clone());
+            let short = short.clone();
             let (hold_channels, forwarded) = (hold_channels.clone(), forwarded.clone());
-            let mut queue: VecDeque<usize> = (0..args.nonces as usize)
+            let mut queue: VecDeque<usize> = (0..rounds)
                 .flat_map(|nonce| {
                     (connection % count..groups)
                         .step_by(count)
@@ -721,6 +773,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     } else {
+                        let sent = u32::from_le_bytes(batches[index][..4].try_into().unwrap());
+                        if count != u64::from(sent) {
+                            short.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("batch {index} of group {group}: {count} of {sent} accepted");
+                        }
                         accepted.fetch_add(count, Ordering::Relaxed);
                         blocked.remove(&group);
                         if held.iter().any(|i| i % groups == group) {
@@ -779,11 +836,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let elapsed = send_started.elapsed().as_secs_f64();
     let accepted = accepted.load(Ordering::Relaxed);
     println!(
-        "accepted {accepted}/{total_txs} txs in {elapsed:.2}s ({:.0} tx/s ingest), deferred batches {}, group depth {depth}, stopped groups {}, accepted past a refusal {}",
+        "accepted {accepted}/{total_txs} txs in {elapsed:.2}s ({:.0} tx/s ingest), deferred batches {}, group depth {depth}, stopped groups {}, accepted past a refusal {}, batches accepted in part {}",
         accepted as f64 / elapsed,
         deferred.load(Ordering::Relaxed),
         stopped_groups.load(Ordering::Relaxed),
-        past_refusal.load(Ordering::Relaxed)
+        past_refusal.load(Ordering::Relaxed),
+        short.load(Ordering::Relaxed)
     );
     if args.hold_ingest.is_some() {
         println!(
