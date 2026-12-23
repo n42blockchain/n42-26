@@ -39,3 +39,10 @@ a second from each, 60 s twice: the longest wait of any message there was 96 ms 
 
 **Tests.** `message_checks.rs` (rules, budgets, queues), `tests/message_checks_real.rs` (real swarms and the real verifier), `tests/own_events_first.rs`, and tests of
 the engine for second copies and certificates.
+
+## Failed checks by member (2026-12-23)
+
+`n42_message_checks_charged_total{peer, reason}` counts every failed check under the configured member that delivered the message; `reason` is `bad_sender`,
+`bad_certificate` or `changes_hash` (an envelope with a changes hash, refused before the check and not in `n42_message_checks_total`). Peers that aren't on the
+allowlist share the label `unlisted`, so the number of labels is bounded by the list. The first one of a listed member, and then at most one a minute, is a WARN
+line with the peer. The member named delivered the message; it need not have made it.

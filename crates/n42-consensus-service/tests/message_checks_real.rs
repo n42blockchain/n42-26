@@ -307,6 +307,27 @@ const fn caps(member: usize, stranger: usize, strangers: usize) -> QueueCaps {
     }
 }
 
+/// The charged checks by (peer, reason), from one snapshot.
+fn charged() -> HashMap<(String, String), u64> {
+    let mut found = HashMap::new();
+    for (key, _, _, value) in snapshotter().snapshot().into_vec() {
+        if key.key().name() == "n42_message_checks_charged_total"
+            && let metrics_util::debugging::DebugValue::Counter(n) = value
+            && n > 0
+        {
+            let label = |name| {
+                let mut labels = key.key().labels();
+                labels
+                    .find(|l| l.key() == name)
+                    .map(|l| l.value().to_string())
+                    .expect("both labels")
+            };
+            *found.entry((label("peer"), label("reason"))).or_default() += n;
+        }
+    }
+    found
+}
+
 fn counter(totals: &HashMap<String, u64>, name: &str) -> u64 {
     totals.get(name).copied().unwrap_or(0)
 }
@@ -357,6 +378,9 @@ async fn an_honest_vote_relayed_first_by_a_stranger_is_still_delivered() {
         delivered(&mut target.rx, Duration::from_secs(2)).await,
         vec![('v', 4, 12)]
     );
+    let charged = charged();
+    assert!(!charged.is_empty());
+    assert!(charged.keys().all(|(peer, _)| peer == "unlisted"));
     target.task.abort();
 }
 
@@ -383,6 +407,12 @@ async fn a_member_relaying_forgeries_stays_connected() {
     assert_eq!(
         delivered(&mut target.rx, Duration::from_secs(2)).await,
         vec![('v', 5, 30)]
+    );
+    let relay = member.local_peer_id().to_string();
+    assert_eq!(
+        charged(),
+        HashMap::from([((relay, "bad_sender".to_string()), 200)]),
+        "each failed check is counted under the member that delivered it"
     );
     target.task.abort();
 }
@@ -664,6 +694,7 @@ async fn a_false_certificate_takes_no_place_of_a_far_timeout() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_changes_hash_put_into_the_envelope_hides_no_vote() {
     let _serial = SERIAL.lock().await;
+    let _ = charged();
     let (keys, set) = validators();
     let mut relay = swarm(1);
     let mut target = start_target(&[*relay.local_peer_id()], set, None).await;
@@ -697,6 +728,11 @@ async fn a_changes_hash_put_into_the_envelope_hides_no_vote() {
             want
         );
     }
+    let relay = relay.local_peer_id().to_string();
+    assert_eq!(
+        charged(),
+        HashMap::from([((relay, "changes_hash".to_string()), 1)])
+    );
     target.task.abort();
 }
 

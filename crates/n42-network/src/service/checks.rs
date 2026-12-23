@@ -76,6 +76,8 @@ pub(super) struct MessageChecks {
     done_rx: mpsc::UnboundedReceiver<(Work, Found)>,
     ticked: Instant,
     pause_logged: HashMap<PeerId, Instant>,
+    /// When a failed check of a listed member was last logged.
+    charge_logged: HashMap<PeerId, Instant>,
     /// Members that connected while they were paused.
     connected_paused: HashSet<PeerId>,
 }
@@ -121,6 +123,7 @@ impl NetworkService {
             done_rx,
             ticked: Instant::now(),
             pause_logged: HashMap::new(),
+            charge_logged: HashMap::new(),
             connected_paused: HashSet::new(),
         });
         self.keep_unsent = true;
@@ -306,7 +309,11 @@ impl NetworkService {
                     .before(&item.envelope.message, item.way(), engine, now)
             });
             match before {
-                None => self.refuse((peer, member, item), Checked::BadCertificate),
+                None => self.refuse(
+                    (peer, member, item),
+                    Checked::BadCertificate,
+                    "changes_hash",
+                ),
                 Some(Before::Known(after)) => {
                     let mut work = (peer, member, item);
                     self.answer_good(&mut work, after.pass_on);
@@ -397,7 +404,9 @@ impl NetworkService {
                 self.answer_good(&mut work, after.pass_on);
                 self.use_good(work, after);
             }
-            Checked::BadSender | Checked::BadCertificate => self.refuse(work, checked),
+            Checked::BadSender | Checked::BadCertificate => {
+                self.refuse(work, checked, checked.label())
+            }
             Checked::NotYet => {
                 // The set of the view is not known (never on a fixed
                 // membership): the engine buffers it or lets it go, and
@@ -417,7 +426,7 @@ impl NetworkService {
     }
 
     /// A message that failed: charged to the peer that delivered it.
-    fn refuse(&mut self, mut work: Work, checked: Checked) {
+    fn refuse(&mut self, mut work: Work, checked: Checked, reason: &'static str) {
         let Some(checks) = self.message_checks.as_mut() else {
             return;
         };
@@ -426,6 +435,7 @@ impl NetworkService {
         let now = Instant::now();
         checks.budget.fail(peer, now);
         let spent = checks.budget.spent(&peer, now);
+        checks.note_charge(peer, reason, now);
         // Beside a right signature a false certificate is refused without
         // Reject. A PrepareQC and a Decide are nothing but their certificate.
         let verdict = if checked == Checked::BadCertificate && signer.is_some() {
@@ -584,6 +594,29 @@ impl NetworkService {
 impl MessageChecks {
     fn is_member(&self, peer: &PeerId) -> bool {
         self.members.is_empty() || self.members.contains(peer)
+    }
+
+    /// Counts a charged check, whatever its kind. Only a listed member is named:
+    /// the number of labels is bounded by the list.
+    fn note_charge(&mut self, peer: PeerId, reason: &'static str, now: Instant) {
+        if !self.members.contains(&peer) {
+            metrics::counter!("n42_message_checks_charged_total",
+                "peer" => "unlisted", "reason" => reason)
+            .increment(1);
+            return;
+        }
+        metrics::counter!("n42_message_checks_charged_total",
+            "peer" => peer.to_string(), "reason" => reason)
+        .increment(1);
+        if self
+            .charge_logged
+            .get(&peer)
+            .is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            self.charge_logged.insert(peer, now);
+            tracing::warn!(target: "n42::net::checks", %peer, reason,
+                "a consensus message delivered by a configured member failed its check; the member that delivers it need not have made it (at most one line a minute for each)");
+        }
     }
 
     pub(super) fn engine(&self) -> Engine {
