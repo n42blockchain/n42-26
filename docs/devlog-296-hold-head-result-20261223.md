@@ -38,7 +38,14 @@ standing still, 128 locks pushed the head's result out, the fault the commits ha
 own, given up when it moves. And a lock can move before the block is executed here; each such look-up read and checked the
 whole log (up to 4,096 records) under the registry's mutex. The registry now knows which blocks the log has.
 
-**Tests.** `the_heads_result_outlasts_its_executed_children` (a compaction and a restart),
+**Found by the fifth review.** A block had no fresh place in the eviction order while it was held. When the lock moved from A to
+a child B that this node had not checked yet, with more than 256 other children filed in between, A's result left memory at
+that moment: B could not be checked, and this node gave no vote on it. A parent's use now counts while the block is held, and
+the block a lock moves from becomes the newest. Of two records of one block a compaction keeps the later, as a look-up does.
+The lock tests look at the result the registry returned, not only at the call. Left as it is: a log that cannot be read when
+the lock moves is reported (ERROR) and not tried again until the next lock or a restart.
+
+**Tests.** `the_block_a_lock_moved_from_is_still_there_for_the_new_one`, `the_heads_result_outlasts_its_executed_children` (a compaction and a restart),
 `commits_without_execution_do_not_push_the_head_out`, `released_blocks_leave_in_the_order_they_were_filed`,
 `a_compaction_keeps_a_held_record_that_left_memory`, `an_applied_head_holds_its_result`,
 `a_parent_in_use_outlasts_its_children`, `a_compaction_restores_kept_records_the_file_has_lost`,

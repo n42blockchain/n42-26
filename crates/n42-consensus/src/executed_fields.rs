@@ -468,12 +468,17 @@ impl ExecutedFieldsRegistry {
     }
 
     /// Holds the result of `hash`, the locked block, against eviction and
-    /// compaction until the lock moves, read back from the log if need be.
+    /// compaction until the lock moves, read back from the log if need be. The
+    /// block it moved from becomes the newest in the eviction order: the new
+    /// one is its descendant, and may not have been checked against it yet.
     pub fn hold_lock_from_log(
         &mut self,
         hash: B256,
     ) -> Result<Option<ExecutedFields>, ExecutedFieldsError> {
         let released = self.lock.replace(hash).filter(|old| *old != hash);
+        if let Some(released) = &released {
+            self.renew(released);
+        }
         self.held_changed(hash, released);
         self.load_from_log(hash)
     }
@@ -579,9 +584,17 @@ impl ExecutedFieldsRegistry {
         let mut seen = HashSet::new();
         let mut keep: Vec<_> = kept
             .into_iter()
+            .rev() // of two records the later one, as a look-up takes it
             .filter(|(hash, _)| seen.insert(*hash))
             .collect();
-        for hash in self.pinned.iter().chain(&self.heads).chain(&self.commits).chain(&self.lock) {
+        keep.reverse();
+        for hash in self
+            .pinned
+            .iter()
+            .chain(&self.heads)
+            .chain(&self.commits)
+            .chain(&self.lock)
+        {
             if let Some(fields) = self.get(hash)
                 && seen.insert(*hash)
             {
@@ -609,13 +622,20 @@ impl ExecutedFieldsRegistry {
     /// children keep coming (the locked one, while no view gets a quorum)
     /// outlasts them, though it is neither committed nor the applied head.
     pub fn get_as_parent(&mut self, hash: &B256) -> Option<ExecutedFields> {
-        let (number, fields) = self.by_hash.get(hash).copied()?;
-        if self.order.remove(&number).is_some() {
+        self.renew(hash);
+        self.get(hash)
+    }
+
+    /// Makes block `hash` the newest in the eviction order. A kept block is
+    /// not in that order; it takes the new number for when it is released.
+    fn renew(&mut self, hash: &B256) {
+        if let Some((number, _)) = self.by_hash.get_mut(hash) {
             self.next += 1;
-            self.by_hash.insert(*hash, (self.next, fields));
-            self.order.insert(self.next, *hash);
+            let old = std::mem::replace(number, self.next);
+            if self.order.remove(&old).is_some() {
+                self.order.insert(self.next, *hash);
+            }
         }
-        Some(fields)
     }
 
     /// The result filed for block `hash`.
@@ -1315,6 +1335,31 @@ mod tests {
             registry.hold_commit(hash(0x2000 + n));
         }
         assert_eq!(registry.get_as_parent(&head), Some(fields(1)));
+    }
+
+    /// No view gets a quorum and children of the locked block keep coming; then
+    /// one of them is locked before this node has checked it against its
+    /// parent, whose result it still needs.
+    #[test]
+    fn the_block_a_lock_moved_from_is_still_there_for_the_new_one() {
+        for used_as_parent in [true, false] {
+            let mut registry = ExecutedFieldsRegistry::new();
+            let old = hash(1);
+            registry.insert(old, fields(1)).unwrap();
+            registry.hold_lock_from_log(old).unwrap();
+            for n in 1..=(2 * KEEP as u64) {
+                if used_as_parent {
+                    assert_eq!(registry.get_as_parent(&old), Some(fields(1)));
+                }
+                registry.insert(hash(0x1000 + n), fields(n as u8)).unwrap();
+            }
+            assert_eq!(registry.hold_lock_from_log(hash(0x9999)).unwrap(), None);
+            assert_eq!(registry.get_as_parent(&old), Some(fields(1)));
+            for n in 1..=(KEEP as u64) {
+                registry.insert(hash(0x5000 + n), fields(n as u8)).unwrap();
+            }
+            assert!(!registry.contains(&old), "it is held no longer");
+        }
     }
 
     /// The locked block's result is read back from the log, stays while its

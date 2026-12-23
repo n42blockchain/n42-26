@@ -545,6 +545,7 @@ async fn a_lock_learned_in_the_loop_holds_its_result() {
     assert_eq!(orch.engine.current_view(), 201);
     let high_qc = vote_qc(201);
     let (start, learned) = (orch.engine.locked_qc().block_hash, high_qc.block_hash);
+    let result = file_result(learned, 9);
     // The loop ends when the data channel closes; consensus has its own.
     let (_net_tx, net_rx) = mpsc::channel(8);
     orch.net_event_rx = net_rx;
@@ -573,5 +574,8 @@ async fn a_lock_learned_in_the_loop_holds_its_result() {
         () = orch.run() => panic!("the loop ended with its channel open"),
         _ = tokio::time::timeout(Duration::from_secs(5), held_both) => {}
     }
-    assert_eq!(HELD_LOCKS.take(), [start, learned]);
+    let held = HELD_LOCKS.take();
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0].0, start);
+    assert_eq!(held[1], (learned, Some(result)));
 }

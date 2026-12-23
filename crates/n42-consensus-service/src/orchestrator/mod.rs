@@ -160,9 +160,11 @@ enum LeaderBuildWaitMode {
 
 #[cfg(test)]
 thread_local! {
-    /// The locks whose results this thread's orchestrators asked to hold: the
-    /// registry has one place for the lock, shared by all tests of the process.
-    static HELD_LOCKS: std::cell::RefCell<Vec<B256>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The locks whose results this thread's orchestrators held, and what the
+    /// registry had for them (it has one place for the lock, shared by all
+    /// tests of the process, so a test cannot ask it afterwards).
+    static HELD_LOCKS: std::cell::RefCell<Vec<(B256, Option<n42_consensus::ExecutedFields>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -5734,9 +5736,9 @@ impl ConsensusService {
         let locked = self.engine.locked_qc().block_hash;
         if locked != self.held_lock && locked != B256::ZERO {
             self.held_lock = locked;
-            n42_consensus::hold_lock_result(locked);
+            let _result = n42_consensus::hold_lock_result(locked);
             #[cfg(test)]
-            HELD_LOCKS.with_borrow_mut(|held| held.push(locked));
+            HELD_LOCKS.with_borrow_mut(|held| held.push((locked, _result)));
         }
     }
 
@@ -8732,6 +8734,19 @@ mod tests {
         assert!(n42_consensus::executed_fields_held(&head));
     }
 
+    /// Files a result for `block` in the registry of this process.
+    fn file_result(block: B256, gas_used: u64) -> n42_consensus::ExecutedFields {
+        let result = n42_consensus::ExecutedFields {
+            state_root: block,
+            receipts_root: block,
+            logs_bloom: Default::default(),
+            gas_used,
+            requests_hash: block,
+        };
+        n42_consensus::remember_executed_fields(block, result).unwrap();
+        result
+    }
+
     /// A lock learned after the start is held as well.
     #[tokio::test(flavor = "current_thread")]
     async fn a_lock_that_moved_holds_its_result() {
@@ -8747,10 +8762,11 @@ mod tests {
         lock.block_hash = locked;
         orch.engine
             .restore_lock_without_snapshot(lock, n42_consensus::RestoredLockExt::Absent);
+        let result = file_result(locked, 7);
         HELD_LOCKS.take();
         orch.hold_locked_result();
         orch.hold_locked_result();
-        assert_eq!(HELD_LOCKS.take(), [locked], "once per lock");
+        assert_eq!(HELD_LOCKS.take(), [(locked, Some(result))], "once per lock");
     }
 
     /// The locked one and the head.
@@ -8759,6 +8775,7 @@ mod tests {
         let (mut engine, output_rx) = make_test_engine();
         // No other test of this process uses this head.
         let (locked, head) = (B256::repeat_byte(0xD4), B256::repeat_byte(0xD5));
+        let result = file_result(locked, 8);
         let mut lock = QuorumCertificate::genesis();
         lock.view = 7;
         lock.block_hash = locked;
@@ -8771,7 +8788,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), orch.run())
             .await
             .expect("the closed channel ends the loop");
-        assert_eq!(HELD_LOCKS.take(), [locked]);
+        assert_eq!(HELD_LOCKS.take(), [(locked, Some(result))]);
         assert!(n42_consensus::executed_fields_held(&head));
     }
 
