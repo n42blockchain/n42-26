@@ -69,6 +69,26 @@ const RETAINED_UNDO_BYTES: usize = 256 * 1024 * 1024;
 const RESIDENT_OPERATION_BYTES: usize = 128 * 1024 * 1024;
 const PREPARED_CANDIDATE_BYTES: usize = 64 * 1024 * 1024;
 
+/// The largest prepared candidate kept for the import. `N42_QMDB_PREPARED_MB`
+/// raises it for bench blocks of more than ~200,000 accounts (common line G);
+/// it is read only beside `N42_BENCH_UNSAFE=1` and never lowers the default.
+fn prepared_candidate_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| prepared_candidate_bytes_from(|name| std::env::var(name).ok()))
+}
+
+fn prepared_candidate_bytes_from(var: impl Fn(&str) -> Option<String>) -> usize {
+    if var("N42_BENCH_UNSAFE").as_deref() != Some("1") {
+        return PREPARED_CANDIDATE_BYTES;
+    }
+    var("N42_QMDB_PREPARED_MB")
+        .and_then(|mb| mb.parse::<usize>().ok())
+        .and_then(|mb| mb.checked_mul(1024 * 1024))
+        .map_or(PREPARED_CANDIDATE_BYTES, |bytes| {
+            bytes.max(PREPARED_CANDIDATE_BYTES)
+        })
+}
+
 /// Committed blocks between two background rewrites of the base file.
 pub const DEFAULT_QMDB_REBASE_BLOCKS: u64 = 20_000;
 
@@ -1114,7 +1134,7 @@ impl Gov5QmdbStateRootStore {
         parent_hash: B256,
         operations: Vec<QmdbOperation>,
     ) -> Result<B256, Gov5QmdbStateRootError> {
-        self.prepare_candidate_with_limit(parent_hash, operations, PREPARED_CANDIDATE_BYTES, None)
+        self.prepare_candidate_with_limit(parent_hash, operations, prepared_candidate_bytes(), None)
     }
 
     /// [`Self::prepare_candidate`] for operations the caller derived from the
@@ -1130,7 +1150,7 @@ impl Gov5QmdbStateRootStore {
         self.prepare_candidate_with_limit(
             parent_hash,
             operations,
-            PREPARED_CANDIDATE_BYTES,
+            prepared_candidate_bytes(),
             Some(binding),
         )
     }
@@ -3663,6 +3683,27 @@ mod tests {
                 .unwrap(),
             store.base_root()
         );
+    }
+
+    #[test]
+    fn the_prepared_candidate_limit_is_raised_only_on_a_bench_node() {
+        let limit = |unsafe_bench: bool, mb: Option<&str>| {
+            prepared_candidate_bytes_from(|name| match name {
+                "N42_BENCH_UNSAFE" => unsafe_bench.then(|| "1".to_string()),
+                "N42_QMDB_PREPARED_MB" => mb.map(str::to_string),
+                other => panic!("read {other}"),
+            })
+        };
+        assert_eq!(limit(true, Some("256")), 256 * 1024 * 1024);
+        for (unsafe_bench, mb) in [
+            (false, Some("256")),
+            (true, None),
+            (true, Some("8")),
+            (true, Some("many")),
+            (true, Some("18446744073709551615")),
+        ] {
+            assert_eq!(limit(unsafe_bench, mb), PREPARED_CANDIDATE_BYTES);
+        }
     }
 
     /// Restart reads whatever `.base.qmdb` holds, as bin/n42-node does.
