@@ -3044,9 +3044,10 @@ fn main() {
             persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
         // A vote log from before the loss of this key's record does not end the
         // abstention (nothing is created yet, so a refusal changes nothing).
-        // A node that signs nothing journals a given floor too, so in the
-        // directory of an abstaining validator it is held to the same record.
-        if (!observer_mode && !follower_mode) || operator_vote_floor.is_some() {
+        // A follower journals a floor too, the operator's or the old log's, so
+        // in the directory of an abstaining validator it is held to the same
+        // record. An observer returns before that.
+        if !observer_mode {
             persistence::refuse_older_vote_log(&vote_log_path, operator_vote_floor)
                 .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
         }
@@ -6835,16 +6836,16 @@ mod am50_start_guard_tests {
         // The operator floor's request is durable before the vote log exists,
         // and ends only after the floor is journalled.
         let begin = body.find("persistence::begin_vote_floor_request(").expect("request wired");
-        // The loss record holds for every start that journals a floor, also of a
-        // node that signs nothing; the abstention reads what is stored here.
-        let older = body.find("persistence::refuse_older_vote_log(").expect("loss record wired");
-        assert!(
-            body[..older]
-                .trim_end()
-                .ends_with("|| operator_vote_floor.is_some() {")
-        );
+        // The loss record holds for every start that journals a floor, a
+        // follower's too; the abstention reads what is stored here.
+        let older = body
+            .find("persistence::refuse_older_vote_log(")
+            .expect("loss record wired");
+        assert!(body[..older].trim_end().ends_with("if !observer_mode {"));
         assert!(older < begin);
-        let noted = body.find(".map(|views| views.for_reports_floor())").unwrap();
+        let noted = body
+            .find(".map(|views| views.for_reports_floor())")
+            .unwrap();
         assert!(noted < body.find("persistence::begin_abstention(").unwrap());
         // CP1 refuses a floor before it is recorded.
         assert!(body.find("persistence::check_cp1_vote_floor(").unwrap() < begin);
