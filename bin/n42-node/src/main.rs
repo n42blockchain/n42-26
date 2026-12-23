@@ -3042,6 +3042,12 @@ fn main() {
         };
         let operator_vote_floor =
             persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
+        // A vote log from before the loss of this key's record does not end the
+        // abstention (nothing is created yet, so a refusal changes nothing).
+        if !observer_mode && !follower_mode {
+            persistence::refuse_older_vote_log(&vote_log_path, operator_vote_floor)
+                .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        }
         // Durability audit F6: a Profile-1 validator that lost its vote log
         // but not its snapshot does not start on an operator floor; without
         // one it abstains and collects its floor (V14-1). Observers and
@@ -5141,6 +5147,24 @@ fn main() {
                         info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, cp1_q = ?cp1_q, journal = ?journal_state, "AM43: effective vote floor {floor}");
                     }
                     persistence::VoteFloorPlan::Abstain => {
+                        // First beside the log, then in it: a log from before the
+                        // loss, put back later, is refused by the former.
+                        let known = consensus_engine
+                            .current_view()
+                            .max(snapshot.as_ref().map_or(0, |snap| snap.current_view))
+                            .max(consensus_engine.locked_qc().view);
+                        let known = match persistence::load_vote_record_loss(&vote_log_path)
+                            .map_err(|e| eyre::eyre!("{e}"))?
+                        {
+                            Some(persistence::VoteRecordLoss::Abstaining(view)) => known.max(view),
+                            Some(persistence::VoteRecordLoss::Floor(floor)) => known.max(floor),
+                            None => known,
+                        };
+                        persistence::store_vote_record_loss(
+                            &vote_log_path,
+                            persistence::VoteRecordLoss::Abstaining(known),
+                        )
+                        .map_err(|e| eyre::eyre!("failed to record the lost vote record: {e}"))?;
                         vote_log
                             .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
                             .map_err(|e| eyre::eyre!("failed to journal the unknown vote floor: {e}"))?;

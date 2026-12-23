@@ -178,8 +178,8 @@ Scripts that pass a floor again on a restart without a record (read, not changed
 - A member of a new chain that only followed commits and signed nothing exits when its first script restarts it with floor 0; without the flag it
   abstains and collects its floor.
 - Only `vote_log.bin` lost, `locked_qc.bin` still there: the node starts neither with a floor nor without one ("the consensus journal is partial",
-  AM43 rule 5, unchanged). **Do not delete or move `locked_qc.bin`: that throws the lock away.** Put the lost `vote_log.bin` back only if it is the
-  newest one, so that nothing was signed after it. Otherwise: a new data directory, the state fetched or imported again, and a floor above every view
+  AM43 rule 5, unchanged). **Do not delete or move `locked_qc.bin`: that throws the lock away.** Never put a copy of
+  `vote_log.bin` or of the consensus directory back (ruling of 2026-12-23): a new data directory, the state fetched or imported again, and a floor above every view
   this key may ever have signed in, Timeouts included. One member at a time, and the next one only when this member's lock on disk is above the
   highest committed view seen at its start. The refusal says the same.
 - A cut or damaged marker in `vote_log.bin`: such a log can hold real votes, if the marker was the journal-open one. Removing it is right only at the
@@ -273,7 +273,9 @@ No voter had two blocks in one view in any log, and no equivocation was reported
   stores nothing.
 - `top_headers` reads every frame header of the store. It runs only for a floor without a record; its time on a store of millions of headers was
   not measured.
-- An older vote log put back by hand looks like a full record.
+- An older vote log put back by hand looked like a full record. Since 2026-12-23 `vote_record_loss` keeps the abstention, and later the floor that
+  ended it, beside the log, and a log that knows neither is refused before anything is created. Not caught: a log put back before the node has
+  started once without it, and an old copy of the whole directory.
 - An old marked log is not caught when the entry record is lost as well and either the vote came before the snapshot of its view was saved, or it
   was a vote in view 1: view 1 of a snapshot is no trace, so there it is not caught even if the snapshot was saved.
 - If everything is lost together, nothing on disk contradicts floor 0. Only the operator rule helps: remove the flag after the first start.

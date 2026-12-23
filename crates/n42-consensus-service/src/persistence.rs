@@ -631,7 +631,7 @@ pub enum JournalState {
 /// What to do about a durable lock without its vote record (devlog-294).
 fn partial_journal_help() -> String {
     format!(
-        "Do not delete or move locked_qc.bin: that throws the lock away. Put the lost vote_log.bin back only if it is the newest one (this key signed nothing after it). Otherwise {NEW_DIRECTORY_HELP}"
+        "Do not delete or move locked_qc.bin: that throws the lock away. Never put a copy of vote_log.bin or of this directory back: a copy does not hold what the key signed after it. {NEW_DIRECTORY_HELP}"
     )
 }
 
@@ -777,6 +777,131 @@ pub fn journal_beside_snapshot(
     match journal {
         JournalState::Present(record) if record.is_empty() && voted => JournalState::Missing,
         _ => journal,
+    }
+}
+
+/// Beside the vote log of a validator that lost its vote record: what an older
+/// log, put back later, must not undo.
+pub const VOTE_RECORD_LOSS_FILE: &str = "vote_record_loss";
+const VOTE_RECORD_LOSS_TAG: &str = "N42 vote record lost v1 ";
+
+/// The content of [`VOTE_RECORD_LOSS_FILE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteRecordLoss {
+    /// The node abstains; it knew of this view when it began to.
+    Abstaining(u64),
+    /// It got this floor afterwards.
+    Floor(u64),
+}
+
+fn vote_record_loss_path(vote_log_path: &Path) -> PathBuf {
+    vote_log_path.with_file_name(VOTE_RECORD_LOSS_FILE)
+}
+
+/// Reads the record of a loss; `None` when this key never lost its log here.
+pub fn load_vote_record_loss(vote_log_path: &Path) -> io::Result<Option<VoteRecordLoss>> {
+    let path = vote_record_loss_path(vote_log_path);
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let loss = text
+        .strip_prefix(VOTE_RECORD_LOSS_TAG)
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .and_then(|rest| rest.split_once(' '))
+        .and_then(|(kind, view)| {
+            let view = view.parse().ok()?;
+            match kind {
+                "abstaining" => Some(VoteRecordLoss::Abstaining(view)),
+                "floor" => Some(VoteRecordLoss::Floor(view)),
+                _ => None,
+            }
+        });
+    loss.map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is damaged; it says how this key lost its vote record. {NEW_DIRECTORY_HELP}",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Writes the record of a loss durably. An abstaining start calls it before it
+/// journals the abstention; [`FileVoteLog`] replaces it once a floor is
+/// journalled.
+pub fn store_vote_record_loss(vote_log_path: &Path, loss: VoteRecordLoss) -> io::Result<()> {
+    if load_vote_record_loss(vote_log_path)? == Some(loss) {
+        return Ok(());
+    }
+    let (kind, view) = match loss {
+        VoteRecordLoss::Abstaining(view) => ("abstaining", view),
+        VoteRecordLoss::Floor(view) => ("floor", view),
+    };
+    let path = vote_record_loss_path(vote_log_path);
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(format!("{VOTE_RECORD_LOSS_TAG}{kind} {view}\n").as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &path)?;
+    n42_jmt::snapshot::sync_parent_directory(&path)
+}
+
+/// The abstention of a validator that lost its vote record is a mark in the vote
+/// log. A log from before the loss, put back by hand, has no such mark and
+/// looks like a full record, but it does not hold what the key signed between
+/// the copy and the loss. [`VOTE_RECORD_LOSS_FILE`] keeps the abstention, and
+/// later the floor that ended it, in a second place; a log that knows neither
+/// is refused, and so is an operator floor below what the record names.
+///
+/// Call before anything is created: a refused start changes nothing.
+pub fn refuse_older_vote_log(
+    vote_log_path: &Path,
+    operator_floor: Option<u64>,
+) -> io::Result<()> {
+    let Some(loss) = load_vote_record_loss(vote_log_path)? else {
+        return Ok(());
+    };
+    let log = load_vote_log(vote_log_path)?;
+    let new_key = load_new_key(vote_log_path)?;
+    let unknown = log.vote_floor == n42_consensus::VOTE_FLOOR_UNKNOWN;
+    let no_record = log.is_empty() && !new_key;
+    let older = match loss {
+        // View 1 says nothing: a first start without a floor abstains there,
+        // and the next one may state that the key is new (floor 0).
+        VoteRecordLoss::Abstaining(known) => {
+            !(unknown || no_record || log.vote_floor >= known || (new_key && known <= 1))
+        }
+        VoteRecordLoss::Floor(floor) => !(unknown || no_record || log.vote_floor >= floor),
+    };
+    let refuse = |what: String| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{what} ({} beside it: {loss:?}). {NEW_DIRECTORY_HELP}",
+                VOTE_RECORD_LOSS_FILE
+            ),
+        ))
+    };
+    if older {
+        return refuse(format!(
+            "the vote log {} is older than the loss of this key's vote record: it does not hold what the key signed after it",
+            vote_log_path.display()
+        ));
+    }
+    let least = match loss {
+        VoteRecordLoss::Abstaining(known) if known > 1 => known.saturating_add(1),
+        VoteRecordLoss::Abstaining(_) => 0,
+        VoteRecordLoss::Floor(floor) => floor,
+    };
+    match operator_floor {
+        Some(floor) if (unknown || no_record) && floor < least => refuse(format!(
+            "vote floor {floor} was given, but this key needs {least} or more"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1970,7 +2095,16 @@ impl VoteLogWriter for FileVoteLog {
             view,
             "vote_floor_persisted",
             Some(n42_consensus::VOTE_FLOOR_UNKNOWN),
-        )
+        )?;
+        // A floor that ends an abstention is kept beside the log as well, or an
+        // older log could be put back ([`refuse_older_vote_log`]).
+        if view != n42_consensus::VOTE_FLOOR_UNKNOWN
+            && let Some(loss) = load_vote_record_loss(&self.path).map_err(map_io_err)?
+            && !matches!(loss, VoteRecordLoss::Floor(floor) if floor >= view)
+        {
+            store_vote_record_loss(&self.path, VoteRecordLoss::Floor(view)).map_err(map_io_err)?;
+        }
+        Ok(())
     }
 
     fn record_timeout_count(&self, view: u64, count: u32) -> ConsensusResult<()> {
@@ -2213,6 +2347,101 @@ pub fn refuse_restore_corruption_marker(vote_log_path: &Path) -> Result<(), Stri
 mod tests {
     /// Profile 1: an operator floor is refused beside a snapshot whose vote
     /// log is lost, also after an abstaining start wrote a new log.
+    /// Ruling of 2026-12-23: an older vote log put back beside an abstention, or
+    /// beside the floor that ended it, does not count as this key's record. The
+    /// refusal changes nothing on disk, so it does not heal itself.
+    #[test]
+    fn an_older_vote_log_put_back_after_a_loss_is_refused_every_time() {
+        use n42_consensus::VOTE_FLOOR_UNKNOWN;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let old = dir.path().join("copy");
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote_floor(40).unwrap();
+        log.record_vote(50).unwrap();
+        assert_eq!(load_vote_record_loss(&path).unwrap(), None, "nothing was lost yet");
+        std::fs::copy(&path, &old).unwrap();
+        log.record_vote(60).unwrap();
+        refuse_older_vote_log(&path, None).unwrap();
+
+        // The log is lost; the node abstains at view 61. A crash between the two
+        // writes leaves an empty log: it abstains again.
+        drop(log);
+        std::fs::remove_file(&path).unwrap();
+        store_vote_record_loss(&path, VoteRecordLoss::Abstaining(61)).unwrap();
+        refuse_older_vote_log(&path, None).unwrap();
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        refuse_older_vote_log(&path, None).unwrap();
+        log.record_vote_floor(VOTE_FLOOR_UNKNOWN).unwrap();
+        refuse_older_vote_log(&path, None).unwrap();
+        assert!(refuse_older_vote_log(&path, Some(61)).is_err());
+        refuse_older_vote_log(&path, Some(62)).unwrap();
+
+        let refused_twice = |name: &str| {
+            let current = std::fs::read(&path).unwrap();
+            std::fs::copy(&old, &path).unwrap();
+            let files = || {
+                let mut all: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .map(|file| (file.clone(), std::fs::read(file).unwrap()))
+                    .collect();
+                all.sort();
+                all
+            };
+            let before = files();
+            for _ in 0..2 {
+                let error = refuse_older_vote_log(&path, None).unwrap_err().to_string();
+                assert!(error.contains("older than the loss"), "{name}: {error}");
+            }
+            assert_eq!(files(), before, "{name}: a refused start changed a file");
+            std::fs::write(&path, current).unwrap();
+        };
+        refused_twice("while it abstains");
+
+        // View reports give it a floor; the older log stays refused.
+        log.record_vote_floor(88).unwrap();
+        assert_eq!(load_vote_record_loss(&path).unwrap(), Some(VoteRecordLoss::Floor(88)));
+        refuse_older_vote_log(&path, None).unwrap();
+        log.record_vote(90).unwrap();
+        refuse_older_vote_log(&path, None).unwrap();
+        refused_twice("after the floor");
+        // The log from the time of the abstention abstains, which is safe.
+        log.record_vote_floor(70).unwrap();
+        assert_eq!(load_vote_record_loss(&path).unwrap(), Some(VoteRecordLoss::Floor(88)));
+
+        // Lost a second time: no operator floor below the one it had.
+        drop(log);
+        std::fs::remove_file(&path).unwrap();
+        assert!(refuse_older_vote_log(&path, Some(80)).is_err());
+        refuse_older_vote_log(&path, Some(88)).unwrap();
+
+        std::fs::write(vote_record_loss_path(&path), "N42 vote record lost v1 floor 8").unwrap();
+        assert!(refuse_older_vote_log(&path, None).is_err(), "a cut record is damaged");
+    }
+
+    /// A new chain's member started once without a floor abstains in view 1; the
+    /// operator may then say that the key is new.
+    #[test]
+    fn a_first_start_that_abstained_may_still_be_told_that_the_key_is_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        store_vote_record_loss(&path, VoteRecordLoss::Abstaining(1)).unwrap();
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN).unwrap();
+        refuse_older_vote_log(&path, Some(0)).unwrap();
+        log.record_vote_floor(0).unwrap();
+        record_new_key(&path).unwrap();
+        refuse_older_vote_log(&path, None).unwrap();
+        // A crash before the second place was updated.
+        std::fs::write(
+            vote_record_loss_path(&path),
+            "N42 vote record lost v1 abstaining 1\n",
+        )
+        .unwrap();
+        refuse_older_vote_log(&path, None).unwrap();
+    }
+
     #[test]
     fn a_profile1_start_refuses_a_floor_for_a_lost_vote_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -3362,7 +3591,7 @@ mod tests {
         assert!(error.contains("partial (AM43)"), "{error}");
         for text in [
             "Do not delete or move locked_qc.bin",
-            "only if it is the newest one",
+            "Never put a copy of vote_log.bin",
             "new data directory",
             "ONE member at a time",
             "lock on disk is above the highest committed view",
