@@ -45,7 +45,10 @@ fn validator_set() -> ValidatorSet {
 
 /// A Vote-domain H2-v4 QC for `view`, signed by members 1, 2 and 3.
 fn vote_qc(view: u64) -> QuorumCertificate {
-    let block_hash = B256::repeat_byte(view as u8);
+    vote_qc_for(view, B256::repeat_byte(view as u8))
+}
+
+fn vote_qc_for(view: u64, block_hash: B256) -> QuorumCertificate {
     let message = h2_v4_vote_signing_message(identity(), view, block_hash);
     let signatures: Vec<_> = (1..N).map(|i| test_key(i).sign_h2_v4(&message)).collect();
     let refs: Vec<_> = signatures.iter().collect();

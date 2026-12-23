@@ -2,7 +2,9 @@
 //! `n42-v14-lost-records-3`; the file is a byte-exact copy of
 //! `vectors-next/lost-records-3.json`. Every step runs against this node's
 //! engine, its responder and its requester. `lost-records-view-1.json` holds the two
-//! cases of rule 5b, a vote and a Timeout in view 1.
+//! cases of rule 5b, a vote and a Timeout in view 1, and
+//! `lost-records-late-floor.json` those of rule 5e, a floor that comes after a
+//! certificate brought the member back to a view it signed in.
 
 use super::*;
 use n42_network::view_report::{EnterRule, check_report};
@@ -16,6 +18,10 @@ const VIEW_1: &str = include_str!(
     "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-view-1.json"
 );
 const VIEW_1_SHA256: &str = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1";
+const LATE_FLOOR: &str = include_str!(
+    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor.json"
+);
+const LATE_FLOOR_SHA256: &str = "2880ffba027e48c05727f2db22fdd6f0c3704a08c43ccee11360293967eccccc";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -23,6 +29,7 @@ fn block(name: &str) -> B256 {
         "P" => vote_qc(8).block_hash,
         "A" => B256::repeat_byte(0xA1),
         "B" => B256::repeat_byte(0xB2),
+        "C" => B256::repeat_byte(0xC3),
         other => panic!("unknown block {other}"),
     }
 }
@@ -339,5 +346,120 @@ async fn v14_1_a_floor_above_view_1_is_a_way_out() {
             [(16, block("B"))]
         );
         assert!(answer(&mut member, asker, nonce).await.is_some());
+    }
+}
+
+/// In the view it is in, `node` is offered `name` on QC(8) and gets the block's
+/// PrepareQC. Returns how many votes of both rounds it sends.
+fn votes_for(node: &mut Node, name: &str) -> u64 {
+    let view = node.orch.engine.current_view();
+    let round1 = offer(node, view, &vote_qc(8), block(name)).len() as u64;
+    let qc = vote_qc_for(view, block(name));
+    node.orch
+        .engine
+        .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
+            n42_primitives::consensus::PrepareQC {
+                view,
+                block_hash: block(name),
+                qc,
+            },
+        )))
+        .unwrap();
+    let round2 = std::iter::from_fn(|| node.orch.output_rx.try_recv().ok())
+        .filter(|output| {
+            matches!(
+                output,
+                EngineOutput::SendToValidator(
+                    _,
+                    ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)
+                )
+            )
+        })
+        .count() as u64;
+    round1 + round2
+}
+
+/// `node` comes to the view after TC(`timed_out`), which carries QC(8).
+fn enter(node: &mut Node, timed_out: u64) {
+    let tc = quorum_tc(timed_out, [0, 2, 3], vote_qc(8));
+    node.orch.engine.process_view_cert_tc(tc).unwrap();
+    assert_eq!(
+        node.orch.engine.current_view(),
+        tenure8().view_after_tc(timed_out, 0)
+    );
+}
+
+/// Rule 5e on the two roads a floor can take here after the certificate: a start
+/// with an operator floor on what the abstaining member wrote (refused at or below
+/// the view it was in), and the floor of the view reports in the running engine
+/// (raised to that view).
+///
+/// One step differs from the file. This engine locks on every PrepareQC it receives,
+/// also without a CommitVote of its own, so after PrepareQC(16) for B it refuses C,
+/// which stands on QC(8). The votes in view 24 are therefore counted after one more
+/// restart: that lock was never backed by a vote and is not on the disk.
+#[tokio::test]
+async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
+    let vectors = vectors(
+        LATE_FLOOR,
+        LATE_FLOOR_SHA256,
+        "n42-v14-lost-records-late-floor",
+    );
+    assert_eq!(vectors.len(), 1);
+    let steps = vectors[0]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 5);
+    let floors = steps[4]["floors"].as_array().unwrap();
+    assert_eq!(floors.len(), 4);
+    for case in floors {
+        let given = case["operator_floor"].as_u64().unwrap();
+        for by_reports in [false, true] {
+            let at = format!("floor {given}, by reports: {by_reports}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = log_of(&dir, 1);
+            let mut member = tenure8_member(1, &path, Some(0));
+            enter(&mut member, 9);
+            assert_eq!(
+                offer(&mut member, 16, &vote_qc(8), block("A")),
+                [(16, block("A"))]
+            );
+            lose_record(member, &path);
+            let mut member = tenure8_member(1, &path, None);
+            enter(&mut member, 9);
+            assert!(member.orch.engine.is_abstaining(), "{at}");
+
+            let taken = if by_reports {
+                let engine = &mut member.orch.engine;
+                let floor = engine.adopt_view_report_floor(given).unwrap();
+                assert_eq!(floor, Some(given.max(16)), "{at}");
+                true
+            } else {
+                drop(member);
+                let accepted = floor_check(&path, Some(given)).is_ok();
+                assert!(accepted || case["may_be_refused"] == true, "{at}");
+                member = tenure8_member(1, &path, accepted.then_some(given));
+                assert_eq!(accepted, given > 16, "{at}");
+                enter(&mut member, 9);
+                accepted
+            };
+
+            let in_16 = case["votes_in_view_16"].as_u64().unwrap();
+            assert_eq!(votes_for(&mut member, "B"), in_16, "{at}");
+            drop(member);
+            let mut member = tenure8_member(1, &path, None);
+            assert_eq!(member.orch.engine.is_abstaining(), !taken, "{at}");
+            enter(&mut member, 9);
+            assert_eq!(votes_for(&mut member, "B"), in_16, "{at}, restarted");
+            assert_eq!(member.orch.engine.locked_qc().view, 16, "{at}");
+
+            drop(member);
+            let mut member = tenure8_member(1, &path, None);
+            enter(&mut member, 16);
+            let in_24 = match taken {
+                true => "votes_in_view_24_if_taken",
+                false => "votes_in_view_24_if_refused",
+            };
+            let in_24 = case[in_24].as_u64().unwrap();
+            assert_eq!(votes_for(&mut member, "C"), in_24, "{at}");
+        }
     }
 }
