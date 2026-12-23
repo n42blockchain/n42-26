@@ -1,4 +1,7 @@
+import hashlib
+import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -154,6 +157,55 @@ class ApplyRethPatchesTest(unittest.TestCase):
         result = self.invoke()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.contents(), before)
+
+    def check(self, *, patch_set=None, drop_field=False):
+        """Run check-reth-source.sh from a repository that holds the fixture."""
+        repo = self.root / "repo"
+        shutil.rmtree(repo, ignore_errors=True)
+        (repo / "scripts").mkdir(parents=True)
+        for name in ("apply-reth-patches.sh", "check-reth-source.sh"):
+            shutil.copy(SCRIPT.with_name(name), repo / "scripts" / name)
+        shutil.copytree(self.patches, repo / "patches")
+        digest = hashlib.sha256(b"".join((self.patches / f"{name}.patch").read_bytes() for name in PATCH_NAMES))
+        lock = {
+            "upstream_tag": "v0",
+            "upstream_commit": self.base,
+            "adapted_commit": "adapted-revision-not-in-fixture",
+            "patch_set_sha256": patch_set or digest.hexdigest(),
+            "patch_series": [{"name": name, "commit": None} for name in PATCH_NAMES],
+        }
+        if drop_field:
+            del lock["patch_set_sha256"]
+        (repo / "reth-source.lock").write_text(json.dumps(lock))
+        env = os.environ | {"N42_RETH_BASE_REVISION": self.base}
+        result = subprocess.run(
+            ["bash", str(repo / "scripts/check-reth-source.sh"), str(self.reth)], env=env, text=True, capture_output=True
+        )
+        return result, digest.hexdigest()
+
+    def test_source_check_prints_the_patch_set_it_matched(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        result, digest = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{len(PATCH_NAMES)} patches, sha256 {digest}", result.stdout)
+
+    def test_source_check_stops_at_another_patch_set_with_both_hashes(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        result, digest = self.check(patch_set="0" * 64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(digest, result.stderr)
+        self.assertIn("0" * 64, result.stderr)
+        result, _ = self.check(drop_field=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("patch_set_sha256", result.stderr)
+
+    def test_the_lock_names_the_patches_of_this_repository(self):
+        root = SCRIPT.parents[1]
+        lock = json.loads((root / "reth-source.lock").read_text())
+        names = [patch["name"] for patch in lock["patch_series"]]
+        self.assertEqual(tuple(names), PATCH_NAMES)
+        digest = hashlib.sha256(b"".join((root / f"patches/{name}.patch").read_bytes() for name in names))
+        self.assertEqual(lock["patch_set_sha256"], digest.hexdigest())
 
 
 if __name__ == "__main__":

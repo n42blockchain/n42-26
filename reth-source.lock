@@ -4,6 +4,7 @@
   "upstream_tag": "v2.11.0",
   "upstream_commit": "b9abbcc1b982755baa9021e6874e2e58936ca65f",
   "adapted_commit": "1243a6182c7b2a8d348243ded180e44c4ffa6589",
+  "patch_set_sha256": "e39e134197b38a89ad82e15feff86b8964314508e5725378abe0791f0edd8eea",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",

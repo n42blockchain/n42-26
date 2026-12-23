@@ -42,6 +42,12 @@ pub mod staking;
 pub mod trace_cache;
 pub mod tx_bridge;
 
+// A Reth source without N42's patch `reth-blockhash-unknown-is-error` has no
+// such constant, so this crate does not build against it: there an unknown
+// `BLOCKHASH` silently reads as zero. `scripts/check-reth-source.sh` names the
+// patch set this commit needs.
+const _: () = assert!(reth_evm::database::UNKNOWN_BLOCK_HASH_IS_ERROR);
+
 // The consensus driver + its port traits + reth-free supporting types now live
 // in the `n42-consensus-service` crate (Caplin stage 6). Re-export the names the
 // node + binary still reference so callers compile unchanged.

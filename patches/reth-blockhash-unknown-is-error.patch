@@ -1,11 +1,18 @@
 diff --git a/crates/evm/evm/src/database.rs b/crates/evm/evm/src/database.rs
-index 7179d8d..40ecde6 100644
+index 7179d8d..ed93605 100644
 --- a/crates/evm/evm/src/database.rs
 +++ b/crates/evm/evm/src/database.rs
-@@ -56,6 +56,17 @@ impl<DB> DerefMut for StateProviderDatabase<DB> {
+@@ -56,6 +56,24 @@ impl<DB> DerefMut for StateProviderDatabase<DB> {
      }
  }
  
++/// An unknown `BLOCKHASH` is an execution error in this source, not zero (N42 patch
++/// `reth-blockhash-unknown-is-error`).
++///
++/// Upstream has no such constant. N42 asserts it at compile time, so that a build against a source
++/// without the patch fails instead of silently executing an unknown hash as zero.
++pub const UNKNOWN_BLOCK_HASH_IS_ERROR: bool = true;
++
 +/// The hash of block `number` from the reader's answer, or an error when the node does not hold it.
 +///
 +/// The EVM asks only for a number inside the 256-block window of `BLOCKHASH`, where every block has
@@ -20,7 +27,7 @@ index 7179d8d..40ecde6 100644
  #[cfg(feature = "std")]
  impl<DB> Database for StateProviderDatabase<DB>
  where
-@@ -77,7 +88,7 @@ where
+@@ -77,7 +95,7 @@ where
  
      fn get_block_hash(&mut self, number: &Word) -> Result<B256, Self::Error> {
          let number = number.saturating_to::<u64>();
@@ -29,7 +36,7 @@ index 7179d8d..40ecde6 100644
      }
  }
  
-@@ -87,9 +98,24 @@ mod tests {
+@@ -87,9 +105,24 @@ mod tests {
      use reth_storage_api::{noop::NoopProvider, StateProvider};
  
      #[test]
