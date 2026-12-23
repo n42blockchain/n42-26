@@ -1145,6 +1145,8 @@ pub struct ViewReportRounds {
     rule: EnterRule,
     round_interval: Duration,
     round: Option<Round>,
+    /// No first round before this time.
+    not_before: Option<Instant>,
     rounds_started: u64,
     outcome: Option<ViewReportFloor>,
 }
@@ -1181,9 +1183,16 @@ impl ViewReportRounds {
             rule,
             round_interval,
             round: None,
+            not_before: None,
             rounds_started: 0,
             outcome: None,
         }
+    }
+
+    /// The first round starts one interval after `now`.
+    pub fn after_a_pause(mut self, now: Instant) -> Self {
+        self.not_before = Some(now + self.round_interval);
+        self
     }
 
     /// 2f+1.
@@ -1212,7 +1221,9 @@ impl ViewReportRounds {
         Some(
             self.round
                 .as_ref()
-                .map_or(now, |round| round.started + self.round_interval),
+                .map_or(self.not_before.unwrap_or(now), |round| {
+                    round.started + self.round_interval
+                }),
         )
     }
 

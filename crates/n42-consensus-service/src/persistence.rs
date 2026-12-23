@@ -615,6 +615,15 @@ pub fn load_vote_log(path: &Path) -> io::Result<VoteLogRecord> {
     }
 }
 
+impl JournalState {
+    /// Whether no start with this journal abstains: it holds what the key signed
+    /// or a floor ([`check_stored_views`], [`plan_vote_floor`]).
+    pub fn rules_out_abstention(&self) -> bool {
+        matches!(self, Self::Present(record)
+            if !record.is_empty() && record.vote_floor != n42_consensus::VOTE_FLOOR_UNKNOWN)
+    }
+}
+
 /// AM43: what the consensus journal holds at start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalState {

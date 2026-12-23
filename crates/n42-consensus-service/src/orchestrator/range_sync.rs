@@ -73,6 +73,8 @@ pub(super) struct RangeDecodeLane {
     pub(super) tx: mpsc::UnboundedSender<RangeDecoded>,
     pub(super) rx: mpsc::UnboundedReceiver<RangeDecoded>,
     round: std::sync::Arc<std::sync::Mutex<u64>>,
+    /// Held by every running decode task.
+    pub(super) running: std::sync::Arc<()>,
 }
 
 impl RangeDecodeLane {
@@ -83,6 +85,7 @@ impl RangeDecodeLane {
             tx,
             rx,
             round: Default::default(),
+            running: Default::default(),
         }
     }
 
@@ -91,6 +94,7 @@ impl RangeDecodeLane {
     pub(super) fn decode(&self, source: PeerId, start: u64, rlps: Vec<Vec<u8>>, profile1: bool) {
         let lane = self.tx.clone();
         let round = self.round.clone();
+        let running = self.running.clone();
         let started = *round
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -106,7 +110,13 @@ impl RangeDecodeLane {
             if *current == started {
                 let _ = lane.send((source, start, reply));
             }
+            drop(running);
         });
+    }
+
+    /// The tasks running now: each holds a copy until it has sent its result.
+    pub(super) fn running_now(&mut self) -> std::sync::Arc<()> {
+        std::mem::take(&mut self.running)
     }
 
     /// Ends the current round: drops every queued result and makes decode
@@ -163,6 +173,14 @@ pub(super) fn range_qc_check(
         H2V4AnchorVerdict::Verified => QcCheck::Verified,
         H2V4AnchorVerdict::PrepareDomain => QcCheck::PrepareDomain,
         H2V4AnchorVerdict::Invalid => QcCheck::Invalid,
+    }
+}
+
+/// The view that a quorum certificate leads to; 0 when it does not verify.
+pub(super) const fn view_entered_on(qc: &H2QuorumCertificate, check: QcCheck) -> u64 {
+    match check {
+        QcCheck::Verified | QcCheck::PrepareDomain => qc.view.saturating_add(1),
+        QcCheck::Invalid | QcCheck::UnknownEpoch => 0,
     }
 }
 
@@ -411,9 +429,14 @@ impl ConsensusService {
         let schedule = self.epoch_schedule.as_ref();
         let identity = self.h2_v4_identity;
         let fixed_set = self.profile1.as_ref().map(|gate| gate.validators());
-        match verify_commit_qc_reply(&request, &payload, |qc| {
-            range_qc_check(engine, schedule, identity, fixed_set, qc)
-        }) {
+        let mut shown = 0;
+        let verified = verify_commit_qc_reply(&request, &payload, |qc| {
+            let check = range_qc_check(engine, schedule, identity, fixed_set, qc);
+            shown = shown.max(view_entered_on(qc, check));
+            check
+        });
+        self.note_shown_view(shown);
+        match verified {
             Ok(anchor) => {
                 counter!("n42_commit_qc_anchors_verified_total").increment(1);
                 info!(
@@ -597,8 +620,12 @@ impl ConsensusService {
         let schedule = self.epoch_schedule.as_ref();
         let identity = self.h2_v4_identity;
         let fixed_set = self.profile1.as_ref().map(|gate| gate.validators());
-        let mut verify =
-            |qc: &H2QuorumCertificate| range_qc_check(engine, schedule, identity, fixed_set, qc);
+        let mut shown = 0;
+        let mut verify = |qc: &H2QuorumCertificate| {
+            let check = range_qc_check(engine, schedule, identity, fixed_set, qc);
+            shown = shown.max(view_entered_on(qc, check));
+            check
+        };
         let report = self.range_catchup.on_reply(
             source,
             start,
@@ -606,6 +633,7 @@ impl ConsensusService {
             std::time::Instant::now(),
             &mut verify,
         );
+        self.note_shown_view(shown);
         if let Some(fault) = report.fault {
             counter!("n42_range_catchup_faults_total", "reason" => fault).increment(1);
             warn!(

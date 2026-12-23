@@ -57,6 +57,7 @@ use crate::tx_forward::{TxForwardRequest, TxForwardResponse};
 // `maxBlockBytes` (B15, vector V9).
 const MAX_GOV5_GOSSIP_BLOCK_BYTES: usize = 1 << 20;
 
+mod arrivals;
 mod checks;
 mod unsent;
 
@@ -79,6 +80,11 @@ mod gov5_gossip_size_tests {
 
 const MAX_PENDING_RELIABLE_EVENTS: usize = 2048;
 const MAX_PENDING_DATA_EVENTS: usize = 8192;
+/// Places of one peer in a full backlog for events that may carry a certificate:
+/// what others send does not take them.
+const BACKLOG_PLACES_PER_PEER: usize = 256;
+/// How far a backlog may grow by those places.
+const BACKLOG_KEPT_PLACES: usize = 2048;
 // Bound work done before polling the swarm. Draining an always-ready priority
 // lane to exhaustion can prevent libp2p from opening the substreams requested
 // by the commands that were just accepted.
@@ -556,6 +562,12 @@ impl RecentBlockAnnouncementDedup {
         }
         false
     }
+
+    fn forget(&mut self, id: &B256) {
+        if self.ids.remove(id) {
+            self.order.retain(|kept| kept != id);
+        }
+    }
 }
 
 /// Result of one outbound `/rpc/bodies_by_range/1` request.
@@ -741,6 +753,12 @@ pub enum NetworkCommand {
         my_index: u32,
         validator_count: u32,
     },
+    /// The engine wants to know when everything that has arrived by now is
+    /// handed up: [`NetworkEvent::ArrivalsHandedUp`] follows on both event
+    /// channels. A ticket that is still open is not opened twice.
+    MarkArrivals {
+        ticket: u64,
+    },
 }
 
 /// Events produced by the network service for the node layer.
@@ -893,6 +911,22 @@ pub enum NetworkEvent {
         /// sync rotation rather than come back every interval.
         unsupported_protocol: bool,
     },
+    /// All that had arrived when `ticket` was asked for went up before this
+    /// event. It comes once on the consensus channel and once on the data
+    /// channel (`data`). `all_checked` is false when a message among it was
+    /// lost before it could be checked: its check broke off, or an event found
+    /// no room though its peer had places left ([`Backlogged::Lost`]).
+    ArrivalsHandedUp {
+        ticket: u64,
+        data: bool,
+        all_checked: bool,
+    },
+    /// A message with this node's own valid signature came in while its engine
+    /// abstains: a `vote` (Vote, CommitVote, Proposal) or a Timeout or NewView.
+    OwnSignedView {
+        view: u64,
+        vote: bool,
+    },
 }
 
 /// Peers the AM42 receiver's backstop is sized for until the node sets the
@@ -910,6 +944,7 @@ struct ConsensusMsgChecked {
     channel: libp2p::request_response::ResponseChannel<u8>,
     envelope: Box<H2V4Envelope>,
     verified_key: Option<[u8; 48]>,
+    arrival: arrivals::Arrival,
 }
 
 const fn consensus_msg_result_label(code: u8) -> &'static str {
@@ -924,7 +959,10 @@ const fn consensus_msg_result_label(code: u8) -> &'static str {
 fn event_uses_consensus_lane(event: &NetworkEvent, h2_v4_participant: bool) -> bool {
     matches!(
         event,
-        NetworkEvent::ConsensusMessage { .. } | NetworkEvent::BlockAnnouncement { .. }
+        NetworkEvent::ConsensusMessage { .. }
+            | NetworkEvent::BlockAnnouncement { .. }
+            | NetworkEvent::OwnSignedView { .. }
+            | NetworkEvent::ArrivalsHandedUp { data: false, .. }
     ) || h2_v4_participant
         && matches!(
             event,
@@ -968,6 +1006,30 @@ fn event_uses_data_backlog(event: &NetworkEvent) -> bool {
             | NetworkEvent::ViewCertRequest { .. }
             | NetworkEvent::ViewCertResponse { .. }
     )
+}
+
+/// Whether an event may carry a certificate. A block may, in its header.
+fn event_carries_certificates(event: &NetworkEvent) -> bool {
+    certificate_event_source(event).is_some()
+}
+
+/// The peer that delivered an event that may carry a certificate.
+fn certificate_event_source(event: &NetworkEvent) -> Option<PeerId> {
+    match event {
+        NetworkEvent::ConsensusMessage { source, .. }
+        | NetworkEvent::Gov5H2Message { source, .. }
+        | NetworkEvent::H2V4Message { source, .. }
+        | NetworkEvent::ConsensusMsgTimeout { source, .. }
+        | NetworkEvent::Gov5RangeResponse { source, .. }
+        | NetworkEvent::Gov5CommitQcResponse { source, .. }
+        | NetworkEvent::Gov5Block { source, .. }
+        | NetworkEvent::Gov5BlockFetched { source, .. }
+        | NetworkEvent::BlockAnnouncement { source, .. } => Some(*source),
+        NetworkEvent::SyncResponse { peer, .. }
+        | NetworkEvent::ViewReportResponse { peer, .. }
+        | NetworkEvent::ViewCertResponse { peer, .. } => Some(*peer),
+        _ => None,
+    }
 }
 
 /// Handle for sending commands to the running `NetworkService`.
@@ -1306,6 +1368,11 @@ impl NetworkHandle {
         })
     }
 
+    /// Asks for [`NetworkEvent::ArrivalsHandedUp`] of `ticket`.
+    pub fn mark_arrivals(&self, ticket: u64) -> Result<(), NetworkError> {
+        self.send_priority(NetworkCommand::MarkArrivals { ticket })
+    }
+
     async fn send_with_backpressure(
         tx: &mpsc::Sender<NetworkCommand>,
         cmd: NetworkCommand,
@@ -1497,6 +1564,7 @@ pub struct NetworkService {
     pending_reliable_events: VecDeque<NetworkEvent>,
     /// Reliable data-plane events that could not be delivered immediately.
     pending_data_events: VecDeque<NetworkEvent>,
+    arrivals: arrivals::Arrivals,
     consensus_topic_hash: gossipsub::TopicHash,
     gov5_h2_topic_hash: Option<gossipsub::TopicHash>,
     gov5_block_topic_hash: Option<gossipsub::TopicHash>,
@@ -1749,7 +1817,67 @@ fn validator_index_for_expected_peer(
         .find_map(|(&index, &expected)| (expected == peer_id).then_some(index))
 }
 
-fn push_bounded_backlog<T>(queue: &mut VecDeque<T>, max_len: usize, item: T, label: &'static str) {
+/// What became of an event for which its channel had no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backlogged {
+    Kept,
+    /// Dropped. It carries no certificate, or the peer that delivered it had
+    /// used its own places up.
+    Dropped,
+    /// Dropped though it may carry a certificate and its peer had places left.
+    Lost,
+}
+
+/// Keeps `event` in the backlog. In a full one a peer still has
+/// [`BACKLOG_PLACES_PER_PEER`] for blocks, and as many for other events that may
+/// carry a certificate. What is `needed` takes none of them.
+fn push_event_backlog(
+    queue: &mut VecDeque<NetworkEvent>,
+    max_len: usize,
+    event: NetworkEvent,
+    needed: bool,
+    label: &'static str,
+) -> Backlogged {
+    if queue.len() < max_len || !(needed || event_carries_certificates(&event)) {
+        return match push_bounded_backlog(queue, max_len, event, label) {
+            true => Backlogged::Kept,
+            false => Backlogged::Dropped,
+        };
+    }
+    let place = |event: &NetworkEvent| {
+        let block = matches!(
+            event,
+            NetworkEvent::Gov5Block { .. }
+                | NetworkEvent::Gov5BlockFetched { .. }
+                | NetworkEvent::BlockAnnouncement { .. }
+        );
+        (certificate_event_source(event), block)
+    };
+    let own = place(&event);
+    let places_used = !needed
+        && queue
+            .iter()
+            .filter(|kept| place(kept) == own)
+            .nth(BACKLOG_PLACES_PER_PEER - 1)
+            .is_some();
+    let limit = match places_used {
+        true => max_len,
+        false => max_len + BACKLOG_KEPT_PLACES,
+    };
+    match push_bounded_backlog(queue, limit, event, label) {
+        true => Backlogged::Kept,
+        false if places_used => Backlogged::Dropped,
+        false => Backlogged::Lost,
+    }
+}
+
+/// Returns whether there was room.
+fn push_bounded_backlog<T>(
+    queue: &mut VecDeque<T>,
+    max_len: usize,
+    item: T,
+    label: &'static str,
+) -> bool {
     if queue.len() >= max_len {
         metrics::counter!("n42_network_event_drops_total").increment(1);
         metrics::counter!("n42_network_backlog_overflow_total", "backlog" => label).increment(1);
@@ -1758,10 +1886,11 @@ fn push_bounded_backlog<T>(queue: &mut VecDeque<T>, max_len: usize, item: T, lab
             max_len,
             "reliable event backlog full, dropping newest event"
         );
-        return;
+        return false;
     }
 
     queue.push_back(item);
+    true
 }
 
 /// Gossip messages a profile-1 service received and the validation result it
@@ -2152,6 +2281,7 @@ impl NetworkService {
             event_tx,
             pending_reliable_events: VecDeque::new(),
             pending_data_events: VecDeque::new(),
+            arrivals: Default::default(),
             consensus_topic_hash,
             gov5_h2_topic_hash,
             gov5_block_topic_hash,
@@ -2460,6 +2590,7 @@ impl NetworkService {
             }
 
             self.keep_checks_going();
+            self.answer_tickets();
             self.offer_unsent(Instant::now());
 
             tokio::select! {
@@ -5691,7 +5822,9 @@ impl NetworkService {
                     }
                     Received::Verify(envelope, keys, permit) => {
                         let done = self.consensus_msg_checked_tx.clone();
+                        let arrival = self.arrivals.arrival();
                         tokio::task::spawn_blocking(move || {
+                            let arrival = arrival;
                             let verified_key = crate::consensus_msg::verify_timeout_signature(
                                 identity, &keys, &envelope,
                             );
@@ -5701,6 +5834,7 @@ impl NetworkService {
                                 channel,
                                 envelope,
                                 verified_key,
+                                arrival,
                             });
                         });
                     }
@@ -5777,15 +5911,22 @@ impl NetworkService {
             channel,
             envelope,
             verified_key,
+            arrival,
         } = checked;
         let code = self.consensus_msg_receiver.finish(verified_key.is_some());
         self.answer_consensus_msg(peer, channel, code, "checked");
-        if let Some(verified_key) = verified_key {
-            self.emit_event(NetworkEvent::ConsensusMsgTimeout {
-                source: peer,
-                envelope,
-                verified_key,
-            });
+        if let Some(verified_key) = verified_key
+            && Backlogged::Lost
+                == self.try_emit(
+                    NetworkEvent::ConsensusMsgTimeout {
+                        source: peer,
+                        envelope,
+                        verified_key,
+                    },
+                    false,
+                )
+        {
+            arrival.not_checked();
         }
     }
 
@@ -6276,6 +6417,14 @@ impl NetworkService {
     /// BlockData is critical for follower import pipeline — deprioritizing it
     /// delays block import → delays voting → delays commit.
     fn emit_event(&mut self, event: NetworkEvent) {
+        if self.try_emit(event, false) == Backlogged::Lost {
+            self.arrivals.arrival().not_checked();
+        }
+    }
+
+    /// [`Self::emit_event`]; returns what became of the event. One that is
+    /// `needed` is charged to no peer.
+    fn try_emit(&mut self, event: NetworkEvent, needed: bool) -> Backlogged {
         // H2 participant block bodies are part of the execution-gated
         // consensus path. Routing gossip/fetch responses through the lower
         // data lane lets a continuously readable consensus lane starve them:
@@ -6290,29 +6439,47 @@ impl NetworkService {
             &self.event_tx
         };
         match tx.try_send(event) {
-            Ok(()) => {}
+            Ok(()) => Backlogged::Kept,
             Err(mpsc::error::TrySendError::Full(event)) => {
-                if reliable_consensus {
-                    push_bounded_backlog(
+                let announced = match &event {
+                    NetworkEvent::BlockAnnouncement { data, .. } => Some(keccak256(data)),
+                    _ => None,
+                };
+                let became = if reliable_consensus {
+                    push_event_backlog(
                         &mut self.pending_reliable_events,
                         MAX_PENDING_RELIABLE_EVENTS,
                         event,
+                        needed,
                         "consensus",
-                    );
+                    )
                 } else if reliable_data {
-                    push_bounded_backlog(
+                    push_event_backlog(
                         &mut self.pending_data_events,
                         MAX_PENDING_DATA_EVENTS,
                         event,
+                        needed,
                         "data",
-                    );
+                    )
                 } else {
                     metrics::counter!("n42_network_event_drops_total").increment(1);
                     tracing::warn!("event channel full, dropping event");
+                    match event_carries_certificates(&event) {
+                        true => Backlogged::Lost,
+                        false => Backlogged::Dropped,
+                    }
+                };
+                // Another peer's copy of a block that was dropped is no repeat.
+                if became != Backlogged::Kept
+                    && let Some(id) = announced
+                {
+                    self.recent_block_announcements.forget(&id);
                 }
+                became
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 tracing::warn!("event channel closed, consumer gone");
+                Backlogged::Lost
             }
         }
     }
@@ -6974,6 +7141,7 @@ impl NetworkService {
                 self.my_validator_index = Some(my_index);
                 self.validator_count = validator_count;
             }
+            NetworkCommand::MarkArrivals { ticket } => self.arrivals.mark(ticket),
         }
     }
 }
@@ -9196,6 +9364,10 @@ mod tests {
     fn test_recent_block_announcement_dedup_drops_only_repeats() {
         let mut dedup = RecentBlockAnnouncementDedup::default();
         assert!(!dedup.observe(b"block-a"));
+        // Dropped for lack of room: the next copy is taken.
+        dedup.forget(&keccak256(b"block-a"));
+        assert!(dedup.order.is_empty());
+        assert!(!dedup.observe(b"block-a"));
         assert!(dedup.observe(b"block-a"));
         assert!(!dedup.observe(b"block-b"));
         assert!(dedup.observe(b"block-b"));
@@ -9697,6 +9869,224 @@ mod view_report_tests {
         )
         .unwrap();
         (service, handle, data_rx, peer)
+    }
+
+    /// The marks of a ticket go behind the events that wait in the backlogs, also
+    /// when a channel has room again, and tell of one that found no room.
+    #[tokio::test]
+    async fn the_marks_of_a_ticket_come_after_the_backlog() {
+        let (mut service, _handle, mut data_rx, _peer) = participant(B256::repeat_byte(0x5A));
+        let reply = |view| NetworkEvent::ViewCertResponse {
+            peer: PeerId::random(),
+            view,
+            outcome: Err(String::new()),
+        };
+        let fill = service.event_tx.clone();
+        while fill
+            .try_send(NetworkEvent::PeerConnected(PeerId::random()))
+            .is_ok()
+        {}
+        service.emit_event(reply(1));
+        assert_eq!(service.pending_data_events.len(), 1);
+        data_rx.recv().await.unwrap();
+        service.arrivals.mark(1);
+        service.answer_tickets();
+        assert!(matches!(
+            service.pending_data_events.back(),
+            Some(NetworkEvent::ArrivalsHandedUp {
+                ticket: 1,
+                data: true,
+                all_checked: true
+            })
+        ));
+        fill.try_send(NetworkEvent::PeerConnected(PeerId::random()))
+            .expect("there was room, and the mark did not take it");
+
+        let more =
+            MAX_PENDING_DATA_EVENTS + BACKLOG_KEPT_PLACES - service.pending_data_events.len();
+        for _ in 0..=more {
+            service.emit_event(reply(2));
+        }
+        service.arrivals.mark(2);
+        service.answer_tickets();
+        assert!(matches!(
+            service.pending_data_events.back(),
+            Some(NetworkEvent::ArrivalsHandedUp {
+                ticket: 2,
+                all_checked: false,
+                ..
+            })
+        ));
+    }
+
+    /// A service whose consensus channel has no room left.
+    fn with_full_channel() -> (NetworkService, mpsc::Receiver<NetworkEvent>) {
+        let mut service = participant(B256::repeat_byte(0x5A)).0;
+        let (consensus_tx, consensus_rx) = mpsc::channel(1);
+        service.consensus_event_tx = consensus_tx;
+        service.emit_event(NetworkEvent::OwnSignedView {
+            view: 1,
+            vote: false,
+        });
+        assert!(service.pending_reliable_events.is_empty());
+        (service, consensus_rx)
+    }
+
+    /// While the engine abstains, a checked message that leads further than all
+    /// before has a place though its peer has used its own up. One that leads no
+    /// further is let go, and nothing waits for it.
+    #[tokio::test]
+    async fn a_certificate_that_leads_further_always_has_a_place() {
+        use crate::h2_wire::{H2QuorumCertificate, H2Timeout};
+        use crate::message_checks::{Checked, EngineMarks, MessageVerifier, QueueCaps};
+
+        struct Good;
+        impl MessageVerifier for Good {
+            fn sender(&self, _: &H2V4Envelope) -> Checked {
+                Checked::Good
+            }
+            fn certificates(&self, _: &H2V4Envelope) -> Checked {
+                Checked::Good
+            }
+        }
+        let timeout = |view, high| {
+            H2Message::Timeout(H2Timeout {
+                view,
+                high_qc: H2QuorumCertificate {
+                    view: high,
+                    block_hash: B256::ZERO,
+                    aggregate_signature: vec![1; 96],
+                    signers_bitmap: vec![0b1110],
+                },
+                sender: 1,
+                signature: n42_primitives::BlsSecretKey::key_gen(&[7; 32])
+                    .unwrap()
+                    .sign(b"any"),
+                high_tc: Default::default(),
+            })
+        };
+        let (mut service, _consensus_rx) = with_full_channel();
+        let marks = Arc::new(EngineMarks::default());
+        marks.set_abstaining(Some(0));
+        service
+            .check_messages(Arc::new(Good), marks, [], QueueCaps::default())
+            .unwrap();
+        let peer = PeerId::random();
+        let other = |service: &mut NetworkService| {
+            let message = Box::new(timeout(1, 0));
+            let source = peer;
+            service.try_emit(NetworkEvent::Gov5H2Message { source, message }, false)
+        };
+        while other(&mut service) == Backlogged::Kept {}
+        let waiting = service.pending_reliable_events.len();
+        for (view, high, places) in [(40, 39, 1), (50, 30, 1), (900, 45, 2), (901, 44, 2)] {
+            assert!(
+                service
+                    .queue_direct_check(peer, timeout(view, high))
+                    .is_none()
+            );
+            let (work, found) = checks::finished(&mut service.message_checks).await;
+            service.finish_check(work, found);
+            let now = service.pending_reliable_events.len();
+            assert_eq!(now, waiting + places, "view {view}");
+        }
+        service.arrivals.mark(1);
+        service.answer_tickets();
+        assert!(matches!(
+            service.pending_reliable_events.back(),
+            Some(NetworkEvent::ArrivalsHandedUp {
+                all_checked: true,
+                ..
+            })
+        ));
+    }
+
+    /// An announcement that found no room is not noted as seen: the copy of
+    /// another peer is taken.
+    #[tokio::test]
+    async fn an_announcement_that_was_dropped_is_no_repeat() {
+        let (mut service, _consensus_rx) = with_full_channel();
+        let block = |source, data: &[u8]| NetworkEvent::BlockAnnouncement {
+            source,
+            data: data.to_vec(),
+        };
+        let first = PeerId::random();
+        let mut kept = 0;
+        while service.try_emit(block(first, b"other"), false) == Backlogged::Kept {
+            kept += 1;
+        }
+        assert_eq!(kept, MAX_PENDING_RELIABLE_EVENTS);
+        assert!(!service.observe_block_announcement(b"block", "test"));
+        service.emit_event(block(first, b"block"));
+        assert!(!service.observe_block_announcement(b"block", "test"));
+        service.emit_event(block(PeerId::random(), b"block"));
+        assert!(service.observe_block_announcement(b"block", "test"));
+    }
+
+    /// A peer that fills the backlog, by blocks or by replies, takes no place of
+    /// another. What it sends beyond its own places is not told of as lost; what a
+    /// peer with places left sends is, when there is no room at all.
+    #[test]
+    fn a_full_backlog_keeps_places_for_every_peer() {
+        let (flooder, honest) = (PeerId::random(), PeerId::random());
+        let reply = |peer| NetworkEvent::ViewCertResponse {
+            peer,
+            view: 1,
+            outcome: Err(String::new()),
+        };
+        let blocks = |source| {
+            [
+                NetworkEvent::Gov5Block {
+                    source,
+                    rlp: Vec::new(),
+                },
+                NetworkEvent::Gov5BlockFetched {
+                    source,
+                    requested_hash: B256::ZERO,
+                    rlp: Vec::new(),
+                },
+                NetworkEvent::BlockAnnouncement {
+                    source,
+                    data: Vec::new(),
+                },
+            ]
+        };
+        let other = |peer| NetworkEvent::Gov5PeerStatus { peer, height: 1 };
+        let mut queue = VecDeque::new();
+        let mut push = |event| {
+            let needed = matches!(event, NetworkEvent::OwnSignedView { .. });
+            push_event_backlog(&mut queue, 300, event, needed, "test")
+        };
+        for _ in 0..100 {
+            for block in blocks(flooder) {
+                assert_eq!(push(block), Backlogged::Kept);
+            }
+        }
+        for block in blocks(flooder) {
+            assert_eq!(push(block), Backlogged::Dropped);
+        }
+        assert_eq!(push(other(honest)), Backlogged::Dropped);
+        for block in blocks(honest) {
+            assert_eq!(push(block), Backlogged::Kept);
+        }
+        for _ in 0..BACKLOG_PLACES_PER_PEER {
+            assert_eq!(push(reply(honest)), Backlogged::Kept);
+        }
+        assert_eq!(push(reply(honest)), Backlogged::Dropped);
+        let own = || NetworkEvent::OwnSignedView {
+            view: 1,
+            vote: true,
+        };
+        assert_eq!(push(own()), Backlogged::Kept);
+        while push(reply(PeerId::random())) == Backlogged::Kept {}
+        for block in blocks(PeerId::random()) {
+            assert_eq!(push(block), Backlogged::Lost);
+        }
+        assert_eq!(push(own()), Backlogged::Lost);
+        for block in blocks(flooder) {
+            assert_eq!(push(block), Backlogged::Dropped);
+        }
+        assert_eq!(queue.len(), 300 + BACKLOG_KEPT_PLACES);
     }
 
     /// A full event channel keeps view-report requests and replies in the

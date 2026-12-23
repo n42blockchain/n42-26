@@ -1035,6 +1035,7 @@ impl ConsensusService {
     /// Handles a sync response containing blocks from a peer.
     /// Verifies QC validity, imports each block into reth, and requests more if still behind.
     pub(super) async fn handle_sync_response(&mut self, peer: PeerId, response: BlockSyncResponse) {
+        self.note_certificates_of_sync(&response);
         let Some((requested_from, requested_to)) = self.sync_request_range else {
             warn!(
                 target: "n42::cl::sync",
@@ -1557,6 +1558,27 @@ impl ConsensusService {
             self.sync_in_flight = false;
             self.sync_started_at = None;
             self.sync_request_range = None;
+        }
+    }
+
+    /// Notes the highest CommitQC of a sync reply that verifies, also of a reply
+    /// that comes too late to be used.
+    pub(super) fn note_certificates_of_sync(&mut self, response: &BlockSyncResponse) {
+        if !self.engine.is_abstaining() || response.blocks.len() > MAX_SYNC_BLOCKS {
+            return;
+        }
+        let current = self.engine.current_view();
+        let mut blocks: Vec<_> = response
+            .blocks
+            .iter()
+            .filter(|block| block.commit_qc.view >= current)
+            .collect();
+        blocks.sort_by_key(|block| std::cmp::Reverse(block.commit_qc.view));
+        if let Some(block) = blocks
+            .into_iter()
+            .find(|block| self.verify_sync_block_qc(block))
+        {
+            self.note_shown_view(block.commit_qc.view.saturating_add(1));
         }
     }
 

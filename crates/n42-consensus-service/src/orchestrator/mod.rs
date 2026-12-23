@@ -1,3 +1,4 @@
+mod abstention;
 mod ahead;
 pub(crate) mod bad_block_cache;
 mod consensus_loop;
@@ -614,18 +615,24 @@ const fn parent_view_limit(child_view: u64, child_bound: u64, profile1: bool) ->
 /// The view in the native header known for `hash`; `None` without one.
 fn native_header_view(hash: &B256) -> Option<u64> {
     let raw = n42_consensus::gov5_native_header_rlp(hash)?;
-    let header = match n42_chainspec::profile1::Profile1Header::decode(&raw) {
-        Ok(native) => native.header,
-        Err(_) => n42_consensus::Gov5NativeHeader::decode(&raw).ok()?.header,
-    };
-    n42_network::gov5_header_view(&header).ok()
+    n42_network::gov5_header_view(&decode_native_header(&raw)?).ok()
+}
+
+const MAX_NATIVE_HEADER_BYTES: usize = 4096;
+
+/// A native header in the layout of Profile 1 or of the chains before it.
+fn decode_native_header(raw: &[u8]) -> Option<alloy_consensus::Header> {
+    match n42_chainspec::profile1::Profile1Header::decode(raw) {
+        Ok(native) => Some(native.header),
+        Err(_) => Some(n42_consensus::Gov5NativeHeader::decode(raw).ok()?.header),
+    }
 }
 
 fn remember_direct_native_header(hash: B256, raw: &[u8]) -> bool {
     // The direct path may win the race against native block gossip. Only
     // register a canonical header whose own hash matches this envelope; the
     // engine subsequently checks every payload field against that header.
-    if raw.len() > 4096 {
+    if raw.len() > MAX_NATIVE_HEADER_BYTES {
         return false;
     }
     let Ok(header) = n42_consensus::Gov5NativeHeader::decode(raw) else {
@@ -1494,6 +1501,8 @@ pub struct ConsensusService {
     /// in every step and a relative one would never end under load.
     held_commit_retry_at: Option<Instant>,
     committed_head_recheck_at: Option<Instant>,
+    /// What an abstaining engine waits for before its abstention ends.
+    arrivals: abstention::ArrivalWait,
     /// Lower-priority: data events (BlockData, TX, Sync, Peers)
     net_event_rx: mpsc::Receiver<NetworkEvent>,
     output_rx: mpsc::Receiver<EngineOutput>,
@@ -2569,6 +2578,12 @@ impl ConsensusService {
             && self.gov5_copy_adds_nothing(&hash)
         {
             counter!("n42_h2_v4_gov5_block_already_cached_total").increment(1);
+            // The copy that is here may have come without its header.
+            if self.engine.is_abstaining()
+                && let Ok(block) = self.decode_wire_block(&rlp)
+            {
+                self.note_certificate_in_header(block.header.extra_data.as_ref());
+            }
             // One that waits here may be dropped, and one whose contents were
             // not looked at may be refused: its fetch goes on.
             if self.profile1.is_some()
@@ -2593,6 +2608,7 @@ impl ConsensusService {
             warn!(target: "n42::interop::h2v4", %source, expected = ?requested_hash, received = %block.block_hash, "gov5 block response hash mismatch");
             return;
         }
+        self.note_certificate_in_header(block.header.extra_data.as_ref());
         self.retire_h2_v4_fetch_satisfied_elsewhere(block.block_hash)
             .await;
         let Some(bound_view) = self.h2_v4_block_views.get(&block.block_hash).copied() else {
@@ -4477,6 +4493,7 @@ impl ConsensusService {
             consensus_event_rx: None,
             consensus_backlog: VecDeque::new(),
             engine_marks: Arc::default(),
+            arrivals: Default::default(),
             held_commit_retry_at: None,
             committed_head_recheck_at: None,
             net_event_rx,
@@ -4792,6 +4809,7 @@ impl ConsensusService {
             consensus_event_rx: Some(consensus_event_rx),
             consensus_backlog: VecDeque::new(),
             engine_marks: Arc::default(),
+            arrivals: Default::default(),
             held_commit_retry_at: None,
             committed_head_recheck_at: None,
             net_event_rx,
@@ -4929,6 +4947,9 @@ impl ConsensusService {
     fn set_engine_marks(&self) {
         self.engine_marks
             .set(self.engine.current_view(), self.engine.locked_qc().view);
+        let abstaining = self.engine.is_abstaining();
+        self.engine_marks
+            .set_abstaining(abstaining.then(|| self.engine.my_index()));
     }
 
     pub fn with_exec_output_cache(mut self, cache: Arc<dyn ExecutionOutputCache>) -> Self {
@@ -5907,6 +5928,8 @@ impl ConsensusService {
 
     /// Runs the orchestrator event loop. Never returns under normal operation.
     pub async fn run(mut self) {
+        // From here on messages wait in the channels and in the network.
+        self.engine.wait_for_arrived_messages();
         self.enter_start_view();
         info!(
             target: "n42::cl::orchestrator",
@@ -5984,6 +6007,7 @@ impl ConsensusService {
             // event loop recreates and drops the timer after every selected branch;
             // the checks in the timeout branch are defense-in-depth against a stale
             // timer if that structure changes in the future.
+            self.drive_abstention_end();
             self.set_engine_marks();
             let timeout_view = self.engine.current_view();
             let timeout = self.engine.pacemaker().timeout_sleep();
@@ -6049,6 +6073,19 @@ impl ConsensusService {
                 }
             };
             tokio::pin!(committed_head_timer);
+
+            let abstention_check_at = arm(
+                &mut self.arrivals.check_at,
+                self.engine.is_abstaining() && self.engine.collected_floor().is_some(),
+                abstention::END_RETRY,
+            );
+            let abstention_timer = async {
+                match abstention_check_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(abstention_timer);
 
             let sync_request_deadline = self
                 .sync_started_at
@@ -6177,6 +6214,12 @@ impl ConsensusService {
                         warn!(target: "n42::cl::committed_head", %error,
                             "re-check of the vote held by the committed-head rule failed");
                     }
+                }
+
+                // A block becomes durable without an event.
+                _ = &mut abstention_timer => {
+                    self.arrivals.check_at = None;
+                    self.engine.recheck_abstention_end();
                 }
 
                 // Recovery deadlines are independent of new consensus/network
@@ -6394,6 +6437,17 @@ impl ConsensusService {
                     }
 
                     self.evaluate_leader_build_wait(slot_ts).await;
+                }
+
+                // What had arrived on the data channel, once that of the consensus
+                // channel is handled: newer consensus messages must not hold it up.
+                () = std::future::ready(()), if self.arrivals.waits_for_data()
+                    && !self.net_event_rx.is_empty() =>
+                {
+                    tokio::task::yield_now().await;
+                    if let Ok(event) = self.net_event_rx.try_recv() {
+                        self.handle_network_event(event).await;
+                    }
                 }
 
                 // === Priority 5: Consensus network events (high-priority, dedicated channel) ===
@@ -6966,7 +7020,9 @@ impl ConsensusService {
                     .engine
                     .current_view()
                     .saturating_add(FUTURE_VIEW_WINDOW);
-        if needs_view_jump && !self.view_jump_throttle.try_consume(source) {
+        // An abstaining engine must see all that has arrived.
+        let throttled = needs_view_jump && !self.engine.is_abstaining();
+        if throttled && !self.view_jump_throttle.try_consume(source) {
             counter!("n42_view_jump_throttled_total").increment(1);
             debug!(
                 target: "n42::cl::orchestrator",
@@ -7349,6 +7405,14 @@ impl ConsensusService {
                     self.sync_request_range = None;
                 }
             }
+            NetworkEvent::OwnSignedView { view, vote } => {
+                self.engine.note_own_signed_view(view, vote);
+            }
+            NetworkEvent::ArrivalsHandedUp {
+                ticket,
+                data,
+                all_checked,
+            } => self.note_arrivals_handed_up(ticket, data, all_checked),
             NetworkEvent::BlobSidecarReceived { source: _, data } => {
                 self.handle_blob_sidecar(data);
             }

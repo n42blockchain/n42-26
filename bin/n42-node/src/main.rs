@@ -4656,6 +4656,11 @@ fn main() {
                 if let Some(snapshot) = &snapshot {
                     engine_marks.set(snapshot.current_view, snapshot.locked_qc.view);
                 }
+                // Until the engine says whether it abstains; a start with a full
+                // vote record does not.
+                engine_marks.set_abstaining(
+                    resolved_my_index.filter(|_| !journal_state.rules_out_abstention()),
+                );
                 if profile1_max_block_bytes.is_some() && h2_v4_participant {
                     use n42_consensus_service::message_verifier::{MemberSets, SetVerifier};
                     // Profile 1 refuses an epoch schedule: one set for every view.
@@ -6965,6 +6970,36 @@ mod am50_start_guard_tests {
             .expect("new-key marker wired");
         assert!(journalled < new_key && new_key < restart);
         assert!(body.find("persistence::journal_beside_snapshot(").unwrap() < refused);
+    }
+
+    /// The network knows before it takes a message whether this member may
+    /// abstain.
+    #[test]
+    fn the_network_is_told_of_an_abstention_before_it_starts() {
+        let source = include_str!("main.rs");
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        let code: String = body.split_whitespace().collect();
+        let told = code
+            .find(
+                "engine_marks.set_abstaining(resolved_my_index\
+                 .filter(|_|!journal_state.rules_out_abstention()),);",
+            )
+            .expect("told");
+        let read = code
+            .find("persistence::journal_beside_snapshot(")
+            .expect("journal read");
+        assert!(read < told);
+        // Other ways to start build a service of their own before this one.
+        let built = code
+            .find("NetworkService::new_profile1_participant(")
+            .expect("a member's service");
+        for later in [
+            ".check_messages(",
+            "net_service.listen_on(",
+            "net_service.run()",
+        ] {
+            assert!(told < built + code[built..].find(later).expect(later), "{later}");
+        }
     }
 
     /// The guards are wired: the restore corruption marker refuses before

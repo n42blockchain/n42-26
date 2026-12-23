@@ -1056,6 +1056,13 @@ impl ConsensusService {
                 return;
             }
         };
+        if self.engine.is_abstaining()
+            && let Some(raw) = broadcast.native_header_rlp.as_deref()
+            && raw.len() <= super::MAX_NATIVE_HEADER_BYTES
+            && let Some(header) = super::decode_native_header(raw)
+        {
+            self.note_certificate_in_header(header.extra_data.as_ref());
+        }
         if pushed && self.refuse_pushed_view(broadcast.block_hash, broadcast.view, None) {
             return;
         }

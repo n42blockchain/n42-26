@@ -59,13 +59,17 @@ impl ConsensusService {
     }
 
     /// Starts the requester when the engine abstains (called once the
-    /// engine's start-up floor is set). A node that votes never asks.
+    /// engine's start-up floor is set). A node that votes never asks, nor does
+    /// one that has its floor collected.
     pub(super) fn init_view_report_requester(&mut self) {
         let rule = self.view_report_enter_rule();
         let Some(node) = self.view_report.as_mut() else {
             return;
         };
-        if self.h2_v4_identity.is_none() || !self.engine.is_abstaining() {
+        if self.h2_v4_identity.is_none()
+            || !self.engine.is_abstaining()
+            || self.engine.collected_floor().is_some()
+        {
             return;
         }
         let set = self.engine.epoch_manager().current_validator_set();
@@ -79,9 +83,21 @@ impl ConsensusService {
             target: "n42::cl::rejoin",
             needed = rounds.needed(),
             validators = set.len(),
-            "V14-1: journal missing, collecting the vote floor from signed view reports"
+            "V14-1: no vote floor, collecting it from signed view reports"
         );
         node.rounds = Some(rounds);
+    }
+
+    /// Collects a new floor in place of one that was given up. The first round
+    /// comes after a pause.
+    pub(super) fn collect_view_reports_again(&mut self) {
+        self.init_view_report_requester();
+        if let Some(node) = self.view_report.as_mut() {
+            node.rounds = node
+                .rounds
+                .take()
+                .map(|rounds| rounds.after_a_pause(std::time::Instant::now()));
+        }
     }
 
     /// The chain's view-entry rule: the engine's leader schedule and epoch
@@ -296,14 +312,14 @@ impl ConsensusService {
         let Some(identity) = self.h2_v4_identity else {
             return;
         };
-        let Some(rounds) = self
+        let of_the_round = self
             .view_report
-            .as_mut()
-            .and_then(|node| node.rounds.as_mut())
-        else {
-            return;
-        };
-        if rounds.outcome().is_some() || rounds.current_nonce() != Some(nonce) {
+            .as_ref()
+            .and_then(|node| node.rounds.as_ref())
+            .is_some_and(|rounds| {
+                rounds.outcome().is_none() && rounds.current_nonce() == Some(nonce)
+            });
+        if !of_the_round && !self.engine.is_abstaining() {
             // An older round's reply: never counted, never verified.
             return;
         }
@@ -320,7 +336,7 @@ impl ConsensusService {
         let counted = match check_report(identity, set, Some(my_index), nonce, &body, rule) {
             Ok(counted) => counted,
             Err(refusal) => {
-                if refusal.penalized() {
+                if of_the_round && refusal.penalized() {
                     self.network
                         .penalize_view_report_peer(peer, refusal.as_str());
                 }
@@ -328,6 +344,13 @@ impl ConsensusService {
                 return;
             }
         };
+        // Its certificate shows a view, whether the report is counted or not and
+        // whether its round completes or not. A JC too: its f+1 signatures were
+        // verified, and it leads to the lowest view among them.
+        self.note_shown_view(counted.enter);
+        if !of_the_round {
+            return;
+        }
         // AM44 item 2: certificates of a counted report are verified; one
         // above the lock is adopted like an AM38 item-1 high QC.
         let adopted = match &counted.certificate {

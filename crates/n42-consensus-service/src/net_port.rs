@@ -185,6 +185,13 @@ pub trait ConsensusNetwork: Send + Sync {
 
     /// Update the Rotor relay context (my index + validator count; awaited).
     async fn set_validator_context(&self, my_index: u32, validator_count: u32);
+
+    /// Asks for [`n42_network::NetworkEvent::ArrivalsHandedUp`] of `ticket`. A
+    /// port without a service behind it holds no messages back, and says that
+    /// its channel is closed.
+    fn mark_arrivals(&self, _ticket: u64) -> Result<(), NetworkError> {
+        Err(NetworkError::ChannelClosed)
+    }
 }
 
 /// In-process adapter: libp2p `NetworkHandle` is a cheap channel facade and
@@ -192,6 +199,10 @@ pub trait ConsensusNetwork: Send + Sync {
 /// inherent `NetworkHandle` method.
 #[async_trait::async_trait]
 impl ConsensusNetwork for NetworkHandle {
+    fn mark_arrivals(&self, ticket: u64) -> Result<(), NetworkError> {
+        NetworkHandle::mark_arrivals(self, ticket)
+    }
+
     fn broadcast_consensus(&self, msg: ConsensusMessage) -> Result<(), NetworkError> {
         NetworkHandle::broadcast_consensus(self, msg)
     }
@@ -410,6 +421,10 @@ pub fn consensus_message_kind(msg: &ConsensusMessage) -> &'static str {
 
 #[async_trait::async_trait]
 impl ConsensusNetwork for FollowerNetwork {
+    fn mark_arrivals(&self, ticket: u64) -> Result<(), NetworkError> {
+        self.inner.mark_arrivals(ticket)
+    }
+
     fn broadcast_consensus(&self, msg: ConsensusMessage) -> Result<(), NetworkError> {
         Self::refuse(consensus_message_kind(&msg))
     }

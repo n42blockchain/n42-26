@@ -67,6 +67,8 @@ const MAX_ABSTENTION_COMMITS: usize = 64;
 /// What one commit did to the abstention.
 enum AbstentionEnd {
     Ended,
+    /// It can end the abstention.
+    Due,
     /// Its block or an ancestor is not durable here.
     NoBlock,
     /// The lock or the floor was not written.
@@ -171,14 +173,26 @@ impl ConsensusEngine {
     /// message, event or timer expiry.
     ///
     /// Any such commit will do, not only the last one: an import that runs
-    /// behind the commits never has the newest block.
+    /// behind the commits never has the newest block. It must also lie above
+    /// every vote of this key that came back ([`Self::note_own_signed_view`]).
+    ///
+    /// An engine that waits for the messages that have arrived
+    /// ([`Self::wait_for_arrived_messages`]) only notes here that the end is
+    /// due; [`Self::end_abstention`] makes it.
     pub(super) fn try_end_abstention(&mut self) {
-        let Some(collected) = self.collected_floor else {
+        self.look_for_the_end(!self.abstention.waits);
+    }
+
+    /// Ends the abstention with the lowest commit that can (`end`), or notes
+    /// that one could.
+    pub(super) fn look_for_the_end(&mut self, end: bool) {
+        let Some(collected) = self.floor_for_the_end() else {
             return;
         };
-        if !self.round_state.abstaining() {
+        if !end && self.abstention.due.is_some_and(|view| view > collected) {
             return;
         }
+        self.abstention.due = None;
         self.abstention_commits.retain(|view, _| *view > collected);
         // The lowest first: its block is the most likely to be durable, and it is
         // the nearest to the committed head it is decided against.
@@ -195,8 +209,12 @@ impl ConsensusEngine {
             .collect();
         commits.dedup();
         for commit in &commits {
-            match self.end_abstention_with(collected, commit) {
+            match self.end_abstention_with(collected, commit, end) {
                 AbstentionEnd::Ended => return,
+                AbstentionEnd::Due => {
+                    self.abstention.due = Some(commit.view);
+                    return;
+                }
                 AbstentionEnd::NoBlock => {}
                 // The next one would fail the same way.
                 AbstentionEnd::NotWritten => break,
@@ -212,11 +230,13 @@ impl ConsensusEngine {
     }
 
     /// Tries to end the abstention with `commit`, a verified CommitQC of a view
-    /// above the `collected` floor whose block is imported.
+    /// above the `collected` floor whose block is imported. Without `end` it
+    /// only sees whether the blocks are durable.
     fn end_abstention_with(
         &mut self,
         collected: ViewNumber,
         commit: &QuorumCertificate,
+        end: bool,
     ) -> AbstentionEnd {
         match self
             .vote_log
@@ -237,12 +257,18 @@ impl ConsensusEngine {
                 return AbstentionEnd::NotWritten;
             }
         }
+        if !end {
+            return AbstentionEnd::Due;
+        }
         self.advance_durable_lock_on_commit(commit);
         if self.durable_locked_qc.view < commit.view {
             return AbstentionEnd::NotWritten;
         }
-        // No vote in a view that this node was in before it could sign.
-        let floor = collected.max(self.entered_or_entering_view());
+        // No vote in a view that this node was in before it could sign, nor in
+        // one that this key is seen to have signed in.
+        let floor = collected
+            .max(self.entered_or_entering_view())
+            .max(self.abstention.own_timeout_view);
         if let Err(error) = self.vote_log.record_vote_floor(floor) {
             tracing::error!(target: "n42::cl::rejoin", floor, %error, "V14-1: failed to journal the vote floor; still abstaining");
             return AbstentionEnd::NotWritten;
@@ -251,6 +277,7 @@ impl ConsensusEngine {
         self.round_state.raise_vote_floor(floor);
         self.round_state.set_abstaining(false);
         self.collected_floor = None;
+        self.abstention.ended();
         self.abstention_commits.clear();
         tracing::info!(target: "n42::cl::rejoin", collected, commit_view = commit.view, vote_floor = floor, "V14-1: the abstention ends with a commit above the collected floor");
         AbstentionEnd::Ended
@@ -262,8 +289,9 @@ impl ConsensusEngine {
     /// the last CommitQC nor always the lock, and after it no further commit
     /// comes when the others need this node's vote.
     pub(super) fn keep_commit_while_abstaining(&mut self, qc: &QuorumCertificate) {
-        let above = self.round_state.abstaining()
-            && self.collected_floor.is_some_and(|floor| qc.view > floor);
+        let above = self
+            .floor_for_the_end()
+            .is_some_and(|floor| qc.view > floor);
         if !above
             || self.abstention_commits.contains_key(&qc.view)
             || (self.abstention_commits.len() >= MAX_ABSTENTION_COMMITS

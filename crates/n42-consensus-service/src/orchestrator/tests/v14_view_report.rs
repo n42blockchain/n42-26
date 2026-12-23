@@ -21,6 +21,7 @@ use n42_primitives::consensus::{
     TimeoutCertificate, h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
 };
 
+mod arrived;
 mod halts;
 mod lost_records;
 mod withheld_certificate;

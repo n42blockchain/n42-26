@@ -554,6 +554,8 @@ pub struct ConsensusEngine {
     pub(super) collected_floor: Option<ViewNumber>,
     /// The verified CommitQCs above that floor seen while abstaining, by view.
     pub(super) abstention_commits: std::collections::BTreeMap<ViewNumber, QuorumCertificate>,
+    /// When the abstention may end, and what its floor must cover besides.
+    pub(super) abstention: super::arrived::Abstention,
     /// V14-1: the highest-view TC this engine formed or verified, served in
     /// view reports next to the lock and the CommitQC.
     pub(super) highest_verified_tc: Option<n42_primitives::consensus::TimeoutCertificate>,
@@ -680,6 +682,7 @@ impl ConsensusEngine {
             last_abstain_log: None,
             collected_floor: None,
             abstention_commits: Default::default(),
+            abstention: Default::default(),
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
@@ -818,6 +821,7 @@ impl ConsensusEngine {
             last_abstain_log: None,
             collected_floor: None,
             abstention_commits: Default::default(),
+            abstention: Default::default(),
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
@@ -2020,6 +2024,23 @@ impl ConsensusEngine {
     }
 
     fn process_message_inner(
+        &mut self,
+        msg: ConsensusMessage,
+        authenticated_proof: Option<AuthenticatedVoteProof>,
+    ) -> ConsensusResult<()> {
+        if !self.round_state.abstaining() {
+            return self.process_message_by_view(msg, authenticated_proof);
+        }
+        // What the message shows counts also when it is refused, dropped or
+        // buffered below.
+        self.note_own_message(&msg);
+        let carried = self.certificates_ahead(&msg);
+        let result = self.process_message_by_view(msg, authenticated_proof);
+        self.note_certificates(&carried);
+        result
+    }
+
+    fn process_message_by_view(
         &mut self,
         msg: ConsensusMessage,
         authenticated_proof: Option<AuthenticatedVoteProof>,
@@ -13952,6 +13973,156 @@ mod tests {
         assert!(at("lock:10") < at("floor:11"), "{calls:?}");
         assert_eq!(engine.adopt_view_report_floor(50).unwrap(), None);
         assert_eq!(engine.vote_floor(), 11);
+    }
+
+    /// An engine told that messages wait outside shows that the end is due and
+    /// makes it when asked, over all that it has seen by then.
+    #[test]
+    fn the_abstention_ends_when_asked_over_what_was_handled() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.wait_for_arrived_messages();
+        engine.abstain_without_vote_floor();
+        engine.adopt_view_report_floor(2).unwrap();
+        assert!(!engine.end_abstention(), "no commit yet");
+        commit_with_block(&mut engine, 5, &sks, &vs);
+        assert!(engine.is_abstaining() && engine.abstention_end_due());
+        assert_eq!(engine.vote_floor(), 0);
+
+        // An own vote above the commit: the end is not due any more.
+        engine.note_own_signed_view(8, true);
+        assert!(!engine.abstention_end_due());
+        assert!(!engine.end_abstention());
+        commit_with_block(&mut engine, 8, &sks, &vs);
+        assert!(!engine.abstention_end_due(), "a commit at the vote");
+        commit_with_block(&mut engine, 9, &sks, &vs);
+        assert!(engine.abstention_end_due());
+        // An own Timeout raises the floor and holds nothing up.
+        engine.note_own_signed_view(30, false);
+        engine.note_own_signed_view(12, false);
+        assert!(engine.abstention_end_due());
+        assert!(engine.end_abstention());
+        assert_eq!(engine.vote_floor(), 30);
+    }
+
+    /// The certificates of a message that is refused or only buffered count: a
+    /// Proposal's PrepareQC, and the QC beside a false signature. The member
+    /// does not vote in the view that they lead to.
+    #[test]
+    fn a_carried_certificate_is_covered_whatever_becomes_of_its_message() {
+        for (view, good) in [(22, true), (30, true), (30, false)] {
+            let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
+            engine.abstain_without_vote_floor();
+            engine.adopt_view_report_floor(2).unwrap();
+            let carried =
+                build_test_prepare_qc(view - 1, B256::repeat_byte(7), &sks, &vs, &[0, 1, 2]);
+            let leader = (view % 4) as u32;
+            let mut proposal = e7a_native_proposal(view, B256::repeat_byte(8), leader, &sks);
+            proposal.prepare_qc = Some(carried);
+            if !good {
+                proposal.signature = sks[3].sign(b"other");
+            }
+            let _ = engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
+                proposal,
+            )));
+            commit_with_block(&mut engine, 5, &sks, &vs);
+            assert!(!engine.is_abstaining());
+            assert_eq!(engine.vote_floor(), view);
+            drain(&mut rx);
+            let again = e7a_native_proposal(view, B256::repeat_byte(9), leader, &sks);
+            let _ = deliver_proposal(&mut engine, again);
+            assert!(e7a_votes(&drain(&mut rx)).is_empty());
+        }
+    }
+
+    /// Each message that the member's own key signed is noted, one with a false
+    /// signature or of another member is not.
+    #[test]
+    fn a_message_of_the_own_key_is_noted() {
+        use crate::protocol::quorum::{
+            commit_signing_message, newview_signing_message, proposal_signing_message,
+            signing_message, timeout_signing_message,
+        };
+        let block_hash = B256::repeat_byte(8);
+        // Member 3 leads view 31.
+        let (view, me) = (31u64, 3u32);
+        let run = |kind: usize, key: usize| {
+            let (mut engine, sks, vs, _rx) = make_engine(4, me);
+            engine.abstain_without_vote_floor();
+            engine.adopt_view_report_floor(2).unwrap();
+            let sign = |message: &[u8]| sks[key].sign(message);
+            let message = match kind {
+                0 => ConsensusMessage::Vote(Vote {
+                    view,
+                    block_hash,
+                    voter: me,
+                    signature: sign(&signing_message(view, &block_hash)),
+                }),
+                1 => ConsensusMessage::CommitVote(CommitVote {
+                    view,
+                    block_hash,
+                    voter: me,
+                    signature: sign(&commit_signing_message(view, &block_hash, &B256::ZERO)),
+                }),
+                2 => {
+                    let mut proposal = e7a_native_proposal(view, block_hash, me, &sks);
+                    proposal.signature = sign(&proposal_signing_message(view, &block_hash, &None));
+                    ConsensusMessage::Proposal(proposal)
+                }
+                3 => ConsensusMessage::Timeout(TimeoutMessage {
+                    view,
+                    high_qc: QuorumCertificate::genesis(),
+                    sender: me,
+                    signature: sign(&timeout_signing_message(view)),
+                }),
+                _ => ConsensusMessage::NewView(n42_primitives::consensus::NewView {
+                    view,
+                    timeout_cert: n42_primitives::consensus::TimeoutCertificate {
+                        view: view - 1,
+                        aggregate_signature: sign(b"no certificate"),
+                        signers: build_test_prepare_qc(1, block_hash, &sks, &vs, &[0, 1, 2])
+                            .signers,
+                        high_qc: QuorumCertificate::genesis(),
+                    },
+                    leader: me,
+                    signature: sign(&newview_signing_message(view)),
+                }),
+            };
+            let _ = engine.process_event(ConsensusEvent::Message(message));
+            commit_with_block(&mut engine, 5, &sks, &vs);
+            (engine.is_abstaining(), engine.vote_floor())
+        };
+        for kind in 0..5 {
+            let covered = if kind < 3 { (true, 0) } else { (false, view) };
+            assert_eq!(run(kind, 3), covered, "kind {kind}");
+            assert_eq!(run(kind, 1), (false, 6), "kind {kind}, a false signature");
+        }
+    }
+
+    /// An own old Proposal above the commit: the end waits for a commit above it.
+    /// One of another member for the same view shows nothing by its signature.
+    #[test]
+    fn an_own_proposal_holds_the_end_until_a_commit_above_it() {
+        // Member 3 leads view 7.
+        for (proposer, own) in [(3u32, true), (1, false)] {
+            let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+            engine.abstain_without_vote_floor();
+            engine.adopt_view_report_floor(2).unwrap();
+            let proposal = e7a_native_proposal(7, B256::repeat_byte(0x70), proposer, &sks);
+            let message = ConsensusMessage::Proposal(proposal);
+            assert_eq!(engine.authenticated_signer(&message), Some(proposer));
+            let _ = engine.process_event(ConsensusEvent::Message(message));
+            commit_with_block(&mut engine, 5, &sks, &vs);
+            assert_eq!(engine.is_abstaining(), own);
+            if !own {
+                assert_eq!(engine.vote_floor(), 6);
+                continue;
+            }
+            commit_with_block(&mut engine, 7, &sks, &vs);
+            assert!(engine.is_abstaining(), "a commit at its view");
+            commit_with_block(&mut engine, 8, &sks, &vs);
+            assert!(!engine.is_abstaining());
+            assert_eq!(engine.vote_floor(), 9);
+        }
     }
 
     /// A commit above the floor whose block is not here ends nothing.

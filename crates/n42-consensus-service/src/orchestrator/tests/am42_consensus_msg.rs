@@ -7,12 +7,20 @@ use crate::profile1_header::Profile1ImportGate;
 use n42_chainspec::profile1::profile1_chain_spec;
 use n42_primitives::consensus::h2_v4_timeout_signing_message;
 
-fn gate() -> Profile1ImportGate {
+pub(super) fn gate() -> Profile1ImportGate {
+    gate_of(&[])
+}
+
+/// The gate of a chain whose first members have these keys.
+pub(super) fn gate_of(keys: &[n42_primitives::BlsPublicKey]) -> Profile1ImportGate {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../n42-chainspec/testdata/profile1/V1/genesis_8s.json");
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (_, config, genesis) = profile1_chain_spec(&json).unwrap();
+    let (_, mut config, genesis) = profile1_chain_spec(&json).unwrap();
+    for (validator, key) in config.validators.iter_mut().zip(keys) {
+        validator.bls_key = key.clone();
+    }
     Profile1ImportGate::new(&config, genesis).unwrap()
 }
 

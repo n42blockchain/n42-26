@@ -92,6 +92,8 @@ pub trait MessageVerifier: Send + Sync + 'static {
 pub struct EngineMarks {
     view: AtomicU64,
     lock: AtomicU64,
+    /// One more than this node's validator index while its engine abstains.
+    abstaining: AtomicU64,
 }
 
 impl EngineMarks {
@@ -106,6 +108,18 @@ impl EngineMarks {
 
     pub fn lock(&self) -> u64 {
         self.lock.load(Ordering::Acquire)
+    }
+
+    /// Sets whether the engine abstains, as the validator with this index.
+    pub fn set_abstaining(&self, index: Option<u32>) {
+        let mark = index.map_or(0, |index| u64::from(index) + 1);
+        self.abstaining.store(mark, Ordering::Release);
+    }
+
+    /// This node's validator index while its engine abstains.
+    pub fn abstaining(&self) -> Option<u32> {
+        let mark = self.abstaining.load(Ordering::Acquire);
+        mark.checked_sub(1).and_then(|index| index.try_into().ok())
     }
 }
 
@@ -203,6 +217,21 @@ fn certificate_view(message: &H2Message) -> u64 {
             carried.justify.0.max(carried.prepare)
         }
     }
+}
+
+/// The highest view that a certificate of the message leads to, if it holds. A
+/// NewView names the view its TC leads to; the check of the TC compares them.
+pub fn leads_to(message: &H2Message) -> u64 {
+    let view = match message {
+        H2Message::Vote(_) | H2Message::CommitVote(_) => return 0,
+        H2Message::PrepareQc(p) => p.view,
+        H2Message::Decide(d) => d.view,
+        H2Message::NewView(n) => {
+            return n.view.max(carried(message).justify.0.saturating_add(1));
+        }
+        H2Message::Proposal(_) | H2Message::Timeout(_) => certificate_view(message),
+    };
+    view.saturating_add(1)
 }
 
 /// What the message says without the parts nobody signed and nobody uses: the

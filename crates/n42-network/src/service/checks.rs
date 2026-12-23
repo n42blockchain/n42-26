@@ -3,10 +3,11 @@
 //! queue, is checked on a worker thread, and only then gets its gossip verdict
 //! and goes up to the engine.
 
+use super::arrivals::Arrival;
 use super::*;
 use crate::message_checks::{
     Admit, After, Before, Budget, Checked, Counted, Engine, EngineMarks, Far, MessageVerifier,
-    PeerQueues, QueueCaps, Road, claimed_signer,
+    PeerQueues, QueueCaps, Road, claimed_signer, leads_to,
 };
 
 /// Checks that run at the same time.
@@ -30,6 +31,9 @@ pub(super) struct Item {
     /// Of a `/rpc/consensus_msg/1` request.
     request: Option<Request>,
     arrived: Instant,
+    /// This node's own key signed it, as its check found.
+    own: bool,
+    arrival: Arrival,
 }
 
 impl Item {
@@ -54,7 +58,12 @@ pub(super) type Work = (PeerId, bool, Item);
 /// What a worker found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Found {
+    /// The check broke off.
+    Panicked,
     All(Checked),
+    /// The view is beyond the engine's window, but the certificates may lead
+    /// an engine that abstains further than all it was shown: checked too.
+    Far(Checked),
     /// The sender's signature holds; the view is beyond the engine's window
     /// and the certificates were NOT checked.
     FarSender,
@@ -80,6 +89,12 @@ pub(super) struct MessageChecks {
     charge_logged: HashMap<PeerId, Instant>,
     /// Members that connected while they were paused.
     connected_paused: HashSet<PeerId>,
+    /// The highest view of a Timeout or NewView, and of another message, with
+    /// this node's own signature that was shown to the engine.
+    own_shown: [u64; 2],
+    /// The highest view that a checked certificate handed up leads to, while
+    /// the engine abstains.
+    cert_shown: u64,
 }
 
 /// The next finished check; never ends when there are none.
@@ -125,6 +140,8 @@ impl NetworkService {
             pause_logged: HashMap::new(),
             charge_logged: HashMap::new(),
             connected_paused: HashSet::new(),
+            own_shown: [0; 2],
+            cert_shown: 0,
         });
         self.keep_unsent = true;
         Ok(())
@@ -234,6 +251,8 @@ impl NetworkService {
             sender_checked: false,
             request,
             arrived: Instant::now(),
+            own: false,
+            arrival: self.arrivals.arrival(),
         };
         match checks.queues.push(peer, member, item) {
             Admit::Queued => {}
@@ -303,10 +322,13 @@ impl NetworkService {
             let engine = checks.engine();
             // Only the H2-v4 envelope has this field, and no vote's signature
             // covers it: refused before anything is noted of the message.
-            let before = (item.envelope.changes_hash == B256::ZERO).then(|| {
-                checks
+            let message = &item.envelope.message;
+            let shows = checks.shows_own_view(message) || checks.may_show_more(message);
+            let before = (item.envelope.changes_hash == B256::ZERO).then(|| match shows {
+                true => Before::Check,
+                false => checks
                     .counted
-                    .before(&item.envelope.message, item.way(), engine, now)
+                    .before(&item.envelope.message, item.way(), engine, now),
             });
             match before {
                 None => self.refuse(
@@ -381,9 +403,23 @@ impl NetworkService {
             return;
         };
         checks.running -= 1;
+        self.show_own_view(&work.2);
         let checked = match found {
             Found::All(checked) => checked,
+            Found::Panicked => {
+                work.2.arrival.not_checked();
+                Checked::BadCertificate
+            }
+            Found::Far(checked) => {
+                self.answer(&mut work, Ignore);
+                work.2.owed = None;
+                work.2.sender_checked = true;
+                checked
+            }
             Found::FarSender => return self.keep_far(work),
+        };
+        let Some(checks) = self.message_checks.as_mut() else {
+            return;
         };
         metrics::counter!("n42_message_checks_total", "result" => checked.label()).increment(1);
         let message = &work.2.envelope.message;
@@ -396,11 +432,13 @@ impl NetworkService {
                 .finished(signer, view, checked == Checked::Good, now);
         }
         match checked {
-            Checked::Good if work.2.sender_checked => self.hand_up(work),
+            Checked::Good if work.2.sender_checked => self.hand_up(work, true),
             Checked::Good => {
-                let after = checks
+                let more = checks.may_show_more(message);
+                let mut after = checks
                     .counted
                     .after(message, work.2.way(), checks.engine(), now);
+                after.hand_up |= more;
                 self.answer_good(&mut work, after.pass_on);
                 self.use_good(work, after);
             }
@@ -417,10 +455,11 @@ impl NetworkService {
                         let code = self.consensus_msg_receiver.busy();
                         self.answer_consensus_msg(work.0, channel, code, "checked");
                     }
+                    work.2.arrival.not_checked();
                     return;
                 }
                 self.answer(&mut work, Ignore);
-                self.hand_up(work);
+                self.hand_up(work, false);
             }
         }
     }
@@ -463,9 +502,15 @@ impl NetworkService {
         let view = crate::gossipsub::profile1::h2_message_view(message);
         // A vote has no certificate and moves no view: the engine would drop it.
         let vote = matches!(message, H2Message::Vote(_) | H2Message::CommitVote(_));
+        // For an engine that abstains its certificates show nothing new.
+        let abstaining = self
+            .message_checks
+            .as_ref()
+            .is_some_and(|checks| checks.marks.abstaining().is_some());
         if let (Some(checks), Some(signer)) =
             (self.message_checks.as_mut(), claimed_signer(message))
             && (vote
+                || abstaining
                 || checks
                     .far
                     .wait(signer, peer, view, (peer, member, item))
@@ -494,11 +539,43 @@ impl NetworkService {
             self.pass_on_again(&work, has_it);
         }
         if after.hand_up {
-            self.hand_up(work);
+            self.hand_up(work, true);
         }
     }
 
-    fn hand_up(&mut self, (source, _, item): Work) {
+    /// Shows the engine a view of this node's own signature while it abstains.
+    /// The message itself may be refused, dropped or known already.
+    fn show_own_view(&mut self, item: &Item) {
+        let message = &item.envelope.message;
+        if !item.own
+            || !self
+                .message_checks
+                .as_ref()
+                .is_some_and(|checks| checks.shows_own_view(message))
+        {
+            return;
+        }
+        let view = crate::gossipsub::profile1::h2_message_view(message);
+        let vote = own_vote(message);
+        if self.try_emit(NetworkEvent::OwnSignedView { view, vote }, true) == Backlogged::Kept {
+            if let Some(checks) = self.message_checks.as_mut() {
+                checks.own_shown[usize::from(vote)] = view;
+            }
+        } else {
+            item.arrival.not_checked();
+        }
+    }
+
+    /// Hands a message up; `checked` when its certificates were found good. One
+    /// that shows an abstaining engine more than all before is charged to no
+    /// peer's places.
+    fn hand_up(&mut self, (source, _, item): Work, checked: bool) {
+        let arrival = item.arrival;
+        let leads_to = leads_to(&item.envelope.message);
+        let more = self
+            .message_checks
+            .as_ref()
+            .is_some_and(|checks| checks.may_show_more(&item.envelope.message));
         let event = if let Some(request) = item.request {
             NetworkEvent::ConsensusMsgTimeout {
                 source,
@@ -516,7 +593,11 @@ impl NetworkService {
                 message: Box::new(item.envelope.message),
             }
         };
-        self.emit_event(event);
+        match (self.try_emit(event, more), &mut self.message_checks) {
+            (Backlogged::Kept, Some(checks)) if more && checked => checks.cert_shown = leads_to,
+            (Backlogged::Dropped | Backlogged::Lost, _) if more => arrival.not_checked(),
+            _ => {}
+        }
     }
 
     /// Sends a repeated Timeout of another member to every peer that serves
@@ -619,6 +700,23 @@ impl MessageChecks {
         }
     }
 
+    /// Whether `message` claims this node's own signature in a view higher than
+    /// any shown to the engine, which abstains.
+    fn shows_own_view(&self, message: &H2Message) -> bool {
+        let signer = claimed_signer(message);
+        signer.is_some()
+            && signer == self.marks.abstaining()
+            && crate::gossipsub::profile1::h2_message_view(message)
+                > self.own_shown[usize::from(own_vote(message))]
+    }
+
+    /// Whether the certificates of `message` lead further, if they hold, than all
+    /// that was shown to the engine, which abstains.
+    fn may_show_more(&self, message: &H2Message) -> bool {
+        self.marks.abstaining().is_some()
+            && leads_to(message) > self.cert_shown.max(self.marks.view())
+    }
+
     pub(super) fn engine(&self) -> Engine {
         Engine {
             view: self.marks.view(),
@@ -626,10 +724,12 @@ impl MessageChecks {
         }
     }
 
-    fn start(&mut self, work: Work) {
+    fn start(&mut self, mut work: Work) {
         self.running += 1;
         let (verifier, done) = (self.verifier.clone(), self.done_tx.clone());
         let engine_view = self.marks.view();
+        let abstaining = self.marks.abstaining();
+        let more = self.may_show_more(&work.2.envelope.message);
         tokio::task::spawn_blocking(move || {
             let check = || {
                 let item = &work.2;
@@ -642,23 +742,36 @@ impl MessageChecks {
                 } else {
                     verifier.sender(&item.envelope)
                 };
-                match sender {
-                    Checked::Good if far && !item.sender_checked => Found::FarSender,
+                let own = sender == Checked::Good
+                    && claimed_signer(message).is_some_and(|signer| abstaining == Some(signer));
+                let found = match sender {
+                    Checked::Good if far && !item.sender_checked => match more {
+                        true => Found::Far(verifier.certificates(&item.envelope)),
+                        false => Found::FarSender,
+                    },
                     Checked::Good => Found::All(verifier.certificates(&item.envelope)),
                     other => Found::All(other),
-                }
+                };
+                (found, own)
             };
             // A panic must not keep the place of this check for ever.
-            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+            let (found, own) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
                 .unwrap_or_else(|_| {
                     metrics::counter!("n42_message_checks_panicked_total").increment(1);
                     tracing::error!(target: "n42::net::checks", peer = %work.0,
                         "the check of a consensus message panicked; the message is not used");
-                    Found::All(Checked::BadCertificate)
+                    (Found::Panicked, false)
                 });
+            work.2.own = own;
             let _ = done.send((work, found));
         });
     }
+}
+
+/// Whether a message of a signer votes (a proposer votes for its block) and may
+/// stand for a lock; a Timeout and a NewView do not.
+const fn own_vote(message: &H2Message) -> bool {
+    !matches!(message, H2Message::Timeout(_) | H2Message::NewView(_))
 }
 
 const fn wrapped(identity: H2V4ChainIdentity, message: H2Message) -> H2V4Envelope {
