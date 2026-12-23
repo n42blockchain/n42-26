@@ -29,10 +29,16 @@
 //! mismatch, and 2 (a void proof) when fewer than `N42_REEXEC_MIN_LOADED`
 //! (default 256) compared blocks are loaded: matching empty blocks proves
 //! nothing about the leg's load.
+//!
+//! The last line counts the accounts each loaded block changed, from the
+//! node's stored change rows (line G of the common load counts from a mean of
+//! 0.85 accounts per transaction on). The rows must name exactly the accounts
+//! the serial execution changed; the fee recipient is not counted. With
+//! `N42_REEXEC_MIN_CHANGED=0.85` a lower mean, or no rows, exits 3.
 
 use alloy_consensus::BlockHeader as _;
 use alloy_genesis::Genesis;
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use evm2::evm::{AccountInfo, CacheDB, EmptyDB};
 use n42_execution::{N42EvmConfig, N42EvmFactory, restored_slots_env_key, restored_slots_for};
 use n42_node::{N42Node, qmdb_state};
@@ -42,10 +48,11 @@ use reth_evm::{
     execute::{BasicBlockExecutor, Executor},
 };
 use reth_provider::{
-    BlockHashReader, BlockNumReader, BlockReader, HeaderProvider, TransactionVariant,
+    BlockHashReader, BlockNumReader, BlockReader, ChangeSetReader, HeaderProvider,
+    TransactionVariant,
     providers::{ProviderFactoryBuilder, ReadOnlyConfig},
 };
-use std::{sync::Arc, time::Instant};
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 fn main() -> eyre::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -129,6 +136,9 @@ fn main() -> eyre::Result<()> {
     let min_loaded = env_u64("N42_REEXEC_MIN_LOADED", 256)?;
     let (mut min_txs, mut loaded, mut loaded_txs, mut loaded_min) =
         (u64::MAX, 0u64, 0u64, u64::MAX);
+    let min_changed: f64 =
+        std::env::var("N42_REEXEC_MIN_CHANGED").map_or(Ok(0.0), |v| v.parse())?;
+    let mut changed = Changed::default();
     let mut last_root = genesis_root;
     let mut pending: std::collections::VecDeque<(u64, Fields)> = Default::default();
     let mut parent_hash = {
@@ -252,6 +262,35 @@ fn main() -> eyre::Result<()> {
                 fields.compare(header, &mut bad);
             }
         }
+        if compare {
+            let stored: BTreeSet<Address> = provider
+                .account_block_changeset(number)?
+                .into_iter()
+                .map(|row| row.address)
+                .collect();
+            let serial: BTreeSet<Address> = output
+                .state
+                .state
+                .iter()
+                .filter(|(_, account)| account.info != account.original_info)
+                .map(|(address, _)| *address)
+                .collect();
+            let count = block.body().transactions.len() as u64;
+            if stored.is_empty() && !serial.is_empty() {
+                changed.without_rows += 1;
+            } else if stored != serial {
+                bad.push(format!(
+                    "changed accounts: {} stored, {} serial, {} not in both",
+                    stored.len(),
+                    serial.len(),
+                    stored.symmetric_difference(&serial).count()
+                ));
+            }
+            if count >= loaded_min_txs && !stored.is_empty() {
+                let fee = usize::from(stored.contains(&header.beneficiary()));
+                changed.add((stored.len() - fee) as f64 / count as f64);
+            }
+        }
         if compare && !bad.is_empty() {
             mismatches += 1;
             println!(
@@ -321,6 +360,14 @@ fn main() -> eyre::Result<()> {
         if loaded == 0 { 0 } else { loaded_min },
         mean(loaded_txs, loaded),
     );
+    println!(
+        "changed accounts per tx, from the stored rows, over {} loaded blocks: mean {:.3} lowest {:.3}; \
+         blocks without rows {}",
+        changed.blocks,
+        changed.mean(),
+        changed.lowest,
+        changed.without_rows
+    );
     if mismatches > 0 {
         std::process::exit(1);
     }
@@ -328,7 +375,40 @@ fn main() -> eyre::Result<()> {
         println!("VOID: {loaded} loaded blocks compared, fewer than {min_loaded}");
         std::process::exit(2);
     }
+    if min_changed > 0.0 && (changed.without_rows > 0 || changed.mean() < min_changed) {
+        println!("NOT LINE G: the mean must be {min_changed} at least, every block with its rows");
+        std::process::exit(3);
+    }
     Ok(())
+}
+
+/// Accounts changed per transaction, over the loaded blocks.
+#[derive(Default)]
+struct Changed {
+    blocks: u64,
+    sum: f64,
+    lowest: f64,
+    without_rows: u64,
+}
+
+impl Changed {
+    fn add(&mut self, ratio: f64) {
+        self.lowest = if self.blocks == 0 {
+            ratio
+        } else {
+            self.lowest.min(ratio)
+        };
+        self.blocks += 1;
+        self.sum += ratio;
+    }
+
+    fn mean(&self) -> f64 {
+        if self.blocks == 0 {
+            0.0
+        } else {
+            self.sum / self.blocks as f64
+        }
+    }
 }
 
 /// The five execution fields a header carries for an executed block.
