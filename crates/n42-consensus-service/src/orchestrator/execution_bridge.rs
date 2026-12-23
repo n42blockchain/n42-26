@@ -2782,6 +2782,10 @@ pub(super) async fn handle_built_payload(
             return;
         }
         metrics::counter!("n42_e1_early_permit_total").increment(1);
+        // `N42_COMMIT_AT_PERMIT` (off by default, a no-op otherwise): the
+        // state derived for this block is committed from here on, not behind
+        // the payload copies of the insert; the child's root job waits for it.
+        el.commit_own_block(hash);
         if build_on_output_enabled()
             && block_ready_tx
                 .send(super::PayloadBuildReady {

@@ -80,6 +80,12 @@ pub trait ExecutionLayer: Send + Sync + 'static {
     /// `payload` is left as it was.
     fn publish_own_block(&self, _payload: &mut ExecutionData) {}
 
+    /// The proposal of the own block `hash` was granted: this layer may start
+    /// committing the state it already derived for the block, ahead of the
+    /// block's insert. A hint that returns at once; the insert that follows
+    /// answers as without it. Nothing by default.
+    fn commit_own_block(&self, _hash: alloy_primitives::B256) {}
+
     /// Prepares the transactions the coming block is said to hold, in place
     /// of any list held before. A hint: it changes no answer of this layer.
     /// Nothing by default.

@@ -198,6 +198,52 @@ pub fn publish_at_finish() -> bool {
     *ON.get_or_init(|| std::env::var("N42_PUBLISH_AT_FINISH").is_ok_and(|v| v == "1"))
 }
 
+/// Whether an own block's QMDB candidate is committed as soon as its proposal
+/// is granted (`N42_COMMIT_AT_PERMIT=1`, perf branch only, off by default;
+/// `el::own_block::commit_early`), instead of behind the payload copies of
+/// its insert. The child's root job waits for that commit.
+pub fn commit_at_permit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_COMMIT_AT_PERMIT").is_ok_and(|v| v == "1"))
+}
+
+/// Why this node must not start with `N42_COMMIT_AT_PERMIT=1`, or `None` when
+/// it may (or the switch is off): a bench-only switch, never on a Profile-1
+/// genesis, and without effect unless the sharded own block is published
+/// before its insert.
+pub fn commit_at_permit_refusal(profile1_node: bool) -> Option<String> {
+    commit_at_permit_refusal_from(profile1_node, |name| std::env::var(name).ok())
+}
+
+fn commit_at_permit_refusal_from(
+    profile1_node: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let on = |name: &str| var(name).as_deref() == Some("1");
+    if !on("N42_COMMIT_AT_PERMIT") {
+        return None;
+    }
+    let refuse = |why: &str| Some(format!("N42_COMMIT_AT_PERMIT refused: {why}"));
+    if !on("N42_BENCH_UNSAFE") {
+        return refuse("a bench-only switch; set N42_BENCH_UNSAFE=1");
+    }
+    if profile1_node {
+        return refuse("the genesis is Profile 1");
+    }
+    for needed in [
+        "N42_BUILD_ON_OUTPUT",
+        "N42_LEADER_INSERT_EXECUTED",
+        "N42_E1_SHARDED_OUTPUT",
+        "N42_E1_HEADER_VOTE",
+        "N42_PUBLISH_AT_FINISH",
+    ] {
+        if !on(needed) {
+            return refuse(&format!("needs {needed}=1"));
+        }
+    }
+    None
+}
+
 /// Takes back an own block published at its finish whose insert refused it:
 /// nothing more is built on it.
 pub fn withdraw(hash: B256) {
@@ -653,6 +699,34 @@ mod tests {
         let parsed: alloy_consensus::Header = serde_json::from_value(ours).expect("a header");
         assert_eq!(parsed.hash_slow(), header.hash());
         assert_eq!(&parsed, header.header());
+    }
+
+    #[test]
+    fn commit_at_permit_is_refused_on_profile1_and_outside_its_bench_shape() {
+        const NEEDED: [&str; 7] = [
+            "N42_COMMIT_AT_PERMIT",
+            "N42_BENCH_UNSAFE",
+            "N42_BUILD_ON_OUTPUT",
+            "N42_LEADER_INSERT_EXECUTED",
+            "N42_E1_SHARDED_OUTPUT",
+            "N42_E1_HEADER_VOTE",
+            "N42_PUBLISH_AT_FINISH",
+        ];
+        let without = |missing: Option<&str>, profile1: bool| {
+            commit_at_permit_refusal_from(profile1, |name| {
+                (NEEDED.contains(&name) && Some(name) != missing).then(|| "1".to_string())
+            })
+        };
+        assert_eq!(without(None, false), None);
+        assert!(without(None, true).is_some_and(|why| why.contains("Profile 1")));
+        // The switch off: no refusal, whatever the genesis.
+        assert_eq!(without(Some("N42_COMMIT_AT_PERMIT"), true), None);
+        for missing in &NEEDED[1..] {
+            assert!(
+                without(Some(missing), false).is_some_and(|why| why.contains(missing)),
+                "{missing}"
+            );
+        }
     }
 
     fn sealed_on(parent: B256, number: u64, bundle: BundleState) -> Arc<SealedOutput> {

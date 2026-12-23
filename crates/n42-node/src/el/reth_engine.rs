@@ -125,6 +125,10 @@ impl ExecutionLayer for RethExecutionLayer {
         super::own_block::publish_early(payload);
     }
 
+    fn commit_own_block(&self, hash: alloy_primitives::B256) {
+        super::own_block::commit_early(hash);
+    }
+
     fn prepare_transactions_ahead(&self, list: n42_consensus_service::el::TransactionsAhead) {
         if let Some(ahead) = self.follower_import.as_ref().and_then(|import| import.ahead()) {
             ahead.offer(list);

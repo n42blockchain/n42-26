@@ -14,14 +14,15 @@
 //! produced the state root in that header. Any step that does not hold leaves
 //! the block to `newPayload`.
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::ExecutionData;
 use n42_tx_types::{Block, N42Primitives, Receipt};
 use reth_execution_types::BlockExecutionOutput;
 use reth_payload_primitives::BuiltPayloadExecutedBlock;
 use reth_primitives_traits::RecoveredBlock;
 use reth_trie_common::{HashedPostState, HashedStorage};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 type CachedExecution = (BlockExecutionOutput<Receipt>, Vec<Address>);
 
@@ -246,6 +247,153 @@ fn prepare(
     })
 }
 
+/// Commits the prepared QMDB candidate of the own block `hash`, if it stands
+/// on `parent_hash` and gave `state_root`.
+fn commit_candidate(
+    store: &crate::qmdb_state_root::Gov5QmdbStateRootStore,
+    hash: B256,
+    parent_hash: B256,
+    state_root: B256,
+) -> Result<(), &'static str> {
+    let Some(binding) = store.prepared_binding(parent_hash, state_root).ok().flatten() else {
+        return Err("no_bound_candidate");
+    };
+    let started = std::time::Instant::now();
+    let committed = store.commit_bound_candidate(parent_hash, hash, state_root, binding);
+    metrics::histogram!("n42_own_block_insert_ms", "stage" => "qmdb_commit")
+        .record(started.elapsed().as_secs_f64() * 1000.0);
+    if !matches!(committed, Ok(Some(root)) if root == state_root) {
+        tracing::warn!(target: "n42::el", %hash, ?committed, "own block's QMDB candidate was not committed");
+        return Err("qmdb_commit_refused");
+    }
+    Ok(())
+}
+
+/// A commit started at an own block's permit. `None` while it runs; then its
+/// outcome, or `Some(None)` when it never came to one (its thread did not
+/// start, or panicked) and the insert commits as it does without the switch.
+#[derive(Default)]
+struct EarlyCommit {
+    outcome: Mutex<Option<Option<Result<(), &'static str>>>>,
+    ended: Condvar,
+}
+
+impl EarlyCommit {
+    fn end(&self, outcome: Option<Result<(), &'static str>>) {
+        let mut held = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            *held = Some(outcome);
+        }
+        drop(held);
+        self.ended.notify_all();
+    }
+
+    fn wait(&self) -> Option<Result<(), &'static str>> {
+        let mut held = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(outcome) = *held {
+                return outcome;
+            }
+            held = self.ended.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Ends its commit without an outcome if nothing ended it before.
+struct EndOnDrop(Arc<EarlyCommit>);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end(None);
+    }
+}
+
+/// Commits started at the permit and not yet taken by their insert, oldest
+/// first.
+#[derive(Default)]
+struct EarlyCommits(Mutex<VecDeque<(B256, Arc<EarlyCommit>)>>);
+
+/// Early commits kept: one is taken by its block's insert, about a block
+/// later; one whose insert never comes is pushed out.
+const EARLY_KEPT: usize = 8;
+
+impl EarlyCommits {
+    /// Runs `commit` on a thread of its own for the block `hash`, unless one
+    /// was started for it before.
+    fn start(&self, hash: B256, commit: impl FnOnce() -> Result<(), &'static str> + Send + 'static) {
+        let entry = Arc::new(EarlyCommit::default());
+        {
+            let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if held.iter().any(|(known, _)| *known == hash) {
+                return;
+            }
+            held.push_back((hash, Arc::clone(&entry)));
+            while held.len() > EARLY_KEPT {
+                held.pop_front();
+            }
+        }
+        // Dropped with the closure when the thread does not start.
+        let end = EndOnDrop(entry);
+        let _ = std::thread::Builder::new()
+            .name("own-commit".into())
+            .spawn(move || {
+                // The whole guard, so a panic below ends the commit too.
+                let end = end;
+                let outcome = commit();
+                end.0.end(Some(outcome));
+            });
+    }
+
+    /// The outcome of the commit started for `hash`, once it ended. `None`:
+    /// there was none, or it came to no outcome.
+    fn join(&self, hash: &B256) -> Option<Result<(), &'static str>> {
+        let entry = {
+            let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let at = held.iter().position(|(known, _)| known == hash)?;
+            held.remove(at)?.1
+        };
+        entry.wait()
+    }
+}
+
+fn early_commits() -> &'static EarlyCommits {
+    static EARLY: OnceLock<EarlyCommits> = OnceLock::new();
+    EARLY.get_or_init(Default::default)
+}
+
+/// `N42_COMMIT_AT_PERMIT=1` (perf branch, off by default): starts the commit
+/// of the own block `hash`, whose proposal was just granted. The commit is
+/// the one [`prepare_sharded`] would make, from the header published for the
+/// child ([`publish_early`]); that insert then takes its outcome. Without a
+/// published header nothing is started.
+///
+/// The insert stays where it was, so the QMDB holds the block while the
+/// engine does not for longer than without the switch.
+pub(super) fn commit_early(hash: B256) {
+    if !enabled() || !crate::build_on_output::commit_at_permit() {
+        return;
+    }
+    let (Some(sealed), Some(store)) =
+        (crate::build_on_output::sealed(hash), crate::payload::builder_qmdb_store())
+    else {
+        return;
+    };
+    if crate::sharded_block::get(&hash).is_none() {
+        return;
+    }
+    let (parent_hash, state_root) = (sealed.header.parent_hash, sealed.header.state_root);
+    drop(sealed);
+    let granted = std::time::Instant::now();
+    early_commits().start(hash, move || {
+        let started_us = granted.elapsed().as_micros() as u64;
+        let outcome = commit_candidate(store, hash, parent_hash, state_root);
+        tracing::info!(target: "n42::el", %hash, ?outcome, started_us,
+            since_permit_ms = granted.elapsed().as_secs_f64() * 1000.0,
+            "N42_COMMIT_AT_PERMIT: own block's state committed ahead of its insert");
+        outcome
+    });
+}
+
 /// How long the insert of a block built with a sharded output waits for
 /// its whole output.
 const MATERIALIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -283,19 +431,17 @@ fn prepare_sharded(
     // A child can be built on this block from here on: its header hashes to
     // the block's hash and the state is the builder's.
     crate::build_on_output::publish_sharded(header.clone(), Arc::clone(&held.block));
-    let Some(binding) = store.prepared_binding(parent_hash, state_root).ok().flatten() else {
-        complete()?;
-        return Err("no_bound_candidate");
-    };
+    // A commit started at the permit is waited for, never run beside: while
+    // it runs, the store holds neither the candidate nor the block.
     let started = std::time::Instant::now();
-    let committed = store.commit_bound_candidate(parent_hash, hash, state_root, binding);
-    stage("qmdb_commit", started);
-    if !matches!(committed, Ok(Some(root)) if root == state_root) {
-        tracing::warn!(target: "n42::el", %hash, ?committed, "own block's QMDB candidate was not committed");
-        complete()?;
-        return Err("qmdb_commit_refused");
+    let early = early_commits().join(&hash);
+    if early.is_some() {
+        stage("early_commit_wait", started);
     }
+    let committed =
+        early.unwrap_or_else(|| commit_candidate(store, hash, parent_hash, state_root));
     complete()?;
+    committed?;
     let (output, senders) =
         reth_evm::payload_cache::take_payload_execution::<CachedExecution>(&hash).ok_or("no_builder_output")?;
     // Complete before the insert: the materializer filed it only after it
@@ -357,10 +503,121 @@ fn hashed_post_state(bundle: &reth_trie_common::bundle_state::BundleState) -> Ha
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{Address, U256};
+    use alloy_primitives::U256;
     use reth_trie_common::KeccakKeyHasher;
     use evm2::evm::AccountInfo;
     use reth_trie_common::bundle_state::BundleState;
+
+    /// A store on a base of one leaf, with the candidate of one block on it.
+    fn store_with_candidate()
+    -> (Arc<crate::qmdb_state_root::Gov5QmdbStateRootStore>, B256, B256) {
+        use n42_twig_core::qmdb_compat::{QmdbCompatTree, QmdbOperation};
+        let mut base = QmdbCompatTree::new();
+        base.set([1; 32], vec![1]);
+        let parent = B256::repeat_byte(0x10);
+        let store = crate::qmdb_state_root::Gov5QmdbStateRootStore::new(
+            parent,
+            B256::from(base.root()),
+            base.snapshot(),
+        )
+        .expect("a store");
+        let operations = vec![QmdbOperation { key: [2; 32], value: Some(vec![9]) }];
+        let root = store
+            .prepare_bound_candidate(parent, operations, B256::repeat_byte(0x71))
+            .expect("a candidate");
+        (Arc::new(store), parent, root)
+    }
+
+    /// The insert that comes while the commit started at the permit runs
+    /// waits for it and takes its outcome. A commit of its own at that moment
+    /// would find no candidate and hand the block to `newPayload`.
+    #[test]
+    fn an_insert_waits_for_the_commit_started_at_the_permit() {
+        let (store, parent, root) = store_with_candidate();
+        let hash = B256::repeat_byte(0x42);
+        let commits = EarlyCommits::default();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let (committed, held_back) = std::sync::mpsc::channel::<()>();
+        let running = Arc::clone(&store);
+        commits.start(hash, move || {
+            let outcome = commit_candidate(&running, hash, parent, root);
+            committed.send(()).expect("the test listens");
+            gate.recv().expect("the test lets it end");
+            outcome
+        });
+        held_back.recv().expect("the commit ran");
+        // The candidate is gone: what a second commit would answer now.
+        assert_eq!(commit_candidate(&store, hash, parent, root), Err("no_bound_candidate"));
+        std::thread::scope(|scope| {
+            let insert = scope.spawn(|| commits.join(&hash));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!insert.is_finished(), "the insert does not overtake the commit");
+            go.send(()).expect("the commit waits");
+            assert_eq!(insert.join().expect("the insert"), Some(Ok(())));
+        });
+        assert_eq!(store.root_for(hash).expect("the store"), Some(root));
+        // Taken once: another insert of the block commits as usual.
+        assert_eq!(commits.join(&hash), None);
+    }
+
+    /// The block committed early is the block committed at the insert.
+    #[test]
+    fn a_commit_at_the_permit_leaves_the_store_an_insert_leaves() {
+        let hash = B256::repeat_byte(0x42);
+        let (at_insert, parent, root) = store_with_candidate();
+        assert_eq!(commit_candidate(&at_insert, hash, parent, root), Ok(()));
+        let (at_permit, _, same_root) = store_with_candidate();
+        assert_eq!(same_root, root);
+        let commits = EarlyCommits::default();
+        let running = Arc::clone(&at_permit);
+        commits.start(hash, move || commit_candidate(&running, hash, parent, root));
+        assert_eq!(commits.join(&hash), Some(Ok(())));
+        for store in [&at_insert, &at_permit] {
+            assert_eq!(store.root_for(hash).expect("the store"), Some(root));
+        }
+        // A child gets the same root on either.
+        let child = |store: &crate::qmdb_state_root::Gov5QmdbStateRootStore| {
+            store
+                .prepare_bound_candidate(
+                    hash,
+                    vec![n42_twig_core::qmdb_compat::QmdbOperation {
+                        key: [3; 32],
+                        value: Some(vec![7]),
+                    }],
+                    B256::repeat_byte(0x72),
+                )
+                .expect("a child's candidate")
+        };
+        assert_eq!(child(&at_insert), child(&at_permit));
+    }
+
+    /// A refused commit reaches the insert as the refusal it would have got
+    /// itself; one that panicked leaves the commit to the insert.
+    #[test]
+    fn a_refused_commit_is_reported_and_a_panicked_one_left_to_the_insert() {
+        let (store, parent, _) = store_with_candidate();
+        let (refused, panicked) = (B256::repeat_byte(0x43), B256::repeat_byte(0x44));
+        let commits = EarlyCommits::default();
+        commits.start(refused, move || commit_candidate(&store, refused, parent, B256::ZERO));
+        assert_eq!(commits.join(&refused), Some(Err("no_bound_candidate")));
+        commits.start(panicked, || panic!("a commit that dies"));
+        assert_eq!(commits.join(&panicked), None);
+    }
+
+    /// Started once per block, and bounded when inserts never come.
+    #[test]
+    fn early_commits_are_started_once_and_bounded() {
+        let commits = EarlyCommits::default();
+        let hash = B256::repeat_byte(1);
+        commits.start(hash, || Ok(()));
+        commits.start(hash, || Err("started twice"));
+        assert_eq!(commits.join(&hash), Some(Ok(())));
+        for n in 0..=EARLY_KEPT as u8 {
+            commits.start(B256::repeat_byte(n), || Ok(()));
+        }
+        assert_eq!(commits.0.lock().expect("the list").len(), EARLY_KEPT);
+        assert_eq!(commits.join(&B256::ZERO), None, "the oldest was pushed out");
+    }
 
     #[test]
     fn parallel_hashed_post_state_matches_reth() {
