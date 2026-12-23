@@ -368,15 +368,17 @@ fn open_native_header_store(
     Ok(Some(store))
 }
 
-/// Native headers the registry no longer holds are unrecoverable; a sweep
-/// never looks further back than it can hold.
+/// How far back a sweep looks: as far as the registry can hold.
 const NATIVE_HEADER_SWEEP_BLOCKS: u64 = 8192;
 
-/// Appends the remembered native headers of `blocks` (number, hash) that the
-/// store lacks, in one write. Returns (written, not remembered).
+/// Appends the native headers of `blocks` (number, hash) that the store lacks,
+/// in one write: the remembered one, else the one made from reth's `header`,
+/// as the registry may have let it go in a long stall. Returns (written, not
+/// found).
 fn persist_native_headers(
     store: &n42_consensus_service::native_header_store::NativeHeaderStore,
     blocks: impl IntoIterator<Item = (u64, B256)>,
+    header: impl Fn(B256) -> Option<alloy_consensus::Header>,
 ) -> (usize, usize) {
     let mut batch: Vec<(u64, Arc<[u8]>)> = Vec::new();
     let mut missing = 0;
@@ -386,7 +388,10 @@ fn persist_native_headers(
         }
         match n42_consensus::cached_gov5_native_header_rlp(&hash) {
             Some(raw) if alloy_primitives::keccak256(&raw) == hash => batch.push((number, raw)),
-            _ => missing += 1,
+            _ => match header(hash).and_then(|header| serving_native_header(&header, hash).ok()) {
+                Some(raw) => batch.push((number, raw.into())),
+                None => missing += 1,
+            },
         }
     }
     let written = match store.append_batch(batch.iter().map(|(number, raw)| (*number, raw.as_ref()))) {
@@ -401,7 +406,7 @@ fn persist_native_headers(
 
 /// Keeps the native header store complete for the canonical chain: every
 /// block reth makes canonical (live commits, range catch-up, AM35 journal
-/// replay) has its header appended while the registry still holds it. A
+/// replay) has its header appended. A
 /// lagged subscription and the start are covered by a sweep over the last
 /// [`NATIVE_HEADER_SWEEP_BLOCKS`] canonical blocks.
 fn spawn_native_header_persister<N>(
@@ -420,7 +425,7 @@ fn spawn_native_header_persister<N>(
         let blocks = (from..=best)
             .filter_map(|number| provider.block_hash(number).ok().flatten().map(|hash| (number, hash)))
             .collect::<Vec<_>>();
-        persist_native_headers(store, blocks)
+        persist_native_headers(store, blocks, |hash| provider.header(hash).ok().flatten())
     };
     task_executor.spawn_critical_task(
         "n42-profile1-native-header-store",
@@ -444,13 +449,19 @@ fn spawn_native_header_persister<N>(
                     committed
                         .blocks_iter()
                         .map(|block| (block.header().number, block.hash())),
+                    |hash| {
+                        committed
+                            .blocks_iter()
+                            .find(|block| block.hash() == hash)
+                            .map(|block| block.header().clone())
+                    },
                 );
                 if missing > 0 {
                     warn!(
                         target: "n42::profile1",
                         missing,
                         tip = committed.tip().header().number,
-                        "native header store: canonical blocks without a remembered native header"
+                        "native header store: canonical blocks whose native header is neither remembered nor made from reth's"
                     );
                 }
             }
@@ -6009,6 +6020,43 @@ mod consensus_msg_member_tests {
             1,
             "the member flag is wired once"
         );
+    }
+}
+
+#[cfg(test)]
+mod native_header_persister_tests {
+    use super::*;
+
+    /// A block whose native header nobody remembers any more gets into the
+    /// store all the same, made from reth's header; a wrong one does not.
+    #[test]
+    fn a_forgotten_header_is_made_from_reths() {
+        let native = n42_chainspec::profile1::Profile1Header {
+            header: alloy_consensus::Header {
+                number: 77,
+                gas_used: 1,
+                ..Default::default()
+            },
+            mobile_registry_root: B256::ZERO,
+        };
+        let hash = native.hash();
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(
+            dir.path().join("h.store"),
+        )
+        .unwrap();
+        let other = alloy_consensus::Header::default();
+        for (reths, result) in [
+            (None, (0, 1)),
+            (Some(other), (0, 1)),
+            (Some(native.header.clone()), (1, 0)),
+        ] {
+            assert_eq!(
+                persist_native_headers(&store, [(77, hash)], |_| reths.clone()),
+                result
+            );
+        }
+        assert_eq!(store.get(&hash).unwrap(), native.encode());
     }
 }
 

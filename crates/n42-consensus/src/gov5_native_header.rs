@@ -486,8 +486,9 @@ pub fn gov5_native_header_rlp(hash: &B256) -> Option<Arc<[u8]>> {
     (keccak256(&raw) == *hash).then(|| Arc::from(raw))
 }
 
-/// The header of a block this node made canonical, from the durable store
-/// alone: unlike the registry, that one holds no header merely received.
+/// A header from the durable store alone. Unlike the registry, that one holds
+/// no header merely received: it has the blocks this node made canonical and
+/// the certified ones a snapshot import wrote.
 pub fn stored_profile1_header(hash: &B256) -> Option<n42_chainspec::profile1::Profile1Header> {
     let raw = backend().get()?.load(hash)?;
     let decoded = n42_chainspec::profile1::Profile1Header::decode(&raw).ok()?;

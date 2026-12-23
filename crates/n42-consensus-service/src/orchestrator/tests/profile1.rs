@@ -1657,13 +1657,53 @@ async fn journal_replay_admits_a_child_of_a_persisted_block_above_the_seeded_hea
 
     // Neither the gate nor a store has block 1: the journal's copy serves.
     let (_, fresh) = v1();
-    orch.profile1 = Some(fresh.with_executed(|_| None));
+    orch.profile1 = Some(fresh.with_stored(|_| None));
     assert!(orch.profile1_admit_hash(block2, Some(&f.block2), "test"));
     // Without a journal the parent stays unknown.
     let (_, fresh) = v1();
-    orch.profile1 = Some(fresh.with_executed(|_| None));
+    orch.profile1 = Some(fresh.with_stored(|_| None));
     orch.block_journal = None;
     assert!(!orch.profile1_admit_hash(block2, Some(&f.block2), "test"));
+}
+
+/// A block on a lock that has uncommitted ancestors: memory and the store have
+/// let two of them go, and the walk to the QC's block finds them in the journal.
+#[tokio::test]
+async fn the_walk_to_the_qcs_block_finds_uncommitted_blocks_in_the_journal() {
+    use crate::block_journal::{BLOCK_JOURNAL_FILE, BlockJournal};
+    let chain = crate::profile1_reth_gate::tests::stalled_chain(5);
+    let certified = chain[0].hash();
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, _) = BlockJournal::open(dir.path().join(BLOCK_JOURNAL_FILE)).unwrap();
+    journal.set_persisted_chain(Arc::new(crate::block_journal::FnPersistedChain::new(
+        || Some(1),
+        move |number| (number == 1).then_some(certified),
+    )));
+    for (block, view) in chain[1..3].iter().zip(2..) {
+        let (_, data) = block_data(&block.encode(), view);
+        journal.note_lineage(block.hash(), block.header.parent_hash, block.header.number);
+        journal.stage_data(block.hash(), view, bincode::serialize(&data).unwrap().into());
+    }
+    let (_, gate) = v1();
+    let mut orch = profile1_orchestrator(gate).with_block_journal(Arc::new(journal));
+    let journal = orch.block_journal.clone().unwrap();
+    let tip = chain[4].encode();
+    let admit = |orch: &mut ConsensusService| {
+        let (_, gate) = v1();
+        let mut gate = gate.with_stored(|_| None);
+        gate.seed(chain[3].clone());
+        orch.profile1 = Some(gate);
+        orch.profile1_admit_hash(chain[4].hash(), Some(&tip), "test")
+    };
+    let durable = |at: usize| {
+        let written = journal.ensure_durable(chain[at].hash()).unwrap();
+        assert!(matches!(written, crate::block_journal::Durability::Durable(_)));
+    };
+    assert!(!admit(&mut orch), "nothing is durable yet");
+    durable(1);
+    assert!(!admit(&mut orch), "one of the two");
+    durable(2);
+    assert!(admit(&mut orch));
 }
 
 /// VIEW 816 (mx7702b): the live proposal block reached execution through

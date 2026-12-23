@@ -204,7 +204,7 @@ impl Profile1HeaderCheck for Profile1ConsensusGate {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloy_primitives::hex;
     use n42_chainspec::profile1::profile1_chain_spec;
@@ -481,18 +481,26 @@ mod tests {
         assert_eq!(parent.header.number, views.len() as u64);
     }
 
+    /// `length` blocks from view 1 on, of which the first alone is certified:
+    /// every later one carries its QC.
+    pub(crate) fn stalled_chain(length: u64) -> Vec<Profile1Header> {
+        let f = fixture();
+        let (_, _, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let mut chain = vec![child(&f, &f.gate, &genesis, 1, None)];
+        for view in 2..=length {
+            let qc = Some((1, chain[0].hash()));
+            chain.push(child(&f, &f.gate, chain.last().unwrap(), view, qc));
+        }
+        chain
+    }
+
     /// The import gate's walk to a QC's block goes on through headers that
     /// only the store has; without them it stays undecided.
     #[test]
     fn the_ancestry_walk_goes_on_through_stored_headers() {
         static STORED: std::sync::OnceLock<Vec<Profile1Header>> = std::sync::OnceLock::new();
-        let f = fixture();
         let (_, config, genesis) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
-        let mut chain = vec![child(&f, &f.gate, &genesis, 1, None)];
-        for view in 2..=4 {
-            let qc = Some((1, chain[0].hash()));
-            chain.push(child(&f, &f.gate, chain.last().unwrap(), view, qc));
-        }
+        let mut chain = stalled_chain(4);
         let tip = chain.pop().unwrap();
         let parent = chain.last().unwrap().clone();
         STORED.set(chain).unwrap();
@@ -500,7 +508,7 @@ mod tests {
             let mut gate =
                 crate::profile1_header::Profile1ImportGate::new(&config, genesis.clone())
                     .unwrap()
-                    .with_executed(executed);
+                    .with_stored(executed);
             gate.seed(parent.clone());
             gate.admit(tip.clone())
         };

@@ -734,7 +734,7 @@ pub fn log_profile1_refusal(hash: B256, path: &'static str, refusal: &Profile1Re
 }
 
 /// Admitted headers kept in memory. One that is no longer among them is read
-/// from the store by its hash ([`executed_header`]).
+/// from the store by its hash ([`Profile1ImportGate::holds`]).
 const PROFILE1_GATE_CAPACITY: usize = 4096;
 /// How far back the B1 ancestry walk looks for the QC's block.
 pub const PROFILE1_ANCESTRY_DEPTH: usize = 256;
@@ -791,12 +791,11 @@ pub(crate) fn b1_ancestry_by(
     B1Ancestry::Undecided(cursor)
 }
 
-/// The header of a block this node executed, so admitted before: from the
-/// header registry or its durable store.
+/// The header of a block this node executed, from the registry. The registry
+/// alone is no proof: it remembers headers merely received.
 fn executed_header(hash: &B256) -> Option<Profile1Header> {
     n42_consensus::executed_fields(hash)
         .and_then(|_| n42_consensus::remembered_profile1_header(hash))
-        .or_else(|| n42_consensus::stored_profile1_header(hash))
 }
 
 /// The import gate of a Profile-1 node: every block header passes
@@ -814,7 +813,9 @@ pub struct Profile1ImportGate {
     order: std::collections::VecDeque<B256>,
     refused: std::collections::HashMap<B256, Profile1Refusal>,
     clock: fn() -> u64,
-    /// Where a header that is not in `admitted` is looked for.
+    /// Where a header that is not in `admitted` is looked for: the durable
+    /// store, then the blocks executed here.
+    stored: fn(&B256) -> Option<Profile1Header>,
     executed: fn(&B256) -> Option<Profile1Header>,
     /// This validator's BLS key, with which its blocks are sealed (B2);
     /// `None` on a node that does not produce.
@@ -852,6 +853,7 @@ impl Profile1ImportGate {
             order: Default::default(),
             refused: Default::default(),
             clock: unix_now,
+            stored: n42_consensus::stored_profile1_header,
             executed: executed_header,
             seal_key: None,
         };
@@ -877,25 +879,44 @@ impl Profile1ImportGate {
         self
     }
 
-    /// Replaces the lookup of executed blocks' headers; for tests.
+    /// Replaces the lookups outside the gate's memory; for tests.
     #[cfg(test)]
-    pub(crate) fn with_executed(mut self, executed: fn(&B256) -> Option<Profile1Header>) -> Self {
-        self.executed = executed;
+    pub(crate) fn with_stored(mut self, stored: fn(&B256) -> Option<Profile1Header>) -> Self {
+        self.stored = stored;
+        self.executed = |_| None;
         self
     }
 
-    /// Whether the gate holds `hash`, reading it back when this node executed
-    /// the block and memory has let it go.
-    pub(crate) fn holds(&mut self, hash: B256) -> bool {
+    /// Whether the gate holds `hash`, reading it back when memory has let it
+    /// go. A block of this node's own is executed before any gate sees it, so
+    /// its result is no proof that it was admitted.
+    fn holds(&mut self, hash: B256) -> bool {
         if self.admitted.contains_key(&hash) {
             return true;
         }
-        let Some(header) = (self.executed)(&hash).filter(|header| header.hash() == hash) else {
+        if self.refused.contains_key(&hash) {
+            return false;
+        }
+        let Some(header) = (self.stored)(&hash)
+            .or_else(|| (self.executed)(&hash).filter(|header| !self.sealed_here(header)))
+            .filter(|header| header.hash() == hash)
+        else {
             return false;
         };
         metrics::counter!("n42_profile1_headers_read_back_total").increment(1);
         self.remember(hash, header);
         true
+    }
+
+    /// Whether the gate refused `hash` for good.
+    pub(crate) fn refuses(&self, hash: &B256) -> bool {
+        self.refused.contains_key(hash)
+    }
+
+    fn sealed_here(&self, header: &Profile1Header) -> bool {
+        self.seal_key
+            .as_ref()
+            .is_some_and(|key| header.verify_seal(&key.public_key()).is_ok())
     }
 
     /// The slot grid the gate checks timestamps against (A17, AM27).
@@ -1001,6 +1022,7 @@ impl Profile1ImportGate {
             admitted
                 .get(hash)
                 .map(of)
+                .or_else(|| (self.stored)(hash).as_ref().map(of))
                 .or_else(|| (self.executed)(hash).as_ref().map(of))
         };
         let is_ancestor = |target: B256| {
@@ -1066,8 +1088,10 @@ impl Profile1ImportGate {
             }
             None => match n42_consensus::gov5_native_header_rlp(&hash) {
                 Some(raw) => self.admit_raw(hash, &raw),
-                None if self.holds(hash) => Ok(hash),
-                None => Err(Profile1Refusal::HeaderUnknown(hash)),
+                None => self
+                    .header(&hash)
+                    .map(|_| hash)
+                    .ok_or(Profile1Refusal::HeaderUnknown(hash)),
             },
         }
     }
@@ -1080,16 +1104,13 @@ impl Profile1ImportGate {
         if self.admitted.contains_key(&hash) {
             return true;
         }
-        let Some(key) = self.seal_key.clone() else {
+        if self.seal_key.is_none() {
             return false;
-        };
+        }
         let Some(header) = n42_consensus::remembered_profile1_header(&hash) else {
             return false;
         };
-        if header.verify_seal(&key.public_key()).is_err() {
-            return false;
-        }
-        self.admit(header).is_ok()
+        self.sealed_here(&header) && self.admit(header).is_ok()
     }
 
     /// Admits the header of a block decoded from the gov5 wire with
@@ -1813,7 +1834,7 @@ mod tests {
         let flooded = |executed: fn(&B256) -> Option<Profile1Header>| {
             let mut gate = Profile1ImportGate::new(&config, f.genesis.clone())
                 .unwrap()
-                .with_executed(executed);
+                .with_stored(executed);
             gate.admit(f.block1.clone()).unwrap();
             for number in 0..PROFILE1_GATE_CAPACITY as u64 + 10 {
                 let mut sibling = f.block1.clone();
@@ -1842,6 +1863,67 @@ mod tests {
             flooded(stored).check_vote_view(&f.block1.hash(), 1, 0),
             Err(Profile1Refusal::HeaderUnknown(_))
         ));
+    }
+
+    /// A leader's own block is executed before any gate sees it. If the gate
+    /// refuses it, its result makes it neither a block to vote on nor a parent;
+    /// a gate that did not seal it takes a filed result as the proof it is.
+    #[test]
+    fn an_own_block_the_gate_refuses_is_not_read_back() {
+        let f = Fixture::load();
+        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let hex_key = f.vector["validators"][1]["blsSecretKey"].as_str().unwrap();
+        let bytes: [u8; 32] = hex::decode(hex_key.trim_start_matches("0x"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let key = std::sync::Arc::new(n42_primitives::BlsSecretKey::from_bytes(&bytes).unwrap());
+        let mut wrong = f.block1.clone();
+        wrong.header.timestamp += 1;
+        wrong.seal(&key).unwrap();
+        let hash = wrong.hash();
+        n42_consensus::remember_gov5_native_header(&wrong.encode());
+        let gate = || Profile1ImportGate::new(&config, f.genesis.clone()).unwrap();
+        assert!(!gate().holds(hash), "a header merely received");
+        let fields = n42_consensus::ExecutedFields::carried_by(&wrong.header);
+        n42_consensus::remember_executed_fields(hash, fields).unwrap();
+        assert!(gate().holds(hash), "executed here, sealed by another");
+
+        let mut sealer = gate().with_seal_key(key);
+        let mut child = f.block2.clone();
+        child.header.parent_hash = hash;
+        assert!(matches!(
+            sealer.admit(child),
+            Err(Profile1Refusal::ParentUnknown { .. })
+        ));
+        for _ in 0..2 {
+            assert!(!sealer.admit_own_sealed(hash));
+            assert!(matches!(
+                sealer.check_vote(&hash),
+                Err(Profile1Refusal::HeaderUnknown(_))
+            ));
+        }
+    }
+
+    /// The lookup as a node runs it: from the installed store.
+    #[test]
+    fn a_header_of_the_installed_store_is_held() {
+        let f = Fixture::load();
+        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let mut header = f.block1.clone();
+        header.header.gas_used = 123_457;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) =
+            crate::native_header_store::NativeHeaderStore::open(dir.path().join("h.store"))
+                .unwrap();
+        store.append(1, &header.encode()).unwrap();
+        assert!(
+            n42_consensus::install_native_header_backend(std::sync::Arc::new(store)),
+            "no other test of this binary installs one"
+        );
+        let mut gate = Profile1ImportGate::new(&config, f.genesis.clone()).unwrap();
+        assert!(gate.holds(header.hash()));
+        assert!(!gate.holds(f.block2.hash()));
     }
 
     /// B6 / A8: block N's withdrawalsRoot is the rewards root of
