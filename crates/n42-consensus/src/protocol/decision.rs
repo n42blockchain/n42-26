@@ -13,6 +13,7 @@ impl ConsensusEngine {
     fn adopt_stale_decide_qc(&mut self, decide: &Decide) {
         let current_view = self.round_state.current_view();
         if decide.commit_qc.view <= self.round_state.locked_qc().view {
+            self.keep_commit_while_abstaining(&decide.commit_qc);
             tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
             return;
         }

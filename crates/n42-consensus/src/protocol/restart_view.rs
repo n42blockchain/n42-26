@@ -578,6 +578,7 @@ impl ConsensusEngine {
         self.recheck_unverified_at_restore()?;
         let result = entry(self);
         self.recheck_unverified_at_restore()?;
+        self.try_end_abstention();
         result
     }
 
@@ -592,8 +593,8 @@ impl ConsensusEngine {
         if let Some(error) = self.restore_corruption() {
             return Err(error);
         }
-        // Ruling 52 (h). The callers don't come here while abstaining; this
-        // is the one place that no signature gets round.
+        // Ruling 52 (h). The callers don't come here while abstaining; only a
+        // view report is signed elsewhere, with the same check.
         if self.round_state.abstaining() {
             return Err(ConsensusError::VoteLogFsync(
                 "this node abstains and signs nothing".to_string(),

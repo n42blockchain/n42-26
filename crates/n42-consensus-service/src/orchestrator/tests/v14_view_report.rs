@@ -439,11 +439,9 @@ async fn v14_1_no_end_of_the_abstention_without_the_lock() {
     assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
     assert_eq!(load_durable_lock(&path).unwrap(), None);
     std::fs::remove_dir(&lock).unwrap();
-    // The next event tries again.
+    // The timer alone tries again: no message may come any more.
     let engine = &mut requester.orch.engine;
-    engine
-        .process_event(ConsensusEvent::BlockImported(committed.block_hash))
-        .unwrap();
+    engine.on_timeout().unwrap();
     assert!(!engine.is_abstaining());
     assert_eq!(load_vote_log(&path).unwrap().vote_floor, 9);
     assert_eq!(load_durable_lock(&path).unwrap(), Some(committed));

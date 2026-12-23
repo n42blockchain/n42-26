@@ -544,6 +544,8 @@ pub struct ConsensusEngine {
     /// abstention ends with a commit above it (ruling 52 (h)). Not kept over a
     /// restart, which collects again.
     pub(super) collected_floor: Option<ViewNumber>,
+    /// The verified CommitQCs above that floor seen while abstaining, by view.
+    pub(super) abstention_commits: std::collections::BTreeMap<ViewNumber, QuorumCertificate>,
     /// V14-1: the highest-view TC this engine formed or verified, served in
     /// view reports next to the lock and the CommitQC.
     pub(super) highest_verified_tc: Option<n42_primitives::consensus::TimeoutCertificate>,
@@ -667,6 +669,7 @@ impl ConsensusEngine {
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             collected_floor: None,
+            abstention_commits: Default::default(),
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
@@ -802,6 +805,7 @@ impl ConsensusEngine {
             round1_vote_justify_views: BoundedFifoMap::new(16),
             last_abstain_log: None,
             collected_floor: None,
+            abstention_commits: Default::default(),
             highest_verified_tc: None,
             view_entry: Default::default(),
             view_timer_anchor: None,
@@ -1325,6 +1329,7 @@ impl ConsensusEngine {
     pub(super) fn note_verified_qc(&mut self, qc: &QuorumCertificate) {
         self.note_verified_binding(qc.block_hash, qc.view);
         self.keep_certificate_while_abstaining(qc);
+        self.keep_commit_while_abstaining(qc);
     }
 
     /// AM38 item 1 (N3/N7): adopts the QCs a late message carries. A
@@ -1379,6 +1384,7 @@ impl ConsensusEngine {
         let view = self.round_state.current_view();
         let enters = qc.view > view;
         if qc.view == 0 || (!enters && qc.view <= self.round_state.locked_qc().view) {
+            self.keep_commit_while_abstaining(qc);
             return;
         }
         let verified = if prepare_only {
@@ -13580,6 +13586,134 @@ mod tests {
             .process_event(ConsensusEvent::BlockImported(block_hash))
             .unwrap();
         assert!(!engine.is_abstaining());
+    }
+
+    /// The next message is ahead of the Decide, so the view of the commit is left
+    /// and the lock is at it already. The commit still ends the abstention, whatever
+    /// brings it: no later one may come without this member's vote.
+    #[test]
+    fn v14_1_a_commit_of_a_view_already_left_ends_the_abstention() {
+        for by_decide in [true, false] {
+            let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+            engine.abstain_without_vote_floor();
+            engine.adopt_view_report_floor(2).unwrap();
+            let block_hash = B256::repeat_byte(5);
+            engine
+                .process_event(ConsensusEvent::BlockImported(block_hash))
+                .unwrap();
+            let prepare_qc = build_test_prepare_qc(5, block_hash, &sks, &vs, &[0, 1, 2]);
+            engine.adopt_view_report_qc(&prepare_qc).unwrap();
+            assert_eq!((engine.current_view(), engine.locked_qc().view), (6, 5));
+            assert!(engine.is_abstaining(), "a PrepareQC is no commit");
+            let commit_qc = build_test_commit_qc(5, block_hash, &sks, &vs, &[0, 1, 2]);
+            if by_decide {
+                engine
+                    .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
+                        n42_primitives::consensus::Decide {
+                            view: 5,
+                            block_hash,
+                            commit_qc: commit_qc.clone(),
+                            validator_changes_hash: B256::ZERO,
+                        },
+                    )))
+                    .unwrap();
+            } else {
+                engine.adopt_verified_qc(&commit_qc).unwrap();
+            }
+            assert!(!engine.is_abstaining(), "by_decide {by_decide}");
+            assert_eq!(engine.durable_locked_qc(), &commit_qc);
+            assert_eq!(engine.vote_floor(), 6);
+        }
+    }
+
+    /// Imports run a block behind the commits: the block of the last commit is
+    /// never here, that of the one before is.
+    #[test]
+    fn v14_1_a_commit_before_the_last_one_ends_the_abstention() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.abstain_without_vote_floor();
+        engine.adopt_view_report_floor(2).unwrap();
+        for view in [3u64, 4] {
+            let block_hash = B256::repeat_byte(view as u8);
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
+                    n42_primitives::consensus::Decide {
+                        view,
+                        block_hash,
+                        commit_qc: build_test_commit_qc(view, block_hash, &sks, &vs, &[0, 1, 2]),
+                        validator_changes_hash: B256::ZERO,
+                    },
+                )))
+                .unwrap();
+        }
+        assert!(engine.is_abstaining());
+        engine
+            .process_event(ConsensusEvent::BlockImported(B256::repeat_byte(3)))
+            .unwrap();
+        assert!(!engine.is_abstaining());
+        assert_eq!(engine.locked_qc().view, 4, "the lock never falls");
+        assert_eq!(engine.vote_floor(), 5);
+    }
+
+    /// The kept commits are bounded, and the lowest stay.
+    #[test]
+    fn v14_1_the_commits_kept_while_abstaining_are_bounded() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.abstain_without_vote_floor();
+        engine.adopt_view_report_floor(2).unwrap();
+        for view in (3..=70u64).rev() {
+            let qc = build_test_commit_qc(view, B256::repeat_byte(view as u8), &sks, &vs, &[0, 1, 2]);
+            engine.adopt_verified_qc(&qc).unwrap();
+        }
+        let kept: Vec<u64> = engine.abstention_commits.keys().copied().collect();
+        assert_eq!(kept, (3..=66).collect::<Vec<u64>>());
+        engine.adopt_view_report_floor(64).unwrap();
+        assert!(engine.abstention_commits.is_empty(), "the floor covers view 71");
+    }
+
+    /// An abstaining member that leads the next view forms the TC and enters, and
+    /// signs no NewView.
+    #[test]
+    fn v14_1_an_abstaining_leader_enters_by_the_tc_it_forms() {
+        // Leader of view 2 is member 2.
+        let (mut engine, sks, _, mut rx) = make_engine(4, 2);
+        engine.abstain_without_vote_floor();
+        engine.on_timeout().unwrap();
+        for sender in [0u32, 1, 3] {
+            let signature = sks[sender as usize].sign(&timeout_signing_message(1));
+            engine
+                .process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(
+                    TimeoutMessage {
+                        view: 1,
+                        high_qc: QuorumCertificate::genesis(),
+                        sender,
+                        signature,
+                    },
+                )))
+                .unwrap();
+        }
+        assert_eq!(engine.current_view(), 2);
+        let sent = drain(&mut rx);
+        assert!(
+            !sent.iter().any(|output| matches!(
+                output,
+                EngineOutput::BroadcastMessage(_) | EngineOutput::SendToValidator(..)
+            )),
+            "{sent:?}"
+        );
+    }
+
+    /// A marked empty vote log beside a lock: a start that abstains leaves "floor
+    /// unknown" in the vote log, so that the next start abstains too.
+    #[test]
+    fn hold_votes_through_writes_no_floor_while_abstaining() {
+        let (mut engine, _, _, _rx) = make_engine(4, 0);
+        let log = Arc::new(RecordingVoteLog::default());
+        engine.set_vote_log(log.clone());
+        engine.abstain_without_vote_floor();
+        engine.hold_votes_through(9).unwrap();
+        assert!(engine.is_abstaining());
+        assert!(log.0.lock().unwrap().is_empty());
     }
 
     /// An abstaining member that a certificate brought to view 16 takes the

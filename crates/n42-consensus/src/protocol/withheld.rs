@@ -99,6 +99,10 @@ impl ConsensusEngine {
             block_hash = %qc.block_hash,
             "ruling 52: the block of the restored certificate is not durable here; the certificate is withheld and no view report is sent until the block is"
         );
+        // With an operator floor the vote record may be lost, and with it a lock on
+        // this block; the node still signs Timeouts with its older durable lock.
+        // Silence until the block is here waits for ruling 52 (i), the operator's
+        // word for a lost block: without it there would be no way out.
         self.view_entry.withheld = Some(WithheldCertificate { cert });
         self.view_entry.best = None;
         self.offer_held_certificates();
