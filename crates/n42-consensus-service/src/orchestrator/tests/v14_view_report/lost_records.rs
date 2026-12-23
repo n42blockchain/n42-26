@@ -667,6 +667,30 @@ async fn v14_1_a_higher_floor_stops_a_recorded_vote_that_was_not_sent() {
     }
 }
 
+/// Rule 5e across a restart: the member got PrepareQC(16) in view 16, stops while it
+/// still abstains, and takes a floor from the reports after the start. The QC is in
+/// the entry record, so the floor covers view 17.
+#[tokio::test]
+async fn v14_1_a_certificate_got_while_abstaining_counts_after_a_restart() {
+    for given in [0, 15, 16] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = log_of(&dir, 1);
+        let mut member = tenure8_member(1, &path, None);
+        enter(&mut member, 9);
+        assert_eq!(votes_for(&mut member, "A"), 0);
+        assert_eq!(member.orch.engine.current_view(), 16);
+        drop(member);
+        let mut member = tenure8_member(1, &path, None);
+        assert!(member.orch.engine.is_abstaining());
+        assert_eq!(member.orch.engine.durable_entry_enter(), 17);
+        let floor = member.orch.engine.adopt_view_report_floor(given).unwrap();
+        assert_eq!(floor, Some(17), "floor {given}");
+        let sent = offer(&mut member, 17, &vote_qc_for(16, block("A")), block("C"));
+        assert_eq!(member.orch.engine.current_view(), 17);
+        assert_eq!(sent, [], "floor {given}");
+    }
+}
+
 /// Rule 5e at a restart with a snapshot written after TC(9): beside a snapshot every
 /// operator floor is refused (F6), 17 as well, and nothing is written. The start
 /// without one abstains in view 16 and casts no vote there or in view 24.
