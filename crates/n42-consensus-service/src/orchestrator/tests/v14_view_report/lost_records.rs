@@ -356,6 +356,31 @@ fn vectors(file: &str, sha256: &str, schema: &str) -> Vec<Value> {
     file["vectors"].as_array().unwrap().clone()
 }
 
+/// The lock can't be written when the commit comes, and the execution layer persists
+/// the block before the next try, so the journal has dropped it.
+#[tokio::test]
+async fn r52_a_block_persisted_between_two_tries_ends_the_abstention() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = log_of(&dir, 1);
+    lose_record(tenure8_member(1, &path, Some(0)), &path);
+    let (mut node, journal) = with_journal(&path, None);
+    node.orch.engine.adopt_view_report_floor(2).unwrap();
+    has_block(&mut node, &journal, "P");
+    journal.ensure_durable(block("P")).unwrap();
+
+    let lock = path.with_file_name("locked_qc.bin.tmp");
+    std::fs::create_dir(&lock).unwrap();
+    decide(&mut node, 8, block("P"));
+    assert!(node.orch.engine.is_abstaining());
+    std::fs::remove_dir(&lock).unwrap();
+    journal.set_persisted_chain(Arc::new(FixedPersisted(std::sync::Mutex::new(vec![
+        identity().genesis_hash,
+        block("P"),
+    ]))));
+    assert!(timer_expires(&mut node).is_empty(), "silent in this view");
+    assert!(!node.orch.engine.is_abstaining());
+}
+
 /// The fourth case covers the trace rule (`check_stored_views`), not the rest of
 /// a start: beside a snapshot every floor is refused before it.
 #[tokio::test]

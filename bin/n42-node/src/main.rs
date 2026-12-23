@@ -5871,7 +5871,10 @@ fn main() {
                     let floor = orchestrator.hold_votes_through(restart.view).map_err(|e| {
                         eyre::eyre!("refusing to start: failed to journal the vote floor: {e}")
                     })?;
-                    warn!(target: "n42::cli", floor, restart_view = restart.view, "§5.1(b): marked empty vote log beside a durable lock; no vote at or below view {floor}");
+                    // An abstaining node writes no floor and signs nothing.
+                    if floor >= restart.view {
+                        warn!(target: "n42::cli", floor, restart_view = restart.view, "§5.1(b): marked empty vote log beside a durable lock; no vote at or below view {floor}");
+                    }
                 }
                 refuse_profile1_unverified_restart(
                     profile1_node,

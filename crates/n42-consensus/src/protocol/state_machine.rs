@@ -13662,13 +13662,96 @@ mod tests {
         engine.abstain_without_vote_floor();
         engine.adopt_view_report_floor(2).unwrap();
         for view in (3..=70u64).rev() {
-            let qc = build_test_commit_qc(view, B256::repeat_byte(view as u8), &sks, &vs, &[0, 1, 2]);
+            let qc =
+                build_test_commit_qc(view, B256::repeat_byte(view as u8), &sks, &vs, &[0, 1, 2]);
             engine.adopt_verified_qc(&qc).unwrap();
         }
         let kept: Vec<u64> = engine.abstention_commits.keys().copied().collect();
         assert_eq!(kept, (3..=66).collect::<Vec<u64>>());
         engine.adopt_view_report_floor(64).unwrap();
-        assert!(engine.abstention_commits.is_empty(), "the floor covers view 71");
+        assert!(
+            engine.abstention_commits.is_empty(),
+            "the floor covers view 71"
+        );
+    }
+
+    /// The blocks are here but the lock can't be written, for more commits than are
+    /// kept. The set makes room, so that a later commit ends the abstention.
+    #[test]
+    fn v14_1_a_full_set_of_failed_commits_makes_room() {
+        #[derive(Debug, Default)]
+        struct NoLock(std::sync::atomic::AtomicBool);
+        impl VoteLogWriter for NoLock {
+            fn record_vote(&self, _view: u64) -> ConsensusResult<()> {
+                Ok(())
+            }
+            fn record_commit_vote(&self, _view: u64) -> ConsensusResult<()> {
+                Ok(())
+            }
+            fn record_timeout(&self, _view: u64) -> ConsensusResult<()> {
+                Ok(())
+            }
+            fn record_vote_floor(&self, _view: u64) -> ConsensusResult<()> {
+                Ok(())
+            }
+            fn record_lock(&self, _qc: &QuorumCertificate) -> ConsensusResult<()> {
+                match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    true => Ok(()),
+                    false => Err(ConsensusError::VoteLogFsync("disk full".to_string())),
+                }
+            }
+        }
+        let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
+        let log = Arc::new(NoLock::default());
+        engine.set_vote_log(log.clone());
+        engine.abstain_without_vote_floor();
+        engine.adopt_view_report_floor(2).unwrap();
+        // Every import comes one commit late.
+        let hash = |view: u64| B256::repeat_byte(view as u8);
+        let step = |engine: &mut ConsensusEngine, view: u64| {
+            let qc = build_test_commit_qc(view, hash(view), &sks, &vs, &[0, 1, 2]);
+            engine.adopt_verified_qc(&qc).unwrap();
+            engine
+                .process_event(ConsensusEvent::BlockImported(hash(view - 1)))
+                .unwrap();
+        };
+        for view in 3..=140u64 {
+            step(&mut engine, view);
+            drain(&mut rx);
+        }
+        assert!(engine.is_abstaining());
+        log.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        step(&mut engine, 141);
+        assert!(!engine.is_abstaining());
+    }
+
+    /// The lock is at the view of the commit already, and only a stale NewView
+    /// brings the CommitQC, as the high QC of its TC.
+    #[test]
+    fn v14_1_the_high_qc_of_a_stale_tc_ends_the_abstention() {
+        let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.abstain_without_vote_floor();
+        engine.adopt_view_report_floor(2).unwrap();
+        let block_hash = B256::repeat_byte(5);
+        engine
+            .process_event(ConsensusEvent::BlockImported(block_hash))
+            .unwrap();
+        let prepare_qc = build_test_prepare_qc(5, block_hash, &sks, &vs, &[0, 1, 2]);
+        engine.adopt_view_report_qc(&prepare_qc).unwrap();
+        assert!(engine.is_abstaining());
+        let high_qc = build_test_commit_qc(5, block_hash, &sks, &vs, &[0, 1, 2]);
+        let timeout_cert = am38_tc(5, high_qc, &sks, &vs);
+        engine
+            .process_event(ConsensusEvent::Message(ConsensusMessage::NewView(
+                n42_primitives::consensus::NewView {
+                    view: 6,
+                    timeout_cert,
+                    leader: 2,
+                    signature: sks[2].sign(&crate::protocol::quorum::newview_signing_message(6)),
+                },
+            )))
+            .unwrap();
+        assert!(!engine.is_abstaining());
     }
 
     /// An abstaining member that leads the next view forms the TC and enters, and

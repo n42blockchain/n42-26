@@ -64,6 +64,15 @@ const ABSTAIN_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// lowest stay: their blocks are here first.
 const MAX_ABSTENTION_COMMITS: usize = 64;
 
+/// What one commit did to the abstention.
+enum AbstentionEnd {
+    Ended,
+    /// Its block or an ancestor is not durable here.
+    NoBlock,
+    /// The lock or the floor was not written.
+    NotWritten,
+}
+
 impl ConsensusEngine {
     /// AM43 rule 7 / restart: sets the vote floor (raised only). No Round-1
     /// vote, CommitVote or proposal at or below it. The caller has
@@ -171,9 +180,12 @@ impl ConsensusEngine {
             return;
         }
         self.abstention_commits.retain(|view, _| *view > collected);
-        let last = self.round_state.last_committed_qc();
-        let mut commits: Vec<QuorumCertificate> = std::iter::once(last)
-            .chain(self.abstention_commits.values().rev())
+        // The lowest first: its block is the most likely to be durable, and it is
+        // the nearest to the committed head it is decided against.
+        let mut commits: Vec<QuorumCertificate> = self
+            .abstention_commits
+            .values()
+            .chain(std::iter::once(self.round_state.last_committed_qc()))
             .filter(|commit| {
                 commit.view > collected
                     && !self.unverified_at_restore(commit)
@@ -182,39 +194,58 @@ impl ConsensusEngine {
             .cloned()
             .collect();
         commits.dedup();
-        for commit in commits {
-            if self.end_abstention_with(collected, &commit) {
-                return;
+        for commit in &commits {
+            match self.end_abstention_with(collected, commit) {
+                AbstentionEnd::Ended => return,
+                AbstentionEnd::NoBlock => {}
+                // The next one would fail the same way.
+                AbstentionEnd::NotWritten => break,
             }
+        }
+        // Room for the next commit: `imported_blocks` forgets old blocks, so a
+        // full set of commits tried in vain would never end the abstention.
+        if self.abstention_commits.len() >= MAX_ABSTENTION_COMMITS
+            && let Some(tried) = commits.first()
+        {
+            self.abstention_commits.remove(&tried.view);
         }
     }
 
-    /// Whether the abstention ended with `commit`, a verified CommitQC of a view
+    /// Tries to end the abstention with `commit`, a verified CommitQC of a view
     /// above the `collected` floor whose block is imported.
-    fn end_abstention_with(&mut self, collected: ViewNumber, commit: &QuorumCertificate) -> bool {
+    fn end_abstention_with(
+        &mut self,
+        collected: ViewNumber,
+        commit: &QuorumCertificate,
+    ) -> AbstentionEnd {
         match self
             .vote_log
             .ensure_block_durable(commit.view, commit.block_hash)
         {
             Ok(crate::BlockDurability::Durable) => {}
+            // The execution layer has persisted the block since an earlier try, so
+            // the journal has dropped it.
+            Ok(crate::BlockDurability::Unavailable { missing })
+                if missing == commit.block_hash
+                    && self.vote_log.block_is_durable(commit.block_hash) => {}
             Ok(crate::BlockDurability::Unavailable { missing }) => {
                 tracing::debug!(target: "n42::cl::rejoin", view = commit.view, %missing, "abstaining: a block of the commit above the floor is not here yet");
-                return false;
+                return AbstentionEnd::NoBlock;
             }
             Err(error) => {
                 tracing::warn!(target: "n42::cl::rejoin", view = commit.view, %error, "abstaining: the block of the commit above the floor was not written");
-                return false;
+                return AbstentionEnd::NotWritten;
             }
         }
         self.advance_durable_lock_on_commit(commit);
         if self.durable_locked_qc.view < commit.view {
-            return false;
+            return AbstentionEnd::NotWritten;
         }
         // No vote in a view that this node was in before it could sign.
         let floor = collected.max(self.entered_or_entering_view());
         if let Err(error) = self.vote_log.record_vote_floor(floor) {
             tracing::error!(target: "n42::cl::rejoin", floor, %error, "V14-1: failed to journal the vote floor; still abstaining");
-            return false;
+            return AbstentionEnd::NotWritten;
         }
         self.round_state.update_locked_qc(commit);
         self.round_state.raise_vote_floor(floor);
@@ -222,7 +253,7 @@ impl ConsensusEngine {
         self.collected_floor = None;
         self.abstention_commits.clear();
         tracing::info!(target: "n42::cl::rejoin", collected, commit_view = commit.view, vote_floor = floor, "V14-1: the abstention ends with a commit above the collected floor");
-        true
+        AbstentionEnd::Ended
     }
 
     /// Ruling 52 (h): while abstaining, keeps a certificate that is a valid

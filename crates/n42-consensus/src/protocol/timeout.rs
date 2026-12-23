@@ -730,6 +730,7 @@ impl ConsensusEngine {
         let high_qc = &tc.high_qc;
         // Nothing to adopt: skip the BLS work for the common duplicate copy.
         if high_qc.view <= self.round_state.locked_qc().view {
+            self.keep_commit_while_abstaining(high_qc);
             return;
         }
         match self.verify_stale_tc(target, tc) {
