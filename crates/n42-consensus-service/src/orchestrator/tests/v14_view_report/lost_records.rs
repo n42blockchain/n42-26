@@ -1,10 +1,10 @@
-//! The shared vectors for members that lose their vote record, schema
+//! The shared vectors for members that start without a vote record, schema
 //! `n42-v14-lost-records-5`; the file is a byte-exact copy of
 //! `vectors-next/lost-records-5.json`. Every step runs against this node's
 //! engine, its responder and its requester. `lost-records-view-1.json` holds the two
 //! cases of rule 5b, a vote and a Timeout in view 1, and
 //! `lost-records-late-floor-4.json` those of rule 5e, a floor that comes after a
-//! certificate brought the member back to a view it signed in, or while it enters it.
+//! certificate, or while the member enters its view.
 
 use super::*;
 use crate::block_journal::BlockJournal;
@@ -15,15 +15,15 @@ use sha2::{Digest, Sha256};
 
 const VECTORS: &str =
     include_str!("../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records.json");
-const VECTORS_SHA256: &str = "595a260742cc88e5f8779da53333d128dc026bd6cc3798b84c68d23996622bc2";
+const VECTORS_SHA256: &str = "554d60718c0b5223a366ac59a58c7024948724d9b8accf5615b358a2421aed25";
 const VIEW_1: &str = include_str!(
     "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-view-1.json"
 );
-const VIEW_1_SHA256: &str = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1";
+const VIEW_1_SHA256: &str = "9398e30d15c7e93bcc7f64a3b4a672b27a32e30a690e501ae7d3ffaa23ac9204";
 const LATE_FLOOR: &str = include_str!(
     "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-4.json"
 );
-const LATE_FLOOR_SHA256: &str = "96092417cf78e08ccbb125ecd04eef67a5e79b0646877197e5256fc68962e99b";
+const LATE_FLOOR_SHA256: &str = "46337f7175d2dd0a80080010d942a4e22e182b2812d4343de6a393879c4f35b4";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -148,15 +148,14 @@ fn timer_expires(node: &mut Node) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Runs one vector, every step as written (its `without_the_rule` part is the
-/// code before the rule and is not run).
+/// Runs one vector, every step as written.
 async fn run(vector: &Value) {
     let name = vector["name"].as_str().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut nodes: Vec<Option<Node>> = (0..N)
         .map(|i| match i {
             // Members 0 and 1 have a journal; the other two hold the genesis
-            // QC only and answer with it (member 2 lies).
+            // QC only and answer with it.
             0 | 1 => Some(tenure8_member(i, &log_of(&dir, i), Some(0))),
             _ => {
                 let mut node = responder(i, 1, QuorumCertificate::genesis());

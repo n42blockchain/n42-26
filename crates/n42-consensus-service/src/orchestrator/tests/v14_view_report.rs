@@ -888,7 +888,7 @@ async fn v14_1_member_stays_silent_when_its_backing_jc_cannot_be_sent() {
     );
 }
 
-// ---- Two keys that lose their vote record one after the other (devlog-294) ----
+// ---- Members that start without a vote record (devlog-294) ----
 
 /// A member's directory: its vote log, its lock and its entry record.
 fn log_of(dir: &tempfile::TempDir, member: u8) -> std::path::PathBuf {
@@ -1009,44 +1009,42 @@ async fn collect(requester: &mut Node, members: &mut [&mut Node]) -> usize {
     answered
 }
 
-/// One run of the example: n = 4, tenure 8, keys 0 and 1 lose their record
-/// one after the other, `liar` signs whatever helps it and reports genesis,
-/// the fourth member (`slow`) has not seen `tc`.
+/// The set-up of one run: n = 4, tenure 8. Members 0 and 1 start again without
+/// a record, one after the other; `helper` answers with the genesis QC; `slow`
+/// holds the given view and lock and not `tc`.
 struct LostRecords {
     tc: TimeoutCertificate,
-    liar: u8,
+    helper: u8,
     slow: (u8, u64, QuorumCertificate),
     /// Member 0 collects its floor before member 1 loses its record.
     first_collects: bool,
 }
 
-/// ra's example: TC(9) without a higher QC, view 16.
+/// TC(9) without a higher QC, view 16.
 fn tc9_view16(first_collects: bool) -> LostRecords {
     LostRecords {
         tc: quorum_tc(9, [0, 1, 2], QuorumCertificate::genesis()),
-        liar: 2,
+        helper: 2,
         slow: (3, 1, QuorumCertificate::genesis()),
         first_collects,
     }
 }
 
-/// The same with certificates a run can produce: QC(8), a timeout of 9 that
-/// enters 16, a timeout of 16 that enters 24. TC(16) still carries QC(8).
+/// TC(16) with QC(8), view 24.
 fn tc16_view24(first_collects: bool) -> LostRecords {
     LostRecords {
         tc: quorum_tc(16, [0, 1, 3], vote_qc(8)),
-        liar: 3,
+        helper: 3,
         slow: (2, 9, vote_qc(8)),
         first_collects,
     }
 }
 
-/// The gap closed by devlog-294: member 0 answered member 1 although its key
-/// had signed in a view it holds no certificate for, so member 1's floor was
-/// too low and key 1 voted for two blocks in one view. Now member 0 is silent
-/// and member 1 abstains, until member 0 enters a view at its floor.
+/// Members 0 and 1 start again without a record (devlog-294). Expected: member 0
+/// sends no report and member 1 abstains, until member 0 enters a view at its
+/// floor.
 #[tokio::test]
-async fn v14_1_two_lost_records_give_no_second_round1_vote() {
+async fn v14_1_two_members_without_a_record() {
     for (name, run, view) in [
         ("TC(9), 0 has a floor", tc9_view16(true), 16),
         ("TC(9), 0 abstains", tc9_view16(false), 16),
@@ -1059,15 +1057,14 @@ async fn v14_1_two_lost_records_give_no_second_round1_vote() {
         assert_eq!(tenure8().view_after_tc(run.tc.view, 0), view, "{name}");
         let mut m0 = tenure8_member(0, &paths[0], Some(0));
         let mut m1 = tenure8_member(1, &paths[1], Some(0));
-        let mut liar = responder(run.liar, 1, QuorumCertificate::genesis());
+        let mut helper = responder(run.helper, 1, QuorumCertificate::genesis());
         let (slow, slow_view, slow_lock) = run.slow;
         let mut slow = responder(slow, slow_view, slow_lock);
-        for node in [&mut liar, &mut slow] {
+        for node in [&mut helper, &mut slow] {
             node.orch.engine.set_leader_schedule(tenure8());
         }
 
-        // Members 0 and 1 vote for the first block; with the liar's vote
-        // that is a quorum.
+        // Members 0 and 1 vote in the view.
         for node in [&mut m0, &mut m1] {
             let votes = offer_after_tc(node, &run.tc, first);
             assert_eq!(votes, [(view, first)], "{name}");
@@ -1077,16 +1074,15 @@ async fn v14_1_two_lost_records_give_no_second_round1_vote() {
         let mut m0 = tenure8_member(0, &paths[0], None);
         assert!(m0.orch.engine.is_abstaining());
         if run.first_collects {
-            // One lost record, every other member healthy: the floor comes
-            // and covers the vote.
-            let answered = collect(&mut m0, &mut [&mut m1, &mut slow, &mut liar]).await;
+            // All others answer: the floor covers the view.
+            let answered = collect(&mut m0, &mut [&mut m1, &mut slow, &mut helper]).await;
             assert_eq!(answered, 3, "{name}");
             assert!(collected(&m0) >= Some(view), "{name}");
         }
 
         lose_record(m1, &paths[1]);
         let mut m1 = tenure8_member(1, &paths[1], None);
-        let answered = collect(&mut m1, &mut [&mut m0, &mut slow, &mut liar]).await;
+        let answered = collect(&mut m1, &mut [&mut m0, &mut slow, &mut helper]).await;
         assert_eq!(answered, 2, "{name}: member 0 is silent");
         assert_eq!(offer_after_tc(&mut m1, &run.tc, second), [], "{name}");
         assert!(m1.orch.engine.is_abstaining(), "{name}");
@@ -1099,7 +1095,7 @@ async fn v14_1_two_lost_records_give_no_second_round1_vote() {
         let floor = collected(&m0).unwrap();
         commit(&mut m0, floor + 1);
         assert!(!m0.orch.engine.is_abstaining(), "{name}");
-        let answered = collect(&mut m1, &mut [&mut m0, &mut slow, &mut liar]).await;
+        let answered = collect(&mut m1, &mut [&mut m0, &mut slow, &mut helper]).await;
         assert_eq!(answered, 3, "{name}");
         assert!(collected(&m1) > Some(floor), "{name}");
     }
@@ -1355,8 +1351,7 @@ fn time_out_together(nodes: &mut [Node]) {
 /// The members waited up to view 16 and signed Timeouts; TC(9) made of them is still
 /// valid. All start over in new data directories. With one common floor 17 nobody
 /// votes in view 16, nobody reports before it entered a view above the floor, and the
-/// members' own Timeouts take the chain to view 24, where it goes on. With floor 0
-/// a member can be made to vote in 16 while the others still report view 1.
+/// members' own Timeouts take the chain to view 24, where it goes on.
 #[tokio::test]
 async fn v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor() {
     let genesis = QuorumCertificate::genesis();
@@ -1403,11 +1398,10 @@ async fn v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor() {
     }
 }
 
-/// A copy of the marked log from before the first vote is put back after the key
-/// voted in view 16. The entry record is still there: no second vote in 16, with
-/// or without the flag, and votes again in view 24.
+/// A marked log beside an entry record of view 16. Expected: no vote in 16, with
+/// or without the flag, and votes in view 24.
 #[tokio::test]
-async fn v14_1_an_old_copy_of_the_marked_log_gives_no_second_vote() {
+async fn v14_1_a_marked_log_beside_a_later_entry_record() {
     for floor in [None, Some(0)] {
         let dir = tempfile::tempdir().unwrap();
         let path = log_of(&dir, 1);

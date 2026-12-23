@@ -14,7 +14,7 @@ use std::time::Duration;
 
 const VECTORS: &str =
     include_str!("../../../../../n42-network/tests/fixtures/withheld-certificate-4.json");
-const VECTORS_SHA256: &str = "3d2fc7c17b4738a0697fbe709a5912355e10386b0b6b76bab74e044305635ed1";
+const VECTORS_SHA256: &str = "e3546f30fe591b50cb0064b3543e5c9705f0f4bec8de10133c3d6e39d0d30ac1";
 const GENESIS: B256 = B256::repeat_byte(0xEE);
 /// The repeat interval of the members in the vectors; no test waits for it.
 const LONG: u64 = 60_000;

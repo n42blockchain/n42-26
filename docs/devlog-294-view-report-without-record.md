@@ -1,21 +1,10 @@
 # devlog-294: no view report without a vote record (2026-12-22)
 
-## The gap
+## Purpose
 
-V14-1: a member that lost its vote record takes its vote floor from the signed view reports of 2f+1 other members. The proof
-(devlog-292) needs every honest report to cover all views the reporter's key signed in. This node checked that against its vote record
-only. After a lost record that record is empty, so the member answered with whatever certificate it held.
-
-Two keys that lose their record one after the other, plus one liar, then reach a second Round-1 vote in one view. With n = 4, tenure 8:
-
-1. Members 0 and 1 vote for block A in view 16, entered by TC(9). With the liar that is a quorum.
-2. Member 0 loses its record. It abstains, or it has a floor again, from the reports or from its operator.
-3. Member 1 loses its record and asks. Member 0 answers with an old certificate: a reported TC is counted for the floor, but only its high QC
-   is adopted. Member 3 never saw the TC, the liar says what it likes. Member 1's floor is 8.
-4. Member 1 votes for block B in view 16.
-
-The tests of the first commit show this on the code before the rule: for TC(9) and view 16, for TC(16) with QC(8) and view 24, each with
-member 0 floored and still abstaining, and for the two shared vectors (`without_the_rule`).
+A member without a vote record takes its vote floor from the signed view reports of 2f+1 other members. The proof (devlog-292) needs every
+honest report to cover all views the reporter's key signed in. It is described here when a member may send a report, so that this holds for a
+member without a record and for one with a floor too.
 
 ## The rule
 
@@ -112,9 +101,8 @@ vote record refuses an operator floor that is not above the highest view stored 
   members sent nothing but Timeouts. If any key voted, or nobody can prove that none did: a new genesis, nothing else. The new directories drop every
   lock, a common floor replaces none, and old votes and QCs still verify on the same genesis.
   - The floor is ONE COMMON FLOOR above every view that any member reached or timed out in, at least the highest snapshot view of all members + 1.
-  - Not floor 0: a TC made of the old Timeouts stays valid, because a Timeout signs the chain identity and the view only. With floor 0 a liar takes one
-    member into view 16 by the old TC(9); it votes and loses its log; the others, in view 1, report `enter()` = 1 or 8; it gets floor 8 and votes
-    again in 16. With the common floor nobody votes there, and nobody reports before a certificate covers the floor.
+  - Not floor 0: a TC made of the old Timeouts stays valid, because a Timeout signs the chain identity and the view only. With the common floor nobody
+    votes in the views such a TC leads to, and nobody reports before a certificate covers the floor.
   - Timeouts below the floor still move the views, so the chain goes on at the first view above it
     (`v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor`, a chain that only waited).
   - Floor 0 is only for a chain where no key ever signed anything on this genesis, Timeouts included.
@@ -229,16 +217,16 @@ operator removes the file.
 
 ## Tests
 
-`orchestrator/tests/v14_view_report.rs`: the example in four forms, turned around, up to the point where the chain passes member 0's floor and member 1
+`orchestrator/tests/v14_view_report.rs`: two members without a record one after the other, in four forms and turned around, up to the point where the chain passes member 0's floor and member 1
 gets its own; an operator floor through a restart, the entry at the floor and a restart after a Timeout; a new chain with and without the
 statement, and restarted before its first signature (one member and all of them); a stall in view 16 with three Timeouts each, where the wiped member
 gets floor 24 from the other three; a new chain that waited until TC(9), refused beside its snapshots and floored only without one; an old copy of the marked log put back
-after a vote. `v14_view_report/lost_records.rs` runs the shared vectors, third version, four cases
-(`crates/n42-network/tests/fixtures/v14-lost-records/lost-records.json`, sha256 `25ca59c4...`) step by step, and the two cases of view 1
-(`lost-records-view-1.json`, sha256 `35f969e0...`). The fourth case and these two cover the trace rule (`check_stored_views`), not the whole start: beside a
+after a vote. `v14_view_report/lost_records.rs` runs the shared vectors
+(`crates/n42-network/tests/fixtures/v14-lost-records/lost-records.json`, sha256 `554d6071...`) step by step, and the two cases of view 1
+(`lost-records-view-1.json`, sha256 `9398e30d...`). The fourth case and these two cover the trace rule (`check_stored_views`), not the whole start: beside a
 snapshot F6 refuses first. The whole order of the floor part of a start, F6 first, is in the tests of `stored_view.rs` (`node_start`); that `main.rs` keeps
 that order is a test over its source. A chain that starts over
-in new directories, unsafe with floor 0 and going on with one common floor: `v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor`. `v14_view_report/halts.rs` and
+in new directories and goes on with one common floor: `v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor`. `v14_view_report/halts.rs` and
 `committed_head_engine.rs` cover the halts, `propose_gate.rs` the reserved view.
 
 The stored views: `persistence.rs` (refusal, least floor, unreadable header, abstention, record unchanged, the request file), `stored_view.rs` (each place

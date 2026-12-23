@@ -1,8 +1,8 @@
 {
  "schema": "n42-v14-lost-records-late-floor-4",
  "replaces": "n42-v14-lost-records-late-floor-3",
- "changes": "One new vector, the last one, on rule 5e (iii). The others are as they were.",
- "rule": "An abstaining member may learn how far it had been from others, or from its own disk, before its operator gives a floor. So a floor that comes later, by whatever road, must cover: the view that the member is in or is entering; every view that it could enter by a certificate that it holds, also one in a message that it has not handled yet, and also the certificate of its own view, which leads to the next one; and the view in the header of every block on its disk. A lower floor is refused (the member goes on abstaining) or raised to the highest of them. Either way the member casts no vote in that view or an earlier one, also after a restart. A floor that rises later counts at once: a vote or proposal that is recorded but not sent yet is not sent any more if its view is not above the floor.",
+ "changes": "One new vector, the last one. The others are as they were.",
+ "rule": "A floor that is given while a member abstains must cover: the view that the member is in or is entering; every view that it can enter by a certificate it holds, also one in a message not handled yet, and by the certificate of its own view; and the view in the header of every block on its disk. A lower floor is refused or raised to the highest of them. The member casts no vote in that view or an earlier one, also after a restart. A floor that rises later counts at once, also for a vote or proposal that is recorded and not sent yet.",
  "setup": {
   "members": 4,
   "leader_tenure": 8,
@@ -17,13 +17,13 @@
    "R": "on genesis"
   },
   "note": "TC(9) and TC(16) carry PrepareQC(8). TC(9) enters view 16, TC(16) enters view 24. Views that aren't above a floor get no vote. Votes are counted for both rounds: one for the proposal, one for the PrepareQC of the same view.",
-  "not_covered": "If the floor 0 comes before the member is back in view 16, nothing shows it that the floor is wrong. Then only the operator can know."
+  "not_covered": "A floor given before the member is back in view 16."
  },
- "rule_for_pulled_blocks": "The view in the header of a pulled block counts on the disk, so it has to be bounded before the block gets there. A child whose header view is unreadable, missing or 0 gives no bound for its parent. The bound of the entrance, from the certificate that led to the pull, stays in force. A parent whose view isn't below that of its child is refused as well.",
+ "rule_for_pulled_blocks": "The view in the header of a pulled block counts on the disk and is bounded before the block gets there. A child whose header view is unreadable, missing or 0 gives no bound for its parent; the bound from the certificate that led to the pull stays in force. A parent whose view isn't below that of its child is refused.",
  "vectors": [
   {
    "name": "a_floor_that_comes_after_the_certificate",
-   "what": "Member 1 voted A in view 16 and lost everything that it had on its disk. It starts without a record and abstains, comes back to view 16 by the same TC(9), and only then gets a floor from its operator. Each floor is a case of its own, from the same start.",
+   "what": "Member 1 starts without a record, enters view 16 by TC(9), and then gets a floor from its operator. Each floor is a case of its own, from the same start.",
    "steps": [
     {
      "member": 1,
@@ -78,20 +78,13 @@
        "votes_in_view_24_if_taken": 2
       }
      ],
-     "then": "B is offered in view 16, and its PrepareQC(16). The same again after a restart with what the member wrote. Then TC(16) comes, and C is offered in view 24 with its PrepareQC(24).",
-     "without_the_rule": {
-      "floors": [
-       0,
-       15
-      ],
-      "then": "member 1 votes B in view 16, its second Round-1 vote there"
-     }
+     "then": "B is offered in view 16, and its PrepareQC(16). The same again after a restart with what the member wrote. Then TC(16) comes, and C is offered in view 24 with its PrepareQC(24)."
     }
    ]
   },
   {
    "name": "a_floor_that_comes_while_the_view_is_being_entered",
-   "what": "The same, but the floor comes after TC(9) and before the member is in view 16, as its write of that is not durable yet. A client that enters a view in one step has no such moment.",
+   "what": "The same, with the floor after TC(9) and before the entry into view 16 is durable. A client that enters a view in one step has no such moment.",
    "steps": [
     {
      "member": 1,
@@ -146,20 +139,13 @@
        "votes_in_view_24_if_taken": 2
       }
      ],
-     "then": "The writes become durable, and the member is in view 16. B is offered in view 16, and its PrepareQC(16). The same again after a restart with what the member wrote. Then TC(16) comes, and C is offered in view 24 with its PrepareQC(24).",
-     "without_the_rule": {
-      "floors": [
-       0,
-       15
-      ],
-      "then": "member 1 votes B in view 16, its second Round-1 vote there"
-     }
+     "then": "The writes become durable, and the member is in view 16. B is offered in view 16, and its PrepareQC(16). The same again after a restart with what the member wrote. Then TC(16) comes, and C is offered in view 24 with its PrepareQC(24)."
     }
    ]
   },
   {
    "name": "a_floor_that_comes_after_the_certificate_of_its_own_view",
-   "what": "Member 1 voted in view 17, which it entered by PrepareQC(16), and lost its record. It comes back to view 16 by TC(9), and gets PrepareQC(16) for block A there. A client that enters view 17 at once is in the first case.",
+   "what": "Member 1 starts without a record, enters view 16 by TC(9), and gets PrepareQC(16) for block A there. A client that enters view 17 at once is in the first case.",
    "steps": [
     {
      "member": 1,
@@ -201,7 +187,7 @@
   },
   {
    "name": "a_floor_that_a_block_on_the_disk_contradicts",
-   "what": "Member 1 voted A in view 16 and lost its vote record only. It started as one that lost its record. A is still on its disk, and it finds it there after the start.",
+   "what": "Member 1 starts without a record, with block A of view 16 on its disk.",
    "steps": [
     {
      "member": 1,
@@ -236,7 +222,7 @@
   },
   {
    "name": "a_higher_floor_stops_what_is_on_its_way",
-   "what": "The first floor 0 was wrong, and nothing showed it. Member 1 is about to vote B in view 16, and its record of that is still being written. Then the right floor comes, and after that the write is durable. The same for the vote of the second round, and for a proposal of its own.",
+   "what": "Floor 0 first; a vote for B in view 16 is being recorded when a higher floor comes, and then the record is durable. The same for the vote of the second round, and for a proposal of its own.",
    "steps": [
     {
      "member": 1,
@@ -276,7 +262,7 @@
   },
   {
    "name": "a_child_without_a_view_lifts_no_bound",
-   "what": "Member 1 lost its record and gets PrepareQC(9) for block Q, which it pulls, and then the parent R of it. The header of R has a view far beyond all others. That such a QC exists needs more than f faulty members, or members that check less. Each pair of views is a case of its own.",
+   "what": "Member 1 abstains, gets PrepareQC(9) for block Q, and pulls Q and then its parent R. Each pair of header views is a case of its own.",
    "steps": [
     {
      "member": 1,

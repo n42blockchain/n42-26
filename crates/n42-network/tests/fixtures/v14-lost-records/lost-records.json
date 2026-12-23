@@ -2,19 +2,18 @@
  "schema": "n42-v14-lost-records-5",
  "replaces": "n42-v14-lost-records-4",
  "changes": [
-  "Against -3. Ruling 52 (h): a member that abstains signs nothing at all, also no Timeout. It may have lost a lock, a Timeout that hides it stays valid for ever, and it could complete a TC when another member has lost its record. So the three steps in which a member that abstains signed Timeout(16) now say 'signs': null.",
-  "TC(16) of the first vector can't have member 1's signature any more. Member 3 gets TC(9) there, signs Timeout(16) and answers from view 16. In the second vector two members abstain, so there is no TC(16), and member 0 no longer gets one.",
-  "New: the last six vectors, on what ends the abstention.",
-  "Since -4, by rs: a later round with a higher floor, a restart before the end, and a missing parent."
+  "Against -3: the steps in which an abstaining member is offered a Timeout to sign have 'signs': null.",
+  "The signers of the later timeout certificates follow from that.",
+  "New: the last six vectors, on the end of an abstention.",
+  "Since -4: a later round with a higher floor, a restart before the end, and a missing parent."
  ],
- "rule": "S = max(highest view of a vote, second vote, Timeout or released block of its own, vote floor), taken anew at every answer. E = the highest enter() of the certificates that it holds and that verify. A member with E < S sends no report. An abstaining member sends no report. (Replaces S = the vote record alone in V14-1.)",
- "rule_for_the_end": "A floor that a member collected from 2f + 1 others doesn't end its abstention by itself. It ends once the member holds durably a CommitQC of a view above that floor, with the block and all blocks before it. That QC, or a later one, is its lock then. A floor from the operator ends it without a commit, as a quorum may have lost its records and then nobody could make one. A member that starts again before the end begins anew. The step 'collected_floor' gives the result of a round of reports; 'abstains' is what holds after the step.",
+ "rule": "S = max(highest view of a vote, second vote, Timeout or released block of its own, vote floor), taken anew at every answer. E = the highest enter() of the verified certificates held. A member with E < S sends no report. An abstaining member sends no report.",
+ "rule_for_the_end": "A collected floor ends an abstention once the member holds durably a CommitQC of a view above the floor, with the block and all blocks before it. That QC, or a later one, is then its lock. A floor from the operator ends it at once. A restart before the end begins anew. 'collected_floor' gives the result of a round of reports; 'abstains' is what holds after the step.",
  "setup": {
   "members": 4,
   "f": 1,
   "leader_tenure": 8,
   "epoch_length": 200,
-  "liar": 2,
   "leader_of_view_16": 2,
   "blocks": {
    "P": "of view 8, on genesis; the PrepareQC is for it",
@@ -24,12 +23,12 @@
    "D": "of view 33, on C",
    "E": "of view 41, on D"
   },
-  "note": "At first member 3 has received nothing, and holds the genesis QC only. Member 2 lies: it takes part in TC(9), and later answers as if it knew nothing. TC(9) is signed by 0, 1 and 2 and carries PrepareQC(8), and only member 1 received it at first; the liar gives it to member 0 later. TC(16) is signed by 0, 2 and 3. An operator floor is VAT(L) + 1 for the last signed view L."
+  "note": "TC(9) is signed by 0, 1 and 2 and carries PrepareQC(8). TC(16) is signed by 0, 2 and 3. Each step says which member holds what. An operator floor is VAT(L) + 1 for a view L."
  },
  "vectors": [
   {
    "name": "wiped_member_with_a_floor_is_silent",
-   "what": "Member 0 lost its record and has its floor from its operator. Its report can't count until it holds a certificate that enters its floor or a later view.",
+   "what": "Member 0 has a floor from its operator and no certificate yet that enters the floor or a later view. Expected: its report is absent until it holds one.",
    "steps": [
     {
      "member": 0,
@@ -93,17 +92,7 @@
       }
      },
      "counted": 2,
-     "floor": null,
-     "without_the_rule": {
-      "answer_of_0": {
-       "v_m": 1,
-       "cert": "genesis QC",
-       "enter": 1
-      },
-      "counted": 3,
-      "floor": 8,
-      "then": "member 1 votes B in view 16, its second Round-1 vote there"
-     }
+     "floor": null
     },
     {
      "member": 1,
@@ -178,7 +167,7 @@
   },
   {
    "name": "abstaining_member_is_silent",
-   "what": "The same, but member 0 still abstains. It gives no report even after a TC, and signs no Timeout. No round of member 1 completes, so it needs its operator.",
+   "what": "Member 0 abstains. Expected: no report and no Timeout from it, also after a TC.",
    "steps": [
     {
      "member": 0,
@@ -238,17 +227,7 @@
       }
      },
      "counted": 2,
-     "floor": null,
-     "without_the_rule": {
-      "answer_of_0": {
-       "v_m": 1,
-       "cert": "genesis QC",
-       "enter": 1
-      },
-      "counted": 3,
-      "floor": 8,
-      "then": "member 1 votes B in view 16, its second Round-1 vote there"
-     }
+     "floor": null
     },
     {
      "member": 1,
@@ -304,7 +283,7 @@
   },
   {
    "name": "timeout_after_the_start_silences",
-   "what": "Member 3 joined others that gave up, so its record has view 20 and no certificate that leads there. It may answer after the start, as it signed nothing above view 9. Then it signs Timeout(20), and is silent until it holds a certificate that enters view 20 or a later one.",
+   "what": "Member 3 has view 20 in its record and no certificate that enters it. Expected: a report after the start, then Timeout(20), then no report until it holds a certificate that enters view 20 or a later one.",
    "steps": [
     {
      "member": 3,
@@ -360,7 +339,7 @@
   },
   {
    "name": "a_start_refuses_a_floor_that_its_disk_contradicts",
-   "what": "Member 1 started a new chain with floor 0, voted in view 16 before any commit, and lost its vote record only. The certificate by which it entered view 16 is still on its disk. A floor is taken only if it is above every view that a header or a certificate on the disk shows.",
+   "what": "Member 1 starts with floor 0, and its disk holds a certificate that enters view 16. Expected: a floor is taken only above every view that a header or a certificate on the disk shows.",
    "steps": [
     {
      "member": 1,
@@ -395,11 +374,7 @@
        "floor": 25,
        "accepted": true
       }
-     ],
-     "without_the_rule": {
-      "floor": 0,
-      "then": "member 1 votes B in view 16, its second Round-1 vote there"
-     }
+     ]
     },
     {
      "member": 1,
@@ -415,7 +390,7 @@
   },
   {
    "name": "a_commit_above_the_floor_ends_the_abstention",
-   "what": "The commit alone isn't enough: its block has to be here too.",
+   "what": "A commit above the floor, first without its block and then with it. Expected: the end comes with the block.",
    "steps": [
     {
      "member": 1,
@@ -464,7 +439,7 @@
   },
   {
    "name": "a_commit_at_the_floor_does_not",
-   "what": "Member 1 may have signed in the view of its floor.",
+   "what": "A commit in the view of the floor. Expected: no end.",
    "steps": [
     {
      "member": 1,
@@ -500,7 +475,7 @@
   },
   {
    "name": "a_floor_of_the_operator_ends_it_without_a_commit",
-   "what": "There is no commit above the floor, and none is needed. It still votes in no view up to the floor.",
+   "what": "A floor from the operator and no commit above it. Expected: the end, and no vote in a view up to the floor.",
    "steps": [
     {
      "member": 1,
@@ -544,7 +519,7 @@
   },
   {
    "name": "a_later_round_gives_a_higher_floor",
-   "what": "The commit of view 33 was above the first floor, but its block comes only after the second one.",
+   "what": "A commit above the first floor, whose block comes after a second, higher floor.",
    "steps": [
     {
      "member": 1,
@@ -605,7 +580,7 @@
   },
   {
    "name": "a_restart_before_the_end_begins_anew",
-   "what": "The floor of the first round is gone with the restart. The commit of view 33 is no use without a floor, nor with the new one.",
+   "what": "A restart between the first round and the end. Expected: the member begins anew.",
    "steps": [
     {
      "member": 1,
@@ -678,7 +653,7 @@
   },
   {
    "name": "the_parent_of_the_block_is_missing",
-   "what": "The block of the commit is here, but not the one before it.",
+   "what": "The block of the commit is here and its parent is not. Expected: no end.",
    "steps": [
     {
      "member": 1,
