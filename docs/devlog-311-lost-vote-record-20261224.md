@@ -34,3 +34,12 @@ Tests: `a_halt_is_told_when_it_happens_each_minute_and_at_a_start`, `unreadable_
 `a_halt_that_is_not_on_disk_is_told_as_such`, `a_fork_whose_files_cannot_be_written_is_told_as_such`,
 `the_runbook_lists_every_stop_line`; the two lines of a damaged certificate in
 `am50_a_failed_recheck_writes_the_marker_before_it_stops`.
+
+## Messages of the own key, over gossip (tests only)
+
+A member that signs nothing has to notice a message of its own key. Gossip notes the id of a message when it lets it in, so
+one that is dropped after that is lost with all its copies. `message_checks` therefore refuses a peer that has used up its
+places below gossip, before the id is noted. `service/own_key_tests.rs` shows this between real swarms: one peer fills its
+places with false messages, then brings the true one first of all; an honest peer passes on the same bytes, and the node is
+shown the view. Gossip tells the other peers to keep back a message longer than 1024 bytes before it looks at who brought
+it; the second test holds that no signed message is that long (the longest is a proposal, about 750 bytes with 500 members).

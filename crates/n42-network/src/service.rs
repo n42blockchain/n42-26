@@ -7304,6 +7304,9 @@ fn log_range_outcome(
 }
 
 #[cfg(test)]
+mod own_key_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport::deterministic_validator_peer_id;
