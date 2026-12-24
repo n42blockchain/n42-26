@@ -7028,6 +7028,7 @@ dependencies = [
  "evm2",
  "eyre",
  "hex",
+ "libc",
  "libp2p",
  "metrics",
  "metrics-util",

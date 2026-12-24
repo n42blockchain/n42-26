@@ -2018,6 +2018,8 @@ pub struct FileVoteLog {
     block_journal: Option<std::sync::Arc<crate::block_journal::BlockJournal>>,
     /// The timeout-count journal, opened on its first write.
     timeout_count: Mutex<Option<File>>,
+    /// Set when the member is about to stop: no record that a signature rests on.
+    no_records: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The open vote log.
@@ -2112,7 +2114,27 @@ impl FileVoteLog {
             view_entry,
             block_journal: None,
             timeout_count: Mutex::new(None),
+            no_records: Default::default(),
         })
+    }
+
+    /// Once `no_records` is set, every record that a signature rests on fails
+    /// ([`crate::disk_guard`]). The lock and the committed head are still written.
+    pub fn with_no_records(
+        mut self,
+        no_records: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.no_records = no_records;
+        self
+    }
+
+    fn records_open(&self) -> ConsensusResult<()> {
+        if self.no_records.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ConsensusError::VoteLogFsync(
+                "the member is stopping for lack of disk space and signs nothing".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Makes every R2 vote wait until its block is durable in `journal`
@@ -2142,6 +2164,7 @@ impl FileVoteLog {
         abort_point: &str,
         replaceable: Option<u64>,
     ) -> ConsensusResult<()> {
+        self.records_open()?;
         let mut guard = self
             .file
             .lock()
@@ -2361,6 +2384,7 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_timeout_count(&self, view: u64, count: u32) -> ConsensusResult<()> {
+        self.records_open()?;
         let mut guard = self.timeout_count.lock().map_err(|e| {
             ConsensusError::VoteLogFsync(format!("timeout-count mutex poisoned: {e}"))
         })?;
@@ -2400,6 +2424,7 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_view_entry(&self, cert: &n42_consensus::EntryCertificate) -> ConsensusResult<()> {
+        self.records_open()?;
         let mut writer = self
             .view_entry
             .lock()

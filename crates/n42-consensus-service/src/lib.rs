@@ -17,6 +17,7 @@ pub mod bootstrap;
 pub mod consensus_state;
 pub mod deferred_check;
 pub mod dir_lock;
+pub mod disk_guard;
 pub mod el;
 pub mod epoch_schedule;
 pub mod exec_cache;

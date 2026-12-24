@@ -17,6 +17,7 @@ use n42_consensus::protocol::quorum::VoteCollector;
 use n42_primitives::consensus::{Decide, Proposal};
 
 mod beside;
+mod disk_guard;
 mod evidence;
 mod found_fork;
 mod higher_view;

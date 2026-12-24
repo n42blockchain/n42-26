@@ -1030,6 +1030,24 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
 }
 
 impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
+    /// Whether a restart now would lose a fork found here, or a waiting commit whose file
+    /// could not be written.
+    pub fn evidence_unwritten(&self) -> bool {
+        if self.diverged() || self.unwritten().is_some() {
+            let on_disk = &self.divergence_on_disk;
+            return self.unwritten().is_some()
+                && !on_disk.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        if locked(&self.waiting_failed_at).is_none() {
+            return false;
+        }
+        let waiting = self.waiting_now();
+        let names = waiting.iter().map(|qc| (qc.view, qc.block_hash));
+        !locked(&self.waiting_on_disk)
+            .as_ref()
+            .is_some_and(|on_disk| names.eq(on_disk.iter().copied()))
+    }
+
     /// A flag that could not be written is tried again, at most once a second, on the
     /// re-check tick and before each verdict.
     fn retry_flag(&self) {

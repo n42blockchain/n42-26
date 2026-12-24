@@ -193,6 +193,11 @@ impl Halt {
         }
     }
 
+    /// Whether the evidence is held and its file could not be written yet.
+    pub fn is_unwritten(&self) -> bool {
+        self.unwritten.load(Ordering::SeqCst)
+    }
+
     fn publish(&self) {
         metrics::gauge!("n42_profile1_halted").set(if self.is_halted() { 1.0 } else { 0.0 });
     }

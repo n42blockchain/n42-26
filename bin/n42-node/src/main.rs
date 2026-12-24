@@ -27,6 +27,7 @@ use n42_chainspec::{ConsensusConfig, ValidatorInfo};
 use n42_consensus::{
     ConsensusEngine, EpochManager, N42HeaderProfile, ValidatorSet, ValidatorSetResolver,
 };
+use n42_consensus_service::disk_guard;
 use n42_consensus_service::el::ExecutionPath;
 use n42_consensus_service::{
     ReplayExecutionPlan, bootstrap::Gov5BootstrapBundle, build_replay_execution_plan_with_profile,
@@ -2302,6 +2303,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // The same for the limit of free disk space.
+    let (args, min_free_disk) = match disk_guard::take_limit(args) {
+        Ok(taken) => taken,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(2);
+        }
+    };
     // Profile 1: whether `--rpc.pending-block` was given, read before the
     // parse consumes the arguments (an explicit `full` is refused below).
     let pending_block_set_by_operator = rpc_pending_block::pending_block_set_by_operator(&args);
@@ -2355,6 +2364,27 @@ fn main() {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
     }
+    // Before a start reads or writes anything: is there room for it.
+    let disk_guard = match &cli.command {
+        reth_ethereum_cli::Commands::Node(node) => {
+            let dirs = node.datadir.clone().resolve_datadir(node.chain.chain());
+            let node_dir = std::env::var("N42_DATA_DIR").unwrap_or_else(|_| "./n42-data".into());
+            let directories = vec![
+                node_dir.into(),
+                dirs.data_dir().to_owned(),
+                dirs.db(),
+                dirs.static_files(),
+                dirs.rocksdb(),
+            ];
+            let logs = cli.logs.log_file_directory.clone().into();
+            disk_guard::DiskGuard::new(min_free_disk, directories, logs)
+        }
+        _ => disk_guard::DiskGuard::new(0, Vec::new(), PathBuf::new()),
+    };
+    if matches!(cli.command, reth_ethereum_cli::Commands::Node(_)) {
+        disk_guard.check_start();
+    }
+    let guard = disk_guard.clone();
     // A CP1 import that was stopped leaves its marker; no node starts on what
     // it wrote. Before anything in either directory is opened.
     if let reth_ethereum_cli::Commands::Node(node) = &cli.command {
@@ -2397,7 +2427,7 @@ fn main() {
         }
         _ => None,
     };
-    if let Err(err) = cli.run(async move |mut builder, _| {
+    let ended = cli.run(async move |mut builder, _| {
         let engine_config = builder.config().tree_config();
         validate_immediate_persistence(
             engine_config.persistence_threshold(),
@@ -2630,6 +2660,7 @@ fn main() {
         // Again under the lock, which an import holds too: one that began and
         // was stopped since the first look has left its marker here.
         cp1_import::refuse_unfinished_import(&[&data_dir])?;
+        guard.start(&data_dir)?;
         let observer_mode = env_bool("N42_OBSERVER_MODE");
         // Profile 1: every node is an H2-v4 participant keyed by the genesis
         // chain id and hash, with the gov5 header profile and QMDB execution
@@ -3161,6 +3192,7 @@ fn main() {
                     vote_log_path.display()
                 )
             })?;
+            let log = log.with_no_records(guard.no_records());
             std::sync::Arc::new(match block_journal.as_ref() {
                 Some(journal) => log.with_block_journal(Arc::clone(journal)),
                 None => log,
@@ -3328,6 +3360,20 @@ fn main() {
         );
 
         let consensus_state = Arc::new(SharedConsensusState::new(startup_validator_set.clone()));
+        {
+            let state = Arc::downgrade(&consensus_state);
+            use n42_consensus::committed_head::ChainView as _;
+            guard.set_position(move || {
+                let committed = state.upgrade().and_then(|state| (*state.load_committed_qc()).clone());
+                let Some(qc) = committed else {
+                    return "height: none committed in this run\nview: none".into();
+                };
+                let link = n42_consensus_service::committed_head_resolver::native_header_links().link(qc.block_hash);
+                let height = link.map_or("unknown".into(), |link| link.height.to_string());
+                format!("height: {height}\nview: {}\nblock: {}", qc.view, qc.block_hash)
+            });
+        }
+        let evidence_guard = guard.clone();
         // E15 / AM28: equivocation evidence survives restarts in the data dir.
         match consensus_state.open_equivocation_file(&data_dir) {
             Ok(loaded) => info!(target: "n42::cli", loaded, "equivocation evidence file opened"),
@@ -5728,7 +5774,7 @@ fn main() {
                                 let hash = store.block_hash(height).ok()??;
                                 Some((height, hash))
                             });
-                        orchestrator = orchestrator.with_committed_head_resolver(Arc::new(
+                        let resolver = Arc::new(
                             MarkerResolver::new(start_marker, native_header_links())
                                 .with_reseed(identity, initial_validator_set.clone())
                                 .with_store_head(store_head)
@@ -5743,7 +5789,9 @@ fn main() {
                                 // source; the others are checked against it
                                 // and hold no vote.
                                 .with_seed_sources(seed.others),
-                        ));
+                        );
+                        evidence_guard.wait_for_evidence(&resolver, |it| it.evidence_unwritten());
+                        orchestrator = orchestrator.with_committed_head_resolver(resolver);
                     }
                     if let Some(qc) = cp1_anchor_qc.adopt.clone() {
                         orchestrator = orchestrator.with_cp1_anchor_qc(qc);
@@ -5974,7 +6022,9 @@ fn main() {
                     if let Some(evidence) = halt.evidence() {
                         tracing::error!(target: "n42::profile1", ?evidence, dir = %data_dir.display(), "starting HALTED (E12): move profile1_halt.json out of the data directory to resume");
                     }
-                    orchestrator = orchestrator.with_halt(Arc::new(halt));
+                    let halt = Arc::new(halt);
+                    evidence_guard.wait_for_evidence(&halt, |halt| halt.is_unwritten());
+                    orchestrator = orchestrator.with_halt(halt);
                 }
 
                 // AM48 1.5b: the restart view, after every builder above (the
@@ -6041,8 +6091,14 @@ fn main() {
             .launch()
             .await?;
 
-        handle.wait_for_node_exit().await
-    }) {
+        // Ok is the ordinary end, as after a SIGTERM.
+        tokio::select! {
+            end = handle.wait_for_node_exit() => end,
+            () = guard.stopped() => Ok(()),
+        }
+    });
+    disk_guard.end_if_stopped();
+    if let Err(err) = ended {
         eprintln!("Error: {err:?}");
         std::process::exit(1);
     }
@@ -7172,6 +7228,36 @@ mod am50_start_guard_tests {
         }
         let held = body.find("dir_lock::hold_for_process_life(").unwrap();
         assert!(body[held..].contains("cp1_import::refuse_unfinished_import("));
+    }
+
+    /// The room on the disks is asked for before a start opens anything, watched once the
+    /// directory is locked, and looked at last of all.
+    #[test]
+    fn the_disk_guard_is_wired() {
+        let source = include_str!("main.rs");
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        let mut from = 0;
+        for next in [
+            "disk_guard::take_limit(",
+            "parse_from(args)",
+            "disk_guard.check_start()",
+            "cp1_import::refuse_unfinished_import(",
+            "header_window::check_datadir_at(",
+            "cli.run(",
+            "dir_lock::hold_for_process_life(",
+            "guard.start(&data_dir)?",
+            "persistence::record_started(",
+            "persistence::FileVoteLog::open(",
+            ".with_no_records(guard.no_records())",
+            "wait_for_evidence(&resolver,",
+            "wait_for_evidence(&halt,",
+            "guard.stopped() => Ok(())",
+            "disk_guard.end_if_stopped()",
+            "std::process::exit(1)",
+        ] {
+            from += body[from..].find(next).unwrap_or_else(|| panic!("{next}")) + next.len();
+        }
+        assert_eq!(body.matches("FileVoteLog::open(").count(), 1);
     }
 
     /// The consensus directory is locked before its first use by the node.

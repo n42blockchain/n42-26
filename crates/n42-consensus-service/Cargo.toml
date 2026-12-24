@@ -39,6 +39,7 @@ hex.workspace = true
 bytes.workspace = true
 zstd.workspace = true
 eyre.workspace = true
+libc = "0.2"
 thiserror.workspace = true
 async-trait = "0.1"
 tokio.workspace = true
