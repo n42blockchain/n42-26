@@ -812,7 +812,7 @@ pub struct Profile1ImportGate {
     admitted: std::collections::HashMap<B256, Profile1Header>,
     order: std::collections::VecDeque<B256>,
     refused: std::collections::HashMap<B256, Profile1Refusal>,
-    clock: fn() -> u64,
+    clock: Clock,
     /// Where a header that is not in `admitted` is looked for: the durable
     /// store, then the blocks executed here.
     stored: fn(&B256) -> Option<Profile1Header>,
@@ -822,10 +822,27 @@ pub struct Profile1ImportGate {
     seal_key: Option<std::sync::Arc<n42_primitives::BlsSecretKey>>,
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+/// The gate's clock, in unix time.
+#[derive(Clone, Copy, Debug)]
+enum Clock {
+    Millis(fn() -> u64),
+    Seconds(fn() -> u64),
+}
+
+impl Clock {
+    fn now_ms(self) -> u64 {
+        match self {
+            Self::Millis(clock) => clock(),
+            Self::Seconds(clock) => clock().saturating_mul(1000),
+        }
+    }
+
+    fn now_secs(self) -> u64 {
+        match self {
+            Self::Millis(clock) => clock() / 1000,
+            Self::Seconds(clock) => clock(),
+        }
+    }
 }
 
 impl Profile1ImportGate {
@@ -852,7 +869,7 @@ impl Profile1ImportGate {
             admitted: Default::default(),
             order: Default::default(),
             refused: Default::default(),
-            clock: unix_now,
+            clock: Clock::Millis(crate::now_unix_ms),
             stored: n42_consensus::stored_profile1_header,
             executed: executed_header,
             seal_key: None,
@@ -875,8 +892,20 @@ impl Profile1ImportGate {
 
     /// Replaces the clock of the B4 live bound (unix seconds); for tests.
     pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
-        self.clock = clock;
+        self.clock = Clock::Seconds(clock);
         self
+    }
+
+    /// [`Self::with_clock`] in milliseconds.
+    #[cfg(test)]
+    pub(crate) fn with_clock_ms(mut self, clock: fn() -> u64) -> Self {
+        self.clock = Clock::Millis(clock);
+        self
+    }
+
+    /// The gate's clock in unix milliseconds.
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
     }
 
     /// Replaces the lookups outside the gate's memory; for tests.
@@ -1162,7 +1191,7 @@ impl Profile1ImportGate {
             .admitted
             .get(hash)
             .ok_or(Profile1Refusal::HeaderUnknown(*hash))?;
-        check_profile1_vote_time(header, (self.clock)()).map_err(Profile1Refusal::Invalid)
+        check_profile1_vote_time(header, self.clock.now_secs()).map_err(Profile1Refusal::Invalid)
     }
 
     /// [`Self::admit_known`] for live block import: the clock-free checks,

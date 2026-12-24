@@ -531,6 +531,7 @@ impl ConsensusService {
     }
 
     async fn handle_execute_block(&mut self, block_hash: B256) {
+        self.note_early_proposal();
         let has_data = self.pending_block_data.contains_key(&block_hash);
         info!(
             target: "n42::cl::consensus_loop",

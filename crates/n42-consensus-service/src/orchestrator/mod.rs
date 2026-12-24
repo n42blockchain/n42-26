@@ -3,6 +3,7 @@ mod ahead;
 pub(crate) mod bad_block_cache;
 mod consensus_loop;
 mod consensus_msg;
+mod early_proposal;
 mod execution_bridge;
 mod journal_replay;
 mod publish_gate;
@@ -1801,6 +1802,7 @@ pub struct ConsensusService {
     eager_imports_in_flight: Arc<std::sync::Mutex<HashSet<B256>>>,
     /// Profile 1: blocks that arrived before anything named them.
     unnamed: unnamed::UnnamedBlocks,
+    early: early_proposal::EarlyBlocks,
     /// Hashes whose cached block data an eager import task found not to be
     /// that block: bytes that do not decompress or decode, a payload of
     /// another hash, or one the engine called invalid. The envelope's hash is
@@ -2527,7 +2529,7 @@ impl ConsensusService {
         path: &'static str,
     ) -> bool {
         self.profile1_admit(|gate| gate.admit_live_known(hash, raw))
-            .map_err(|refusal| crate::profile1_header::log_profile1_refusal(hash, path, &refusal))
+            .map_err(|refusal| self.note_live_refusal(hash, path, &refusal))
             .is_ok()
     }
 
@@ -2539,9 +2541,7 @@ impl ConsensusService {
         path: &'static str,
     ) -> bool {
         self.profile1_admit(|gate| gate.admit_live_block(block))
-            .map_err(|refusal| {
-                crate::profile1_header::log_profile1_refusal(block.block_hash, path, &refusal)
-            })
+            .map_err(|refusal| self.note_live_refusal(block.block_hash, path, &refusal))
             .is_ok()
     }
 
@@ -2575,7 +2575,7 @@ impl ConsensusService {
             return true;
         };
         if let Err(refusal) = gate.check_vote(&hash) {
-            crate::profile1_header::log_profile1_refusal(hash, "round1_vote", &refusal);
+            self.note_live_refusal(hash, "round1_vote", &refusal);
             return false;
         }
         // Every Profile-1 Round-1 vote is execution-gated and so comes from a
@@ -4700,6 +4700,7 @@ impl ConsensusService {
             eager_import_block_guard: Arc::default(),
             eager_imports_in_flight: Arc::default(),
             unnamed: Default::default(),
+            early: Default::default(),
             rejected_block_data: Arc::default(),
             block_journal: None,
             fast_propose: std::env::var("N42_FAST_PROPOSE")
@@ -5022,6 +5023,7 @@ impl ConsensusService {
             eager_import_block_guard: Arc::default(),
             eager_imports_in_flight: Arc::default(),
             unnamed: Default::default(),
+            early: Default::default(),
             rejected_block_data: Arc::default(),
             block_journal: None,
             fast_propose,

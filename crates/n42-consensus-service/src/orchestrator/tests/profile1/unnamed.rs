@@ -8,6 +8,9 @@ use n42_consensus::LeaderSchedule;
 use n42_primitives::BlsSecretKey;
 use n42_primitives::consensus::Proposal;
 
+/// Blocks ahead of the clock.
+mod early;
+
 /// An execution layer that records the start of every `new_payload` and, when
 /// closed, does not finish it. `checks` holds up the look at the bytes. As
 /// reth does, it answers Syncing for a block whose parent it has not finished.
