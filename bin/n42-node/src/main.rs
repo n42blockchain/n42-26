@@ -2636,6 +2636,9 @@ fn main() {
         // Before the node reads or writes anything in the directory. Only the
         // profile watchers of profiling builds look at it earlier.
         n42_consensus_service::dir_lock::hold_for_process_life(&data_dir)?;
+        // Again under the lock, which an import holds too: one that began and
+        // was stopped since the first look has left its marker here.
+        cp1_import::refuse_unfinished_import(&[&data_dir])?;
         let observer_mode = env_bool("N42_OBSERVER_MODE");
         // Profile 1: every node is an H2-v4 participant keyed by the genesis
         // chain id and hash, with the gov5 header profile and QMDB execution
@@ -7152,6 +7155,8 @@ mod am50_start_guard_tests {
         ] {
             assert!(refused < body.find(later).expect(later), "{later}");
         }
+        let held = body.find("dir_lock::hold_for_process_life(").unwrap();
+        assert!(body[held..].contains("cp1_import::refuse_unfinished_import("));
     }
 
     /// The consensus directory is locked before its first use by the node.
