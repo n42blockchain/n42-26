@@ -177,8 +177,13 @@ pub(super) fn range_qc_check(
     }
 }
 
+/// The certificates beside the chain of one range reply that are checked: a sound reply has
+/// one at most, and every check runs on the task that votes.
+const BESIDE_CHECKS: usize = 4;
+
 /// The certificates in the headers of a range reply for blocks that are not on the chain
 /// of its blocks, as far as the reply shows it, each once: they may be on another chain.
+/// At most [`BESIDE_CHECKS`].
 fn certified_beside(reply: &RangeReply) -> Vec<H2QuorumCertificate> {
     let RangeReply::Blocks(blocks) = reply else {
         return Vec::new();
@@ -198,6 +203,7 @@ fn certified_beside(reply: &RangeReply) -> Vec<H2QuorumCertificate> {
             _ => None,
         })
         .filter(|qc| seen.insert((qc.view, qc.block_hash)))
+        .take(BESIDE_CHECKS)
         .cloned()
         .collect()
 }
@@ -874,5 +880,38 @@ impl ConsensusService {
         for (source, parent) in self.unlinked_h2_v4_catchup_parents() {
             self.request_h2_v4_gov5_block(source, parent);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn few_certificates_beside_a_range_reply_are_checked() {
+        let hash =
+            |salt: u8, number: u8| B256::with_last_byte(number) | B256::repeat_byte(salt << 5);
+        let block = |number: u8, names: B256| {
+            Ok(RangeBlock {
+                number: number.into(),
+                hash: hash(1, number),
+                parent: hash(1, number - 1),
+                view: number.into(),
+                qc: ExtraQc::Present(H2QuorumCertificate {
+                    view: u64::from(number) - 1,
+                    block_hash: names,
+                    aggregate_signature: Vec::new(),
+                    signers_bitmap: Vec::new(),
+                }),
+                rlp: Vec::new(),
+            })
+        };
+        let own: Vec<_> = (1..=20).map(|n| block(n, hash(1, n - 1))).collect();
+        assert!(certified_beside(&RangeReply::Blocks(own)).is_empty());
+        let other = (1..=20).map(|n| block(n, hash(2, n - 1))).collect();
+        assert_eq!(
+            certified_beside(&RangeReply::Blocks(other)).len(),
+            BESIDE_CHECKS
+        );
     }
 }
