@@ -2253,6 +2253,21 @@ pub(crate) mod tests {
         assert_eq!(most.load(SeqCst), PEER_STORE_READS);
     }
 
+    /// Four places of a listed peer, four of all others together, 16 in all.
+    #[test]
+    fn a_peer_has_four_places_for_reads_by_hash() {
+        let reads = Shares::reads();
+        let mut held = Vec::new();
+        for whose in [None, Some(PeerId::random()), Some(PeerId::random())] {
+            held.extend((0..4).map(|_| reads.try_take(whose, 1).unwrap()));
+            assert!(reads.try_take(whose, 1).is_none(), "a fifth of {whose:?}");
+        }
+        let last = Some(PeerId::random());
+        held.extend((0..4).map(|_| reads.try_take(last, 1).unwrap()));
+        let one_more = reads.try_take(Some(PeerId::random()), 1);
+        assert!(one_more.is_none(), "a 17th");
+    }
+
     /// Requests by hash have four places a peer and 16 in all, and three of them
     /// read at the same time. One beyond the places reads nothing: of an unlisted
     /// peer it is a miss at once, of a listed one after its wait. A place and a
