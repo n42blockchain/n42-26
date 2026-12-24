@@ -14248,6 +14248,60 @@ mod tests {
         assert_eq!(engine.vote_floor(), 5);
     }
 
+    /// Commits come without a pause and each block is imported `lag` commits
+    /// later, so the block of the last commit is never here. The end is due with
+    /// the first block above the floor, also when more commits wait than are
+    /// kept, and the commits that arrive before the owner ends it change nothing.
+    #[test]
+    fn the_abstention_ends_while_commits_come_without_a_pause() {
+        for lag in [1u64, 2, 30, 63, 64, 65, 100] {
+            let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+            engine.wait_for_arrived_messages();
+            engine.abstain_without_vote_floor();
+            engine.adopt_view_report_floor(2).unwrap();
+            let commit = |engine: &mut ConsensusEngine, view: u64| {
+                let block_hash = B256::repeat_byte(view as u8);
+                engine
+                    .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
+                        n42_primitives::consensus::Decide {
+                            view,
+                            block_hash,
+                            commit_qc: build_test_commit_qc(
+                                view,
+                                block_hash,
+                                &sks,
+                                &vs,
+                                &[0, 1, 2],
+                            ),
+                            validator_changes_hash: B256::ZERO,
+                        },
+                    )))
+                    .unwrap();
+                if view > lag {
+                    engine
+                        .process_event(ConsensusEvent::BlockImported(B256::repeat_byte(
+                            (view - lag) as u8,
+                        )))
+                        .unwrap();
+                }
+            };
+            // Block 3 is the first one above the floor.
+            for view in 1..3 + lag {
+                commit(&mut engine, view);
+                assert!(!engine.abstention_end_due(), "lag {lag}, view {view}");
+            }
+            for view in 3 + lag..6 + lag {
+                commit(&mut engine, view);
+                assert!(engine.is_abstaining());
+                assert!(engine.abstention_end_due(), "lag {lag}, view {view}");
+            }
+            assert!(engine.end_abstention(), "lag {lag}");
+            assert_eq!(engine.locked_qc().view, 5 + lag);
+            // No vote in a view that was entered while abstaining.
+            assert_eq!(engine.vote_floor(), 6 + lag);
+        }
+    }
+
     /// The kept commits are bounded, and the lowest stay.
     #[test]
     fn v14_1_the_commits_kept_while_abstaining_are_bounded() {
