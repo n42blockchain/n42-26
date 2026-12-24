@@ -11,6 +11,7 @@
 pub mod blob_port;
 pub mod committed_head;
 pub mod committed_head_resolver;
+pub mod waiting_commits;
 pub mod block_journal;
 pub mod bootstrap;
 pub mod consensus_state;

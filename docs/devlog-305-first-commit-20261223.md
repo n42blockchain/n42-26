@@ -141,13 +141,13 @@ it is not reported as waiting: the INFO line, the counter
 `n42_committed_head_pending_commits` name those that were looked at and found no
 place.
 
-The list is in memory only. A PrepareQC whose block is not durable here is in the
-entry record and never in the lock file: the next start holds the lock of its last
-CommitVote, withholds that certificate and asks for its block at once. A commit that
-came by a Decide is different: beside a marker file it is the durable lock also
-without its block, and the next start takes it as the committed head and waits for
-its header. Any other waiting commit is a source again when a header or a peer shows
-it.
+What waits is on disk too, in `waiting_commits.bin` (see below). A PrepareQC whose block
+is not durable here is in the entry record and never in the lock file: the next start holds
+the lock of its last CommitVote, withholds that certificate and asks for its block at once.
+A commit that came by a Decide is different: beside a marker file it is the durable lock
+also without its block, and the next start compares it as a waiting commit and asks for its
+header. Any other waiting commit is known after a start from that file, but for the known
+rest further down.
 
 ## Two certificates in one view
 
@@ -322,8 +322,9 @@ A verified commit that comes by any road is the lock on disk at once, also above
 votes, commit votes and proposals wait while that write fails, Timeouts do not. While the
 lock on disk is above the view no snapshot is written; the next tick enters the view.
 This needs a committed head from any source (marker, snapshot, lock, anchor, headers) or
-genesis, with which the next start compares the lock file. With no commit known at all the
-lock file and the votes stay as they were.
+genesis. The next start compares the lock file with it: where no marker file names it, it is
+written as the marker first (see below), and while that fails the lock file stays. With no
+commit known at all the lock file and the votes stay as they were.
 
 A marker write that fails stops votes and proposals until a restart, as before, also when a
 later write succeeds. An ERROR line says so with the write error, and again once a minute.
@@ -367,13 +368,43 @@ waits for the block. A start between the two has the marker above the execution 
 goes on and asks for the block, a child gets no vote before the block is here, and the
 head moves to it as soon as it is executed.
 
-Known rest: a waiting commit whose place in the lock file and the entry record a higher
-certificate took is not known after a restart. It counts again when it comes again, and is
-compared then.
+The waiting commits are also in a file of their own, `waiting_commits.bin` beside the
+marker: `"N42W" | blake3 | bincode(Vec<CommitQC>)`. While any waits it holds the lowest and
+the highest certificate of each and of the committed head, and the start's lower sources
+that are still being compared. It is written when they change, before the lock file takes
+another commit; when nothing waits any more it holds an empty list. A start verifies each
+certificate again and places it as any waiting commit: none becomes the committed head from
+the file alone. The file is evidence, not a record of signatures: missing or empty is an
+ordinary start, one that cannot be read is an ERROR line and the start goes on, and a failed
+write holds no vote and is tried again. After a found fork it stays as it is. An unread file
+is never overwritten: when a commit waits it is read once more, and what it holds then waits
+too. If that fails it is renamed to `waiting_commits.bin.unread` first, and while the rename
+fails nothing is written. Each certificate that does not verify is a WARN line.
+
+Nothing is written while every commit has its header when it comes. A commit before its
+header costs two writes, in and out. Far behind, each new commit writes the whole list: some
+600 KB at the bound of 1024, by calculation, not measured.
+
+Without a marker file, or with one of a lower view (a stop between lock and marker), the
+committed head's own certificate is written as the marker before the lock file takes a later
+certificate, a Round-1 lock included, and also when the later commit is the lock already
+(`committed_head_on_disk`); so the next start has both to compare.
+While that write fails the lock file stays and votes wait, with an ERROR line once a minute;
+they go on with the first write that succeeds. A marker file that cannot be read is left
+alone. Once the marker was seen or written it is not read again until the committed head is
+above it.
+
+Known rest: a commit over the bound of the waiting list (1024), or one that came while the
+file could not be written and that lost its place in the lock file, is not known after a
+restart. It counts again when it comes again, and is compared then. The committed head's
+lower certificate is on disk only while something waits: when it came after the marker, and
+then a stop, a commit between the two that comes without a header is not found at once, only
+with its header.
 
 A start offers the commit of the entry record to the rule before it becomes the lock
-(`withhold_restored_certificate`). So without the flag file the next start finds the
-fork again from the lock or the entry record.
+(`withhold_restored_certificate`). A conflicting commit that waited for its header is in the
+file of the waiting commits, so a start finds that fork again without the flag and the
+evidence file too. One that was compared the moment it came is in those two files only.
 
 Before a range batch (at most 32 blocks) is released, the highest commit that a held header
 names in it is checked, compared with the known one and written as the marker, and the batch

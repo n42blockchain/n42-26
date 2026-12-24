@@ -127,6 +127,12 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether there is no committed-head marker file, or one of a view below `view`. One
+    /// that cannot be read is there.
+    fn lacks_committed_head(&self, _view: u64) -> bool {
+        false
+    }
+
     /// v1.4 entry record: durably record the certificate the node entered
     /// its view by (`view_entry.bin`). The engine calls it before the first
     /// signature in a view and before that view's vote-log watermark. MUST

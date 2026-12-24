@@ -270,6 +270,13 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     fn divergence_durable(&self) -> bool {
         false
     }
+    /// The verified certificate of C, when C is a committed block and it is known.
+    fn committed_qc(&self) -> Option<n42_primitives::consensus::QuorumCertificate> {
+        None
+    }
+    /// Puts the verified commits without a place on disk when they changed: the lock
+    /// file holds one of them only.
+    fn keep_waiting(&self) {}
     /// Whether two conflicting commits are proven here ([`Marker::Diverged`]),
     /// also by an earlier run whose flag the start found.
     fn diverged(&self) -> bool {

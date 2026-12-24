@@ -25,6 +25,7 @@ mod passed_by;
 mod range_marker;
 mod restored_lock;
 mod sources;
+mod waiting_file;
 
 const N: u8 = 7;
 const ME: u8 = 3;

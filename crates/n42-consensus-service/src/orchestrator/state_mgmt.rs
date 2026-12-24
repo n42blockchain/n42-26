@@ -225,8 +225,9 @@ impl ConsensusService {
     /// The first snapshot of an abstaining member: on disk before it takes a vote
     /// floor, since a commit above the floor ends the abstention and a vote can
     /// follow in the same event. Never beside a vote on record: a start refuses
-    /// that directory.
-    pub(super) fn snapshot_before_vote_floor(&self) -> std::io::Result<()> {
+    /// that directory. A known commit above the view is entered first, as on the tick: no
+    /// snapshot is written while the lock on disk is above the view.
+    pub(super) fn snapshot_before_vote_floor(&mut self) -> std::io::Result<()> {
         let voted = self
             .engine
             .last_voted_view()
@@ -240,6 +241,9 @@ impl ConsensusService {
                 format!("a vote in view {voted} is on record and no consensus snapshot exists"),
             ));
         }
+        self.engine
+            .enter_known_commit()
+            .map_err(std::io::Error::other)?;
         self.write_first_snapshot()
     }
 

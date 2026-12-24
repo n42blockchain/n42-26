@@ -5650,6 +5650,10 @@ fn main() {
                         use n42_consensus_service::committed_head_resolver::{
                             MarkerResolver, SeedInputs, native_header_links, seed_marker,
                         };
+                        let waiting =
+                            n42_consensus_service::waiting_commits::waiting_commits_at_start(
+                                &vote_log_path,
+                            );
                         let inputs = SeedInputs {
                             marker: match persistence::load_committed_head(&vote_log_path) {
                                 Ok(qc) => qc.map(Ok),
@@ -5658,6 +5662,7 @@ fn main() {
                             snapshot_commit: seed_snapshot_commit.clone(),
                             lock: durable_lock_record.as_ref().map(|(qc, _)| qc.clone()),
                             cp1_anchor: cp1_anchor_qc.committed.clone(),
+                            waiting: waiting.commits,
                             head: (consensus_head_number > 0).then_some(consensus_head_hash),
                             chain_has_blocks: consensus_head_number > 0,
                         };
@@ -5699,6 +5704,7 @@ fn main() {
                                 .with_reseed(identity, initial_validator_set.clone())
                                 .with_store_head(store_head)
                                 .with_divergence_flag(divergence_flag)
+                                .with_unread_waiting_file(waiting.unread)
                                 .with_start(seed.commit, inputs.head)
                                 .with_anchor_height(
                                     cp1_anchor_qc.committed.as_ref().and_then(|at| at.height),
@@ -7119,6 +7125,9 @@ mod am50_start_guard_tests {
         // The committed head is offered it at every start (ruling 60).
         assert!(body.contains("cp1_anchor: cp1_anchor_qc.committed.clone(),"));
         assert!(body.contains(".with_start(seed.commit, inputs.head)"));
+        // The commits that waited in the last run are a source, and an unread file is told of.
+        assert!(body.contains("waiting: waiting.commits,"));
+        assert!(body.contains(".with_unread_waiting_file(waiting.unread)"));
         assert!(body.contains("cp1_anchor_qc.committed.as_ref().and_then(|at| at.height),"));
         assert!(body.contains("if let Some(qc) = cp1_anchor_qc.adopt.clone() {"));
         let restore = body.find("orchestrator.restore_restart_view()").unwrap();

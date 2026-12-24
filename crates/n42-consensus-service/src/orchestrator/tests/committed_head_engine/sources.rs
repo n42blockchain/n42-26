@@ -366,7 +366,7 @@ pub(super) fn commit_votes(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<u64> {
         .collect()
 }
 
-fn certify(engine: &mut ConsensusEngine, view: u64, block: B256) {
+pub(super) fn certify(engine: &mut ConsensusEngine, view: u64, block: B256) {
     let certificate = PrepareQC {
         view,
         block_hash: block,

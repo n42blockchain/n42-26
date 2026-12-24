@@ -508,6 +508,11 @@ pub struct ConsensusEngine {
     /// wrote (0: none this run; the marker file's own writer keeps the
     /// on-disk marker monotone across restarts).
     pub(super) committed_head_view: ViewNumber,
+    /// The committed head's view when its marker file was last seen to need no write: not
+    /// read again until the head is above it.
+    marker_seen_for: Option<ViewNumber>,
+    /// When the ERROR of [`Self::committed_head_on_disk`] was last written.
+    marker_error_at: Option<Instant>,
     /// devlog-283: the committed-head rule's resolver (allow-all until the
     /// node installs its own).
     pub(super) committed_head: Arc<dyn crate::committed_head::CommittedHeadResolver>,
@@ -672,6 +677,8 @@ impl ConsensusEngine {
             proposed_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
             committed_head_view: 0,
+            marker_seen_for: None,
+            marker_error_at: None,
             committed_head: Arc::new(crate::committed_head::AllowAll),
             committed_head_held: None,
             checked_parents: BoundedFifoMap::new(64),
@@ -812,6 +819,8 @@ impl ConsensusEngine {
             proposed_block_bindings: Vec::new(),
             durable_locked_qc,
             committed_head_view: 0,
+            marker_seen_for: None,
+            marker_error_at: None,
             committed_head: Arc::new(crate::committed_head::AllowAll),
             committed_head_held: None,
             checked_parents: BoundedFifoMap::new(64),
@@ -1594,7 +1603,20 @@ impl ConsensusEngine {
         }
     }
 
+    /// Before the lock file takes `commit_qc`, the committed head and the waiting commits
+    /// are on disk elsewhere: it may be the only place that names one of them. A marker
+    /// that cannot be written leaves the lock file as it is; that is tried again, and votes
+    /// wait meanwhile.
     pub(super) fn raise_durable_lock(&mut self, commit_qc: &QuorumCertificate) {
+        let diverged = self.committed_head.diverged();
+        self.committed_head.keep_waiting();
+        // What an unread file held is compared now: after a found fork the lock stays.
+        if !diverged && self.committed_head.diverged() {
+            return;
+        }
+        if self.committed_head_on_disk(commit_qc.view).is_err() {
+            return;
+        }
         if commit_qc.view <= self.durable_locked_qc.view {
             return;
         }
@@ -1608,6 +1630,39 @@ impl ConsensusEngine {
                 "could not persist the CommitQC as the durable lock"
             ),
         }
+    }
+
+    /// With no marker file, or one of a lower view, writes the committed head's own
+    /// certificate as the marker, before the lock file takes a certificate for a view above
+    /// it. One that cannot be read stays. A failure is an ERROR line once a minute.
+    fn committed_head_on_disk(&mut self, for_view: ViewNumber) -> ConsensusResult<()> {
+        let Some(head) = self.committed_head.committed_qc() else {
+            return Ok(());
+        };
+        if for_view <= head.view || self.marker_seen_for.is_some_and(|view| view >= head.view) {
+            return Ok(());
+        }
+        if self.vote_log.lacks_committed_head(head.view)
+            && let Err(error) = self.vote_log.record_committed_head(&head)
+        {
+            let minute = std::time::Duration::from_secs(60);
+            if self.marker_error_at.is_none_or(|at| at.elapsed() >= minute) {
+                self.marker_error_at = Some(Instant::now());
+                tracing::error!(
+                    target: "n42::cl::committed_head",
+                    view = head.view,
+                    block_hash = %head.block_hash,
+                    for_view,
+                    %error,
+                    "could not write the marker of the committed head before a later lock: the \
+                     lock file stays, votes and proposals wait and go on by themselves once it \
+                     is written; no restart is needed"
+                );
+            }
+            return Err(error);
+        }
+        self.marker_seen_for = Some(head.view);
+        Ok(())
     }
 
     /// devlog-283: write the committed-head marker C for a CommitQC this
@@ -1648,6 +1703,7 @@ impl ConsensusEngine {
         match self.vote_log.record_committed_head(commit_qc) {
             Ok(()) => {
                 self.committed_head_view = commit_qc.view;
+                self.marker_seen_for = Some(commit_qc.view);
                 self.committed_head
                     .advance(commit_qc.block_hash, commit_qc.view);
             }
@@ -1706,6 +1762,7 @@ impl ConsensusEngine {
                 }
             }
         }
+        self.committed_head.keep_waiting();
     }
 
     /// AM35: the R2 prologue shared by the follower commit vote and the
@@ -1744,6 +1801,8 @@ impl ConsensusEngine {
                 return Ok(Some(missing));
             }
         }
+        // The lock file may be the only place that names the committed head.
+        self.committed_head_on_disk(view)?;
         let ext = self.durable_lock_ext(&lock);
         self.vote_log.record_lock_ext(&lock, ext.as_ref())?;
         if lock.view > self.durable_locked_qc.view {

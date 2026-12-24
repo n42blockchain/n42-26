@@ -4,7 +4,7 @@
 
 use super::restored_lock::{ErrorLines, start, start_with};
 use super::*;
-use crate::committed_head_resolver::DIVERGENCE_FLAG_FILE;
+use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, FORK_EVIDENCE_FILE};
 use crate::orchestrator::tests::am35_block_journal::{journal_blocks, persisted_chain};
 use n42_primitives::consensus::{CommitVote, Vote};
 
@@ -385,6 +385,18 @@ async fn a_restart_does_not_carry_out_the_other_commit() {
                 assert!(orch.engine.committed_head_diverged(), "{road} {late}");
                 assert!(vote_for(&mut orch, main[46], main[45]).is_empty());
                 assert_eq!(orch.engine.locked_qc().block_hash, before[0]);
+
+                // Without both, a commit that waited is on disk still: found again.
+                if late {
+                    drop(orch);
+                    std::fs::remove_file(dir.path().join(DIVERGENCE_FLAG_FILE)).ok();
+                    std::fs::remove_file(dir.path().join(FORK_EVIDENCE_FILE)).unwrap();
+                    let (mut orch, _lanes) = start(dir.path(), VIEW + 1, store);
+                    orch.enter_start_view();
+                    assert!(orch.engine.committed_head_diverged(), "{road}");
+                    assert!(vote_for(&mut orch, main[46], main[45]).is_empty());
+                    assert!(dir.path().join(FORK_EVIDENCE_FILE).exists());
+                }
             }
         }
     }

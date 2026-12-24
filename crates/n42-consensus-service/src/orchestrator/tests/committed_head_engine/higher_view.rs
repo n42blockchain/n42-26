@@ -215,7 +215,8 @@ fn a_known_commit_that_is_not_on_disk_holds_the_votes() {
 }
 
 /// There is no marker file and no anchor. With the committed head from the snapshot a commit
-/// without a header is on disk at once, and the next start has it as its lock. With no
+/// without a header is on disk at once, the head is the marker before it, and the next start
+/// has the commit as its lock. With no
 /// commit from any source it is not: the next start would take it as its head.
 #[test]
 fn without_a_marker_file_a_known_commit_is_on_disk_beside_the_snapshots_one() {
@@ -232,7 +233,7 @@ fn without_a_marker_file_a_known_commit_is_on_disk_beside_the_snapshots_one() {
     orch.engine.offer_commit(&k);
     assert_eq!(lock_on_disk(dir.path()), Some((61, known)));
     let marker = crate::persistence::load_committed_head(&dir.path().join("vote_log.bin"));
-    assert!(marker.unwrap().is_none());
+    assert_eq!(marker.unwrap().as_ref(), Some(&last));
     drop(orch);
     let (mut orch, _lanes) = begin();
     orch.enter_start_view();

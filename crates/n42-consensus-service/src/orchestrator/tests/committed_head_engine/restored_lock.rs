@@ -89,10 +89,12 @@ pub(super) fn start_with<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
         record.last_commit_voted_view,
     )
     .unwrap();
+    let waiting = crate::waiting_commits::waiting_commits_at_start(&log);
     let inputs = SeedInputs {
         marker: p::load_committed_head(&log).unwrap().map(Ok),
         snapshot_commit: Some(last_commit.clone()).filter(|qc| qc.view > 0),
         lock: Some(lock.clone()).filter(|qc| qc.view > 0),
+        waiting: waiting.commits,
         chain_has_blocks: true,
         ..Default::default()
     };
@@ -103,6 +105,7 @@ pub(super) fn start_with<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
     let resolver = MarkerResolver::new(marker, links())
         .with_reseed(identity(), vset())
         .with_divergence_flag(flag)
+        .with_unread_waiting_file(waiting.unread)
         .with_start(seed.commit, None)
         .with_seed_sources(seed.others);
     let (output_tx, rx) = mpsc::channel(256);

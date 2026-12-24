@@ -198,6 +198,13 @@ pub struct MarkerResolver<L> {
     /// Every block with a verified commit of its own, at most [`SETTLED_KEPT`]
     /// beside C and the waiting ones.
     certified: std::sync::Mutex<std::collections::BTreeMap<B256, Certified>>,
+    /// The waiting commits in their file, as `(view, block)`; `None` before the first look.
+    waiting_on_disk: std::sync::Mutex<Option<Vec<(u64, B256)>>>,
+    /// When a write of that file last failed.
+    waiting_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
+    waiting_logged_at: std::sync::atomic::AtomicU64,
+    /// The start could not read the file, and it is still in its place.
+    waiting_unread: std::sync::atomic::AtomicBool,
     /// Where a divergence is recorded so that it survives a restart.
     divergence_flag: Option<std::path::PathBuf>,
     /// The divergence flag is on disk, synced (written here or found at
@@ -483,6 +490,10 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
                 REDECIDE_EVERY
             },
             certified: Default::default(),
+            waiting_on_disk: Default::default(),
+            waiting_failed_at: Default::default(),
+            waiting_logged_at: Default::default(),
+            waiting_unread: Default::default(),
             divergence_flag: None,
             divergence_on_disk: std::sync::atomic::AtomicBool::new(false),
             unwritten_flag: std::sync::Mutex::new(None),
@@ -510,6 +521,14 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
     /// The execution store's head, asked under [`Marker::Genesis`].
     pub fn with_store_head(mut self, store_head: StoreHead) -> Self {
         self.store_head = Some(store_head);
+        self
+    }
+
+    /// The start could not read the file of the waiting commits: before the first write it
+    /// is read once more, and moved aside if that fails too.
+    pub fn with_unread_waiting_file(self, unread: bool) -> Self {
+        self.waiting_unread
+            .store(unread, std::sync::atomic::Ordering::SeqCst);
         self
     }
 
@@ -737,12 +756,57 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             kept.insert(hash);
         }
         let mut all = locked(&self.certified);
-        let oldest = (all.iter().filter(|(hash, _)| !kept.contains(*hash)))
-            .min_by_key(|(_, at)| at.high.view)
-            .map(|(hash, _)| *hash);
-        if let Some(oldest) = oldest.filter(|_| all.len() > SETTLED_KEPT) {
+        let over = all.len().saturating_sub(SETTLED_KEPT);
+        if over == 0 {
+            return;
+        }
+        let mut rest: Vec<(u64, B256)> = (all.iter())
+            .filter(|(hash, _)| !kept.contains(*hash))
+            .map(|(hash, at)| (at.high.view, *hash))
+            .collect();
+        rest.sort_unstable();
+        for (_, oldest) in rest.into_iter().take(over) {
             all.remove(&oldest);
         }
+    }
+
+    /// The certificates of the commits that wait, the start's lower sources included, and of
+    /// C while there are any: of each block the lowest and the highest.
+    fn waiting_now(&self) -> Vec<QuorumCertificate> {
+        // One that has its place is the marker next: not written here and out again.
+        let base = match self.marker() {
+            Marker::Committed { hash, .. } => hash,
+            _ => B256::ZERO,
+        };
+        let mut waiting: Vec<QuorumCertificate> = (self.pending_map().values())
+            .filter(|entry| entry.extends != Some(base))
+            .map(|entry| entry.qc.clone())
+            .collect();
+        // The anchor has a record of its own; what a header carries is found there again.
+        waiting.extend(
+            (locked(&self.below).iter())
+                .filter(|check| !check.unverified && check.source != SeedSource::Cp1Anchor)
+                .map(|check| check.qc.clone()),
+        );
+        if waiting.is_empty() {
+            return waiting;
+        }
+        let mut blocks: std::collections::BTreeSet<B256> =
+            waiting.iter().map(|qc| qc.block_hash).collect();
+        if let Marker::Committed { hash, .. } = self.marker() {
+            blocks.insert(hash);
+        }
+        let all = locked(&self.certified);
+        for at in blocks.iter().filter_map(|block| all.get(block)) {
+            waiting.extend([at.low.clone(), at.high.clone()]);
+        }
+        drop(all);
+        waiting.sort_by_key(|qc| (qc.view, qc.block_hash));
+        waiting.dedup_by_key(|qc| (qc.view, qc.block_hash));
+        // No more than a start reads: the lowest go.
+        let over = (waiting.len()).saturating_sub(crate::waiting_commits::WAITING_COMMITS_KEPT);
+        waiting.drain(..over);
+        waiting
     }
 
     /// A commit and a commit of a higher view for a block not above it are the fork. Looks
@@ -1923,6 +1987,23 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
         });
     }
 
+    /// What a file that the start could not read holds, read later: each certificate that
+    /// verifies is offered as a commit that was just seen.
+    fn take_waiting(&self, commits: &[QuorumCertificate]) {
+        for qc in commits {
+            if self.embedded_holds(qc) {
+                self.offer_commit(qc);
+            } else {
+                tracing::warn!(
+                    target: "n42::cl::committed_head",
+                    view = qc.view,
+                    block_hash = %qc.block_hash,
+                    "a certificate in the file of the waiting commits does not verify: left out"
+                );
+            }
+        }
+    }
+
     fn embedded_holds(&self, qc: &QuorumCertificate) -> bool {
         self.reseed.as_ref().is_some_and(|(identity, set)| {
             #[cfg(test)]
@@ -2739,6 +2820,82 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         *locked(&self.redecided_at) = None;
     }
 
+    fn committed_qc(&self) -> Option<QuorumCertificate> {
+        let Marker::Committed { hash, view } = self.marker() else {
+            return None;
+        };
+        let all = locked(&self.certified);
+        let at = all.get(&hash)?;
+        [&at.low, &at.high]
+            .into_iter()
+            .find(|qc| qc.view == view)
+            .cloned()
+    }
+
+    /// After a found fork the file stays as it is. A failed write holds no vote; it is
+    /// tried again.
+    fn keep_waiting(&self) {
+        let Some(flag) = self.divergence_flag.as_deref() else {
+            return;
+        };
+        if self.diverged() {
+            return;
+        }
+        let waiting = self.waiting_now();
+        let names: Vec<_> = waiting.iter().map(|qc| (qc.view, qc.block_hash)).collect();
+        let path = crate::waiting_commits::waiting_commits_path(flag);
+        let mut on_disk = locked(&self.waiting_on_disk);
+        // An unread file stays in its place while there is nothing to write.
+        let unread = (self.waiting_unread).load(std::sync::atomic::Ordering::SeqCst);
+        if on_disk.is_none() && names.is_empty() && (unread || !path.exists()) {
+            *on_disk = Some(Vec::new());
+        }
+        if on_disk.as_ref() == Some(&names) {
+            return;
+        }
+        let mut failed_at = locked(&self.waiting_failed_at);
+        if failed_at.is_some_and(|at| at.elapsed() < FLAG_RETRY_EVERY) {
+            return;
+        }
+        if unread
+            && self.reseed.is_some()
+            && let Ok(commits) = crate::waiting_commits::load_waiting_commits(&path)
+        {
+            (self.waiting_unread).store(false, std::sync::atomic::Ordering::SeqCst);
+            *on_disk = None;
+            drop((on_disk, failed_at));
+            self.take_waiting(&commits);
+            return self.keep_waiting();
+        }
+        let moved = if unread {
+            crate::waiting_commits::move_unread_aside(&path).inspect(|()| {
+                (self.waiting_unread).store(false, std::sync::atomic::Ordering::SeqCst);
+            })
+        } else {
+            Ok(())
+        };
+        match moved.and_then(|()| {
+            crate::waiting_commits::write_waiting_commits(&path, &waiting)?;
+            crate::qualification_abort_at("waiting_commits_persisted");
+            Ok(())
+        }) {
+            Ok(()) => (*on_disk, *failed_at) = (Some(names), None),
+            Err(error) => {
+                *failed_at = Some(std::time::Instant::now());
+                if once_a_minute(&self.waiting_logged_at) {
+                    tracing::error!(
+                        target: "n42::cl::committed_head",
+                        %error,
+                        path = %path.display(),
+                        waiting = names.len(),
+                        "could not write the file of the waiting commits (waiting_commits.bin), tried again: do not \
+                         restart this node, a restart may not know them"
+                    );
+                }
+            }
+        }
+    }
+
     fn note_carried_out(&self, qc: &QuorumCertificate) {
         *locked(&self.carried_out) = Some((qc.view, qc.block_hash));
     }
@@ -3094,6 +3251,7 @@ pub enum SeedSource {
     CommitDomainLock,
     Cp1Anchor,
     EmbeddedHeaderQc,
+    WaitingCommit,
 }
 
 impl SeedSource {
@@ -3104,6 +3262,7 @@ impl SeedSource {
             SeedSource::CommitDomainLock => "locked_qc_commit_domain",
             SeedSource::Cp1Anchor => "cp1_anchor_qc",
             SeedSource::EmbeddedHeaderQc => "embedded_header_qc",
+            SeedSource::WaitingCommit => "waiting_commit",
         }
     }
 }
@@ -3171,6 +3330,9 @@ pub struct SeedInputs {
     pub lock: Option<QuorumCertificate>,
     /// The CP1 anchor of this chain.
     pub cp1_anchor: Option<AnchorRecord>,
+    /// The commits that waited in the last run. None of them becomes C here: each is
+    /// placed as any waiting commit.
+    pub waiting: Vec<QuorumCertificate>,
     /// The stored head, where the embedded-QC walk starts.
     pub head: Option<B256>,
     /// Whether the chain holds any block above genesis.
@@ -3389,8 +3551,23 @@ pub fn seed_marker<C: ChainView + EmbeddedQcs>(
     let base = marker.or(confirmed).or(anchor);
     let least = base.map_or(0, |(_, qc)| qc.view);
     let here = |qc: &QuorumCertificate| chain.link(qc.block_hash).is_some();
-    let unplaced = verified
-        .iter()
+    let mut waiting: Vec<(SeedSource, QuorumCertificate)> = Vec::new();
+    for qc in &inputs.waiting {
+        match verify_commit_qc_with_profile(qc, validator_set, &B256::ZERO, profile) {
+            Ok(()) => waiting.push((SeedSource::WaitingCommit, qc.clone())),
+            Err(error) => {
+                tracing::warn!(
+                    target: "n42::cl::committed_head",
+                    view = qc.view,
+                    block_hash = %qc.block_hash,
+                    %error,
+                    "a certificate in the file of the waiting commits does not verify: left out"
+                );
+                skipped.push((SeedSource::WaitingCommit, error.to_string()));
+            }
+        }
+    }
+    let unplaced = (verified.iter().chain(&waiting))
         .filter(|(_, qc)| qc.view >= least && !here(qc))
         .min_by_key(|(_, qc)| qc.view);
     let no_commit_named = unreadable.is_empty()
@@ -3452,7 +3629,7 @@ pub fn seed_marker<C: ChainView + EmbeddedQcs>(
             .find(|(at, qc)| (*at, qc.view, qc.block_hash) == (source, view, block))
             .map(|(_, qc)| qc.clone())
     });
-    let others: Vec<(SeedSource, QuorumCertificate)> = verified
+    let mut others: Vec<(SeedSource, QuorumCertificate)> = verified
         .into_iter()
         .filter(|(source, qc)| {
             best.is_none_or(|(view, block, chosen)| {
@@ -3460,6 +3637,13 @@ pub fn seed_marker<C: ChainView + EmbeddedQcs>(
             })
         })
         .collect();
+    for (source, qc) in waiting {
+        let known = (others.iter().map(|(_, other)| other).chain(&commit))
+            .any(|other| (other.view, other.block_hash) == (qc.view, qc.block_hash));
+        if !known {
+            others.push((source, qc));
+        }
+    }
     let seed = match best {
         Some((view, hash, source)) => Seed {
             marker: Marker::Committed { hash, view },
@@ -4407,6 +4591,7 @@ mod tests {
                 snapshot_commit: Some(commit.clone()),
                 lock: p::load_durable_lock(&log).unwrap(),
                 cp1_anchor: anchor.map(|block| commit_qc(30, block).into()),
+                waiting: Vec::new(),
                 head: Some(block(head)),
                 chain_has_blocks: true,
             };
@@ -5338,6 +5523,67 @@ mod tests {
             .with_start(got.commit, inputs.head)
             .with_seed_sources(got.others);
         assert!(resolver.diverged());
+    }
+
+    /// The start's lower sources wait too, and no more is written than a start reads: the
+    /// lowest go.
+    #[test]
+    fn the_waiting_certificates_stay_within_what_a_start_reads() {
+        const KEPT: usize = crate::waiting_commits::WAITING_COMMITS_KEPT;
+        let store = Arc::new(Store::default());
+        let main = build(&store, 5, 1);
+        // The headers do not lead down to genesis.
+        store.remove(&main[2]).unwrap();
+        let one = commit_qc(9000, main[3]);
+        for count in [3, KEPT + 10] {
+            let sources = (1..=count as u64)
+                .map(|n| QuorumCertificate {
+                    view: n,
+                    block_hash: B256::left_padding_from(&(1000 + n).to_be_bytes()),
+                    ..one.clone()
+                })
+                .map(|qc| (SeedSource::WaitingCommit, qc))
+                .collect();
+            let marker = Marker::Committed {
+                hash: main[3],
+                view: one.view,
+            };
+            let resolver = resolver(store.clone(), marker)
+                .with_start(Some(one.clone()), None)
+                .with_seed_sources(sources);
+            assert!(!resolver.diverged());
+            let views: Vec<u64> = resolver.waiting_now().iter().map(|qc| qc.view).collect();
+            let first = (count + 1).saturating_sub(KEPT) as u64 + 1;
+            let expected: Vec<u64> = (first..=count as u64).chain([9000]).collect();
+            assert_eq!(views, expected, "{count}");
+        }
+    }
+
+    /// 200 commits waited and are placed together: the next one brings the kept certificates
+    /// back to their bound at once.
+    #[test]
+    fn the_kept_certificates_come_back_to_their_bound() {
+        let store = Arc::new(Store::default());
+        let main = build(&store, 220, 1);
+        let raw = store.remove(&main[5]).unwrap();
+        let resolver = resolver(store.clone(), at(&main, 3));
+        for (view, block) in (6..=205).zip(&main[6..]) {
+            let commit = commit_qc(view, *block);
+            assert_eq!(resolver.admit_commit(&commit), CommitAdmission::Pending);
+        }
+        assert!(locked(&resolver.certified).len() >= 200);
+        store.put(main[5], raw.to_vec());
+        let top = commit_qc(205, main[205]);
+        assert_eq!(resolver.admit_commit(&top), CommitAdmission::Extends);
+        resolver.advance(top.block_hash, top.view);
+        for _ in 0..200 {
+            assert!(resolver.redecide_pending().is_empty());
+        }
+        assert_eq!(resolver.pending_commits(), 0);
+        assert!(locked(&resolver.certified).len() >= 200);
+        resolver.offer_commit(&commit_qc(206, main[206]));
+        assert_eq!(locked(&resolver.certified).len(), SETTLED_KEPT);
+        assert!(!resolver.diverged());
     }
 
     /// Only the anchor above marker M has a certificate of a higher view than commit K on
@@ -6559,6 +6805,7 @@ mod tests {
             snapshot_commit: Some(commit_qc(28, main[28])),
             lock: Some(round1_lock),
             cp1_anchor: Some(commit_qc(12, main[12]).into()),
+            waiting: Vec::new(),
             head: Some(main[28]),
             chain_has_blocks: true,
         };

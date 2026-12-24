@@ -2357,11 +2357,17 @@ impl VoteLogWriter for FileVoteLog {
             .file
             .lock()
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
-        write_committed_head(&self.path, qc).map_err(map_io_err)
+        write_committed_head(&self.path, qc).map_err(map_io_err)?;
+        crate::qualification_abort_at("committed_head_persisted");
+        Ok(())
     }
 
     fn has_committed_head(&self) -> bool {
         matches!(load_committed_head(&self.path), Ok(Some(_)))
+    }
+
+    fn lacks_committed_head(&self, view: u64) -> bool {
+        load_committed_head(&self.path).is_ok_and(|marker| marker.is_none_or(|qc| qc.view < view))
     }
 
     fn record_restore_corruption(&self, view: u64, reason: &str) -> ConsensusResult<()> {
@@ -2379,7 +2385,7 @@ impl VoteLogWriter for FileVoteLog {
 ///
 /// Monotone across restarts: never moves the marker to a lower or equal view. An
 /// unreadable marker is replaced only by a commit (the reader waits on it meanwhile);
-/// a start writes only where there is none.
+/// a start writes only where there is none, and a lock only over one it can read.
 pub fn write_committed_head(vote_log_path: &Path, qc: &QuorumCertificate) -> io::Result<()> {
     if let Ok(Some(on_disk)) = load_committed_head(vote_log_path)
         && on_disk.view >= qc.view

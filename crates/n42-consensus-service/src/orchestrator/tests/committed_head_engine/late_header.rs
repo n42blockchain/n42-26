@@ -402,8 +402,8 @@ async fn an_unplaced_marker_outlives_a_later_decide_and_a_restart() {
     }
 }
 
-/// One that only the memory held is gone after a restart. When it comes again with its
-/// header the member halts, also after a vote for the other chain.
+/// A waiting commit comes again with its header after a restart: the member halts, also when
+/// the files that held it are gone and it has voted for the other chain since.
 #[tokio::test]
 async fn a_commit_that_comes_again_after_a_restart_halts() {
     for voted in [false, true] {
@@ -425,8 +425,9 @@ async fn a_commit_that_comes_again_after_a_restart_halts() {
         drop((orch, lanes));
 
         if voted {
-            // The lock file from before the commit: the member does not know it any more.
+            // The files from before the commit: the member does not know it any more.
             std::fs::remove_file(dir.path().join("locked_qc.bin")).unwrap();
+            std::fs::remove_file(dir.path().join("waiting_commits.bin")).unwrap();
         }
         let mut member = Member::new(start_on(dir.path(), view, links), main[45]);
         member.orch.enter_start_view();
