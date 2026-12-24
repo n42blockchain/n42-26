@@ -2,10 +2,12 @@
 //! node reads back from it, and the refusals that need a datadir.
 
 use super::*;
-use crate::cp1::fixture::{Fixture, genesis_text};
+use crate::cp1::fixture::{self, Fixture, Shape};
 use reth_cli_commands::init_state::without_evm::setup_without_evm;
+use reth_provider::StateProviderFactory;
 use reth_provider::{HeaderProvider, PruneCheckpointReader};
-use reth_storage_api::ChainStateBlockReader;
+use reth_storage_api::{AccountReader, ChainStateBlockReader, StateProvider};
+use std::collections::BTreeMap;
 
 /// The default maximum reserves 8 TB of addresses for every open database; the
 /// tests of a machine with many CPUs open more of them at once than fit.
@@ -23,10 +25,14 @@ struct Run {
 
 impl Run {
     fn new(p: u64, k: u64) -> Self {
-        let fixture = Fixture::new(p, k);
+        Self::with_shape(p, k, Shape::default())
+    }
+
+    fn with_shape(p: u64, k: u64, shape: Shape) -> Self {
+        let fixture = Fixture::with_shape(p, k, shape);
         let root = tempfile::tempdir().unwrap();
         let genesis = root.path().join("genesis.json");
-        std::fs::write(&genesis, genesis_text(1144)).unwrap();
+        std::fs::write(&genesis, fixture::genesis_text_in(shape)).unwrap();
         Self {
             fixture,
             genesis,
@@ -1309,6 +1315,15 @@ struct Gov5Chain {
 
 impl Gov5Chain {
     fn new(number: u64) -> Self {
+        Self::with_state(
+            number,
+            serde_json::json!({ "0x4200000000000000000000000000000000000042": { "balance": "0x64" } }),
+            "{\"address\":\"0x4200000000000000000000000000000000000042\",\"balance\":\"0x65\"}\n",
+        )
+    }
+
+    /// As [`Self::new`], with the genesis allocation and the head's dump rows.
+    fn with_state(number: u64, alloc: serde_json::Value, rows: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let genesis_text = serde_json::json!({
             "config": {
@@ -1318,7 +1333,7 @@ impl Gov5Chain {
             },
             "gasLimit": "0x1c9c380",
             "difficulty": "0x0",
-            "alloc": { "0x4200000000000000000000000000000000000042": { "balance": "0x64" } }
+            "alloc": alloc
         })
         .to_string();
         std::fs::write(root.path().join("genesis.json"), &genesis_text).unwrap();
@@ -1351,10 +1366,7 @@ impl Gov5Chain {
                 mobile_registry_root: Some(B256::repeat_byte(6)),
             });
         }
-        let state = format!(
-            "{{\"root\":\"{}\"}}\n{{\"address\":\"0x4200000000000000000000000000000000000042\",\"balance\":\"0x65\"}}\n",
-            B256::repeat_byte(5)
-        );
+        let state = format!("{{\"root\":\"{}\"}}\n{rows}", B256::repeat_byte(5));
         std::fs::write(root.path().join("state.jsonl"), state).unwrap();
         std::fs::write(
             root.path().join("head"),
@@ -1616,4 +1628,250 @@ fn a_head_import_with_the_switch_is_no_datadir_for_a_voting_node() {
     ])
     .unwrap_err();
     assert_eq!(help.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+type Rows<K> = Vec<(K, B256, U256)>;
+
+fn storage_rows<T>(tx: &impl DbTx) -> Rows<T::Key>
+where
+    T: reth_db_api::table::DupSort<Value = StorageEntry>,
+{
+    let mut cursor = tx.cursor_dup_read::<T>().unwrap();
+    std::iter::from_fn(|| cursor.next().unwrap())
+        .map(|(key, entry)| (key, entry.key, entry.value))
+        .collect()
+}
+
+/// What an opened datadir answers and holds that is not `accounts`: the reads
+/// of the latest state, then the state tables row by row.
+fn state_differences(
+    factory: &Factory,
+    accounts: &BTreeMap<Address, GenesisAccount>,
+    storage_v2: bool,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let latest = factory.latest().unwrap();
+    for address in accounts.keys().chain([&fixture::ALLOC_GONE]) {
+        let expected = accounts.get(address);
+        let read = latest.basic_account(address).unwrap();
+        if read.map(|read| (read.nonce, read.balance))
+            != expected.map(|account| (account.nonce.unwrap_or_default(), account.balance))
+        {
+            wrong.push(format!("read account {address}: {read:?}"));
+        }
+        for slot in 0..=9 {
+            let slot = B256::with_last_byte(slot);
+            let expected = expected
+                .and_then(|account| account.storage.as_ref()?.get(&slot).copied())
+                .unwrap_or_default();
+            let read = latest.storage(*address, slot).unwrap().unwrap_or_default();
+            if read != U256::from_be_bytes(expected.0) {
+                wrong.push(format!(
+                    "read {address} slot {slot}: {read}, not {expected}"
+                ));
+            }
+        }
+    }
+
+    let provider = factory.database_provider_ro().unwrap();
+    let tx = provider.tx_ref();
+    let mut plain: Rows<Address> = Vec::new();
+    for (address, account) in accounts {
+        for (slot, value) in account.storage.iter().flatten() {
+            if !value.is_zero() {
+                plain.push((*address, *slot, U256::from_be_bytes(value.0)));
+            }
+        }
+    }
+    let mut hashed: Rows<B256> = plain
+        .iter()
+        .map(|(address, slot, value)| (keccak256(address), keccak256(slot), *value))
+        .collect();
+    hashed.sort();
+    let stored = storage_rows::<tables::HashedStorages>(tx);
+    if stored != hashed {
+        wrong.push(format!(
+            "HashedStorages: {} rows, not {}",
+            stored.len(),
+            hashed.len()
+        ));
+    }
+    if storage_v2 {
+        plain.clear();
+    }
+    let stored = storage_rows::<tables::PlainStorageState>(tx);
+    if stored != plain {
+        wrong.push(format!(
+            "PlainStorageState: {} rows, not {}",
+            stored.len(),
+            plain.len()
+        ));
+    }
+    let plain_accounts = if storage_v2 { 0 } else { accounts.len() };
+    for (table, rows, expected) in [
+        (
+            "HashedAccounts",
+            tx.entries::<tables::HashedAccounts>().unwrap(),
+            accounts.len(),
+        ),
+        (
+            "PlainAccountState",
+            tx.entries::<tables::PlainAccountState>().unwrap(),
+            plain_accounts,
+        ),
+        (
+            "AccountsTrie",
+            tx.entries::<tables::AccountsTrie>().unwrap(),
+            0,
+        ),
+        (
+            "StoragesTrie",
+            tx.entries::<tables::StoragesTrie>().unwrap(),
+            0,
+        ),
+    ] {
+        if rows != expected {
+            wrong.push(format!("{table}: {rows} rows, not {expected}"));
+        }
+    }
+    wrong
+}
+
+const ALLOC_CHANGES: Shape = Shape {
+    chain_id: 4401,
+    next_slot: 0,
+    zero_leaf: false,
+    alloc_changes: true,
+};
+
+/// The tables hold exactly the rows of the dump, whatever the genesis
+/// allocates: from a bundle and from a gov5 head, in both layouts.
+#[test]
+fn the_state_tables_hold_exactly_the_rows_of_the_dump() {
+    let mut wrong = Vec::new();
+    for storage_v2 in [true, false] {
+        let layout = format!("--storage.v2={storage_v2}");
+        let run = Run::with_shape(3, 1, ALLOC_CHANGES);
+        run.init(&[&layout], &[]).unwrap();
+        let (factory, _) = open(run.args(&[]));
+        let found = state_differences(&factory, &run.fixture.state.accounts, storage_v2);
+        wrong.extend(found.iter().map(|line| format!("bundle {layout}: {line}")));
+        drop(factory);
+
+        let kept = fixture::alloc_kept_at_p();
+        let mut row = serde_json::to_value(&kept).unwrap();
+        row["address"] = serde_json::json!(fixture::ALLOC_KEPT);
+        // Enough accounts and slots for rows in both trie tables.
+        let mut alloc = fixture::alloc_json();
+        for n in 1..=300_u64 {
+            let account = Address::from_word(B256::from(U256::from(0x10_0000 + n)));
+            alloc[account.to_string()] = serde_json::json!({ "balance": "0x1" });
+            let slot = B256::from(U256::from(n)).to_string();
+            alloc[fixture::ALLOC_GONE.to_string()]["storage"][&slot] = serde_json::json!(slot);
+        }
+        let chain = Gov5Chain::with_state(1, alloc, &format!("{row}\n"));
+        let accounts = BTreeMap::from([(fixture::ALLOC_KEPT, kept)]);
+        chain.init(&[&layout]).unwrap();
+        // The init may run again on a datadir at the head.
+        for round in ["first", "again"] {
+            let (factory, _) = chain.open();
+            let found = state_differences(&factory, &accounts, storage_v2);
+            wrong.extend(
+                found
+                    .iter()
+                    .map(|line| format!("gov5 head {layout} {round}: {line}")),
+            );
+            drop(factory);
+            if round == "first" {
+                chain.init(&[&layout]).unwrap();
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The history the genesis init wrote for block 0 stays. A read at P, once P
+/// is below the head, answers the dump; a read below P is refused.
+#[test]
+fn the_genesis_history_is_not_read_at_or_above_the_pivot() {
+    for storage_v2 in [true, false] {
+        let layout = format!("--storage.v2={storage_v2}");
+        let run = Run::with_shape(3, 1, ALLOC_CHANGES);
+        run.init(&[&layout], &[]).unwrap();
+        let (factory, _) = open(run.args(&[]));
+        grow(&factory, 5);
+        let chain = reth_provider::providers::BlockchainProvider::new(factory).unwrap();
+        for block in [3, 4] {
+            let state = chain.history_by_block_number(block).unwrap();
+            for (slot, value) in [(1, 7), (2, 7), (3, 7), (4, 0), (5, 6)] {
+                assert_eq!(
+                    state
+                        .storage(fixture::ALLOC_KEPT, B256::with_last_byte(slot))
+                        .unwrap()
+                        .unwrap_or_default(),
+                    U256::from(value),
+                    "{layout} block {block} slot {slot}"
+                );
+            }
+            let kept = state.basic_account(&fixture::ALLOC_KEPT).unwrap().unwrap();
+            assert_eq!(kept.balance, U256::from(11), "{layout} block {block}");
+            assert!(
+                state.basic_account(&fixture::ALLOC_GONE).unwrap().is_none(),
+                "{layout} block {block}"
+            );
+        }
+        for block in [0, 2] {
+            assert!(
+                chain
+                    .history_by_block_number(block)
+                    .and_then(|state| state.basic_account(&fixture::ALLOC_KEPT))
+                    .is_err(),
+                "{layout} block {block}"
+            );
+        }
+    }
+}
+
+/// Rows that are not the dump's refuse the init: a second value for a slot, a
+/// slot too many, an account too many.
+#[test]
+fn state_tables_that_differ_from_the_dump_are_refused() {
+    let shape = Shape {
+        alloc_changes: false,
+        ..ALLOC_CHANGES
+    };
+    for storage_v2 in [true, false] {
+        let run = Run::with_shape(3, 1, shape);
+        run.init(&[&format!("--storage.v2={storage_v2}")], &[])
+            .unwrap();
+        let (factory, _) = open(run.args(&[]));
+        let accounts = run.fixture.state.accounts.len() as u64;
+        let slots = {
+            let provider = factory.database_provider_ro().unwrap();
+            storage_rows::<tables::HashedStorages>(provider.tx_ref()).len() as u64
+        };
+        let check = |accounts, slots| {
+            check_state_tables(&factory, accounts, slots, storage_v2).map_err(|e| e.to_string())
+        };
+        check(accounts, slots).unwrap();
+        let error = check(accounts + 1, slots).unwrap_err();
+        assert!(error.contains("HashedAccounts holds"), "{error}");
+        let error = check(accounts, slots + 1).unwrap_err();
+        assert!(error.contains("HashedStorages holds"), "{error}");
+
+        let provider = factory.database_provider_rw().unwrap();
+        provider
+            .tx_ref()
+            .put::<tables::HashedStorages>(
+                keccak256(Address::repeat_byte(0xc1)),
+                StorageEntry {
+                    key: keccak256(B256::with_last_byte(1)),
+                    value: U256::from(8),
+                },
+            )
+            .unwrap();
+        provider.commit().unwrap();
+        let error = check(accounts, slots + 1).unwrap_err();
+        assert!(error.contains("two values for slot"), "{error}");
+    }
 }

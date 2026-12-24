@@ -28,6 +28,10 @@ pub(crate) fn keys() -> Vec<BlsSecretKey> {
 /// The AM39 test genesis with this fixture's validator keys and the
 /// configDigest recomputed. `chain_id` replaces the file's.
 pub(crate) fn genesis_text(chain_id: u64) -> String {
+    genesis_text_in(chain_shape(chain_id))
+}
+
+pub(crate) fn genesis_text_in(shape: Shape) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/n42-chainspec/testdata/profile1/am39/genesis-mxa1-am39.json");
     let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -43,7 +47,11 @@ pub(crate) fn genesis_text(chain_id: u64) -> String {
             alloy_primitives::hex::encode(key.public_key().to_bytes())
         ));
     }
-    raw["config"]["chainId"] = json!(chain_id);
+    raw["config"]["chainId"] = json!(shape.chain_id);
+    if shape.alloc_changes {
+        let alloc = raw["alloc"].as_object_mut().unwrap();
+        alloc.extend(alloc_json().as_object().unwrap().clone());
+    }
     let (digest, _) =
         n42_chainspec::profile1::profile1_config_digest(raw["config"].as_object().unwrap())
             .unwrap();
@@ -51,9 +59,9 @@ pub(crate) fn genesis_text(chain_id: u64) -> String {
     serde_json::to_string_pretty(&raw).unwrap()
 }
 
-pub(crate) fn genesis(chain_id: u64) -> Genesis {
+pub(crate) fn genesis(shape: Shape) -> Genesis {
     let (spec, _, _) =
-        n42_chainspec::profile1::profile1_chain_spec_from_text(&genesis_text(chain_id)).unwrap();
+        n42_chainspec::profile1::profile1_chain_spec_from_text(&genesis_text_in(shape)).unwrap();
     spec.genesis
 }
 
@@ -110,6 +118,35 @@ pub(crate) struct Shape {
     /// One dead slot in the middle has a zero leaf hash, and the state root is
     /// the root of that log.
     pub zero_leaf: bool,
+    /// The genesis allocates [`ALLOC_KEPT`] and [`ALLOC_GONE`] with storage.
+    /// At P the first has other slot values and the second does not exist.
+    pub alloc_changes: bool,
+}
+
+/// Allocated with the slots 1..=5 of [`ALLOC_SLOTS`]. At P slots 1 to 3 are 7,
+/// slot 4 is cleared and slot 5 is unchanged.
+pub(crate) const ALLOC_KEPT: Address = Address::repeat_byte(0xa1);
+/// Allocated with slot 1; does not exist at P.
+pub(crate) const ALLOC_GONE: Address = Address::repeat_byte(0xa2);
+/// Below 7, above 7, above 7 with a first byte below 7, cleared, unchanged.
+pub(crate) const ALLOC_SLOTS: [u64; 5] = [5, 9, 0x100, 3, 6];
+
+/// The two allocations of [`Shape::alloc_changes`] as genesis JSON.
+pub(crate) fn alloc_json() -> Value {
+    let slot = |value: u64| B256::from(U256::from(value)).to_string();
+    let storage: serde_json::Map<_, _> = (1..)
+        .zip(ALLOC_SLOTS)
+        .map(|(key, value)| (slot(key), json!(slot(value))))
+        .collect();
+    json!({
+        ALLOC_KEPT.to_string(): { "nonce": "0x1", "balance": "0xa", "storage": storage },
+        ALLOC_GONE.to_string(): { "balance": "0x5", "storage": { slot(1): slot(1) } },
+    })
+}
+
+/// [`ALLOC_KEPT`] at P.
+pub(crate) fn alloc_kept_at_p() -> GenesisAccount {
+    account(1, 11, None, &[(1, 7), (2, 7), (3, 7), (5, 6)])
 }
 
 impl Default for Shape {
@@ -118,7 +155,16 @@ impl Default for Shape {
             chain_id: 1144,
             next_slot: 0,
             zero_leaf: false,
+            alloc_changes: false,
         }
+    }
+}
+
+/// The default shape under another chain id.
+pub(crate) fn chain_shape(chain_id: u64) -> Shape {
+    Shape {
+        chain_id,
+        ..Shape::default()
     }
 }
 
@@ -174,10 +220,10 @@ impl Fixture {
         extra: &[(Address, Vec<(u8, u8)>)],
         shape: Shape,
     ) -> Self {
-        let genesis = genesis(shape.chain_id);
+        let genesis = genesis(shape);
         let chain = Cp1Chain::from_genesis(&genesis).unwrap();
         let keys = keys();
-        let (tree, state) = build_state(&genesis, retain_empty, extra, shape.next_slot);
+        let (tree, state) = build_state(&genesis, retain_empty, extra, shape);
         let zeroed = shape.zero_leaf.then(|| zero_one_leaf(&tree));
         let root = zeroed.map_or_else(|| B256::from(tree.root()), |(_, root)| root);
         let headers = build_headers(&chain, &keys, p, k, root);
@@ -417,7 +463,7 @@ fn build_state(
     genesis: &Genesis,
     retain_empty: bool,
     extra: &[(Address, Vec<(u8, u8)>)],
-    next_slot: u64,
+    shape: Shape,
 ) -> (QmdbCompatTree, State) {
     let mut tree = n42_chainspec::profile1::qmdb_genesis_tree(genesis).unwrap();
     let mut state = State::default();
@@ -457,7 +503,7 @@ fn build_state(
     ])
     .unwrap();
     let mut value = 4;
-    while tree.next_slot() < next_slot {
+    while tree.next_slot() < shape.next_slot {
         value = if value == 4 { 5 } else { 4 };
         tree.apply_sorted_ops([slot_op(&contract, 3, Some(value))])
             .unwrap();
@@ -474,6 +520,20 @@ fn build_state(
         for (slot, value) in storage {
             ops.push(slot_op(address, *slot, Some(*value)));
         }
+    }
+    if shape.alloc_changes {
+        let kept = alloc_kept_at_p();
+        ops.extend([
+            account_op(&ALLOC_KEPT, Some(&kept)),
+            slot_op(&ALLOC_KEPT, 1, Some(7)),
+            slot_op(&ALLOC_KEPT, 2, Some(7)),
+            slot_op(&ALLOC_KEPT, 3, Some(7)),
+            slot_op(&ALLOC_KEPT, 4, None),
+            slot_op(&ALLOC_GONE, 1, None),
+            account_op(&ALLOC_GONE, None),
+        ]);
+        state.accounts.insert(ALLOC_KEPT, kept);
+        state.accounts.remove(&ALLOC_GONE);
     }
     tree.apply_sorted_ops(ops).unwrap();
     state.accounts.insert(contract, new_contract);

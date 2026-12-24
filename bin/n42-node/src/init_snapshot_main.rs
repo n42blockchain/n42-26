@@ -53,7 +53,8 @@ use n42_node::qmdb_state::{gov5_qmdb_genesis_tree, gov5_replay_execution_genesis
 use reth_chainspec::EthChainSpec;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use reth_db_api::{
-    cursor::DbCursorRW,
+    cursor::{DbCursorRO, DbCursorRW},
+    table::{DupSort, Table},
     tables,
     transaction::{DbTx, DbTxMut},
 };
@@ -620,9 +621,9 @@ where
     Ok(())
 }
 
-/// Writes the accounts of a state dump in chunks: the dump's root line must
-/// be `root`; `check` sees every row before it is written. Returns (accounts,
-/// non-zero slots).
+/// Makes the state tables hold exactly the rows of a state dump, written in
+/// chunks: the dump's root line must be `root`; `check` sees every row before
+/// it is written. Returns (accounts, non-zero slots).
 ///
 /// Reth's `insert_state` also writes changesets and history for the block,
 /// which the static-file changeset segments refuse for a block that is not
@@ -645,6 +646,7 @@ where
         .database_provider_ro()?
         .cached_storage_settings()
         .storage_v2;
+    clear_state_tables(provider_factory)?;
     println!(
         "state layout: {}",
         if storage_v2 {
@@ -674,7 +676,108 @@ where
         Ok(())
     })?;
     write_accounts(provider_factory, &mut chunk, storage_v2)?;
+    check_state_tables(provider_factory, accounts, slots, storage_v2)?;
     Ok((accounts, slots))
+}
+
+/// Empties the state tables of both layouts and the trie tables, which the
+/// genesis init filled from the allocation (the packed trie tables are the
+/// same tables under another key type). Bytecodes stay: their key is their
+/// hash. The history of block 0 stays too: it lies below the boundary that
+/// `mark_history_from_snapshot` records.
+fn clear_state_tables<PF>(provider_factory: &PF) -> eyre::Result<()>
+where
+    PF: DatabaseProviderFactory,
+{
+    let provider_rw = provider_factory.database_provider_rw()?;
+    let tx = provider_rw.tx_ref();
+    tx.clear::<tables::HashedAccounts>()?;
+    tx.clear::<tables::HashedStorages>()?;
+    tx.clear::<tables::PlainAccountState>()?;
+    tx.clear::<tables::PlainStorageState>()?;
+    tx.clear::<tables::AccountsTrie>()?;
+    tx.clear::<tables::StoragesTrie>()?;
+    provider_rw.commit()?;
+    Ok(())
+}
+
+/// The state tables hold exactly the rows of the dump: `accounts` accounts,
+/// `slots` storage entries and one value per slot, in every table the layout
+/// reads, and nothing in the plain tables of the hashed layout.
+fn check_state_tables<PF>(
+    provider_factory: &PF,
+    accounts: u64,
+    slots: u64,
+    storage_v2: bool,
+) -> eyre::Result<()>
+where
+    PF: DatabaseProviderFactory,
+{
+    let provider = provider_factory
+        .database_provider_ro()?
+        .disable_long_read_transaction_safety();
+    let tx = provider.tx_ref();
+    let (plain_accounts, plain_slots) = if storage_v2 {
+        (0, 0)
+    } else {
+        (accounts, slots)
+    };
+    for (table, rows, expected) in [
+        (
+            tables::HashedAccounts::NAME,
+            tx.entries::<tables::HashedAccounts>()? as u64,
+            accounts,
+        ),
+        (
+            tables::PlainAccountState::NAME,
+            tx.entries::<tables::PlainAccountState>()? as u64,
+            plain_accounts,
+        ),
+        (
+            tables::HashedStorages::NAME,
+            count_slots::<tables::HashedStorages>(tx)?,
+            slots,
+        ),
+        (
+            tables::PlainStorageState::NAME,
+            count_slots::<tables::PlainStorageState>(tx)?,
+            plain_slots,
+        ),
+    ] {
+        if rows != expected {
+            return Err(eyre::eyre!(
+                "{table} holds {rows} rows, the dump gives {expected}; use a new datadir"
+            ));
+        }
+    }
+    println!("state: the tables hold exactly the rows of the dump");
+    Ok(())
+}
+
+/// The entries of a storage table, each slot of a key once.
+fn count_slots<T>(tx: &impl DbTx) -> eyre::Result<u64>
+where
+    T: DupSort<Value = StorageEntry>,
+    T::Key: PartialEq,
+{
+    let mut cursor = tx.cursor_dup_read::<T>()?;
+    let mut rows = 0;
+    let mut last: Option<(T::Key, B256)> = None;
+    // Entries of one key are sorted by slot, so two values are neighbours.
+    while let Some((key, entry)) = cursor.next()? {
+        let slot = (key, entry.key);
+        if last.as_ref() == Some(&slot) {
+            return Err(eyre::eyre!(
+                "{} holds two values for slot {} of {:?}; use a new datadir",
+                T::NAME,
+                slot.1,
+                slot.0
+            ));
+        }
+        last = Some(slot);
+        rows += 1;
+    }
+    Ok(rows)
 }
 
 fn write_accounts<PF>(

@@ -154,7 +154,7 @@ fn a_bundle_of_another_genesis_is_refused() {
     // Same validators and chain id but another genesis (chain id differs in
     // config, so the genesis hash differs too).
     let fixture = Fixture::new(3, 1);
-    let other = Cp1Chain::from_genesis(&fixture::genesis(1145)).unwrap();
+    let other = Cp1Chain::from_genesis(&fixture::genesis(fixture::chain_shape(1145))).unwrap();
     let message = format!(
         "{:#}",
         verify_bundle(fixture.dir.path(), &other).unwrap_err()
@@ -518,7 +518,7 @@ fn a_forbidden_variable_is_refused() {
 
 #[test]
 fn a_genesis_without_profile_1_is_refused() {
-    let mut genesis = fixture::genesis(1144);
+    let mut genesis = fixture::genesis(fixture::chain_shape(1144));
     genesis.config.extra_fields.remove("n42Profile");
     assert!(
         Cp1Chain::from_genesis(&genesis)
@@ -1181,6 +1181,7 @@ fn write_append_position_states() {
                 chain_id: 4401,
                 next_slot,
                 zero_leaf,
+                ..Default::default()
             },
         );
         // Block P in full: gov5's import stores it as its head block.
