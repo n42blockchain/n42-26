@@ -150,7 +150,6 @@ fn start(path: &Path, base_ms: u64) -> (Node, Arc<BlockJournal>) {
         VoteFloorPlan::Floor(floor) => engine.set_vote_floor(floor),
         VoteFloorPlan::None => {}
     }
-    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
     engine.set_leader_schedule(tenure8());
     let mut member = node(engine, output_rx);
     member.orch = member.orch.with_view_cert();
@@ -481,7 +480,6 @@ fn one_of_seven(index: u8) -> Node {
         0,
         0,
     );
-    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
     engine.set_leader_schedule(tenure8());
     node(engine, output_rx)
 }
@@ -540,10 +538,6 @@ async fn r52_a_member_that_joined_answers_too() {
 #[tokio::test]
 async fn r52_no_answer_where_a_certificate_leads_past_the_view() {
     let mut member = in_view_26(1);
-    member
-        .orch
-        .engine
-        .set_vote_rules(n42_consensus::VoteRules::PROFILE1);
     member.orch.engine.on_timeout().unwrap();
     let tc = quorum_tc(26, [0, 1, 3], qc(25));
     member.orch.engine.process_view_cert_tc(tc).unwrap();

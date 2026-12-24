@@ -712,6 +712,86 @@ mod tests {
         assert!(journal.is_durable(&hash));
     }
 
+    /// The cases of `lost-records-late-floor-4.json` with an operator's floor and
+    /// blocks on the disk: a floor at or below the view of a stored block is
+    /// refused, and a block that was refused leaves no trace for the check.
+    #[test]
+    fn an_operator_floor_against_the_stored_blocks_of_the_late_floor_vectors() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../crates/n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-4.json"
+        ))
+        .unwrap();
+        assert_eq!(file["schema"], "n42-v14-lost-records-late-floor-4");
+        let steps = |name: &str| {
+            let vectors = file["vectors"].as_array().unwrap().iter();
+            let mut found = vectors.filter(|vector| vector["name"] == name);
+            found.next().unwrap()["steps"].as_array().unwrap().clone()
+        };
+        let provider = reth_provider::noop::NoopProvider::default();
+        // A start with `floor` on the blocks of `views`, after the certificate for `certified`.
+        let start = |views: &[u64], certified: Option<u64>, floor: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vote_log.bin");
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+                .unwrap();
+            if let Some(view) = certified {
+                enter_by(&path, EntryCertificate::Qc(qc(view)));
+            }
+            let (blocks, _) = BlockJournal::open(dir.path().join("blocks.journal")).unwrap();
+            for view in views {
+                journal_block(&blocks, *view);
+            }
+            let files = StoredFiles {
+                vote_log_path: &path,
+                native_headers: None,
+                block_journal: Some(&blocks),
+                snapshot: None,
+            };
+            let journal = classify_journal(&path).unwrap();
+            check_stored_views(&path, journal, Some(floor), true, || {
+                stored_views(&provider, &files, |cert| match cert {
+                    EntryCertificate::Qc(qc) => qc.view + 1,
+                    other => panic!("{other:?}"),
+                })
+            })
+            .map(|checked| persistence::plan_vote_floor(checked.journal, Some(floor), true))
+            .map_err(|error| error.to_string())
+        };
+
+        let on_disk = steps("a_floor_that_a_block_on_the_disk_contradicts");
+        let view = on_disk[1]["disk_has_block_of_view"].as_u64().unwrap();
+        let floors = on_disk[2]["floors"].as_array().unwrap();
+        assert_eq!(floors.len(), 3);
+        for case in floors {
+            let floor = case["operator_floor"].as_u64().unwrap();
+            assert_eq!(case["may_be_refused"], true);
+            let error = start(&[view], None, floor).unwrap_err();
+            let least = format!("least accepted floor is {}", view + 1);
+            assert!(error.contains(&least), "{floor}: {error}");
+        }
+        let above = start(&[view], None, view + 1);
+        assert_eq!(above, Ok(VoteFloorPlan::Floor(view + 1)));
+
+        let pulled = steps("a_child_without_a_view_lifts_no_bound");
+        let certified = pulled[1]["view"].as_u64();
+        let pulls = pulled[2]["pulls"].as_array().unwrap();
+        assert_eq!(pulls.len(), 4);
+        let floor = pulled[3]["operator_floor"].as_u64().unwrap();
+        for pull in pulls {
+            let parent = pull["view_of_R"].as_u64().unwrap();
+            let mut views: Vec<u64> = pull["view_of_Q"].as_u64().into_iter().collect();
+            if pull["stores_R"] == true {
+                views.push(parent);
+            }
+            let plan = start(&views, certified, floor);
+            assert_eq!(plan, Ok(VoteFloorPlan::Floor(floor)), "{pull}");
+            assert!(floor < pulled[3]["floor_below"].as_u64().unwrap());
+            views.push(parent);
+            assert_eq!(start(&views, certified, floor).is_ok(), parent < floor);
+        }
+    }
+
     /// What a floor from view reports must cover: a certificate counts for the view
     /// it leads to, a journal record for the view in its header and not for the one
     /// it was filed under.

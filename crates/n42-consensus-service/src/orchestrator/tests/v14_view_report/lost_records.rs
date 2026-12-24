@@ -9,7 +9,6 @@
 use super::*;
 use crate::block_journal::BlockJournal;
 use crate::block_journal::tests::{FixedPersisted, execution};
-use n42_network::view_report::{EnterRule, check_report};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -106,9 +105,6 @@ fn with_journal(path: &std::path::Path, operator_floor: Option<u64>) -> (Node, A
     ]))));
     let journal = Arc::new(journal);
     let mut node = tenure8_member_with(1, path, operator_floor, Some(Arc::clone(&journal)));
-    node.orch
-        .engine
-        .set_vote_rules(n42_consensus::VoteRules::PROFILE1);
     node.orch.restore_restart_view().unwrap();
     (node, journal)
 }
@@ -499,6 +495,14 @@ async fn v14_1_a_floor_above_view_1_is_a_way_out() {
 fn votes_for(node: &mut Node, name: &str) -> u64 {
     let view = node.orch.engine.current_view();
     let round1 = offer(node, view, &vote_qc(8), block(name)).len() as u64;
+    let (late, round2) = votes_on_the_prepare_qc(node, name);
+    round1 + late + round2
+}
+
+/// `node` gets the PrepareQC for `name` of the view it is in. Returns how many votes
+/// of Round 1 and how many CommitVotes for that block it sends.
+fn votes_on_the_prepare_qc(node: &mut Node, name: &str) -> (u64, u64) {
+    let view = node.orch.engine.current_view();
     let qc = vote_qc_for(view, block(name));
     node.orch
         .engine
@@ -510,18 +514,18 @@ fn votes_for(node: &mut Node, name: &str) -> u64 {
             },
         )))
         .unwrap();
-    let round2 = std::iter::from_fn(|| node.orch.output_rx.try_recv().ok())
-        .filter(|output| {
-            matches!(
-                output,
-                EngineOutput::SendToValidator(
-                    _,
-                    ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)
-                )
-            )
-        })
-        .count() as u64;
-    round1 + round2
+    let (mut round1, mut round2) = (0, 0);
+    while let Ok(output) = node.orch.output_rx.try_recv() {
+        match output {
+            EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_)) => round1 += 1,
+            EngineOutput::SendToValidator(_, ConsensusMessage::CommitVote(vote)) => {
+                assert_eq!((vote.view, vote.block_hash), (view, block(name)));
+                round2 += 1;
+            }
+            _ => {}
+        }
+    }
+    (round1, round2)
 }
 
 /// `node` comes to the view after TC(`timed_out`), which carries QC(8).
@@ -597,8 +601,9 @@ fn files_beside(vote_log_path: &std::path::Path) -> Vec<(std::path::PathBuf, Vec
 ///
 /// One step differs from the file. This engine locks on every PrepareQC it receives,
 /// also without a CommitVote of its own, so after PrepareQC(16) for B it refuses C,
-/// which stands on QC(8). The votes in view 24 are therefore counted after one more
-/// restart: that lock was never backed by a vote and is not on the disk.
+/// which stands on QC(8): no Round-1 vote. PrepareQC(24) for C is above that lock and
+/// gets one CommitVote. The two votes in view 24 are counted after one more restart:
+/// the lock on B was never backed by a vote and is not on the disk.
 #[tokio::test]
 async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
     let vectors = vectors(
@@ -677,6 +682,26 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
             assert_eq!(votes_for(&mut member, "B"), in_16, "{at}, restarted");
             assert_eq!(member.orch.engine.locked_qc().view, 16, "{at}");
             assert_c_is_refused_by_the_lock(&mut member, &at);
+            // The restart below goes on with the files as they are now.
+            let copy = tempfile::tempdir().unwrap();
+            let path = log_of(&copy, 1);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            for (file, content) in files_beside(&log_of(&dir, 1)) {
+                std::fs::write(path.with_file_name(file.file_name().unwrap()), content).unwrap();
+            }
+            let engine = &mut member.orch.engine;
+            engine
+                .process_event(ConsensusEvent::BlockImportedWithParent {
+                    block_hash: block("C"),
+                    parent_hash: block("P"),
+                })
+                .unwrap();
+            assert_eq!(engine.locked_qc().view, 16, "{at}");
+            for commit_votes in [u64::from(taken), 0] {
+                let votes = votes_on_the_prepare_qc(&mut member, "C");
+                assert_eq!(votes, (0, commit_votes), "{at}, running");
+                assert_eq!(member.orch.engine.locked_qc().view, 24, "{at}");
+            }
 
             drop(member);
             let mut member = tenure8_member(1, &path, None);
@@ -811,6 +836,49 @@ async fn v14_1_a_higher_floor_stops_a_recorded_vote_that_was_not_sent() {
             assert_eq!(member.orch.engine.vote_floor(), given, "{at}");
             enter(&mut member, 9);
             assert_eq!(votes_for(&mut member, "B"), votes, "{at}");
+        }
+    }
+}
+
+/// The same case for a proposal: the record names view 16 for a block of the member's
+/// own that was not sent. Member 2 leads that view.
+#[tokio::test]
+async fn v14_1_a_higher_floor_stops_a_recorded_proposal_that_was_not_sent() {
+    let proposals = |member: &mut Node| {
+        enter(member, 9);
+        while member.orch.output_rx.try_recv().is_ok() {}
+        let _ = member
+            .orch
+            .engine
+            .process_event(ConsensusEvent::BlockReady(block("B"), None));
+        std::iter::from_fn(|| member.orch.output_rx.try_recv().ok())
+            .filter(|output| {
+                matches!(
+                    output,
+                    EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_))
+                )
+            })
+            .count() as u64
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut free = tenure8_member(2, &log_of(&dir, 2), Some(15));
+    assert_eq!(proposals(&mut free), 1, "a floor below the view");
+    for (given, votes, _) in late_floors(
+        "a_higher_floor_stops_what_is_on_its_way",
+        "votes_in_view_16",
+    ) {
+        for recorded in [false, true] {
+            let at = format!("floor {given}, recorded: {recorded}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = log_of(&dir, 2);
+            drop(tenure8_member(2, &path, Some(0)));
+            if recorded {
+                let log = FileVoteLog::open(path.clone()).unwrap();
+                log.record_vote(16).unwrap();
+            }
+            let mut member = tenure8_member(2, &path, Some(given));
+            assert_eq!(proposals(&mut member), votes, "{at}");
+            assert!(member.orch.engine.may_propose(16).is_err(), "{at}");
         }
     }
 }

@@ -281,7 +281,10 @@ async fn run_behind<F: Fn(&H2Message) -> u64 + Send + Sync + 'static>(
     held: Option<F>,
 ) -> Running {
     for view in views {
-        let imported = ConsensusEvent::BlockImported(block_of(*view));
+        let imported = ConsensusEvent::BlockImportedWithParent {
+            block_hash: block_of(*view),
+            parent_hash: identity().genesis_hash,
+        };
         node.orch.engine.process_event(imported).unwrap();
     }
     let schedule = node.orch.engine.leader_schedule();

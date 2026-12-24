@@ -16,7 +16,7 @@ use n42_consensus::{
     VoteLogWriter,
 };
 use n42_network::h2_v4::H2V4ChainIdentity;
-use n42_network::view_report::{ReportCertKind, ViewReport};
+use n42_network::view_report::{EnterRule, ReportCertKind, ViewReport, check_report};
 use n42_primitives::consensus::{
     TimeoutCertificate, h2_v4_timeout_signing_message, h2_v4_vote_signing_message,
 };
@@ -72,7 +72,9 @@ struct Node {
     priority: mpsc::Receiver<NetworkCommand>,
 }
 
-fn node(engine: ConsensusEngine, output_rx: mpsc::Receiver<EngineOutput>) -> Node {
+/// The service of a member with `engine`, under Profile 1's vote rules.
+fn node(mut engine: ConsensusEngine, output_rx: mpsc::Receiver<EngineOutput>) -> Node {
+    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
     let (cmd_tx, commands) = mpsc::channel(64);
     let (priority_tx, priority) = mpsc::channel(64);
     let (net_tx, net_rx) = mpsc::channel(64);
@@ -165,7 +167,10 @@ fn commit(node: &mut Node, view: u64) -> QuorumCertificate {
     let block_hash = vote_qc(view).block_hash;
     node.orch
         .engine
-        .process_event(ConsensusEvent::BlockImported(block_hash))
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash,
+            parent_hash: identity().genesis_hash,
+        })
         .unwrap();
     decide(node, view, block_hash);
     commit_qc_for(view, block_hash)
@@ -662,6 +667,41 @@ struct Signed {
     report: bool,
 }
 
+/// The members of these tests run under Profile 1's vote rules: the data of a block
+/// without its execution gets neither a vote nor a CommitVote.
+#[test]
+fn v14_1_the_members_sign_only_for_a_block_they_executed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut started = tenure8_member(1, &log_of(&dir, 1), Some(0));
+    let mut answering = responder(1, 1, QuorumCertificate::genesis());
+    let block_hash = B256::repeat_byte(0xA1);
+    for member in [&mut started, &mut answering] {
+        let signs = |member: &mut Node| {
+            std::iter::from_fn(|| member.orch.output_rx.try_recv().ok())
+                .filter(|output| matches!(output, EngineOutput::SendToValidator(..)))
+                .count()
+        };
+        let prepared = n42_primitives::consensus::PrepareQC {
+            view: 1,
+            block_hash,
+            qc: vote_qc_for(1, block_hash),
+        };
+        for event in [
+            ConsensusEvent::BlockImported(block_hash),
+            ConsensusEvent::Message(ConsensusMessage::PrepareQC(prepared)),
+        ] {
+            member.orch.engine.process_event(event).unwrap();
+            assert_eq!(signs(member), 0);
+        }
+        let executed = ConsensusEvent::BlockImportedWithParent {
+            block_hash,
+            parent_hash: identity().genesis_hash,
+        };
+        member.orch.engine.process_event(executed).unwrap();
+        assert_eq!(signs(member), 1, "the CommitVote");
+    }
+}
+
 /// Nothing is committed: genesis is the committed head of `member`. It gets a valid
 /// proposal on genesis with its import, in the view after TC(`others`), then the
 /// PrepareQC, then a block of its own in the view after TC(`own`), which it leads,
@@ -688,7 +728,6 @@ async fn signs_on_genesis(member: &mut Node, others: u64, own: u64) -> Signed {
     let engine = &mut member.orch.engine;
     engine.set_committed_head_resolver(resolver.clone());
     engine.set_leader_schedule(tenure8());
-    engine.set_vote_rules(n42_consensus::VoteRules::PROFILE1);
 
     let genesis = QuorumCertificate::genesis;
     let tc = quorum_tc(others, [1, 2, 3], genesis());
@@ -774,6 +813,95 @@ async fn v14_1_genesis_as_the_committed_head_ends_no_abstention() {
         (vec![16], vec![32])
     );
     assert!(signed.report);
+}
+
+/// Asks `member` for a view report: `(v_m, enter)`, none if it sends none.
+async fn reported(member: &mut Node) -> Option<(u64, u64)> {
+    let nonce = B256::repeat_byte(0x5F);
+    let body = answer(member, PeerId::random(), nonce).await?;
+    let rule = EnterRule {
+        schedule: tenure8(),
+        epoch_length: 0,
+    };
+    let set = member.orch.engine.epoch_manager().current_validator_set();
+    let report = check_report(identity(), set, Some(1), nonce, &body, rule).unwrap();
+    Some((report.v_m, report.enter))
+}
+
+/// A member with its whole record, last vote V, starts with an operator floor F. Its
+/// view report covers the higher of the two. It sends none before its entry record
+/// leads there, also after one more start without the flag.
+#[tokio::test]
+async fn v14_1_a_report_beside_a_whole_record_covers_the_floor_and_the_last_vote() {
+    // V, the view that the certificates lead to at the start, and F.
+    for (voted, entered, floor) in [
+        (16, 16, 0),
+        (16, 16, 9),
+        (16, 16, 16),
+        (16, 16, 17),
+        (16, 16, 24),
+        (16, 16, 40),
+        (24, 16, 0),
+        (24, 16, 20),
+        (24, 16, 23),
+        (24, 16, 25),
+    ] {
+        let at = format!("V {voted}, entered {entered}, F {floor}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let mut member = started_with(dir.path(), Some(0)).unwrap();
+        let engine = &mut member.orch.engine;
+        engine.set_leader_schedule(tenure8());
+        let justify = vote_qc(entered - 1);
+        engine.adopt_view_report_qc(&justify).unwrap();
+        let block = B256::repeat_byte(0xA1);
+        assert_eq!(
+            offer(&mut member, entered, &justify, block),
+            [(entered, block)],
+            "{at}"
+        );
+        assert_eq!(reported(&mut member).await, Some((entered, entered)));
+        member.orch.save_shutdown_state();
+        drop(member);
+        if voted > entered {
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            log.record_vote(voted).unwrap();
+        }
+        assert!(!load_vote_log(&path).unwrap().is_empty());
+
+        let covers = voted.max(floor);
+        for given in [Some(floor), None] {
+            let mut member = started_with(dir.path(), given).unwrap();
+            let engine = &mut member.orch.engine;
+            engine.set_leader_schedule(tenure8());
+            assert!(!engine.is_abstaining(), "{at}");
+            assert_eq!(
+                (engine.last_voted_view(), engine.vote_floor()),
+                (voted, floor),
+                "{at}"
+            );
+            let expected = (entered >= covers).then_some((entered, entered));
+            assert_eq!(reported(&mut member).await, expected, "{at}, {given:?}");
+            if given.is_some() || entered >= covers {
+                continue;
+            }
+            // A start goes on in the view of its last vote. The certificate that
+            // leads just there moves nothing, so it isn't written as the entry
+            // record; the next one is. No report before that is intended: a report
+            // rests on a certificate that is on record and covers the floor.
+            let in_view = voted == covers;
+            for view in [covers - 1, covers, covers + 1] {
+                let at = format!("{at}, in {view}");
+                let engine = &mut member.orch.engine;
+                engine.adopt_view_report_qc(&vote_qc(view - 1)).unwrap();
+                assert_eq!(engine.current_view(), view.max(voted), "{at}");
+                let enough = view > covers || (view == covers && !in_view);
+                assert_eq!(engine.durable_entry_enter() >= covers, enough, "{at}");
+                let expected = enough.then_some((view, view));
+                assert_eq!(reported(&mut member).await, expected, "{at}");
+            }
+        }
+    }
 }
 
 /// An abstaining member without a snapshot is killed twice and then stopped

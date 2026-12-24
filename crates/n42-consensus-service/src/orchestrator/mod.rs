@@ -11622,7 +11622,8 @@ mod tests {
     /// The last case of `lost-records-late-floor-4.json` (rule 5e iii): a child
     /// whose header view is 0 or unreadable lifts no bound for its parent. With 0
     /// the bound of the child itself, here the certified view, stays in force. The
-    /// unreadable child is refused as early as the decode.
+    /// unreadable child is refused as early as the decode. The floor that the
+    /// abstaining member takes then lies below the views refused.
     #[tokio::test(flavor = "current_thread")]
     async fn a_child_without_a_view_lifts_no_bound_for_its_parent() {
         let file: serde_json::Value = serde_json::from_str(include_str!(
@@ -11645,6 +11646,10 @@ mod tests {
             })
             .collect();
         assert_eq!(cases.len(), 4);
+        let last = &vector["steps"][3];
+        let floor = last["operator_floor"].as_u64().unwrap();
+        let floor_below = last["floor_below"].as_u64().unwrap();
+        assert_eq!((floor, floor_below), (17, 1_000_000));
         cases.extend([
             (Some(0), certified + 1, false),
             (Some(0), certified - 1, true),
@@ -11659,6 +11664,7 @@ mod tests {
             orch.el = Some(mock.clone());
             orch.async_finalize_fcu = false;
             orch.execution_validated_head_view = 0;
+            orch.engine.abstain_without_vote_floor();
             let number = orch.head_block_number;
             let (r, r_rlp) = test_gov5_block_rlp(orch.head_block_hash, number + 1, parent_view);
             let (q, q_rlp) = match child_view {
@@ -11680,6 +11686,8 @@ mod tests {
             );
             orch.handle_h2_v4_gov5_block(peer, r_rlp, Some(r)).await;
             assert_eq!(mock.new_payload_hashes().contains(&r), stored, "{at}");
+            let taken = orch.engine.adopt_view_report_floor(floor).unwrap().unwrap();
+            assert!((floor..floor_below).contains(&taken), "{at}: floor {taken}");
         }
     }
 
