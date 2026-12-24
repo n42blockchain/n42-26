@@ -1,0 +1,159 @@
+diff --git a/crates/engine/execution-cache/src/cached_state.rs b/crates/engine/execution-cache/src/cached_state.rs
+index e913540..c07de96 100644
+--- a/crates/engine/execution-cache/src/cached_state.rs
++++ b/crates/engine/execution-cache/src/cached_state.rs
+@@ -919,17 +919,28 @@ impl<S: EvmStateProvider> EvmStateProvider for CachedStateProvider<S> {
+         }
+ 
+         if self.should_fill_on_miss() {
++            // Code the database does not hold is not remembered (`Err(None)`): the execution fails on
++            // it, and the block must be executable once the code is there.
+             match self.caches.get_or_try_insert_code_with(*code_hash, || {
+-                self.state_provider.bytecode_by_hash(code_hash)
+-            })? {
+-                CachedStatus::NotCached(code) => {
++                match self.state_provider.bytecode_by_hash(code_hash) {
++                    Ok(None) => Err(None),
++                    Ok(code) => Ok(code),
++                    Err(error) => Err(Some(error)),
++                }
++            }) {
++                Ok(CachedStatus::NotCached(code)) => {
+                     self.record_code_miss();
+                     Ok(code)
+                 }
+-                CachedStatus::Cached(code) => {
++                Ok(CachedStatus::Cached(code)) => {
+                     self.record_code_hit();
+                     Ok(code)
+                 }
++                Err(None) => {
++                    self.record_code_miss();
++                    Ok(None)
++                }
++                Err(Some(error)) => Err(error),
+             }
+         } else if let Some(code) = self.caches.0.code_cache.get(code_hash) {
+             self.record_code_hit();
+@@ -1315,7 +1326,7 @@ mod tests {
+     use alloy_primitives::{map::HashMap, U256};
+     use evm2::evm::AccountInfo;
+     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+-    use reth_storage_api::StateProvider;
++    use reth_storage_api::{StateProvider, StateProviderFactory};
+     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, StorageSlot};
+ 
+     #[test]
+@@ -1362,6 +1373,28 @@ mod tests {
+         assert_eq!(res.unwrap(), Some(storage_value));
+     }
+ 
++    #[test]
++    fn missing_code_is_read_again() {
++        let code = alloy_primitives::bytes!("6000354060005500");
++        let hash = alloy_primitives::keccak256(&code);
++        let caches = ExecutionCache::new(1000);
++        let read = |provider: &MockEthProvider| {
++            let provider = provider.latest().unwrap().into_evm_state_provider();
++            CachedStateProvider::new_prewarm(provider, caches.clone())
++                .bytecode_by_hash(&hash)
++                .unwrap()
++        };
++        let provider = MockEthProvider::default();
++        assert_eq!(read(&provider), None);
++        provider.add_account(
++            Address::random(),
++            ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.clone()),
++        );
++        assert_eq!(read(&provider).unwrap().original_bytes(), code);
++        // Code that was found is kept.
++        assert_eq!(read(&MockEthProvider::default()).unwrap().original_bytes(), code);
++    }
++
+     #[test]
+     fn test_get_storage_populated() {
+         let address = Address::random();
+diff --git a/crates/evm/evm/src/database.rs b/crates/evm/evm/src/database.rs
+index ed93605..78cb93a 100644
+--- a/crates/evm/evm/src/database.rs
++++ b/crates/evm/evm/src/database.rs
+@@ -1,7 +1,7 @@
+ //! State provider database adapter used by EVM execution.
+ 
+ #[cfg(feature = "std")]
+-use alloy_primitives::{Address, B256};
++use alloy_primitives::{Address, B256, KECCAK256_EMPTY};
+ use core::ops::{Deref, DerefMut};
+ #[cfg(feature = "std")]
+ use evm2::{
+@@ -74,6 +74,36 @@ fn known_block_hash(number: u64, hash: Option<B256>) -> Result<B256, ProviderErr
+     hash.filter(|hash| !hash.is_zero()).ok_or_else(|| ProviderError::HeaderNotFound(number.into()))
+ }
+ 
++/// Code the database does not hold is an execution error in this source, not empty code (N42 patch
++/// `reth-missing-bytecode-is-error`). Asserted by N42 at compile time, like the constant above.
++pub const MISSING_BYTECODE_IS_ERROR: bool = true;
++
++/// An account's code hash whose code the database does not hold.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct MissingBytecode(pub B256);
++
++impl core::fmt::Display for MissingBytecode {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "the database holds no code for code hash {}: it is incomplete", self.0)
++    }
++}
++
++impl core::error::Error for MissingBytecode {}
++
++/// The code of `code_hash` from the reader's answer, or an error when the node does not hold it.
++///
++/// An account names the hash, so the code exists. Standing empty code in for it would execute the
++/// block to another state than every other node, without a word about the damaged database. The
++/// hash of empty code and the zero hash name no code: nothing is stored for them.
++#[cfg(feature = "std")]
++fn known_code(code_hash: &B256, code: Option<Bytecode>) -> Result<Bytecode, ProviderError> {
++    match code {
++        Some(code) => Ok(code),
++        None if *code_hash == KECCAK256_EMPTY || code_hash.is_zero() => Ok(Bytecode::default()),
++        None => Err(ProviderError::other(MissingBytecode(*code_hash))),
++    }
++}
++
+ #[cfg(feature = "std")]
+ impl<DB> Database for StateProviderDatabase<DB>
+ where
+@@ -86,7 +116,7 @@ where
+     }
+ 
+     fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
+-        Ok(self.0.bytecode_by_hash(code_hash)?.map(|code| code.0).unwrap_or_default())
++        known_code(code_hash, self.0.bytecode_by_hash(code_hash)?.map(|code| code.0))
+     }
+ 
+     fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
+@@ -117,6 +147,24 @@ mod tests {
+         assert!(is_fatal(&native, &error));
+     }
+ 
++    #[test]
++    fn missing_code_is_a_fatal_error_naming_the_hash() {
++        let mut native =
++            StateProviderDatabase::new(NoopProvider::mainnet().into_evm_state_provider());
++        let hash = B256::repeat_byte(7);
++        let error = native.get_code_by_hash(&hash).unwrap_err();
++        assert_eq!(error.downcast_other_ref::<MissingBytecode>(), Some(&MissingBytecode(hash)));
++        assert!(error.to_string().contains(&hash.to_string()), "{error}");
++        fn is_fatal<D: Database>(_: &D, error: &D::Error) -> bool {
++            D::is_fatal(error)
++        }
++        assert!(is_fatal(&native, &error));
++        // No code is stored for these two.
++        for none in [KECCAK256_EMPTY, B256::ZERO] {
++            assert_eq!(native.get_code_by_hash(&none).unwrap(), Bytecode::default());
++        }
++    }
++
+     #[test]
+     fn only_a_real_hash_is_known() {
+         let hash = B256::repeat_byte(7);

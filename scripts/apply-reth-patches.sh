@@ -44,6 +44,7 @@ names=(
     reth-sealed-header-stored-hash
     reth-p1-logs-bloom
     reth-blockhash-unknown-is-error
+    reth-missing-bytecode-is-error
 )
 # The list above and the lock must name the same series, or a patch that only the
 # lock knows would be neither applied nor checked.

@@ -129,3 +129,30 @@ branch builds over 23 patches and gets the new behaviour, but its `check-reth-so
   after reth has made them.
 - `apply-reth-patches.sh` refuses when its list of patches and the lock's differ, and its check counts untracked files: a
   tree with an extra source file does not pass.
+
+## Code the database does not hold is an error too (2026-12-24)
+
+`patches/reth-missing-bytecode-is-error.patch` is patch 24. It closes the same gap for bytecode.
+
+**What it changes.** An account names a code hash, and the database has no code under it.
+`StateProviderDatabase` executed such an account as one without code. It takes a damaged database,
+but the block then executed to another state than on every other node, and nothing said why. The read
+is a fatal database error now and names the code hash. The hash of empty code and the zero hash name
+no code: they still read as empty.
+
+**The execution cache.** reth's cache kept the answer "no code" like any other. A block that failed on
+missing code then failed again after the code was back, until the cache was replaced. Only code that
+was found is kept now; the first version of the engine test found this.
+
+**Alternative not taken.** Changing the readers to return the error: RPC and the network's code
+requests also ask for hashes that need not exist, and `None` is the right answer there.
+
+**Tests.** `n42-node/tests/blockhash_unknown.rs` takes the asker's code out of the database, with one
+and with 40 asking transactions, with and without the prewarm workers' results: the answer is an error
+naming the hash, twice; no root and no output are filed; the child is a block on an unknown parent;
+and the same payload is valid once the code is back. The parallel import files nothing either. The
+orchestrator's roads take any engine error alike (`orchestrator/tests/blockhash.rs`). reth's own unit
+tests cover the adapter and the cache.
+
+**Build.** `n42-node` asserts `MISSING_BYTECODE_IS_ERROR` at compile time, so a source with 23 patches
+does not compile. `reth-source.lock` names 24 patches by content.

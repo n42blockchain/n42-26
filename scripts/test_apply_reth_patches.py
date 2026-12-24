@@ -33,6 +33,7 @@ PATCH_NAMES = (
     "reth-sealed-header-stored-hash",
     "reth-p1-logs-bloom",
     "reth-blockhash-unknown-is-error",
+    "reth-missing-bytecode-is-error",
 )
 
 

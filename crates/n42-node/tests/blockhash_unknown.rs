@@ -11,6 +11,10 @@
 //! valid once the hash can be read. The orchestrator side (what it does with
 //! that error) is `n42-consensus-service`'s `orchestrator/tests/blockhash.rs`.
 //!
+//! Code that an account names and the database does not hold is the same case
+//! (reth patch 24, `reth-missing-bytecode-is-error`): it used to execute as
+//! empty code, and has its tests here for the shared engine.
+//!
 //! The state adapter registry is process-global and write-once, hence a test
 //! binary of its own; its tests take turns on the switch.
 
@@ -76,6 +80,43 @@ enum Missing {
     Placeholder,
 }
 
+/// What this node does not hold.
+#[derive(Clone, Copy, Debug)]
+enum Gap {
+    /// The hash of block 1.
+    Hash(Missing),
+    /// The asker's code.
+    Code,
+}
+
+impl Gap {
+    fn open(self) {
+        match self {
+            Self::Hash(how) => hide(1, how),
+            Self::Code => *HIDDEN_CODE.lock().unwrap() = Some(asker_code_hash()),
+        }
+    }
+
+    /// The end of the engine's error.
+    fn error(self) -> String {
+        match self {
+            // The text the orchestrator's tests feed back (`orchestrator/tests/blockhash.rs`).
+            Self::Hash(_) => ": database error: no header found for Number(1)".to_owned(),
+            Self::Code => format!(
+                "the database holds no code for code hash {}: it is incomplete",
+                asker_code_hash()
+            ),
+        }
+    }
+}
+
+fn asker_code_hash() -> B256 {
+    keccak256(alloy_primitives::hex::decode(ASKER_CODE).unwrap())
+}
+
+/// The code hash whose code is out of the database.
+static HIDDEN_CODE: Mutex<Option<B256>> = Mutex::new(None);
+
 static HIDDEN: Mutex<Option<(u64, Missing)>> = Mutex::new(None);
 /// The tests of this binary take turns.
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -86,6 +127,7 @@ fn hide(number: u64, how: Missing) {
 
 fn restore() {
     *HIDDEN.lock().unwrap() = None;
+    *HIDDEN_CODE.lock().unwrap() = None;
 }
 
 /// Every state provider of the process, with the hidden number's hash gone.
@@ -137,6 +179,9 @@ impl BytecodeReader for Hiding {
         &self,
         hash: &B256,
     ) -> ProviderResult<Option<reth_primitives_traits::Bytecode>> {
+        if *HIDDEN_CODE.lock().unwrap() == Some(*hash) {
+            return Ok(None);
+        }
         self.inner.bytecode_by_hash(hash)
     }
 }
@@ -558,33 +603,30 @@ async fn import_canonical(el: &RethExecutionLayer, payload: &ExecutionData) {
     assert!(updated.is_valid(), "{updated:?}");
 }
 
-/// The answer that is no verdict: an error naming the missing header.
+/// The answer that is no verdict: an error naming what is missing.
 #[track_caller]
-fn assert_no_verdict(answer: &Result<PayloadStatus, ElError>) {
+fn assert_no_verdict(answer: &Result<PayloadStatus, ElError>, gap: Gap) {
     match answer {
         Ok(status) => panic!("a verdict on a block this node could not execute: {status:?}"),
-        // The text the orchestrator's tests feed back (`orchestrator/tests/blockhash.rs`).
         Err(error) => assert!(
             error
                 .0
                 .starts_with("internal EVM error occurred when executing transaction 0x")
-                && error
-                    .0
-                    .ends_with(": database error: no header found for Number(1)"),
-            "another error than the unknown hash: {error:?}"
+                && error.0.ends_with(&gap.error()),
+            "another error than {gap:?}: {error:?}"
         ),
     }
 }
 
 type Cached = (BlockExecutionOutput<n42_tx_types::Receipt>, Vec<Address>);
 
-/// The asking block 3 on a node that holds blocks 1 and 2, hash 1 missing:
-/// refused without a verdict, then valid once the hash is there.
+/// The asking block 3 on a node that holds blocks 1 and 2, with the gap open:
+/// refused without a verdict, then valid once it is closed.
 async fn unknown_then_known(
     chain: &Chain,
     blocks: &[(Profile1Header, ExecutionData)],
     config: TreeConfig,
-    how: Missing,
+    gap: Gap,
 ) -> eyre::Result<()> {
     let node = chain.node(config)?;
     let el = RethExecutionLayer::engine_only(node.engine.clone());
@@ -599,11 +641,11 @@ async fn unknown_then_known(
         .get_canonical_head()
         .hash();
 
-    hide(1, how);
+    gap.open();
     // Twice: the second answer would be INVALID from the tree's cache, with
     // no execution, had the first one put the block on the invalid list.
     for _ in 0..2 {
-        assert_no_verdict(&el.new_payload(asking.clone()).await);
+        assert_no_verdict(&el.new_payload(asking.clone()).await, gap);
         assert_eq!(node.store.root_for(hash)?, None, "no root for the block");
         assert!(
             reth_evm::payload_cache::take_payload_execution::<Cached>(&hash).is_none(),
@@ -653,8 +695,25 @@ async fn the_engine_gives_no_verdict_on_an_unknown_blockhash() -> eyre::Result<(
         for how in [Missing::Absent, Missing::Placeholder] {
             for reuse in [false, true] {
                 let config = tree_config().with_prewarm_reuse(reuse);
-                unknown_then_known(&chain, &blocks, config, how).await?;
+                unknown_then_known(&chain, &blocks, config, Gap::Hash(how)).await?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Code that is not in the database: an error naming the code hash, no
+/// verdict, and the same block is valid once the code is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_engine_gives_no_verdict_on_code_it_does_not_hold() -> eyre::Result<()> {
+    let _turn = TURN.lock().await;
+    restore();
+    let chain = Chain::new()?;
+    for txs in [1usize, 40] {
+        let blocks = chain.blocks(&traffic(vec![Tx::Ask(1); txs])).await?;
+        for reuse in [false, true] {
+            let config = tree_config().with_prewarm_reuse(reuse);
+            unknown_then_known(&chain, &blocks, config, Gap::Code).await?;
         }
     }
     Ok(())
@@ -717,11 +776,16 @@ async fn the_parallel_import_files_nothing_on_an_unknown_blockhash() -> eyre::Re
     let import = FollowerImport::new(N42EvmConfig::new(spec), move |hash| {
         provider.state_by_block_hash(hash).ok()
     });
-    for how in [Missing::Absent, Missing::Placeholder] {
-        hide(0, how);
+    let gaps: [fn(); 3] = [
+        || hide(0, Missing::Absent),
+        || hide(0, Missing::Placeholder),
+        || Gap::Code.open(),
+    ];
+    for open in gaps {
+        open();
         assert!(!tokio::task::block_in_place(|| import.prepare(&payload)));
         assert!(reth_evm::payload_cache::take_payload_execution::<Cached>(&hash).is_none());
-        // It is the hash it stopped at: with it the import takes the block.
+        // It is the gap it stopped at: without it the import takes the block.
         restore();
         assert!(tokio::task::block_in_place(|| import.prepare(&payload)));
         let (output, _) = reth_evm::payload_cache::take_payload_execution::<Cached>(&hash)

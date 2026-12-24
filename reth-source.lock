@@ -4,7 +4,7 @@
   "upstream_tag": "v2.11.0",
   "upstream_commit": "b9abbcc1b982755baa9021e6874e2e58936ca65f",
   "adapted_commit": "1243a6182c7b2a8d348243ded180e44c4ffa6589",
-  "patch_set_sha256": "9cd4667e90964403056d762286c8326d73131b3c068a770372826d3dfab02b61",
+  "patch_set_sha256": "f1959c67031c7b9399665ad97dc6ba54d338009995cab64f8248472f6e6864f0",
   "patch_series": [
     {
       "name": "reth-qmdb-state-reader",
@@ -96,6 +96,10 @@
     },
     {
       "name": "reth-blockhash-unknown-is-error",
+      "commit": null
+    },
+    {
+      "name": "reth-missing-bytecode-is-error",
       "commit": null
     }
   ],

@@ -48,6 +48,9 @@ pub mod tx_bridge;
 // `BLOCKHASH` silently reads as zero. `scripts/check-reth-source.sh` names the
 // patch set this commit needs.
 const _: () = assert!(reth_evm::database::UNKNOWN_BLOCK_HASH_IS_ERROR);
+// The same for `reth-missing-bytecode-is-error`: without it an account whose
+// code is not in the database silently executes as one without code.
+const _: () = assert!(reth_evm::database::MISSING_BYTECODE_IS_ERROR);
 
 // The consensus driver + its port traits + reth-free supporting types now live
 // in the `n42-consensus-service` crate (Caplin stage 6). Re-export the names the
