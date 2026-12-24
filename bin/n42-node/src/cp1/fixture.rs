@@ -783,3 +783,155 @@ fn build_headers(
     }
     headers
 }
+
+/// Account `n` of a large state and its slot, if it has one. Addresses ascend
+/// with `n`.
+fn large_account(n: u64, slot_every: u64) -> (Address, GenesisAccount) {
+    let mut address = [0x5a; 20];
+    address[..8].copy_from_slice(&((n + 1) << 32).to_be_bytes());
+    let slot = (n.is_multiple_of(slot_every)).then_some((1, 1 + (n % 200) as u8));
+    let balance = 1_000_000_000_000_000 + n;
+    let account = account(1 + n % 50, balance, None, slot.as_slice());
+    (Address::from(address), account)
+}
+
+/// Writes a `/2` bundle of `accounts` accounts, every `slot_every`th with one
+/// slot, and its `genesis.json` into the new directory `dir`. One twig is in
+/// memory at a time.
+pub(crate) fn write_large_bundle(dir: &Path, accounts: u64, slot_every: u64) {
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+
+    let shape = chain_shape(4405);
+    let genesis = genesis(shape);
+    let chain = Cp1Chain::from_genesis(&genesis).unwrap();
+    let keys = keys();
+    std::fs::create_dir(dir).unwrap();
+    std::fs::write(dir.join("genesis.json"), genesis_text_in(shape)).unwrap();
+
+    let create = |name: &str| {
+        BufWriter::with_capacity(1 << 20, std::fs::File::create(dir.join(name)).unwrap())
+    };
+    let mut out = create(QMDB);
+    out.write_all(&[0; 144]).unwrap();
+    let mut twig_roots = Vec::new();
+    let mut next_slot = 0u64;
+    let mut ops = Vec::with_capacity(TWIG_SIZE);
+    let mut close_twig = |ops: &mut Vec<QmdbOperation>| {
+        let mut twig = QmdbCompatTree::new();
+        twig.apply_sorted_ops(ops.drain(..)).unwrap();
+        twig_roots.push(twig.root());
+        for entry in twig.snapshot().entries {
+            out.write_all(&next_slot.to_le_bytes()).unwrap();
+            out.write_all(&[1]).unwrap();
+            out.write_all(&entry.key).unwrap();
+            out.write_all(&(entry.value.len() as u32).to_le_bytes())
+                .unwrap();
+            out.write_all(&entry.value).unwrap();
+            next_slot += 1;
+        }
+    };
+    let mut slots = 0u64;
+    for n in 0..accounts {
+        let (address, account) = large_account(n, slot_every);
+        let mut new = vec![account_op(&address, Some(&account))];
+        for (slot, value) in account.storage.iter().flatten() {
+            slots += 1;
+            new.push(slot_op(&address, slot[31], Some(value[31])));
+        }
+        for op in new {
+            ops.push(op);
+            if ops.len() == TWIG_SIZE {
+                close_twig(&mut ops);
+            }
+        }
+    }
+    if !ops.is_empty() {
+        close_twig(&mut ops);
+    }
+    out.flush().unwrap();
+    drop(out);
+
+    twig_roots.resize(twig_roots.len().next_power_of_two(), NULL_HASH);
+    while twig_roots.len() > 1 {
+        twig_roots = twig_roots
+            .chunks(2)
+            .map(|pair| hash_node(&pair[0], &pair[1]))
+            .collect();
+    }
+    let root = B256::from(twig_roots[0]);
+
+    let headers = build_headers(&chain, &keys, 3, 1, root);
+    let mut head = FMT03_MAGIC.to_vec();
+    head.extend_from_slice(&chain.chain_id.to_le_bytes());
+    head.extend_from_slice(chain.genesis_hash.as_slice());
+    head.extend_from_slice(&3u64.to_le_bytes());
+    head.extend_from_slice(headers[3].hash().as_slice());
+    head.extend_from_slice(root.as_slice());
+    head.extend_from_slice(&next_slot.to_le_bytes());
+    head.extend_from_slice(&next_slot.to_le_bytes());
+    head.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(head.len(), 144);
+
+    let anchor_qc = commit_qc(&keys, chain.identity(), 4, headers[4].hash());
+    let small = Fixture {
+        dir: tempfile::tempdir().unwrap(),
+        genesis,
+        chain,
+        keys,
+        headers,
+        p: 3,
+        k: 1,
+        state: State::default(),
+        qmdb: head.clone(),
+        anchor_qc,
+    };
+    small.write();
+    small.write_format_2(|_| {});
+    for name in [HEADER, NEXT_HEADER, COMMIT_QC, BLOCK, NEXT_BLOCK, CODES] {
+        std::fs::copy(small.path(name), dir.join(name)).unwrap();
+    }
+
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join(QMDB))
+        .unwrap();
+    file.write_all(&head).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut digest = blake3::Hasher::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer).unwrap();
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    file.write_all(digest.finalize().as_bytes()).unwrap();
+
+    let mut out = create(STATE);
+    writeln!(out, "{}", json!({ "root": root })).unwrap();
+    for n in 0..accounts {
+        let (address, account) = large_account(n, slot_every);
+        let mut row = serde_json::to_value(account).unwrap();
+        row["address"] = json!(address);
+        writeln!(out, "{row}").unwrap();
+    }
+    out.flush().unwrap();
+
+    small.write_manifest_2(|manifest| {
+        for name in FORMAT_2_FILES {
+            let sha256 = sha256_file(&dir.join(name)).unwrap();
+            manifest.files_sha256.insert(name.to_owned(), sha256);
+        }
+        for (name, value) in [
+            ("accounts", accounts),
+            ("storage_slots", slots),
+            ("qmdb_live_leaves", next_slot),
+            ("qmdb_next_slot", next_slot),
+        ] {
+            manifest.extra.insert(name.to_owned(), json!(value));
+        }
+    });
+    std::fs::copy(small.path(MANIFEST), dir.join(MANIFEST)).unwrap();
+}

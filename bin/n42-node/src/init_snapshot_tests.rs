@@ -2729,3 +2729,24 @@ fn a_killed_import_is_not_startable() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A bundle built one twig at a time is imported like any other.
+#[test]
+fn a_large_bundle_is_a_right_bundle() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("bundle");
+    fixture::write_large_bundle(&dir, 5000, 7);
+    let (outcome, _) = init_bundle(&dir.join("genesis.json"), &dir);
+    let written = outcome.unwrap();
+    assert_eq!(written.anchor.pivot_number, 3);
+}
+
+/// Writes a bundle of `N42_LARGE_ACCOUNTS` accounts, every seventh with a
+/// slot, into the new directory `N42_LARGE_BUNDLE`, to measure an import.
+#[test]
+#[ignore = "writes a large bundle"]
+fn write_a_large_bundle() {
+    let accounts = std::env::var("N42_LARGE_ACCOUNTS").unwrap();
+    let dir = PathBuf::from(std::env::var_os("N42_LARGE_BUNDLE").unwrap());
+    fixture::write_large_bundle(&dir, accounts.parse().unwrap(), 7);
+}
