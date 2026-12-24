@@ -97,9 +97,12 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         1144,
         fixture.chain.genesis_hash,
         &written.node_dir.join(QMDB_CHECKPOINT),
-        64,
     )
     .unwrap();
+    assert_eq!(
+        store.max_replay_depth(),
+        n42_node::qmdb_state_root::DEFAULT_QMDB_REPLAY_DEPTH
+    );
     assert_eq!(store.base_block_hash(), p);
     assert_eq!(store.base_root(), fixture.root());
     assert_eq!(store.root_for(p).unwrap(), Some(fixture.root()));
@@ -112,7 +115,6 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         1144,
         fixture.chain.genesis_hash,
         &written.node_dir.join(QMDB_CHECKPOINT),
-        64,
     )
     .unwrap_err()
     .to_string();
@@ -122,7 +124,6 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
         1145,
         fixture.chain.genesis_hash,
         &written.node_dir.join(QMDB_CHECKPOINT),
-        64,
     )
     .unwrap_err()
     .to_string();

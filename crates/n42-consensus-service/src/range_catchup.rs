@@ -282,7 +282,9 @@ impl Default for RangeCatchupConfig {
             tail_blocks: 1024,
             tail_bytes: 512 << 20,
             max_links: 1 << 16,
-            max_window: 1 << 20,
+            // As far as the QMDB store goes above its base. Work is kept as
+            // intervals, so the window costs no memory.
+            max_window: 1 << 22,
             // Above the request timeout, so one slow reply is not a stall.
             stall_timeout: Duration::from_secs(45),
             stall_cooldown: Duration::from_secs(120),
@@ -2106,9 +2108,11 @@ mod tests {
             "idle client schedules nothing"
         );
         assert!(
-            !client.activate(0, (1 << 20) + 1, now),
+            !client.activate(0, (1 << 22) + 1, now),
             "a gap beyond the window stays with the reverse walk"
         );
+        let mut far = RangeCatchup::new(config(), AnchorMode::Enforce);
+        assert!(far.activate(0, 1 << 22, now), "all the store can replay");
         assert!(client.activate(100, 109, now));
         let mut off = RangeCatchup::new(config(), AnchorMode::Off);
         assert!(!off.activate(0, 1_000_000, now));

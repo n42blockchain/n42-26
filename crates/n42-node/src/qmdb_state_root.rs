@@ -54,15 +54,24 @@ use crate::{
     },
 };
 
-/// Maximum ancestry replay accepted by the bounded interoperability strategy.
+/// How many blocks a store may hold above its base, along one branch.
 ///
-/// The production Gov5 bridge retains an authenticated lineage from its
-/// bootstrap checkpoint. The previous participant default (65,536, duplicated
-/// in the CLI) made a healthy node deterministically fail at block 65,538.
-/// Keep one shared default with enough runway for qualification and production
-/// replacement windows. Operators can still set a smaller explicit bound for
-/// fail-closed testing or a larger audited bound for longer archive horizons.
-pub const DEFAULT_QMDB_REPLAY_DEPTH: usize = 1_048_576;
+/// The base is fixed when the store is made (genesis, or the block of an
+/// imported snapshot) and nothing moves it while the node runs, so this is
+/// also how far a chain can go on one data directory: a block whose parent is
+/// deeper than this is refused, live and after a restart. It is no part of the
+/// chain's rules, only a bound on the work and memory of a start, which reads
+/// the whole branch-state log and replays it twice.
+///
+/// What a block costs: about 300 bytes in memory for as long as the store
+/// lives, its record in the log, and some 90 microseconds of a start (20 writes
+/// a block). At the full depth a start takes minutes. Folding old blocks into
+/// the base is to replace this limit; until then it must stay well above the
+/// blocks a data directory is meant to live for.
+///
+/// Every start uses this one value. Only the modes other than Profile 1 can
+/// set another with `N42_QMDB_REPLAY_DEPTH`.
+pub const DEFAULT_QMDB_REPLAY_DEPTH: usize = 4_194_304;
 
 /// Upper bound on hot undo records. The byte budget and retained leaf heaps
 /// can shorten this window; older branches rebuild from the authenticated base.
@@ -681,6 +690,11 @@ impl Gov5QmdbStateRootStore {
 
     pub const fn base_identity(&self) -> QmdbBaseIdentity {
         self.identity
+    }
+
+    /// The replay limit this store was opened with.
+    pub const fn max_replay_depth(&self) -> usize {
+        self.max_replay_depth
     }
 
     pub fn wal_enabled(&self) -> bool {
@@ -5298,10 +5312,76 @@ mod tests {
     }
 
     #[test]
-    fn production_default_exceeds_legacy_65536_boundary() {
-        const {
-            assert!(DEFAULT_QMDB_REPLAY_DEPTH > 65_537);
+    fn the_default_replay_limit_is_four_million_blocks() {
+        assert_eq!(DEFAULT_QMDB_REPLAY_DEPTH, 4_194_304);
+    }
+
+    /// With limit `LIMIT` the last block that goes in is `LIMIT + 1` above the
+    /// base. The next one is refused live and after a restart, and leaves the
+    /// store as it was. Opened with a higher limit, the same files take it.
+    #[test]
+    fn the_replay_limit_holds_live_and_after_a_restart_and_can_be_raised() {
+        const LIMIT: usize = 4;
+        let (base, snapshot) = store();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limit.bin");
+        let open = |limit| {
+            Gov5QmdbStateRootStore::persistent(
+                base.base_block_hash(),
+                base.base_root(),
+                snapshot.clone(),
+                limit,
+                path.clone(),
+            )
+            .unwrap()
+        };
+        let operations: Vec<_> = (0..=LIMIT as u8 + 2)
+            .map(|n| vec![operation(0x20 + n, n)])
+            .collect();
+        let root = |height: usize| expected_root(&snapshot, &operations[..height]);
+        let hash = |height: usize| match height {
+            0 => base.base_block_hash(),
+            _ => B256::repeat_byte(0x60 + height as u8),
+        };
+        let commit = |store: &Gov5QmdbStateRootStore, height: usize| {
+            store.compute_and_commit(
+                hash(height - 1),
+                hash(height),
+                root(height),
+                operations[height - 1].clone(),
+            )
+        };
+        let refused = Err(Gov5QmdbStateRootError::ReplayDepthExceeded(LIMIT));
+
+        let store = open(LIMIT);
+        for height in 1..=LIMIT {
+            assert_eq!(commit(&store, height), Ok(root(height)));
         }
+        drop(store);
+
+        // Restarted at the limit: one more block goes in, the next does not.
+        let store = open(LIMIT);
+        assert_eq!(commit(&store, LIMIT + 1), Ok(root(LIMIT + 1)));
+        assert_eq!(commit(&store, LIMIT + 2), refused);
+        assert_eq!(store.root_for(hash(LIMIT + 2)), Ok(None));
+        assert_eq!(store.root_for(hash(LIMIT + 1)), Ok(Some(root(LIMIT + 1))));
+        drop(store);
+
+        // Restarted one over: it opens with every block and takes no other.
+        let store = open(LIMIT);
+        assert_eq!(store.retained_block_count(), Ok(LIMIT + 1));
+        assert_eq!(store.root_for(hash(LIMIT + 1)), Ok(Some(root(LIMIT + 1))));
+        assert_eq!(commit(&store, LIMIT + 2), refused);
+        drop(store);
+
+        let store = open(2 * LIMIT);
+        assert_eq!(commit(&store, LIMIT + 2), Ok(root(LIMIT + 2)));
+        assert_eq!(commit(&store, LIMIT + 3), Ok(root(LIMIT + 3)));
+        drop(store);
+        assert_eq!(
+            open(2 * LIMIT).root_for(hash(LIMIT + 3)),
+            Ok(Some(root(LIMIT + 3)))
+        );
     }
 
     #[test]

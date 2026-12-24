@@ -798,7 +798,6 @@ fn load_profile1_execution_base(
     genesis_header: Header,
     genesis_hash: B256,
     branch_state_path: &Path,
-    max_replay_depth: usize,
 ) -> eyre::Result<QmdbExecutionBootstrap> {
     // CP1: `n42-init-snapshot` started this node at a committed pivot.
     let data_dir = branch_state_path.parent().unwrap_or(Path::new("."));
@@ -809,7 +808,6 @@ fn load_profile1_execution_base(
             genesis_header,
             genesis_hash,
             branch_state_path,
-            max_replay_depth,
             &anchor,
         );
     }
@@ -835,7 +833,7 @@ fn load_profile1_execution_base(
         genesis_hash,
         root,
         tree.snapshot(),
-        max_replay_depth,
+        DEFAULT_QMDB_REPLAY_DEPTH,
         branch_state_path.to_path_buf(),
     )
     .map_err(|error| eyre::eyre!("failed to initialize the Profile-1 QMDB store: {error}"))?;
@@ -874,17 +872,10 @@ fn load_profile1_cp1_base(
     genesis_header: Header,
     genesis_hash: B256,
     branch_state_path: &Path,
-    max_replay_depth: usize,
     anchor: &cp1_anchor::Cp1Anchor,
 ) -> eyre::Result<QmdbExecutionBootstrap> {
-    let store = cp1_anchor::open_cp1_qmdb_store(
-        anchor,
-        chain_id,
-        genesis_hash,
-        branch_state_path,
-        max_replay_depth,
-    )
-    .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
+    let store = cp1_anchor::open_cp1_qmdb_store(anchor, chain_id, genesis_hash, branch_state_path)
+        .map_err(|error| eyre::eyre!("refusing to start: {error}"))?;
     // P's fields are pinned in the log (never evicted nor compacted away);
     // a log that lost them is repaired from header P+1, else the start is
     // refused (devlog-239).
@@ -2736,7 +2727,6 @@ fn main() {
                 chain.genesis_header().clone(),
                 chain.genesis_hash(),
                 &data_dir.join("gov5_qmdb_branches.bin"),
-                DEFAULT_QMDB_REPLAY_DEPTH,
             )?)
         } else if env_bool("N42_GOV5_QMDB_EXECUTION")
             || bootstrap_bundle.is_some()
@@ -6445,6 +6435,31 @@ mod profile1_snapshot_set_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("index 1"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod profile1_execution_base_tests {
+    use super::*;
+
+    /// A start from genesis; the start from a snapshot is checked where the
+    /// snapshot tests open the store of one.
+    #[test]
+    fn a_profile1_start_uses_the_default_replay_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(
+            alloy_primitives::Address::repeat_byte(1),
+            alloy_genesis::GenesisAccount::default().with_balance(U256::from(1)),
+        );
+        let header = Header {
+            state_root: gov5_qmdb_genesis_tree(&genesis).unwrap().root().into(),
+            ..Default::default()
+        };
+        let hash = header.hash_slow();
+        let path = dir.path().join("gov5_qmdb_branches.bin");
+        let base = load_profile1_execution_base(&genesis, 4453, header, hash, &path).unwrap();
+        assert_eq!(base.store.max_replay_depth(), DEFAULT_QMDB_REPLAY_DEPTH);
     }
 }
 

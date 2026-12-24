@@ -12,7 +12,9 @@
 
 use alloy_primitives::B256;
 use n42_consensus_service::committed_head_resolver::AnchorRecord;
-use n42_node::qmdb_state_root::{Gov5QmdbStateRootStore, QmdbBaseIdentity, base_file_path};
+use n42_node::qmdb_state_root::{
+    DEFAULT_QMDB_REPLAY_DEPTH, Gov5QmdbStateRootStore, QmdbBaseIdentity, base_file_path,
+};
 use std::path::{Path, PathBuf};
 
 /// The file name, in the node's data directory (`N42_DATA_DIR`).
@@ -490,7 +492,6 @@ pub fn open_cp1_qmdb_store(
     chain_id: u64,
     genesis_hash: B256,
     branch_state_path: &Path,
-    max_replay_depth: usize,
 ) -> eyre::Result<Gov5QmdbStateRootStore> {
     if (anchor.chain_id, anchor.genesis_hash) != (chain_id, genesis_hash) {
         return Err(eyre::eyre!(
@@ -536,7 +537,7 @@ pub fn open_cp1_qmdb_store(
         anchor.pivot_hash,
         anchor.post_state_root,
         tree,
-        max_replay_depth,
+        DEFAULT_QMDB_REPLAY_DEPTH,
         branch_state_path.to_path_buf(),
     )
     .map_err(|error| eyre::eyre!("CP1 QMDB store: {error}"))?
