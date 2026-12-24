@@ -599,6 +599,7 @@ fn cp1_init_refuses_every_file_of_a_node() {
     log.record_timeout_count(3, 1).unwrap();
     log.record_lock(&qc).unwrap();
     log.end_wait(3, &qc).unwrap();
+    std::fs::write(at(p::RETIRED_FILE), b"").unwrap();
     log.record_committed_head(&qc).unwrap();
     log.record_view_entry(&n42_consensus::EntryCertificate::Qc(qc))
         .unwrap();

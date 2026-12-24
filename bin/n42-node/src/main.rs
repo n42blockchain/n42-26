@@ -2393,8 +2393,9 @@ fn main() {
     if let reth_ethereum_cli::Commands::Node(node) = &cli.command {
         let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
         let node_dir = std::env::var("N42_DATA_DIR").unwrap_or_else(|_| "./n42-data".to_owned());
-        if let Err(error) =
-            cp1_import::refuse_unfinished_import(&[datadir.data_dir(), Path::new(&node_dir)])
+        let dirs = [datadir.data_dir(), Path::new(&node_dir)];
+        if let Err(error) = cp1_import::refuse_unfinished_import(&dirs)
+            .and_then(|()| Ok(n42_consensus_service::persistence::refuse_retired(&dirs)?))
         {
             eprintln!("Error: {error}");
             std::process::exit(1);
@@ -2663,6 +2664,8 @@ fn main() {
         // Again under the lock, which an import holds too: one that began and
         // was stopped since the first look has left its marker here.
         cp1_import::refuse_unfinished_import(&[&data_dir])?;
+        // Every role: a follower or an observer would write here too.
+        n42_consensus_service::persistence::refuse_retired(&[&data_dir])?;
         guard.start(&data_dir)?;
         let observer_mode = env_bool("N42_OBSERVER_MODE");
         // Profile 1: every node is an H2-v4 participant keyed by the genesis
@@ -7282,6 +7285,15 @@ mod am50_start_guard_tests {
         }
         let held = body.find("dir_lock::hold_for_process_life(").unwrap();
         assert!(body[held..].contains("cp1_import::refuse_unfinished_import("));
+        // A retired directory in both places as well, before the role is read.
+        let retired: Vec<_> = body
+            .match_indices("persistence::refuse_retired(")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(retired.len(), 2);
+        assert!(retired[0] < held && held < retired[1]);
+        let role = held + body[held..].find("let observer_mode =").unwrap();
+        assert!(retired[1] < role);
     }
 
     /// The room on the disks is asked for before a start opens anything, watched once the

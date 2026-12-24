@@ -190,6 +190,8 @@ const NODE_STATE_NAMES: &[&str] = &[
     "vote_record_loss",
     "vote_floor_request",
     "signer_state",
+    // The key signs from another directory.
+    n42_consensus_service::persistence::RETIRED_FILE,
     "locked_qc",
     "view_entry",
     "timeout_count",

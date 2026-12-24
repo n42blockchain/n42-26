@@ -123,6 +123,14 @@ and the floor binds. A node that cannot wait starts as before.
 
 Tests: `v14_view_report/unexplained_floor.rs`.
 
+## Step 7: a retired directory
+
+A file `handed_over` says that the key of this directory signs from another one. Every start refuses it, whatever the file
+holds: before the command runs, and again under the directory lock, before the role of the node is read. An import refuses it
+as well. Nothing writes the file yet.
+
+Tests: `a_retired_directory_is_refused`, `an_unfinished_import_is_refused_first`, `cp1_init_refuses_every_file_of_a_node`.
+
 ## State
 
-Steps 1 to 6 are done. Next: a retired directory.
+Steps 1 to 7 are done. Next: a floor from the operator that waits for a commit above it.

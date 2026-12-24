@@ -665,6 +665,31 @@ fn partial_journal_help() -> String {
     )
 }
 
+/// In a consensus directory whose key signs elsewhere now.
+pub const RETIRED_FILE: &str = "handed_over";
+
+/// Refuses directories that are marked as retired ([`RETIRED_FILE`], whatever it is or
+/// holds): their key may have signed elsewhere since. Reads only; call before anything
+/// in them is written, on every way to start.
+pub fn refuse_retired(dirs: &[&Path]) -> io::Result<()> {
+    for dir in dirs {
+        // Anything but "not there" counts as there.
+        match dir.join(RETIRED_FILE).symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} is retired ({RETIRED_FILE}): its key signs from another directory, and no node starts here again. Leave the file where it is",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Profile-1 nodes have written 32 bytes since 81e5dfaf (pin 675a9448 has it), so a
 /// log of 8, 16 or 24 bytes is taken for a file that was cut off, not for an older
 /// format. Only development builds before that wrote less.
@@ -5876,4 +5901,29 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Whatever the mark is, and in either directory; nothing is written.
+    #[test]
+    fn a_retired_directory_is_refused() {
+        type Mark = fn(&Path);
+        let marks: [Mark; 4] = [
+            |path| std::fs::write(path, b"").unwrap(),
+            |path| std::fs::write(path, b"{}").unwrap(),
+            |path| std::fs::create_dir(path).unwrap(),
+            |path| std::os::unix::fs::symlink("nowhere", path).unwrap(),
+        ];
+        for mark in marks {
+            let (used, retired) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let dirs = [used.path(), retired.path()];
+            refuse_retired(&dirs).unwrap();
+            mark(&retired.path().join(RETIRED_FILE));
+            let error = refuse_retired(&dirs).unwrap_err().to_string();
+            assert!(error.contains("is retired"), "{error}");
+            assert!(refuse_retired(&[retired.path(), used.path()]).is_err());
+            assert_eq!(std::fs::read_dir(used.path()).unwrap().count(), 0);
+            assert_eq!(std::fs::read_dir(retired.path()).unwrap().count(), 1);
+        }
+        refuse_retired(&[Path::new("/nonexistent/n42")]).unwrap();
+    }
+
 }
