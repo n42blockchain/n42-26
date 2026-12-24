@@ -23,7 +23,9 @@ use n42_primitives::consensus::{
 use tokio::sync::mpsc;
 
 use super::quorum::{ConsensusSigningProfile, VoteCollector};
-use super::restart_view::{RestartView, RestartViewSource};
+use super::restart_view::{
+    RESTORE_MARKER_UNWRITTEN, RESTORED_QC_FAILED, RestartView, RestartViewSource,
+};
 use super::state_machine::{ConsensusEngine, ConsensusEvent, EngineOutput};
 use super::view_entry::EntryCertificate;
 use super::vote_order_vector;
@@ -1371,11 +1373,53 @@ fn authenticated_timeout(node: &Node) -> super::state_machine::AuthenticatedCons
     node.engine.timeout_checked_off_loop(timeout, public_key)
 }
 
+/// The ERROR lines written on this thread.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<String>>>);
+
+impl Lines {
+    fn with(&self, text: &str) -> usize {
+        let held = self.0.lock().unwrap();
+        held.iter().filter(|line| line.contains(text)).count()
+    }
+}
+
+impl tracing::field::Visit for Lines {
+    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.lock().unwrap().push(format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for Lines {
+    // Asked for each event, so that no other test's thread settles a call site.
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::ERROR
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// PR #170 second review LOW-A: a failed re-check writes the durable
 /// restore-corruption marker through the vote-log sink before the error is
 /// returned, once; a failed marker write still stops the node.
 #[test]
 fn am50_a_failed_recheck_writes_the_marker_before_it_stops() {
+    let lines = Lines::default();
+    let _listens = tracing::subscriber::set_default(lines.clone());
     let mut node = failing_h2_lock();
     let first = node
         .engine
@@ -1385,6 +1429,8 @@ fn am50_a_failed_recheck_writes_the_marker_before_it_stops() {
     // Latched: later entries refuse without writing it again.
     assert!(node.engine.on_timeout().is_err());
     assert_eq!(node.journal.calls(), vec!["entry:qc:31", "corruption:31"]);
+    assert_eq!(lines.with(RESTORED_QC_FAILED), 1);
+    assert_eq!(lines.with(RESTORE_MARKER_UNWRITTEN), 0);
 
     let mut node = failing_h2_lock();
     node.journal.fail_marker.store(true, Ordering::SeqCst);
@@ -1396,6 +1442,7 @@ fn am50_a_failed_recheck_writes_the_marker_before_it_stops() {
     );
     assert!(node.engine.restore_corruption().is_some());
     assert_eq!(node.journal.calls(), vec!["entry:qc:31"]);
+    assert_eq!(lines.with(RESTORE_MARKER_UNWRITTEN), 1);
 }
 
 /// PR #170 second review N2: the re-check runs on the main message path

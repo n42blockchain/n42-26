@@ -72,6 +72,11 @@ use super::view_entry::EntryCertificate;
 use crate::error::{ConsensusError, ConsensusResult};
 use crate::vote_log::{DurableLockExt, RestoredLockExt};
 
+/// The log line of a certificate kept at the restore that fails its check later.
+pub const RESTORED_QC_FAILED: &str = "FAILS its check now (corruption); the node stops";
+/// The log line of a stop for that reason which the next start would not know of.
+pub const RESTORE_MARKER_UNWRITTEN: &str = "the restore-corruption marker could not be written";
+
 /// What set the restart view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartViewSource {
@@ -576,7 +581,7 @@ impl ConsensusEngine {
                     Checked::Failed(error) => {
                         tracing::error!(target: "n42::cl::engine", term = term.name(), qc_view = qc.view,
                             block_hash = %qc.block_hash, %error,
-                            "AM50: a QC kept unverified at restore FAILS its check now (corruption); the node stops");
+                            "AM50: a QC kept unverified at restore {RESTORED_QC_FAILED}");
                         metrics::counter!("n42_am50_restore_corruption_total", "term" => term.name())
                             .increment(1);
                         let reason = format!(
@@ -593,7 +598,7 @@ impl ConsensusEngine {
                         {
                             tracing::error!(target: "n42::cl::engine", term = term.name(), qc_view = qc.view,
                                 %write_error,
-                                "AM50: the restore-corruption marker could not be written; the node stops, but the NEXT START WILL NOT REFUSE: do not restart this node before its consensus state is repaired");
+                                "AM50: {RESTORE_MARKER_UNWRITTEN}; the node stops, but the NEXT START WILL NOT REFUSE: do not restart this node before its consensus state is repaired");
                         }
                         self.unverified_at_restore.corruption = Some((qc.view, reason));
                         return Err(self.restore_corruption().expect("latched"));

@@ -64,7 +64,8 @@ pub use protocol::state_machine::{AuthenticatedConsensusMessage, FUTURE_VIEW_WIN
 pub use protocol::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EquivocationKind, EquivocationProof,
     EntryCertificate, JoinCertificate, ProposeRefusal, QcAdoption, RejoinEntry, RestartView, RestartViewSource, SignedMessage, ViewEntryStart,
-    ViewTimerAnchor, ViewTiming, NEW_DIRECTORY_HELP, START_OVER_HELP, waiting_for_a_commit,
+    ViewTimerAnchor, ViewTiming, NEW_DIRECTORY_HELP, RESTORE_MARKER_UNWRITTEN, RESTORED_QC_FAILED, START_OVER_HELP,
+    waiting_for_a_commit,
 };
 pub use profile1_wire::{
     profile1_block_wire_length, profile1_block_wire_length_of, profile1_sealed_block_wire_length,

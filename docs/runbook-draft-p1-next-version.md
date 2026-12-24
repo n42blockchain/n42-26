@@ -23,6 +23,23 @@ A chain with a block, or with a vote, does not take this way: the operations own
 
 A single node's flag does not by itself halt the others; the instruction is to freeze changes.
 
+### The lines of a stop
+These ERROR lines name a node that has stopped signing for good, or that must not be restarted now. An alarm looks for each of them. The texts are the constants of `stop_lines.rs`.
+
+| Text in the log | What it means |
+|---|---|
+| `HALTED (E12):` | The node has halted, and says so each minute. The line says which halt it is: its own execution differs from what a committed block carries, or a committed block conflicts with its committed chain. |
+| `starting HALTED (E12):` | The same, found at a start in `profile1_halt.json`. If the file cannot be read, the line says that. |
+| `could not write the halt evidence; halting anyway` | Only this process knows of the halt. Do not stop it; free the disk. |
+| `the halt evidence is still not written` | The same, a minute later. |
+| `HALTED BY A FOUND FORK` | Next section. |
+| `could not write the divergence flag or its evidence file` | Next section: do not stop the process; free the disk. |
+| `could not write the evidence file` | A start found the flag of a fork but not the evidence beside it. It is halted all the same. |
+| `FAILS its check now (corruption); the node stops` | A stored certificate is damaged. The next start refuses. |
+| `the restore-corruption marker could not be written` | The same, but the next start would not refuse: do not start it. |
+
+For each: change nothing in the data directory, copy it and the log off, and ask the chain's operations owner. Whether and how the node comes back is the owner's decision.
+
 ### Halted by a found fork
 The ERROR line "HALTED BY A FOUND FORK" stands in the log once, when the fork is found and at each start, and names the flag file and the evidence file, `fork-evidence.json` beside it. From then on the node signs nothing at all: no vote, proposal, Timeout or NewView, and no view report. It still receives, follows the others' certificates, serves blocks and answers queries, so a running process and a moving view are no sign that it takes part. Its execution head stays where it was; its own answers are no proof of which chain is right. `n42_committed_head_diverged` is 1.
 1. Stop: change nothing on any validator, and restart none.

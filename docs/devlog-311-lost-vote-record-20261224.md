@@ -15,5 +15,22 @@ aside count as well. A directory that cannot be read is refused; one that is not
 
 Not chosen: an import that needs a wholly empty directory. The epoch schedule is an input that people put there before.
 
-Test: `cp1_init_refuses_every_file_of_a_node`. It takes the names from the writers (vote log, floor request, lock, view
-entry, halt, block journal, header store), so a new file of theirs is asked for.
+Tests: `an_unlisted_next_block_is_refused`, `cp1_init_refuses_every_file_of_a_node`. The second one takes the names from the
+writers (vote log, floor request, lock, view entry, halt, block journal, header store), so a new file of theirs is asked for.
+
+## Step 2: the lines of a stop
+
+The log lines of a node that has halted, or that must not be restarted now, are constants in one list
+(`stop_lines::STOP_LINES`). They are printed from there, and the runbook lists each of them with its meaning.
+
+- A halt says which one it is (`HaltReason::text`): the node's own execution differs from what a committed block carries, or
+  a committed block conflicts with its committed chain. The two need different steps from people.
+- Evidence that cannot be read is its own reason, `HaltReason::Unreadable`. It halts, and gives no view report, as a
+  conflicting commit does, since it may have been one. It is never written.
+- The lines say that the evidence stays where it is and whom to ask.
+- What halts a node, and what a start does with the file, is as before.
+
+Tests: `a_halt_is_told_when_it_happens_each_minute_and_at_a_start`, `unreadable_halt_evidence_is_told_as_such`,
+`a_halt_that_is_not_on_disk_is_told_as_such`, `a_fork_whose_files_cannot_be_written_is_told_as_such`,
+`the_runbook_lists_every_stop_line`; the two lines of a damaged certificate in
+`am50_a_failed_recheck_writes_the_marker_before_it_stops`.

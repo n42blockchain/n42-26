@@ -39,6 +39,7 @@ pub mod profile1_reth_gate;
 pub mod range_catchup;
 pub mod replay_import;
 pub mod sinks;
+pub mod stop_lines;
 pub mod validator_peers;
 pub mod view_entry;
 

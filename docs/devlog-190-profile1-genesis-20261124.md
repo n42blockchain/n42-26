@@ -497,8 +497,7 @@ Phase B、可包含性（includability）、E14 标签、E12 停机不在本次�
   停机行为：证据写入共识数据目录下 `profile1_halt.json`（临时文件 + rename + 目录 fsync），gauge `n42_profile1_halted = 1`；
   orchestrator 主循环进入 `idle_halted()`，丢弃一切共识消息、区块与引擎输出（不导入、不投票、不出块），每分钟打一条 ERROR。
   启动时若该文件存在则以停机状态启动。
-  - **恢复只能由运维操作**：停节点；保存并移走 `<N42_DATA_DIR>/profile1_halt.json`；查明原因（本节点执行错误则从可信快照/对等节点重建
-    datadir，网络分叉则按 SYNC 处理）；再启动。
+  - **恢复由链的运维负责人决定**（devlog-311）：证据文件留在原处，先复制数据目录与日志；是否、如何恢复由负责人决定。
 - **重启（设计 3.8）**：
   - `require_head_result(number, hash)`：共识头高于 0 而 `executed_fields.log` 没有其结果时拒绝启动（`RestartError::HeadResultMissing`，
     提示从对等节点重导或从备份恢复）。orchestrator 与 observer（PR 8 补上）启动时都检查。

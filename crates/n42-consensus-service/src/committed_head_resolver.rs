@@ -25,6 +25,8 @@ use n42_consensus::committed_head::{
 use n42_consensus::protocol::quorum::{ConsensusSigningProfile, verify_commit_qc_with_profile};
 use n42_primitives::consensus::QuorumCertificate;
 
+use crate::stop_lines::{FORK_EVIDENCE_UNWRITTEN, FORK_UNWRITTEN, FOUND_FORK};
+
 /// The headers a verdict walks in one call, and the start looks through at once.
 /// Longer ways go on with the next call.
 pub const MAX_WALK: u64 = 1024;
@@ -956,7 +958,7 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             flag = ?self.divergence_flag,
             evidence = ?self.divergence_flag.as_deref().map(evidence_file),
             flag_written = written,
-            "HALTED BY A FOUND FORK: verified certificates are on two chains. This node \
+            "{FOUND_FORK}: verified certificates are on two chains. This node \
              signs nothing; it goes on receiving and serving. Moving the flag file does not \
              free it: the evidence file halts it at the next start too (devlog-283 point 3)"
         );
@@ -991,7 +993,7 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
                     %error,
                     flag = %path.display(),
                     evidence = %evidence_file(path).display(),
-                    "could not write the divergence flag or its evidence file, tried again: do \
+                    "{FORK_UNWRITTEN}, tried again: do \
                      not restart this node; the conflicting commit is kept out of the durable lock"
                 ),
                 Err(_) => {}
@@ -3277,14 +3279,14 @@ pub fn load_divergence_flag(
     if let Some(flag) = flag.as_ref().filter(|_| !files.contains(&evidence))
         && let Err(error) = write_divergence_flag(&evidence, flag)
     {
-        tracing::error!(target: "n42::cl::committed_head", %error, "could not write the evidence file");
+        tracing::error!(target: "n42::cl::committed_head", %error, "{FORK_EVIDENCE_UNWRITTEN}");
     }
     tracing::error!(
         target: "n42::cl::committed_head",
         ?files,
         evidence = %evidence.display(),
         recorded = ?flag,
-        "HALTED BY A FOUND FORK: an earlier run recorded it. This node signs nothing; it goes \
+        "{FOUND_FORK}: an earlier run recorded it. This node signs nothing; it goes \
          on receiving and serving. Moving the flag file does not free it: the evidence file \
          halts it too (devlog-283)"
     );

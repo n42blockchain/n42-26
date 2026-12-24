@@ -37,7 +37,9 @@ pub use propose_gate::ProposeRefusal;
 pub use qc_adopt::QcAdoption;
 pub use quorum::{TimeoutCollector, VoteCollector};
 pub use rejoin::RejoinEntry;
-pub use restart_view::{RestartView, RestartViewSource};
+pub use restart_view::{
+    RESTORE_MARKER_UNWRITTEN, RESTORED_QC_FAILED, RestartView, RestartViewSource,
+};
 pub use view_entry::{EntryCertificate, JoinCertificate, ViewEntryStart};
 pub use view_timer_anchor::{AnchorPoint, ViewTimerAnchor};
 pub use round::{Phase, RoundState};

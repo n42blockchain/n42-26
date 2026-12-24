@@ -17,11 +17,9 @@
 //! `n42_profile1_halted` is set to 1. A node that starts with that file
 //! present starts halted. There is no automatic resume.
 //!
-//! **Operator resume.** Investigate with the evidence file (the block, its
-//! parent, the field that differs, both values, the commit QC). Once the
-//! cause is fixed (a corrected binary, or a resynced datadir), stop the node,
-//! move `profile1_halt.json` out of the consensus data directory (keep it for
-//! the record) and start the node again.
+//! **What people do.** The evidence file names the block, its parent, the field
+//! that differs, both values and the commit QC. It stays where it is. Whether
+//! and how the node comes back is decided by the chain's operations owner.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -29,6 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::B256;
 use serde::{Deserialize, Serialize};
+
+use crate::stop_lines::{HALT_STILL_UNWRITTEN, HALT_UNWRITTEN, HALTED, STARTING_HALTED};
 
 /// The file name of the halt evidence in the consensus data directory.
 pub const HALT_FILE: &str = "profile1_halt.json";
@@ -61,7 +61,34 @@ pub enum HaltReason {
         /// The conflicting block.
         conflicting: B256,
     },
+    /// The evidence file is there and cannot be read: which halt it was is not
+    /// known. Never written.
+    Unreadable {
+        /// Why not.
+        error: String,
+    },
 }
+
+impl HaltReason {
+    /// Which halt it is, in the words of the log.
+    pub fn text(&self) -> &'static str {
+        match self {
+            Self::CarriedFields { .. } => {
+                "this node's own execution differs from what a committed block carries"
+            }
+            Self::ConflictingCommit { .. } => {
+                "a committed block conflicts with this node's committed chain"
+            }
+            Self::Unreadable { .. } => {
+                "the halt evidence on disk cannot be read, so which halt it was is not known"
+            }
+        }
+    }
+}
+
+/// What a halted node does not do, and what people do about it.
+const HALT_ADVICE: &str = "This node does not import, vote or propose. Leave the evidence \
+     file where it is and ask the chain's operations owner";
 
 /// The evidence of a halt, as written to [`HALT_FILE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +104,7 @@ pub struct HaltEvidence {
 }
 
 /// The halt latch: once tripped it stays tripped for the process, and on
-/// disk until an operator removes the evidence.
+/// disk as long as the evidence file is there.
 #[derive(Debug)]
 pub struct Halt {
     path: Option<PathBuf>,
@@ -95,16 +122,11 @@ impl Halt {
         let evidence = match std::fs::read(&path) {
             Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 HaltEvidence {
-                    reason: HaltReason::ConflictingCommit {
-                        number: 0,
-                        committed: B256::ZERO,
-                        conflicting: B256::ZERO,
+                    reason: HaltReason::Unreadable {
+                        error: error.to_string(),
                     },
                     view: 0,
-                    commit_qc: Some(serde_json::Value::String(format!(
-                        "unreadable halt evidence ({error}); see {}",
-                        path.display()
-                    ))),
+                    commit_qc: None,
                     at_unix_ms: 0,
                 }
             })),
@@ -154,12 +176,7 @@ impl Halt {
         if held.is_some() {
             return;
         }
-        tracing::error!(
-            target: "n42::profile1",
-            evidence = ?evidence,
-            file = ?self.path,
-            "HALTED (E12): import, voting and producing are stopped until an operator removes the halt evidence"
-        );
+        self.log(HALTED, &evidence);
         // Until the write is through a restart would not be halted.
         self.unwritten.store(self.path.is_some(), Ordering::SeqCst);
         let written = self
@@ -167,7 +184,7 @@ impl Halt {
             .as_deref()
             .map(|path| write_synced(path, &evidence));
         if let (Some(path), Some(Err(error))) = (&self.path, written) {
-            tracing::error!(target: "n42::profile1", %error, file = %path.display(), "could not write the halt evidence; halting anyway. Do not restart this node: without the file it would not start halted");
+            tracing::error!(target: "n42::profile1", %error, file = %path.display(), "{HALT_UNWRITTEN}. Do not restart this node: without the file it would not start halted");
         } else {
             self.unwritten.store(false, Ordering::SeqCst);
         }
@@ -192,7 +209,7 @@ impl Halt {
                 true
             }
             Err(error) => {
-                tracing::error!(target: "n42::profile1", %error, file = %path.display(), "the halt evidence is still not written: do not restart this node");
+                tracing::error!(target: "n42::profile1", %error, file = %path.display(), "{HALT_STILL_UNWRITTEN}: do not restart this node");
                 false
             }
         }
@@ -201,6 +218,30 @@ impl Halt {
     /// Whether the evidence is held and its file is not written yet.
     pub fn is_unwritten(&self) -> bool {
         self.unwritten.load(Ordering::SeqCst)
+    }
+
+    /// The line of a start that finds the evidence; none if not halted.
+    pub fn log_start(&self) {
+        if let Some(evidence) = self.evidence() {
+            self.log(STARTING_HALTED, &evidence);
+        }
+    }
+
+    /// The line of a node that is still halted.
+    pub fn log_reminder(&self) {
+        if let Some(evidence) = self.evidence() {
+            self.log(HALTED, &evidence);
+        }
+    }
+
+    fn log(&self, line: &str, evidence: &HaltEvidence) {
+        tracing::error!(
+            target: "n42::profile1",
+            ?evidence,
+            file = ?self.path,
+            "{line}{}. {HALT_ADVICE}",
+            evidence.reason.text()
+        );
     }
 
     fn publish(&self) {
@@ -332,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn a_trip_is_durable_and_only_an_operator_clears_it() {
+    fn a_trip_is_durable_as_long_as_its_file_is_there() {
         let dir = tempfile::tempdir().unwrap();
         let halt = Halt::open(dir.path()).unwrap();
         assert!(!halt.is_halted());
@@ -343,7 +384,7 @@ mod tests {
         // A restart starts halted with the same evidence.
         let reopened = Halt::open(dir.path()).unwrap();
         assert_eq!(reopened.evidence(), Some(evidence(1)));
-        // The operator moves the file away: the next start is not halted.
+        // Without the file the next start is not halted.
         std::fs::rename(dir.path().join(HALT_FILE), dir.path().join("kept.json")).unwrap();
         assert!(!Halt::open(dir.path()).unwrap().is_halted());
     }

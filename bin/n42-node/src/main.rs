@@ -6039,9 +6039,7 @@ fn main() {
                 if profile1.is_some() {
                     let halt = n42_consensus_service::halt::Halt::open(&data_dir)
                         .map_err(|error| eyre::eyre!("refusing to start: profile 1: halt evidence: {error}"))?;
-                    if let Some(evidence) = halt.evidence() {
-                        tracing::error!(target: "n42::profile1", ?evidence, dir = %data_dir.display(), "starting HALTED (E12): move profile1_halt.json out of the data directory to resume");
-                    }
+                    halt.log_start();
                     let halt = Arc::new(halt);
                     evidence_guard.wait_for_evidence(&halt, |halt| halt.is_unwritten());
                     orchestrator = orchestrator.with_halt(halt);

@@ -5531,7 +5531,11 @@ impl ConsensusService {
             || self.halt.as_ref().is_some_and(|halt| {
                 matches!(
                     halt.evidence().map(|evidence| evidence.reason),
-                    Some(crate::halt::HaltReason::ConflictingCommit { .. })
+                    Some(
+                        crate::halt::HaltReason::ConflictingCommit { .. }
+                            // It may have been one.
+                            | crate::halt::HaltReason::Unreadable { .. }
+                    )
                 )
             })
     }
@@ -5622,12 +5626,8 @@ impl ConsensusService {
                     // file a restart would not be halted.
                     if let Some(halt) = &self.halt {
                         halt.ensure_written();
+                        halt.log_reminder();
                     }
-                    error!(
-                        target: "n42::profile1",
-                        evidence = ?self.halt.as_ref().and_then(|halt| halt.evidence()),
-                        "HALTED (E12): not importing, voting or producing; move profile1_halt.json out of the consensus data directory and restart to resume"
-                    );
                 }
             }
         }

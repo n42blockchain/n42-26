@@ -8,7 +8,7 @@ use crate::committed_head_resolver::{
 };
 use n42_primitives::consensus::{PrepareQC, TimeoutMessage};
 
-const HALTED: &str = "HALTED BY A FOUND FORK";
+use crate::stop_lines::FOUND_FORK as HALTED;
 
 fn flag_tmp(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join(format!("{DIVERGENCE_FLAG_FILE}.tmp"))
