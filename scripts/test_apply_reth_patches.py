@@ -34,6 +34,7 @@ PATCH_NAMES = (
     "reth-p1-logs-bloom",
     "reth-blockhash-unknown-is-error",
     "reth-missing-bytecode-is-error",
+    "reth-static-file-unfinished",
 )
 
 

@@ -326,3 +326,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-307-late-commits-20261224](docs/devlog-307-late-commits-20261224.md) — a verified CommitQC commits its block and the ancestors by whatever message it comes; the present view goes on as it was
 - [devlog-308-started-marker-20261224](docs/devlog-308-started-marker-20261224.md) — every start that may sign marks the vote log before it writes anything else there; a version without the marker refuses the directory
 - [devlog-312-cp1-import-checks-20261224](docs/devlog-312-cp1-import-checks-20261224.md) — a CP1 import compares every manifest field, reads bundle format /2, and leaves a marker that a start refuses until it has finished
+- [devlog-313-static-file-boundary-20261224](docs/devlog-313-static-file-boundary-20261224.md) — reth patch 25: an empty new static file without its `.conf` is set aside at the start, under the write lock only
