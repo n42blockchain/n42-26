@@ -252,6 +252,51 @@ fn wire_batch(transactions: &[Vec<u8>], at: usize, first: &[Address]) -> Vec<u8>
     out
 }
 
+/// A file read once from its start whose pages do not stay in the page cache:
+/// a corpus of some 50 GB would otherwise take the host's free memory.
+struct Uncached {
+    file: std::fs::File,
+    read: u64,
+    released: u64,
+}
+
+impl Uncached {
+    const PART: u64 = 16 << 20;
+
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            file,
+            read: 0,
+            released: 0,
+        }
+    }
+}
+
+impl Read for Uncached {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.file.read(out)?;
+        self.read += count as u64;
+        if self.read - self.released >= Self::PART {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: a plain call on an open descriptor. Only advice, so
+                // its result changes nothing for the reader.
+                unsafe {
+                    libc::posix_fadvise(
+                        self.file.as_raw_fd(),
+                        0,
+                        self.read as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+            }
+            self.released = self.read;
+        }
+        Ok(count)
+    }
+}
+
 /// What of one file is in memory.
 #[derive(Default)]
 struct Window {
@@ -312,7 +357,7 @@ impl CorpusStream {
                 let open = || {
                     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
                     let mut reader = CorpusReader::new(
-                        std::io::BufReader::with_capacity(1 << 20, file),
+                        std::io::BufReader::with_capacity(1 << 20, Uncached::new(file)),
                         txs_per_file,
                     )?;
                     let raw = reader.next(batch_size)?;

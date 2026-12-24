@@ -11,6 +11,7 @@ name = "n42-stress"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 alloy-primitives.workspace = true
 alloy-consensus = { workspace = true, features = ["k256"] }
 alloy-eips.workspace = true

@@ -7528,6 +7528,7 @@ dependencies = [
  "ed25519-dalek",
  "eyre",
  "hex",
+ "libc",
  "n42-secp256k1-x8",
  "n42-tx-types",
  "rayon",
