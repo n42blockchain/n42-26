@@ -12,6 +12,40 @@ use crate::message_checks::{
 
 /// Checks that run at the same time, those of blocks included.
 pub(super) const WORKERS: usize = 4;
+
+type Check = Box<dyn FnOnce() + Send>;
+
+/// The threads of the checks of messages and blocks. Nothing else runs on
+/// them, so a check waits for other checks only.
+pub(super) struct CheckThreads(std::sync::mpsc::Sender<Check>);
+
+impl CheckThreads {
+    /// As many threads as checks run at the same time.
+    pub(super) fn new() -> Self {
+        let (checks, next) = std::sync::mpsc::channel::<Check>();
+        let next = Arc::new(std::sync::Mutex::new(next));
+        for at in 0..WORKERS {
+            let next = Arc::clone(&next);
+            let work = move || {
+                loop {
+                    let check = next.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    // The service is gone.
+                    let Ok(check) = check else { return };
+                    // A panic must not end the thread.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+                }
+            };
+            let thread = std::thread::Builder::new().name(format!("n42-check-{at}"));
+            thread.spawn(work).expect("a thread for the checks");
+        }
+        Self(checks)
+    }
+
+    pub(super) fn run(&self, check: impl FnOnce() + Send + 'static) {
+        let _ = self.0.send(Box::new(check));
+    }
+}
+
 /// Failed checks a peer may deliver at once, and per second after that.
 const FAILED_BURST: u32 = 32;
 const FAILED_PER_SECOND: f64 = 3.2;
@@ -314,7 +348,7 @@ impl NetworkService {
             }
             let budget = &checks.budget;
             if let Some(work) = checks.far.next(now) {
-                checks.start(work);
+                checks.start(work, &self.check_threads);
                 continue;
             }
             let Some((peer, member, item)) = checks.queues.pop(|peer| budget.spent(peer, now))
@@ -347,7 +381,7 @@ impl NetworkService {
                     }
                     self.use_good(work, after);
                 }
-                Some(Before::Check) => checks.start((peer, member, item)),
+                Some(Before::Check) => checks.start((peer, member, item), &self.check_threads),
             }
             for peer in resumed {
                 self.swarm
@@ -734,13 +768,13 @@ impl MessageChecks {
         }
     }
 
-    fn start(&mut self, mut work: Work) {
+    fn start(&mut self, mut work: Work, threads: &CheckThreads) {
         self.running += 1;
         let (verifier, done) = (self.verifier.clone(), self.done_tx.clone());
         let engine_view = self.marks.view();
         let abstaining = self.marks.abstaining();
         let more = self.may_show_more(&work.2.envelope.message);
-        tokio::task::spawn_blocking(move || {
+        threads.run(move || {
             let check = || {
                 let item = &work.2;
                 let message = &item.envelope.message;

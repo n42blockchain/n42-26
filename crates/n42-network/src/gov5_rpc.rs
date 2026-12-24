@@ -1,9 +1,11 @@
 use alloy_primitives::B256;
 use futures::prelude::*;
 use libp2p::{PeerId, StreamProtocol, request_response};
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Gov5's reliable leader-to-peer block push protocol.
 pub const GOV5_BLOCK_PUSH_PROTOCOL: &str = "/rpc/block_push/1/ssz_snappy";
@@ -40,6 +42,59 @@ pub(crate) const MAX_GOV5_RANGE_WIRE_SIZE: usize =
 pub const MAX_GOV5_RANGE_RESPONSE_BYTES: usize =
     crate::finalized_range::MAX_MATERIALIZED_FINALIZED_RANGE_BYTES;
 const GOV5_RANGE_REQUEST_SSZ_LEN: usize = 52;
+/// Requests by hash that read the canonical store, and after it the block
+/// journal, at the same time: in all, and of one listed peer or of all others
+/// together. Each keeps a thread.
+pub(crate) const BY_HASH_READS: usize = 16;
+pub(crate) const PEER_BY_HASH_READS: usize = 4;
+/// How long a listed peer's request waits for a place, without a thread; then
+/// it is a miss. Peers wait 10 s for an answer.
+const BY_HASH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The places of the reads by hash: in all, and of each that has or waits for
+/// one.
+struct ByHashReads {
+    all: Arc<Semaphore>,
+    of: std::sync::Mutex<HashMap<Option<PeerId>, Arc<Semaphore>>>,
+}
+
+impl Default for ByHashReads {
+    fn default() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(BY_HASH_READS)),
+            of: Default::default(),
+        }
+    }
+}
+
+/// A place among those of the peer and among all; given back when dropped.
+type ByHashPlace = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+impl ByHashReads {
+    /// A listed peer (`whose`) waits for its place, any other has it at once or
+    /// not at all.
+    async fn place(&self, whose: Option<PeerId>) -> Option<ByHashPlace> {
+        let own = {
+            let mut of = self.of.lock().unwrap_or_else(|e| e.into_inner());
+            of.retain(|_, places| Arc::strong_count(places) > 1);
+            let places = of.entry(whose);
+            Arc::clone(places.or_insert_with(|| Arc::new(Semaphore::new(PEER_BY_HASH_READS))))
+        };
+        let all = Arc::clone(&self.all);
+        // Codec unit tests drive the future without a runtime.
+        if whose.is_none() || tokio::runtime::Handle::try_current().is_err() {
+            return Some((own.try_acquire_owned().ok()?, all.try_acquire_owned().ok()?));
+        }
+        let wait = async {
+            Some((
+                own.acquire_owned().await.ok()?,
+                all.acquire_owned().await.ok()?,
+            ))
+        };
+        tokio::time::timeout(BY_HASH_WAIT, wait).await.ok()?
+    }
+}
+
 type Gov5BestBlockNumber = dyn Fn() -> Result<u64, String> + Send + Sync;
 type Gov5BlockRlpByHash = dyn Fn(B256) -> Result<Option<Vec<u8>>, String> + Send + Sync;
 type Gov5KeptBody = dyn Fn(Option<PeerId>, B256) -> Option<Arc<Vec<u8>>> + Send + Sync;
@@ -73,6 +128,7 @@ pub struct Gov5CanonicalBlockReader {
     block_rlp_by_hash: Option<Arc<Gov5BlockRlpByHash>>,
     /// Bodies held apart from the canonical chain, for by-hash replies only.
     kept_body: Option<Arc<Gov5KeptBody>>,
+    by_hash_reads: Arc<ByHashReads>,
     block_rlp_by_number: Arc<Gov5BlockRlpByNumber>,
     /// Contiguous blocks from the start of the range up to the first missing
     /// one, all read from one consistent view.
@@ -108,6 +164,7 @@ impl Gov5CanonicalBlockReader {
             best_block_number: Arc::new(best_block_number),
             block_rlp_by_hash: None,
             kept_body: None,
+            by_hash_reads: Arc::default(),
             block_rlp_by_number,
             header_rlps_by_range: None,
             canonical_number_of: None,
@@ -141,6 +198,7 @@ impl Gov5CanonicalBlockReader {
             best_block_number: Arc::new(best_block_number),
             block_rlp_by_hash: None,
             kept_body: None,
+            by_hash_reads: Arc::default(),
             block_rlp_by_number: Arc::new(move |number| {
                 Ok(per_range(number..=number)?.into_iter().next())
             }),
@@ -1482,17 +1540,25 @@ impl request_response::Codec for Gov5BlockByHashCodec {
         T: AsyncWrite + Unpin + Send,
     {
         let mut response = response;
+        // Held until the body is read and encoded.
+        let mut held = None;
         if response.rlp.is_empty()
             && let Some((reader, whose, hash)) = response.fallback.take()
         {
-            let lookup = move || reader.block_rlp_for(whose, hash);
-            let result = if tokio::runtime::Handle::try_current().is_ok() {
+            let Some(place) = reader.by_hash_reads.place(whose).await else {
+                metrics::counter!("n42_gov5_block_by_hash_no_place_total").increment(1);
+                return io.write_all(&[1]).await;
+            };
+            // With the read, which goes on when nobody waits for it any more.
+            let lookup = move || (reader.block_rlp_for(whose, hash), place);
+            let (result, place) = if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::task::spawn_blocking(lookup)
                     .await
                     .map_err(io::Error::other)?
             } else {
                 lookup()
             };
+            held = Some(place);
             response.rlp = result
                 .map_err(|error| {
                     match lookup_failure_warn_gate() {
@@ -1516,11 +1582,13 @@ impl request_response::Codec for Gov5BlockByHashCodec {
             // Gov5's first response byte is its RPC status. A non-zero status
             // makes a cache miss fail closed instead of looking like a valid
             // zero-length block.
+            drop(held);
             io.write_all(&[1]).await
         } else {
             // Preserve the configured fork digest for Go and Rust requesters.
-            io.write_all(&encode_chunked_block(&response.rlp, response.fork_digest)?)
-                .await
+            let encoded = encode_chunked_block(&response.rlp, response.fork_digest)?;
+            drop(held);
+            io.write_all(&encoded).await
         }
     }
 }
@@ -1620,7 +1688,6 @@ mod tests {
     use libp2p::request_response::Codec;
     use snap::read::FrameDecoder;
     use snap::write::FrameEncoder;
-    use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::{pin::Pin, task::Poll};
 
@@ -1793,6 +1860,154 @@ mod tests {
         assert!(failed.block_rlp_by_hash(hash).is_err());
         let absent = Gov5CanonicalBlockReader::new(|| Ok(0), |_| Ok(None));
         assert!(absent.block_rlp_by_hash(hash).unwrap().is_none());
+    }
+
+    /// Asks as the connection of `whose` does, and gives what is written to it.
+    async fn ask_by_hash(
+        reader: Gov5CanonicalBlockReader,
+        whose: Option<PeerId>,
+        hash: B256,
+    ) -> io::Result<Vec<u8>> {
+        let mut wire = futures::io::Cursor::new(Vec::new());
+        let response = Gov5BlockByHashResponse {
+            fallback: Some((reader, whose, hash)),
+            ..Default::default()
+        };
+        let protocol = StreamProtocol::new(GOV5_BLOCK_BY_HASH_PROTOCOL);
+        Gov5BlockByHashCodec
+            .write_response(&protocol, &mut wire, response)
+            .await?;
+        Ok(wire.into_inner())
+    }
+
+    const IN_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+
+    async fn until(done: impl Fn() -> bool) {
+        tokio::time::timeout(IN_TIME, async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("in time");
+    }
+
+    /// 64 requests of a listed peer at once are all served, and never more than
+    /// four of them are read at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listed_peers_requests_by_hash_wait_for_a_place() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (hash, rlp) = range_block(1, B256::ZERO);
+        let (now, most) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+        let (seen, stored) = (Arc::clone(&most), rlp.clone());
+        let reader =
+            Gov5CanonicalBlockReader::new(|| Ok(1), |_| Ok(None)).with_hash_reader(move |_| {
+                seen.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                now.fetch_sub(1, SeqCst);
+                Ok(Some(stored.clone()))
+            });
+        let peer = Some(PeerId::random());
+        let asks: Vec<_> = (0..64)
+            .map(|_| tokio::spawn(ask_by_hash(reader.clone(), peer, hash)))
+            .collect();
+        for answer in asks {
+            let answer = tokio::time::timeout(IN_TIME, answer).await.unwrap();
+            let answer = answer.unwrap().unwrap();
+            assert_eq!(decode_chunked_block(&answer).unwrap(), rlp);
+        }
+        assert_eq!(most.load(SeqCst), PEER_BY_HASH_READS);
+    }
+
+    /// Reads by hash that do not end keep four places of a peer and 16 in all.
+    /// One beyond reads nothing: of an unlisted peer it is a miss at once, of a
+    /// listed one after its wait. A place comes back after a block, a miss, an
+    /// error and a panic, also when the connection is gone, and a request that
+    /// waited goes with its connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reads_by_hash_have_places() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (hash, rlp) = range_block(1, B256::ZERO);
+        let (missing, broken, panics) = (B256::ZERO, B256::repeat_byte(1), B256::repeat_byte(2));
+        let started = Arc::new(AtomicUsize::new(0));
+        // Held by the test, the reads wait; let go also when the test fails.
+        let gate = Arc::new(std::sync::RwLock::new(()));
+        let (at, opened, stored) = (Arc::clone(&started), Arc::clone(&gate), rlp.clone());
+        let reader =
+            Gov5CanonicalBlockReader::new(|| Ok(1), |_| Ok(None)).with_hash_reader(move |wanted| {
+                at.fetch_add(1, SeqCst);
+                drop(opened.read());
+                assert_ne!(wanted, panics);
+                if wanted == broken {
+                    return Err("storage read failed".to_owned());
+                }
+                Ok((wanted == hash).then(|| stored.clone()))
+            });
+        let peers: Vec<_> = (0..3)
+            .map(|_| Some(PeerId::random()))
+            .chain([None])
+            .collect();
+        let (shut, wait) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = tokio::sync::oneshot::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = gate.write();
+            let _ = held.send(());
+            let _ = wait.recv();
+        });
+        is_held.await.unwrap();
+
+        let mut asks = Vec::new();
+        for (count, whose) in peers.iter().enumerate() {
+            for wanted in [hash, missing, broken, panics] {
+                asks.push(tokio::spawn(ask_by_hash(reader.clone(), *whose, wanted)));
+            }
+            until(|| started.load(SeqCst) == (count + 1) * PEER_BY_HASH_READS).await;
+        }
+        let start = std::time::Instant::now();
+        let beyond = ask_by_hash(reader.clone(), None, hash).await;
+        assert_eq!(beyond.unwrap(), [1]);
+        assert!(start.elapsed() < BY_HASH_WAIT / 2, "at once");
+        // One whose own places are taken, and one for whom there is none in all.
+        let other = Some(PeerId::random());
+        let (own, all) = tokio::join!(
+            ask_by_hash(reader.clone(), peers[0], hash),
+            ask_by_hash(reader.clone(), other, hash)
+        );
+        assert_eq!((own.unwrap(), all.unwrap()), (vec![1], vec![1]));
+        assert!(start.elapsed() >= BY_HASH_WAIT);
+        let given_up = std::time::Duration::from_secs(10);
+        assert!(start.elapsed() < given_up, "while the asker still waits");
+        assert_eq!(started.load(SeqCst), BY_HASH_READS);
+
+        // The connections of these are gone: the reads run on, the one that
+        // waits does not.
+        let waits = tokio::spawn(ask_by_hash(reader.clone(), other, hash));
+        let places = Arc::clone(&reader.by_hash_reads);
+        let known = |whose| places.of.lock().unwrap().get(&whose).map(Arc::strong_count);
+        until(|| known(other).is_some_and(|count| count > 1)).await;
+        waits.abort();
+        until(|| known(other) == Some(1)).await;
+        asks.drain(12..).for_each(|gone| gone.abort());
+        assert_eq!(places.all.available_permits(), 0);
+
+        drop(shut);
+        holder.join().unwrap();
+        for (at, answer) in asks.into_iter().enumerate() {
+            let answer = tokio::time::timeout(IN_TIME, answer)
+                .await
+                .unwrap()
+                .unwrap();
+            match at % 4 {
+                0 => assert_eq!(decode_chunked_block(&answer.unwrap()).unwrap(), rlp),
+                1 => assert_eq!(answer.unwrap(), [1]),
+                _ => assert!(answer.is_err()),
+            }
+        }
+        until(|| places.all.available_permits() == BY_HASH_READS).await;
+        assert_eq!(started.load(SeqCst), BY_HASH_READS);
+        let answer = ask_by_hash(reader, other, hash).await.unwrap();
+        assert_eq!(decode_chunked_block(&answer).unwrap(), rlp);
+        assert_eq!(places.of.lock().unwrap().len(), 1, "of the last one only");
     }
 
     /// A body kept apart answers its hash, and no range, number or header.

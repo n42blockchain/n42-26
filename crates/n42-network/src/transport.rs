@@ -54,6 +54,10 @@ const DEFAULT_QUIC_UDP_SOCKET_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_BLOCK_DIRECT_REQUEST_TIMEOUT_MS: u64 = 10_000;
 /// Concurrent block-push streams, in and out, on one connection.
 const GOV5_BLOCK_PUSH_MAX_STREAMS: usize = 8;
+/// Concurrent by-hash streams, in and out, on one connection: the library's
+/// default, now written down. A Rust peer asks for up to 64 named blocks in one
+/// turn.
+const GOV5_BLOCK_BY_HASH_MAX_STREAMS: usize = 100;
 const MIN_QUIC_FLOW_WINDOW: u32 = 1024 * 1024;
 const MAX_QUIC_FLOW_WINDOW: u32 = 512 * 1024 * 1024;
 
@@ -681,7 +685,8 @@ fn build_swarm_with_transports(
                 libp2p::request_response::ProtocolSupport::Full,
             )],
             libp2p::request_response::Config::default()
-                .with_request_timeout(Duration::from_secs(30)),
+                .with_request_timeout(Duration::from_secs(30))
+                .with_max_concurrent_streams(GOV5_BLOCK_BY_HASH_MAX_STREAMS),
         );
 
         let gov5_range_protocols = enable_gov5_tcp

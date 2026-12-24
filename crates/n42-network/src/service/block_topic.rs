@@ -504,7 +504,7 @@ impl NetworkService {
             blocks.running += 1;
             blocks.decoding.insert(fetched.hash);
             let done = blocks.done_tx.clone();
-            tokio::task::spawn_blocking(move || {
+            self.check_threads.run(move || {
                 let check = || decode_fetched(&fetched.rlp);
                 // A panic must not keep the place of this check for ever.
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
@@ -658,7 +658,7 @@ impl NetworkService {
             blocks.disputed.remove(&hash);
             blocks.settling.insert(hash);
             let done = blocks.done_tx.clone();
-            tokio::task::spawn_blocking(move || {
+            self.check_threads.run(move || {
                 let check = || decode_wire_block_rlp(&body).is_ok();
                 // A panic must not keep the place of this check for ever.
                 let good = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
@@ -747,7 +747,7 @@ impl NetworkService {
             blocks.running += 1;
             let (rule, done) = (blocks.rule.clone(), blocks.done_tx.clone());
             let window = window.clone();
-            tokio::task::spawn_blocking(move || {
+            self.check_threads.run(move || {
                 let check = || judge(Some(&rule), max_block_bytes, &window, &data);
                 // A panic must not keep the place of this check for ever.
                 let judged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
@@ -1645,6 +1645,128 @@ mod tests {
             let blocks = blocks(&mut service);
             assert!(blocks.places.is_empty() && blocks.coming.is_empty());
         }
+    }
+
+    /// Counts the checks that began and those that ended, of messages and blocks.
+    #[derive(Default)]
+    struct Steps {
+        messages: [AtomicUsize; 2],
+        seals: [AtomicUsize; 2],
+    }
+    impl MessageVerifier for Steps {
+        fn sender(&self, _: &H2V4Envelope) -> Checked {
+            self.messages[0].fetch_add(1, Ordering::SeqCst);
+            Checked::Good
+        }
+        fn certificates(&self, _: &H2V4Envelope) -> Checked {
+            self.messages[1].fetch_add(1, Ordering::SeqCst);
+            Checked::Good
+        }
+    }
+    impl BlockSealVerifier for Steps {
+        fn names_leader(&self, header: &Profile1Header) -> Checked {
+            Seals::default().names_leader(header)
+        }
+        fn block_seal(&self, header: &Profile1Header) -> Checked {
+            self.seals[0].fetch_add(1, Ordering::SeqCst);
+            let checked = Seals::default().block_seal(header);
+            self.seals[1].fetch_add(1, Ordering::SeqCst);
+            checked
+        }
+    }
+
+    /// Reads by hash that do not end have every place and every thread of the
+    /// blocking pool. A vote, a Timeout and a block of the topic are checked and
+    /// handed up all the same.
+    #[test]
+    fn checks_have_threads_of_their_own() {
+        use crate::gov5_rpc::{BY_HASH_READS, PEER_BY_HASH_READS};
+        use libp2p::request_response::Codec;
+        let gate = Arc::new(std::sync::RwLock::new(()));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(BY_HASH_READS)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Let go before the runtime waits for its threads, also on a failure.
+        let held = gate.write().unwrap();
+        let started = Arc::new(AtomicUsize::new(0));
+        let (at, opened) = (Arc::clone(&started), Arc::clone(&gate));
+        let reader =
+            Gov5CanonicalBlockReader::new(|| Ok(1), |_| Ok(None)).with_hash_reader(move |_| {
+                at.fetch_add(1, Ordering::SeqCst);
+                drop(opened.read());
+                Ok(None)
+            });
+        runtime.block_on(async {
+            for _ in 0..BY_HASH_READS / PEER_BY_HASH_READS {
+                let whose = Some(PeerId::random());
+                for _ in 0..PEER_BY_HASH_READS {
+                    let response = Gov5BlockByHashResponse {
+                        fallback: Some((reader.clone(), whose, B256::ZERO)),
+                        ..Default::default()
+                    };
+                    tokio::spawn(async move {
+                        let protocol = libp2p::StreamProtocol::new("/by-hash");
+                        let mut wire = futures::io::Cursor::new(Vec::new());
+                        let mut codec = crate::gov5_rpc::Gov5BlockByHashCodec;
+                        let _ = codec.write_response(&protocol, &mut wire, response).await;
+                    });
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while started.load(Ordering::SeqCst) < BY_HASH_READS {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("every thread of the pool has a read");
+
+            let (mut service, _handle, mut events) = member_with_events(20);
+            let steps = Arc::new(Steps::default());
+            let marks = Arc::new(EngineMarks::default());
+            marks.set(20, 0);
+            service
+                .check_messages(steps.clone(), marks, [], QueueCaps::default())
+                .unwrap();
+            service.judge_blocks(GAS_LIMIT, steps.clone());
+            let peer = PeerId::random();
+            let start = Instant::now();
+            deliver(&mut service, peer, &sealed(20, GAS_LIMIT, 1));
+            for message in vote_and_timeout() {
+                let data = on_the_wire(&service, message);
+                let topic = service.h2_v4_topic_hash.clone().unwrap();
+                gossip(&mut service, peer, topic, data);
+            }
+            let (mut messages, mut handed_up) = (0, 0);
+            let ended = tokio::time::timeout(Duration::from_secs(5), async {
+                while (messages, handed_up) != (2, 1) {
+                    service.keep_checks_going();
+                    while let Ok(event) = events.try_recv() {
+                        match event {
+                            NetworkEvent::H2V4Message { .. } => messages += 1,
+                            NetworkEvent::Gov5Block { .. } => handed_up += 1,
+                            other => panic!("not expected: {other:?}"),
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            let count = |of: &[AtomicUsize; 2]| of.each_ref().map(|n| n.load(Ordering::SeqCst));
+            let seen = format!(
+                "after {:?}: {messages} of 2 messages and {handed_up} of 1 block handed up, \
+                 checks of messages begun and ended {:?}, of seals {:?}",
+                start.elapsed(),
+                count(&steps.messages),
+                count(&steps.seals),
+            );
+            println!("{seen}");
+            assert!(ended.is_ok(), "{seen}");
+            assert_eq!(started.load(Ordering::SeqCst), BY_HASH_READS);
+        });
+        drop(held);
     }
 
     /// The bytes that wait are bounded for each listed peer, and for all others

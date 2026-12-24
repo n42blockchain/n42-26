@@ -1729,7 +1729,8 @@ pub struct NetworkService {
     consensus_msg_receiver: crate::consensus_msg::ConsensusMsgReceiver,
     consensus_msg_sender: crate::consensus_msg::ConsensusMsgSender,
     consensus_msg_slots: Arc<tokio::sync::Semaphore>,
-    /// Signature checks finished on the blocking pool, back to this task.
+    check_threads: checks::CheckThreads,
+    /// Signature checks finished on those threads, back to this task.
     consensus_msg_checked_tx: mpsc::UnboundedSender<ConsensusMsgChecked>,
     consensus_msg_checked_rx: mpsc::UnboundedReceiver<ConsensusMsgChecked>,
     /// Checks before a consensus message is passed on or handed up.
@@ -2402,6 +2403,7 @@ impl NetworkService {
             ),
             consensus_msg_sender: crate::consensus_msg::ConsensusMsgSender::default(),
             consensus_msg_slots: crate::consensus_msg::verify_slots(),
+            check_threads: checks::CheckThreads::new(),
             consensus_msg_checked_tx,
             consensus_msg_checked_rx,
             message_checks: None,
@@ -5822,7 +5824,7 @@ impl NetworkService {
                     Received::Verify(envelope, keys, permit) => {
                         let done = self.consensus_msg_checked_tx.clone();
                         let arrival = self.arrivals.arrival();
-                        tokio::task::spawn_blocking(move || {
+                        self.check_threads.run(move || {
                             let arrival = arrival;
                             let verified_key = crate::consensus_msg::verify_timeout_signature(
                                 identity, &keys, &envelope,
