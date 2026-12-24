@@ -82,7 +82,7 @@ pub struct HaltEvidence {
 pub struct Halt {
     path: Option<PathBuf>,
     evidence: Mutex<Option<HaltEvidence>>,
-    /// The evidence is held but its file could not be written yet.
+    /// The evidence is held but its file is not written yet.
     unwritten: AtomicBool,
 }
 
@@ -160,11 +160,16 @@ impl Halt {
             file = ?self.path,
             "HALTED (E12): import, voting and producing are stopped until an operator removes the halt evidence"
         );
-        if let Some(path) = &self.path
-            && let Err(error) = write_synced(path, &evidence)
-        {
+        // Until the write is through a restart would not be halted.
+        self.unwritten.store(self.path.is_some(), Ordering::SeqCst);
+        let written = self
+            .path
+            .as_deref()
+            .map(|path| write_synced(path, &evidence));
+        if let (Some(path), Some(Err(error))) = (&self.path, written) {
             tracing::error!(target: "n42::profile1", %error, file = %path.display(), "could not write the halt evidence; halting anyway. Do not restart this node: without the file it would not start halted");
-            self.unwritten.store(true, Ordering::SeqCst);
+        } else {
+            self.unwritten.store(false, Ordering::SeqCst);
         }
         *held = Some(evidence);
         drop(held);
@@ -193,7 +198,7 @@ impl Halt {
         }
     }
 
-    /// Whether the evidence is held and its file could not be written yet.
+    /// Whether the evidence is held and its file is not written yet.
     pub fn is_unwritten(&self) -> bool {
         self.unwritten.load(Ordering::SeqCst)
     }
@@ -362,6 +367,42 @@ mod tests {
             Halt::open(dir.path()).unwrap().evidence(),
             Some(evidence(1))
         );
+    }
+
+    /// While the first write runs a restart would not be halted yet: the evidence counts as
+    /// unwritten from before the write until it is through.
+    #[test]
+    #[cfg(unix)]
+    fn evidence_counts_as_unwritten_while_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let halt = std::sync::Arc::new(Halt::open(dir.path()).unwrap());
+        // Opening a pipe for writing waits for a reader.
+        let pipe = dir.path().join("profile1_halt.json.tmp");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let writer = std::thread::spawn({
+            let halt = halt.clone();
+            move || halt.trip(evidence(1))
+        });
+        let mut seen = false;
+        for _ in 0..100 {
+            seen |= halt.is_unwritten();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let writing = !writer.is_finished();
+        drop(std::fs::read(&pipe));
+        writer.join().unwrap();
+        assert!(writing && seen);
+        // A pipe cannot be synced, so that write failed; the next one goes through.
+        assert!(halt.is_unwritten());
+        std::fs::remove_file(&pipe).unwrap();
+        assert!(halt.ensure_written() && !halt.is_unwritten());
+
+        let dir = tempfile::tempdir().unwrap();
+        let halt = Halt::open(dir.path()).unwrap();
+        halt.trip(evidence(1));
+        assert!(!halt.is_unwritten(), "written at once");
     }
 
     #[test]

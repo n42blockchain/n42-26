@@ -18,8 +18,9 @@ off, with a WARN at every start). It is an option and no environment variable, s
 ## How it stops
 
 1. The vote log takes no record any more that a signature rests on: vote, commit vote, timeout, timeout
-   count, vote floor and view entry fail. The lock and the committed head are still written. A signature
-   whose record is already on disk may still go out.
+   count, vote floor and view entry fail. The lock and the committed head are still written. The key
+   signs nothing more either, whether a record is on disk already or not: no vote, Timeout, NewView,
+   Proposal or view report, and no seal permit is given.
 2. If evidence of a fork is held and not on disk (the divergence flag, the halt evidence, or the file of
    the waiting commits), the node does **not** stop. It stays up, signs nothing, and says so once a minute
    on stderr (`NOT STOPPED: …`). Once the evidence is written it stops.
@@ -35,8 +36,9 @@ that aborts in the teardown has another one. No start reads `stop_reason.txt`; t
 
 ## Decisions
 
-- **One place for all signatures.** Each signature is preceded by a record in the vote log, so the flag is
-  read there and not in the engine.
+- **The vote log carries the flag.** Its records read it, and the engine asks it where the key signs
+  (`VoteLogWriter::signing_closed`): a signature whose record was written before needs no new one.
+- **Evidence counts as unwritten from before its first write**, so the node does not stop during it.
 - **The reason before the teardown**, so that it is there however the teardown ends.
 - **`_exit` at the end**, without the destructors of statics.
 - **No `eprintln!` and no log line once a stop is decided**: both can fail on a full disk.
@@ -58,6 +60,8 @@ that aborts in the teardown has another one. No start reads `stop_reason.txt`; t
   closed (vote, commit vote, timeout, NewView, proposal); evidence held by the halt, by a found fork and by
   a waiting commit; an output that always fails; an abort in the teardown and an ordinary end, each in a
   process of its own; a reader that hangs. Nine removals of the code under test each turn a test red.
+- What needs no new record: a reserved Proposal with the leader's own vote, its seal permit, the Timeout
+  given again for an earlier view, and a view report.
 - A release build as one member on a throwaway chain, the limit set just below what was free and a file
   of 14 GB put beside it: ended with code 28 after 8.7 s, reason file and both lines there. A start without
   room: code 28 and the 112 files of the directory unchanged. With room again the same directory went on

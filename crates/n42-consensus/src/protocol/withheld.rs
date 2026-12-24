@@ -330,6 +330,7 @@ mod tests {
     struct Log {
         fail_timeout: AtomicBool,
         fail_entry: AtomicBool,
+        closed: AtomicBool,
         written: Mutex<Vec<&'static str>>,
     }
 
@@ -358,6 +359,9 @@ mod tests {
         }
         fn record_view_entry(&self, _cert: &EntryCertificate) -> ConsensusResult<()> {
             self.write(&self.fail_entry, "entry")
+        }
+        fn signing_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
         }
     }
 
@@ -439,6 +443,25 @@ mod tests {
             fail.store(false, Ordering::SeqCst);
             assert_eq!(ask(&mut engine, &mut rx, 1), (true, 1));
             assert_eq!(*log.written.lock().unwrap(), ["entry", "timeout"]);
+        }
+    }
+
+    /// A closed vote log ends the signatures that need no new record too: the answer to an
+    /// earlier view whose promise is on disk, and a view report.
+    #[test]
+    fn a_closed_vote_log_answers_nothing() {
+        for closed in [false, true] {
+            let log = Arc::new(Log::default());
+            let (mut engine, mut rx) = member(0, &log);
+            engine.on_timeout().unwrap();
+            engine.view_entry.late_answers.gave_up = 5;
+            log.closed.store(closed, Ordering::SeqCst);
+            let sent = usize::from(!closed);
+            assert_eq!(ask(&mut engine, &mut rx, 1), (true, sent));
+            let report = engine.sign_view_report(4, B256::ZERO, B256::ZERO);
+            assert_eq!(report.is_none(), closed);
+            let signed = engine.sign_consensus_message(Signs::Timeout(1), b"any");
+            assert_eq!(signed.is_err(), closed);
         }
     }
 

@@ -646,6 +646,11 @@ impl ConsensusEngine {
         if let Some(error) = self.restore_corruption() {
             return Err(error);
         }
+        if self.vote_log.signing_closed() {
+            return Err(ConsensusError::VoteLogFsync(
+                "this node is about to end and signs nothing".to_string(),
+            ));
+        }
         // Ruling 52 (h). The callers don't come here while abstaining; only a
         // view report is signed elsewhere, with the same check.
         if self.round_state.abstaining() {

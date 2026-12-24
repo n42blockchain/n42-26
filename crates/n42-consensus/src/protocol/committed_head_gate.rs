@@ -134,11 +134,14 @@ impl ConsensusEngine {
         })
     }
 
-    /// Whether this node signs nothing at all: it abstains (ruling 52 (h)), or a
+    /// Whether this node signs nothing at all: it abstains (ruling 52 (h)), it is about to
+    /// end ([`crate::VoteLogWriter::signing_closed`]), or a
     /// fork was found here, now or by an earlier run. It goes on receiving, follows
     /// the others' certificates and serves what it has.
     pub(super) fn signs_nothing(&self) -> bool {
-        self.round_state.abstaining() || self.committed_head.diverged()
+        self.round_state.abstaining()
+            || self.committed_head.diverged()
+            || self.vote_log.signing_closed()
     }
 
     /// After a found fork the lock stays: it stands for what this node voted for.

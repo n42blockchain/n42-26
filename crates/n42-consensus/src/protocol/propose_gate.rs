@@ -63,6 +63,8 @@ pub enum ProposeRefusal {
     /// Seal permit: a build task holds the view's seal permit for `block`
     /// and has not sealed or released it yet (the permit is exclusive).
     SealInFlight { block: B256 },
+    /// The node is about to end and signs nothing more.
+    Ending,
 }
 
 impl ProposeRefusal {
@@ -88,6 +90,7 @@ impl ProposeRefusal {
             Self::AlreadySealed { .. } => "already_sealed",
             Self::UnverifiedLock { .. } => "unverified_lock_am50",
             Self::SealInFlight { .. } => "seal_in_flight",
+            Self::Ending => "ending",
         }
     }
 }
@@ -130,6 +133,7 @@ impl std::fmt::Display for ProposeRefusal {
             Self::SealInFlight { block } => {
                 write!(f, "the seal permit is held for block {block} in this view")
             }
+            Self::Ending => write!(f, "the node is about to end"),
             Self::UnverifiedLock { lock_view } => {
                 write!(
                     f,
@@ -162,6 +166,9 @@ impl ConsensusEngine {
             return Err(ProposeRefusal::RestartFloor {
                 floor: self.proposal_floor,
             });
+        }
+        if self.vote_log.signing_closed() {
+            return Err(ProposeRefusal::Ending);
         }
         if self.round_state.abstaining() {
             return Err(ProposeRefusal::Abstaining);
@@ -324,6 +331,9 @@ impl ConsensusEngine {
             ProposeRefusal::RestartFloor { floor } => {
                 tracing::warn!(target: "n42::cl::proposal", view, floor, %block_hash, kind,
                     "not proposing at or below the persisted restart view (AM38)");
+            }
+            ProposeRefusal::Ending => {
+                tracing::debug!(target: "n42::cl::proposal", view, %block_hash, kind, "not proposing: the node is about to end");
             }
             ProposeRefusal::Abstaining | ProposeRefusal::BelowVoteFloor { .. } => {
                 self.log_abstaining();

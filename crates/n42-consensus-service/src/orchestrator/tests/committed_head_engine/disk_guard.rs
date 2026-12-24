@@ -99,6 +99,26 @@ fn a_closed_vote_log_ends_every_signature() {
     }
 }
 
+/// The view was reserved, so the record of the Proposal and of the leader's own vote is on
+/// disk, before the guard closed the log: neither is signed any more, nor is the block sealed.
+#[test]
+fn a_closed_vote_log_ends_a_reserved_proposal() {
+    let (store, main, _) = chain_with_a_fork();
+    for closed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut orch, no_records) = guarded(dir.path(), &store, &main);
+        let high = qc(&orch.engine, 72, main[46], false);
+        orch.engine.adopt_verified_qc(&high).unwrap();
+        assert_eq!(orch.engine.reserve_proposal(73).unwrap(), Ok(()));
+        signed(&mut orch);
+        no_records.store(closed, SeqCst);
+        assert_eq!(orch.engine.grant_seal(73, main[47]).is_err(), closed);
+        let _ = (orch.engine).process_event(ConsensusEvent::BlockReady(main[47], None));
+        let signed = signed(&mut orch);
+        assert_eq!(signed.is_empty(), closed, "{signed:?}");
+    }
+}
+
 /// A found fork whose evidence cannot be written, on a disk without a free byte: the member
 /// signs nothing, says each minute why it is still there, and leaves the end to a SIGTERM.
 /// Once the evidence is written it stops by itself.

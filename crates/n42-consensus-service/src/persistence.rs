@@ -2311,6 +2311,10 @@ impl VoteLogWriter for FileVoteLog {
         self.record_at(0, view, "vote_persisted", None)
     }
 
+    fn signing_closed(&self) -> bool {
+        self.no_records.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn block_is_durable(&self, block_hash: B256) -> bool {
         self.block_journal
             .as_ref()

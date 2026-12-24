@@ -119,6 +119,12 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Whether this node signs nothing more, records on disk or not: it is about to end.
+    /// Once true it stays true.
+    fn signing_closed(&self) -> bool {
+        false
+    }
+
     /// Whether a readable committed-head marker is on disk. A restart then
     /// takes its C from the marker and holds every vote until a higher commit
     /// is decided against it; without one the highest verified commit it
