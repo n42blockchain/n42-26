@@ -25,6 +25,7 @@ mod arrived;
 mod halts;
 mod lock_alone;
 mod lost_records;
+mod new_key;
 mod wait_log;
 mod withheld_certificate;
 
@@ -231,9 +232,9 @@ fn started_member_with(
             begin_abstention(&mut engine, log.as_ref(), vote_log_path, 0, 0).unwrap();
         }
         VoteFloorPlan::Floor(floor) => {
-            log.record_vote_floor(floor).unwrap();
-            if floor == 0 {
-                log.mark_new_key().unwrap();
+            match floor {
+                0 => log.mark_new_key().unwrap(),
+                floor => log.record_vote_floor(floor).unwrap(),
             }
             engine.set_vote_floor(floor);
         }
@@ -509,9 +510,9 @@ fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<No
             begin_abstention(&mut engine, log.as_ref(), &path, 0, view).map_err(text)?;
         }
         VoteFloorPlan::Floor(floor) => {
-            log.record_vote_floor(floor).unwrap();
-            if floor == 0 {
-                log.mark_new_key().map_err(text)?;
+            match floor {
+                0 => log.mark_new_key().map_err(text)?,
+                floor => log.record_vote_floor(floor).unwrap(),
             }
             engine.set_vote_floor(floor);
         }
@@ -526,30 +527,6 @@ fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<No
     member.orch.init_view_report_requester();
     member.orch.engine.wait_for_arrived_messages();
     Ok(member)
-}
-
-/// A log that only carries the new-key mark, beside stored blocks, is no record of
-/// this key: the start abstains, so the journal does not rule that out before.
-#[test]
-fn v14_1_a_new_key_mark_beside_stored_blocks_does_not_rule_abstention_out() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vote_log.bin");
-    drop(FileVoteLog::open(path.clone()).unwrap());
-    record_new_key(&path).unwrap();
-    let journal = classify_journal(&path).unwrap();
-    assert!(
-        matches!(journal, crate::persistence::JournalState::Present(record) if record.is_empty())
-    );
-    let checked = check_stored_views(&path, journal, None, true, || {
-        Ok(StoredViews {
-            block: Some(5),
-            ..Default::default()
-        })
-    })
-    .unwrap();
-    let plan = checked.hold(plan_vote_floor(checked.journal, None, true));
-    assert_eq!(plan, VoteFloorPlan::Abstain);
-    assert!(!journal.rules_out_abstention());
 }
 
 /// Members 1, 2 and 3; member 2 holds the certificate of `view`.

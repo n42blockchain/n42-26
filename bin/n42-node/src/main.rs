@@ -5318,15 +5318,17 @@ fn main() {
                     .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
                 match vote_floor_plan {
                     persistence::VoteFloorPlan::Floor(floor) => {
-                        vote_log.record_vote_floor(floor).map_err(|e| {
-                            eyre::eyre!("failed to journal the vote floor {floor}: {e}")
-                        })?;
                         // Floor 0 says that this key starts new; the next start
-                        // must know it without the flag (devlog-294). A node
-                        // that never abstains needs no marker.
+                        // must know it without the flag (devlog-294), and a stop
+                        // must not come between the two: one write. A node that
+                        // never abstains needs no marker.
                         if floor == 0 && abstain_path {
                             vote_log_file.mark_new_key().map_err(|e| {
                                 eyre::eyre!("failed to journal the new-key marker: {e}")
+                            })?;
+                        } else {
+                            vote_log.record_vote_floor(floor).map_err(|e| {
+                                eyre::eyre!("failed to journal the vote floor {floor}: {e}")
                             })?;
                         }
                         // The journal holds the floor: a request left behind is
@@ -7178,7 +7180,12 @@ mod am50_start_guard_tests {
         let new_key = body
             .find("vote_log_file.mark_new_key(")
             .expect("new-key marker wired");
-        assert!(journalled < new_key && new_key < restart);
+        assert!(stored < new_key && new_key < restart);
+        // In one write, not after another one of the floor.
+        let one: String = body[..new_key].split_whitespace().collect();
+        assert!(one.ends_with("iffloor==0&&abstain_path{"));
+        let other: String = body[new_key..journalled].split_whitespace().collect();
+        assert!(other.ends_with("}else{"), "{other}");
         assert!(body.find("persistence::journal_beside_snapshot(").unwrap() < refused);
     }
 

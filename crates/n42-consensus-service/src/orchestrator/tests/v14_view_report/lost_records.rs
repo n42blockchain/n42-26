@@ -1,7 +1,7 @@
 //! The shared vectors for members that start without a vote record, schema
 //! `n42-v14-lost-records-5`; the file is a byte-exact copy of
 //! `vectors-next/lost-records-5.json`. Every step runs against this node's
-//! engine, its responder and its requester. `lost-records-view-1.json` holds the two
+//! engine, its responder and its requester. `lost-records-view-1-2.json` holds the two
 //! cases of rule 5b, a vote and a Timeout in view 1, and
 //! `lost-records-late-floor-4.json` those of rule 5e, a floor that comes after a
 //! certificate, or while the member enters its view.
@@ -16,9 +16,9 @@ const VECTORS: &str =
     include_str!("../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records.json");
 const VECTORS_SHA256: &str = "554d60718c0b5223a366ac59a58c7024948724d9b8accf5615b358a2421aed25";
 const VIEW_1: &str = include_str!(
-    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-view-1.json"
+    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-view-1-2.json"
 );
-const VIEW_1_SHA256: &str = "9398e30d15c7e93bcc7f64a3b4a672b27a32e30a690e501ae7d3ffaa23ac9204";
+const VIEW_1_SHA256: &str = "fa693fd06c3d841d2d664fc8d8edd12c195fd3cf9f94ac48e3baf9215cea1b03";
 const LATE_FLOOR: &str = include_str!(
     "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-4.json"
 );
@@ -389,7 +389,7 @@ async fn v14_1_lost_records_vectors() {
 
 #[tokio::test]
 async fn v14_1_lost_records_in_view_1_vectors() {
-    let vectors = vectors(VIEW_1, VIEW_1_SHA256, "n42-v14-lost-records-view-1");
+    let vectors = vectors(VIEW_1, VIEW_1_SHA256, "n42-v14-lost-records-view-1-2");
     assert_eq!(vectors.len(), 2);
     for vector in vectors {
         run(&vector).await;

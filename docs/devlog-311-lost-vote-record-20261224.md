@@ -101,6 +101,19 @@ would go on by it.
 Tests: `v14_view_report/wait_log.rs`. Two of them start a child process: one is stopped at each write of the beginning, the
 collected floor and the end; the other is killed while it waits.
 
+## Step 5: floor 0
+
+- Floor 0 ("no key of this chain ever signed") is one write: the marker of a new key, in place of a floor record and then the
+  marker. A stop before it leaves a log that says nothing, so a lost record; after it the key is new.
+- The first signature ends the marker. Blocks beside it were therefore followed, and the start goes on. It votes nowhere up
+  to the highest view that it reached or stores, also when its floor was raised since. Before, such a member had to wait.
+- What cannot be read whole (a header without a view, a damaged entry record) may name any view: the member waits.
+
+The marker of the start itself stays a write before it: what is stored can be checked only later in a start, and a refused
+floor 0 must leave no marker.
+
+Tests: `v14_view_report/new_key.rs`, one with a child process that is stopped at each write; `stored_view.rs` for the start.
+
 ## State
 
-Steps 1 to 4 are done. Next: floor 0 in one write, and what lies beside it.
+Steps 1 to 5 are done. Next: a floor that nothing explains.

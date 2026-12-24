@@ -521,7 +521,7 @@ mod tests {
         log.record_view_entry(&cert).unwrap();
     }
 
-    /// The key voted in view 16 and an old copy of its marked log came back. The
+    /// The key started new and only followed to view 16, without a signature. The
     /// entry record is lost or old; the snapshot, saved on entering 16, shows it.
     #[test]
     fn a_marked_log_beside_a_snapshot_holds_votes_through_its_view() {
@@ -533,20 +533,11 @@ mod tests {
             }
             let snapshot = snapshot_in(16, 0);
             let start = |floor| node_start(&path, floor, Some(&snapshot), None);
-            // QC(8) names a stored block: no record at all. Else held through 16.
-            let expected = match old_entry {
-                true => VoteFloorPlan::Abstain,
-                false => VoteFloorPlan::Floor(16),
-            };
-            assert_eq!(start(None), Ok(expected));
-            if old_entry {
-                for floor in [0, 9, 1_000] {
-                    let error = start(Some(floor)).unwrap_err();
-                    assert!(error.contains("new data directory"), "{error}");
-                }
-            } else {
-                assert_eq!(start(Some(0)), Ok(VoteFloorPlan::Floor(16)));
+            // QC(8) names a block that was only followed.
+            for floor in [None, Some(0), Some(9)] {
+                assert_eq!(start(floor), Ok(VoteFloorPlan::Floor(16)), "{old_entry}");
             }
+            assert_eq!(start(Some(1_000)), Ok(VoteFloorPlan::Floor(1_000)));
         }
         // TC(1) enters 8, the snapshot says 16.
         let dir = tempfile::tempdir().unwrap();
@@ -585,7 +576,8 @@ mod tests {
         assert!(error.contains("below q + 2 = 42"), "{error}");
         assert_eq!(start(Some(42)), Ok(VoteFloorPlan::Floor(42)));
         persistence::finish_vote_floor_request(&path).unwrap();
-        assert_eq!(start(None), Ok(VoteFloorPlan::Abstain));
+        let error = start(None).unwrap_err();
+        assert!(error.contains("below q + 2 = 42"), "{error}");
     }
 
     /// An entry record is written just before the first signature, in view 1 at the

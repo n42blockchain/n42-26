@@ -1498,6 +1498,11 @@ impl StoredViews {
         self.named.max(self.reached())
     }
 
+    /// The highest view that this member was in or stores something of.
+    fn followed(&self) -> u64 {
+        self.for_reports_floor().max(self.block.unwrap_or(0))
+    }
+
     /// The highest view that this member is known to have been in.
     fn reached(&self) -> u64 {
         let snapshot = self.snapshot.filter(|view| *view > 1).unwrap_or(0);
@@ -1536,14 +1541,14 @@ impl CheckedStart {
 /// an earlier start abstained on it without collecting a floor. A record that is
 /// written only when the key signs is a trace whatever its view, view 1 included.
 ///
-/// A log that only carries the new-key marker may be an old copy. If a block is
-/// stored beside it, or a record of the views entered is damaged, it counts as no
-/// record: a floor is checked, and a start without one abstains. Beside a snapshot
-/// no floor is accepted then, as for any lost log
-/// ([`refuse_floor_for_lost_vote_log`]). Otherwise the start goes on and does not
-/// vote up to the view it reached, where the key may have voted; a member that is
-/// really new loses that view only. A start with any other record is not checked,
-/// nor is one that has no record and no floor.
+/// The new-key marker ends with the first signature, so blocks beside it were only
+/// followed. The start goes on and does not vote up to the highest view that it
+/// reached or stores; a member that is really new loses those views only. If the
+/// blocks or a record of the views entered cannot be read, a log with nothing but the
+/// marker counts as no record: a floor is checked, and a start without one abstains.
+/// Beside a snapshot no floor is accepted then, as for any lost log
+/// ([`refuse_floor_for_lost_vote_log`]). A start with any other record is not
+/// checked, nor is one that has no record and no floor.
 ///
 /// An error of `stored` (an unreadable header, or one without a view) refuses
 /// every floor. The check finds a wrong floor, it does not prove a right one: the
@@ -1572,7 +1577,17 @@ pub fn check_stored_views(
         {
             false
         }
-        JournalState::Present(_) => return Ok(unchecked(journal)),
+        JournalState::Present(_) => {
+            // Floor 0, raised since: the marker says as much as beside no floor. The
+            // first signature has ended it.
+            if !load_new_key(vote_log_path)? {
+                return Ok(unchecked(journal));
+            }
+            return Ok(CheckedStart {
+                journal,
+                hold_through: stored().map_or(0, |views| views.followed()),
+            });
+        }
     };
     if operator_floor.is_none() && !marked_new {
         return Ok(unchecked(journal));
@@ -1580,19 +1595,17 @@ pub fn check_stored_views(
     let stored = stored();
     if marked_new
         && let Ok(views) = &stored
-        && views.block.is_none()
         && !views.damaged
     {
         return Ok(CheckedStart {
             journal,
-            hold_through: views.reached(),
+            hold_through: views.followed(),
         });
     }
     let Some(floor) = operator_floor else {
-        // A marked empty log beside traces that it does not explain: not this
-        // key's log.
+        // A marked empty log, and what lies beside it cannot be read.
         if abstain_path {
-            tracing::warn!(target: "n42::cl::vote_log", ?stored, "the vote log says that this key starts new, but blocks or a damaged record are stored here; it counts as no vote record");
+            tracing::warn!(target: "n42::cl::vote_log", ?stored, "the vote log says that this key starts new, but what is stored here cannot be read whole; it counts as no vote record");
             return Ok(unchecked(JournalState::Missing));
         }
         let views = stored.map_err(|error| {
@@ -1615,7 +1628,7 @@ pub fn check_stored_views(
             return Err(floor_beside_snapshot_error(
                 vote_log_path,
                 floor,
-                "it says that this key starts new, but blocks or a damaged record are stored here",
+                "it says that this key starts new, but what is stored here cannot be read whole",
                 view,
                 0,
             ));
@@ -2421,12 +2434,27 @@ impl FileVoteLog {
         Ok(())
     }
 
-    /// Makes the operator's floor 0 durable. The floor field cannot hold it (0 is
-    /// "no floor"), so a log that is still all zero gets the new-key marker. Call
-    /// after floor 0 is journalled, which clears an abstention. A log that records
-    /// anything needs no marker and is not touched.
+    /// Makes the operator's floor 0 durable, in one write. The floor field cannot hold
+    /// it (0 is "no floor"), so a log without a record gets the new-key marker, and an
+    /// abstention that knew no view above 1 ends with it. A log that records anything
+    /// needs no marker.
     pub fn mark_new_key(&self) -> io::Result<()> {
-        self.mark(NEW_KEY_MARK).map(|_| ())
+        if !self.mark(NEW_KEY_MARK)? {
+            return self.record_vote_floor(0).map_err(io::Error::other);
+        }
+        crate::qualification_abort_at("vote_floor_persisted");
+        self.keep_floor_beside_loss(0)
+    }
+
+    /// A floor that ends an abstention is kept beside the log as well, or an older log
+    /// could be put back ([`refuse_older_vote_log`]).
+    fn keep_floor_beside_loss(&self, floor: u64) -> io::Result<()> {
+        if let Some(loss) = load_vote_record_loss(&self.path)?
+            && !matches!(loss, VoteRecordLoss::Floor(known) if known >= floor)
+        {
+            store_vote_record_loss(&self.path, VoteRecordLoss::Floor(floor))?;
+        }
+        Ok(())
     }
 
     /// Writes the journal-open marker durably; a no-op when it is already there. Only
@@ -2454,7 +2482,21 @@ impl FileVoteLog {
             .lock()
             .map_err(|e| io::Error::other(format!("vote log mutex poisoned: {e}")))?;
         self.sync_replaced(&mut log)?;
+        let wait = read_wait(&mut log.file)?;
         let mut bytes = read_vote_log(&mut log.file)?;
+        if let Some(wait) = &wait {
+            bytes[VOTE_LOG_BYTES as usize..].copy_from_slice(STARTED_MARK);
+            if wait.least > 1 {
+                return Ok(false);
+            }
+        }
+        if mark == NEW_KEY_MARK {
+            // Floor 0 takes the place of "no floor known".
+            let floor = &mut bytes[VOTE_LOG_FLOOR_OFFSET as usize..VOTE_LOG_BYTES as usize];
+            if floor[..] == n42_consensus::VOTE_FLOOR_UNKNOWN.to_le_bytes() {
+                floor.fill(0);
+            }
+        }
         let (fields, found) = bytes.split_at_mut(VOTE_LOG_BYTES as usize);
         let started_form = match mark == JOURNAL_OPEN_MARK {
             true => STARTED_JOURNAL_OPEN_MARK,
@@ -2625,13 +2667,8 @@ impl VoteLogWriter for FileVoteLog {
             "vote_floor_persisted",
             Some(n42_consensus::VOTE_FLOOR_UNKNOWN),
         )?;
-        // A floor that ends an abstention is kept beside the log as well, or an
-        // older log could be put back ([`refuse_older_vote_log`]).
-        if view != n42_consensus::VOTE_FLOOR_UNKNOWN
-            && let Some(loss) = load_vote_record_loss(&self.path).map_err(map_io_err)?
-            && !matches!(loss, VoteRecordLoss::Floor(floor) if floor >= view)
-        {
-            store_vote_record_loss(&self.path, VoteRecordLoss::Floor(view)).map_err(map_io_err)?;
+        if view != n42_consensus::VOTE_FLOOR_UNKNOWN {
+            self.keep_floor_beside_loss(view).map_err(map_io_err)?;
         }
         Ok(())
     }
@@ -3262,8 +3299,8 @@ mod tests {
         }
     }
 
-    /// A log that only says "this key starts new" may be an old copy: no vote
-    /// up to the view entered, and no record at all beside a stored block.
+    /// A log that only says "this key starts new": no vote up to the highest view that was
+    /// entered or is stored, and no record at all if that cannot be read.
     #[test]
     fn a_marked_empty_log_is_held_against_the_stored_views() {
         let dir = tempfile::tempdir().unwrap();
@@ -3283,12 +3320,16 @@ mod tests {
             assert_eq!(start(floor, true, views(None, 16)).unwrap(), VoteFloorPlan::Floor(16));
         }
         assert_eq!(start(Some(30), true, views(None, 16)).unwrap(), VoteFloorPlan::Floor(30));
-        // A block is stored, or the headers cannot be read.
-        for stored in [views(Some(8), 16), Err("header 7 is missing".to_owned())] {
-            assert_eq!(start(None, true, stored.clone()).unwrap(), VoteFloorPlan::Abstain);
-            assert!(start(Some(0), true, stored).is_err());
+        // A block is stored: it was followed.
+        for (block, highest) in [(8, 16), (40, 40)] {
+            for floor in [None, Some(0), Some(12)] {
+                assert_eq!(start(floor, true, views(Some(block), 16)).unwrap(), VoteFloorPlan::Floor(highest));
+            }
         }
-        assert_eq!(start(Some(17), true, views(Some(8), 16)).unwrap(), VoteFloorPlan::Floor(17));
+        // The headers cannot be read.
+        let unread = || Err("header 7 is missing".to_owned());
+        assert_eq!(start(None, true, unread()).unwrap(), VoteFloorPlan::Abstain);
+        assert!(start(Some(0), true, unread()).is_err());
         // A node that cannot abstain holds its votes instead.
         assert_eq!(start(None, false, views(Some(8), 16)).unwrap(), VoteFloorPlan::Floor(16));
         assert!(start(None, false, Err("header 7 is missing".to_owned())).is_err());
@@ -3569,7 +3610,18 @@ mod tests {
                     )
                 })
             };
-            assert_eq!(read(STARTED_NEW_KEY_MARK), read(STARTED_MARK), "{loss:?}");
+            // But for the blocks that were followed: nothing is voted up to them.
+            let marked = read(STARTED_NEW_KEY_MARK);
+            let held = marked.map(|start| start.4.map(|checked| checked.hold_through));
+            assert_eq!(held, [Some(30); 4]);
+            let plain = read(STARTED_MARK).map(|mut start| {
+                start.4 = start.4.map(|checked| CheckedStart {
+                    hold_through: 30,
+                    ..checked
+                });
+                start
+            });
+            assert_eq!(marked, plain, "{loss:?}");
         }
     }
 
