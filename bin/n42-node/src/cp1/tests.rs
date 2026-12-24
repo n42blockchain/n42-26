@@ -49,7 +49,7 @@ fn a_valid_bundle_is_accepted_and_q_is_the_highest_verified_view() {
     assert_eq!(verified.slots, slots as u64);
     assert!(verified.slots >= 2);
     assert_eq!(verified.manifest.pivot_number, 3);
-    assert_eq!(verified.dump.retained_empty, 0);
+    assert_eq!(verified.dump.empty_leaves, 0);
 }
 
 #[test]
@@ -501,7 +501,7 @@ fn a_retained_empty_account_without_a_dump_row_is_refused() {
     let counts = fixture.verify().unwrap().dump;
     assert_eq!(
         (
-            counts.retained_empty,
+            counts.empty_leaves,
             counts.empty_rows,
             counts.empty_without_row()
         ),
@@ -861,7 +861,7 @@ fn review_retained_empty_with_storage_and_its_row_is_accepted() {
     let verified = fixture.verify().unwrap();
     assert_eq!(
         (
-            verified.dump.retained_empty,
+            verified.dump.empty_leaves,
             verified.dump.empty_rows,
             verified.dump.empty_without_row()
         ),
@@ -904,7 +904,7 @@ fn review_two_retained_empties_one_row_counts_one() {
         ],
     );
     let counts = fixture.verify().unwrap().dump;
-    assert_eq!((counts.retained_empty, counts.empty_rows), (2, 2));
+    assert_eq!((counts.empty_leaves, counts.empty_rows), (2, 2));
 }
 
 /// A row for an empty account the tree does not hold (deleted) is refused.
@@ -946,7 +946,7 @@ fn the_manifest_counters_must_equal_the_bundle() {
         verified.tree.len() as u64,
     );
     // A manifest without counters: accepted, each reported.
-    let lines = check_manifest_counts(&verified.manifest, accounts, slots, live, 0).unwrap();
+    let lines = check_manifest_counts(&verified.manifest, &verified.dump, live).unwrap();
     assert!(
         lines[..3]
             .iter()
@@ -954,12 +954,18 @@ fn the_manifest_counters_must_equal_the_bundle() {
         "{lines:?}"
     );
     assert!(
-        lines[3].contains("not counted by the exporter"),
+        lines[3..]
+            .iter()
+            .all(|line| line.contains("not counted by the exporter")),
         "{lines:?}"
     );
 
     let counters = |m: &mut Manifest, a: u64, s: u64, l: u64, r: u64, complete: Option<bool>| {
-        for (name, value) in MANIFEST_COUNTERS.into_iter().zip([a, s, l, r]) {
+        for (name, value) in MANIFEST_COUNTERS
+            .into_iter()
+            .chain(EMPTY_COUNTERS)
+            .zip([a, s, l, 0, 0, r])
+        {
             m.extra.insert(name.to_owned(), serde_json::json!(value));
         }
         if let Some(complete) = complete {
@@ -1001,13 +1007,15 @@ fn the_manifest_counters_must_equal_the_bundle() {
             .insert(EMPTY_COUNTS_COMPLETE.to_owned(), serde_json::json!("yes"));
     });
     assert!(fixture.verify().is_err());
-    // The flag true with retained_empty missing: refused.
-    fixture.write_manifest(|m| {
-        counters(m, accounts, slots, live, 0, Some(true));
-        m.extra.remove("retained_empty");
-    });
-    let error = fixture.verify().unwrap_err().to_string();
-    assert!(error.contains("but no retained_empty"), "{error}");
+    // The flag true with one of the three missing: refused.
+    for name in EMPTY_COUNTERS {
+        fixture.write_manifest(|m| {
+            counters(m, accounts, slots, live, 0, Some(true));
+            m.extra.remove(name);
+        });
+        let error = fixture.verify().unwrap_err().to_string();
+        assert!(error.contains(&format!("but no {name}")), "{error}");
+    }
 }
 
 /// v2 (the pin exporter's shape: counters without `empty_counts_complete`)
@@ -1023,22 +1031,20 @@ fn gov5_vectors_v2_and_v3_manifest_counters() {
             verified.manifest.extra.contains_key(EMPTY_COUNTS_COMPLETE),
             counted
         );
-        let lines = check_manifest_counts(
-            &verified.manifest,
-            verified.accounts,
-            verified.slots,
-            verified.tree.len() as u64,
-            verified.dump.retained_empty,
-        )
-        .unwrap();
+        let live = verified.tree.len() as u64;
+        let lines = check_manifest_counts(&verified.manifest, &verified.dump, live).unwrap();
         println!("v3={counted}: {lines:?}");
         assert_eq!(lines[0], "accounts: 13, manifest 13");
         assert_eq!(lines[1], "storage_slots: 13, manifest 13");
         assert_eq!(lines[2], "qmdb_live_leaves: 26, manifest 26");
-        if counted {
-            assert_eq!(lines[3], "retained_empty: 0, manifest 0");
+        let ending = if counted {
+            "0, manifest 0"
         } else {
-            assert_eq!(lines[3], "retained_empty: 0 (not counted by the exporter)");
+            "0 (not counted by the exporter)"
+        };
+        assert_eq!(lines.len(), 6);
+        for (line, name) in lines[3..].iter().zip(EMPTY_COUNTERS) {
+            assert_eq!(*line, format!("{name}: {ending}"));
         }
     }
 }

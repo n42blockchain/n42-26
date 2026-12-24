@@ -266,7 +266,7 @@ fn cp1_init(
         pivot.0, pivot.1, anchor.qc_view, anchor.qc_block.0, anchor.qc_block.1
     );
     println!(
-        "bundle: headers {}..={} linked, {} live QMDB keys ({} tombstones, {} dead twigs), {} accounts and {} slots each a leaf; empty-account leaves: {} retained, {} with a dump row, {} without",
+        "bundle: headers {}..={} linked, {} live QMDB keys ({} tombstones, {} dead twigs), {} accounts and {} slots each a leaf; empty-account leaves: {}, {} with a dump row, {} without",
         anchor.lowest,
         anchor.qc_block.0,
         verified.tree.len(),
@@ -274,7 +274,7 @@ fn cp1_init(
         verified.counts.dead_twigs,
         verified.accounts,
         verified.slots,
-        verified.dump.retained_empty,
+        verified.dump.empty_leaves,
         verified.dump.empty_rows,
         verified.dump.empty_without_row()
     );
@@ -394,8 +394,8 @@ fn cp1_init(
         )?;
         let counts = check.finish()?;
         println!(
-            "state: empty-account leaves {} retained, {} with a dump row (written as empty accounts), {} without",
-            counts.retained_empty,
+            "state: empty-account leaves {}, {} with a dump row (written as empty accounts), {} without",
+            counts.empty_leaves,
             counts.empty_rows,
             counts.empty_without_row()
         );
@@ -405,10 +405,12 @@ fn cp1_init(
     // Cutover gate: what was written equals the export's counters.
     for line in cp1::check_manifest_counts(
         &verified.manifest,
-        accounts,
-        slots,
+        &cp1::DumpCounts {
+            accounts,
+            slots,
+            ..verified.dump
+        },
         verified.tree.len() as u64,
-        verified.dump.retained_empty,
     )? {
         println!("state: manifest {line}");
     }

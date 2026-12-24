@@ -713,16 +713,19 @@ fn check_slots_named_once(line: &str, parsed: &DumpLine) -> eyre::Result<()> {
 pub struct DumpCounts {
     pub accounts: u64,
     pub slots: u64,
-    /// Empty-account leaves (`[0]`) the QMDB state retains.
-    pub retained_empty: u64,
+    /// Live empty-account leaves (`[0]`), with a dump row or without. The
+    /// manifest's `retained_empty` is [`Self::empty_without_row`].
+    pub empty_leaves: u64,
     /// Of those, the ones with a dump row (all of them in an accepted dump).
     pub empty_rows: u64,
+    /// Of those rows, the ones with at least one slot.
+    pub empty_rows_with_storage: u64,
 }
 
 impl DumpCounts {
-    /// Retained empty-account leaves without a dump row: 0 when accepted.
+    /// Empty-account leaves without a dump row: 0 when accepted.
     pub const fn empty_without_row(&self) -> u64 {
-        self.retained_empty - self.empty_rows
+        self.empty_leaves - self.empty_rows
     }
 }
 
@@ -734,6 +737,7 @@ pub struct DumpCheck<'a> {
     matched: u64,
     /// Rows that were empty accounts (leaf `[0]`).
     empty_rows: u64,
+    empty_rows_with_storage: u64,
     pub accounts: u64,
     pub slots: u64,
 }
@@ -745,6 +749,7 @@ impl<'a> DumpCheck<'a> {
             last: None,
             matched: 0,
             empty_rows: 0,
+            empty_rows_with_storage: 0,
             accounts: 0,
             slots: 0,
         }
@@ -775,9 +780,7 @@ impl<'a> DumpCheck<'a> {
         }
         self.matched += 1;
         self.accounts += 1;
-        if leaf == EMPTY_ACCOUNT_LEAF {
-            self.empty_rows += 1;
-        }
+        let slots_before = self.slots;
         for (slot, value) in account.storage.iter().flatten() {
             let committed = self.tree.get(&gov5_storage_key(&address.0.0, &slot.0));
             let expected = (*value != B256::ZERO).then_some(value.as_slice());
@@ -786,6 +789,10 @@ impl<'a> DumpCheck<'a> {
             }
             self.matched += u64::from(expected.is_some());
             self.slots += u64::from(expected.is_some());
+        }
+        if leaf == EMPTY_ACCOUNT_LEAF {
+            self.empty_rows += 1;
+            self.empty_rows_with_storage += u64::from(self.slots > slots_before);
         }
         Ok(())
     }
@@ -800,21 +807,19 @@ impl<'a> DumpCheck<'a> {
     /// storage is not reachable on Profile 1: the genesis refuses one, rule
     /// A7, and gov5's export fails on one.)
     pub fn finish(self) -> eyre::Result<DumpCounts> {
-        let retained_empty = self
+        let empty_leaves = self
             .tree
             .live_values()
             .filter(|(_, value)| *value == EMPTY_ACCOUNT_LEAF)
             .count() as u64;
         let live = self.tree.len() as u64;
-        if self.empty_rows > retained_empty
-            || self.matched != live - retained_empty + self.empty_rows
-        {
+        if self.empty_rows > empty_leaves || self.matched != live - empty_leaves + self.empty_rows {
             eyre::bail!(
-                "the state dump does not cover the QMDB state: {} rows matched for {live} live keys ({retained_empty} retained empty accounts)",
+                "the state dump does not cover the QMDB state: {} rows matched for {live} live keys ({empty_leaves} empty accounts)",
                 self.matched
             );
         }
-        let without_row = retained_empty - self.empty_rows;
+        let without_row = empty_leaves - self.empty_rows;
         if without_row > 0 {
             eyre::bail!(
                 "the snapshot holds {without_row} empty-account leaves that the plain state does not carry; \
@@ -824,8 +829,9 @@ impl<'a> DumpCheck<'a> {
         Ok(DumpCounts {
             accounts: self.accounts,
             slots: self.slots,
-            retained_empty,
+            empty_leaves,
             empty_rows: self.empty_rows,
+            empty_rows_with_storage: self.empty_rows_with_storage,
         })
     }
 }
@@ -959,38 +965,31 @@ impl std::fmt::Debug for VerifiedBundle {
     }
 }
 
-/// Every check of sections 2-5 on the bundle in `dir`, reading only; nothing
-/// is written.
-/// The export's counters in `bundle.json`: `accounts`, `storage_slots` and
-/// `qmdb_live_leaves` (on every exporter's bundle, the pin's included), then
-/// `retained_empty`, which counts only when the exporter also wrote
-/// `empty_counts_complete: true` (a full export; a limited export or the
-/// p1tail path writes neither).
-pub const MANIFEST_COUNTERS: [&str; 4] = [
-    "accounts",
-    "storage_slots",
-    "qmdb_live_leaves",
+/// The export's counters in `bundle.json` that every exporter writes.
+pub const MANIFEST_COUNTERS: [&str; 3] = ["accounts", "storage_slots", "qmdb_live_leaves"];
+
+/// The flag that makes [`EMPTY_COUNTERS`] counts of the exporter.
+pub const EMPTY_COUNTS_COMPLETE: &str = "empty_counts_complete";
+
+/// Rows of empty accounts, those of them with at least one slot, and the
+/// empty-account leaves without a row (0 in every accepted bundle).
+pub const EMPTY_COUNTERS: [&str; 3] = [
+    "empty_accounts",
+    "empty_accounts_with_storage",
     "retained_empty",
 ];
 
-/// The flag that makes the empty-account counters meaningful.
-pub const EMPTY_COUNTS_COMPLETE: &str = "empty_counts_complete";
-
 /// Cutover gate (coordinator 2026-12-14): this init's accounts, slots (the
 /// non-zero storage rows, each a leaf) and live QMDB keys must each equal
-/// the manifest's counter; `retained_empty` is compared only when
-/// `empty_counts_complete` is `true`, and otherwise reported as "not counted
-/// by the exporter" (never read as 0, and its absence never refuses); the
-/// flag `true` without `retained_empty` refuses (gov5 e7aa66db6's reader
-/// does the same). Any mismatch refuses. One of the three always-present
-/// counters missing from the manifest (a hand-made bundle) is reported as
-/// absent. Returns one line per counter for the log.
+/// the manifest's counter. One of these three that the manifest lacks is
+/// reported and not compared. With `empty_counts_complete: true` the
+/// [`EMPTY_COUNTERS`] must all be there and equal too; without it they are
+/// reported as not counted by the exporter, whatever they say. Returns one
+/// line per counter.
 pub fn check_manifest_counts(
     manifest: &Manifest,
-    accounts: u64,
-    slots: u64,
+    dump: &DumpCounts,
     live: u64,
-    retained_empty: u64,
 ) -> eyre::Result<Vec<String>> {
     let empty_counted = match manifest.extra.get(EMPTY_COUNTS_COMPLETE) {
         None => false,
@@ -998,28 +997,38 @@ pub fn check_manifest_counts(
             eyre::eyre!("manifest {EMPTY_COUNTS_COMPLETE} is not a boolean: {value}")
         })?,
     };
-    let ours = [accounts, slots, live, retained_empty];
+    let always = MANIFEST_COUNTERS
+        .into_iter()
+        .zip([dump.accounts, dump.slots, live])
+        .map(|counter| (counter, true));
+    let empty = EMPTY_COUNTERS
+        .into_iter()
+        .zip([
+            dump.empty_rows,
+            dump.empty_rows_with_storage,
+            dump.empty_without_row(),
+        ])
+        .map(|counter| (counter, empty_counted));
     let mut lines = Vec::new();
     let mut mismatches = Vec::new();
-    for (name, ours) in MANIFEST_COUNTERS.into_iter().zip(ours) {
-        if name == "retained_empty" && !empty_counted {
+    for ((name, ours), counted) in always.chain(empty) {
+        if !counted {
             lines.push(format!("{name}: {ours} (not counted by the exporter)"));
             continue;
         }
-        match manifest.extra.get(name) {
-            None if name == "retained_empty" => eyre::bail!(
-                "manifest has {EMPTY_COUNTS_COMPLETE}: true but no {name}; refusing (as gov5's reader does)"
-            ),
-            None => lines.push(format!("{name}: {ours} (not in the manifest)")),
-            Some(value) => {
-                let theirs = value.as_u64().ok_or_else(|| {
-                    eyre::eyre!("manifest counter {name} is not an unsigned integer: {value}")
-                })?;
-                lines.push(format!("{name}: {ours}, manifest {theirs}"));
-                if theirs != ours {
-                    mismatches.push(field_differs(name, &theirs, &ours));
-                }
+        let Some(value) = manifest.extra.get(name) else {
+            if EMPTY_COUNTERS.contains(&name) {
+                eyre::bail!("manifest has {EMPTY_COUNTS_COMPLETE}: true but no {name}");
             }
+            lines.push(format!("{name}: {ours} (not in the manifest)"));
+            continue;
+        };
+        let theirs = value.as_u64().ok_or_else(|| {
+            eyre::eyre!("manifest counter {name} is not an unsigned integer: {value}")
+        })?;
+        lines.push(format!("{name}: {ours}, manifest {theirs}"));
+        if theirs != ours {
+            mismatches.push(field_differs(name, &theirs, &ours));
         }
     }
     if !mismatches.is_empty() {
@@ -1028,6 +1037,8 @@ pub fn check_manifest_counts(
     Ok(lines)
 }
 
+/// Every check of sections 2-5 on the bundle in `dir`, reading only; nothing
+/// is written.
 pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundle> {
     let manifest = check_manifest(dir, chain)?;
     let anchor = check_anchor(dir, chain, &manifest)?;
@@ -1041,13 +1052,7 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
     check_next_slot(&manifest, tree.next_slot())?;
     let next_block = check_next_block(dir, &manifest, &anchor)?;
     let dump = check_dump(&dir.join(STATE), &tree, root)?;
-    check_manifest_counts(
-        &manifest,
-        dump.accounts,
-        dump.slots,
-        tree.len() as u64,
-        dump.retained_empty,
-    )?;
+    check_manifest_counts(&manifest, &dump, tree.len() as u64)?;
     Ok(VerifiedBundle {
         manifest,
         anchor,

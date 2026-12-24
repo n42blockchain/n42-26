@@ -2015,3 +2015,103 @@ fn state_tables_that_differ_from_the_dump_are_refused() {
         assert!(error.contains("two values for slot"), "{error}");
     }
 }
+
+/// An empty account whose row the dump has is an account after the import, in
+/// both layouts, with storage or without. The three empty counts are the rows
+/// of empty accounts, those of them with storage, and the empty leaves
+/// without a row.
+#[test]
+fn empty_accounts_with_their_rows_are_imported_and_counted() {
+    let (plain, with_storage) = (Address::repeat_byte(0xe0), Address::repeat_byte(0xe1));
+    let fixture = Fixture::with_extra_empties(3, 1, &[(with_storage, vec![(5, 6)])]);
+    let mut state = fixture.state.clone();
+    state.accounts.insert(plain, GenesisAccount::default());
+    let storage = BTreeMap::from([(B256::with_last_byte(5), B256::with_last_byte(6))]);
+    state.accounts.insert(
+        with_storage,
+        GenesisAccount::default().with_storage(Some(storage)),
+    );
+    fixture.write_dump(&state);
+    let root = tempfile::tempdir().unwrap();
+    let genesis = root.path().join("genesis.json");
+    std::fs::write(&genesis, fixture::genesis_text(1144)).unwrap();
+
+    let counts = |given: [u64; 3], complete: bool| {
+        fixture.write_manifest(|m| {
+            let names = [
+                "empty_accounts",
+                "empty_accounts_with_storage",
+                "retained_empty",
+            ];
+            for (name, value) in names.into_iter().zip(given) {
+                m.extra.insert(name.to_owned(), serde_json::json!(value));
+            }
+            m.extra.insert(
+                "empty_counts_complete".to_owned(),
+                serde_json::json!(complete),
+            );
+        });
+    };
+    let mut wrong = Vec::new();
+    for (given, line) in [
+        (
+            [1, 1, 0],
+            "empty_accounts: the manifest says 1, the files give 2",
+        ),
+        (
+            [2, 2, 0],
+            "empty_accounts_with_storage: the manifest says 2, the files give 1",
+        ),
+        (
+            [2, 1, 2],
+            "retained_empty: the manifest says 2, the files give 0",
+        ),
+    ] {
+        counts(given, true);
+        let (outcome, datadir_exists) = init_bundle(&genesis, fixture.dir.path());
+        let outcome = outcome.map(|_| "taken").map_err(|e| format!("{e:#}"));
+        if datadir_exists || !matches!(&outcome, Err(e) if e.contains(&format!("({line})"))) {
+            wrong.push(format!("{given:?}: datadir {datadir_exists}, {outcome:?}"));
+        }
+        // Without the flag the three are not counts of the exporter.
+        counts(given, false);
+        if let Err(error) = fixture.verify() {
+            wrong.push(format!("{given:?} without the flag: {error:#}"));
+        }
+    }
+
+    counts([2, 1, 0], true);
+    for storage_v2 in [true, false] {
+        let layout = format!("--storage.v2={storage_v2}");
+        let datadir = root.path().join(format!("datadir-{storage_v2}"));
+        let args = || {
+            Args::try_parse_from([
+                "n42-init-snapshot",
+                DB_MAX_SIZE,
+                &layout,
+                "--chain",
+                genesis.to_str().unwrap(),
+                "--datadir",
+                datadir.to_str().unwrap(),
+                "--bundle",
+                fixture.dir.path().to_str().unwrap(),
+            ])
+            .unwrap()
+        };
+        let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+        match cp1_init(args(), runner.runtime(), &[]) {
+            Ok(_) => {
+                let (factory, _) = open(args());
+                wrong.extend(state_differences(&factory, &state.accounts, storage_v2));
+                let latest = factory.latest().unwrap();
+                for address in [plain, with_storage] {
+                    if latest.basic_account(&address).unwrap().is_none() {
+                        wrong.push(format!("{layout}: {address} is no account"));
+                    }
+                }
+            }
+            Err(error) => wrong.push(format!("{layout}: {error:#}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
