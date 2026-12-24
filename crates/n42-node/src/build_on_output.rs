@@ -578,7 +578,8 @@ mod tests {
 
     #[test]
     fn a_waiting_build_wakes_when_the_block_is_published() {
-        let (_, sealed) = fixture();
+        // A block of its own: the registry is shared by the tests of this process.
+        let sealed = sealed_on(B256::repeat_byte(0xE3), 5, BundleState::default());
         let hash = sealed.header.hash();
         let publisher = {
             let sealed = sealed.clone();
