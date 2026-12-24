@@ -421,6 +421,10 @@ fn a_manifest_field_that_differs_from_the_files_is_refused_by_name() {
 #[ignore = "needs the vectors' directory"]
 fn import_fields_vectors_have_the_named_outcome() {
     let dir = PathBuf::from(std::env::var_os("N42_IMPORT_FIELDS").unwrap());
+    assert_eq!(
+        cp1::sha256_file(&dir.join("vectors.json")).unwrap(),
+        "52cb3f0630b3ca2a683fb6314bf55b50742d0c83acf5451ae54a1fb9e40e8bb1"
+    );
     let index: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("vectors.json")).unwrap()).unwrap();
     let text = |value: &serde_json::Value| {
@@ -431,6 +435,10 @@ fn import_fields_vectors_have_the_named_outcome() {
     let mut wrong = Vec::new();
     for case in index["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
+        for file in case["files"].as_array().unwrap() {
+            let sha256 = cp1::sha256_file(&dir.join(file["file"].as_str().unwrap())).unwrap();
+            assert_eq!(file["sha256"], format!("0x{sha256}"), "{name}");
+        }
         let (outcome, datadir_exists) = init_bundle(&dir.join("genesis.json"), &dir.join(name));
         let outcome = outcome.map(|_| "taken").map_err(|e| format!("{e:#}"));
         println!("{name}: {outcome:?}");
