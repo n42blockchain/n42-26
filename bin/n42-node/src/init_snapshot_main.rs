@@ -314,8 +314,10 @@ fn cp1_init(
         .n42_data_dir
         .clone()
         .unwrap_or_else(|| data_dir.data_dir().to_path_buf());
+    // Held until everything is written: no node starts on a half-written
+    // directory, and nothing is written beside a running one.
+    let _held = n42_consensus_service::dir_lock::take(&node_dir)?;
     refuse_used_node_dir(&node_dir)?;
-    std::fs::create_dir_all(&node_dir)?;
 
     // The chain: dummy headers below max(P-255, 1), the real headers
     // above, block P, and every stage checkpointed at P.

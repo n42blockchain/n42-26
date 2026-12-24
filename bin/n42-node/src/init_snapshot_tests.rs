@@ -318,6 +318,27 @@ fn cp1_init_refuses_a_forbidden_variable_before_writing() {
     assert!(!run.datadir().exists());
 }
 
+/// The init writes nothing into a directory another process holds, and holds
+/// it itself only until it returns.
+#[test]
+fn cp1_init_needs_the_consensus_directory_to_itself() {
+    let run = Run::new(3, 1);
+    let dir = run.root.path().join("consensus");
+    let path = dir.display().to_string();
+    let held = n42_consensus_service::dir_lock::take(&dir).unwrap();
+    let message = format!(
+        "{:#}",
+        run.init(&["--n42-data-dir", &path], &[]).unwrap_err()
+    );
+    assert!(message.contains("another running process"), "{message}");
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [n42_consensus_service::dir_lock::LOCK_FILE]);
+    drop(held);
+}
+
 #[test]
 fn cp1_init_refuses_a_bad_bundle_before_writing() {
     let run = Run::new(3, 1);

@@ -70,6 +70,7 @@ struct Args {
     /// clocks; the watermark is closed at the current view). The node's
     /// lock/journal guard refuses to start from such state; start the member
     /// in a new data directory instead ([`n42_consensus::NEW_DIRECTORY_HELP`]).
+    /// Not into the directory of a running node: stop the node first.
     #[arg(long, requires_all = ["gov5_hotstuff_state_hex", "genesis"])]
     consensus_state_out: Option<PathBuf>,
     /// The chain's genesis file (checkpoint-anchored mode): its chain id must

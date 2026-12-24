@@ -2620,6 +2620,9 @@ fn main() {
         let data_dir: PathBuf = std::env::var("N42_DATA_DIR")
             .unwrap_or_else(|_| "./n42-data".to_string())
             .into();
+        // Before the node reads or writes anything in the directory. Only the
+        // profile watchers of profiling builds look at it earlier.
+        n42_consensus_service::dir_lock::hold_for_process_life(&data_dir)?;
         let observer_mode = env_bool("N42_OBSERVER_MODE");
         // Profile 1: every node is an H2-v4 participant keyed by the genesis
         // chain id and hash, with the gov5 header profile and QMDB execution
@@ -7043,6 +7046,21 @@ mod am50_start_guard_tests {
         ] {
             assert!(told < built + code[built..].find(later).expect(later), "{later}");
         }
+    }
+
+    /// The consensus directory is locked before its first use by the node.
+    #[test]
+    fn the_consensus_directory_is_locked_first() {
+        let source = include_str!("main.rs");
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        let named = "let data_dir: PathBuf = std::env::var(\"N42_DATA_DIR\")";
+        assert_eq!(body.matches(named).count(), 1);
+        let start = &body[body.find(named).unwrap() + named.len()..];
+        let first_use = start.find("data_dir").expect("used");
+        assert!(
+            start[..first_use].ends_with("dir_lock::hold_for_process_life(&"),
+            "used before it is locked"
+        );
     }
 
     /// The guards are wired: the restore corruption marker refuses before

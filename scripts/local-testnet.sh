@@ -108,6 +108,7 @@ for i in $(seq 0 $((NUM_VALIDATORS - 1))); do
     fi
 
     N42_VALIDATOR_KEY="${KEYS[$i]}" \
+    N42_DATA_DIR="${datadir}/consensus" \
     N42_VALIDATOR_COUNT="${NUM_VALIDATORS}" \
     N42_ENABLE_MDNS="true" \
     "${BINARY}" node \
