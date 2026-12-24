@@ -20,6 +20,7 @@
 //! ([`ConsensusEngine::answer_late_timeout`]). That Timeout promises only what the
 //! vote log already says: no vote at or below a view it gave up.
 
+use super::own_signature::Signs;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -279,7 +280,8 @@ impl ConsensusEngine {
             self.ensure_view_entry_durable(gave_up)?;
             self.vote_log.record_timeout(gave_up)?;
         }
-        let signature = self.sign_consensus_message(&self.signing_profile.timeout_message(w))?;
+        let message = self.signing_profile.timeout_message(w);
+        let signature = self.sign_consensus_message(Signs::Timeout(w), &message)?;
         let answer = TimeoutMessage {
             view: w,
             high_qc: self.round_state.locked_qc().clone(),

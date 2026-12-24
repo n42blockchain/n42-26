@@ -567,6 +567,8 @@ pub struct ConsensusEngine {
     pub(super) proposal_reserved_view: ViewNumber,
     /// `(view, block)` of the last Proposal this engine signed.
     pub(super) last_proposal: Option<(ViewNumber, B256)>,
+    /// The messages signed last, each with its line in the log.
+    pub(super) signed_messages: super::own_signature::SignedMessages,
     /// `(view, built block)` the Profile-1 seal permit was granted for: one
     /// seal per key per view, within the process too.
     pub(super) sealed_block: Option<(ViewNumber, B256)>,
@@ -715,6 +717,7 @@ impl ConsensusEngine {
             proposal_floor: 0,
             proposal_reserved_view: 0,
             last_proposal: None,
+            signed_messages: Default::default(),
             sealed_block: None,
             seal_in_flight: false,
             round1_vote_justify_views: BoundedFifoMap::new(16),
@@ -862,6 +865,7 @@ impl ConsensusEngine {
             proposal_floor: 0,
             proposal_reserved_view: 0,
             last_proposal: None,
+            signed_messages: Default::default(),
             sealed_block: None,
             seal_in_flight: false,
             round1_vote_justify_views: BoundedFifoMap::new(16),
@@ -14191,7 +14195,11 @@ mod tests {
         );
         assert_eq!(am42_timeouts(&drain(&mut rx)), Vec::<u64>::new());
         assert_eq!(engine.signed_watermark(), 0);
-        assert!(engine.sign_consensus_message(b"any").is_err());
+        assert!(
+            engine
+                .sign_consensus_message(super::super::own_signature::Signs::Timeout(1), b"any")
+                .is_err()
+        );
 
         // Leader of a later view: no proposal either.
         let (mut leader, _, _, mut rx) = make_engine(4, 1);

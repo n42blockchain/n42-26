@@ -7,6 +7,7 @@ mod decision;
 pub mod failed_aggregate_cache;
 pub mod good_signatures;
 mod late_evidence;
+mod own_signature;
 mod pacemaker;
 mod proposal;
 mod propose_gate;
@@ -30,6 +31,7 @@ pub use vote_floor::{NEW_DIRECTORY_HELP, START_OVER_HELP, waiting_for_a_commit};
 mod voting;
 mod withheld;
 
+pub use own_signature::log_own_signature;
 pub use pacemaker::{Pacemaker, SlotAnchor};
 pub use propose_gate::ProposeRefusal;
 pub use qc_adopt::QcAdoption;

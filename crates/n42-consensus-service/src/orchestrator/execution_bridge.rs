@@ -2546,6 +2546,11 @@ pub(super) async fn handle_built_payload(
                 || seal_permit.mark_signed(),
             ) {
                 Ok(sealed) => {
+                    n42_consensus::log_own_signature(
+                        "seal",
+                        current_view,
+                        Some(sealed.payload.block_hash()),
+                    );
                     // Confirmed now, not at the end of the emit.
                     drop(seal_permit);
                     sealed

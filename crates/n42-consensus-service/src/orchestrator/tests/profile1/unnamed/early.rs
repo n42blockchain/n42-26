@@ -1,6 +1,7 @@
 //! Blocks whose time is ahead of this member's clock.
 
 use super::*;
+use crate::orchestrator::tests::log_lines::LogLines;
 use std::cell::Cell;
 
 thread_local! {
@@ -15,54 +16,6 @@ fn own_clock_ms() -> u64 {
 
 fn set_true_time(ms: u64) {
     TRUE_MS.with(|cell| cell.set(ms));
-}
-
-/// The lines about this host's clock written on this thread.
-#[derive(Clone, Default)]
-struct ClockLines(Arc<Mutex<Vec<String>>>);
-
-struct Line(String);
-
-impl tracing::field::Visit for Line {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0 += &format!("{}={value:?} ", field.name());
-    }
-}
-
-impl ClockLines {
-    fn listen() -> (Self, tracing::subscriber::DefaultGuard) {
-        // With one dispatcher alive, a call site first reached on another test's thread
-        // would be off for all of them.
-        static ALIVE: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
-        ALIVE.get_or_init(|| [(); 2].map(|()| tracing::Dispatch::new(Self::default())));
-        let lines = Self::default();
-        let guard = tracing::subscriber::set_default(lines.clone());
-        (lines, guard)
-    }
-
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut self.0.lock().unwrap())
-    }
-}
-
-impl tracing::Subscriber for ClockLines {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut line = Line(String::new());
-        event.record(&mut line);
-        if line.0.contains("check this host's clock") {
-            self.0.lock().unwrap().push(line.0);
-        }
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 /// A member in view 1 whose clock is `behind_ms` behind, `after_ms` after the
@@ -136,7 +89,7 @@ impl Fleet {
 /// The gossiped copy, the pushed one and the vote are refused: one line.
 #[tokio::test]
 async fn a_proposed_block_ahead_of_the_clock_is_named_once() {
-    let (lines, _guard) = ClockLines::listen();
+    let (lines, _guard) = LogLines::listen("check this host's clock");
     let (mut t, block) = member(3_400, 100);
     let hash = block.hash();
     t.push(&block).await;
@@ -165,7 +118,7 @@ async fn a_proposed_block_ahead_of_the_clock_is_named_once() {
 /// makes this member fetch it, and that copy is refused.
 #[tokio::test]
 async fn a_proposed_block_that_gossip_dropped_is_named() {
-    let (lines, _guard) = ClockLines::listen();
+    let (lines, _guard) = LogLines::listen("check this host's clock");
     let (mut t, block) = member(3_400, 100);
     t.propose(1, block.hash()).await;
     t.act().await;
@@ -178,7 +131,7 @@ async fn a_proposed_block_that_gossip_dropped_is_named() {
 /// copy comes.
 #[tokio::test]
 async fn a_block_refused_before_its_proposal_is_named_by_it() {
-    let (lines, _guard) = ClockLines::listen();
+    let (lines, _guard) = LogLines::listen("check this host's clock");
     let (mut t, block) = member(3_400, 100);
     t.push(&block).await;
     t.propose(1, block.hash()).await;
@@ -190,7 +143,7 @@ async fn a_block_refused_before_its_proposal_is_named_by_it() {
 /// The catch-up imports without a clock, so only the vote is refused.
 #[tokio::test]
 async fn a_proposed_block_whose_vote_alone_is_refused_is_named() {
-    let (lines, _guard) = ClockLines::listen();
+    let (lines, _guard) = LogLines::listen("check this host's clock");
     let (mut t, block) = member(3_400, 100);
     t.propose(1, block.hash()).await;
     t.act().await;
@@ -208,7 +161,7 @@ async fn a_proposed_block_whose_vote_alone_is_refused_is_named() {
 /// not take more than their places.
 #[tokio::test]
 async fn blocks_that_no_proposal_names_are_not_named() {
-    let (lines, _guard) = ClockLines::listen();
+    let (lines, _guard) = LogLines::listen("check this host's clock");
     let (mut t, block) = member(3_400, 100);
     for block in t.blocks(1, 100) {
         t.push(&block).await;
@@ -227,7 +180,7 @@ async fn blocks_that_no_proposal_names_are_not_named() {
 /// A proposed block that is not ahead of the bound gives no such line.
 #[tokio::test]
 async fn a_proposed_block_in_time_is_not_named() {
-    let (lines, _guard) = ClockLines::listen();
+    let (lines, _guard) = LogLines::listen("check this host's clock");
     let (mut t, block) = member(2_000, 0);
     t.gov5(&block, false).await;
     t.propose(1, block.hash()).await;

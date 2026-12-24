@@ -15824,6 +15824,9 @@ mod tests {
         assert!(orch.h2_v4_catchup_blocks.is_empty());
     }
 
+    /// What the code under test writes to the log.
+    mod log_lines;
+
     /// Profile 1: the V1 header vectors through the real import entry points.
     mod profile1;
 

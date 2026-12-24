@@ -639,7 +639,8 @@ impl ConsensusEngine {
     /// restored QC failed its later check, whichever entry point reached
     /// the signing code.
     pub(super) fn sign_consensus_message(
-        &self,
+        &mut self,
+        signs: super::own_signature::Signs,
         message: &[u8],
     ) -> ConsensusResult<n42_primitives::BlsSignature> {
         if let Some(error) = self.restore_corruption() {
@@ -658,7 +659,9 @@ impl ConsensusEngine {
                 "a fork was found: this node signs nothing until an operator lifts it".to_string(),
             ));
         }
-        Ok(self.signing_profile.sign(&self.secret_key, message))
+        let signature = self.signing_profile.sign(&self.secret_key, message);
+        self.signed_messages.log(signs, message);
+        Ok(signature)
     }
 
     /// Checks a restored QC from the state at hand: its signature against

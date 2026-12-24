@@ -2,6 +2,7 @@ use n42_primitives::consensus::{
     ConsensusMessage, NewView, TimeoutCertificate, TimeoutMessage, ViewNumber,
 };
 
+use super::own_signature::Signs;
 use super::qc_adopt::QcDomain;
 use super::quorum::TimeoutCollector;
 use super::round::Phase;
@@ -356,7 +357,7 @@ impl ConsensusEngine {
         // which also retries a record whose fsync failed).
         self.journal_timeout(view)?;
         let message = self.signing_profile.timeout_message(view);
-        let signature = self.sign_consensus_message(&message)?;
+        let signature = self.sign_consensus_message(Signs::Timeout(view), &message)?;
         let timeout_msg = TimeoutMessage {
             view,
             high_qc: self.round_state.locked_qc().clone(),
@@ -875,7 +876,7 @@ impl ConsensusEngine {
         // is offline. Only that leader may sign and announce NewView.
         if let Some(slot) = new_view_slot {
             let nv_message = self.signing_profile.new_view_message(next_view);
-            let nv_sig = self.sign_consensus_message(&nv_message)?;
+            let nv_sig = self.sign_consensus_message(Signs::NewView(next_view), &nv_message)?;
 
             let leader = self.local_validator_index_for_view(next_view).ok_or(
                 ConsensusError::LocalValidatorNotInSet {

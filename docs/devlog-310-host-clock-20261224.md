@@ -42,3 +42,19 @@ the block comes after its time T (votes cast, and how long after the arrival):
 Open: when the early block was staged by the reverse walk, above a parent that
 was missing too, it is imported with its parent and without a clock. The engine
 votes at once, the vote is withheld for the time, and none leaves in that view.
+
+## A line for every own signature
+
+`own signature kind=<proposal|vote|commit_vote|timeout|new_view|seal> view=<n>
+block=<0x..|none>`, at INFO, target `n42::cl::signature`. It is written once the
+record the signature needs is on disk and the signature exists, before the
+message leaves. The leader's own two votes have their line as well. The same
+message signed again, a repeated Timeout, gives no second line in the process.
+
+- All consensus signatures of the engine go through one function, which now takes
+  what the signature is for and writes the line. The seal is made elsewhere and
+  writes its own line there.
+- The answer to a view report is signed too and has no line: it is no vote.
+- A test holds the list of all places outside tests that sign; a new one turns it
+  red until it is added.
+- Cost on the block path: a leader writes four lines for a block, a follower two.

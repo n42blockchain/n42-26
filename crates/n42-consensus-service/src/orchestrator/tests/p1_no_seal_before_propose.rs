@@ -1094,6 +1094,7 @@ async fn h2_p1_a_retry_with_a_different_qc_is_not_sealed_again() {
 /// seals and proposes a block of its own.
 #[tokio::test]
 async fn h2_p1_a_block_sealed_in_an_earlier_view_is_not_proposed_again() {
+    let (lines, _guard) = super::log_lines::LogLines::listen("own signature kind=seal ");
     let Leader {
         mut orch, network, ..
     } = journal_leader(8, 7);
@@ -1141,4 +1142,15 @@ async fn h2_p1_a_block_sealed_in_an_earlier_view_is_not_proposed_again() {
     let own = emitted.hash.expect("sealed in view 9");
     assert_ne!(own, sealed);
     assert_eq!(proposals(&mut orch), vec![(9, own)]);
+
+    // Each seal has its line, and the refused one has none.
+    let lines = lines.take();
+    let want = [(8, sealed), (9, own)];
+    assert_eq!(lines.len(), want.len(), "{lines:?}");
+    for (line, (view, block)) in lines.iter().zip(want) {
+        assert!(
+            line.contains(&format!("view={view} block={block}")),
+            "{line}"
+        );
+    }
 }

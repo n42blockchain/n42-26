@@ -1421,7 +1421,8 @@ fn am50_the_main_message_path_rechecks_and_every_entry_refuses_once_latched() {
     assert!(node.engine.adopt_view_report_qc(&qc).is_err());
     assert!(node.engine.enter_on_view_cert_qc(&qc).is_err());
     assert!(node.engine.adopt_view_report_floor(40).is_err());
-    assert!(node.engine.sign_consensus_message(b"any").is_err());
+    let signs = super::own_signature::Signs::Timeout(32);
+    assert!(node.engine.sign_consensus_message(signs, b"any").is_err());
     assert!(
         node.engine
             .sign_view_report(32, B256::ZERO, B256::ZERO)
