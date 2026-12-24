@@ -583,6 +583,8 @@ impl Chain {
 /// No persistence during a test: its service is a channel nobody reads.
 fn tree_config() -> TreeConfig {
     TreeConfig::default()
+        // The default of 4 GiB a node is allocated at once; this file builds many nodes.
+        .with_cross_block_cache_size(16 << 20)
         .with_persistence_backpressure_threshold(2_000)
         .with_persistence_threshold(1_000)
         .with_has_enough_parallelism(true)
