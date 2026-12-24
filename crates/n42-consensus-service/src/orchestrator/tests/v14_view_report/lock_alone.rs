@@ -48,6 +48,8 @@ async fn a_member_whose_lock_lost_its_vote_record_keeps_the_lock_and_waits() {
             assert!(engine.is_abstaining(), "{lost}, start {start}");
             assert_eq!(engine.locked_qc().view, LOCK, "{lost}, start {start}");
             assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
+            let wait = crate::wait_record::load_wait(&path).unwrap().unwrap();
+            assert!(wait.least >= LOCK, "{lost}, start {start}: {}", wait.least);
             assert_eq!(std::fs::read(p::durable_lock_path(&path)).unwrap(), lock);
         }
         let mut member = started_in(dir.path()).unwrap();
