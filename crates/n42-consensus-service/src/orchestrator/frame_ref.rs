@@ -26,8 +26,6 @@ use rayon::prelude::*;
 pub const EXECUTION_PAYLOAD_FRAME_REF_MAGIC: [u8; 8] = *b"N42EPF01";
 
 const LOOSE: u32 = u32::MAX;
-/// Upper bound on a block's transaction count accepted from the wire.
-const MAX_TRANSACTIONS: u32 = 8_000_000;
 
 /// Why a frame-referenced payload could not be put back together.
 #[derive(Debug, PartialEq, Eq)]
@@ -184,7 +182,7 @@ pub fn expand_frame_ref_payload(payload: &[u8], store: &FrameStore) -> Result<Ve
     let mut reader = Reader(&payload[EXECUTION_PAYLOAD_FRAME_REF_MAGIC.len()..]);
     let header_len = reader.u32()?;
     let tx_count = reader.u32()?;
-    if tx_count > MAX_TRANSACTIONS {
+    if tx_count as usize > n42_network::max_body_transactions() {
         return Err(FrameRefError::Malformed("transaction count too large"));
     }
     let header = reader.take(header_len as usize)?;

@@ -11,6 +11,28 @@ use n42_consensus::{
     Gov5NativeHeader, Gov5Reward, remember_gov5_native_header, validate_gov5_interop_header,
 };
 
+/// Most transactions of one block body on a chain without the Profile-1
+/// configuration.
+pub const MAX_BODY_TRANSACTIONS: usize = 2_000_000;
+/// Most entries of any other list of a block body.
+pub const MAX_BODY_ENTRIES: usize = 65_536;
+
+/// Most transactions of one block body on a chain whose blocks have
+/// `gas_limit`: a transaction declares more than 1,000 gas under every fork.
+/// A bound on what is read, not a rule of validity.
+pub fn transactions_in_gas(gas_limit: u64) -> usize {
+    usize::try_from(gas_limit / 1_000).unwrap_or(usize::MAX)
+}
+
+/// Most transactions this node reads from one block body, whichever way it
+/// comes: from the gas limit of the chain's configuration on Profile 1 (A23),
+/// never from a header; [`MAX_BODY_TRANSACTIONS`] elsewhere.
+pub fn max_body_transactions() -> usize {
+    n42_chainspec::profile1::profile1_config().map_or(MAX_BODY_TRANSACTIONS, |config| {
+        transactions_in_gas(config.gas_limit)
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Gov5GossipBlock {
     /// keccak of the header's exact gov5 encoding, which alloy's re-encoding
@@ -50,6 +72,9 @@ pub enum Gov5BlockError {
     /// A transaction of the body is not exactly one EIP-2718 envelope.
     #[error("tx_decode: transaction {index} does not decode")]
     TransactionDecode { index: usize },
+    /// A list of the body has more entries than this node reads.
+    #[error("the {list} list has more than {max} entries")]
+    TooManyEntries { list: &'static str, max: usize },
 }
 
 impl Gov5BlockError {
@@ -69,7 +94,8 @@ impl Gov5BlockError {
             | Self::PayloadHashMismatch
             | Self::UnexpectedBlockHash { .. }
             | Self::Profile1Body { .. }
-            | Self::TransactionDecode { .. } => false,
+            | Self::TransactionDecode { .. }
+            | Self::TooManyEntries { .. } => false,
         }
     }
 
@@ -89,7 +115,8 @@ impl Gov5BlockError {
             Self::InvalidRlp
             | Self::PayloadReconstruction(_)
             | Self::PayloadHashMismatch
-            | Self::UnexpectedBlockHash { .. } => None,
+            | Self::UnexpectedBlockHash { .. }
+            | Self::TooManyEntries { .. } => None,
         }
     }
 }
@@ -1109,7 +1136,7 @@ fn decode_gov5_block_body(
     profile1: bool,
 ) -> Result<Gov5GossipBlock, Gov5BlockError> {
     let transactions_rlp = take_rlp_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
-    let transactions = decode_transactions(transactions_rlp)?;
+    let transactions = decode_transactions(transactions_rlp, max_body_transactions())?;
 
     // Gov5's blockRLP always has verifier and reward lists, followed by an
     // optional ZK proof. Consume their canonical RLP items so trailing bytes or
@@ -1179,6 +1206,7 @@ fn decode_rewards(encoded: &[u8]) -> Result<Vec<Gov5Reward>, Gov5BlockError> {
     if !list.list || list.payload_length != payload.len() {
         return Err(Gov5BlockError::InvalidRlp);
     }
+    check_entries(payload, "rewards", MAX_BODY_ENTRIES)?;
     let mut rewards = Vec::new();
     while !payload.is_empty() {
         let item = take_rlp_list_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
@@ -1197,12 +1225,27 @@ fn decode_rewards(encoded: &[u8]) -> Result<Vec<Gov5Reward>, Gov5BlockError> {
     Ok(rewards)
 }
 
-fn decode_transactions(encoded: &[u8]) -> Result<Vec<N42TxEnvelope>, Gov5BlockError> {
+/// Walks the items of a list's payload, without decoding them, and refuses
+/// one more than `max`.
+fn check_entries(mut payload: &[u8], list: &'static str, max: usize) -> Result<(), Gov5BlockError> {
+    let mut entries = 0;
+    while !payload.is_empty() {
+        if entries == max {
+            return Err(Gov5BlockError::TooManyEntries { list, max });
+        }
+        take_rlp_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
+        entries += 1;
+    }
+    Ok(())
+}
+
+fn decode_transactions(encoded: &[u8], max: usize) -> Result<Vec<N42TxEnvelope>, Gov5BlockError> {
     let mut payload = encoded;
     let list = RlpHeader::decode(&mut payload).map_err(|_| Gov5BlockError::InvalidRlp)?;
     if !list.list || list.payload_length != payload.len() {
         return Err(Gov5BlockError::InvalidRlp);
     }
+    check_entries(payload, "transactions", max)?;
 
     let mut transactions = Vec::new();
     while !payload.is_empty() {
@@ -2180,6 +2223,127 @@ mod tests {
             bad_hash, expected,
             "a different transaction root yields a different block"
         );
+    }
+
+    /// A legacy transaction with one-byte fields: the fewest bytes one takes.
+    fn smallest_transaction() -> Bytes {
+        let mut raw = vec![0xc9];
+        raw.extend([0x80; 6]);
+        raw.extend([0x1b, 0x01, 0x01]);
+        Bytes::from(raw)
+    }
+
+    /// [`smallest_transaction`] as an entry of a body's list.
+    fn smallest_entry() -> Vec<u8> {
+        let mut entry = Vec::new();
+        smallest_transaction()[..].encode(&mut entry);
+        entry
+    }
+
+    fn list_of(entry: &[u8], count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        RlpHeader {
+            list: true,
+            payload_length: entry.len() * count,
+        }
+        .encode(&mut out);
+        for _ in 0..count {
+            out.extend_from_slice(entry);
+        }
+        out
+    }
+
+    fn v1_header() -> Profile1Header {
+        let v1: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../n42-chainspec/testdata/profile1/V1/header_profile_v1.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let raw = alloy_primitives::hex::decode(v1["headers"][0]["rlp"].as_str().unwrap()).unwrap();
+        Profile1Header::decode(&raw).unwrap()
+    }
+
+    /// A list at the cap is read, one with an entry more is not. The entries of
+    /// a list over the cap are not decoded: some here are no transactions.
+    #[test]
+    fn the_entries_of_a_body_are_counted_before_they_are_decoded() {
+        let entry = smallest_entry();
+        assert_eq!(entry.len(), 11);
+        let max = transactions_in_gas(30_000_000);
+        assert_eq!(max, 30_000);
+        let too_many = Gov5BlockError::TooManyEntries {
+            list: "transactions",
+            max,
+        };
+        let read = |entry: &[u8], count| {
+            decode_transactions(&list_of(entry, count), max).map(|read| read.len())
+        };
+        assert_eq!(read(&entry, max), Ok(max));
+        assert_eq!(read(&entry, max + 1), Err(too_many.clone()));
+        assert_eq!(read(&[0x01], max + 1), Err(too_many));
+        assert_eq!(
+            read(&[0x01], max),
+            Err(Gov5BlockError::TransactionDecode { index: 0 })
+        );
+
+        let mut reward = Vec::new();
+        RlpHeader {
+            list: true,
+            payload_length: 22,
+        }
+        .encode(&mut reward);
+        Address::repeat_byte(1).encode(&mut reward);
+        U256::from(1).encode(&mut reward);
+        let read = |count| decode_rewards(&list_of(&reward, count)).map(|read| read.len());
+        assert_eq!(read(MAX_BODY_ENTRIES), Ok(MAX_BODY_ENTRIES));
+        assert_eq!(
+            read(MAX_BODY_ENTRIES + 1),
+            Err(Gov5BlockError::TooManyEntries {
+                list: "rewards",
+                max: MAX_BODY_ENTRIES
+            })
+        );
+    }
+
+    /// A block of the chain's whole gas limit made of the smallest and cheapest
+    /// transactions passes. The cap does not follow the header's gas limit.
+    #[test]
+    fn a_full_block_of_the_smallest_transactions_is_read() {
+        // 15,000 gas: a transfer without a value under EIP-2780.
+        let raw = vec![smallest_transaction(); 480_000_000 / 15_000];
+        assert!(raw.len() <= transactions_in_gas(480_000_000));
+        let transactions: Vec<N42TxEnvelope> = raw
+            .iter()
+            .map(|raw| N42TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap())
+            .collect();
+        let mut header = v1_header();
+        header.header.transactions_root = calculate_transaction_root(&transactions);
+        header.header.withdrawals_root = Some(n42_consensus::gov5_native_rewards_root(&[]));
+        let block = encode_block_wire(&header.encode(), &raw, &[]);
+        let read = decode_block_rlp_for(&block, true).unwrap();
+        assert_eq!(read.transactions.len(), raw.len());
+
+        header.header.gas_limit = u64::MAX;
+        let mut items = header.encode();
+        items.extend(list_of(&smallest_entry(), max_body_transactions() + 1));
+        items.extend([0xc0, 0xc0]);
+        let mut forged = Vec::new();
+        RlpHeader {
+            list: true,
+            payload_length: items.len(),
+        }
+        .encode(&mut forged);
+        forged.extend(items);
+        assert!(matches!(
+            decode_block_rlp_for(&forged, true),
+            Err(Gov5BlockError::TooManyEntries {
+                list: "transactions",
+                ..
+            })
+        ));
     }
 
     /// The ruled Profile-1 body `[header, transactions, verifiers, rewards]`:

@@ -1282,15 +1282,14 @@ impl ObserverOrchestrator {
                 return false;
             }
         };
-        let execution_data: alloy_rpc_types_engine::ExecutionData = match serde_json::from_slice(
-            &payload_json,
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!(target: "n42::observer", %hash, error = %e, "failed to parse execution payload JSON");
-                return false;
-            }
-        };
+        let execution_data: alloy_rpc_types_engine::ExecutionData =
+            match crate::orchestrator::decode_execution_payload_owned(payload_json) {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!(target: "n42::observer", %hash, error = %e, "failed to parse execution payload");
+                    return false;
+                }
+            };
         if execution_data.block_hash() != hash {
             warn!(
                 target: "n42::observer",

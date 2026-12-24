@@ -26,6 +26,8 @@ The rule holds for every Profile-1 node: validator, one that catches up or absta
   reverse walk. A Gov5 body, asked for or not, that comes while other bytes under its hash wait or are looked at is kept (the first one) until that run ends, and taken if they are refused; a native one isn't kept and costs one fetch. A Gov5 body held for a parent that runs, or waits for a run, stays though its view passes; at most 32 are held.
 - Held Gov5 bodies go on when the parent is named, its run ends or the view changes, at the end of that turn of the loop and not only with the next consensus message. When such a body is
   dropped, the note that its fetch is done goes too, here and in the network service (`RearmGov5BlockFetch`), so the block can be asked for at once. Of the 512 undecided bodies an unbound one gives way first.
+- Block bodies (`max_body_transactions`): a body has at most gas limit / 1,000 transactions, the limit being that of the chain's configuration (2,000,000 on a chain without one), and 65,536 rewards. Both are counted before the
+  first entry is decoded, whichever way the body comes; a native payload has the same cap. Exceeding it says nothing about the block's validity.
 - What waits for the run of a held block goes when that block is dropped, and goes on when the catch-up executes that block (32 at most).
 - A named block starts at once if its parent has run, otherwise after its held ancestors; a missing parent is fetched first if a certificate names it. A proposed block whose parent is
   neither here nor named waits, and goes on when a certificate names the parent or the parent's run ends. Names by descent have their own room. In the body caches an unnamed block makes room for

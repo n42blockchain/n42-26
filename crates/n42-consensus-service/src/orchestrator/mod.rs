@@ -303,7 +303,9 @@ pub(super) fn decompress_payload_independent(data: &[u8]) -> std::io::Result<Vec
 const EXECUTION_PAYLOAD_BINARY_V1_MAGIC: [u8; 8] = *b"N42EPB01";
 const EXECUTION_PAYLOAD_BINARY_HEADER_BYTES: usize = 16;
 const MAX_EXECUTION_PAYLOAD_HEADER_BYTES: usize = 1024 * 1024;
-const MAX_EXECUTION_PAYLOAD_TRANSACTIONS: usize = 2_000_000;
+/// Commas of a payload in JSON beside those between its transactions: four for
+/// each entry of its other lists, and its fields.
+const JSON_PAYLOAD_OTHER_COMMAS: usize = 4 * n42_network::MAX_BODY_ENTRIES + 1_024;
 
 pub(super) struct EncodedExecutionPayload {
     pub bytes: Vec<u8>,
@@ -432,7 +434,7 @@ pub(super) fn execution_payload_wire_format(payload: &[u8]) -> &'static str {
 
 pub(super) fn decode_execution_payload(payload: &[u8]) -> std::io::Result<ExecutionData> {
     if !payload.starts_with(&EXECUTION_PAYLOAD_BINARY_V1_MAGIC) {
-        return serde_json::from_slice(payload).map_err(invalid_payload);
+        return decode_json_execution_payload(payload);
     }
     decode_binary_execution_payload(payload, None)
 }
@@ -440,12 +442,31 @@ pub(super) fn decode_execution_payload(payload: &[u8]) -> std::io::Result<Execut
 /// Decode a received payload while retaining the decompressed allocation as the
 /// backing store for every transaction body. A full block otherwise copies
 /// roughly 20 MiB into 163K independent `Bytes` values on every follower.
-pub(super) fn decode_execution_payload_owned(payload: Vec<u8>) -> std::io::Result<ExecutionData> {
+pub(crate) fn decode_execution_payload_owned(payload: Vec<u8>) -> std::io::Result<ExecutionData> {
     if !payload.starts_with(&EXECUTION_PAYLOAD_BINARY_V1_MAGIC) {
-        return serde_json::from_slice(&payload).map_err(invalid_payload);
+        return decode_json_execution_payload(&payload);
     }
     let backing = alloy_primitives::Bytes::from(payload);
     decode_binary_execution_payload(backing.as_ref(), Some(&backing))
+}
+
+/// The JSON form. Its entries are counted by the commas between them before
+/// any is built.
+fn decode_json_execution_payload(payload: &[u8]) -> std::io::Result<ExecutionData> {
+    let max = n42_network::max_body_transactions();
+    let commas = payload.iter().filter(|byte| **byte == b',').count();
+    if commas > max.saturating_add(JSON_PAYLOAD_OTHER_COMMAS) {
+        return Err(invalid_payload(
+            "JSON execution payload has too many entries",
+        ));
+    }
+    let execution: ExecutionData = serde_json::from_slice(payload).map_err(invalid_payload)?;
+    if execution.payload.transactions().len() > max {
+        return Err(invalid_payload(
+            "JSON execution payload has too many transactions",
+        ));
+    }
+    Ok(execution)
 }
 
 fn decode_binary_execution_payload(
@@ -471,7 +492,7 @@ fn decode_binary_execution_payload(
             "binary execution payload header is too large",
         ));
     }
-    if transaction_count > MAX_EXECUTION_PAYLOAD_TRANSACTIONS {
+    if transaction_count > n42_network::max_body_transactions() {
         return Err(invalid_payload(
             "binary execution payload transaction count is too large",
         ));
@@ -8153,6 +8174,37 @@ mod tests {
         let decoded = decode_execution_payload(&legacy_json).expect("decode legacy JSON payload");
         assert_eq!(decoded.block_hash(), execution.block_hash());
         assert_eq!(decoded.parent_hash(), execution.parent_hash());
+    }
+
+    /// Both forms of a payload take as many transactions as a block body, and
+    /// the count is refused before the entries are looked at.
+    #[test]
+    fn the_transactions_of_a_payload_are_counted_first() {
+        let max = n42_network::max_body_transactions();
+        let mut execution = test_execution_data(B256::repeat_byte(0x33), B256::repeat_byte(0x44));
+        let json = serde_json::to_string(&execution).unwrap();
+        let empty = "\"transactions\":[]";
+        assert_eq!(json.matches(empty).count(), 1);
+        let with = |count: usize| {
+            let entries = vec!["\"0x\""; count].join(",");
+            json.replace(empty, &format!("\"transactions\":[{entries}]"))
+        };
+        let read = decode_execution_payload(with(max).as_bytes()).unwrap();
+        assert_eq!(read.payload.transactions().len(), max);
+        assert!(decode_execution_payload(with(max + 1).as_bytes()).is_err());
+        let error = decode_execution_payload(&vec![b','; max + JSON_PAYLOAD_OTHER_COMMAS + 1])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too many entries"), "{error}");
+
+        *execution.payload.transactions_mut() = vec![Bytes::new(); max];
+        let mut binary = encode_execution_payload(&mut execution).unwrap().bytes;
+        assert!(decode_execution_payload(&binary).is_ok());
+        let more = u32::try_from(max + 1).unwrap();
+        binary[12..16].copy_from_slice(&more.to_le_bytes());
+        binary.extend([0; 4]);
+        let error = decode_execution_payload(&binary).unwrap_err().to_string();
+        assert!(error.contains("transaction count is too large"), "{error}");
     }
 
     #[test]
