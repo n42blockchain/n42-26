@@ -2310,6 +2310,40 @@ mod tests {
         assert_eq!(rounds.record(nonce, 5, 0, 1), RecordOutcome::Stale);
     }
 
+    /// n = 7, tenure 8. TC(9) reached only the member that collects: it signed in 16 and
+    /// the others are in 9 at most. Whichever four signed that TC with it, whichever two
+    /// answer with the genesis QC only and whoever does not answer: the floor is 16.
+    #[test]
+    fn the_floor_covers_a_member_one_certificate_ahead_of_the_others() {
+        const OTHERS: u32 = 6;
+        let signed = t8().vat(9);
+        assert_eq!(signed, 16);
+        let sets = |size: u32| (0u32..1 << OTHERS).filter(move |set| set.count_ones() == size);
+        let mut rounds_run = 0;
+        for signers in sets(4) {
+            for low in sets(2) {
+                for silent in 1..=OTHERS {
+                    let mut rounds = ViewReportRounds::new(0, 7, 2, t8());
+                    let nonce = fresh_nonce();
+                    rounds.start_round(nonce, Instant::now());
+                    for member in (1..=OTHERS).filter(|member| *member != silent) {
+                        // Who signed in 9 holds what led there, QC(8).
+                        let of = |set: u32| set & (1 << (member - 1)) != 0;
+                        let (view, enter) = match of(signers) && !of(low) {
+                            true => (8, 9),
+                            false => (0, 1),
+                        };
+                        rounds.record(nonce, member, view, enter);
+                    }
+                    let floor = rounds.outcome().expect("five others answered").floor;
+                    assert_eq!(floor, signed, "{signers:b} {low:b} {silent}");
+                    rounds_run += 1;
+                }
+            }
+        }
+        assert_eq!(rounds_run, 15 * 15 * 6);
+    }
+
     #[test]
     fn no_round_means_stale() {
         let mut rounds = ViewReportRounds::new(0, 4, 1, T1);
