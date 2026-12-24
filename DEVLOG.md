@@ -324,3 +324,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-305-first-commit-20261223](docs/devlog-305-first-commit-20261223.md) — before the first commit genesis is the committed head; at a start the highest verified source counts and lower ones never hold a vote
 - [devlog-306-consensus-directory-lock-20261223](docs/devlog-306-consensus-directory-lock-20261223.md) — one process per consensus directory: a kernel lock held for the life of the process
 - [devlog-308-started-marker-20261224](docs/devlog-308-started-marker-20261224.md) — every start that may sign marks the vote log before it writes anything else there; a version without the marker refuses the directory
+- [devlog-312-cp1-import-checks-20261224](docs/devlog-312-cp1-import-checks-20261224.md) — a CP1 import compares every manifest field, reads bundle format /2, and leaves a marker that a start refuses until it has finished
