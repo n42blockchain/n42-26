@@ -1230,7 +1230,7 @@ async fn k9_child(dir: &Path) {
         if park_mark.as_deref() == Some("before") {
             io.park();
         }
-        persistence::record_journal_open(&vote_log).unwrap();
+        log.mark_journal_open().unwrap();
         if park_mark.as_deref() == Some("after") {
             io.park();
         }

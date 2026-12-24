@@ -2,6 +2,17 @@
 
 Not for the pin. Draft for the version that carries the committed-head rule (devlog-283) and the connection allowlist (devlog-284).
 
+## No way back
+There is no way back for this directory: every start that may sign marks `vote_log.bin` (devlog-308). Look at the length: 40 bytes are a marked log. A start that was refused by a check before the marker leaves none, and if `vote_log.bin` itself is lost the marker is lost with it; the rule holds then too. Do not cut the marker off and do not start an older version there. `vote_log.bin` must be a file, not a symbolic link. An all-zero log without a marker beside a snapshot counts as a lost record: start without a floor, the member abstains and collects one. If this version does not run in the directory, the member stays stopped until the chain's operations owner decides. "refusing to start: the vote log ... cannot be marked as started" is a disk error, or the file is a symbolic link: nothing was signed; mend it and start again.
+
+## A new chain whose members all stopped before the first signature
+Look at the log first: a member whose first start had floor 0 and got as far as its marker (`N42STRN1` at the end of `vote_log.bin`) starts again without a flag, and so does the chain. If more than f members instead say "journal missing, no floor source, abstaining", no member can collect a floor: 2f+1 reports are needed and a member that waits sends none. The chain stands, nothing is signed, and a start with a floor is refused in these directories. Way out, only for a chain that has no block yet:
+1. Stop every member, for good: no process and no copy of any key runs.
+2. Prove for EVERY member's directory, not for one, that there is no block and that nothing was signed: the first 24 bytes of `vote_log.bin` are zero (Round-1, commit, Timeout; the floor after them may be set); no `locked_qc.bin`, `committed_head.bin`, `waiting_commits.bin` or fork file; in `consensus_state.json` the lock and the last commit are of view 0 and both last votes are 0; the node's height is 0. Zeros alone prove nothing, since a lost log is made anew with zeros: the node logs of ALL starts since the genesis must be there and show no vote, no proposal, no commit vote and no Timeout, and no directory, disk or host was replaced meanwhile. `view_entry.bin` is written just before the first signature: beside zeros it isn't one.
+3. All proved: keep the old directories aside, give EVERY member a new directory and start all with one common floor above the highest `current_view` of all old snapshots (that view + 8). The first views pass by timeouts.
+4. One member can't show it: no new directories on this genesis. Only a new genesis is safe.
+A chain with a block, or with a vote, does not take this way: the operations owner decides.
+
 ## R10 — divergence flag (coordinator ruling 2026-12-16, verbatim)
 `committed_head.DIVERGED.json` beside `committed_head.bin` means this validator saw a VERIFIED commit that conflicts with its committed head and has stopped voting and proposing. It is treated as a divergence report:
 1. Do not delete the flag, do not restart-loop, do not rebuild yet; copy the flag, the marker, `waiting_commits.bin`, the vote journal and the node log off the datadir first.

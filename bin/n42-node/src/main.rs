@@ -3107,7 +3107,7 @@ fn main() {
             .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
         }
         // The floor is journalled only once the engine is built; its request is
-        // durable from here on, before anything creates the vote log.
+        // durable before that.
         // A floor CP1 refuses is refused before it is recorded; an observer
         // signs nothing and journals no floor.
         if let Some(floor) = operator_vote_floor
@@ -3119,6 +3119,16 @@ fn main() {
                 cp1_anchor::Cp1Anchor::read(&data_dir)?.map(|anchor| anchor.q),
             )
             .map_err(|e| eyre::eyre!("{e}"))?;
+        }
+        // The first write of a start that may sign. There is no way back for this
+        // directory from here on, and no start without it.
+        if !observer_mode {
+            persistence::record_started(&vote_log_path).map_err(|e| {
+                eyre::eyre!(
+                    "refusing to start: the vote log {} cannot be marked as started: {e}",
+                    vote_log_path.display()
+                )
+            })?;
         }
         if !observer_mode {
             persistence::begin_vote_floor_request(
@@ -3138,7 +3148,7 @@ fn main() {
         )?;
         // Profile 1: native headers of executed blocks survive a restart.
         let native_header_store = open_native_header_store(&data_dir, profile1_node)?;
-        let vote_log: std::sync::Arc<dyn n42_consensus::VoteLogWriter> = {
+        let vote_log_file = {
             let log = persistence::FileVoteLog::open(vote_log_path.clone()).map_err(|e| {
                 eyre::eyre!(
                     "failed to open crash-safe vote log {}: {e}",
@@ -3150,6 +3160,7 @@ fn main() {
                 None => log,
             })
         };
+        let vote_log: std::sync::Arc<dyn n42_consensus::VoteLogWriter> = vote_log_file.clone();
         let persistence::VoteLogRecord {
             last_voted_view: last_voted_view_from_disk,
             last_commit_voted_view: last_commit_voted_view_from_disk,
@@ -5186,6 +5197,17 @@ fn main() {
                     .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
                 }
                 let journal_state = checked_start.journal;
+                // The blocks beside the record: their directories are durable too
+                // before anything is signed.
+                if !observer_mode {
+                    let dirs = &full_node.data_dir;
+                    for dir in [dirs.db(), dirs.static_files(), dirs.rocksdb()] {
+                        if dir.exists() {
+                            n42_consensus_service::dir_lock::sync_directories_above(&dir)
+                                .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                        }
+                    }
+                }
                 let vote_floor_plan = checked_start.hold(persistence::plan_vote_floor(
                     journal_state,
                     operator_vote_floor,
@@ -5216,7 +5238,7 @@ fn main() {
                         // must know it without the flag (devlog-294). A node
                         // that never abstains needs no marker.
                         if floor == 0 && abstain_path {
-                            persistence::record_new_key(&vote_log_path).map_err(|e| {
+                            vote_log_file.mark_new_key().map_err(|e| {
                                 eyre::eyre!("failed to journal the new-key marker: {e}")
                             })?;
                         }
@@ -5256,7 +5278,7 @@ fn main() {
                         // before any vote record (AM35); the marker lets the next
                         // start tell that from a partial journal (AM43 rule 5).
                         if journal_state == persistence::JournalState::Missing {
-                            persistence::record_journal_open(&vote_log_path).map_err(|e| {
+                            vote_log_file.mark_journal_open().map_err(|e| {
                                 eyre::eyre!("failed to journal the journal-open marker: {e}")
                             })?;
                         }
@@ -7018,10 +7040,56 @@ mod am50_start_guard_tests {
         assert!(stored < journalled);
         // Floor 0 is made durable before anything is signed.
         let new_key = body
-            .find("persistence::record_new_key(")
+            .find("vote_log_file.mark_new_key(")
             .expect("new-key marker wired");
         assert!(journalled < new_key && new_key < restart);
         assert!(body.find("persistence::journal_beside_snapshot(").unwrap() < refused);
+    }
+
+    /// Every start that may sign marks the directory after its journal checks and
+    /// before its first write there, and ends if it cannot.
+    #[test]
+    fn a_start_marks_the_directory_before_it_writes() {
+        let source = include_str!("main.rs");
+        let code: String = source[..source.find("#[cfg(test)]").unwrap()]
+            .split_whitespace()
+            .collect();
+        let marked = code
+            .find("if!observer_mode{persistence::record_started(&vote_log_path).map_err(")
+            .expect("marker wired");
+        assert_eq!(code.matches("persistence::record_started(").count(), 1);
+        let end = marked
+            + code[marked..]
+                .find(")?;")
+                .expect("a failure ends the start");
+        for before in [
+            "persistence::refuse_restore_corruption_marker(",
+            "persistence::refuse_cut_vote_log(",
+            "persistence::classify_journal(",
+            "persistence::refuse_votes_without_snapshot(",
+            "persistence::refuse_missing_lock_file(",
+            "persistence::refuse_older_vote_log(",
+            "persistence::refuse_floor_for_lost_vote_log(",
+            "persistence::check_cp1_vote_floor(",
+        ] {
+            assert!(code.find(before).expect(before) < marked, "{before}");
+        }
+        for after in [
+            "persistence::begin_vote_floor_request(",
+            "=open_block_journal(",
+            "=open_native_header_store(",
+            "persistence::FileVoteLog::open(",
+            "vote_log_file.mark_new_key(",
+            "vote_log_file.mark_journal_open(",
+            "persistence::begin_abstention(",
+        ] {
+            assert!(end < code.find(after).expect(after), "{after}");
+        }
+        // The execution layer's directories, before the floor is planned.
+        let above = code
+            .find("dir_lock::sync_directories_above(&dir)")
+            .expect("wired");
+        assert!(end < above && above < code.find("persistence::plan_vote_floor(").unwrap());
     }
 
     /// The network knows before it takes a message whether this member may

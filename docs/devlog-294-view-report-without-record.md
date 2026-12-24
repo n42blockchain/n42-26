@@ -145,6 +145,9 @@ Scripts that pass a floor again on a restart without a record (read, not changed
 
 ## Upgrade notes for operators
 
+- **Since devlog-308 every start marks the vote log for good.** The points about a rollback below no longer hold: there is none. The log keeps 40 bytes
+  after the first record, and a floor keeps the new-key marker.
+
 - Only a brand-new Profile-1 chain is affected. A member of a running chain has a record, and its files stay as they are.
 - `--consensus.vote-floor 0` belongs to the very first start of a new chain. Remove it from the start script after that start.
 - Until its first vote or Timeout such a member has a 40-byte `vote_log.bin` with a marker. Older binaries refuse it: pin 675a9448 with "invalid vote

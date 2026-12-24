@@ -3,12 +3,9 @@
 //! The file sits beside `vote_log.bin` and holds the certificate the node
 //! entered its view by. The pin (1e35881, 2d323a1) never opens it, so the
 //! pin's journals (`vote_log.bin` at exactly 8/16/24/32 bytes, the
-//! `blocks.journal` frames, the snapshot JSON) keep their formats. Two
-//! exceptions, both a 40-byte `vote_log.bin`, which pin 675a9448 refuses
-//! ("invalid vote log length 40"). A plan-`None` start writes the journal-open
-//! marker (§5.1(b)); such a data directory cannot be rolled back to the pin. A
-//! Profile-1 start with floor 0 on a new chain writes the new-key marker
-//! (devlog-294); it is gone with the first vote, Timeout or floor recorded.
+//! `blocks.journal` frames, the snapshot JSON) keep their formats. One
+//! exception: a start that may sign makes `vote_log.bin` 40 bytes, with a marker
+//! behind the four fields (devlog-308). There is no way back for the directory.
 //!
 //! Format: two fixed slots, A at offset 0 and B at [`SLOT_SIZE`]. A slot
 //! holds
@@ -57,6 +54,8 @@ pub fn view_entry_path(vote_log_path: &Path) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalFile {
     VoteLog,
+    /// The temporary file that becomes the vote log by a rename.
+    NewVoteLog,
     ViewEntry,
     /// The AM35 block journal, `blocks.journal`.
     Blocks,
@@ -73,6 +72,8 @@ pub enum JournalOp {
     },
     /// fdatasync of the file.
     SyncData(JournalFile),
+    /// The temporary file takes the place of the file.
+    Rename(JournalFile),
     /// fsync of the file's directory.
     SyncDir(JournalFile),
 }
@@ -95,6 +96,11 @@ pub trait JournalIo: Send + Sync + std::fmt::Debug {
     fn sync_data(&self, file: JournalFile, handle: &File) -> io::Result<()> {
         let _ = file;
         handle.sync_data()
+    }
+
+    fn rename(&self, file: JournalFile, tmp: &Path, path: &Path) -> io::Result<()> {
+        let _ = file;
+        std::fs::rename(tmp, path)
     }
 
     fn sync_dir(&self, file: JournalFile, path: &Path) -> io::Result<()> {
@@ -232,6 +238,13 @@ impl JournalIo for RecordingIo {
     fn sync_data(&self, file: JournalFile, handle: &File) -> io::Result<()> {
         if self.admit(JournalOp::SyncData(file))? {
             return OsJournalIo.sync_data(file, handle);
+        }
+        Err(Self::crash())
+    }
+
+    fn rename(&self, file: JournalFile, tmp: &Path, path: &Path) -> io::Result<()> {
+        if self.admit(JournalOp::Rename(file))? {
+            return OsJournalIo.rename(file, tmp, path);
         }
         Err(Self::crash())
     }

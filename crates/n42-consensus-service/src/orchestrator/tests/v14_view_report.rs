@@ -231,7 +231,7 @@ fn started_member_with(
         VoteFloorPlan::Floor(floor) => {
             log.record_vote_floor(floor).unwrap();
             if floor == 0 {
-                record_new_key(vote_log_path).unwrap();
+                log.mark_new_key().unwrap();
             }
             engine.set_vote_floor(floor);
         }
@@ -504,7 +504,7 @@ fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<No
         VoteFloorPlan::Floor(floor) => {
             log.record_vote_floor(floor).unwrap();
             if floor == 0 {
-                record_new_key(&path).map_err(text)?;
+                log.mark_new_key().map_err(text)?;
             }
             engine.set_vote_floor(floor);
         }
@@ -1800,6 +1800,56 @@ async fn v14_1_a_stall_does_not_silence_the_members() {
     assert_eq!(collected(&wiped), Some(24));
 }
 
+/// Every member of a new chain stopped after its first snapshot and before a signature,
+/// and each log is 32 zero bytes without a marker. No floor is accepted there; all
+/// abstain, none sends a report or signs. New directories with one common floor go on.
+#[tokio::test]
+async fn v14_1_a_whole_chain_with_empty_logs_beside_snapshots_waits_for_new_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let block = B256::repeat_byte(0xA1);
+    let tc9 = quorum_tc(9, [0, 1, 2], QuorumCertificate::genesis());
+    let mut nodes = Vec::new();
+    for i in 0..N {
+        let path = log_of(&dir, i);
+        let first = tenure8_member(i, &path, Some(0));
+        let snapshot = first.orch.build_snapshot();
+        drop(first);
+        assert_eq!((snapshot.last_voted_view, snapshot.locked_qc.view), (0, 0));
+        std::fs::write(&path, [0u8; 32]).unwrap();
+        for floor in [0, 9] {
+            refuse_floor_for_lost_vote_log(&path, Some(floor), Some(&snapshot)).unwrap_err();
+        }
+        crate::persistence::record_started(&path).unwrap();
+        nodes.push(tenure8_member(i, &path, None));
+    }
+    for _ in 0..N {
+        let mut asker = nodes.remove(0);
+        let mut others: Vec<&mut Node> = nodes.iter_mut().collect();
+        assert_eq!(collect(&mut asker, &mut others).await, 0);
+        assert_eq!(collected(&asker), None);
+        nodes.push(asker);
+    }
+    for (i, node) in (0..N).zip(&mut nodes) {
+        // Member 2 leads view 16.
+        if i != 2 {
+            assert_eq!(offer_after_tc(node, &tc9, block), []);
+        }
+        node.orch.engine.on_timeout().unwrap();
+        assert!(node.orch.engine.is_abstaining());
+        let record = load_vote_log(&log_of(&dir, i)).unwrap();
+        assert_eq!(record.vote_floor, VOTE_FLOOR_UNKNOWN);
+        let signed = record.last_voted_view + record.last_commit_voted_view;
+        assert_eq!(signed + record.last_timeout_view, 0);
+    }
+    drop(nodes);
+
+    let dir = tempfile::tempdir().unwrap();
+    for i in [0, 1, 3] {
+        let mut node = tenure8_member(i, &log_of(&dir, i), Some(9));
+        assert_eq!(offer_after_tc(&mut node, &tc9, block), [(16, block)]);
+    }
+}
+
 /// The members of a new chain waited without a floor until TC(9) took them to
 /// view 16. The view change saves a snapshot, and beside it a start refuses every
 /// floor before anything else is checked (F6). Only a member killed before that save
@@ -1940,7 +1990,7 @@ async fn v14_1_a_marked_log_beside_a_later_entry_record() {
         let tc9 = quorum_tc(9, [0, 1, 2], QuorumCertificate::genesis());
         let (first, second) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
         assert_eq!(offer_after_tc(&mut member, &tc9, first), [(16, first)]);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+        assert_eq!(std::fs::read(&path).unwrap()[32..], *b"N42STRT1");
         drop(member);
 
         std::fs::write(&path, copy).unwrap();

@@ -323,3 +323,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-304-floor-covers-arrived-messages-20261223](docs/devlog-304-floor-covers-arrived-messages-20261223.md) — an abstaining validator handles every message that has arrived before it signs again; the vote floor covers what they show
 - [devlog-305-first-commit-20261223](docs/devlog-305-first-commit-20261223.md) — before the first commit genesis is the committed head; at a start the highest verified source counts and lower ones never hold a vote
 - [devlog-306-consensus-directory-lock-20261223](docs/devlog-306-consensus-directory-lock-20261223.md) — one process per consensus directory: a kernel lock held for the life of the process
+- [devlog-308-started-marker-20261224](docs/devlog-308-started-marker-20261224.md) — every start that may sign marks the vote log before it writes anything else there; a version without the marker refuses the directory

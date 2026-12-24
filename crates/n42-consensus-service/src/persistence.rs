@@ -735,10 +735,27 @@ const JOURNAL_OPEN_MARK: &[u8; 8] = b"N42OPEN1";
 // operator started this key with floor 0 ("no key of this chain ever signed").
 // Without it a restart before the first signature finds an all-zero log, which
 // is no record, and abstains; a chain restarted as a whole then waits forever.
-// As it is inside the log, it is lost with it. It exists only while the log
-// records nothing: the first record replaces the file by a 32-byte log
-// ([`FileVoteLog`]), which pin 675a9448 reads.
+// As it is inside the log, it is lost with it. It is kept when a floor is written;
+// the first signature and an abstention end it ([`FileVoteLog`]).
 const NEW_KEY_MARK: &[u8; 8] = b"N42NEWK1";
+
+// The started markers, further values of the same field. Every start that may sign
+// writes one before anything else in the journal ([`record_started`]). There is no
+// way back for the directory. They say nothing about votes. The two older markers
+// have a started form each with the same meaning.
+const STARTED_MARK: &[u8; 8] = b"N42STRT1";
+/// The start found no vote log, or one that records nothing and has no marker. While it
+/// is all zero it is a lost one beside a snapshot ([`refuse_floor_for_lost_vote_log`]).
+/// Ends with the first record, a floor of 0 included.
+const STARTED_NO_LOG_MARK: &[u8; 8] = b"N42STRL1";
+const STARTED_JOURNAL_OPEN_MARK: &[u8; 8] = b"N42STRO1";
+const STARTED_NEW_KEY_MARK: &[u8; 8] = b"N42STRN1";
+const STARTED_MARKS: [&[u8; 8]; 4] = [
+    STARTED_MARK,
+    STARTED_NO_LOG_MARK,
+    STARTED_JOURNAL_OPEN_MARK,
+    STARTED_NEW_KEY_MARK,
+];
 
 /// What to do about a marker that is cut off or damaged. A log with the journal-open
 /// marker keeps its length when votes are recorded, so its votes may be real.
@@ -750,13 +767,13 @@ fn torn_mark_help() -> String {
 }
 
 fn check_vote_log_mark(path: &Path, mark: &[u8; 8]) -> io::Result<()> {
-    if mark == JOURNAL_OPEN_MARK || mark == NEW_KEY_MARK {
+    if mark == JOURNAL_OPEN_MARK || mark == NEW_KEY_MARK || STARTED_MARKS.contains(&mark) {
         return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "vote log {} has a damaged journal-open or new-key marker; refusing to guess (AM43). {}",
+            "vote log {} has a damaged or unknown marker; refusing to guess (AM43). {}",
             path.display(),
             torn_mark_help()
         ),
@@ -783,23 +800,107 @@ fn load_vote_log_mark(vote_log_path: &Path) -> io::Result<Option<[u8; 8]>> {
 
 /// Whether the vote log carries the journal-open marker.
 pub fn load_journal_open(vote_log_path: &Path) -> io::Result<bool> {
-    Ok(load_vote_log_mark(vote_log_path)?.as_ref() == Some(JOURNAL_OPEN_MARK))
+    Ok(load_vote_log_mark(vote_log_path)?
+        .is_some_and(|mark| [JOURNAL_OPEN_MARK, STARTED_JOURNAL_OPEN_MARK].contains(&&mark)))
 }
 
 /// Whether the vote log carries the new-key marker.
 pub fn load_new_key(vote_log_path: &Path) -> io::Result<bool> {
-    Ok(load_vote_log_mark(vote_log_path)?.as_ref() == Some(NEW_KEY_MARK))
+    Ok(load_vote_log_mark(vote_log_path)?.is_some_and(|mark| is_new_key(&mark)))
 }
 
-/// Makes the operator's floor 0 durable. The floor field cannot hold it (0 is
-/// "no floor"), so a log that is still all zero gets the new-key marker. Call
-/// after floor 0 is journalled, which clears an abstention. A log that records
-/// anything needs no marker and is not touched.
-pub fn record_new_key(vote_log_path: &Path) -> io::Result<()> {
-    if load_new_key(vote_log_path)? || !load_vote_log(vote_log_path)?.is_empty() {
-        return Ok(());
+fn is_new_key(mark: &[u8; 8]) -> bool {
+    mark == NEW_KEY_MARK || mark == STARTED_NEW_KEY_MARK
+}
+
+/// Marks the vote log as started, durably. The four fields and what an older marker
+/// says are kept; one without a record and without a marker, or an absent one, becomes
+/// an all-zero log whose marker says so. Written as a new file, so a crash leaves the
+/// old log or the marked one. A symbolic link is refused: the rename would replace the
+/// link and leave the log it names as it was.
+///
+/// Call once the start's checks of the journal have passed, before its first write
+/// there. If it fails the start must end.
+pub fn record_started(vote_log_path: &Path) -> io::Result<()> {
+    record_started_with_io(vote_log_path, &crate::view_entry::OsJournalIo)
+}
+
+fn record_started_with_io(
+    vote_log_path: &Path,
+    io: &dyn crate::view_entry::JournalIo,
+) -> io::Result<()> {
+    use crate::view_entry::JournalFile;
+    if std::fs::symlink_metadata(vote_log_path).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it is a symbolic link; the file itself must lie in the consensus directory",
+        ));
     }
-    write_vote_log_mark(vote_log_path, NEW_KEY_MARK)
+    let found = load_vote_log_mark(vote_log_path)?;
+    let record = load_vote_log_or_empty(vote_log_path)?;
+    let mark = match &found {
+        Some(mark) if STARTED_MARKS.contains(&mark) => {
+            // It may be from a start that ended before its last sync.
+            io.sync_data(JournalFile::VoteLog, &File::open(vote_log_path)?)?;
+            return io.sync_dir(JournalFile::VoteLog, vote_log_path);
+        }
+        Some(mark) if mark == JOURNAL_OPEN_MARK => STARTED_JOURNAL_OPEN_MARK,
+        Some(_) => STARTED_NEW_KEY_MARK,
+        None if record.is_empty() => STARTED_NO_LOG_MARK,
+        None => STARTED_MARK,
+    };
+    let mut bytes = Vec::with_capacity(VOTE_LOG_OPEN_BYTES as usize);
+    for field in [
+        record.last_voted_view,
+        record.last_commit_voted_view,
+        record.last_timeout_view,
+        record.vote_floor,
+    ] {
+        bytes.extend_from_slice(&field.to_le_bytes());
+    }
+    bytes.extend_from_slice(mark);
+    if let Some(parent) = vote_log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    replace_vote_log(io, vote_log_path, &bytes)?;
+    io.sync_dir(JournalFile::VoteLog, vote_log_path)
+}
+
+/// Puts a new file with `bytes` in the place of the vote log and returns its handle:
+/// temporary file, fdatasync, rename. The caller syncs the directory. A temporary file
+/// that a stop left behind is overwritten and never read.
+fn replace_vote_log(
+    io: &dyn crate::view_entry::JournalIo,
+    path: &Path,
+    bytes: &[u8],
+) -> io::Result<File> {
+    use crate::view_entry::JournalFile;
+    let tmp = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    io.write_at(JournalFile::NewVoteLog, &mut file, 0, bytes)?;
+    io.sync_data(JournalFile::NewVoteLog, &file)?;
+    crate::qualification_abort_at("vote_log_replacement_written");
+    io.rename(JournalFile::VoteLog, &tmp, path)?;
+    Ok(file)
+}
+
+/// Whether nothing says what the log is: absent, or without a record and without a
+/// marker, or marked so by a start that found it like that.
+fn holds_no_record(vote_log_path: &Path) -> io::Result<bool> {
+    let mark = load_vote_log_mark(vote_log_path)?;
+    Ok(mark.is_none_or(|mark| &mark == STARTED_NO_LOG_MARK)
+        && load_vote_log_or_empty(vote_log_path)?.is_empty())
+}
+
+/// [`FileVoteLog::mark_new_key`] on a log that nobody has open: a handle opened
+/// before would go on writing the replaced file.
+pub fn record_new_key(vote_log_path: &Path) -> io::Result<()> {
+    FileVoteLog::open(vote_log_path.to_owned())?.mark_new_key()
 }
 
 /// The journal of a Profile-1 start beside its snapshot. A vote is in the vote
@@ -978,41 +1079,10 @@ pub fn refuse_older_vote_log(
     }
 }
 
-/// Writes the journal-open marker into the vote log durably; a no-op when it
-/// is already there. Only an absent, empty or all-zero 32-byte log is marked
-/// (a log with any record refuses: the marker is for a start without a
-/// journal). Called before consensus starts, on a start whose journal is
-/// missing and whose plan is [`VoteFloorPlan::None`].
+/// [`FileVoteLog::mark_journal_open`] on a log that nobody has open: a handle opened
+/// before would go on writing the replaced file.
 pub fn record_journal_open(vote_log_path: &Path) -> io::Result<()> {
-    if load_journal_open(vote_log_path)? {
-        return Ok(());
-    }
-    if !load_vote_log(vote_log_path)?.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "vote log {} records votes; the journal-open marker is only for a start without a journal",
-                vote_log_path.display()
-            ),
-        ));
-    }
-    write_vote_log_mark(vote_log_path, JOURNAL_OPEN_MARK)
-}
-
-/// Writes an all-zero vote log with `mark`, durably.
-fn write_vote_log_mark(vote_log_path: &Path, mark: &[u8; 8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(vote_log_path)?;
-    let mut record = [0u8; VOTE_LOG_OPEN_BYTES as usize];
-    record[VOTE_LOG_BYTES as usize..].copy_from_slice(mark);
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&record)?;
-    file.sync_all()?;
-    n42_jmt::snapshot::sync_parent_directory(vote_log_path)
+    FileVoteLog::open(vote_log_path.to_owned())?.mark_journal_open()
 }
 
 /// AM43 rule 7: the operator floor knob. The name is shared with the test
@@ -1231,12 +1301,13 @@ pub fn refuse_votes_without_snapshot(
 /// signs again once it holds a commit above that floor (ruling 52 (h)).
 /// Call before the vote log is opened (opening creates it).
 ///
-/// Lost: the file is absent or empty (every start creates it before the first
-/// snapshot can be saved); or the log holds no vote and an earlier start
-/// abstained on it ([`n42_consensus::VOTE_FLOOR_UNKNOWN`]) without collecting
-/// a floor, whatever the snapshot records, because the key may have voted
-/// after it; or the log holds no vote and no floor while the snapshot records
-/// votes. A collected floor in the log ends it.
+/// Lost: the file is absent (every start creates it before the first snapshot can be
+/// saved), or empty, or all zero without an older marker that says why, also when an
+/// earlier start found it so; or the log holds no vote and an earlier start abstained on
+/// it ([`n42_consensus::VOTE_FLOOR_UNKNOWN`]) without collecting a floor, whatever the
+/// snapshot records, because the key may have voted after it; or the log holds no
+/// vote and no floor while the snapshot records votes. A collected floor in the log
+/// ends it.
 pub fn refuse_floor_for_lost_vote_log(
     vote_log_path: &Path,
     operator_floor: Option<u64>,
@@ -1245,11 +1316,7 @@ pub fn refuse_floor_for_lost_vote_log(
     let (Some(floor), Some(snapshot)) = (operator_floor, snapshot) else {
         return Ok(());
     };
-    let absent = match std::fs::metadata(vote_log_path) {
-        Ok(meta) => meta.len() == 0,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-        Err(error) => return Err(error),
-    };
+    let absent = holds_no_record(vote_log_path)?;
     let voted = snapshot
         .last_voted_view
         .max(snapshot.last_commit_voted_view);
@@ -1263,7 +1330,7 @@ pub fn refuse_floor_for_lost_vote_log(
         }
     }
     let lost = if absent {
-        "missing or empty"
+        "missing, empty or all zero"
     } else {
         "it holds no vote and no floor, or an earlier start abstained on it"
     };
@@ -1933,9 +2000,9 @@ pub fn load_timeout_count(vote_log_path: &Path) -> Option<(u64, u32)> {
     }
 }
 
-/// Persistent file-backed vote log: 32 bytes, fields overwritten in place. The
-/// journal-open marker makes it 40 bytes for good. The new-key marker is there
-/// only until the first record, which replaces the file (see `record_at`).
+/// Persistent file-backed vote log: four fields, overwritten in place, and in a
+/// started directory a marker behind them that stays ([`record_started`]). A record
+/// that ends what the marker says replaces the file (see `record_at`).
 /// It also writes the v1.4 entry record (`view_entry.bin`, see
 /// [`crate::view_entry`]) through the same I/O seam.
 pub struct FileVoteLog {
@@ -2066,8 +2133,8 @@ impl FileVoteLog {
     /// (the AM43 floor's [`n42_consensus::VOTE_FLOOR_UNKNOWN`]); the sentinel
     /// itself is written only over 0 or the sentinel.
     ///
-    /// A log with the new-key marker records nothing. Its first record replaces
-    /// the file by a 32-byte log without the marker ([`Self::replace_marked`]).
+    /// A record that ends what the marker says replaces the file by one with the
+    /// started marker ([`ends_mark`], [`Self::replace`]).
     fn record_at(
         &self,
         offset: u64,
@@ -2081,12 +2148,7 @@ impl FileVoteLog {
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
         use crate::view_entry::JournalFile;
         let log = &mut *guard;
-        if log.dir_unsynced {
-            self.io
-                .sync_dir(JournalFile::VoteLog, &self.path)
-                .map_err(map_io_err)?;
-            log.dir_unsynced = false;
-        }
+        self.sync_replaced(log).map_err(map_io_err)?;
         let mut stored = [0u8; 8];
         log.file
             .seek(SeekFrom::Start(offset))
@@ -2098,8 +2160,12 @@ impl FileVoteLog {
         let sentinel_over_value =
             replaceable == Some(view) && stored != 0 && replaceable != Some(stored);
         if !sentinel_over_value && (view >= stored || replaceable == Some(stored)) {
-            if view != 0 && marked_new(&mut log.file).map_err(map_io_err)? {
-                self.replace_marked(log, offset, view).map_err(map_io_err)?;
+            if ends_mark(&mut log.file, offset, view).map_err(map_io_err)? {
+                let mut bytes = read_vote_log(&mut log.file).map_err(map_io_err)?;
+                bytes[VOTE_LOG_BYTES as usize..].copy_from_slice(STARTED_MARK);
+                let at = offset as usize;
+                bytes[at..at + 8].copy_from_slice(&view.to_le_bytes());
+                self.replace(log, &bytes).map_err(map_io_err)?;
                 crate::qualification_abort_at(abort_point);
                 return Ok(());
             }
@@ -2121,48 +2187,100 @@ impl FileVoteLog {
         Ok(())
     }
 
-    /// Replaces a log with the new-key marker by a 32-byte one that holds `view`
-    /// at `offset`: temporary file, fsync, rename, fsync of the directory. A crash
-    /// leaves the marked empty log or the full record. Later records go to the
-    /// new file from the rename on, also when the directory cannot be synced: that
-    /// is an error here, and the next record syncs it first.
-    fn replace_marked(&self, log: &mut LogFile, offset: u64, view: u64) -> io::Result<()> {
-        let mut record = [0u8; VOTE_LOG_BYTES as usize];
-        log.file.seek(SeekFrom::Start(0))?;
-        log.file.read_exact(&mut record)?;
-        let at = offset as usize;
-        record[at..at + 8].copy_from_slice(&view.to_le_bytes());
+    /// Makes the operator's floor 0 durable. The floor field cannot hold it (0 is
+    /// "no floor"), so a log that is still all zero gets the new-key marker. Call
+    /// after floor 0 is journalled, which clears an abstention. A log that records
+    /// anything needs no marker and is not touched.
+    pub fn mark_new_key(&self) -> io::Result<()> {
+        self.mark(NEW_KEY_MARK).map(|_| ())
+    }
 
-        let tmp = self.path.with_extension("tmp");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(&record)?;
-        file.sync_all()?;
-        crate::qualification_abort_at("vote_log_replacement_written");
-        std::fs::rename(&tmp, &self.path)?;
-        log.file = file;
+    /// Writes the journal-open marker durably; a no-op when it is already there. Only
+    /// a log that records nothing is marked: the marker is for a start without a
+    /// journal. Called before consensus starts, on a start whose journal is missing
+    /// and whose plan is [`VoteFloorPlan::None`].
+    pub fn mark_journal_open(&self) -> io::Result<()> {
+        if self.mark(JOURNAL_OPEN_MARK)? {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "vote log {} records votes; the journal-open marker is only for a start without a journal",
+                self.path.display()
+            ),
+        ))
+    }
+
+    /// Puts `mark`, or its started form in a started log, into a log that records
+    /// nothing. Returns whether the log carries it now.
+    fn mark(&self, mark: &[u8; 8]) -> io::Result<bool> {
+        let mut log = self
+            .file
+            .lock()
+            .map_err(|e| io::Error::other(format!("vote log mutex poisoned: {e}")))?;
+        self.sync_replaced(&mut log)?;
+        let mut bytes = read_vote_log(&mut log.file)?;
+        let (fields, found) = bytes.split_at_mut(VOTE_LOG_BYTES as usize);
+        let started_form = match mark == JOURNAL_OPEN_MARK {
+            true => STARTED_JOURNAL_OPEN_MARK,
+            false => STARTED_NEW_KEY_MARK,
+        };
+        if found[..] == mark[..] || found[..] == started_form[..] {
+            return Ok(true);
+        }
+        if fields.iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+        let started = STARTED_MARKS.iter().any(|started| found[..] == started[..]);
+        found.copy_from_slice(if started { started_form } else { mark });
+        self.replace(&mut log, &bytes)?;
+        Ok(true)
+    }
+
+    /// Replaces the log by one with `bytes` ([`replace_vote_log`]) and syncs the
+    /// directory. A crash leaves the log as it was or the new one. Later records go to
+    /// the new file from the rename on, also when the directory cannot be synced: that
+    /// is an error here, and the next record syncs it first.
+    fn replace(&self, log: &mut LogFile, bytes: &[u8]) -> io::Result<()> {
+        log.file = replace_vote_log(self.io.as_ref(), &self.path, bytes)?;
         log.dir_unsynced = true;
         crate::qualification_abort_at("vote_log_replaced");
-        self.io
-            .sync_dir(crate::view_entry::JournalFile::VoteLog, &self.path)?;
-        log.dir_unsynced = false;
+        self.sync_replaced(log)
+    }
+
+    /// Syncs the directory if the log was replaced and that is not durable yet.
+    fn sync_replaced(&self, log: &mut LogFile) -> io::Result<()> {
+        if log.dir_unsynced {
+            self.io
+                .sync_dir(crate::view_entry::JournalFile::VoteLog, &self.path)?;
+            log.dir_unsynced = false;
+        }
         Ok(())
     }
 }
 
-/// Whether the open vote log carries the new-key marker.
-fn marked_new(file: &mut File) -> io::Result<bool> {
+/// The open log's four fields and its marker (zero: none).
+fn read_vote_log(file: &mut File) -> io::Result<[u8; VOTE_LOG_OPEN_BYTES as usize]> {
+    let mut bytes = [0u8; VOTE_LOG_OPEN_BYTES as usize];
+    let len = file.metadata()?.len().min(VOTE_LOG_OPEN_BYTES) as usize;
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut bytes[..len])?;
+    Ok(bytes)
+}
+
+/// Whether the record of `view` at `offset` ends what the open log's marker says. "No
+/// log was found" ends with any record. "This key starts new" ends with the first
+/// signature or an abstention; a floor keeps it.
+fn ends_mark(file: &mut File, offset: u64, view: u64) -> io::Result<bool> {
     if file.metadata()?.len() != VOTE_LOG_OPEN_BYTES {
         return Ok(false);
     }
     let mut mark = [0u8; 8];
     file.seek(SeekFrom::Start(VOTE_LOG_BYTES))?;
     file.read_exact(&mut mark)?;
-    Ok(&mark == NEW_KEY_MARK)
+    let floor = offset == VOTE_LOG_FLOOR_OFFSET && view != n42_consensus::VOTE_FLOOR_UNKNOWN;
+    Ok(&mark == STARTED_NO_LOG_MARK || (is_new_key(&mark) && view != 0 && !floor))
 }
 
 impl VoteLogWriter for FileVoteLog {
@@ -2646,9 +2764,8 @@ mod tests {
                 _ => log.record_timeout(41).unwrap(),
             }
             assert!(refused(&voted) && refused(&commit_voted), "{step}");
-            // After an abstaining start the snapshot's silence proves nothing:
-            // the key may have voted after it.
-            assert_eq!(refused(&quiet), step > 0, "{step}");
+            // The snapshot's silence proves nothing: the key may have voted after it.
+            assert!(refused(&quiet), "{step}");
         }
         let error = refuse_floor_for_lost_vote_log(&path, Some(5000), Some(&voted))
             .unwrap_err()
@@ -2903,10 +3020,10 @@ mod tests {
         path
     }
 
-    /// The first record of any kind leaves an ordinary 32-byte log without the
-    /// marker, which older readers take, and later records are in that file.
+    /// The first signature of any kind, or an abstention, leaves a log with the
+    /// started marker, and later records are in that file. A floor keeps the marker.
     #[test]
-    fn the_first_record_ends_the_new_key_marker() {
+    fn the_first_signature_ends_the_new_key_marker() {
         type Record = fn(&FileVoteLog, u64) -> ConsensusResult<()>;
         let kinds: [(usize, Record); 4] = [
             (0, |log, view| log.record_vote(view)),
@@ -2918,10 +3035,15 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = marked_log(&dir);
             let log = FileVoteLog::open(path.clone()).unwrap();
-            // Floor 0 is no record.
+            // 0 is no record, of any kind.
             log.record_vote_floor(0).unwrap();
+            record(&log, 0).unwrap();
             assert!(load_new_key(&path).unwrap());
-            let mut expected = [0u8; 32];
+            let mut expected = [0u8; 40];
+            expected[32..].copy_from_slice(match offset {
+                24 => b"N42NEWK1",
+                _ => b"N42STRT1",
+            });
             for view in [5u64, 9] {
                 record(&log, view).unwrap();
                 expected[offset..offset + 8].copy_from_slice(&view.to_le_bytes());
@@ -2931,7 +3053,507 @@ mod tests {
             log.record_timeout(11).unwrap();
             assert_eq!(load_vote_log(&path).unwrap().last_timeout_view, 11);
             assert!(!load_new_key(&path).unwrap());
+            assert_eq!(&std::fs::read(&path).unwrap()[32..], b"N42STRT1");
             assert!(!path.with_extension("tmp").exists());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = marked_log(&dir);
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+            .unwrap();
+        assert!(!load_new_key(&path).unwrap());
+        assert_eq!(&std::fs::read(&path).unwrap()[32..], b"N42STRT1");
+    }
+
+    fn is_started(path: &Path) -> bool {
+        let bytes = std::fs::read(path).unwrap();
+        bytes.len() == 40 && STARTED_MARKS.iter().any(|mark| bytes[32..] == mark[..])
+    }
+
+    /// Whatever a start can find is marked with its fields kept, and every rule reads
+    /// it as before: journal, floor plan, loss, lost log, markers.
+    #[test]
+    fn a_started_log_is_read_as_before() {
+        const UNKNOWN: u64 = n42_consensus::VOTE_FLOOR_UNKNOWN;
+        let log = |fields: [u64; 4], mark: &[u8]| {
+            let mut bytes = fields.map(u64::to_le_bytes).concat();
+            bytes.extend_from_slice(mark);
+            Some(bytes)
+        };
+        let logs = [
+            (None, b"N42STRL1"),
+            (Some(Vec::new()), b"N42STRL1"),
+            (log([0, 0, 0, 0], b""), b"N42STRL1"),
+            (log([5, 4, 7, 0], b""), b"N42STRT1"),
+            (log([0, 0, 0, 12], b""), b"N42STRT1"),
+            (log([5, 4, 7, 12], b""), b"N42STRT1"),
+            (log([0, 0, 0, UNKNOWN], b""), b"N42STRT1"),
+            (log([0, 0, 7, UNKNOWN], b""), b"N42STRT1"),
+            (log([0, 0, 0, 0], b"N42OPEN1"), b"N42STRO1"),
+            (log([5, 4, 7, 12], b"N42OPEN1"), b"N42STRO1"),
+            (log([0, 0, 0, 0], b"N42NEWK1"), b"N42STRN1"),
+        ];
+        let quiet = genesis_snapshot(40);
+        let mut voted = genesis_snapshot(40);
+        voted.last_voted_view = 39;
+        let losses = [
+            None,
+            Some(VoteRecordLoss::Abstaining(1)),
+            Some(VoteRecordLoss::Abstaining(9)),
+            Some(VoteRecordLoss::Floor(12)),
+        ];
+        for (found, mark) in &logs {
+            for loss in losses {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("vote_log.bin");
+                if let Some(bytes) = found {
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                if let Some(loss) = loss {
+                    store_vote_record_loss(&path, loss).unwrap();
+                }
+                let read = || {
+                    let journal = classify_journal(&path).unwrap();
+                    let floors = [None, Some(0), Some(6), Some(13)];
+                    (
+                        journal,
+                        floors.map(|floor| plan_vote_floor(journal, floor, true)),
+                        floors.map(|floor| refuse_older_vote_log(&path, floor).is_ok()),
+                        [None, Some(&quiet), Some(&voted)].map(|snapshot| {
+                            (
+                                refuse_votes_without_snapshot(&path, snapshot).is_ok(),
+                                floors.map(|floor| {
+                                    refuse_floor_for_lost_vote_log(&path, floor, snapshot).is_ok()
+                                }),
+                            )
+                        }),
+                        refuse_cut_vote_log(&path).is_ok(),
+                        refuse_missing_lock_file(&path).is_ok(),
+                        floors.map(|floor| {
+                            let asked = begin_vote_floor_request(&path, journal, floor).is_ok();
+                            finish_vote_floor_request(&path).unwrap();
+                            let stored = || {
+                                Ok(StoredViews {
+                                    block: Some(10),
+                                    ..Default::default()
+                                })
+                            };
+                            let start = check_stored_views(&path, journal, floor, true, stored);
+                            (asked, start.ok())
+                        }),
+                        (
+                            load_new_key(&path).unwrap(),
+                            load_journal_open(&path).unwrap(),
+                        ),
+                    )
+                };
+                let before = read();
+                record_started(&path).unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                let mut kept = found.clone().unwrap_or_default();
+                kept.resize(32, 0);
+                assert_eq!(&bytes[..32], &kept[..32]);
+                assert_eq!(&bytes[32..], &mark[..]);
+                assert!(is_started(&path));
+                assert_eq!(read(), before, "{found:?} {loss:?}");
+                assert!(!path.with_extension("tmp").exists());
+                // The second start changes nothing, and no record takes the marker away.
+                record_started(&path).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                let log = FileVoteLog::open(path.clone()).unwrap();
+                for floor in [0, 21] {
+                    log.record_vote_floor(floor).unwrap();
+                    assert!(is_started(&path));
+                }
+                log.record_vote(22).unwrap();
+                log.record_commit_vote(23).unwrap();
+                log.record_timeout(24).unwrap();
+                assert!(is_started(&path));
+                let record = VoteLogRecord {
+                    last_voted_view: 22,
+                    last_commit_voted_view: 23,
+                    last_timeout_view: 24,
+                    vote_floor: 21,
+                };
+                assert_eq!(load_vote_log(&path).unwrap(), record);
+            }
+        }
+    }
+
+    /// A start that signs nothing left 32 zero bytes, and a snapshot without votes is
+    /// beside them: a lost record, at every start. No floor is accepted and the start
+    /// abstains, until it has collected a floor. An older marker says what the zeros are.
+    #[test]
+    fn an_all_zero_log_beside_a_snapshot_is_lost_at_every_start() {
+        let snapshot = genesis_snapshot(40);
+        for own_marker in [None, Some(NEW_KEY_MARK), Some(JOURNAL_OPEN_MARK)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vote_log.bin");
+            let mut zero = vec![0u8; 32];
+            zero.extend_from_slice(own_marker.map_or(&[][..], |mark| &mark[..]));
+            std::fs::write(&path, &zero).unwrap();
+            for start in 0..3 {
+                refuse_floor_for_lost_vote_log(&path, None, Some(&snapshot)).unwrap();
+                for floor in [0, 41, 5000] {
+                    let refused =
+                        refuse_floor_for_lost_vote_log(&path, Some(floor), Some(&snapshot));
+                    assert_eq!(refused.is_err(), own_marker.is_none(), "{start} {floor}");
+                }
+                if own_marker.is_none() {
+                    let journal = classify_journal(&path).unwrap();
+                    let journal = journal_beside_snapshot(journal, Some(&snapshot));
+                    assert_eq!(journal, JournalState::Missing);
+                    let plan = plan_vote_floor(journal, None, true);
+                    assert_eq!(plan, VoteFloorPlan::Abstain);
+                }
+                record_started(&path).unwrap();
+                if own_marker.is_none() {
+                    assert_eq!(&std::fs::read(&path).unwrap()[32..], b"N42STRL1");
+                }
+            }
+            if own_marker.is_some() {
+                continue;
+            }
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            let refused =
+                || refuse_floor_for_lost_vote_log(&path, Some(5000), Some(&snapshot)).is_err();
+            log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
+                .unwrap();
+            assert!(refused());
+            log.record_vote_floor(60).unwrap();
+            assert!(!refused());
+        }
+    }
+
+    /// Floor 0 in a new directory, stopped between its record and the new-key marker: the
+    /// next start abstains without the flag, and takes it again.
+    #[test]
+    fn a_stop_before_the_new_key_marker_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        record_started(&path).unwrap();
+        let log = FileVoteLog::open(path.clone()).unwrap();
+        log.record_vote_floor(0).unwrap();
+        drop(log);
+        assert_eq!(&std::fs::read(&path).unwrap()[32..], b"N42STRT1");
+        record_started(&path).unwrap();
+        let journal = classify_journal(&path).unwrap();
+        assert_eq!(journal, JournalState::Missing);
+        assert_eq!(plan_vote_floor(journal, None, true), VoteFloorPlan::Abstain);
+        assert_eq!(
+            plan_vote_floor(journal, Some(0), true),
+            VoteFloorPlan::Floor(0)
+        );
+        record_new_key(&path).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[32..], b"N42STRN1");
+        assert_ne!(classify_journal(&path).unwrap(), JournalState::Missing);
+    }
+
+    /// The new-key marker beside a floor changes no rule: the floor is the record.
+    #[test]
+    fn the_new_key_marker_beside_a_floor_says_nothing() {
+        let mut voted = genesis_snapshot(40);
+        voted.last_voted_view = 39;
+        let losses = [
+            None,
+            Some(VoteRecordLoss::Abstaining(9)),
+            Some(VoteRecordLoss::Floor(12)),
+            Some(VoteRecordLoss::Floor(30)),
+        ];
+        for loss in losses {
+            let read = |mark: &[u8]| {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("vote_log.bin");
+                let mut bytes = [0u64, 0, 0, 21].map(u64::to_le_bytes).concat();
+                bytes.extend_from_slice(mark);
+                std::fs::write(&path, bytes).unwrap();
+                if let Some(loss) = loss {
+                    store_vote_record_loss(&path, loss).unwrap();
+                }
+                let journal = classify_journal(&path).unwrap();
+                [None, Some(0), Some(25), Some(40)].map(|floor| {
+                    let stored = || {
+                        Ok(StoredViews {
+                            block: Some(30),
+                            ..Default::default()
+                        })
+                    };
+                    (
+                        journal_beside_snapshot(journal, Some(&voted)),
+                        plan_vote_floor(journal, floor, true),
+                        refuse_older_vote_log(&path, floor).is_ok(),
+                        refuse_floor_for_lost_vote_log(&path, floor, Some(&voted)).is_ok(),
+                        check_stored_views(&path, journal, floor, true, stored).ok(),
+                    )
+                })
+            };
+            assert_eq!(read(STARTED_NEW_KEY_MARK), read(STARTED_MARK), "{loss:?}");
+        }
+    }
+
+    /// A missing, 0-byte or all-zero log beside a lock file, and one of 1 to 31 bytes beside
+    /// anything: a member's start is refused before the marker, with and without a floor or
+    /// a snapshot, and writes nothing. The checks are those of the start, in its order.
+    #[test]
+    fn a_log_without_a_record_beside_a_lock_is_refused_and_nothing_is_written() {
+        let snapshot = genesis_snapshot(40);
+        let start = |path: &Path, floor, snapshot: Option<&ConsensusSnapshot>| {
+            refuse_restore_corruption_marker(path).map_err(io::Error::other)?;
+            refuse_cut_vote_log(path)?;
+            classify_journal(path)?;
+            refuse_votes_without_snapshot(path, snapshot)?;
+            refuse_missing_lock_file(path).map_err(io::Error::other)?;
+            refuse_older_vote_log(path, floor)?;
+            refuse_floor_for_lost_vote_log(path, floor, snapshot)?;
+            record_started(path)
+        };
+        let logs = (0..=32).map(Some).chain([None]);
+        for (log, locked) in logs.flat_map(|log| [(log, true), (log, false)]) {
+            for floor in [None, Some(0), Some(5000)] {
+                for snapshot in [None, Some(&snapshot)] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("vote_log.bin");
+                    if locked {
+                        let other = dir.path().join("other.bin");
+                        let log = FileVoteLog::open(other.clone()).unwrap();
+                        log.record_lock(&lock_at(4)).unwrap();
+                        drop(log);
+                        std::fs::remove_file(other).unwrap();
+                    }
+                    if let Some(len) = log {
+                        std::fs::write(&path, vec![0u8; len]).unwrap();
+                    }
+                    let files = || -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+                        (std::fs::read_dir(dir.path()).unwrap())
+                            .map(|entry| entry.unwrap().path())
+                            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+                            .collect()
+                    };
+                    let before = files();
+                    let refused = start(&path, floor, snapshot).is_err();
+                    let at = format!("{log:?} {locked} {floor:?} {}", snapshot.is_some());
+                    let lost = floor.is_some() && snapshot.is_some();
+                    let cut = log.is_some_and(|len| (1..32).contains(&len));
+                    assert_eq!(refused, locked || lost || cut, "{at}");
+                    assert_eq!(files() == before, refused, "{at}");
+                }
+            }
+        }
+    }
+
+    /// A vote log that is a symbolic link is not replaced.
+    #[test]
+    fn a_link_in_the_place_of_the_log_is_not_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let elsewhere = dir.path().join("elsewhere.bin");
+        let old = 5u64.to_le_bytes().repeat(4);
+        std::fs::write(&elsewhere, &old).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let error = record_started(&path).unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), old);
+        assert!(path.is_symlink());
+    }
+
+    /// A start in an empty directory that ended before it had a floor leaves a lost
+    /// log behind, not one that a floor is accepted for. Its floor ends that.
+    #[test]
+    fn a_log_made_by_a_start_that_got_no_further_is_still_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let snapshot = genesis_snapshot(40);
+        let refused =
+            || refuse_floor_for_lost_vote_log(&path, Some(5000), Some(&snapshot)).is_err();
+        assert!(refused());
+        for _ in 0..2 {
+            record_started(&path).unwrap();
+            drop(FileVoteLog::open(path.clone()).unwrap());
+            assert!(refused());
+        }
+        FileVoteLog::open(path.clone())
+            .unwrap()
+            .record_vote_floor(0)
+            .unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[32..], b"N42STRT1");
+        assert!(!refused());
+    }
+
+    /// The two older markers written after the start's: same meaning, and the log stays
+    /// a started one.
+    #[test]
+    fn the_older_markers_have_a_started_form() {
+        type Mark = fn(&FileVoteLog) -> io::Result<()>;
+        type Marked = fn(&Path) -> io::Result<bool>;
+        let markers: [(Mark, Marked, &[u8]); 2] = [
+            (FileVoteLog::mark_new_key, load_new_key, b"N42STRN1"),
+            (
+                FileVoteLog::mark_journal_open,
+                load_journal_open,
+                b"N42STRO1",
+            ),
+        ];
+        for (mark, marked, bytes) in markers {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vote_log.bin");
+            record_started(&path).unwrap();
+            assert!(!marked(&path).unwrap());
+            let log = FileVoteLog::open(path.clone()).unwrap();
+            for _ in 0..2 {
+                mark(&log).unwrap();
+                record_started(&path).unwrap();
+                assert!(marked(&path).unwrap());
+                assert_eq!(&std::fs::read(&path).unwrap()[32..], bytes);
+            }
+            // A floor keeps it, and goes to the file that has the marker now.
+            log.record_vote_floor(9).unwrap();
+            assert!(marked(&path).unwrap());
+            assert_eq!(load_vote_log(&path).unwrap().vote_floor, 9);
+        }
+        // A lock beside an all-zero started log is as partial as without the marker.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        record_started(&path).unwrap();
+        FileVoteLog::open(path.clone())
+            .unwrap()
+            .record_lock(&lock_at(4))
+            .unwrap();
+        let error = classify_journal(&path).unwrap_err().to_string();
+        assert!(error.contains("partial (AM43)"), "{error}");
+    }
+
+    /// A cut at each step of every write that replaces the log, in the order of the
+    /// calls. Nothing is renamed before it is synced, and nothing is reported as done
+    /// before the directory is synced. Up to the rename the old log is there, after it
+    /// either may be; the next start goes on from both, whatever the temporary file is.
+    #[test]
+    fn a_cut_at_any_step_leaves_the_old_log_or_the_new_one() {
+        use crate::view_entry::{JournalFile, JournalOp, OsJournalIo, RecordingIo};
+        type Step = fn(&Path, std::sync::Arc<RecordingIo>) -> io::Result<()>;
+        fn log(path: &Path, io: std::sync::Arc<RecordingIo>) -> FileVoteLog {
+            FileVoteLog::open_with_io(path.to_owned(), io).unwrap()
+        }
+        let new_key = |mark: &[u8]| [&[0u8; 32][..], mark].concat();
+        let record = [5u64, 4, 7, 12].map(u64::to_le_bytes).concat();
+        let steps: [(&str, Option<Vec<u8>>, Step); 5] = [
+            ("start, no log", None, |path, io| {
+                record_started_with_io(path, io.as_ref())
+            }),
+            ("start, record", Some(record), |path, io| {
+                record_started_with_io(path, io.as_ref())
+            }),
+            ("new key", Some(new_key(b"N42STRT1")), |path, io| {
+                log(path, io).mark_new_key()
+            }),
+            ("journal open", Some(new_key(b"N42STRT1")), |path, io| {
+                log(path, io).mark_journal_open()
+            }),
+            ("first signature", Some(new_key(b"N42STRN1")), |path, io| {
+                log(path, io).record_vote(9).map_err(io::Error::other)
+            }),
+        ];
+        for (name, old, step) in steps {
+            let found = |dir: &tempfile::TempDir| {
+                let path = dir.path().join("vote_log.bin");
+                if let Some(bytes) = &old {
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                path
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = found(&dir);
+            let io = std::sync::Arc::new(RecordingIo::new());
+            step(&path, io.clone()).unwrap();
+            let new = std::fs::read(&path).unwrap();
+            assert_eq!(
+                io.ops(),
+                [
+                    JournalOp::Write {
+                        file: JournalFile::NewVoteLog,
+                        offset: 0,
+                        bytes: new.clone(),
+                    },
+                    JournalOp::SyncData(JournalFile::NewVoteLog),
+                    JournalOp::Rename(JournalFile::VoteLog),
+                    JournalOp::SyncDir(JournalFile::VoteLog),
+                ],
+                "{name}"
+            );
+
+            // Before the write, the fsync, the rename and the directory sync.
+            for done in 0..4 {
+                let dir = tempfile::tempdir().unwrap();
+                let path = found(&dir);
+                let tmp = path.with_extension("tmp");
+                let io = std::sync::Arc::new(RecordingIo::crashing_after(done, true));
+                assert!(step(&path, io.clone()).is_err(), "{name} {done}");
+                assert_eq!(io.ops().len(), done);
+                let on_disk = std::fs::read(&path).ok();
+                let expected = match done {
+                    3 => Some(new.clone()),
+                    _ => old.clone(),
+                };
+                assert_eq!(on_disk, expected, "{name} {done}");
+                assert_eq!(tmp.exists(), done < 3);
+
+                // Unsynced, the temporary file may hold anything; the rename may be lost.
+                let left = [
+                    None,
+                    Some(Vec::new()),
+                    Some(new[..20].to_vec()),
+                    Some(vec![0; 40]),
+                ];
+                for log in [old.clone(), on_disk] {
+                    for left in &left {
+                        for (path, bytes) in [(&path, &log), (&tmp, left)] {
+                            let _ = std::fs::remove_file(path);
+                            if let Some(bytes) = bytes {
+                                std::fs::write(path, bytes).unwrap();
+                            }
+                        }
+                        let before = classify_journal(&path).unwrap();
+                        record_started_with_io(&path, &OsJournalIo).unwrap();
+                        assert_eq!(classify_journal(&path).unwrap(), before, "{name} {done}");
+                        assert!(is_started(&path));
+                        step(&path, std::sync::Arc::new(RecordingIo::new())).unwrap();
+                        let read = |bytes: &[u8]| {
+                            let copy = dir.path().join("copy.bin");
+                            std::fs::write(&copy, bytes).unwrap();
+                            load_vote_log(&copy).unwrap()
+                        };
+                        assert_eq!(load_vote_log(&path).unwrap(), read(&new), "{name} {done}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A marker that cannot be written is an error and leaves the log as it was; so
+    /// does a crash before the rename. A damaged log is never marked over.
+    #[test]
+    fn a_failed_started_marker_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let tmp = path.with_extension("tmp");
+        let old = 5u64.to_le_bytes().repeat(4);
+        std::fs::write(&path, &old).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(record_started(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::write(&tmp, [7u8; 50]).unwrap();
+        let before = classify_journal(&path).unwrap();
+        record_started(&path).unwrap();
+        assert_eq!(classify_journal(&path).unwrap(), before);
+        assert!(!tmp.exists());
+
+        let mut unknown = std::fs::read(&path).unwrap();
+        assert_eq!(unknown.len(), 40);
+        unknown[39] ^= 1;
+        for damaged in [&unknown[..], &unknown[..36], &unknown[..5]] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(record_started(&path).is_err(), "{} bytes", damaged.len());
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
         }
     }
 
@@ -2958,7 +3580,7 @@ mod tests {
         log.record_vote(5).unwrap();
         assert!(!tmp.exists());
         assert_eq!(load_vote_log(&path).unwrap().last_voted_view, 5);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+        assert_eq!(&std::fs::read(&path).unwrap()[32..], b"N42STRT1");
     }
 
     /// The directory sync after the rename fails: the vote is refused, the next
@@ -2993,7 +3615,43 @@ mod tests {
         log.record_vote(7).unwrap();
         assert_eq!(io.synced.load(SeqCst), 1, "once");
         assert_eq!(load_vote_log(&path).unwrap().last_voted_view, 7);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+        assert_eq!(&std::fs::read(&path).unwrap()[32..], b"N42STRT1");
+
+        // A marker that is there already is not reported as done either.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        record_started(&path).unwrap();
+        let log = FileVoteLog::open_with_io(path.clone(), io.clone()).unwrap();
+        io.broken.store(true, SeqCst);
+        assert!(log.mark_new_key().is_err());
+        assert!(load_new_key(&path).unwrap());
+        assert!(log.mark_new_key().is_err());
+        io.broken.store(false, SeqCst);
+        log.mark_new_key().unwrap();
+        assert_eq!(io.synced.load(SeqCst), 2);
+    }
+
+    /// The last start may have ended before its last sync: the next one syncs the marked
+    /// log and its directory again, and ends if it cannot.
+    #[test]
+    fn a_marked_log_is_synced_again_at_the_next_start() {
+        use crate::view_entry::{JournalFile, JournalOp, RecordingIo};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        record_started(&path).unwrap();
+        let io = RecordingIo::new();
+        record_started_with_io(&path, &io).unwrap();
+        assert_eq!(
+            io.ops(),
+            [
+                JournalOp::SyncData(JournalFile::VoteLog),
+                JournalOp::SyncDir(JournalFile::VoteLog),
+            ]
+        );
+        for done in 0..2 {
+            let io = RecordingIo::crashing_after(done, false);
+            assert!(record_started_with_io(&path, &io).is_err(), "{done}");
+        }
     }
 
     /// A marker cut off by a crash is refused, and the error says what to do.

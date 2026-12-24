@@ -50,6 +50,8 @@
   - `vote_log_rejects_corrupt_lengths` covers 39/40-without-mark/41.
 
 ## Downgrade note
+(Since devlog-308 every start that may sign marks the log, whatever its plan; what follows is the state before.)
+
 Pin 675a9448 refuses a 40-byte vote log cleanly ("invalid vote log length 40; expected 8, 16, 24 or 32 bytes"). A
 directory started with plan `None` on this build therefore cannot run on the pin. Profile-1 validators on chain
 94 take plan `Floor`/`Abstain`, are never marked, and keep 32-byte logs. (Since devlog-294 a Profile-1 validator started

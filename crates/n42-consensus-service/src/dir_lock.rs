@@ -10,6 +10,7 @@
 use std::{
     fs::{File, OpenOptions, TryLockError},
     io,
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -34,10 +35,48 @@ pub fn hold_for_process_life(data_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Makes the directory entries on the way to `dir` durable: a directory that was just
+/// created is lost with everything in it if the power goes before the one above it is
+/// synced. All of them on this filesystem (a mount point is not made here), and at
+/// every call, since an earlier start may have been stopped between creating and
+/// syncing. One that this user may not open for reading is passed over with a WARN line.
+pub fn sync_directories_above(dir: &Path) -> io::Result<()> {
+    sync_above(dir, |above| File::open(above)?.sync_all())
+}
+
+fn sync_above(dir: &Path, sync: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    // The real path: what a link names is created below the target.
+    let dir = std::fs::canonicalize(dir)?;
+    let device = std::fs::metadata(&dir)?.dev();
+    for above in dir.ancestors().skip(1) {
+        if std::fs::metadata(above)?.dev() != device {
+            break;
+        }
+        match sync(above) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                tracing::warn!(
+                    target: "n42::cl::vote_log",
+                    directory = %above.display(),
+                    "a directory above cannot be opened and is not synced: if this node just \
+                     created the one below it, sync the disk once"
+                );
+            }
+            Err(e) => {
+                let what = format!("cannot sync the directory {}: {e}", above.display());
+                return Err(io::Error::new(e.kind(), what));
+            }
+            Ok(()) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Takes the consensus directory for a tool that writes there and ends: the
 /// lock lasts as long as the returned value lives.
 pub fn take(data_dir: &Path) -> io::Result<Held> {
     std::fs::create_dir_all(data_dir)?;
+    // Before anything is written there, so before anything is signed.
+    sync_directories_above(data_dir)?;
     let path = data_dir.join(LOCK_FILE);
     let failed = |kind, what: String| {
         io::Error::new(
@@ -174,6 +213,65 @@ mod tests {
         file.try_lock().unwrap();
         let refused = take(dir.path()).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn every_directory_above_is_synced_and_a_failure_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("a/b/consensus");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let synced = std::cell::RefCell::new(Vec::new());
+        sync_above(&data_dir, |above| {
+            synced.borrow_mut().push(above.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        let synced = synced.into_inner();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(synced[0], real.join("a/b"));
+        assert_eq!(synced[1], real.join("a"));
+        assert_eq!(synced[2], real);
+        for bad in &synced {
+            let fail = |kind: io::ErrorKind| {
+                sync_above(&data_dir, |above| match above == bad {
+                    true => Err(kind.into()),
+                    false => Ok(()),
+                })
+            };
+            assert!(fail(io::ErrorKind::Other).is_err());
+            fail(io::ErrorKind::PermissionDenied).unwrap();
+        }
+        // The real call, on directories that `take` makes.
+        let made = dir.path().join("c/d/consensus");
+        drop(take(&made).unwrap());
+        assert!(made.join(LOCK_FILE).exists());
+        let source = include_str!("dir_lock.rs");
+        let body = &source[source.find("pub fn take(").unwrap()..];
+        let synced = body.find("sync_directories_above(data_dir)?;").unwrap();
+        assert!(synced < body.find("data_dir.join(LOCK_FILE)").unwrap());
+    }
+
+    /// The directories above the target of a link, and none on another filesystem.
+    #[test]
+    fn the_real_directories_of_one_filesystem_are_synced() {
+        let above = |dir: &Path| {
+            let synced = std::cell::RefCell::new(Vec::new());
+            sync_above(dir, |above| {
+                synced.borrow_mut().push(above.to_owned());
+                Ok(())
+            })
+            .unwrap();
+            synced.into_inner()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("a/b");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(above(&link), above(&real));
+        assert_eq!(above(&link)[0], real.parent().unwrap());
+        // `/proc` is a mount point.
+        assert_eq!(above(Path::new("/proc/self")), [Path::new("/proc")]);
     }
 
     #[test]
