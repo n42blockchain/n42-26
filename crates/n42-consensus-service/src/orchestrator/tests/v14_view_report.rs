@@ -23,6 +23,7 @@ use n42_primitives::consensus::{
 
 mod arrived;
 mod halts;
+mod lock_alone;
 mod lost_records;
 mod withheld_certificate;
 
@@ -453,7 +454,10 @@ fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<No
     let snapshot = p::load_consensus_state(&state).map_err(text)?;
     p::refuse_restore_corruption_marker(&path)?;
     p::refuse_cut_vote_log(&path).map_err(text)?;
-    let journal = classify_journal(&path).map_err(text)?;
+    let p::JournalAtStart {
+        state: journal,
+        lock_alone,
+    } = p::classify_journal_at_start(&path, operator_floor, true).map_err(text)?;
     p::refuse_votes_without_snapshot(&path, snapshot.as_ref()).map_err(text)?;
     p::refuse_missing_lock_file(&path)?;
     let journal = p::journal_beside_snapshot(journal, snapshot.as_ref());
@@ -497,7 +501,9 @@ fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<No
         log.clone(),
     );
     engine.set_timeout_floor(record.last_timeout_view);
-    match checked.hold(plan_vote_floor(checked.journal, operator_floor, true)) {
+    let plan = checked.hold(plan_vote_floor(checked.journal, operator_floor, true));
+    p::refuse_signing_with_a_lock_alone(lock_alone, plan).map_err(text)?;
+    match plan {
         VoteFloorPlan::Abstain => {
             begin_abstention(&mut engine, log.as_ref(), &path, 0, view).map_err(text)?;
         }

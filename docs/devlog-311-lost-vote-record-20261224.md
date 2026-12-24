@@ -15,8 +15,8 @@ aside count as well. A directory that cannot be read is refused; one that is not
 
 Not chosen: an import that needs a wholly empty directory. The epoch schedule is an input that people put there before.
 
-Tests: `an_unlisted_next_block_is_refused`, `cp1_init_refuses_every_file_of_a_node`. The second one takes the names from the
-writers (vote log, floor request, lock, view entry, halt, block journal, header store), so a new file of theirs is asked for.
+Test: `cp1_init_refuses_every_file_of_a_node`. It takes the names from the writers (vote log, floor request, lock, view
+entry, halt, block journal, header store), so a new file of theirs is asked for.
 
 ## Step 2: the lines of a stop
 
@@ -43,3 +43,28 @@ places below gossip, before the id is noted. `service/own_key_tests.rs` shows th
 places with false messages, then brings the true one first of all; an honest peer passes on the same bytes, and the node is
 shown the view. Gossip tells the other peers to keep back a message longer than 1024 bytes before it looks at who brought
 it; the second test holds that no signed message is that long (the longest is a proposal, about 750 bytes with 500 members).
+
+## Step 3: a lock without its vote record
+
+A durable lock beside a lost vote log shows that the key took part, not what it signed. The start was refused as "partial";
+a member can do better, since its lock is whole.
+
+| Vote log beside the lock | Profile-1 member of a set with others | Any other node |
+|---|---|---|
+| absent, 0 bytes, all zero, or marked by a start that found no log | keeps the lock, signs nothing, waits | refused as partial |
+| the same, and a floor from the operator (0 too) | refused, nothing is written | refused as partial |
+| cut off, damaged, an unknown marker; or a damaged lock | refused | refused |
+
+- `persistence::classify_journal_at_start` decides this before the first write. `classify_journal` is as strict as before.
+- The wait is the one of any lost record: `vote_record_loss` first, then the mark in the vote log. The highest view known here
+  counts the lock's view, so the floor is above it, and the restored lock stays in force.
+- A floor is refused because nothing here can check it against what the key signed.
+- `refuse_signing_with_a_lock_alone` stands behind it: if the plan of such a start is anything but to wait, the start ends.
+- The WARN line names the view and the block of the lock.
+
+Tests, all in `v14_view_report/lock_alone.rs`; the order of the checks in the node's start is held by
+`a_start_with_a_lost_file_keeps_the_lock_and_the_view_bound`.
+
+## State
+
+Steps 1 to 3 are done. Next: the file form of a wait, so that a floor and the reason of a wait outlive a restart.

@@ -3102,9 +3102,24 @@ fn main() {
             persistence::refuse_cut_vote_log(&vote_log_path)
                 .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
         }
+        let operator_vote_floor =
+            persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
         // AM43: classify the consensus journal before opening the vote log
-        // (opening creates it). A damaged or partial journal stops here.
-        let journal_state = persistence::classify_journal(&vote_log_path).map_err(|e| {
+        // (opening creates it). A damaged journal stops here, and so does a lock
+        // without its vote record, unless this member can wait.
+        let may_wait = profile1_node
+            && !observer_mode
+            && !follower_mode
+            && initial_validator_set.len() > 1;
+        let persistence::JournalAtStart {
+            state: journal_state,
+            lock_alone,
+        } = persistence::classify_journal_at_start(
+            &vote_log_path,
+            operator_vote_floor,
+            may_wait,
+        )
+        .map_err(|e| {
             eyre::eyre!(
                 "refusing to start: consensus journal beside {} is unreadable or partial: {e}",
                 vote_log_path.display()
@@ -3123,8 +3138,6 @@ fn main() {
         } else {
             journal_state
         };
-        let operator_vote_floor =
-            persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
         // A vote log from before the loss of this key's record does not end the
         // abstention (nothing is created yet, so a refusal changes nothing).
         // A follower journals a floor too, the operator's or the old log's, so
@@ -5301,6 +5314,8 @@ fn main() {
                 };
                 persistence::check_cp1_vote_floor(vote_floor_plan, journal_state, cp1_q)
                     .map_err(|e| eyre::eyre!("{e}"))?;
+                persistence::refuse_signing_with_a_lock_alone(lock_alone, vote_floor_plan)
+                    .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
                 match vote_floor_plan {
                     persistence::VoteFloorPlan::Floor(floor) => {
                         vote_log.record_vote_floor(floor).map_err(|e| {
@@ -7096,7 +7111,21 @@ mod am50_start_guard_tests {
                 .trim_end()
                 .ends_with("if profile1_node && !observer_mode {")
         );
-        assert!(cut < body.find("persistence::classify_journal(").unwrap());
+        let classified = body
+            .find("persistence::classify_journal_at_start(")
+            .unwrap();
+        assert!(cut < classified);
+        // It is told of the operator's floor, and only a member with others in its
+        // set may wait beside a lock alone. No other plan than to wait signs then.
+        assert!(body.find("persistence::operator_vote_floor_from_env()").unwrap() < classified);
+        let code: String = body.split_whitespace().collect();
+        assert!(code.contains(
+            "letmay_wait=profile1_node&&!observer_mode&&!follower_mode&&initial_validator_set.len()>1;"
+        ));
+        assert!(code.contains(
+            "persistence::refuse_signing_with_a_lock_alone(lock_alone,vote_floor_plan)\
+             .map_err(|e|eyre::eyre!(\"refusingtostart:{e}\"))?;matchvote_floor_plan{"
+        ));
         // Profile 1 refuses a floor for a lost vote log before anything
         // records the floor or creates a log.
         let refused = body
@@ -7172,7 +7201,7 @@ mod am50_start_guard_tests {
         for before in [
             "persistence::refuse_restore_corruption_marker(",
             "persistence::refuse_cut_vote_log(",
-            "persistence::classify_journal(",
+            "persistence::classify_journal_at_start(",
             "persistence::refuse_votes_without_snapshot(",
             "persistence::refuse_missing_lock_file(",
             "persistence::refuse_older_vote_log(",

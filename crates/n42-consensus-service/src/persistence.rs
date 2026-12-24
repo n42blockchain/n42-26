@@ -714,6 +714,82 @@ pub fn classify_journal(vote_log_path: &Path) -> io::Result<JournalState> {
     Ok(JournalState::Missing)
 }
 
+/// The journal of a start, and the view of a durable lock that lies there alone: its
+/// vote record is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalAtStart {
+    /// What the journal holds.
+    pub state: JournalState,
+    /// The view of a lock without its vote record.
+    pub lock_alone: Option<u64>,
+}
+
+/// [`classify_journal`] for a start. A durable lock beside a lost vote log shows that
+/// the key took part, not what it signed. A validator that `may_wait` (Profile 1, other
+/// members in its set) then has no journal: it keeps the lock and signs nothing until
+/// its wait ends. Any other node, and a floor from the operator, is refused.
+///
+/// Lost: absent, of 0 bytes, or all zero without a marker or with the one of a start that
+/// found no log. A log or a lock that is damaged is refused as before.
+///
+/// Call before anything is written.
+pub fn classify_journal_at_start(
+    vote_log_path: &Path,
+    operator_floor: Option<u64>,
+    may_wait: bool,
+) -> io::Result<JournalAtStart> {
+    let lock = match load_durable_lock(vote_log_path)? {
+        Some(lock) if may_wait && holds_no_record(vote_log_path)? => lock,
+        _ => {
+            return Ok(JournalAtStart {
+                state: classify_journal(vote_log_path)?,
+                lock_alone: None,
+            });
+        }
+    };
+    if let Some(floor) = operator_floor {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "vote floor {floor} was given, but the vote log {} is lost (missing, empty or all zero) beside the durable lock of view {}: what this key signed is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. Start here WITHOUT a floor: the node keeps the lock and signs nothing until its wait ends. If {} is there, move it away first: a start without that floor is refused while the file is there. {}",
+                vote_log_path.display(),
+                lock.view,
+                vote_floor_request_path(vote_log_path).display(),
+                partial_journal_help()
+            ),
+        ));
+    }
+    tracing::warn!(
+        target: "n42::cl::persistence",
+        lock_view = lock.view,
+        lock_block = %lock.block_hash,
+        vote_log = %vote_log_path.display(),
+        "the vote record is missing beside the durable lock: what this key signed is unknown. The node keeps the lock and signs nothing until its wait ends"
+    );
+    Ok(JournalAtStart {
+        state: JournalState::Missing,
+        lock_alone: Some(lock.view),
+    })
+}
+
+/// A start with a lock alone ([`JournalAtStart::lock_alone`]) signs nothing: any other
+/// plan than to wait ends it.
+pub fn refuse_signing_with_a_lock_alone(
+    lock_alone: Option<u64>,
+    plan: VoteFloorPlan,
+) -> io::Result<()> {
+    match lock_alone {
+        Some(view) if plan != VoteFloorPlan::Abstain => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the vote record is missing beside the durable lock of view {view}, and this start would sign ({plan:?}). {}",
+                partial_journal_help()
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 // ── Journal-open marker: a start without a journal and without a floor ──────
 //
 // A fifth vote-log field, written once before consensus starts on a start
