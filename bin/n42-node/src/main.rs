@@ -247,6 +247,7 @@ where
         }
         ensure_serving_native_header(&block.header, hash)?;
         let execution = ExecutionData::from_block_unchecked(hash, &block);
+        drop(block);
         n42_network::encode_gov5_block_rlp(&execution)
             .map(Some)
             .map_err(|e| e.to_string())
@@ -4713,9 +4714,13 @@ fn main() {
                             .filter(|hash| !hash.is_zero()),
                     )?;
                     if let Some(journal) = block_journal.clone() {
-                        let bodies =
-                            n42_consensus_service::journal_bodies::JournalBodies::new(journal);
-                        reader = reader.with_kept_body(move |whose, hash| bodies.body(whose, hash));
+                        let bodies = Arc::new(
+                            n42_consensus_service::journal_bodies::JournalBodies::new(journal),
+                        );
+                        let held = Arc::clone(&bodies);
+                        reader = reader
+                            .with_kept_body(move |whose, hash| bodies.body(whose, hash))
+                            .with_held_body(move |hash| held.held(hash));
                     }
                     net_service.set_gov5_canonical_block_reader(reader);
                 }

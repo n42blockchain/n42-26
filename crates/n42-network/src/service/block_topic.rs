@@ -706,9 +706,7 @@ impl NetworkService {
         let reader = self.gov5_canonical_blocks.clone();
         let checks = self.message_checks.as_ref();
         let listed = checks.is_none_or(|checks| checks.is_member(&peer));
-        let fallback = reader
-            .filter(|_| body.is_none())
-            .map(|r| (r, listed.then_some(peer), block_hash));
+        let fallback = reader.filter(|_| body.is_none()).map(|r| (r, block_hash));
         let result = match (&body, &fallback) {
             (Some(_), _) => "found",
             (None, Some(_)) => "storage",
@@ -718,6 +716,7 @@ impl NetworkService {
         let response = Gov5BlockByHashResponse {
             rlp: body.unwrap_or_default(),
             fork_digest: self.gov5_status.map(digest).unwrap_or_default(),
+            whose: listed.then_some(peer),
             fallback,
         };
         let by_hash = &mut self.swarm.behaviour_mut().gov5_block_by_hash;
@@ -1675,17 +1674,17 @@ mod tests {
         }
     }
 
-    /// Reads by hash that do not end have every place and every thread of the
+    /// Reads by hash that do not end have every turn and every thread of the
     /// blocking pool. A vote, a Timeout and a block of the topic are checked and
     /// handed up all the same.
     #[test]
     fn checks_have_threads_of_their_own() {
-        use crate::gov5_rpc::{BY_HASH_READS, PEER_BY_HASH_READS};
+        use crate::gov5_rpc::STORE_READS;
         use libp2p::request_response::Codec;
         let gate = Arc::new(std::sync::RwLock::new(()));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(BY_HASH_READS)
+            .max_blocking_threads(STORE_READS)
             .enable_all()
             .build()
             .unwrap();
@@ -1700,23 +1699,21 @@ mod tests {
                 Ok(None)
             });
         runtime.block_on(async {
-            for _ in 0..BY_HASH_READS / PEER_BY_HASH_READS {
-                let whose = Some(PeerId::random());
-                for _ in 0..PEER_BY_HASH_READS {
-                    let response = Gov5BlockByHashResponse {
-                        fallback: Some((reader.clone(), whose, B256::ZERO)),
-                        ..Default::default()
-                    };
-                    tokio::spawn(async move {
-                        let protocol = libp2p::StreamProtocol::new("/by-hash");
-                        let mut wire = futures::io::Cursor::new(Vec::new());
-                        let mut codec = crate::gov5_rpc::Gov5BlockByHashCodec;
-                        let _ = codec.write_response(&protocol, &mut wire, response).await;
-                    });
-                }
+            for _ in 0..STORE_READS {
+                let response = Gov5BlockByHashResponse {
+                    whose: Some(PeerId::random()),
+                    fallback: Some((reader.clone(), B256::ZERO)),
+                    ..Default::default()
+                };
+                tokio::spawn(async move {
+                    let protocol = libp2p::StreamProtocol::new("/by-hash");
+                    let mut wire = futures::io::Cursor::new(Vec::new());
+                    let mut codec = crate::gov5_rpc::Gov5BlockByHashCodec::default();
+                    let _ = codec.write_response(&protocol, &mut wire, response).await;
+                });
             }
             tokio::time::timeout(Duration::from_secs(20), async {
-                while started.load(Ordering::SeqCst) < BY_HASH_READS {
+                while started.load(Ordering::SeqCst) < STORE_READS {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             })
@@ -1764,7 +1761,7 @@ mod tests {
             );
             println!("{seen}");
             assert!(ended.is_ok(), "{seen}");
-            assert_eq!(started.load(Ordering::SeqCst), BY_HASH_READS);
+            assert_eq!(started.load(Ordering::SeqCst), STORE_READS);
         });
         drop(held);
     }

@@ -105,6 +105,12 @@ impl JournalBodies {
         Some(Place(self, whose))
     }
 
+    /// The body of `hash` if it is one of those read last. Needs no place and no
+    /// read, and waits for nothing.
+    pub fn held(&self, hash: B256) -> Option<Arc<Vec<u8>>> {
+        self.state().known(hash).flatten()
+    }
+
     /// The body of `hash` in its wire form, checked against `hash`. `None`
     /// when the journal does not hold it, or `whose` has no place or no read
     /// left. One that has a place blocks on the disk, on an append and on the
@@ -292,8 +298,10 @@ mod tests {
             assert!(body(whose, 4).is_none(), "no fifth read");
             for at in [2, 3] {
                 assert_eq!(*body(whose, at).unwrap(), blocks[at].1, "from memory");
+                assert_eq!(*own.bodies.held(blocks[at].0).unwrap(), blocks[at].1);
             }
             assert_eq!(own.bodies.state().kept.len(), KEPT);
+            assert!(own.bodies.held(blocks[0].0).is_none());
             own.bodies.state().kept.clear();
         }
         assert_eq!(*body(two, 4).unwrap(), blocks[4].1, "each listed one apart");

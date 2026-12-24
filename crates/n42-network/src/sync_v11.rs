@@ -102,7 +102,7 @@ fn le_u64(bytes: &[u8]) -> u64 {
 
 /// Runs storage work on the blocking pool when a Tokio runtime is present;
 /// codec unit tests drive the future without one and run it inline.
-async fn run_blocking<T, F>(work: F) -> io::Result<T>
+pub(crate) async fn run_blocking<T, F>(work: F) -> io::Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,

@@ -118,8 +118,12 @@ pub fn frame_encode(payload: &[u8]) -> io::Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     let block_count = payload.len().div_ceil(MAX_BLOCK_SIZE);
+    // A chunk is given its largest size before it is encoded: without room for
+    // that behind the last ones the buffer would double.
+    let first = payload.len().min(MAX_BLOCK_SIZE);
+    let beyond = snap::raw::max_compress_len(first) - first;
     let mut out =
-        Vec::with_capacity(STREAM_IDENTIFIER.len() + payload.len() + 8 * block_count + 32);
+        Vec::with_capacity(STREAM_IDENTIFIER.len() + payload.len() + 8 * block_count + beyond);
     out.extend_from_slice(STREAM_IDENTIFIER);
     with_encoder(|encoder| {
         for block in payload.chunks(MAX_BLOCK_SIZE) {
