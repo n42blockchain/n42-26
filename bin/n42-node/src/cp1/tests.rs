@@ -1157,3 +1157,59 @@ fn the_reader_refuses_a_slot_named_twice_in_one_row_or_two() {
         );
     }
 }
+
+// ── The append position ─────────────────────────────────────────────────────
+
+/// Writes the bundles the shared vectors are derived from into the new
+/// directory `N42_APPEND_POSITION_OUT`; `make-vectors.py` makes the rest.
+#[test]
+#[ignore = "generator"]
+fn write_append_position_states() {
+    let out = std::path::PathBuf::from(std::env::var_os("N42_APPEND_POSITION_OUT").unwrap());
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("genesis.json"), fixture::genesis_text(4401)).unwrap();
+    for (name, next_slot, zero_leaf) in [
+        ("good", 0, false),
+        ("zero-leaf-in-middle", 0, true),
+        ("partial-dead-last-twig", 2048 + 40, false),
+        ("full-dead-last-twig", 2 * 2048, false),
+    ] {
+        let fixture = Fixture::with_shape(
+            3,
+            1,
+            fixture::Shape {
+                chain_id: 4401,
+                next_slot,
+                zero_leaf,
+            },
+        );
+        // Block P in full: gov5's import stores it as its head block.
+        let block = fixture.block_rlp(3, &Fixture::next_block_body());
+        std::fs::write(fixture.path("block.rlp"), block).unwrap();
+        let sha256 = sha256_file(&fixture.path("block.rlp")).unwrap();
+        let tree = QmdbLeafTree::read_fmt03(fixture.qmdb.as_slice());
+        let live = fixture.state.accounts.values().fold(0, |live, account| {
+            live + 1 + account.storage.as_ref().map_or(0, |slots| slots.len())
+        });
+        if let Ok((tree, _, _)) = tree {
+            assert_eq!(tree.len(), live);
+        }
+        let accounts = fixture.state.accounts.len();
+        fixture.write_manifest(|manifest| {
+            manifest.files_sha256.insert("block.rlp".to_owned(), sha256);
+            manifest.extra.extend([
+                ("root_label".to_owned(), serde_json::json!("post_state_root is the state after executing pivot_number; it equals header(pivot_number+1).Root (deferred depth 1); header(pivot_number).Root is the state after pivot_number-1")),
+                ("anchor_domain".to_owned(), serde_json::json!("H2-v4 commit (phase 3, changesHash 0), genesis validator set, >= n-f signers")),
+                ("accounts".to_owned(), serde_json::json!(accounts)),
+                ("storage_slots".to_owned(), serde_json::json!(live - accounts)),
+                ("qmdb_live_leaves".to_owned(), serde_json::json!(live)),
+            ]);
+        });
+        let to = out.join(name);
+        std::fs::create_dir(&to).unwrap();
+        for entry in std::fs::read_dir(fixture.dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}

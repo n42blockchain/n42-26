@@ -20,13 +20,15 @@
 //! file on trust except a dead slot's leaf hash and a dead twig's leaf root,
 //! which the recomputed root commits to. Every twig's leaf root, its active
 //! bits, every twig root and the upper tree are recomputed, and the result
-//! must equal the header's root. Binding that root to a committed header is
-//! the caller's job.
+//! must equal the header's root. A dead slot's leaf hash is never zero: zero is
+//! the leaf of a slot that was not appended. Binding the root to a committed
+//! header, and the append position to the one the exporter names, is the
+//! caller's job.
 
 use super::{DigestReader, LeafTreeBuilder, OpenTwig, QmdbLeafFormHeader, QmdbLeafFormIoError};
 use super::{GENESIS_PREFIX_LEAVES, QmdbLeafTree};
 use crate::qmdb_compat::BITS_BYTES;
-use crate::{Hash, TWIG_SIZE, hash_leaf, null_level};
+use crate::{Hash, NULL_HASH, TWIG_SIZE, hash_leaf, null_level};
 use std::io::Read;
 
 /// FMT_03_TOMBSTONE's magic.
@@ -90,7 +92,7 @@ fn fold(batch: &mut [PendingTwig]) {
                 let mut heap = OpenTwig::new(0, nulls);
                 for twig in part {
                     // Unused leaves of an open twig stay null.
-                    heap.nodes[TWIG_SIZE..].fill(crate::NULL_HASH);
+                    heap.nodes[TWIG_SIZE..].fill(NULL_HASH);
                     heap.nodes[TWIG_SIZE..TWIG_SIZE + twig.leaves.len()]
                         .copy_from_slice(&twig.leaves);
                     heap.recompute();
@@ -192,7 +194,13 @@ impl QmdbLeafTree {
                             "more tombstone records than the header's {claimed_tombstones}"
                         )));
                     }
-                    current.leaves.push(reader.hash()?);
+                    let leaf = reader.hash()?;
+                    if leaf == NULL_HASH {
+                        return Err(inconsistent(format!(
+                            "dead slot {slot} has a zero leaf hash"
+                        )));
+                    }
+                    current.leaves.push(leaf);
                 }
                 KIND_DEAD_TWIG => {
                     let count = u64::from(reader.u16()?);

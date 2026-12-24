@@ -1,0 +1,523 @@
+{
+ "schema": "n42-import-append-position-1",
+ "rules": {
+  "1": "A kind-2 record of qmdb.bin with a zero leaf hash is refused.",
+  "2": "qmdb_next_slot is required in bundle.json and equals the append position of the tree built from qmdb.bin; missing or different is refused, before anything is written that a start would use.",
+  "3": "A state that ends in a full, wholly dead twig is accepted when qmdb_next_slot agrees."
+ },
+ "binding": "expected. The words of a refusal and the order of the checks are each client's own.",
+ "chain_id": 4401,
+ "genesis": {
+  "file": "genesis.json",
+  "sha256": "0x503e17c6695d219c0be03e9dc0c3c9f51712e1446e5ccdbb07f24782574600b3",
+  "hash": "0xf682b8a56f119a0a7dc127c2db909ec11d492e18494de751df1bc43d6229cf7e"
+ },
+ "cases": [
+  {
+   "name": "good",
+   "expected": "accept",
+   "rule": 2,
+   "reason": "The records, the file's next_slot and qmdb_next_slot agree.",
+   "true_next_slot": 19,
+   "file_next_slot": 19,
+   "manifest_next_slot": 19,
+   "files": [
+    {
+     "file": "good/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "good/bundle.json",
+     "sha256": "0x53325bd5831f309540d04a0a1fd20f2e811d25ae83b18a9877c7ae2cc4f2117a",
+     "bytes": 1479
+    },
+    {
+     "file": "good/commit-qc.bin",
+     "sha256": "0x20726ab300171f326f4cb681795830cabdee0e4b66763a1019f7d28d25eb147e",
+     "bytes": 3645
+    },
+    {
+     "file": "good/next-header.rlp",
+     "sha256": "0x5d884384fc448e724bb952349f8cd24601692876caea6063e0f198600c04f877",
+     "bytes": 906
+    },
+    {
+     "file": "good/qmdb.bin",
+     "sha256": "0x3a44f2816f53bc87fc5c9ec642d2e34d36a1a7d58672924802aecfdd772c70fc",
+     "bytes": 1481
+    },
+    {
+     "file": "good/state.jsonl",
+     "sha256": "0x2bf479808c5ec243ec15479d62eefaaaa7e2007b480fcbad766c69828fcfe87d",
+     "bytes": 6265
+    },
+    {
+     "file": "good/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "partial-dead-last-twig",
+   "expected": "accept",
+   "rule": 2,
+   "reason": "The last twig has 40 written slots, all dead, one record each.",
+   "true_next_slot": 2088,
+   "file_next_slot": 2088,
+   "manifest_next_slot": 2088,
+   "files": [
+    {
+     "file": "partial-dead-last-twig/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "partial-dead-last-twig/bundle.json",
+     "sha256": "0x48ff7c02c87e3bbca0385b416c535c4f4fd061573c54518d2610643fe076bad7",
+     "bytes": 1481
+    },
+    {
+     "file": "partial-dead-last-twig/commit-qc.bin",
+     "sha256": "0xce2532fceb537e5742bfe32fe8cc0ee9b56b6c0a3f4329b9dca05a67000c2434",
+     "bytes": 3645
+    },
+    {
+     "file": "partial-dead-last-twig/next-header.rlp",
+     "sha256": "0x32569ef22e4964d8149a16c63091c69a2c2cd05f2c339e2ed091aad6ded3b5a5",
+     "bytes": 906
+    },
+    {
+     "file": "partial-dead-last-twig/qmdb.bin",
+     "sha256": "0x6f01d0868c9a134f980986f9d72008dba434ca092ddf5e586bbd694b16783ccb",
+     "bytes": 86310
+    },
+    {
+     "file": "partial-dead-last-twig/state.jsonl",
+     "sha256": "0xfea826c4168d891599f4eb0c69aba5e1ea310ae50f935e2ea6b65f643e78aa54",
+     "bytes": 6265
+    },
+    {
+     "file": "partial-dead-last-twig/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "full-dead-last-twig",
+   "expected": "accept",
+   "rule": 3,
+   "reason": "The last twig is full and wholly dead (one kind-3 record) and qmdb_next_slot agrees. An honest state can end so.",
+   "true_next_slot": 4096,
+   "file_next_slot": 4096,
+   "manifest_next_slot": 4096,
+   "files": [
+    {
+     "file": "full-dead-last-twig/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "full-dead-last-twig/bundle.json",
+     "sha256": "0xcb573c3f82dec8357722c8b618ac110521b9d0484fcd1920eeb9ef847fcc0288",
+     "bytes": 1481
+    },
+    {
+     "file": "full-dead-last-twig/commit-qc.bin",
+     "sha256": "0xa5ec9db502777e6dde80e8dd32159e71a15598123c1bcd400342b19c1f105524",
+     "bytes": 3645
+    },
+    {
+     "file": "full-dead-last-twig/next-header.rlp",
+     "sha256": "0xac4842e750c56bd1ee1cbe003844955ae904686761a6672f5a60beab4b234b71",
+     "bytes": 906
+    },
+    {
+     "file": "full-dead-last-twig/qmdb.bin",
+     "sha256": "0x2498adba89bc4cfda893efab4d7e39d99b565e2411b8970c7b90a2bed06412f2",
+     "bytes": 84713
+    },
+    {
+     "file": "full-dead-last-twig/state.jsonl",
+     "sha256": "0x87ad3c1b78e69ab3ed694da3bc78d43b80bb60deba1d9058ad044c42c6270573",
+     "bytes": 6265
+    },
+    {
+     "file": "full-dead-last-twig/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "zero-leaf-in-middle",
+   "expected": "refuse",
+   "rule": 1,
+   "reason": "A kind-2 record below the end has a zero leaf hash. The state root fits, so only the check of the record itself finds it.",
+   "true_next_slot": 19,
+   "file_next_slot": 19,
+   "manifest_next_slot": 19,
+   "files": [
+    {
+     "file": "zero-leaf-in-middle/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "zero-leaf-in-middle/bundle.json",
+     "sha256": "0xaa991c07e1308cebf9a95aaa8a81647a69a88ffd01c29e8fb482af0dbb86a469",
+     "bytes": 1479
+    },
+    {
+     "file": "zero-leaf-in-middle/commit-qc.bin",
+     "sha256": "0x446ecf5c75474d457927f5e7b6c21620189a325ccc0d07c8fd4c52e36e16264e",
+     "bytes": 3645
+    },
+    {
+     "file": "zero-leaf-in-middle/next-header.rlp",
+     "sha256": "0x3e532e4bb2f55af5a41c9ac57c84a1d647b0825b5bec71c8124b180ff958e8db",
+     "bytes": 906
+    },
+    {
+     "file": "zero-leaf-in-middle/qmdb.bin",
+     "sha256": "0xfe763c4ab82d890c1b0bcd56d9263ec33b7cb3c537e4f11b55a4a0b54308aa4a",
+     "bytes": 1481
+    },
+    {
+     "file": "zero-leaf-in-middle/state.jsonl",
+     "sha256": "0x16934220e156334f2ec1c513b099c5ca0df0a01939905c6361edbb2a9b8e9443",
+     "bytes": 6265
+    },
+    {
+     "file": "zero-leaf-in-middle/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "zero-leaf-at-end-field-agrees",
+   "expected": "refuse",
+   "rule": 1,
+   "reason": "One kind-2 record with a zero leaf behind the last written slot; file and qmdb_next_slot are both one too high. The state root fits.",
+   "true_next_slot": 19,
+   "file_next_slot": 20,
+   "manifest_next_slot": 20,
+   "files": [
+    {
+     "file": "zero-leaf-at-end-field-agrees/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "zero-leaf-at-end-field-agrees/bundle.json",
+     "sha256": "0xbf83325d4c88c118ac36b34342ed0c9aba262a85632f1226f6dea2bff9b02be9",
+     "bytes": 1479
+    },
+    {
+     "file": "zero-leaf-at-end-field-agrees/commit-qc.bin",
+     "sha256": "0x20726ab300171f326f4cb681795830cabdee0e4b66763a1019f7d28d25eb147e",
+     "bytes": 3645
+    },
+    {
+     "file": "zero-leaf-at-end-field-agrees/next-header.rlp",
+     "sha256": "0x5d884384fc448e724bb952349f8cd24601692876caea6063e0f198600c04f877",
+     "bytes": 906
+    },
+    {
+     "file": "zero-leaf-at-end-field-agrees/qmdb.bin",
+     "sha256": "0xdf504dd1f428085e75d6712480e7c4fddba459f94a2f709945171edb4674b727",
+     "bytes": 1522
+    },
+    {
+     "file": "zero-leaf-at-end-field-agrees/state.jsonl",
+     "sha256": "0x2bf479808c5ec243ec15479d62eefaaaa7e2007b480fcbad766c69828fcfe87d",
+     "bytes": 6265
+    },
+    {
+     "file": "zero-leaf-at-end-field-agrees/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "zero-leaf-at-end-field-true",
+   "expected": "refuse",
+   "rule": 1,
+   "reason": "Five such records; qmdb_next_slot names the true position. The state root fits. Refusing for the different field is right too.",
+   "true_next_slot": 19,
+   "file_next_slot": 24,
+   "manifest_next_slot": 19,
+   "files": [
+    {
+     "file": "zero-leaf-at-end-field-true/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "zero-leaf-at-end-field-true/bundle.json",
+     "sha256": "0xc64d12027edd057532b61aed8f39edac2296807f2e39af963b7d12925158085d",
+     "bytes": 1479
+    },
+    {
+     "file": "zero-leaf-at-end-field-true/commit-qc.bin",
+     "sha256": "0x20726ab300171f326f4cb681795830cabdee0e4b66763a1019f7d28d25eb147e",
+     "bytes": 3645
+    },
+    {
+     "file": "zero-leaf-at-end-field-true/next-header.rlp",
+     "sha256": "0x5d884384fc448e724bb952349f8cd24601692876caea6063e0f198600c04f877",
+     "bytes": 906
+    },
+    {
+     "file": "zero-leaf-at-end-field-true/qmdb.bin",
+     "sha256": "0xf13d2509a257b45d5b0fddc01c4013e5b8747ba94935883c84952518e89362a6",
+     "bytes": 1686
+    },
+    {
+     "file": "zero-leaf-at-end-field-true/state.jsonl",
+     "sha256": "0x2bf479808c5ec243ec15479d62eefaaaa7e2007b480fcbad766c69828fcfe87d",
+     "bytes": 6265
+    },
+    {
+     "file": "zero-leaf-at-end-field-true/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "next-slot-one-too-high-no-record",
+   "expected": "refuse",
+   "rule": 2,
+   "reason": "The file and qmdb_next_slot say one slot more than there are records.",
+   "true_next_slot": 19,
+   "file_next_slot": 20,
+   "manifest_next_slot": 20,
+   "files": [
+    {
+     "file": "next-slot-one-too-high-no-record/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "next-slot-one-too-high-no-record/bundle.json",
+     "sha256": "0x149c677ff326b1e17f174481c6f38f821f87ca46f32f994a66420821e0d2ea63",
+     "bytes": 1479
+    },
+    {
+     "file": "next-slot-one-too-high-no-record/commit-qc.bin",
+     "sha256": "0x20726ab300171f326f4cb681795830cabdee0e4b66763a1019f7d28d25eb147e",
+     "bytes": 3645
+    },
+    {
+     "file": "next-slot-one-too-high-no-record/next-header.rlp",
+     "sha256": "0x5d884384fc448e724bb952349f8cd24601692876caea6063e0f198600c04f877",
+     "bytes": 906
+    },
+    {
+     "file": "next-slot-one-too-high-no-record/qmdb.bin",
+     "sha256": "0xe82fe8c265ccd1048b63ad59b91689b9585803992100cf907c23427f72028503",
+     "bytes": 1481
+    },
+    {
+     "file": "next-slot-one-too-high-no-record/state.jsonl",
+     "sha256": "0x2bf479808c5ec243ec15479d62eefaaaa7e2007b480fcbad766c69828fcfe87d",
+     "bytes": 6265
+    },
+    {
+     "file": "next-slot-one-too-high-no-record/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "hollow-last-twig-claims-full",
+   "expected": "refuse",
+   "rule": 2,
+   "reason": "The last twig has 40 written slots but comes as one kind-3 record for 2048; qmdb_next_slot names the true position. The state root fits.",
+   "true_next_slot": 2088,
+   "file_next_slot": 4096,
+   "manifest_next_slot": 2088,
+   "files": [
+    {
+     "file": "hollow-last-twig-claims-full/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "hollow-last-twig-claims-full/bundle.json",
+     "sha256": "0x323c1439155ae967a26b0f6ddecfc69dc8ddbfa1e9d68d547b10719f63d0b8c0",
+     "bytes": 1481
+    },
+    {
+     "file": "hollow-last-twig-claims-full/commit-qc.bin",
+     "sha256": "0xce2532fceb537e5742bfe32fe8cc0ee9b56b6c0a3f4329b9dca05a67000c2434",
+     "bytes": 3645
+    },
+    {
+     "file": "hollow-last-twig-claims-full/next-header.rlp",
+     "sha256": "0x32569ef22e4964d8149a16c63091c69a2c2cd05f2c339e2ed091aad6ded3b5a5",
+     "bytes": 906
+    },
+    {
+     "file": "hollow-last-twig-claims-full/qmdb.bin",
+     "sha256": "0x71032a41531bff2da355c5d6b67b3fac7188444c25f387e586bcf1f30644ef45",
+     "bytes": 84713
+    },
+    {
+     "file": "hollow-last-twig-claims-full/state.jsonl",
+     "sha256": "0xfea826c4168d891599f4eb0c69aba5e1ea310ae50f935e2ea6b65f643e78aa54",
+     "bytes": 6265
+    },
+    {
+     "file": "hollow-last-twig-claims-full/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "field-missing",
+   "expected": "refuse",
+   "rule": 2,
+   "reason": "bundle.json has no qmdb_next_slot.",
+   "true_next_slot": 19,
+   "file_next_slot": 19,
+   "manifest_next_slot": null,
+   "files": [
+    {
+     "file": "field-missing/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "field-missing/bundle.json",
+     "sha256": "0x8d5827a62d020c37fd600359913f366a5be71dc73bc3ef311dbcd0aa4694140f",
+     "bytes": 1455
+    },
+    {
+     "file": "field-missing/commit-qc.bin",
+     "sha256": "0x20726ab300171f326f4cb681795830cabdee0e4b66763a1019f7d28d25eb147e",
+     "bytes": 3645
+    },
+    {
+     "file": "field-missing/next-header.rlp",
+     "sha256": "0x5d884384fc448e724bb952349f8cd24601692876caea6063e0f198600c04f877",
+     "bytes": 906
+    },
+    {
+     "file": "field-missing/qmdb.bin",
+     "sha256": "0x3a44f2816f53bc87fc5c9ec642d2e34d36a1a7d58672924802aecfdd772c70fc",
+     "bytes": 1481
+    },
+    {
+     "file": "field-missing/state.jsonl",
+     "sha256": "0x2bf479808c5ec243ec15479d62eefaaaa7e2007b480fcbad766c69828fcfe87d",
+     "bytes": 6265
+    },
+    {
+     "file": "field-missing/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "field-one-too-low",
+   "expected": "refuse",
+   "rule": 2,
+   "reason": "qmdb_next_slot is one lower than the file's position.",
+   "true_next_slot": 19,
+   "file_next_slot": 19,
+   "manifest_next_slot": 18,
+   "files": [
+    {
+     "file": "field-one-too-low/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "field-one-too-low/bundle.json",
+     "sha256": "0x18dec1746d20a8cf8b9a9ae7bdb98793582a62b0aeca5ae8e458a206fa9a42d3",
+     "bytes": 1479
+    },
+    {
+     "file": "field-one-too-low/commit-qc.bin",
+     "sha256": "0x20726ab300171f326f4cb681795830cabdee0e4b66763a1019f7d28d25eb147e",
+     "bytes": 3645
+    },
+    {
+     "file": "field-one-too-low/next-header.rlp",
+     "sha256": "0x5d884384fc448e724bb952349f8cd24601692876caea6063e0f198600c04f877",
+     "bytes": 906
+    },
+    {
+     "file": "field-one-too-low/qmdb.bin",
+     "sha256": "0x3a44f2816f53bc87fc5c9ec642d2e34d36a1a7d58672924802aecfdd772c70fc",
+     "bytes": 1481
+    },
+    {
+     "file": "field-one-too-low/state.jsonl",
+     "sha256": "0x2bf479808c5ec243ec15479d62eefaaaa7e2007b480fcbad766c69828fcfe87d",
+     "bytes": 6265
+    },
+    {
+     "file": "field-one-too-low/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  },
+  {
+   "name": "field-one-too-high",
+   "expected": "refuse",
+   "rule": 2,
+   "reason": "qmdb_next_slot is one higher than the file's position.",
+   "true_next_slot": 19,
+   "file_next_slot": 19,
+   "manifest_next_slot": 20,
+   "files": [
+    {
+     "file": "field-one-too-high/block.rlp",
+     "sha256": "0x857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+     "bytes": 912
+    },
+    {
+     "file": "field-one-too-high/bundle.json",
+     "sha256": "0x333ead4c2eb1603aad07189a0970033c845f31133f865a392f37939574c775d4",
+     "bytes": 1479
+    },
+    {
+     "file": "field-one-too-high/commit-qc.bin",
+     "sha256": "0x20726ab300171f326f4cb681795830cabdee0e4b66763a1019f7d28d25eb147e",
+     "bytes": 3645
+    },
+    {
+     "file": "field-one-too-high/next-header.rlp",
+     "sha256": "0x5d884384fc448e724bb952349f8cd24601692876caea6063e0f198600c04f877",
+     "bytes": 906
+    },
+    {
+     "file": "field-one-too-high/qmdb.bin",
+     "sha256": "0x3a44f2816f53bc87fc5c9ec642d2e34d36a1a7d58672924802aecfdd772c70fc",
+     "bytes": 1481
+    },
+    {
+     "file": "field-one-too-high/state.jsonl",
+     "sha256": "0x2bf479808c5ec243ec15479d62eefaaaa7e2007b480fcbad766c69828fcfe87d",
+     "bytes": 6265
+    },
+    {
+     "file": "field-one-too-high/state.jsonl.header.rlp",
+     "sha256": "0x94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236",
+     "bytes": 906
+    }
+   ]
+  }
+ ]
+}

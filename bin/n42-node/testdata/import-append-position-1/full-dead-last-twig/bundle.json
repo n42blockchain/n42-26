@@ -1,0 +1,27 @@
+{
+  "format": "n42-cp1-bundle/1",
+  "chain_id": 4401,
+  "genesis_hash": "0xf682b8a56f119a0a7dc127c2db909ec11d492e18494de751df1bc43d6229cf7e",
+  "pivot_number": 3,
+  "pivot_hash": "0x6c09bbf96fc985e3ff28eec686b6ca81c8c32bf01a09efd01d6d1305f6a3787a",
+  "post_state_root": "0x41dfda9ba81003b952d031a66353c104896f5051fc18677a36a82eb62fcdad06",
+  "deferred_depth": 1,
+  "anchor_qc_view": 4,
+  "anchor_block_number": 4,
+  "anchor_block_hash": "0xac11c1e963a0b6ba5e9143f7787b5f82f8521c90cae4335abd1d93e4d832f58c",
+  "anchor_lowest_header": 1,
+  "files_sha256": {
+    "block.rlp": "857faa7c8a429df7f70b76b29d49ae9715073a06d019fcb07ce4fb84a1477f32",
+    "commit-qc.bin": "a5ec9db502777e6dde80e8dd32159e71a15598123c1bcd400342b19c1f105524",
+    "next-header.rlp": "ac4842e750c56bd1ee1cbe003844955ae904686761a6672f5a60beab4b234b71",
+    "qmdb.bin": "2498adba89bc4cfda893efab4d7e39d99b565e2411b8970c7b90a2bed06412f2",
+    "state.jsonl": "87ad3c1b78e69ab3ed694da3bc78d43b80bb60deba1d9058ad044c42c6270573",
+    "state.jsonl.header.rlp": "94031938ae3de14762acce611d213d40decf1ef19ff75309efc70a3ba61e0236"
+  },
+  "accounts": 11,
+  "anchor_domain": "H2-v4 commit (phase 3, changesHash 0), genesis validator set, >= n-f signers",
+  "qmdb_live_leaves": 16,
+  "qmdb_next_slot": 4096,
+  "root_label": "post_state_root is the state after executing pivot_number; it equals header(pivot_number+1).Root (deferred depth 1); header(pivot_number).Root is the state after pivot_number-1",
+  "storage_slots": 5
+}

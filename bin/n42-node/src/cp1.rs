@@ -11,7 +11,7 @@
 //! | `qmdb.bin` | FMT_03_TOMBSTONE (`N42QMDB\x03`) at (P, hash P) |
 //! | `next-header.rlp` | header P+1, raw RLP |
 //! | `commit-qc.bin` | `qc_len u32 ‖ QC ‖ count u16 ‖ count × (u32 len ‖ header RLP)`, headers from the QC's block down to max(P-255, 1) |
-//! | `bundle.json` | the manifest |
+//! | `bundle.json` | the manifest; its `qmdb_next_slot` is the append position of `qmdb.bin` |
 //! | `next-block.rlp` | optional: block P+1 in full, gov5's block wire (CP1 next-block amendment, draft 4) |
 //!
 //! Nothing in the bundle is trusted. The chain id and the genesis hash come
@@ -600,6 +600,23 @@ pub fn check_qmdb(
     Ok((tree, counts))
 }
 
+/// The manifest's field for the tree's append position.
+pub const NEXT_SLOT: &str = "qmdb_next_slot";
+
+/// The manifest's [`NEXT_SLOT`], which is required, equals `next_slot`, the
+/// append position of the tree built from `qmdb.bin`. Both come from the same
+/// exporter: this checks that its two statements agree. A tree whose last twig
+/// is full and wholly dead is taken when they do.
+pub fn check_next_slot(manifest: &Manifest, next_slot: u64) -> eyre::Result<()> {
+    let Some(value) = manifest.extra.get(NEXT_SLOT) else {
+        eyre::bail!("the manifest has no {NEXT_SLOT}");
+    };
+    if value.as_u64() != Some(next_slot) {
+        eyre::bail!("the manifest's {NEXT_SLOT} is {value}, {QMDB} ends at slot {next_slot}");
+    }
+    Ok(())
+}
+
 /// One account line of the JSONL, as reth's `init-state` reads it.
 #[derive(Debug, serde::Deserialize)]
 pub struct DumpLine {
@@ -1002,6 +1019,7 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
         (anchor.pivot.number(), anchor.pivot.hash),
         root,
     )?;
+    check_next_slot(&manifest, tree.next_slot())?;
     let next_block = check_next_block(dir, &manifest, &anchor)?;
     let dump = check_dump(&dir.join(STATE), &tree, root)?;
     check_manifest_counts(

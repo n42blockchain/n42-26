@@ -12,8 +12,8 @@ use n42_network::h2_v4::commit_signing_message;
 use n42_network::h2_wire::encode_h2_qc;
 use n42_primitives::BlsSecretKey;
 use n42_primitives::bls::AggregateSignature;
-use n42_twig_core::hash_leaf;
 use n42_twig_core::qmdb_compat::{QmdbCompatTree, QmdbOperation};
+use n42_twig_core::{NULL_HASH, TWIG_SIZE, hash_leaf, hash_node};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -99,6 +99,29 @@ pub(crate) struct State {
     pub retained_empty: Vec<Address>,
 }
 
+/// What a fixture's chain and QMDB log look like.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shape {
+    pub chain_id: u64,
+    /// The append position of the state after P. Slots up to it are filled by
+    /// rewriting one storage slot, which is cleared at the end, so every live
+    /// slot sits in the first twig. 0: only the state's own slots.
+    pub next_slot: u64,
+    /// One dead slot in the middle has a zero leaf hash, and the state root is
+    /// the root of that log.
+    pub zero_leaf: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self {
+            chain_id: 1144,
+            next_slot: 0,
+            zero_leaf: false,
+        }
+    }
+}
+
 /// A test chain and its bundle.
 pub(crate) struct Fixture {
     pub dir: tempfile::TempDir,
@@ -123,19 +146,24 @@ impl Fixture {
     /// As [`Self::new`]; `qc_identity` signs the anchor QC under another
     /// identity.
     pub(crate) fn with_identity(p: u64, k: u64, qc_identity: Option<H2V4ChainIdentity>) -> Self {
-        Self::build(p, k, qc_identity, false, &[])
+        Self::build(p, k, qc_identity, false, &[], Shape::default())
     }
 
     /// As [`Self::new`], with an account touched to empty whose `[0]` leaf
     /// the QMDB state retains.
     pub(crate) fn with_retained_empty(p: u64, k: u64) -> Self {
-        Self::build(p, k, None, true, &[])
+        Self::build(p, k, None, true, &[], Shape::default())
     }
 
     /// Review (task 14): as [`Self::with_retained_empty`], plus further
     /// retained empty-account leaves `[0]`, each with the given storage.
     pub(crate) fn with_extra_empties(p: u64, k: u64, extra: &[(Address, Vec<(u8, u8)>)]) -> Self {
-        Self::build(p, k, None, true, extra)
+        Self::build(p, k, None, true, extra, Shape::default())
+    }
+
+    /// As [`Self::new`], in the given shape.
+    pub(crate) fn with_shape(p: u64, k: u64, shape: Shape) -> Self {
+        Self::build(p, k, None, false, &[], shape)
     }
 
     fn build(
@@ -144,12 +172,14 @@ impl Fixture {
         qc_identity: Option<H2V4ChainIdentity>,
         retain_empty: bool,
         extra: &[(Address, Vec<(u8, u8)>)],
+        shape: Shape,
     ) -> Self {
-        let genesis = genesis(1144);
+        let genesis = genesis(shape.chain_id);
         let chain = Cp1Chain::from_genesis(&genesis).unwrap();
         let keys = keys();
-        let (tree, state) = build_state(&genesis, retain_empty, extra);
-        let root = B256::from(tree.root());
+        let (tree, state) = build_state(&genesis, retain_empty, extra, shape.next_slot);
+        let zeroed = shape.zero_leaf.then(|| zero_one_leaf(&tree));
+        let root = zeroed.map_or_else(|| B256::from(tree.root()), |(_, root)| root);
         let headers = build_headers(&chain, &keys, p, k, root);
         let anchor = &headers[(p + k) as usize];
         let anchor_qc = commit_qc(
@@ -158,13 +188,16 @@ impl Fixture {
             p + k,
             anchor.hash(),
         );
-        let qmdb = encode_fmt03(
+        let mut qmdb = encode_fmt03(
             &tree,
             chain.chain_id,
             chain.genesis_hash,
             p,
             headers[p as usize].hash(),
         );
+        if let Some((leaf, root)) = zeroed {
+            replace_leaf_and_root(&mut qmdb, leaf, root);
+        }
         let fixture = Self {
             dir: tempfile::tempdir().unwrap(),
             genesis,
@@ -245,7 +278,10 @@ impl Fixture {
             anchor_block_hash: self.anchor_qc.block_hash,
             anchor_lowest_header: self.lowest(),
             files_sha256: files,
-            extra: BTreeMap::new(),
+            extra: BTreeMap::from([(
+                "qmdb_next_slot".to_owned(),
+                json!(fmt03_next_slot(&self.qmdb)),
+            )]),
         }
     }
 
@@ -381,6 +417,7 @@ fn build_state(
     genesis: &Genesis,
     retain_empty: bool,
     extra: &[(Address, Vec<(u8, u8)>)],
+    next_slot: u64,
 ) -> (QmdbCompatTree, State) {
     let mut tree = n42_chainspec::profile1::qmdb_genesis_tree(genesis).unwrap();
     let mut state = State::default();
@@ -419,6 +456,12 @@ fn build_state(
         account_op(&emptied, Some(&account(1, 5, None, &[]))),
     ])
     .unwrap();
+    let mut value = 4;
+    while tree.next_slot() < next_slot {
+        value = if value == 4 { 5 } else { 4 };
+        tree.apply_sorted_ops([slot_op(&contract, 3, Some(value))])
+            .unwrap();
+    }
     let mut ops = vec![
         slot_op(&contract, 3, None),
         account_op(
@@ -444,8 +487,56 @@ fn build_state(
     (tree, state)
 }
 
-/// The positional tree as FMT_03: live slots as kind 1, dead slots as kind-2
-/// tombstones.
+/// The first dead slot's leaf hash, and the state root when that leaf is zero.
+fn zero_one_leaf(tree: &QmdbCompatTree) -> (B256, B256) {
+    let slot = tree
+        .snapshot()
+        .entries
+        .iter()
+        .position(|entry| !entry.active)
+        .unwrap();
+    let mut form = tree.leaf_form();
+    let twig = &mut form.twigs[slot / TWIG_SIZE];
+    let leaves = twig.leaves.as_mut().unwrap();
+    let leaf = std::mem::replace(&mut leaves[slot % TWIG_SIZE], NULL_HASH);
+    let mut level = leaves.clone();
+    level.resize(TWIG_SIZE, NULL_HASH);
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| hash_node(&pair[0], &pair[1]))
+            .collect();
+    }
+    twig.leaf_root = level[0];
+    let root = QmdbCompatTree::from_leaf_form(&form).unwrap().root();
+    (B256::from(leaf), B256::from(root))
+}
+
+/// Offsets in an FMT_03 header.
+const FMT03_ROOT_AT: usize = 8 + 8 + 32 + 8 + 32;
+const FMT03_NEXT_SLOT_AT: usize = FMT03_ROOT_AT + 32;
+
+fn fmt03_next_slot(qmdb: &[u8]) -> u64 {
+    let field = &qmdb[FMT03_NEXT_SLOT_AT..FMT03_NEXT_SLOT_AT + 8];
+    u64::from_le_bytes(field.try_into().unwrap())
+}
+
+/// Zeroes the leaf hash `leaf` in an FMT_03 stream, writes `root` into its
+/// header and renews the digest.
+fn replace_leaf_and_root(qmdb: &mut [u8], leaf: B256, root: B256) {
+    let at = qmdb
+        .windows(32)
+        .position(|window| window == leaf.as_slice())
+        .unwrap();
+    qmdb[at..at + 32].fill(0);
+    qmdb[FMT03_ROOT_AT..FMT03_ROOT_AT + 32].copy_from_slice(root.as_slice());
+    let end = qmdb.len() - 32;
+    let digest = blake3::hash(&qmdb[..end]);
+    qmdb[end..].copy_from_slice(digest.as_bytes());
+}
+
+/// The positional tree as FMT_03: live slots as kind 1, a full twig without a
+/// live slot as one kind-3 record, other dead slots as kind-2 tombstones.
 pub(crate) fn encode_fmt03(
     tree: &QmdbCompatTree,
     chain_id: u64,
@@ -454,10 +545,18 @@ pub(crate) fn encode_fmt03(
     block_hash: B256,
 ) -> Vec<u8> {
     let snapshot = tree.snapshot();
+    let form = tree.leaf_form();
+    let dead_twig = |slot: usize| {
+        let twig = &snapshot.entries[slot / TWIG_SIZE * TWIG_SIZE..];
+        twig.len() >= TWIG_SIZE && twig[..TWIG_SIZE].iter().all(|entry| !entry.active)
+    };
     let tombstones = snapshot
         .entries
         .iter()
-        .filter(|entry| !entry.active)
+        .enumerate()
+        .filter(|(slot, entry)| {
+            !entry.active && (slot.is_multiple_of(TWIG_SIZE) || !dead_twig(*slot))
+        })
         .count() as u64;
     let mut out = FMT03_MAGIC.to_vec();
     out.extend_from_slice(&chain_id.to_le_bytes());
@@ -469,6 +568,15 @@ pub(crate) fn encode_fmt03(
     out.extend_from_slice(&(snapshot.entries.len() as u64).to_le_bytes());
     out.extend_from_slice(&tombstones.to_le_bytes());
     for (slot, entry) in snapshot.entries.iter().enumerate() {
+        if dead_twig(slot) {
+            if slot.is_multiple_of(TWIG_SIZE) {
+                out.extend_from_slice(&(slot as u64).to_le_bytes());
+                out.push(3);
+                out.extend_from_slice(&(TWIG_SIZE as u16).to_le_bytes());
+                out.extend_from_slice(&form.twigs[slot / TWIG_SIZE].leaf_root);
+            }
+            continue;
+        }
         out.extend_from_slice(&(slot as u64).to_le_bytes());
         if entry.active {
             out.push(1);

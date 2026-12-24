@@ -306,6 +306,66 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
     assert!(message.contains("the datadir is at block 3"), "{message}");
 }
 
+/// Every case of the shared vectors `import-append-position-1`, a complete
+/// bundle each: taken, or refused for the reason the case names and before
+/// the datadir exists.
+#[test]
+fn append_position_vectors_have_the_named_outcome() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/import-append-position-1");
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("vectors.json")).unwrap()).unwrap();
+    let cases = index["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 11);
+    let mut wrong = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let expected: Option<&[&str]> = match (
+            case["expected"].as_str().unwrap(),
+            case["rule"].as_u64().unwrap(),
+        ) {
+            ("accept", _) => None,
+            ("refuse", 1) => Some(&["has a zero leaf hash"]),
+            ("refuse", 2) => Some(&["qmdb_next_slot", "slot log is not contiguous"]),
+            other => panic!("{name}: {other:?}"),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let datadir = root.path().join("datadir");
+        let args = Args::try_parse_from([
+            "n42-init-snapshot",
+            DB_MAX_SIZE,
+            "--chain",
+            dir.join("genesis.json").to_str().unwrap(),
+            "--datadir",
+            datadir.to_str().unwrap(),
+            "--bundle",
+            dir.join(name).to_str().unwrap(),
+        ])
+        .unwrap();
+        let chain = cp1::Cp1Chain::from_genesis(&args.env.chain.genesis).unwrap();
+        let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+        let outcome = cp1_init(args, runner.runtime(), &[]);
+        match (&outcome, expected) {
+            (Ok(_), None) => {
+                let verified = cp1::verify_bundle(&dir.join(name), &chain).unwrap();
+                assert_eq!(
+                    verified.tree.next_slot(),
+                    case["true_next_slot"].as_u64().unwrap(),
+                    "{name}"
+                );
+            }
+            (Err(error), Some(needles))
+                if needles
+                    .iter()
+                    .any(|needle| format!("{error:#}").contains(needle)) =>
+            {
+                assert!(!datadir.exists(), "{name}: refused after the datadir");
+            }
+            _ => wrong.push(format!("{name}: {:?}", outcome.map(|_| "taken"))),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn cp1_init_refuses_a_forbidden_variable_before_writing() {
     let run = Run::new(3, 1);
