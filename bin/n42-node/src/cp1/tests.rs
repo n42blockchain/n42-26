@@ -116,10 +116,13 @@ fn the_manifest_must_name_this_chain_and_format() {
     assert_refused(&fixture, "a Profile-1 node reads only");
 
     fixture.write_manifest(|m| m.chain_id = 1143);
-    assert_refused(&fixture, "bundle is for chain 1143");
+    assert_refused(
+        &fixture,
+        "chain_id: the manifest says 1143, the files give 1144",
+    );
 
     fixture.write_manifest(|m| m.genesis_hash = B256::repeat_byte(7));
-    assert_refused(&fixture, "bundle is for chain 1144");
+    assert_refused(&fixture, "genesis_hash: the manifest says 0x0707");
 
     fixture.write_manifest(|m| m.deferred_depth = 2);
     assert_refused(
@@ -168,7 +171,10 @@ fn a_bundle_of_another_genesis_is_refused() {
         "{:#}",
         verify_bundle(fixture.dir.path(), &other).unwrap_err()
     );
-    assert!(message.contains("bundle is for chain 1144"), "{message}");
+    assert!(
+        message.contains("chain_id: the manifest says 1144, the files give 1145"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -1144,7 +1150,7 @@ fn the_reader_refuses_a_slot_named_twice_in_one_row_or_two() {
         let head = serde_json::json!({ "root": root });
         std::fs::write(&path, format!("{head}\n{}\n", rows.join("\n"))).unwrap();
         let mut seen = 0;
-        read_dump(&path, root, |_| {
+        read_dump(&path, root, DumpForm::Gov5Head, |_| {
             seen += 1;
             Ok(())
         })

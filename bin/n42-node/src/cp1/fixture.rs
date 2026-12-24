@@ -121,6 +121,8 @@ pub(crate) struct Shape {
     /// The genesis allocates [`ALLOC_KEPT`] and [`ALLOC_GONE`] with storage.
     /// At P the first has other slot values and the second does not exist.
     pub alloc_changes: bool,
+    /// Two more accounts at P have the same code.
+    pub codes: bool,
 }
 
 /// Allocated with the slots 1..=5 of [`ALLOC_SLOTS`]. At P slots 1 to 3 are 7,
@@ -156,6 +158,7 @@ impl Default for Shape {
             next_slot: 0,
             zero_leaf: false,
             alloc_changes: false,
+            codes: false,
         }
     }
 }
@@ -371,6 +374,56 @@ impl Fixture {
         vec![vec![0xc0], vec![0xc0], vec![0xc0]]
     }
 
+    /// Writes the parts that only `/2` has and its manifest, after `edit`.
+    pub(crate) fn write_format_2(&self, edit: impl FnOnce(&mut Manifest)) {
+        for (name, number) in [(BLOCK, self.p), (NEXT_BLOCK, self.p + 1)] {
+            let raw = self.block_rlp(number, &Self::next_block_body());
+            std::fs::write(self.path(name), raw).unwrap();
+        }
+        std::fs::write(self.path(CODES), encode_codes(&self.codes())).unwrap();
+        self.write_manifest_2(edit);
+    }
+
+    /// The codes of the state by hash.
+    pub(crate) fn codes(&self) -> BTreeMap<B256, Bytes> {
+        self.state
+            .accounts
+            .values()
+            .filter_map(|account| account.code.clone())
+            .filter(|code| !code.is_empty())
+            .map(|code| (keccak256(&code), code))
+            .collect()
+    }
+
+    /// The `/2` manifest of the files as they are, after `edit`.
+    pub(crate) fn write_manifest_2(&self, edit: impl FnOnce(&mut Manifest)) {
+        let slots = |account: &GenesisAccount| account.storage.as_ref().map_or(0, BTreeMap::len);
+        let accounts = self.state.accounts.len();
+        let slots: usize = self.state.accounts.values().map(slots).sum();
+        self.write_manifest(|manifest| {
+            manifest.format = FORMAT_2.to_owned();
+            for name in FORMAT_2_FILES {
+                let sha256 = sha256_file(&self.path(name)).unwrap();
+                manifest.files_sha256.insert(name.to_owned(), sha256);
+            }
+            for (name, value) in [
+                (NEXT_STATE_ROOT, json!(B256::repeat_byte(0x5a))),
+                ("root_label", json!("the state after the pivot")),
+                ("anchor_domain", json!("commit")),
+                ("accounts", json!(accounts)),
+                ("storage_slots", json!(slots)),
+                ("qmdb_live_leaves", json!(accounts + slots)),
+                (EMPTY_COUNTS_COMPLETE, json!(true)),
+                ("empty_accounts", json!(0)),
+                ("empty_accounts_with_storage", json!(0)),
+                ("retained_empty", json!(0)),
+            ] {
+                manifest.extra.insert(name.to_owned(), value);
+            }
+            edit(manifest);
+        });
+    }
+
     /// Writes `raw` as `next-block.rlp` and lists it in the manifest.
     pub(crate) fn write_next_block(&self, raw: &[u8]) {
         std::fs::write(self.path(NEXT_BLOCK), raw).unwrap();
@@ -379,6 +432,16 @@ impl Fixture {
             manifest.files_sha256.insert(NEXT_BLOCK.to_owned(), sha);
         });
     }
+}
+
+/// `codes.bin` with `codes` in the order given.
+pub(crate) fn encode_codes<'a>(codes: impl IntoIterator<Item = (&'a B256, &'a Bytes)>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (_, code) in codes {
+        out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        out.extend_from_slice(code);
+    }
+    out
 }
 
 fn encode_payload(qc: &H2QuorumCertificate, headers: &[Vec<u8>]) -> Vec<u8> {
@@ -519,6 +582,14 @@ fn build_state(
         ops.push(account_op(address, Some(&account(0, 0, None, &[]))));
         for (slot, value) in storage {
             ops.push(slot_op(address, *slot, Some(*value)));
+        }
+    }
+    if shape.codes {
+        for byte in [0xc2, 0xc3] {
+            let address = Address::repeat_byte(byte);
+            let same = account(1, 0, Some(&[0x5f, 0x5f, 0xf3]), &[]);
+            ops.push(account_op(&address, Some(&same)));
+            state.accounts.insert(address, same);
         }
     }
     if shape.alloc_changes {

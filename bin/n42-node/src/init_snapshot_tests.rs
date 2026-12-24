@@ -1882,6 +1882,7 @@ const ALLOC_CHANGES: Shape = Shape {
     next_slot: 0,
     zero_leaf: false,
     alloc_changes: true,
+    codes: false,
 };
 
 /// The tables hold exactly the rows of the dump, whatever the genesis
@@ -2114,4 +2115,478 @@ fn empty_accounts_with_their_rows_are_imported_and_counted() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What an import of `fixture`'s bundle says, and whether it left a datadir.
+fn refusal_of(genesis: &Path, fixture: &Fixture) -> (Result<(), String>, bool) {
+    let (outcome, datadir_exists) = init_bundle(genesis, fixture.dir.path());
+    (
+        outcome.map(drop).map_err(|error| format!("{error:#}")),
+        datadir_exists,
+    )
+}
+
+/// Format 2 needs every field and every file by name and in its form; each
+/// refusal comes before the datadir exists. The whole bundle is imported.
+#[test]
+fn a_format_2_bundle_needs_every_field_and_file() {
+    use cp1::FieldForm;
+    use serde_json::{Value, json};
+
+    let run = Run::new(3, 1);
+    let fixture = &run.fixture;
+    let mut wrong = Vec::new();
+    let mut refused = |what: &str, needle: &str| {
+        let (outcome, datadir_exists) = refusal_of(&run.genesis, fixture);
+        if datadir_exists || !matches!(&outcome, Err(e) if e.contains(needle)) {
+            wrong.push(format!("{what}: datadir {datadir_exists}, {outcome:?}"));
+        }
+    };
+    let path = fixture.path(cp1::MANIFEST);
+    fixture.write_format_2(|_| {});
+    let whole: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let write = |value: &Value| std::fs::write(&path, value.to_string()).unwrap();
+
+    let digits = "5a".repeat(32);
+    let forms = cp1::FORMAT_2_FIELDS
+        .into_iter()
+        .chain([("files_sha256", FieldForm::Files)]);
+    for (name, form) in forms.filter(|(name, _)| *name != "format") {
+        let mut edited = whole.clone();
+        edited.as_object_mut().unwrap().remove(name);
+        write(&edited);
+        refused(name, &format!("the manifest has no {name}, which"));
+        let others = match form {
+            FieldForm::Text => vec![json!(7)],
+            FieldForm::Integer => vec![json!("7"), json!(-1), json!(7.5)],
+            FieldForm::Hash => vec![
+                json!(digits),
+                json!(format!("0x{}", &digits[2..])),
+                json!(format!("0x{digits}5a")),
+                json!(format!("0x{}zz", &digits[2..])),
+                json!(7),
+            ],
+            FieldForm::Flag => vec![json!("true"), json!(1)],
+            FieldForm::Files => vec![json!([])],
+        };
+        for value in others.into_iter().chain([Value::Null]) {
+            let mut edited = whole.clone();
+            edited[name] = value.clone();
+            write(&edited);
+            refused(
+                &format!("{name}: {value}"),
+                &match form {
+                    FieldForm::Files => format!("{name}: invalid type: "),
+                    _ => format!("the manifest's {name} is {value}, not "),
+                },
+            );
+        }
+    }
+    let mut edited = whole.clone();
+    edited["empty_counts_complete"] = json!(false);
+    write(&edited);
+    refused(
+        "incomplete counts",
+        "empty_counts_complete: the manifest says false",
+    );
+
+    // The values that are compared, one after the other.
+    for (name, form) in cp1::FORMAT_2_FIELDS {
+        let value = match (name, form) {
+            // Not compared: the two texts and the exporter's statement on P+1.
+            ("format" | "root_label" | "anchor_domain" | cp1::NEXT_STATE_ROOT, _) => continue,
+            (_, FieldForm::Integer) => json!(whole[name].as_u64().unwrap() + 1),
+            (_, FieldForm::Hash) => json!(format!("0x{digits}")),
+            _ => continue,
+        };
+        let mut edited = whole.clone();
+        edited[name] = value.clone();
+        write(&edited);
+        let given = value.as_str().map_or(value.to_string(), str::to_owned);
+        let needle = if name == "qmdb_next_slot" {
+            name.to_owned()
+        } else {
+            format!("{name}: the manifest says {given}, the files give ")
+        };
+        refused(&format!("{name} = {given}"), &needle);
+    }
+
+    for name in cp1::FORMAT_2_FILES {
+        let mut edited = whole.clone();
+        edited["files_sha256"].as_object_mut().unwrap().remove(name);
+        write(&edited);
+        refused(
+            name,
+            &format!("the manifest lists no sha256 for {name}, which"),
+        );
+        let mut edited = whole.clone();
+        edited["files_sha256"][name] = json!(format!("0x{digits}"));
+        write(&edited);
+        refused(name, &format!("the manifest's sha256 for {name} is "));
+        write(&whole);
+        let bytes = std::fs::read(fixture.path(name)).unwrap();
+        std::fs::remove_file(fixture.path(name)).unwrap();
+        refused(name, name);
+        std::fs::write(fixture.path(name), bytes).unwrap();
+    }
+    let mut edited = whole.clone();
+    edited["files_sha256"]["ninth"] = json!(digits);
+    write(&edited);
+    refused(
+        "a ninth file",
+        "the manifest lists \"ninth\", which is no file of",
+    );
+
+    // A name twice, in the object and among the files.
+    let text = whole.to_string();
+    std::fs::write(&path, text.replacen('{', "{\"chain_id\":1144,", 1)).unwrap();
+    refused("chain_id twice", "chain_id stands twice");
+    let files = "\"files_sha256\":{";
+    assert!(text.contains(files));
+    let twice = format!("{files}\"codes.bin\":\"{digits}\",");
+    std::fs::write(&path, text.replacen(files, &twice, 1)).unwrap();
+    refused("codes.bin twice", "codes.bin stands twice");
+
+    let mut edited = whole.clone();
+    edited["format"] = json!("n42-cp1-bundle/3");
+    write(&edited);
+    refused("format 3", "a Profile-1 node reads only");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // A field without a meaning is ignored.
+    let mut edited = whole;
+    edited["note"] = json!("more");
+    write(&edited);
+    run.init(&[], &[]).unwrap();
+}
+
+/// Format 2 begins at block 2, has its Commit QC on P+1, and carries block P
+/// with its body as it carries P+1.
+#[test]
+fn a_format_2_bundle_has_its_anchor_on_the_next_block() {
+    for (p, k, needle) in [
+        (1, 1, Some("the pivot is block 1; ")),
+        (3, 2, Some("the Commit QC names block 5; ")),
+        (2, 1, None),
+        (300, 1, None),
+    ] {
+        let run = Run::new(p, k);
+        run.fixture.verify().unwrap();
+        run.fixture.write_format_2(|_| {});
+        let (outcome, datadir_exists) = refusal_of(&run.genesis, &run.fixture);
+        match needle {
+            None => outcome.unwrap(),
+            Some(needle) => {
+                let error = outcome.unwrap_err();
+                assert!(error.contains(needle) && !datadir_exists, "{error}");
+            }
+        }
+    }
+
+    let run = Run::new(3, 1);
+    let fixture = &run.fixture;
+    let mut extra = Fixture::next_block_body();
+    extra.push(vec![0xc0]);
+    let mut verifiers = Fixture::next_block_body();
+    verifiers[1] = vec![0xc1, 0xc0];
+    let mut transactions = Fixture::next_block_body();
+    transactions[0] = vec![0xc1, 0x02];
+    for (name, number, other) in [(cp1::BLOCK, 3, 4), (cp1::NEXT_BLOCK, 4, 3)] {
+        for raw in [
+            fixture.block_rlp(other, &Fixture::next_block_body()),
+            fixture.block_rlp(number, &extra),
+            fixture.block_rlp(number, &verifiers),
+            fixture.block_rlp(number, &transactions),
+            fixture.block_rlp(number, &[]),
+            Vec::new(),
+        ] {
+            fixture.write_format_2(|_| {});
+            std::fs::write(fixture.path(name), &raw).unwrap();
+            fixture.write_manifest_2(|_| {});
+            let (outcome, datadir_exists) = refusal_of(&run.genesis, fixture);
+            let error = outcome.expect_err(name);
+            assert!(error.contains(name) && !datadir_exists, "{error}");
+        }
+    }
+}
+
+/// `codes.bin` holds exactly the codes of the live accounts, in the order of
+/// their hashes.
+#[test]
+fn a_format_2_bundle_holds_each_code_once_in_order() {
+    // Accounts with codes of their own, two of them with the same.
+    let run = Run::with_shape(
+        3,
+        1,
+        fixture::Shape {
+            codes: true,
+            ..Default::default()
+        },
+    );
+    let fixture = &run.fixture;
+    let codes: Vec<_> = fixture.codes().into_iter().collect();
+    assert!(codes.len() >= 3, "{}", codes.len());
+    let record = |code: &[u8]| [&(code.len() as u32).to_le_bytes()[..], code].concat();
+    let all: Vec<Vec<u8>> = codes.iter().map(|(_, code)| record(code)).collect();
+    let join = |records: &[Vec<u8>]| records.concat();
+    let whole = join(&all);
+
+    let mut swapped = all.clone();
+    swapped.swap(0, 1);
+    let mut twice = all.clone();
+    twice.insert(1, all[0].clone());
+    let mut added: Vec<_> = codes
+        .iter()
+        .map(|(hash, code)| (*hash, code.to_vec()))
+        .collect();
+    added.push((keccak256(b"other"), b"other".to_vec()));
+    added.sort();
+    let added: Vec<_> = added.iter().map(|(_, code)| record(code)).collect();
+    let too_long = (cp1::MAX_CODE_SIZE + 1).to_le_bytes().to_vec();
+    let mut wrong = Vec::new();
+    for (what, bytes, needle) in [
+        ("swapped", join(&swapped), "not in ascending order"),
+        ("twice", join(&twice), "stands twice"),
+        ("without the first", join(&all[1..]), "is missing"),
+        (
+            "without the last",
+            join(&all[..all.len() - 1]),
+            "is missing",
+        ),
+        ("empty", Vec::new(), "is missing"),
+        ("one more", join(&added), "no live account names the code"),
+        ("three bytes left", [&whole[..], &[0; 3]].concat(), "is cut"),
+        (
+            "length 0",
+            [&whole[..], &[0; 4]].concat(),
+            "has the length 0",
+        ),
+        (
+            "too long",
+            [&whole[..], &too_long].concat(),
+            "has the length 16777217",
+        ),
+        (
+            "beyond the end",
+            whole[..whole.len() - 1].to_vec(),
+            "bytes are left",
+        ),
+    ] {
+        fixture.write_format_2(|_| {});
+        std::fs::write(fixture.path(cp1::CODES), &bytes).unwrap();
+        fixture.write_manifest_2(|_| {});
+        let (outcome, datadir_exists) = refusal_of(&run.genesis, fixture);
+        if datadir_exists
+            || !matches!(&outcome, Err(e) if e.contains(needle) && e.contains(cp1::CODES))
+        {
+            wrong.push(format!("{what}: datadir {datadir_exists}, {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    fixture.write_format_2(|_| {});
+    assert_eq!(fixture.verify().unwrap().codes, Some(codes.len() as u64));
+    run.init(&[], &[]).unwrap();
+}
+
+/// The lines of `state.jsonl` have one form in format 2. Format 1 takes the
+/// same lines, except a slot key that is not 64 digits.
+#[test]
+fn the_rows_of_a_format_2_bundle_have_one_form() {
+    let run = Run::new(3, 1);
+    let fixture = &run.fixture;
+    let text = std::fs::read_to_string(fixture.path(cp1::STATE)).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| line.contains("\"storage\":{\"0x"))
+        .unwrap();
+    let edit = |from: &str, to: &str| {
+        assert!(lines[at].contains(from), "{from} in {}", lines[at]);
+        let mut lines = lines.clone();
+        let line = lines[at].replacen(from, to, 1);
+        lines[at] = &line;
+        lines.join("\n") + "\n"
+    };
+    let slot = "\"storage\":{\"0x";
+    let zeros = "0".repeat(24);
+    let first_value = lines[at]
+        .split(slot)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .nth(2)
+        .unwrap();
+    let value = format!(":\"{first_value}\"");
+    let short_value = format!(":\"0x{}\"", first_value[2..].trim_start_matches('0'));
+    let address = format!(
+        "\"address\":\"0x{}\"",
+        alloy_primitives::hex::encode(
+            serde_json::from_str::<serde_json::Value>(lines[at]).unwrap()["address"]
+                .as_str()
+                .unwrap()
+                .parse::<Address>()
+                .unwrap()
+        )
+    );
+    let mut wrong = Vec::new();
+    for (what, dump, needle, format_1_takes) in [
+        (
+            "an empty line",
+            text.replacen('\n', "\n\n", 1),
+            "the line is empty",
+            true,
+        ),
+        (
+            "no newline at the end",
+            text.trim_end().to_owned(),
+            "does not end with a newline",
+            true,
+        ),
+        (
+            "a key more in the root line",
+            text.replacen("{\"root\"", "{\"more\":1,\"root\"", 1),
+            "unknown field `more`",
+            true,
+        ),
+        (
+            "an unknown key",
+            edit("{", "{\"more\":1,"),
+            "unknown field `more`",
+            true,
+        ),
+        (
+            "a secret key",
+            edit("{", &format!("{{\"secretKey\":\"0x{}\",", "11".repeat(32))),
+            "unknown field `secretKey`",
+            true,
+        ),
+        (
+            "a key twice",
+            edit("{", &format!("{{{address},")),
+            "duplicate field",
+            false,
+        ),
+        (
+            "a short slot value",
+            edit(&value, &short_value),
+            "the slot value",
+            true,
+        ),
+        (
+            "a short slot key",
+            edit(&format!("{slot}{zeros}"), slot),
+            "is not 0x and 64 hex digits",
+            false,
+        ),
+        (
+            "a balance without 0x",
+            edit("\"balance\":\"0x", "\"balance\":\""),
+            "balance is",
+            true,
+        ),
+        (
+            "a null nonce",
+            edit("\"nonce\":\"0x1\"", "\"nonce\":null"),
+            "invalid type: null",
+            false,
+        ),
+    ] {
+        std::fs::write(fixture.path(cp1::STATE), dump).unwrap();
+        fixture.write_format_2(|_| {});
+        let (outcome, datadir_exists) = refusal_of(&run.genesis, fixture);
+        if datadir_exists || !matches!(&outcome, Err(e) if e.contains(needle)) {
+            wrong.push(format!("{what}: datadir {datadir_exists}, {outcome:?}"));
+        }
+        fixture.write_manifest(|_| {});
+        let outcome = fixture.verify().map(drop).map_err(|e| format!("{e:#}"));
+        if outcome.is_ok() != format_1_takes {
+            wrong.push(format!("{what} in format 1: {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The name alone decides: a format 1 bundle with the parts of format 2 is
+/// taken as format 1, and one line names the parts that were not looked at.
+#[test]
+fn a_format_1_bundle_with_parts_of_format_2_is_taken_with_one_line() {
+    let run = Run::new(3, 1);
+    let fixture = &run.fixture;
+    let line = |fixture: &Fixture| {
+        fixture
+            .verify()
+            .unwrap()
+            .manifest
+            .ignored_parts_line(fixture.dir.path())
+    };
+    assert_eq!(line(fixture), None);
+
+    fixture.write_manifest(|m| {
+        m.extra
+            .insert(cp1::NEXT_STATE_ROOT.to_owned(), serde_json::json!(7));
+    });
+    let only_root = "bundle format n42-cp1-bundle/1: ignored and NOT checked: next_state_root";
+    assert_eq!(line(fixture).as_deref(), Some(only_root));
+
+    // No codes.bin of format 2, and block P with other bytes.
+    std::fs::write(fixture.path(cp1::CODES), b"other").unwrap();
+    fixture.write_manifest(|_| {});
+    let only_codes = "bundle format n42-cp1-bundle/1: ignored and NOT checked: codes.bin";
+    assert_eq!(line(fixture).as_deref(), Some(only_codes));
+    fixture.write_manifest(|m| {
+        let sum = cp1::sha256_file(&fixture.path(cp1::CODES)).unwrap();
+        m.files_sha256.insert(cp1::CODES.to_owned(), sum);
+        m.extra
+            .insert(cp1::NEXT_STATE_ROOT.to_owned(), serde_json::json!(7));
+    });
+    let both =
+        "bundle format n42-cp1-bundle/1: ignored and NOT checked: codes.bin, next_state_root";
+    assert_eq!(line(fixture).as_deref(), Some(both));
+    run.init(&[], &[]).unwrap();
+
+    // Format 2 has no such line, and one that says its root was not checked.
+    fixture.write_format_2(|_| {});
+    let manifest = fixture.verify().unwrap().manifest;
+    assert_eq!(manifest.ignored_parts_line(fixture.dir.path()), None);
+    assert_eq!(
+        manifest.next_state_root_line().unwrap(),
+        format!(
+            "bundle: next_state_root 0x{} (stated by the exporter, not verified: block P+1 was not run)",
+            "5a".repeat(32)
+        )
+    );
+}
+
+/// The tree on disk must have the bundle's root and append position before it
+/// gets the name a node start looks for.
+#[test]
+fn the_written_base_is_read_back_and_compared() {
+    let run = Run::new(3, 1);
+    let verified = run.fixture.verify().unwrap();
+    let pivot = (verified.anchor.pivot.number(), verified.anchor.pivot.hash);
+    let root = verified.anchor.next.header.header.state_root;
+    let next_slot = verified.tree.next_slot();
+    let base = run.root.path().join("base.qmdb");
+    let written = write_qmdb_base(&base, &verified.tree, &run.fixture.chain, pivot, root).unwrap();
+    assert!(!base.exists());
+    check_qmdb_base(&written, pivot, root, next_slot).unwrap();
+    for (pivot, root, next_slot) in [
+        (pivot, root, next_slot + 1),
+        (pivot, B256::repeat_byte(1), next_slot),
+        ((pivot.0 + 1, pivot.1), root, next_slot),
+    ] {
+        let error = check_qmdb_base(&written, pivot, root, next_slot).unwrap_err();
+        assert!(error.to_string().contains("reads back as"), "{error}");
+    }
+}
+
+/// The format 2 bundle in the directory `N42_BUNDLE_2` of the genesis
+/// `N42_BUNDLE_2_GENESIS` is imported.
+#[test]
+#[ignore = "needs N42_BUNDLE_2 and N42_BUNDLE_2_GENESIS"]
+fn a_given_format_2_bundle_is_imported() {
+    let var = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let (bundle, genesis) = (var("N42_BUNDLE_2"), var("N42_BUNDLE_2_GENESIS"));
+    let (outcome, _) = init_bundle(&genesis, &bundle);
+    outcome.unwrap();
 }

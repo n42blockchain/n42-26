@@ -3,7 +3,7 @@
 //! Two modes:
 //!
 //! - **CP1** (`--bundle DIR`, Profile-1 genesis only): a committed pivot P
-//!   from an `n42-cp1-bundle/1` directory (n42-rs
+//!   from an `n42-cp1-bundle/1` or `/2` directory (n42-rs
 //!   `docs/CP1_CHECKPOINT_START.md`). Every file is verified before anything
 //!   is written (see `cp1.rs`): the manifest, the Commit QC under the genesis
 //!   validator set, the header chain, the FMT_03 tree's recomputed root
@@ -80,7 +80,8 @@ use std::sync::Arc;
 struct Args {
     #[command(flatten)]
     env: EnvironmentArgs<chainspec_parser::N42ChainSpecParser>,
-    /// A CP1 bundle directory (`n42-cp1-bundle/1`): Profile-1 chains only.
+    /// A CP1 bundle directory (`n42-cp1-bundle/1` or `/2`): Profile-1 chains
+    /// only.
     #[arg(
         long,
         value_name = "DIR",
@@ -258,6 +259,21 @@ fn cp1_init(
         "bundle: {} manifest verified, every listed sha256 matches",
         verified.manifest.format
     );
+    for line in [
+        verified.manifest.ignored_parts_line(&bundle),
+        verified.manifest.next_state_root_line(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        println!("{line}");
+    }
+    if let Some(codes) = verified.codes {
+        println!(
+            "bundle: {} holds {codes} codes, exactly those the live accounts name",
+            cp1::CODES
+        );
+    }
     let anchor = &verified.anchor;
     let pivot = (anchor.pivot.number(), anchor.pivot.hash);
     let root = anchor.post_state_root();
@@ -389,6 +405,7 @@ fn cp1_init(
             &provider_factory,
             &bundle.join(cp1::STATE),
             root,
+            verified.manifest.dump_form(),
             args.chunk,
             |line| check.row(&line.address, &line.account),
         )?;
@@ -417,7 +434,11 @@ fn cp1_init(
 
     // Beside the execution layer, in the node's data directory.
     let base = n42_node::qmdb_state_root::base_file_path(&node_dir.join(QMDB_CHECKPOINT));
-    write_qmdb_base(&base, &verified.tree, &chain, pivot, root)?;
+    let written = write_qmdb_base(&base, &verified.tree, &chain, pivot, root)?;
+    let next_slot = verified.tree.next_slot();
+    drop(verified.tree);
+    check_qmdb_base(&written, pivot, root, next_slot)?;
+    std::fs::rename(&written, &base)?;
     println!("QMDB base at block {} -> {}", pivot.0, base.display());
 
     let fields = n42_consensus::ExecutedFields::carried_by(&anchor.next.header.header);
@@ -572,7 +593,7 @@ fn write_qmdb_base(
     chain: &cp1::Cp1Chain,
     pivot: (u64, B256),
     root: B256,
-) -> eyre::Result<()> {
+) -> eyre::Result<PathBuf> {
     let tmp = path.with_extension("qmdb.tmp");
     let file = File::create(&tmp)?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
@@ -589,7 +610,45 @@ fn write_qmdb_base(
         .into_inner()
         .map_err(|error| eyre::eyre!("QMDB base: {error}"))?
         .sync_all()?;
-    std::fs::rename(&tmp, path)?;
+    Ok(tmp)
+}
+
+/// Reads the written base from disk as a node start does: its block, its root
+/// and its append position are the bundle's. It gets its name only then. (A
+/// start compares the block and the root again, not the append position.)
+fn check_qmdb_base(
+    path: &Path,
+    pivot: (u64, B256),
+    root: B256,
+    next_slot: u64,
+) -> eyre::Result<()> {
+    let started = std::time::Instant::now();
+    let file = std::io::BufReader::with_capacity(1 << 20, File::open(path)?);
+    let (mut tree, header) =
+        n42_twig_core::qmdb_leaf_tree::QmdbLeafTree::read_leaf_form_v2(file)
+            .map_err(|error| eyre::eyre!("QMDB base {}: {error}", path.display()))?;
+    let found = (
+        header.block_number,
+        B256::from(header.block_hash),
+        B256::from(tree.root()),
+        tree.next_slot(),
+    );
+    if found != (pivot.0, pivot.1, root, next_slot) {
+        return Err(eyre::eyre!(
+            "the QMDB base {} reads back as block {} {} root {} next slot {}, the bundle has block {} {} root {root} next slot {next_slot}; use a new datadir",
+            path.display(),
+            found.0,
+            found.1,
+            found.2,
+            found.3,
+            pivot.0,
+            pivot.1
+        ));
+    }
+    println!(
+        "QMDB base read back by this import, before a start: root {root}, next slot {next_slot} ({} ms)",
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -637,6 +696,7 @@ fn import_state<PF>(
     provider_factory: &PF,
     path: &Path,
     root: B256,
+    form: cp1::DumpForm,
     chunk_size: usize,
     mut check: impl FnMut(&cp1::DumpLine) -> eyre::Result<()>,
 ) -> eyre::Result<(u64, u64)>
@@ -661,7 +721,7 @@ where
     let mut accounts = 0_u64;
     let mut slots = 0_u64;
     let mut chunk: Vec<(Address, GenesisAccount)> = Vec::with_capacity(chunk_size);
-    cp1::read_dump(path, root, |line| {
+    cp1::read_dump(path, root, form, |line| {
         check(&line)?;
         slots += line.account.storage.as_ref().map_or(0, |storage| {
             storage.values().filter(|v| **v != B256::ZERO).count() as u64
@@ -1098,6 +1158,7 @@ fn gov5_init(mut args: Args, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         &provider_factory,
         &state_path,
         state_root,
+        cp1::DumpForm::Gov5Head,
         args.chunk,
         |_| Ok(()),
     )?;

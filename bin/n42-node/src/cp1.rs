@@ -2,7 +2,7 @@
 //! from it (n42-rs `docs/CP1_CHECKPOINT_START.md` at 2b10bfa45, sections 1-5).
 //!
 //! A bundle is a directory in gov5's gate-4a layout under the manifest name
-//! `n42-cp1-bundle/1`:
+//! `n42-cp1-bundle/1` (and `/2`, see [`format2`]):
 //!
 //! | file | content |
 //! | --- | --- |
@@ -39,6 +39,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
+mod format2;
+pub use format2::*;
+
 /// The state JSONL.
 pub const STATE: &str = "state.jsonl";
 /// Header P.
@@ -51,10 +54,10 @@ pub const NEXT_HEADER: &str = "next-header.rlp";
 pub const COMMIT_QC: &str = "commit-qc.bin";
 /// The manifest.
 pub const MANIFEST: &str = "bundle.json";
-/// Block P+1 in full (optional): the bytes of the cross-client block wire,
+/// Block P+1 in full (optional in `/1`): the bytes of the cross-client block wire,
 /// `rlp([header, txs, verifiers, rewards])`.
 pub const NEXT_BLOCK: &str = "next-block.rlp";
-/// The only manifest format a Profile-1 reader accepts (ruling 6).
+/// The first manifest format a Profile-1 reader accepts (ruling 6).
 pub const FORMAT: &str = "n42-cp1-bundle/1";
 /// The data files every manifest must list.
 pub const DATA_FILES: [&str; 5] = [STATE, HEADER, QMDB, NEXT_HEADER, COMMIT_QC];
@@ -79,7 +82,7 @@ const EMPTY_ACCOUNT_LEAF: [u8; 1] = [0];
 /// The bundle's manifest, gov5's field names.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Manifest {
-    /// [`FORMAT`].
+    /// [`FORMAT`] or [`FORMAT_2`].
     pub format: String,
     pub chain_id: u64,
     pub genesis_hash: B256,
@@ -249,23 +252,26 @@ fn fields_differ(differ: &[String]) -> eyre::Report {
 pub fn check_manifest(dir: &Path, chain: &Cp1Chain) -> eyre::Result<Manifest> {
     let path = dir.join(MANIFEST);
     let bytes = std::fs::read(&path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    // The name alone decides by which rules the bundle is read.
+    #[derive(serde::Deserialize)]
+    struct Format {
+        format: String,
+    }
+    let Format { format } = serde_json::from_slice(&bytes)
+        .map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
+    match format.as_str() {
+        FORMAT => {}
+        FORMAT_2 => check_manifest_form(&bytes)?,
+        _ => eyre::bail!(
+            "bundle format {format:?}: a Profile-1 node reads only {FORMAT:?} and {FORMAT_2:?}"
+        ),
+    }
     let manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
-    if manifest.format != FORMAT {
-        eyre::bail!(
-            "bundle format {:?}: a Profile-1 node reads only {FORMAT:?}",
-            manifest.format
-        );
-    }
-    if (manifest.chain_id, manifest.genesis_hash) != (chain.chain_id, chain.genesis_hash) {
-        eyre::bail!(
-            "bundle is for chain {} genesis {}, the genesis file is chain {} genesis {}",
-            manifest.chain_id,
-            manifest.genesis_hash,
-            chain.chain_id,
-            chain.genesis_hash
-        );
-    }
+    check_fields(&[
+        ("chain_id", &manifest.chain_id, &chain.chain_id),
+        ("genesis_hash", &manifest.genesis_hash, &chain.genesis_hash),
+    ])?;
     if manifest.deferred_depth != 1 {
         return Err(fields_differ(&[field_differs(
             "deferred_depth",
@@ -381,6 +387,11 @@ pub fn check_anchor(
     if p == 0 {
         eyre::bail!("a CP1 pivot is a block above genesis");
     }
+    if manifest.is_format_2() && p < FORMAT_2_LOWEST_PIVOT {
+        eyre::bail!(
+            "the pivot is block {p}; {FORMAT_2} needs block {FORMAT_2_LOWEST_PIVOT} or later"
+        );
+    }
     check_fields(&[
         ("pivot_number", &manifest.pivot_number, &p),
         ("pivot_hash", &manifest.pivot_hash, &pivot.hash),
@@ -415,6 +426,13 @@ pub fn check_anchor(
     if qc_block.0 <= p {
         eyre::bail!(
             "the Commit QC names block {}; the state after P = {p} is certified only by a QC on block {} or later (ruling 1)",
+            qc_block.0,
+            p + 1
+        );
+    }
+    if manifest.is_format_2() && qc_block.0 != p + 1 {
+        eyre::bail!(
+            "the Commit QC names block {}; {FORMAT_2} needs one on block {} = P+1",
             qc_block.0,
             p + 1
         );
@@ -657,18 +675,31 @@ struct RootLine {
 /// only as fewer slots than entries.
 #[derive(Debug, serde::Deserialize)]
 struct StorageEntries {
-    #[serde(default)]
-    storage: Option<EntryCount>,
+    #[serde(default, deserialize_with = "present")]
+    storage: Option<Option<SlotScan>>,
 }
 
-#[derive(Debug)]
-struct EntryCount(usize);
+/// Tells `null` from a missing key.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<SlotScan>>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
 
-impl<'de> serde::Deserialize<'de> for EntryCount {
+/// The entries of a storage object, and the first of them whose key or value
+/// is not `0x` and 64 hex digits.
+#[derive(Debug, Default)]
+struct SlotScan {
+    entries: usize,
+    other_key: Option<String>,
+    other_value: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for SlotScan {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Count;
         impl<'de> serde::de::Visitor<'de> for Count {
-            type Value = EntryCount;
+            type Value = SlotScan;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a storage object")
@@ -677,33 +708,88 @@ impl<'de> serde::Deserialize<'de> for EntryCount {
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
-            ) -> Result<EntryCount, A::Error> {
-                use serde::de::IgnoredAny;
-                let mut entries = 0;
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
-                    entries += 1;
+            ) -> Result<SlotScan, A::Error> {
+                let mut scan = SlotScan::default();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    scan.entries += 1;
+                    if scan.other_key.is_none() && !is_hex(&key, 64) {
+                        scan.other_key = Some(key);
+                    }
+                    if scan.other_value.is_none() && !is_hex(&value, 64) {
+                        scan.other_value = Some(value);
+                    }
                 }
-                Ok(EntryCount(entries))
+                Ok(scan)
             }
         }
         deserializer.deserialize_map(Count)
     }
 }
 
+/// Whose rules the rows of a dump follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpForm {
+    /// The dump of a gov5 head, outside a bundle.
+    Gov5Head,
+    /// `/1`: a slot key is `0x` and 64 hex digits.
+    Bundle1,
+    /// `/2`: every line and every value has its one form.
+    Bundle2,
+}
+
+impl Manifest {
+    pub fn dump_form(&self) -> DumpForm {
+        if self.is_format_2() {
+            DumpForm::Bundle2
+        } else {
+            DumpForm::Bundle1
+        }
+    }
+}
+
 /// Refuses an account line that names a storage slot twice: which of the
 /// two values is meant is not defined, and parsing keeps only one of them.
-fn check_slots_named_once(line: &str, parsed: &DumpLine) -> eyre::Result<()> {
-    let Some(storage) = &parsed.account.storage else {
-        return Ok(());
-    };
+/// Then the form of the slots, as `form` asks.
+fn check_slots(line: &str, parsed: &DumpLine, form: DumpForm) -> eyre::Result<()> {
+    let storage = parsed.account.storage.as_ref();
     let entries: StorageEntries = serde_json::from_str(line)?;
-    let entries = entries.storage.map_or(0, |count| count.0);
-    if entries != storage.len() {
+    let scan = match entries.storage {
+        Some(Some(scan)) => scan,
+        Some(None) if form == DumpForm::Bundle2 => {
+            eyre::bail!("account {}: storage is null", parsed.address)
+        }
+        _ => SlotScan::default(),
+    };
+    let slots = storage.map_or(0, BTreeMap::len);
+    if scan.entries != slots {
         eyre::bail!(
-            "account {} names a storage slot twice: {entries} entries for {} slots",
+            "account {} names a storage slot twice: {} entries for {slots} slots",
             parsed.address,
-            storage.len()
+            scan.entries
         );
+    }
+    if form == DumpForm::Gov5Head {
+        return Ok(());
+    }
+    if let Some(key) = scan.other_key {
+        eyre::bail!(
+            "account {}: the slot {key:?} is not 0x and 64 hex digits",
+            parsed.address
+        );
+    }
+    if form == DumpForm::Bundle2 {
+        if let Some(value) = scan.other_value {
+            eyre::bail!(
+                "account {}: the slot value {value:?} is not 0x and 64 hex digits",
+                parsed.address
+            );
+        }
+        if let Some((slot, _)) = storage.into_iter().flatten().find(|(_, v)| v.is_zero()) {
+            eyre::bail!(
+                "account {}: the slot {slot} has the value 0",
+                parsed.address
+            );
+        }
     }
     Ok(())
 }
@@ -839,55 +925,84 @@ impl<'a> DumpCheck<'a> {
 /// Reads `state.jsonl`: the root line must be `root`, then every account
 /// row goes to `row` in file order. A row that names a storage slot twice is
 /// refused, and so are rows out of strictly ascending address order: an
-/// account with two rows could name a slot in each. Blank lines are skipped.
+/// account with two rows could name a slot in each. `form` says how strict
+/// the lines are; blank lines are skipped except in `/2`.
 pub fn read_dump(
     path: &Path,
     root: B256,
+    form: DumpForm,
     mut row: impl FnMut(DumpLine) -> eyre::Result<()>,
 ) -> eyre::Result<()> {
+    let strict = form == DumpForm::Bundle2;
     let file =
         std::fs::File::open(path).map_err(|error| eyre::eyre!("{}: {error}", path.display()))?;
-    let mut lines = BufReader::with_capacity(1 << 20, file).lines();
-    let first = lines
-        .next()
-        .ok_or_else(|| eyre::eyre!("{STATE} is empty"))?
-        .map_err(|error| eyre::eyre!("{STATE}: {error}"))?;
-    let dump_root: RootLine = serde_json::from_str(&first).map_err(|error| {
-        eyre::eyre!("{STATE}: the first line must be {{\"root\": ...}}: {error}")
-    })?;
-    if dump_root.root != root {
-        eyre::bail!(
-            "{STATE}'s root {} is not header(P+1).stateRoot {root}",
-            dump_root.root
-        );
-    }
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut line = String::new();
+    let mut number = 0;
     let mut last = None;
-    for (number, line) in lines.enumerate() {
-        let line = line.map_err(|error| eyre::eyre!("{STATE}: {error}"))?;
-        if line.trim().is_empty() {
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| eyre::eyre!("{STATE}: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        number += 1;
+        let at = |error: eyre::Report| eyre::eyre!("{STATE} line {number}: {error}");
+        if strict && !line.ends_with('\n') {
+            return Err(at(eyre::eyre!("the last line does not end with a newline")));
+        }
+        if number == 1 {
+            let dump_root: RootLine = serde_json::from_str(&line).map_err(|error| {
+                eyre::eyre!("{STATE}: the first line must be {{\"root\": ...}}: {error}")
+            })?;
+            if strict {
+                check_root_line_form(&line).map_err(at)?;
+            }
+            if dump_root.root != root {
+                eyre::bail!(
+                    "{STATE}'s root {} is not header(P+1).stateRoot {root}",
+                    dump_root.root
+                );
+            }
             continue;
         }
-        let parsed: DumpLine = serde_json::from_str(&line)
-            .map_err(|error| eyre::eyre!("{STATE} line {}: {error}", number + 2))?;
-        check_slots_named_once(&line, &parsed)
-            .map_err(|error| eyre::eyre!("{STATE} line {}: {error}", number + 2))?;
+        if line.trim().is_empty() {
+            if strict {
+                return Err(at(eyre::eyre!("the line is empty")));
+            }
+            continue;
+        }
+        if strict {
+            check_row_form(&line).map_err(at)?;
+        }
+        let parsed: DumpLine = serde_json::from_str(&line).map_err(|error| at(error.into()))?;
+        check_slots(&line, &parsed, form).map_err(at)?;
         if last.is_some_and(|last| last >= parsed.address) {
             eyre::bail!(
-                "{STATE} line {}: rows must be in strictly ascending address order: {} after {last:?}",
-                number + 2,
+                "{STATE} line {number}: rows must be in strictly ascending address order: {} after {last:?}",
                 parsed.address
             );
         }
         last = Some(parsed.address);
         row(parsed)?;
     }
+    eyre::ensure!(number > 0, "{STATE} is empty");
     Ok(())
 }
 
 /// Section 4.3 over the whole dump.
-pub fn check_dump(path: &Path, tree: &QmdbLeafTree, root: B256) -> eyre::Result<DumpCounts> {
+pub fn check_dump(
+    path: &Path,
+    tree: &QmdbLeafTree,
+    root: B256,
+    form: DumpForm,
+) -> eyre::Result<DumpCounts> {
     let mut check = DumpCheck::new(tree);
-    read_dump(path, root, |line| check.row(&line.address, &line.account))?;
+    read_dump(path, root, form, |line| {
+        check.row(&line.address, &line.account)
+    })?;
     check.finish()
 }
 
@@ -929,15 +1044,25 @@ pub fn check_next_block_bytes(
     raw: &[u8],
     next: &RawHeader,
 ) -> eyre::Result<n42_network::Gov5GossipBlock> {
+    check_block_bytes(raw, (NEXT_BLOCK, "P+1"), next, NEXT_HEADER)
+}
+
+/// `raw` is the block of `header` with a body bound to it, on the block wire.
+fn check_block_bytes(
+    raw: &[u8],
+    (name, number): (&str, &str),
+    header: &RawHeader,
+    header_name: &str,
+) -> eyre::Result<n42_network::Gov5GossipBlock> {
     let block = n42_network::decode_profile1_block_rlp(raw)
-        .map_err(|error| eyre::eyre!("{NEXT_BLOCK}: not block P+1 with a bound body: {error}"))?;
-    if block.block_hash != next.hash {
+        .map_err(|error| eyre::eyre!("{name}: not block {number} with a bound body: {error}"))?;
+    if block.block_hash != header.hash {
         eyre::bail!(
-            "{NEXT_BLOCK} is block {} {}, {NEXT_HEADER} is block {} {}",
+            "{name} is block {} {}, {header_name} is block {} {}",
             block.header.number,
             block.block_hash,
-            next.number(),
-            next.hash
+            header.number(),
+            header.hash
         );
     }
     Ok(block)
@@ -954,6 +1079,8 @@ pub struct VerifiedBundle {
     pub accounts: u64,
     pub slots: u64,
     pub dump: DumpCounts,
+    /// The codes of `codes.bin`, each checked (`/2`).
+    pub codes: Option<u64>,
 }
 
 impl std::fmt::Debug for VerifiedBundle {
@@ -1051,9 +1178,19 @@ pub fn verify_bundle(dir: &Path, chain: &Cp1Chain) -> eyre::Result<VerifiedBundl
     )?;
     check_next_slot(&manifest, tree.next_slot())?;
     let next_block = check_next_block(dir, &manifest, &anchor)?;
-    let dump = check_dump(&dir.join(STATE), &tree, root)?;
+    if manifest.is_format_2() {
+        let raw = std::fs::read(dir.join(BLOCK))?;
+        check_block_bytes(&raw, (BLOCK, "P"), &anchor.pivot, HEADER)?;
+    }
+    let dump = check_dump(&dir.join(STATE), &tree, root, manifest.dump_form())?;
     check_manifest_counts(&manifest, &dump, tree.len() as u64)?;
+    let codes = if manifest.is_format_2() {
+        Some(check_codes(&dir.join(CODES), &tree)?)
+    } else {
+        None
+    };
     Ok(VerifiedBundle {
+        codes,
         manifest,
         anchor,
         next_block,
