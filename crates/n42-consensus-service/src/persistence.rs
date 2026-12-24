@@ -744,12 +744,27 @@ pub struct JournalAtStart {
 /// Lost: absent, of 0 bytes, or all zero without a marker or with the one of a start that
 /// found no log. A log or a lock that is damaged is refused as before.
 ///
+/// A floor that nothing explains is lost too, for a validator that `may_wait`
+/// ([`unexplained_floor`]): no later floor lies below it.
+///
 /// Call before anything is written.
 pub fn classify_journal_at_start(
     vote_log_path: &Path,
     operator_floor: Option<u64>,
     may_wait: bool,
 ) -> io::Result<JournalAtStart> {
+    if may_wait && let Some(floor) = unexplained_floor(vote_log_path)? {
+        tracing::warn!(
+            target: "n42::cl::persistence",
+            floor,
+            vote_log = %vote_log_path.display(),
+            "the vote log holds a floor and no signature, and nothing says how the floor came here: it counts as no vote record, and no later floor lies below it"
+        );
+        return Ok(JournalAtStart {
+            state: JournalState::Missing,
+            lock_alone: None,
+        });
+    }
     let lock = match load_durable_lock(vote_log_path)? {
         Some(lock) if may_wait && holds_no_record(vote_log_path)? => lock,
         _ => {
@@ -782,6 +797,33 @@ pub fn classify_journal_at_start(
         state: JournalState::Missing,
         lock_alone: Some(lock.view),
     })
+}
+
+/// The floor of a vote log that shows no signature of this key, a Timeout included, when
+/// nothing explains the floor: neither the marker of a key that starts new, nor the record
+/// of the wait that ended with this floor and a lock that is still here.
+fn unexplained_floor(vote_log_path: &Path) -> io::Result<Option<u64>> {
+    let record = load_vote_log_or_empty(vote_log_path)?;
+    let signed = record
+        .last_voted_view
+        .max(record.last_commit_voted_view)
+        .max(record.last_timeout_view);
+    if signed > 0
+        || record.vote_floor == 0
+        || record.vote_floor == n42_consensus::VOTE_FLOOR_UNKNOWN
+        || load_new_key(vote_log_path)?
+    {
+        return Ok(None);
+    }
+    let lock = load_durable_lock(vote_log_path)?;
+    let explained = load_signer_state(vote_log_path)?
+        .zip(lock)
+        .is_some_and(|(state, lock)| {
+            state.floor == record.vote_floor
+                && (lock.view > state.lock_view
+                    || (lock.view == state.lock_view && lock.block_hash == state.lock_hash))
+        });
+    Ok((!explained).then_some(record.vote_floor))
 }
 
 /// A start with a lock alone ([`JournalAtStart::lock_alone`]) signs nothing: any other
@@ -2413,7 +2455,10 @@ impl FileVoteLog {
                     last_voted_view: field(0),
                     last_commit_voted_view: field(8),
                     last_timeout_view: field(16),
-                    reason: WaitReason::Lost,
+                    reason: match signed == 0 && floor > 0 {
+                        true => WaitReason::NoSignature,
+                        false => WaitReason::Lost,
+                    },
                     barred: false,
                     new_key: is_new_key(&mark),
                     given: 0,

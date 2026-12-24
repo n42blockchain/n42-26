@@ -26,6 +26,7 @@ mod halts;
 mod lock_alone;
 mod lost_records;
 mod new_key;
+mod unexplained_floor;
 mod wait_log;
 mod withheld_certificate;
 

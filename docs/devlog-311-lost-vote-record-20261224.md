@@ -114,6 +114,15 @@ floor 0 must leave no marker.
 
 Tests: `v14_view_report/new_key.rs`, one with a child process that is stopped at each write; `stored_view.rs` for the start.
 
+## Step 6: a floor that nothing explains
+
+A log with a floor and without any signature of the key, a Timeout included, is explained by the marker of a new key, or by
+`signer_state.bin` with the same floor and a lock not below the one it names. Without either it counts as lost for a member
+that can wait: its floor becomes the least value. A log with any signature, below or above the floor, is an ordinary record,
+and the floor binds. A node that cannot wait starts as before.
+
+Tests: `v14_view_report/unexplained_floor.rs`.
+
 ## State
 
-Steps 1 to 5 are done. Next: a floor that nothing explains.
+Steps 1 to 6 are done. Next: a retired directory.
