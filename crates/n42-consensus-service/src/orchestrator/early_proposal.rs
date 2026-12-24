@@ -151,8 +151,8 @@ impl ConsensusService {
             .filter(|height| self.h2_v4_catchup_holds(**height, hash))
             .and_then(|height| self.h2_v4_catchup_blocks.get(height));
         if let Some((source, rlp, _)) = staged {
-            self.h2_v4_unbound_blocks
-                .insert(hash, (*source, rlp.clone()));
+            let (source, rlp) = (*source, rlp.clone());
+            self.hold_unbound_body(hash, source, rlp);
             self.unnamed.note_released();
         } else if let Some(peer) = self.any_connected_peer() {
             self.forget_fulfilled_fetch(hash);

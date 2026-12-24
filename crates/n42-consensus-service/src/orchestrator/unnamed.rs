@@ -25,6 +25,7 @@ use super::{BlockDataBroadcast, ConsensusService};
 use alloy_primitives::B256;
 use metrics::counter;
 use n42_network::PeerId;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -178,7 +179,8 @@ pub(super) struct UnnamedBlocks {
     dropped: Vec<B256>,
     /// The first Gov5 body that came while native bytes under its hash wait or
     /// are looked at. It goes when they do, or with the end of their run.
-    kept_bodies: BTreeMap<B256, (PeerId, Vec<u8>)>,
+    /// With `true` when it was decoded, and so is the block's own.
+    kept_bodies: BTreeMap<B256, (PeerId, Vec<u8>, bool)>,
     /// Gov5 bodies went back to those that wait for their binding.
     released: bool,
     proposed: Names,
@@ -373,11 +375,25 @@ impl UnnamedBlocks {
     }
 
     /// Keeps the first Gov5 body of `hash` for the end of the run under that
-    /// hash. Bodies whose native bytes are gone make room.
-    pub(super) fn keep_body(&mut self, hash: B256, source: PeerId, rlp: Vec<u8>) {
+    /// hash. Bodies whose native bytes are gone make room. When other bytes come
+    /// under the hash, one not `decoded` yet is, and gives way if it is not the
+    /// block's own.
+    pub(super) fn keep_body(&mut self, hash: B256, source: PeerId, rlp: Vec<u8>, decoded: bool) {
         let mut kept = std::mem::take(&mut self.kept_bodies);
         kept.retain(|hash, _| self.runs.contains(hash) || self.holds(hash));
-        kept.entry(hash).or_insert((source, rlp));
+        match kept.entry(hash) {
+            Entry::Vacant(place) => {
+                place.insert((source, rlp, decoded));
+            }
+            Entry::Occupied(mut held) if !held.get().2 && (decoded || held.get().1 != rlp) => {
+                if !decoded && n42_network::decode_block_rlp_for(&held.get().1, true).is_ok() {
+                    held.get_mut().2 = true;
+                } else {
+                    held.insert((source, rlp, decoded));
+                }
+            }
+            Entry::Occupied(_) => {}
+        }
         self.kept_bodies = kept;
     }
 
@@ -557,7 +573,7 @@ impl ConsensusService {
                         match held.body {
                             HeldBody::Native(block) => chain.push(block),
                             HeldBody::Gov5(source, rlp) => {
-                                self.h2_v4_unbound_blocks.insert(parent, (source, rlp));
+                                self.hold_unbound_body(parent, source, rlp);
                                 self.unnamed.note_released();
                                 self.fetch_with_parent(chain, parent);
                                 self.start_next_unnamed();
@@ -653,7 +669,7 @@ impl ConsensusService {
             HeldBody::Native(block) => self.start_named_block(block),
             // Taken up again with the bodies whose message has come.
             HeldBody::Gov5(source, rlp) => {
-                self.h2_v4_unbound_blocks.insert(hash, (source, rlp));
+                self.hold_unbound_body(hash, source, rlp);
                 self.unnamed.note_released();
             }
         }
@@ -828,7 +844,7 @@ impl ConsensusService {
                 if let Some(body) = kept
                     && self.decode_wire_block(&body.1).is_ok()
                 {
-                    self.h2_v4_unbound_blocks.insert(hash, body);
+                    self.hold_unbound_body(hash, body.0, body.1);
                 }
             } else if self.h2_v4_identity.is_some() {
                 // One named by its child has no view of its own yet.
@@ -839,7 +855,7 @@ impl ConsensusService {
                 if let Some(body) = kept
                     && self.decode_wire_block(&body.1).is_ok()
                 {
-                    self.h2_v4_unbound_blocks.insert(hash, body);
+                    self.hold_unbound_body(hash, body.0, body.1);
                 }
                 if self.h2_v4_unbound_blocks.contains_key(&hash) {
                     self.unnamed.note_released();

@@ -13,6 +13,7 @@ mod range_import;
 mod range_sync;
 mod rejoin;
 mod state_mgmt;
+mod unbound_bodies;
 mod unnamed;
 mod view_cert;
 mod view_jump_throttle;
@@ -114,6 +115,8 @@ const H2_V4_FETCH_RETRY_ROUND: Duration = Duration::from_secs(30);
 // re-arm an orchestrator-local retry timer for a request the network suppresses.
 const H2_V4_FETCH_FULFILLED_RETENTION: Duration = Duration::from_secs(30);
 const MAX_H2_V4_FETCH_FULFILLED: usize = 4096;
+/// When a command about a fetch that found the network's lane full is sent again.
+const H2_V4_FETCH_REQUEUE: Duration = Duration::from_millis(250);
 const DEFAULT_H2_V4_CATCHUP_BUFFER_BLOCKS: usize = 2048;
 const MAX_H2_V4_CATCHUP_BUFFER_BLOCKS: usize = 131_072;
 
@@ -1423,7 +1426,7 @@ pub struct ConsensusService {
     /// floor without confusing a newer consensus count for executed state.
     h2_v4_block_numbers: BTreeMap<B256, u64>,
     /// Structurally valid gov5 bodies that arrived before their H2 binding.
-    h2_v4_unbound_blocks: BTreeMap<B256, (PeerId, Vec<u8>)>,
+    h2_v4_unbound_blocks: unbound_bodies::UnboundBodies,
     /// Authenticated ancestry collected newest-to-oldest during far catch-up.
     /// It is released to Engine API only in ascending block order.
     h2_v4_catchup_blocks: BTreeMap<u64, (PeerId, Vec<u8>, u64)>,
@@ -1518,6 +1521,9 @@ pub struct ConsensusService {
     /// a network-side suppression cannot otherwise stop this orchestrator from
     /// recording a nonexistent request and retrying it two seconds later.
     h2_v4_fetch_fulfilled_at: HashMap<B256, Instant>,
+    /// Dropped bodies whose fetch the network still notes as done, because it
+    /// could not be told, and when it is told again.
+    h2_v4_unlifted_fetches: (HashSet<B256>, Option<Instant>),
     /// Network port (Caplin sentinel-client seam). One in-process adapter today
     /// (`NetworkHandle`); the trait object lets the orchestrator move into a
     /// service crate without depending on `n42-network` / libp2p internals.
@@ -1891,6 +1897,8 @@ impl ConsensusService {
 
     fn remember_h2_v4_fetch_fulfilled(&mut self, block_hash: B256, now: Instant) {
         self.h2_v4_fetch_backoff.clear(&block_hash);
+        // Delivered anew: the note holds again.
+        self.h2_v4_unlifted_fetches.0.remove(&block_hash);
         if self.h2_v4_fetch_fulfilled_at.len() >= MAX_H2_V4_FETCH_FULFILLED {
             self.h2_v4_fetch_fulfilled_at.retain(|_, fulfilled_at| {
                 now.saturating_duration_since(*fulfilled_at) < H2_V4_FETCH_FULFILLED_RETENTION
@@ -1912,16 +1920,36 @@ impl ConsensusService {
     /// asked for at once. The network keeps a note of its own.
     fn forget_fulfilled_fetch(&mut self, block_hash: B256) {
         // The network's note may stand without this one. If it cannot be told
-        // (its lane is full), both notes run out together after 30 s; until
-        // then the next copy or the catch-up brings the body.
-        match self.network.rearm_gov5_block_fetch(block_hash) {
-            Ok(()) => {
-                self.h2_v4_fetch_fulfilled_at.remove(&block_hash);
-            }
-            Err(error) => {
-                warn!(target: "n42::interop::h2v4", %block_hash, %error, "could not re-arm the Gov5 fetch of a dropped body");
-            }
+        // (its lane is full), it is told again soon, at the latest before the
+        // body is asked for. Both notes run out after 30 s.
+        if let Err(error) = self.lift_fulfilled_fetch(block_hash)
+            && self.h2_v4_unlifted_fetches.0.len() < MAX_H2_V4_FETCH_FULFILLED
+            && self.h2_v4_unlifted_fetches.0.insert(block_hash)
+        {
+            self.h2_v4_unlifted_fetches
+                .1
+                .get_or_insert(Instant::now() + H2_V4_FETCH_REQUEUE);
+            debug!(target: "n42::interop::h2v4", %block_hash, %error, "could not re-arm the Gov5 fetch of a dropped body yet");
         }
+    }
+
+    fn lift_fulfilled_fetch(&mut self, block_hash: B256) -> Result<(), NetworkError> {
+        self.network.rearm_gov5_block_fetch(block_hash)?;
+        self.h2_v4_fetch_fulfilled_at.remove(&block_hash);
+        self.h2_v4_unlifted_fetches.0.remove(&block_hash);
+        Ok(())
+    }
+
+    /// Tells the network of the dropped bodies it could not be told of before.
+    fn lift_waiting_fetches(&mut self, now: Instant) {
+        if self.h2_v4_unlifted_fetches.1.is_none_or(|at| now < at) {
+            return;
+        }
+        let waiting: Vec<_> = self.h2_v4_unlifted_fetches.0.iter().copied().collect();
+        let all = waiting
+            .into_iter()
+            .all(|hash| self.lift_fulfilled_fetch(hash).is_ok());
+        self.h2_v4_unlifted_fetches.1 = (!all).then(|| now + H2_V4_FETCH_REQUEUE);
     }
 
     fn request_h2_v4_gov5_block(&mut self, peer: PeerId, block_hash: B256) {
@@ -1943,6 +1971,16 @@ impl ConsensusService {
             self.forget_fulfilled_fetch(dropped);
         }
         if block_hash == B256::ZERO {
+            return;
+        }
+        if self.h2_v4_unlifted_fetches.0.contains(&block_hash)
+            && self.lift_fulfilled_fetch(block_hash).is_err()
+        {
+            self.h2_v4_fetch_backoff.park_until(
+                block_hash,
+                now + H2_V4_FETCH_REQUEUE,
+                (peer, native_copy_counts),
+            );
             return;
         }
         if native_copy_counts
@@ -1986,7 +2024,15 @@ impl ConsensusService {
                 debug!(target: "n42::interop::h2v4", %peer, %block_hash, "tracking authenticated Gov5 block fetch");
             }
             Err(error) => {
-                warn!(target: "n42::interop::h2v4", %peer, %block_hash, %error, "could not queue authenticated Gov5 block fetch");
+                // Sent once the lane has room, by the fetch timer.
+                self.h2_v4_fetch_backoff.park_until(
+                    block_hash,
+                    now + H2_V4_FETCH_REQUEUE,
+                    (peer, native_copy_counts),
+                );
+                if self.warns_of_fetch(block_hash, now) {
+                    warn!(target: "n42::interop::h2v4", %peer, %block_hash, %error, "could not queue authenticated Gov5 block fetch; retrying (said once a minute)");
+                }
             }
         }
     }
@@ -2009,6 +2055,7 @@ impl ConsensusService {
 
     fn retry_expired_h2_v4_fetches(&mut self) {
         let now = Instant::now();
+        self.lift_waiting_fetches(now);
         self.release_due_h2_v4_fetches(now);
         let expired = self
             .h2_v4_fetch_requested_at
@@ -2303,8 +2350,8 @@ impl ConsensusService {
             .h2_v4_unbound_blocks
             .iter()
             .filter(|(hash, _)| self.h2_v4_block_views.contains_key(*hash))
-            .map(|(hash, (_, rlp))| {
-                let height = self.decode_wire_block(rlp)
+            .map(|(hash, body)| {
+                let height = self.decode_wire_block(&body.rlp)
                     .map(|block| block.header.number)
                     // Keep malformed entries visible to the canonical handler,
                     // which records the rejection. They sort behind valid bodies.
@@ -2619,7 +2666,6 @@ impl ConsensusService {
         rlp: Vec<u8>,
         requested_hash: Option<B256>,
     ) {
-        const MAX_H2_V4_UNBOUND_BLOCKS: usize = 512;
         self.drop_rejected_block_data();
         // The leader sends each block as native block data and as a Gov5
         // block; the native copy usually arrives first. Hashing the header is
@@ -2646,7 +2692,7 @@ impl ConsensusService {
             if self.profile1.is_some()
                 && !self.eager_import_block_guard.already_validated(hash)
             {
-                self.unnamed.keep_body(hash, source, rlp);
+                self.unnamed.keep_body(hash, source, rlp, false);
             } else if self.pending_block_data.contains_key(&hash) {
                 self.retire_h2_v4_fetch_satisfied_elsewhere(hash).await;
             }
@@ -2669,26 +2715,7 @@ impl ConsensusService {
         self.retire_h2_v4_fetch_satisfied_elsewhere(block.block_hash)
             .await;
         let Some(bound_view) = self.h2_v4_block_views.get(&block.block_hash).copied() else {
-            self.h2_v4_unbound_blocks
-                .insert(block.block_hash, (source, rlp));
-            while self.h2_v4_unbound_blocks.len() > MAX_H2_V4_UNBOUND_BLOCKS {
-                // Most of these may be bodies that nothing ever names: one that is
-                // bound does not make room for them, and one that goes can be
-                // fetched again.
-                let views = &self.h2_v4_block_views;
-                let unbound = self
-                    .h2_v4_unbound_blocks
-                    .keys()
-                    .find(|hash| !views.contains_key(*hash))
-                    .copied();
-                let Some(out) =
-                    unbound.or_else(|| self.h2_v4_unbound_blocks.keys().next().copied())
-                else {
-                    break;
-                };
-                self.h2_v4_unbound_blocks.remove(&out);
-                self.forget_fulfilled_fetch(out);
-            }
+            self.hold_unbound_body(block.block_hash, source, rlp);
             debug!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, number = block.header.number, "holding gov5 block until H2-v4 authenticates its hash");
             return;
         };
@@ -2793,7 +2820,7 @@ impl ConsensusService {
                 || !self.parent_is_named(block.block_hash, block.header.parent_hash))
         {
             if self.unnamed.holds(&block.block_hash) {
-                self.unnamed.keep_body(block.block_hash, source, rlp);
+                self.unnamed.keep_body(block.block_hash, source, rlp, true);
                 return;
             }
             debug!(target: "n42::interop::h2v4", %source, hash = %block.block_hash, parent = %block.header.parent_hash, parent_runs, "block waits for its parent's run, or for a certificate that names the parent");
@@ -2870,7 +2897,7 @@ impl ConsensusService {
             }
         } else if self.profile1.is_some() && self.native_copy_runs(&block.block_hash) {
             // Those bytes may prove not to be the block. This body is.
-            self.unnamed.keep_body(block.block_hash, source, rlp);
+            self.unnamed.keep_body(block.block_hash, source, rlp, true);
         } else {
             self.process_h2_v4_gov5_block(source, block, view).await;
         }
@@ -3283,8 +3310,8 @@ impl ConsensusService {
         // parents and can strand reth in Syncing even though every body arrived.
         let ready = self.ready_h2_v4_bound_blocks_in_height_order();
         for hash in ready {
-            if let Some((source, rlp)) = self.h2_v4_unbound_blocks.remove(&hash) {
-                self.handle_h2_v4_gov5_block(source, rlp, Some(hash)).await;
+            if let Some(body) = self.h2_v4_unbound_blocks.remove(&hash) {
+                self.handle_h2_v4_gov5_block(body.source, body.rlp, Some(hash)).await;
             }
         }
     }
@@ -4576,7 +4603,7 @@ impl ConsensusService {
             h2_v4_parent_view_limits: HashMap::new(),
             h2_v4_block_view_order: VecDeque::new(),
             h2_v4_block_numbers: BTreeMap::new(),
-            h2_v4_unbound_blocks: BTreeMap::new(),
+            h2_v4_unbound_blocks: unbound_bodies::UnboundBodies::default(),
             h2_v4_catchup_blocks: BTreeMap::new(),
             h2_v4_catchup_buffer_blocks: h2_v4_catchup_buffer_blocks(),
             h2_v4_last_pruned_head_block_number: None,
@@ -4605,6 +4632,7 @@ impl ConsensusService {
             gov5_execution_pull_last_at: None,
             gov5_ancestry_stall_probe: None,
             h2_v4_fetch_fulfilled_at: HashMap::new(),
+            h2_v4_unlifted_fetches: (HashSet::new(), None),
             network,
             consensus_event_rx: None,
             consensus_backlog: VecDeque::new(),
@@ -4899,7 +4927,7 @@ impl ConsensusService {
             h2_v4_parent_view_limits: HashMap::new(),
             h2_v4_block_view_order: VecDeque::new(),
             h2_v4_block_numbers: BTreeMap::new(),
-            h2_v4_unbound_blocks: BTreeMap::new(),
+            h2_v4_unbound_blocks: unbound_bodies::UnboundBodies::default(),
             h2_v4_catchup_blocks: BTreeMap::new(),
             h2_v4_catchup_buffer_blocks,
             h2_v4_last_pruned_head_block_number: None,
@@ -4928,6 +4956,7 @@ impl ConsensusService {
             gov5_execution_pull_last_at: None,
             gov5_ancestry_stall_probe: None,
             h2_v4_fetch_fulfilled_at: HashMap::new(),
+            h2_v4_unlifted_fetches: (HashSet::new(), None),
             network,
             consensus_event_rx: Some(consensus_event_rx),
             consensus_backlog: VecDeque::new(),
@@ -6260,6 +6289,7 @@ impl ConsensusService {
                 .values()
                 .map(|(requested_at, _)| *requested_at + H2_V4_FETCH_RETRY_TIMEOUT)
                 .chain(self.h2_v4_fetch_backoff.next_due())
+                .chain(self.h2_v4_unlifted_fetches.1)
                 .min();
             let h2_v4_fetch_timer = async {
                 match h2_v4_fetch_deadline {
@@ -7756,6 +7786,8 @@ mod tests {
         gov5_fetches: Arc<Mutex<Vec<B256>>>,
         /// As the network's own note: a delivered hash is not asked for.
         gov5_delivered: Arc<Mutex<std::collections::HashSet<B256>>>,
+        /// The lane of the fetch commands takes nothing.
+        gov5_lane_full: Arc<Mutex<bool>>,
         cancelled_gov5_fetches: Arc<Mutex<Vec<B256>>>,
         range_requests: Arc<Mutex<Vec<(n42_network::PeerId, u64, u64)>>>,
         forwarded_tx_batches: Arc<Mutex<Vec<MockTxForward>>>,
@@ -8480,6 +8512,9 @@ mod tests {
             _peer: n42_network::PeerId,
             block_hash: B256,
         ) -> Result<(), n42_network::NetworkError> {
+            if *self.gov5_lane_full.lock().unwrap() {
+                return Err(n42_network::NetworkError::ChannelFull);
+            }
             if !self.gov5_delivered.lock().unwrap().contains(&block_hash) {
                 self.gov5_fetches.lock().unwrap().push(block_hash);
             }
@@ -8487,6 +8522,9 @@ mod tests {
         }
 
         fn rearm_gov5_block_fetch(&self, block_hash: B256) -> Result<(), n42_network::NetworkError> {
+            if *self.gov5_lane_full.lock().unwrap() {
+                return Err(n42_network::NetworkError::ChannelFull);
+            }
             self.gov5_delivered.lock().unwrap().remove(&block_hash);
             Ok(())
         }
@@ -12206,7 +12244,7 @@ mod tests {
 
         for (height, view) in [(101, 201), (102, 202), (103, 203)] {
             let (hash, rlp) = test_gov5_block_rlp(parent, height, view);
-            orch.h2_v4_unbound_blocks.insert(hash, (source, rlp));
+            orch.hold_unbound_body(hash, source, rlp);
             orch.h2_v4_block_views.insert(hash, view);
             expected.push(hash);
             parent = hash;

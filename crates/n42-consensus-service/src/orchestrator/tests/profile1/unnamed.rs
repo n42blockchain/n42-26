@@ -1218,6 +1218,44 @@ async fn a_fetched_body_is_kept_beside_bytes_still_in_check() {
     assert_eq!(t.fetches(), asked);
 }
 
+/// The true header with another list of rewards under it comes first, alone or
+/// beside native bytes still in check, and again after the block, pushed or
+/// fetched: the block is taken and voted for, and is not asked for again.
+#[tokio::test]
+async fn another_body_under_the_header_takes_no_place() {
+    for (native_first, asked) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut t = fleet(1, 8, true);
+        let block = t.block(&t.genesis, 1, 0);
+        let other = gov5_wire_block(&block.encode(), alloy_primitives::Address::repeat_byte(9));
+        assert!(n42_network::decode_block_rlp_for(&other, true).is_err());
+        if native_first {
+            t.el.checks.send_replace(false);
+            t.push_data(declared(&block)).await;
+            t.settle().await;
+        }
+        let source = t.peer;
+        let wrong = || NetworkEvent::Gov5Block {
+            source,
+            rlp: other.clone(),
+        };
+        t.orch.handle_network_event(wrong()).await;
+        t.orch.handle_network_event(wrong()).await;
+        t.gov5(&block, asked).await;
+        t.orch.handle_network_event(wrong()).await;
+        t.propose(1, block.hash()).await;
+        t.el.checks.send_replace(true);
+        t.settle().await;
+        let case = format!("native first {native_first}, asked {asked}");
+        assert!(
+            !t.orch.bad_blocks.should_skip(block.hash(), "test"),
+            "{case}"
+        );
+        assert_eq!(t.el.started(), [block.hash()], "{case}");
+        assert!(t.fetches().is_empty(), "{case}");
+        assert!(t.voted(block.hash()), "{case}");
+    }
+}
+
 /// A Gov5 body whose parent still runs stays though its view passes.
 #[tokio::test]
 async fn a_body_above_a_running_block_outlives_its_view() {
@@ -1445,9 +1483,7 @@ async fn the_block_the_committed_head_waits_for_runs_when_it_is_held() {
                 // The first body of a view runs unnamed; the second is dropped or
                 // held, so its body is put where one waits for its name.
                 let rlp = gov5_wire_block(&blocks[1].encode(), blocks[1].header.beneficiary);
-                t.orch
-                    .h2_v4_unbound_blocks
-                    .insert(blocks[1].hash(), (t.peer, rlp));
+                t.orch.hold_unbound_body(blocks[1].hash(), t.peer, rlp);
             } else {
                 t.gov5(&blocks[1], false).await;
             }
@@ -1509,4 +1545,333 @@ async fn the_block_of_a_withheld_certificate_runs_when_it_is_held() {
     t.orch.fetch_withheld_block();
     assert!(!t.orch.unnamed.holds(&blocks[1].hash()));
     assert!(t.fetches().contains(&blocks[0].hash()));
+}
+
+/// Blocks like `n` of `view` whose header the leader did not seal.
+fn unsealed(t: &Fleet, view: u64, from: u64, count: u64) -> Vec<Profile1Header> {
+    let sealed = t.block(&t.genesis, view, 0);
+    (from..from + count)
+        .map(|n| {
+            let mut block = sealed.clone();
+            block.header.state_root = B256::from(U256::from(n + 1000));
+            block
+        })
+        .collect()
+}
+
+/// Bounds of `total` and `per_peer` bodies as large as `block`'s.
+fn bound_bodies(t: &mut Fleet, block: &Profile1Header, total: usize, per_peer: usize) -> usize {
+    let size = gov5_wire_block(&block.encode(), block.header.beneficiary).len();
+    let limits = &mut t.orch.h2_v4_unbound_blocks.limits;
+    limits.bytes = total * size;
+    limits.bytes_per_peer = per_peer * size;
+    size
+}
+
+/// The leader's body of the current view stays, whether the bodies after it come
+/// from others or from the peer that sent it, and runs without a fetch.
+#[tokio::test]
+async fn the_leaders_body_of_the_current_view_stays() {
+    for same_peer in [false, true] {
+        let mut t = fleet(1, 1, true);
+        let leaders = t.block(&t.genesis, 1, 0);
+        bound_bodies(&mut t, &leaders, 8, 3);
+        t.gov5(&leaders, false).await;
+        for from in [0, 20, 40, 60] {
+            if !same_peer {
+                t.peer = PeerId::random();
+            }
+            for block in unsealed(&t, 1, from, 20) {
+                t.gov5(&block, false).await;
+                let bodies = &t.orch.h2_v4_unbound_blocks;
+                assert!(bodies.contains_key(&leaders.hash()), "{same_peer}");
+                assert!(bodies.contains_key(&block.hash()), "{same_peer}");
+            }
+        }
+        t.propose(1, leaders.hash()).await;
+        t.settle().await;
+        assert_eq!(t.el.started(), [leaders.hash()], "{same_peer}");
+        assert!(t.fetches().is_empty(), "{same_peer}");
+    }
+}
+
+/// The bounds hold after every body, and room is made by the peer that holds the
+/// most: one with a single body keeps it.
+#[tokio::test]
+async fn unbound_bodies_are_bounded_in_all_and_per_peer() {
+    for by_count in [false, true] {
+        let mut t = fleet(1, 1, true);
+        // Of a view that is not the current one.
+        let single = t.block(&t.genesis, 2, 0);
+        let size = bound_bodies(&mut t, &single, 8, 3);
+        if by_count {
+            let limits = &mut t.orch.h2_v4_unbound_blocks.limits;
+            (limits.count, limits.bytes) = (6, usize::MAX);
+        }
+        t.gov5(&single, false).await;
+        for from in [0, 10, 20, 30] {
+            t.peer = PeerId::random();
+            for block in unsealed(&t, 2, from, 10) {
+                t.gov5(&block, false).await;
+                let bodies = &t.orch.h2_v4_unbound_blocks;
+                assert!(bodies.contains_key(&block.hash()));
+                assert!(bodies.bytes_of(t.peer) <= 3 * size);
+                assert!(bodies.bytes() <= 8 * size);
+                assert!(!by_count || bodies.len() <= 6);
+            }
+        }
+        let bodies = &t.orch.h2_v4_unbound_blocks;
+        assert_eq!(bodies.len(), if by_count { 6 } else { 8 });
+        assert!(bodies.contains_key(&single.hash()), "{by_count}");
+    }
+}
+
+/// A dropped body is asked for again when its hash is named, though it had been
+/// delivered before, and runs.
+#[tokio::test]
+async fn a_dropped_unbound_body_is_fetched_once_named() {
+    let mut t = fleet(1, 1, true);
+    let blocks = t.blocks(1, 4);
+    bound_bodies(&mut t, &blocks[0], 8, 3);
+    for block in &blocks {
+        t.gov5(block, true).await;
+    }
+    // Two of the leader's bodies stay for the view, and the one that came last.
+    let held: Vec<_> = blocks
+        .iter()
+        .map(|block| t.orch.h2_v4_unbound_blocks.contains_key(&block.hash()))
+        .collect();
+    assert_eq!(held, [true, true, false, true]);
+    assert!(t.fetches().is_empty());
+
+    t.propose(1, blocks[2].hash()).await;
+    t.settle().await;
+    assert_eq!(t.fetches(), [blocks[2].hash()]);
+    t.gov5(&blocks[2], true).await;
+    t.settle().await;
+    assert_eq!(t.el.started(), [blocks[2].hash()]);
+}
+
+/// A bound body goes after all others, and is asked for again at once.
+#[tokio::test]
+async fn a_dropped_bound_body_is_fetched_at_once() {
+    let mut t = fleet(1, 1, true);
+    let blocks = unsealed(&t, 2, 0, 3);
+    bound_bodies(&mut t, &blocks[0], 8, 2);
+    let hold = |t: &mut Fleet, block: &Profile1Header| {
+        let rlp = gov5_wire_block(&block.encode(), block.header.beneficiary);
+        t.orch.hold_unbound_body(block.hash(), t.peer, rlp);
+    };
+    hold(&mut t, &blocks[0]);
+    t.orch.remember_h2_v4_block_view(blocks[0].hash(), 2);
+    hold(&mut t, &blocks[1]);
+    hold(&mut t, &blocks[2]);
+    let bodies = &t.orch.h2_v4_unbound_blocks;
+    assert!(bodies.contains_key(&blocks[0].hash()));
+    assert!(!bodies.contains_key(&blocks[1].hash()));
+    assert!(t.fetches().is_empty());
+
+    t.orch.remember_h2_v4_block_view(blocks[2].hash(), 2);
+    hold(&mut t, &blocks[1]);
+    assert_eq!(t.fetches(), [blocks[0].hash()]);
+}
+
+/// With the bounds of a running node a largest block has room from any peer,
+/// however many bodies are held.
+#[tokio::test]
+async fn a_largest_block_always_has_room() {
+    const LARGEST: usize = n42_network::MAX_GOV5_RANGE_BLOCK_SIZE;
+    let mut t = fleet(1, 1, true);
+    let limits = t.orch.h2_v4_unbound_blocks.limits;
+    let peers: Vec<_> = (0..4).map(|_| PeerId::random()).collect();
+    for n in 0..24_u8 {
+        let peer = peers[usize::from(n) % peers.len()];
+        let hash = B256::repeat_byte(n + 1);
+        t.orch.hold_unbound_body(hash, peer, vec![0; LARGEST]);
+        let bodies = &t.orch.h2_v4_unbound_blocks;
+        assert!(bodies.contains_key(&hash));
+        assert!(bodies.bytes() <= limits.bytes);
+        assert!(bodies.bytes_of(peer) <= limits.bytes_per_peer);
+    }
+    assert_eq!(t.orch.h2_v4_unbound_blocks.len(), 8);
+}
+
+/// The leader's body stays too when it comes between many others, also with
+/// room for few bodies only.
+#[tokio::test]
+async fn the_leaders_body_stays_when_it_comes_among_others() {
+    for count in [512, 4] {
+        let mut t = fleet(1, 1, true);
+        let leaders = t.block(&t.genesis, 1, 0);
+        bound_bodies(&mut t, &leaders, 8, 3);
+        t.orch.h2_v4_unbound_blocks.limits.count = count;
+        let leaders_peer = std::mem::replace(&mut t.peer, PeerId::random());
+        for block in unsealed(&t, 1, 0, 40) {
+            t.gov5(&block, false).await;
+        }
+        let other = std::mem::replace(&mut t.peer, leaders_peer);
+        t.gov5(&leaders, false).await;
+        t.peer = other;
+        for block in unsealed(&t, 1, 40, 40) {
+            t.gov5(&block, false).await;
+        }
+        assert!(t.orch.h2_v4_unbound_blocks.len() <= count);
+        t.propose(1, leaders.hash()).await;
+        t.settle().await;
+        assert_eq!(t.el.started(), [leaders.hash()], "{count}");
+        assert!(t.fetches().is_empty(), "{count}");
+    }
+}
+
+/// However many bodies of the current view come, few seals are checked: two that
+/// fail per peer and eight in all. One large body that makes many go adds none.
+#[tokio::test]
+async fn few_seals_are_checked_in_a_view() {
+    for (senders, checks) in [(1, 2), (6, 8)] {
+        let mut t = fleet(1, 1, true);
+        let leaders = t.block(&t.genesis, 1, 0);
+        t.gov5(&leaders, false).await;
+        let peers: Vec<_> = (0..senders).map(|_| PeerId::random()).collect();
+        for (n, block) in unsealed(&t, 1, 0, 600).iter().enumerate() {
+            t.peer = peers[n % peers.len()];
+            t.gov5(block, false).await;
+        }
+        let made = t.orch.h2_v4_unbound_blocks.seal_checks;
+        assert!((1..=checks).contains(&made), "{senders}: {made}");
+
+        let large = t.orch.h2_v4_unbound_blocks.limits.bytes_per_peer;
+        let hash = B256::repeat_byte(9);
+        t.orch.hold_unbound_body(hash, t.peer, vec![0; large]);
+        let bodies = &t.orch.h2_v4_unbound_blocks;
+        assert_eq!(bodies.bytes_of(t.peer), large, "{senders}");
+        assert!(bodies.contains_key(&hash), "{senders}");
+        assert!(bodies.contains_key(&leaders.hash()), "{senders}");
+        assert!(bodies.seal_checks <= checks, "{senders}");
+    }
+}
+
+/// A block that the leader made for an earlier view and proposes again in the
+/// current one: its body stays and runs without a fetch.
+#[tokio::test]
+async fn the_body_of_a_block_proposed_again_stays() {
+    let mut t = fleet(5, 1, true);
+    let block = t.block(&t.genesis, 1, 0);
+    bound_bodies(&mut t, &block, 8, 3);
+    t.gov5(&block, false).await;
+    for other in unsealed(&t, 1, 0, 20) {
+        t.gov5(&other, false).await;
+    }
+    t.propose(5, block.hash()).await;
+    t.settle().await;
+    assert_eq!(t.el.started(), [block.hash()]);
+    assert!(t.fetches().is_empty());
+}
+
+/// The body for the next view comes before that view: it stays and runs without
+/// a fetch.
+#[tokio::test]
+async fn the_leaders_body_of_the_next_view_stays() {
+    let mut t = fleet(1, 1, true);
+    let parent = t.block(&t.genesis, 1, 0);
+    t.push(&parent).await;
+    t.settle().await;
+    let block = t.block(&parent, 2, 0);
+    bound_bodies(&mut t, &block, 8, 3);
+    t.gov5(&block, false).await;
+    for view in [2, 1] {
+        for other in unsealed(&t, view, 0, 20) {
+            t.gov5(&other, false).await;
+        }
+    }
+    assert!(t.orch.h2_v4_unbound_blocks.contains_key(&block.hash()));
+    let justify = t.qc(1, parent.hash());
+    t.propose_on(2, block.hash(), justify).await;
+    t.settle().await;
+    assert_eq!(t.el.started(), [parent.hash(), block.hash()]);
+    assert!(!t.fetches().contains(&block.hash()));
+}
+
+/// A bound body of the current view goes after the leader's unbound ones.
+#[tokio::test]
+async fn a_bound_body_of_the_current_view_goes_last() {
+    let mut t = fleet(1, 1, true);
+    let named = unsealed(&t, 1, 0, 1).remove(0);
+    let leaders = t.blocks(1, 2);
+    let new = unsealed(&t, 1, 1, 1).remove(0);
+    bound_bodies(&mut t, &named, 8, 3);
+    t.orch.remember_h2_v4_block_view(named.hash(), 1);
+    for block in [&named, &leaders[0], &leaders[1], &new] {
+        let rlp = gov5_wire_block(&block.encode(), block.header.beneficiary);
+        t.orch.hold_unbound_body(block.hash(), t.peer, rlp);
+    }
+    let bodies = &t.orch.h2_v4_unbound_blocks;
+    assert!(bodies.contains_key(&named.hash()));
+    assert!(!bodies.contains_key(&leaders[0].hash()));
+    assert!(bodies.contains_key(&leaders[1].hash()));
+    assert!(bodies.contains_key(&new.hash()));
+}
+
+/// The network's lane is full when a body is dropped, when it is named and when
+/// it is asked for: the fetch leaves once the lane has room.
+#[tokio::test]
+async fn a_fetch_that_finds_the_lane_full_is_sent_later() {
+    async fn lane_has_room(t: &mut Fleet) {
+        assert!(t.fetches().is_empty());
+        *t.network.gov5_lane_full.lock().unwrap() = false;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        t.orch.retry_expired_h2_v4_fetches();
+    }
+
+    // An unbound body.
+    let mut t = fleet(1, 1, true);
+    let blocks = t.blocks(1, 4);
+    bound_bodies(&mut t, &blocks[0], 8, 3);
+    for block in &blocks {
+        *t.network.gov5_lane_full.lock().unwrap() = block == &blocks[3];
+        t.gov5(block, true).await;
+    }
+    assert!(!t.orch.h2_v4_unbound_blocks.contains_key(&blocks[2].hash()));
+    t.propose(1, blocks[2].hash()).await;
+    t.settle().await;
+    lane_has_room(&mut t).await;
+    assert_eq!(t.fetches(), [blocks[2].hash()]);
+    t.gov5(&blocks[2], true).await;
+    t.settle().await;
+    assert_eq!(t.el.started(), [blocks[2].hash()]);
+
+    // A bound one.
+    let mut t = fleet(1, 1, true);
+    let blocks = unsealed(&t, 2, 0, 2);
+    bound_bodies(&mut t, &blocks[0], 8, 1);
+    t.orch.remember_h2_v4_block_view(blocks[0].hash(), 2);
+    let delivered = Arc::clone(&t.network.gov5_delivered);
+    delivered.lock().unwrap().insert(blocks[0].hash());
+    *t.network.gov5_lane_full.lock().unwrap() = true;
+    for block in &blocks {
+        let rlp = gov5_wire_block(&block.encode(), block.header.beneficiary);
+        t.orch.hold_unbound_body(block.hash(), t.peer, rlp);
+    }
+    lane_has_room(&mut t).await;
+    assert_eq!(t.fetches(), [blocks[0].hash()]);
+
+    // A request of its own.
+    let mut t = fleet(1, 1, true);
+    let hash = B256::repeat_byte(7);
+    *t.network.gov5_lane_full.lock().unwrap() = true;
+    t.orch.request_h2_v4_gov5_block(t.peer, hash);
+    lane_has_room(&mut t).await;
+    assert_eq!(t.fetches(), [hash]);
+}
+
+/// A reverse walk whose bodies come from one peer and pass its bound together:
+/// all of them run.
+#[tokio::test]
+async fn a_reverse_walk_is_not_cut_by_the_bounds() {
+    let mut t = fleet(1, 1, true);
+    let blocks = chain(&t, 10, |n| n + 1);
+    bound_bodies(&mut t, &blocks[0], 3, 2);
+    t.certify(10, blocks[9].hash()).await;
+    t.serve(&blocks).await;
+    let want: Vec<_> = blocks.iter().map(Profile1Header::hash).collect();
+    assert_eq!(t.executed(), want);
 }

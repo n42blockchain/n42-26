@@ -25,9 +25,15 @@ The rule holds for every Profile-1 node: validator, one that catches up or absta
 - A Gov5 copy of a block that runs or waits here is dropped before its decode. A Gov5 body whose parent runs waits for that run instead of starting the
   reverse walk. A Gov5 body, asked for or not, that comes while other bytes under its hash wait or are looked at is kept (the first one) until that run ends, and taken if they are refused; a native one isn't kept and costs one fetch. A Gov5 body held for a parent that runs, or waits for a run, stays though its view passes; at most 32 are held.
 - Held Gov5 bodies go on when the parent is named, its run ends or the view changes, at the end of that turn of the loop and not only with the next consensus message. When such a body is
-  dropped, the note that its fetch is done goes too, here and in the network service (`RearmGov5BlockFetch`), so the block can be asked for at once. Of the 512 undecided bodies an unbound one gives way first.
+  dropped, the note that its fetch is done goes too, here and in the network service (`RearmGov5BlockFetch`), so the block can be asked for at once. Undecided bodies are bounded
+  (`orchestrator/unbound_bodies.rs`): 512 in all, 512 MiB in all and 320 MiB per sending peer, that is 8 and 5 largest blocks of 64 MiB. An unbound body gives way first, from the peer that holds the most, its oldest first; then bound ones, then those with a place, and bound ones
+  of the current view last. A bound one is asked for again at once. The body that just came stays. Places: two bodies the current leader made for the current view, one it made for an earlier view (above the execution head, it may be proposed again), one of the next view from
+  that view's leader. The header's seal tells a leader's body, outside Profile 1 the peer mapped to the leader. At most 2 checks of seals fail per peer and view, 8 per view in all; after that a body not yet checked has no place.
+- A fetch command that finds the network's lane full is sent again after 250 ms, both the request and the word that a dropped body may be asked for again.
+- Bounded by count: proposed blocks held for their parent (32), waiting blocks (16), blocks held for a run (32), Gov5 bodies kept beside native ones (one for each hash that runs or waits), and the catch-up buffer (2,048).
 - Block bodies (`max_body_transactions`): a body has at most gas limit / 1,000 transactions, the limit being that of the chain's configuration (2,000,000 on a chain without one), and 65,536 rewards. Both are counted before the
   first entry is decoded, whichever way the body comes; a native payload has the same cap. Exceeding it says nothing about the block's validity.
+- A wrong body leaves the hash as it was. The first Gov5 body kept beside native bytes gives way if it proves wrong when another comes.
 - What waits for the run of a held block goes when that block is dropped, and goes on when the catch-up executes that block (32 at most).
 - A named block starts at once if its parent has run, otherwise after its held ancestors; a missing parent is fetched first if a certificate names it. A proposed block whose parent is
   neither here nor named waits, and goes on when a certificate names the parent or the parent's run ends. Names by descent have their own room. In the body caches an unnamed block makes room for
@@ -37,14 +43,14 @@ The rule holds for every Profile-1 node: validator, one that catches up or absta
 - Two different sealed headers of a view are kept with the time each was seen (64 pairs), one WARN and `n42_sealed_header_pairs_total`.
   Evidence only: an honest leader that builds anew seals twice.
 
-- Outside Profile 1 no block waits. Three things act there too, for chains with Gov5 bodies: which of the 512 undecided bodies gives way first, blocks named by a view change
+- Outside Profile 1 no block waits. Three things act there too, for chains with Gov5 bodies: the bounds of the undecided bodies and which gives way first, blocks named by a view change
   are taken at once, and bodies whose binding came meanwhile are taken at the end of the loop's turn.
 
 **Alternatives.** Telling other contents by the import's error text: the text differs by header profile. Executing nothing before the proposal: costs every block its head start. A cap on executions at once without one per view:
 it bounds the load at a time, not the work.
 
-**Left.** After a restart a
-view may be used once more. Gov5 copies of blocks nobody named are held undecided (512 at most) and not executed; two of
+**Left.** Which views were used is remembered for one
+run of the node. Gov5 copies of blocks nobody named are held undecided (within the bounds above) and not executed; two of
 them alone give no pair of sealed headers. This node's own blocks are not among the runs: a child that comes while one is still being imported starts beside it.
 The look at the contents converts the payload once more before the import; it takes 0.8 ms for 1,200 transfers and 5.4 ms for 10,000 (medians of 50, release, `look_at_the_contents_of_a_full_block`, a machine with other load), off the loop. A block that the
 execution layer answered with Syncing is taken again at its commit only.

@@ -948,6 +948,25 @@ impl Profile1ImportGate {
             .is_some_and(|key| header.verify_seal(&key.public_key()).is_ok())
     }
 
+    /// The leader of `view`: it proposes and seals the blocks made for it (B3).
+    pub(crate) fn leader_of(&self, view: u64) -> u32 {
+        leader_index(view, u64::from(self.validators.len()), self.schedule.tenure)
+    }
+
+    /// The key of the leader of the view in `header`, if the header names that
+    /// leader as its proposer (B3). The seal is not checked.
+    pub(crate) fn key_of_named_leader(
+        &self,
+        header: &Profile1Header,
+    ) -> Option<&n42_primitives::BlsPublicKey> {
+        let leader = self.leader_of(profile1_header_view(header).ok()?);
+        let address = self.validators.get_address(leader).ok()?;
+        if *address != header.header.beneficiary {
+            return None;
+        }
+        self.validators.get_public_key(leader).ok()
+    }
+
     /// The slot grid the gate checks timestamps against (A17, AM27).
     pub const fn grid(&self) -> Profile1SlotGrid {
         self.grid
