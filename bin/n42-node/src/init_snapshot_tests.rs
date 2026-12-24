@@ -580,6 +580,101 @@ fn cp1_init_needs_the_consensus_directory_to_itself() {
     drop(held);
 }
 
+/// The init refuses a node directory that holds any file a node writes there, before it
+/// writes anything. The files come from the writers themselves, so one that is added
+/// later is asked for here.
+#[test]
+fn cp1_init_refuses_every_file_of_a_node() {
+    use n42_consensus::VoteLogWriter;
+    use n42_consensus_service::{block_journal, halt, native_header_store, persistence as p};
+    let used = tempfile::tempdir().unwrap();
+    let at = |name: &str| used.path().join(name);
+    let vote_log = at("vote_log.bin");
+    p::record_started(&vote_log).unwrap();
+    p::begin_vote_floor_request(&vote_log, p::JournalState::Missing, Some(5)).unwrap();
+    p::store_vote_record_loss(&vote_log, p::VoteRecordLoss::Abstaining(3)).unwrap();
+    let log = p::FileVoteLog::open(vote_log).unwrap();
+    let mut qc = n42_primitives::consensus::QuorumCertificate::genesis();
+    qc.view = 3;
+    log.record_timeout_count(3, 1).unwrap();
+    log.record_lock(&qc).unwrap();
+    log.record_committed_head(&qc).unwrap();
+    log.record_view_entry(&n42_consensus::EntryCertificate::Qc(qc))
+        .unwrap();
+    log.record_restore_corruption(3, "test").unwrap();
+    halt::Halt::open(used.path())
+        .unwrap()
+        .trip(halt::HaltEvidence {
+            reason: halt::HaltReason::ConflictingCommit {
+                number: 1,
+                committed: B256::ZERO,
+                conflicting: B256::ZERO,
+            },
+            view: 3,
+            commit_qc: None,
+            at_unix_ms: 0,
+        });
+    block_journal::BlockJournal::open(at(block_journal::BLOCK_JOURNAL_FILE)).unwrap();
+    let headers = at(native_header_store::NATIVE_HEADER_STORE_FILE);
+    native_header_store::NativeHeaderStore::open(headers).unwrap();
+    let written = std::fs::read_dir(used.path()).unwrap();
+    let mut names: Vec<String> = written
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.len() >= 11, "{names:?}");
+    // Written in the course of a run only, or left by a stop.
+    names.extend(
+        [
+            "consensus_state.json",
+            "consensus_state.json.execution-lineage",
+            "executed_fields.log",
+            "equivocations.jsonl",
+            n42_consensus_service::committed_head_resolver::DIVERGENCE_FLAG_FILE,
+            n42_consensus_service::committed_head_resolver::FORK_EVIDENCE_FILE,
+            n42_consensus_service::waiting_commits::WAITING_COMMITS_FILE,
+            "waiting_commits.bin.unread.2",
+            "vote_log.tmp",
+            "locked_qc.bin.tmp",
+            "fork-evidence.json.tmp",
+            QMDB_CHECKPOINT,
+            "gov5_qmdb_branches.bin.base.qmdb",
+            "gov5_qmdb_branches.wal",
+            cp1_anchor::CP1_ANCHOR_FILE,
+            cp1_anchor::CP1_NEXT_BLOCK_FILE,
+        ]
+        .map(str::to_owned),
+    );
+    let run = Run::new(3, 1);
+    for name in &names {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), b"").unwrap();
+        let refused = refuse_used_node_dir(dir.path());
+        assert!(refused.is_err(), "{name}");
+        let node_dir = dir.path().display().to_string();
+        let message = format!(
+            "{:#}",
+            run.init(&["--n42-data-dir", &node_dir], &[]).unwrap_err()
+        );
+        let expected = format!("already holds {name}");
+        assert!(message.contains(&expected), "{message}");
+        assert!(!run.datadir().exists(), "{name}: something was written");
+    }
+    // The default: beside the execution layer.
+    std::fs::create_dir(run.datadir()).unwrap();
+    std::fs::write(run.datadir().join("locked_qc.bin"), b"").unwrap();
+    let message = format!("{:#}", run.init(&[], &[]).unwrap_err());
+    assert!(message.contains("already holds locked_qc.bin"), "{message}");
+    assert_eq!(std::fs::read_dir(run.datadir()).unwrap().count(), 1);
+
+    // Not a directory: nothing is known about it.
+    let file = used.path().join("vote_log.bin");
+    assert!(refuse_used_node_dir(&file).is_err());
+    // The lock file of a process says nothing.
+    let dir = tempfile::tempdir().unwrap();
+    drop(n42_consensus_service::dir_lock::take(dir.path()).unwrap());
+    refuse_used_node_dir(dir.path()).unwrap();
+}
+
 #[test]
 fn cp1_init_refuses_a_bad_bundle_before_writing() {
     let run = Run::new(3, 1);

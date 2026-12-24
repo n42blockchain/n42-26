@@ -180,36 +180,61 @@ fn run(args: Args, runtime: reth_tasks::Runtime, env_names: &[String]) -> eyre::
     }
 }
 
-/// Files a node's data directory holds once it has run or been initialised;
-/// CP1 writes into a directory with none of them.
-const NODE_STATE_FILES: &[&str] = &[
-    "consensus_state.json",
-    "vote_log.bin",
-    "staking_state.json",
-    "executed_fields.log",
-    "profile1_halt.json",
-    "equivocations.jsonl",
-    n42_consensus_service::persistence::RESTORE_CORRUPTION_MARKER_FILE,
-    n42_consensus_service::persistence::VOTE_FLOOR_REQUEST_FILE,
-    n42_consensus_service::persistence::VOTE_RECORD_LOSS_FILE,
-    n42_consensus_service::block_journal::BLOCK_JOURNAL_FILE,
-    n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE,
-    cp1_anchor::CP1_ANCHOR_FILE,
-    cp1_anchor::CP1_NEXT_BLOCK_FILE,
+/// What a node writes into its data directory, by the name up to the first dot: the
+/// temporary files of these and the copies moved aside carry it too. CP1 writes into a
+/// directory with none of them. A lock, a certificate or a fork's evidence left there
+/// would be taken for the new node's own.
+const NODE_STATE_NAMES: &[&str] = &[
+    // What the key signed, and the certificates behind it.
+    "vote_log",
+    "vote_record_loss",
+    "vote_floor_request",
+    "locked_qc",
+    "view_entry",
+    "timeout_count",
+    "committed_head",
+    "waiting_commits",
+    "consensus_state",
+    // Halts and evidence.
+    "profile1_halt",
+    "fork-evidence",
+    "am50_restore_corruption",
+    "equivocations",
+    "evidence",
+    // Blocks, headers and state; the QMDB checkpoint, its base, WAL and replay files.
+    "gov5_qmdb_branches",
+    "blocks",
+    "native_headers",
+    "executed_fields",
+    "staking_state",
+    "attestation_store",
+    "certs",
+    "sbmt",
+    "twig",
+    "gov5-bootstrap",
+    "gov5-bootstrap-receipt",
+    "cp1-anchor",
+    "cp1-next-block",
 ];
 
-/// The QMDB branch checkpoint the node opens (`main.rs`); its base, WAL and
-/// replay files share the prefix.
+/// The QMDB branch checkpoint the node opens (`main.rs`).
 const QMDB_CHECKPOINT: &str = "gov5_qmdb_branches.bin";
 
+/// Refuses a node directory that holds anything of [`NODE_STATE_NAMES`]. One that is
+/// not there yet is empty; one that cannot be read is refused.
 fn refuse_used_node_dir(dir: &Path) -> eyre::Result<()> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+    let unreadable =
+        |error: std::io::Error| eyre::eyre!("the node data directory {}: {error}", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(unreadable(error)),
     };
     for entry in entries {
-        let name = entry?.file_name();
+        let name = entry.map_err(unreadable)?.file_name();
         let name = name.to_string_lossy();
-        if NODE_STATE_FILES.contains(&name.as_ref()) || name.starts_with(QMDB_CHECKPOINT) {
+        let stem = name.split('.').next().unwrap_or_default();
+        if NODE_STATE_NAMES.contains(&stem) {
             return Err(eyre::eyre!(
                 "the node data directory {} already holds {name}; CP1 init needs an empty one",
                 dir.display()
@@ -361,6 +386,8 @@ fn cp1_init(
     // Held until everything is written: no node starts on a half-written
     // directory, and nothing is written beside a running one.
     let _held = n42_consensus_service::dir_lock::take(&node_dir)?;
+    // Once more: nobody else writes here from now on.
+    refuse_used_node_dir(&node_dir)?;
     let unfinished = cp1_import::Unfinished::mark(&marked)?;
     import_step("marked");
     let Environment {
