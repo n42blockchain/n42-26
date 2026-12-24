@@ -6248,6 +6248,15 @@ impl ConsensusService {
             };
             tokio::pin!(h2_v4_fetch_timer);
 
+            let early_block_deadline = self.early_block_deadline();
+            let early_block_timer = async {
+                match early_block_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(early_block_timer);
+
             // Range catch-up: no timer at all unless the client is active.
             let range_catchup_deadline = if self.range_catchup.is_active() {
                 self.range_catchup
@@ -6376,6 +6385,10 @@ impl ConsensusService {
 
                 _ = &mut h2_v4_fetch_timer => {
                     self.retry_expired_h2_v4_fetches();
+                }
+
+                _ = &mut early_block_timer => {
+                    self.look_at_early_block();
                 }
 
                 _ = &mut range_catchup_timer => {

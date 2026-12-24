@@ -1088,3 +1088,57 @@ async fn h2_p1_a_retry_with_a_different_qc_is_not_sealed_again() {
         Err(ProposeRefusal::AlreadySealed { block })
     );
 }
+
+/// A block sealed in one view of a tenure whose proposal was refused there is
+/// not proposed in the next view, also when it is reported late: that view
+/// seals and proposes a block of its own.
+#[tokio::test]
+async fn h2_p1_a_block_sealed_in_an_earlier_view_is_not_proposed_again() {
+    let Leader {
+        mut orch, network, ..
+    } = journal_leader(8, 7);
+    // Validator 2 leads views 8 to 11.
+    orch.engine
+        .set_leader_schedule(n42_consensus::LeaderSchedule {
+            tenure: 4,
+            rotate_on_timeout_from: None,
+        });
+    orch.do_trigger_payload_build(None).await;
+    let route = EmitRoute {
+        after_seal: Some(|orch| orch.engine.on_timeout().unwrap()),
+        ..h2_p1()
+    };
+    let first = B256::repeat_byte(0xA8);
+    let emitted = emit_with(&mut orch, &network, 8, first, route).await;
+    assert_eq!(emitted.seals, vec![(first, true)]);
+    let sealed = emitted
+        .hash
+        .expect("the sealed block asked for its proposal");
+    for sender in [0, 1, 3] {
+        let message = n42_consensus::protocol::quorum::timeout_signing_message(8);
+        let timeout = n42_primitives::consensus::TimeoutMessage {
+            view: 8,
+            high_qc: QuorumCertificate::genesis(),
+            sender,
+            signature: test_key(sender as u8).sign(&message),
+        };
+        let event = n42_consensus::ConsensusEvent::Message(ConsensusMessage::Timeout(timeout));
+        let _ = orch.engine.process_event(event);
+    }
+    assert_eq!(orch.engine.current_view(), 9);
+    assert!(orch.engine.is_current_leader());
+
+    assert!(!orch.handle_payload_build_ready(ready(8, sealed, ReadyKind::Payload)));
+    let mut answer = orch.publish_gate.register(first);
+    assert!(!orch.handle_seal_check(ready(8, first, ReadyKind::SealCheck)));
+    assert_eq!(answer.try_recv(), Ok(false));
+    assert!(proposals(&mut orch).is_empty());
+
+    orch.do_trigger_payload_build(None).await;
+    let second = B256::repeat_byte(0xA9);
+    let emitted = emit_with(&mut orch, &network, 9, second, h2_p1()).await;
+    assert_eq!(emitted.seals, vec![(second, true)]);
+    let own = emitted.hash.expect("sealed in view 9");
+    assert_ne!(own, sealed);
+    assert_eq!(proposals(&mut orch), vec![(9, own)]);
+}

@@ -679,7 +679,7 @@ impl ConsensusService {
         }
     }
 
-    fn any_connected_peer(&self) -> Option<PeerId> {
+    pub(super) fn any_connected_peer(&self) -> Option<PeerId> {
         self.connected_peers.iter().next().copied()
     }
 

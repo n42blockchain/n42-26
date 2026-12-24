@@ -16,3 +16,29 @@ operator could not tell from it that the clock of the host is wrong.
   service fetches it, and the refusal of the fetched copy gives the line.
 
 Bounds and refusals are unchanged.
+
+## A proposed block that came too early
+
+A member whose clock is behind refused the proposed block and did not look at it
+again: the body counted as delivered, so it was not asked for a second time, and
+the staged copy ran only with the next block. The member cast no vote in the
+view. Now the block of the current view's verified proposal is looked at again
+once `time <= floor(now) + 2` holds by the member's own clock: the staged body is
+taken up, or a new fetch is sent when it is gone. There is one such block at a
+time, and it is dropped with its view.
+
+Ten blocks in a row on the 8 s grid, by how far the clock stays behind and when
+the block comes after its time T (votes cast, and how long after the arrival):
+
+| behind | arrival | before | now |
+|---|---|---|---|
+| 2.5 s | T + 0.1 s | none | 10, 0.4 s later |
+| 2.5 s | T + 1.0 s | 10, at once | 10, at once |
+| 3 s | T + 0.1 s | none | 10, 0.9 s later |
+| 3 s | T + 1.0 s | 10, at once | 10, at once |
+| 5 s | T + 0.1 s | none | 10, 2.9 s later |
+| 5 s | T + 1.0 s | none | 10, 2.0 s later |
+
+Open: when the early block was staged by the reverse walk, above a parent that
+was missing too, it is imported with its parent and without a clock. The engine
+votes at once, the vote is withheld for the time, and none leaves in that view.
