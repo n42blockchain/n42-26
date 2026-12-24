@@ -689,6 +689,7 @@ fn clear_state_tables<PF>(provider_factory: &PF) -> eyre::Result<()>
 where
     PF: DatabaseProviderFactory,
 {
+    let started = std::time::Instant::now();
     let provider_rw = provider_factory.database_provider_rw()?;
     let tx = provider_rw.tx_ref();
     tx.clear::<tables::HashedAccounts>()?;
@@ -698,6 +699,10 @@ where
     tx.clear::<tables::AccountsTrie>()?;
     tx.clear::<tables::StoragesTrie>()?;
     provider_rw.commit()?;
+    println!(
+        "state: tables cleared in {} ms",
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -713,6 +718,7 @@ fn check_state_tables<PF>(
 where
     PF: DatabaseProviderFactory,
 {
+    let started = std::time::Instant::now();
     let provider = provider_factory
         .database_provider_ro()?
         .disable_long_read_transaction_safety();
@@ -750,7 +756,10 @@ where
             ));
         }
     }
-    println!("state: the tables hold exactly the rows of the dump");
+    println!(
+        "state: the tables hold exactly the rows of the dump: {accounts} accounts, {slots} slots, counted in {} ms",
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
