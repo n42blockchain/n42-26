@@ -302,14 +302,16 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
     // A second init into the same directories is refused.
     let message = format!("{:#}", run.init(&[], &[]).unwrap_err());
     assert!(message.contains("already holds"), "{message}");
-    // With a fresh node directory, the execution layer still holds blocks.
+    // With a fresh node directory, the datadir still holds the stores.
     let other = run.root.path().join("node");
     let message = format!(
         "{:#}",
         run.init(&["--n42-data-dir", other.to_str().unwrap()], &[])
             .unwrap_err()
     );
-    assert!(message.contains("the datadir is at block 3"), "{message}");
+    assert!(message.contains("the datadir already holds"), "{message}");
+    // Neither refusal marks a directory that is in use.
+    cp1_import::refuse_unfinished_import(&[&run.datadir(), &other]).unwrap();
 }
 
 /// Runs the whole init on `bundle` with a new datadir; also whether that
@@ -420,11 +422,27 @@ fn a_manifest_field_that_differs_from_the_files_is_refused_by_name() {
 #[test]
 #[ignore = "needs the vectors' directory"]
 fn import_fields_vectors_have_the_named_outcome() {
-    let dir = PathBuf::from(std::env::var_os("N42_IMPORT_FIELDS").unwrap());
-    assert_eq!(
-        cp1::sha256_file(&dir.join("vectors.json")).unwrap(),
-        "52cb3f0630b3ca2a683fb6314bf55b50742d0c83acf5451ae54a1fb9e40e8bb1"
+    given_vectors_have_the_named_outcome(
+        "N42_IMPORT_FIELDS",
+        "52cb3f0630b3ca2a683fb6314bf55b50742d0c83acf5451ae54a1fb9e40e8bb1",
+        18,
     );
+}
+
+/// As above, the set `import-bundle-2-1` in `N42_IMPORT_BUNDLE_2`.
+#[test]
+#[ignore = "needs the vectors' directory"]
+fn import_bundle_2_vectors_have_the_named_outcome() {
+    given_vectors_have_the_named_outcome(
+        "N42_IMPORT_BUNDLE_2",
+        "2068aff4a107abd7727471a9fdde0e02e8f8cef76915f6f3fd77170b5b62bc19",
+        52,
+    );
+}
+
+fn given_vectors_have_the_named_outcome(var: &str, sha256: &str, count: usize) {
+    let dir = PathBuf::from(std::env::var_os(var).unwrap());
+    assert_eq!(cp1::sha256_file(&dir.join("vectors.json")).unwrap(), sha256);
     let index: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("vectors.json")).unwrap()).unwrap();
     let text = |value: &serde_json::Value| {
@@ -433,25 +451,41 @@ fn import_fields_vectors_have_the_named_outcome() {
             .map_or_else(|| value.to_string(), ToOwned::to_owned)
     };
     let mut wrong = Vec::new();
-    for case in index["cases"].as_array().unwrap() {
+    let cases = index["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), count);
+    for case in cases {
         let name = case["name"].as_str().unwrap();
+        // A case may have a genesis of its own.
+        let genesis = case["genesis"]["file"].as_str();
+        let genesis = genesis
+            .or(index["genesis"]["file"].as_str())
+            .unwrap_or("genesis.json");
         for file in case["files"].as_array().unwrap() {
             let sha256 = cp1::sha256_file(&dir.join(file["file"].as_str().unwrap())).unwrap();
             assert_eq!(file["sha256"], format!("0x{sha256}"), "{name}");
         }
-        let (outcome, datadir_exists) = init_bundle(&dir.join("genesis.json"), &dir.join(name));
+        let (outcome, datadir_exists) = init_bundle(&dir.join(genesis), &dir.join(name));
         let outcome = outcome.map(|_| "taken").map_err(|e| format!("{e:#}"));
         println!("{name}: {outcome:?}");
         let right = match (case["expected"].as_str().unwrap(), &outcome) {
             ("accept", outcome) => outcome.is_ok(),
             ("refuse", Err(error)) => {
+                // The field is named, and both values unless the given one is
+                // missing or of another form.
                 let named = case.get("field").is_none_or(|field| {
-                    error.contains(&format!(
-                        "({}: the manifest says {}, the files give {})",
-                        text(field),
+                    let field = text(field);
+                    let both = format!(
+                        "({field}: the manifest says {}, the files give {})",
                         text(&case["given_value"]),
                         text(&case["true_value"])
-                    ))
+                    );
+                    [
+                        both,
+                        format!("the manifest has no {field}, "),
+                        format!("the manifest's {field} is "),
+                    ]
+                    .iter()
+                    .any(|line| error.contains(line))
                 });
                 !datadir_exists && named
             }
@@ -2580,13 +2614,118 @@ fn the_written_base_is_read_back_and_compared() {
     }
 }
 
-/// The format 2 bundle in the directory `N42_BUNDLE_2` of the genesis
-/// `N42_BUNDLE_2_GENESIS` is imported.
+/// The step after which [`an_import_to_kill`] dies.
+const KILL_AT: &str = "N42_TEST_KILL_AT";
+
+pub(super) fn kill_at(done: &str) {
+    if std::env::var(KILL_AT).is_ok_and(|step| step == done) {
+        std::process::abort();
+    }
+}
+
+/// The child process of the test below.
 #[test]
-#[ignore = "needs N42_BUNDLE_2 and N42_BUNDLE_2_GENESIS"]
-fn a_given_format_2_bundle_is_imported() {
-    let var = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
-    let (bundle, genesis) = (var("N42_BUNDLE_2"), var("N42_BUNDLE_2_GENESIS"));
-    let (outcome, _) = init_bundle(&genesis, &bundle);
-    outcome.unwrap();
+#[ignore = "run by a_killed_import_is_not_startable"]
+fn an_import_to_kill() {
+    let args = std::env::var("N42_TEST_IMPORT_ARGS").unwrap();
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+    cp1_init(Args::try_parse_from(args).unwrap(), runner.runtime(), &[]).unwrap();
+}
+
+/// Every file below `dir` with its size and time.
+fn listing(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten() {
+        let entry = entry.unwrap();
+        let data = entry.metadata().unwrap();
+        found.push((entry.path(), data.len(), data.modified().unwrap()));
+        if data.is_dir() {
+            found.extend(listing(&entry.path()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// An import killed after any step leaves directories that a node start and a
+/// second import refuse, with the node's directory in the datadir or beside
+/// it. The finished one has no marker.
+#[test]
+fn a_killed_import_is_not_startable() {
+    let source = include_str!("init_snapshot_main.rs");
+    let mut steps: Vec<&str> = source
+        .split("import_step(\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect();
+    assert_eq!(steps.len(), 10, "{steps:?}");
+    steps.extend(["synced", "a marker removed", "none"]);
+    let fixture = Fixture::new(3, 1);
+    let genesis = fixture.path("genesis.json");
+    std::fs::write(&genesis, fixture::genesis_text(1144)).unwrap();
+    fixture.write_next_block(&fixture.block_rlp(4, &Fixture::next_block_body()));
+    let mut wrong = Vec::new();
+    for beside in [false, true] {
+        for step in &steps {
+            let root = tempfile::tempdir().unwrap();
+            let datadir = root.path().join("datadir");
+            let node_dir = if beside {
+                root.path().join("node")
+            } else {
+                datadir.clone()
+            };
+            let text = |path: &Path| path.to_str().unwrap().to_owned();
+            let args = [
+                "n42-init-snapshot".to_owned(),
+                DB_MAX_SIZE.to_owned(),
+                "--chain".to_owned(),
+                text(&genesis),
+                "--datadir".to_owned(),
+                text(&datadir),
+                "--n42-data-dir".to_owned(),
+                text(&node_dir),
+                "--bundle".to_owned(),
+                text(fixture.dir.path()),
+            ];
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "tests::an_import_to_kill"])
+                .env(KILL_AT, step)
+                .env(
+                    "N42_TEST_IMPORT_ARGS",
+                    serde_json::to_string(&args).unwrap(),
+                )
+                .output()
+                .unwrap();
+            // Without a directory beside it, its one marker was the last.
+            let finished = *step == "none" || (*step == "a marker removed" && !beside);
+            if output.status.success() != (*step == "none") {
+                wrong.push(format!("{step}: the import ended with {}", output.status));
+            }
+
+            let start = cp1_import::refuse_unfinished_import(&[&datadir, &node_dir]);
+            let before = listing(root.path());
+            let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+            let again =
+                cp1_init(Args::try_parse_from(&args).unwrap(), runner.runtime(), &[]).map(drop);
+            let line =
+                "did not finish (cp1-import-unfinished): delete the directory and import again";
+            for (what, outcome) in [("start", start), ("import", again)] {
+                let outcome = outcome.map_err(|error| format!("{error:#}"));
+                let right = match (&outcome, finished) {
+                    (Ok(()), true) => what == "start",
+                    (Err(error), true) => what == "import" && error.contains("already holds"),
+                    (Err(error), false) => error.contains(line),
+                    (Ok(()), false) => false,
+                };
+                if !right {
+                    wrong.push(format!("{step}, beside {beside}: {what}: {outcome:?}"));
+                }
+            }
+            if listing(root.path()) != before {
+                wrong.push(format!("{step}, beside {beside}: the second import wrote"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

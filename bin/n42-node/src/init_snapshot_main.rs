@@ -39,6 +39,7 @@
 mod chainspec_parser;
 mod cp1;
 mod cp1_anchor;
+mod cp1_import;
 #[cfg(test)]
 mod stored_view;
 
@@ -218,6 +219,25 @@ fn refuse_used_node_dir(dir: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
+/// CP1 writes into a datadir whose stores do not exist yet.
+fn refuse_used_stores(stores: &[PathBuf]) -> eyre::Result<()> {
+    for dir in stores {
+        if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+            return Err(eyre::eyre!(
+                "the datadir already holds {}; CP1 init needs an empty one",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where the tests kill an import.
+fn import_step(_done: &str) {
+    #[cfg(test)]
+    tests::kill_at(_done);
+}
+
 /// What a CP1 init wrote, for tests.
 #[derive(Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -322,19 +342,31 @@ fn cp1_init(
         }
     }
 
-    let Environment {
-        provider_factory,
-        data_dir,
-        ..
-    } = args.env.init::<N42Node>(AccessRights::RW, runtime)?;
-    let node_dir = args
-        .n42_data_dir
+    let data_dir = args
+        .env
+        .datadir
         .clone()
-        .unwrap_or_else(|| data_dir.data_dir().to_path_buf());
+        .resolve_datadir(args.env.chain.chain());
+    let datadir = data_dir.data_dir().to_path_buf();
+    let node_dir = args.n42_data_dir.clone().unwrap_or_else(|| datadir.clone());
+    let marked = [datadir.as_path(), node_dir.as_path()];
+    let stores = [data_dir.db(), data_dir.static_files(), data_dir.rocksdb()];
+    // Settled before anything is written: a directory in use gets no marker.
+    cp1_import::refuse_unfinished_import(&marked)?;
+    refuse_used_node_dir(&node_dir)?;
+    refuse_used_stores(&stores)?;
+    for dir in marked {
+        cp1_import::create_dir_synced(dir)?;
+    }
     // Held until everything is written: no node starts on a half-written
     // directory, and nothing is written beside a running one.
     let _held = n42_consensus_service::dir_lock::take(&node_dir)?;
-    refuse_used_node_dir(&node_dir)?;
+    let unfinished = cp1_import::Unfinished::mark(&marked)?;
+    import_step("marked");
+    let Environment {
+        provider_factory, ..
+    } = args.env.init::<N42Node>(AccessRights::RW, runtime)?;
+    import_step("datadir opened");
 
     // The chain: dummy headers below max(P-255, 1), the real headers
     // above, block P, and every stage checkpointed at P.
@@ -379,6 +411,7 @@ fn cp1_init(
         provider_factory.static_file_provider().commit()?;
         provider_rw.commit()?;
     }
+    import_step("chain");
     fill_empty_changesets(&provider_factory, pivot.0)?;
     {
         let provider = provider_factory.database_provider_ro()?;
@@ -419,6 +452,7 @@ fn cp1_init(
         (accounts, slots)
     };
     println!("state: {accounts} accounts, {slots} slots written");
+    import_step("state");
     // Cutover gate: what was written equals the export's counters.
     for line in cp1::check_manifest_counts(
         &verified.manifest,
@@ -438,7 +472,9 @@ fn cp1_init(
     let next_slot = verified.tree.next_slot();
     drop(verified.tree);
     check_qmdb_base(&written, pivot, root, next_slot)?;
+    import_step("base written");
     std::fs::rename(&written, &base)?;
+    import_step("base");
     println!("QMDB base at block {} -> {}", pivot.0, base.display());
 
     let fields = n42_consensus::ExecutedFields::carried_by(&anchor.next.header.header);
@@ -447,6 +483,7 @@ fn cp1_init(
         chain.genesis_hash,
     )?
     .insert(pivot.1, fields)?;
+    import_step("executed fields");
 
     let (store, _) = n42_consensus_service::native_header_store::NativeHeaderStore::open(
         node_dir.join(n42_consensus_service::native_header_store::NATIVE_HEADER_STORE_FILE),
@@ -463,6 +500,8 @@ fn cp1_init(
             .map(|header| (header.number(), header.raw.as_slice())),
     )?;
 
+    import_step("headers");
+
     // Block P+1 with its verified body (next-block amendment, rule 4): the
     // node executes it at start through its authorized catch-up import, so
     // no peer must still hold P+1. Written before the record.
@@ -476,6 +515,8 @@ fn cp1_init(
             path.display()
         );
     }
+
+    import_step("next block");
 
     let record = cp1_anchor::Cp1Anchor {
         format: cp1_anchor::CP1_ANCHOR_FORMAT.to_owned(),
@@ -503,6 +544,13 @@ fn cp1_init(
             path.display()
         ));
     }
+    import_step("record");
+
+    // The stores are closed and everything is on disk before the directories
+    // lose their markers: only then may a node start on them.
+    drop(store);
+    drop(provider_factory);
+    unfinished.finish(&stores, import_step)?;
     println!(
         "CP1 init done: block {} {} root {root}, q = {}, record {} ({:.0?})",
         pivot.0,

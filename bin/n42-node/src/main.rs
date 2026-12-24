@@ -1,5 +1,6 @@
 mod chainspec_parser;
 mod cp1_anchor;
+mod cp1_import;
 #[cfg(all(feature = "jemalloc-prof", unix))]
 mod heap_profile;
 mod keystore;
@@ -2362,6 +2363,18 @@ fn main() {
     {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
+    }
+    // A CP1 import that was stopped leaves its marker; no node starts on what
+    // it wrote. Before anything in either directory is opened.
+    if let reth_ethereum_cli::Commands::Node(node) = &cli.command {
+        let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
+        let node_dir = std::env::var("N42_DATA_DIR").unwrap_or_else(|_| "./n42-data".to_owned());
+        if let Err(error) =
+            cp1_import::refuse_unfinished_import(&[datadir.data_dir(), Path::new(&node_dir)])
+        {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
     }
     // A node that may vote never starts on a datadir without the block hashes
     // the next block may ask for (an old head import). Read from the database
@@ -7119,6 +7132,23 @@ mod am50_start_guard_tests {
             "net_service.run()",
         ] {
             assert!(told < built + code[built..].find(later).expect(later), "{later}");
+        }
+    }
+
+    /// An unfinished import is refused before a directory is opened.
+    #[test]
+    fn an_unfinished_import_is_refused_first() {
+        let source = include_str!("main.rs");
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        let refused = body
+            .find("cp1_import::refuse_unfinished_import(")
+            .expect("wired");
+        for later in [
+            "header_window::check_datadir_at(",
+            "cli.run(",
+            "dir_lock::hold_for_process_life(",
+        ] {
+            assert!(refused < body.find(later).expect(later), "{later}");
         }
     }
 
