@@ -487,13 +487,11 @@ impl NetworkService {
     /// Gives gossip the verdict on a block; returns whether it was handed up.
     fn answer_block(&mut self, peer: PeerId, id: &gossipsub::MessageId, judged: Judged) -> bool {
         let (verdict, event) = self.block_verdict(peer, judged);
-        let handed_up = event.is_some();
         let topic = self
             .gov5_block_topic_hash
             .as_ref()
             .map_or_else(String::new, ToString::to_string);
-        self.report_gossip(peer, id, topic, verdict, event);
-        handed_up
+        self.report_gossip(peer, id, topic, verdict, event)
     }
 
     /// Judges a block on this task: for a node without the message checks.
@@ -565,6 +563,7 @@ impl NetworkService {
             self.note_block_refused(source, "rlp", &error.to_string());
             return (Reject, None);
         }
+        let rlp = rlp.into();
         (verdict, Some(NetworkEvent::Gov5Block { source, rlp }))
     }
 
@@ -588,6 +587,7 @@ impl NetworkService {
 mod tests {
     use super::*;
     use crate::message_checks::{EngineMarks, MessageVerifier, QueueCaps};
+    use crate::service::lane_blocks::{ASKED, IN_ALL, PER_PEER};
     use alloy_eips::Decodable2718;
     use n42_chainspec::profile1::profile1_extra;
     use n42_primitives::BlsSecretKey;
@@ -982,13 +982,16 @@ mod tests {
         ]
     }
 
-    fn on_the_wire(service: &NetworkService, message: H2Message) -> Vec<u8> {
-        crate::h2_v4::encode_gossip(&H2V4Envelope {
+    fn envelope(service: &NetworkService, message: H2Message) -> H2V4Envelope {
+        H2V4Envelope {
             identity: service.h2_v4_identity.unwrap(),
             changes_hash: B256::ZERO,
             message,
-        })
-        .unwrap()
+        }
+    }
+
+    fn on_the_wire(service: &NetworkService, message: H2Message) -> Vec<u8> {
+        crate::h2_v4::encode_gossip(&envelope(service, message)).unwrap()
     }
 
     /// 400 different headers with the leader's address and a wrong seal, from
@@ -1342,7 +1345,7 @@ mod tests {
                     }
                     event = events.recv() => match event.expect("the client runs") {
                         NetworkEvent::H2V4Message { .. } => votes += 1,
-                        NetworkEvent::Gov5BlockFetched { rlp, .. } => fetched = Some(rlp),
+                        NetworkEvent::Gov5BlockFetched { rlp, .. } => fetched = Some(rlp.into_vec()),
                         NetworkEvent::Gov5Block { .. } => panic!("the block had no place"),
                         _ => {}
                     }
@@ -1404,7 +1407,7 @@ mod tests {
                         ..
                     } = event.expect("the client runs")
                     {
-                        break (requested_hash, rlp);
+                        break (requested_hash, rlp.into_vec());
                     }
                 }
             }
@@ -1538,7 +1541,7 @@ mod tests {
                             event.expect("the third runs")
                         {
                             assert!(published, "by the topic only");
-                            break (source, rlp);
+                            break (source, rlp.into_vec());
                         }
                     }
                 }
@@ -1548,6 +1551,242 @@ mod tests {
         .expect("the block comes to the third");
         assert_eq!(came, (second_peer, rlp));
         assert_eq!(stats.accepted(), 1);
+    }
+
+    /// Hands up a block of `bytes` that nobody asked for, or one that was asked
+    /// for; returns whether it was kept.
+    fn hand_up(service: &mut NetworkService, source: PeerId, asked: bool, bytes: usize) -> bool {
+        let rlp = vec![0_u8; bytes].into();
+        service.hand_up_event(match asked {
+            false => NetworkEvent::Gov5Block { source, rlp },
+            true => NetworkEvent::Gov5BlockFetched {
+                source,
+                requested_hash: B256::ZERO,
+                rlp,
+            },
+        })
+    }
+
+    /// 3,000 blocks from one peer and from eight while the engine takes nothing:
+    /// a vote and a Timeout from one of them and from another peer are kept,
+    /// behind at most 64 blocks. A block the engine has taken makes room.
+    #[tokio::test]
+    async fn blocks_in_the_lane_leave_room_for_votes() {
+        for (flooders, kept) in [(1, PER_PEER.0), (8, IN_ALL.0)] {
+            let (mut service, _handle, mut events) = member_with_events(20);
+            let peers: Vec<_> = (0..flooders).map(|_| PeerId::random()).collect();
+            for at in 0..3_000 {
+                hand_up(&mut service, peers[at % flooders], false, 1);
+            }
+            for source in [peers[0], PeerId::random()] {
+                for message in vote_and_timeout() {
+                    let envelope = Box::new(envelope(&service, message));
+                    assert!(service.hand_up_event(NetworkEvent::H2V4Message { source, envelope }));
+                }
+            }
+            assert!(hand_up(&mut service, peers[0], true, 1), "counted apart");
+
+            // A block of the topic without room does not count as handed up.
+            let id = gossipsub::MessageId::from(vec![1]);
+            let rlp = crate::gov5_block::encode_profile1_block_rlp(&numbered(7), &[], &[]);
+            let judged = Judged::PassOn {
+                rlp,
+                hash: hash_of(&numbered(7)),
+                view: 20,
+                leader: LEADER,
+            };
+            assert!(!service.answer_block(peers[0], &id, judged));
+
+            for _ in 0..kept {
+                let event = events.try_recv().unwrap();
+                assert!(matches!(event, NetworkEvent::Gov5Block { .. }));
+            }
+            for _ in 0..4 {
+                let event = events.try_recv().unwrap();
+                assert!(matches!(event, NetworkEvent::H2V4Message { .. }));
+            }
+            assert!(hand_up(&mut service, peers[0], false, 1));
+        }
+    }
+
+    /// Of 20 blocks of 64 MiB from five peers 512 MiB are kept, two a peer at
+    /// most. The first block of a peer is kept though all room is used, also one
+    /// larger than a peer's bound.
+    #[tokio::test]
+    async fn the_first_block_of_a_peer_always_has_room_in_the_lane() {
+        const LARGEST: usize = 64 << 20;
+        let (mut service, _handle, _events) = member_with_events(20);
+        let peers: [_; 5] = std::array::from_fn(|_| PeerId::random());
+        let mut kept = [0; 5];
+        for at in 0..20 {
+            kept[at % 5] += usize::from(hand_up(&mut service, peers[at % 5], false, LARGEST));
+        }
+        assert_eq!(kept.iter().sum::<usize>() * LARGEST, IN_ALL.1);
+        assert!(kept.iter().all(|kept| (1..=2).contains(kept)));
+
+        for bytes in [LARGEST, PER_PEER.1 + 1] {
+            let other = PeerId::random();
+            assert!(hand_up(&mut service, other, false, bytes));
+            assert!(!hand_up(&mut service, other, false, LARGEST));
+        }
+        assert!(hand_up(&mut service, peers[0], true, LARGEST));
+    }
+
+    /// A fetched block for which the lane has no room is told of as a failed
+    /// fetch; asked for again at once, it comes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetched_block_without_room_in_the_lane_is_had_again_at_once() {
+        let (mut server, _server_handle, mut server_events) = member_with_events(20);
+        let (mut client, handle, mut events) = member_with_events(20);
+        let block = sealed(20, GAS_LIMIT, 1);
+        assert_eq!(judged(&mut server, &block, &[], &[]), PASSED_ON);
+        let hash = hash_of(&block);
+        let address = listening(&mut server).await;
+        let server_peer = *server.swarm.local_peer_id();
+        for _ in 0..ASKED.0 {
+            assert!(hand_up(&mut client, server_peer, true, 1));
+        }
+        client.swarm.dial(address).unwrap();
+        tokio::spawn(server.run());
+        tokio::spawn(client.run());
+        tokio::spawn(async move { while server_events.recv().await.is_some() {} });
+
+        // What is not dropped keeps its room.
+        let mut waiting = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut ask = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    _ = ask.tick() => handle
+                        .request_gov5_block_by_hash(server_peer, hash)
+                        .unwrap(),
+                    event = events.recv() => match event.expect("the client runs") {
+                        NetworkEvent::Gov5BlockFetchFailed {
+                            block_hash,
+                            error,
+                            permanent,
+                            wrong_body,
+                            ..
+                        } if error == NO_LANE_ROOM => {
+                            assert_eq!((block_hash, permanent, wrong_body), (hash, false, false));
+                            break;
+                        }
+                        NetworkEvent::Gov5BlockFetched { requested_hash, .. }
+                            if requested_hash == hash => panic!("there was no room"),
+                        event => waiting.push(event),
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the fetch fails for want of room");
+        drop(waiting);
+        handle
+            .request_gov5_block_by_hash(server_peer, hash)
+            .unwrap();
+        // Well before the 30 s for which a delivered block is not fetched again.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let NetworkEvent::Gov5BlockFetched { requested_hash, .. } =
+                    events.recv().await.expect("the client runs")
+                {
+                    assert_eq!(requested_hash, hash);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the block comes");
+    }
+
+    /// The lane to the engine and the commands to the network are full at once:
+    /// a command returns after its short wait, and both sides go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_queues_both_ways_do_not_block_each_other() {
+        let (mut service, handle, _) = member_with_events(20);
+        let (events_tx, mut events) = mpsc::channel(16);
+        service.consensus_event_tx = events_tx;
+        let peers: [_; 8] = std::array::from_fn(|_| PeerId::random());
+        for at in 0..1_000 {
+            hand_up(&mut service, peers[at % 8], false, 1);
+        }
+        let [vote, _] = vote_and_timeout();
+        let vote = envelope(&service, vote);
+        assert!(service.hand_up_event(NetworkEvent::H2V4Message {
+            source: peers[0],
+            envelope: Box::new(vote.clone()),
+        }));
+        while handle
+            .request_gov5_block_by_hash(peers[0], B256::ZERO)
+            .is_ok()
+        {}
+        let asked = Instant::now();
+        assert!(handle.broadcast_h2_v4_reliable(vote.clone()).await.is_err());
+        assert!(asked.elapsed() < 10 * command_send_timeout());
+
+        tokio::spawn(service.run());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while handle.broadcast_h2_v4_reliable(vote.clone()).await.is_err() {}
+            loop {
+                let event = events.recv().await.expect("the service runs");
+                if matches!(event, NetworkEvent::H2V4Message { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("both sides go on");
+    }
+
+    /// Without Profile 1 the lane has no bound for blocks of its own.
+    #[tokio::test]
+    async fn the_bound_of_the_lane_holds_on_profile_1_only() {
+        let (mut service, _handle, _events) = member_with_events(20);
+        service.profile1 = None;
+        let peer = PeerId::random();
+        for _ in 0..1_000 {
+            assert!(hand_up(&mut service, peer, false, 1));
+        }
+    }
+
+    /// All unlisted deliverers have the room of one peer together. A block that
+    /// was asked for and finds no room does not count as lost.
+    #[tokio::test]
+    async fn unlisted_peers_share_one_room_and_no_fetched_block_is_lost() {
+        let (mut service, _handle, mut events) = member_with_events(20);
+        let listed: [_; 2] = std::array::from_fn(|_| PeerId::random());
+        let marks = Arc::new(EngineMarks::default());
+        service
+            .check_messages(Arc::new(Messages), marks, listed, QueueCaps::default())
+            .unwrap();
+        let mut kept = 0;
+        for _ in 0..100 {
+            kept += usize::from(hand_up(&mut service, PeerId::random(), false, 1));
+        }
+        assert_eq!(kept, PER_PEER.0);
+        assert!(hand_up(&mut service, listed[0], false, 1));
+
+        service.arrivals.mark(1);
+        service.answer_tickets();
+        for at in 0..ASKED.0 {
+            assert!(hand_up(&mut service, listed[at % 2], true, 1));
+        }
+        assert!(!hand_up(&mut service, listed[0], true, 1));
+        service.arrivals.mark(2);
+        service.answer_tickets();
+        let mut answered = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let NetworkEvent::ArrivalsHandedUp {
+                ticket,
+                all_checked,
+                ..
+            } = event
+            {
+                answered.push((ticket, all_checked));
+            }
+        }
+        // The blocks nobody asked for were lost only to their peers' own bound.
+        assert_eq!(answered, [(1, true), (2, true)]);
     }
 
     /// Runs a peer that answers each request by hash after a time with these

@@ -235,14 +235,14 @@ impl Fleet {
         self.orch
             .handle_network_event(NetworkEvent::BlockAnnouncement {
                 source,
-                data: bincode::serialize(&data).unwrap(),
+                data: bincode::serialize(&data).unwrap().into(),
             })
             .await;
     }
 
     /// A peer sends the block as a Gov5 block, asked for by hash or not.
     async fn gov5(&mut self, block: &Profile1Header, asked: bool) {
-        let rlp = gov5_wire_block(&block.encode(), block.header.beneficiary);
+        let rlp = gov5_wire_block(&block.encode(), block.header.beneficiary).into();
         let source = self.peer;
         if asked {
             self.network
@@ -1236,7 +1236,7 @@ async fn another_body_under_the_header_takes_no_place() {
         let source = t.peer;
         let wrong = || NetworkEvent::Gov5Block {
             source,
-            rlp: other.clone(),
+            rlp: other.clone().into(),
         };
         t.orch.handle_network_event(wrong()).await;
         t.orch.handle_network_event(wrong()).await;

@@ -533,7 +533,7 @@ async fn a_start_with_the_marker_above_the_head_waits_for_the_block() {
         orch.handle_network_event(NetworkEvent::Gov5BlockFetched {
             source,
             requested_hash: block,
-            rlp,
+            rlp: rlp.into(),
         })
         .await;
         assert_eq!(orch.engine.committed_head_missing_link(), None, "{road}");

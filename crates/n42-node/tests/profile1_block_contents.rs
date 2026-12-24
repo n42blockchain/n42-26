@@ -468,7 +468,10 @@ async fn case(
     for payload in pushes {
         let data = block_data(&block, payload);
         consensus_tx
-            .send(NetworkEvent::BlockAnnouncement { source, data })
+            .send(NetworkEvent::BlockAnnouncement {
+                source,
+                data: data.into(),
+            })
             .await?;
         // Whatever these bytes lead to has happened before the next ones come.
         tokio::time::sleep(Duration::from_secs(1)).await;

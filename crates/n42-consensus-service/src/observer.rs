@@ -493,21 +493,21 @@ impl ObserverOrchestrator {
             }
             NetworkEvent::BlockAnnouncement { source, data } => {
                 debug!(target: "n42::observer", %source, bytes = data.len(), "received block announcement");
-                self.handle_block_announcement(data).await;
+                self.handle_block_announcement(data.into_vec()).await;
             }
             NetworkEvent::Gov5H2Message { source, message } => {
                 let kind = message.kind().as_str();
                 debug!(target: "n42::observer", %source, kind, "validated legacy gov5 H2 message");
             }
             NetworkEvent::Gov5Block { source, rlp } => {
-                self.handle_gov5_block(source, rlp, None).await;
+                self.handle_gov5_block(source, rlp.into_vec(), None).await;
             }
             NetworkEvent::Gov5BlockFetched {
                 source,
                 requested_hash,
                 rlp,
             } => {
-                self.handle_gov5_block(source, rlp, Some(requested_hash))
+                self.handle_gov5_block(source, rlp.into_vec(), Some(requested_hash))
                     .await;
             }
             NetworkEvent::Gov5BlockFetchFailed {

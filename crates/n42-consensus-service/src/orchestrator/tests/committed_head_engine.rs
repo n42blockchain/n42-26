@@ -610,7 +610,7 @@ async fn the_fetched_block_of_the_committed_head_releases_the_vote() {
     orch.handle_network_event(NetworkEvent::Gov5BlockFetched {
         source,
         requested_hash: block1,
-        rlp: body1,
+        rlp: body1.into(),
     })
     .await;
     assert_eq!(orch.engine.committed_head_missing_link(), None);

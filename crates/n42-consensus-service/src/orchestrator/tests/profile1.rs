@@ -191,7 +191,7 @@ async fn pushed_block_data_with_a_wrong_view_is_not_staged_and_the_block_stays_w
 
     let announce = |data: Vec<u8>| NetworkEvent::BlockAnnouncement {
         source: PeerId::random(),
-        data,
+        data: data.into(),
     };
     let push = |view: u64, with_header: bool| {
         let mut forged = honest.clone();
@@ -233,7 +233,7 @@ async fn a_push_without_a_header_is_bounded_by_the_window() {
         let hash = data.block_hash;
         orch.handle_network_event(NetworkEvent::BlockAnnouncement {
             source: PeerId::random(),
-            data: bincode::serialize(&data).unwrap(),
+            data: bincode::serialize(&data).unwrap().into(),
         })
         .await;
         assert_eq!(orch.pending_block_data.contains_key(&hash), taken, "view {view}");
@@ -738,7 +738,7 @@ async fn e12_a_committed_block_with_wrong_carried_fields_halts() {
     net_event_tx
         .send(NetworkEvent::BlockAnnouncement {
             source: libp2p::PeerId::random(),
-            data: bincode::serialize(&block).unwrap(),
+            data: bincode::serialize(&block).unwrap().into(),
         })
         .await
         .unwrap();

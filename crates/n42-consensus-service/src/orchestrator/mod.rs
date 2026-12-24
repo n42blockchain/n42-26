@@ -7489,17 +7489,18 @@ impl ConsensusService {
             }
             NetworkEvent::BlockAnnouncement { source, data } => {
                 tracing::debug!(target: "n42::cl::orchestrator", %source, bytes = data.len(), "received block data broadcast");
-                self.handle_pushed_block_data(data).await;
+                self.handle_pushed_block_data(data.into_vec()).await;
             }
             NetworkEvent::Gov5Block { source, rlp } if self.h2_v4_identity.is_some() => {
-                self.handle_h2_v4_gov5_block(source, rlp, None).await;
+                self.handle_h2_v4_gov5_block(source, rlp.into_vec(), None)
+                    .await;
             }
             NetworkEvent::Gov5BlockFetched {
                 source,
                 requested_hash,
                 rlp,
             } if self.h2_v4_identity.is_some() => {
-                self.handle_h2_v4_gov5_block(source, rlp, Some(requested_hash))
+                self.handle_h2_v4_gov5_block(source, rlp.into_vec(), Some(requested_hash))
                     .await;
             }
             NetworkEvent::Gov5BlockFetchFailed {

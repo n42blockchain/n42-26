@@ -223,7 +223,9 @@ impl metrics::Recorder for Counts {
     fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
         match key.name() {
             "n42_gossipsub_messages_received" => metrics::Counter::from_arc(self.received.clone()),
-            "n42_network_event_drops_total" => metrics::Counter::from_arc(self.dropped.clone()),
+            "n42_network_event_drops_total" | "n42_network_lane_blocks_dropped_total" => {
+                metrics::Counter::from_arc(self.dropped.clone())
+            }
             _ => metrics::Counter::noop(),
         }
     }
@@ -1040,9 +1042,10 @@ async fn a_new_floor_is_not_below_the_one_given_up() {
     assert!(!member.orch.engine.is_abstaining());
 }
 
-/// The channel and the backlog behind it are full of blocks of one peer while
-/// the member is busy. A message still has its place, also when that peer is the
-/// first to bring it: it is covered, and no new round starts.
+/// One peer's blocks have taken all its room in the lane to the engine while the
+/// member is busy, and more of them are dropped. A message still has its place,
+/// also when that peer is the first to bring it: it is covered, and no new round
+/// starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_backlog_keeps_the_place_of_another_peer() {
     let (mut node, log) = collected_member();
@@ -1577,14 +1580,18 @@ async fn certificates_in_headers_are_covered() {
                     leader_ready_unix_ms: 0,
                     native_header_rlp: Some(header),
                 })
-                .unwrap(),
+                .unwrap()
+                .into(),
             },
             "asked" => NetworkEvent::Gov5BlockFetched {
                 source,
                 requested_hash: hash,
-                rlp: block,
+                rlp: block.into(),
             },
-            _ => NetworkEvent::Gov5Block { source, rlp: block },
+            _ => NetworkEvent::Gov5Block {
+                source,
+                rlp: block.into(),
+            },
         };
         node.orch.handle_network_event(event).await;
         assert_eq!(end(node), floor, "{road}");

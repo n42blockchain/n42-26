@@ -60,7 +60,10 @@ const MAX_GOV5_GOSSIP_BLOCK_BYTES: usize = 1 << 20;
 mod arrivals;
 mod block_topic;
 mod checks;
+mod lane_blocks;
 mod unsent;
+
+pub use lane_blocks::BlockBytes;
 
 fn gov5_block_fits_gossip(bytes: usize) -> bool {
     bytes <= MAX_GOV5_GOSSIP_BLOCK_BYTES
@@ -800,13 +803,13 @@ pub enum NetworkEvent {
     /// an authenticated H2-v4 Decide.
     Gov5Block {
         source: PeerId,
-        rlp: Vec<u8>,
+        rlp: BlockBytes,
     },
     /// Gov5 block returned by the hash-bound fetch-on-miss protocol.
     Gov5BlockFetched {
         source: PeerId,
         requested_hash: B256,
-        rlp: Vec<u8>,
+        rlp: BlockBytes,
     },
     Gov5BlockFetchFailed {
         source: PeerId,
@@ -884,7 +887,7 @@ pub enum NetworkEvent {
     },
     BlockAnnouncement {
         source: PeerId,
-        data: Vec<u8>,
+        data: BlockBytes,
     },
     VerificationReceipt {
         source: PeerId,
@@ -1587,6 +1590,7 @@ pub struct NetworkService {
     /// Reliable data-plane events that could not be delivered immediately.
     pending_data_events: VecDeque<NetworkEvent>,
     arrivals: arrivals::Arrivals,
+    lane_blocks: lane_blocks::LaneBlocks,
     consensus_topic_hash: gossipsub::TopicHash,
     gov5_h2_topic_hash: Option<gossipsub::TopicHash>,
     gov5_block_topic_hash: Option<gossipsub::TopicHash>,
@@ -2309,6 +2313,7 @@ impl NetworkService {
             pending_reliable_events: VecDeque::new(),
             pending_data_events: VecDeque::new(),
             arrivals: Default::default(),
+            lane_blocks: Default::default(),
             consensus_topic_hash,
             gov5_h2_topic_hash,
             gov5_block_topic_hash,
@@ -3626,7 +3631,10 @@ impl NetworkService {
                                 "refusing to retain malformed gov5 block gossip"
                             );
                         }
-                        NetworkEvent::Gov5Block { source, rlp }
+                        NetworkEvent::Gov5Block {
+                            source,
+                            rlp: rlp.into(),
+                        }
                     }
                     Ok(_) => {
                         metrics::counter!("n42_gov5_blocks_rejected_total", "reason" => "length")
@@ -3746,7 +3754,7 @@ impl NetworkService {
                 }
                 NetworkEvent::BlockAnnouncement {
                     source,
-                    data: message.data,
+                    data: message.data.into(),
                 }
             }
             _ if self
@@ -4451,7 +4459,7 @@ impl NetworkService {
                                 );
                                 self.emit_event(NetworkEvent::BlockAnnouncement {
                                     source: peer,
-                                    data,
+                                    data: data.into(),
                                 });
                             }
                         }
@@ -4668,7 +4676,7 @@ impl NetworkService {
                 }
                 self.emit_event(NetworkEvent::Gov5Block {
                     source: peer,
-                    rlp: request.rlp,
+                    rlp: request.rlp.into(),
                 });
                 let _ = self
                     .swarm
@@ -4916,7 +4924,7 @@ impl NetworkService {
                 self.emit_event(NetworkEvent::Gov5BlockFetched {
                     source: peer,
                     requested_hash,
-                    rlp: response.rlp,
+                    rlp: response.rlp.into(),
                 });
             }
             libp2p::request_response::Event::OutboundFailure {
@@ -6468,7 +6476,7 @@ impl NetworkService {
 
     /// [`Self::emit_event`]; returns what became of the event. One that is
     /// `needed` is charged to no peer.
-    fn try_emit(&mut self, event: NetworkEvent, needed: bool) -> Backlogged {
+    fn try_emit(&mut self, mut event: NetworkEvent, needed: bool) -> Backlogged {
         // H2 participant block bodies are part of the execution-gated
         // consensus path. Routing gossip/fetch responses through the lower
         // data lane lets a continuously readable consensus lane starve them:
@@ -6477,6 +6485,19 @@ impl NetworkService {
         // isolation by promoting these events only in participant mode.
         let reliable_consensus = event_uses_consensus_lane(&event, self.h2_v4_participant);
         let reliable_data = event_uses_data_backlog(&event);
+        let checks = self.message_checks.as_ref();
+        let listed = |peer: &PeerId| checks.is_none_or(|checks| checks.is_member(peer));
+        if reliable_consensus
+            && self.profile1.is_some()
+            && let Some(refused) = self.lane_blocks.refuse(&mut event, listed)
+        {
+            // Another peer's copy of a block that was dropped is no repeat.
+            if let NetworkEvent::BlockAnnouncement { data, .. } = &event {
+                self.recent_block_announcements
+                    .forget(&keccak256(&data[..]));
+            }
+            return refused;
+        }
         let tx = if reliable_consensus {
             &self.consensus_event_tx
         } else {
@@ -6486,7 +6507,7 @@ impl NetworkService {
             Ok(()) => Backlogged::Kept,
             Err(mpsc::error::TrySendError::Full(event)) => {
                 let announced = match &event {
-                    NetworkEvent::BlockAnnouncement { data, .. } => Some(keccak256(data)),
+                    NetworkEvent::BlockAnnouncement { data, .. } => Some(keccak256(&data[..])),
                     _ => None,
                 };
                 let became = if reliable_consensus {
@@ -9575,12 +9596,12 @@ mod tests {
         let events = [
             NetworkEvent::Gov5Block {
                 source,
-                rlp: vec![0xc0],
+                rlp: vec![0xc0_u8].into(),
             },
             NetworkEvent::Gov5BlockFetched {
                 source,
                 requested_hash: block_hash,
-                rlp: vec![0xc0],
+                rlp: vec![0xc0_u8].into(),
             },
             NetworkEvent::Gov5BlockFetchFailed {
                 source,
@@ -10103,14 +10124,14 @@ mod view_report_tests {
         let (mut service, _consensus_rx) = with_full_channel();
         let block = |source, data: &[u8]| NetworkEvent::BlockAnnouncement {
             source,
-            data: data.to_vec(),
+            data: data.to_vec().into(),
         };
         let first = PeerId::random();
         let mut kept = 0;
         while service.try_emit(block(first, b"other"), false) == Backlogged::Kept {
             kept += 1;
         }
-        assert_eq!(kept, MAX_PENDING_RELIABLE_EVENTS);
+        assert_eq!(kept, lane_blocks::PER_PEER.0);
         assert!(!service.observe_block_announcement(b"block", "test"));
         service.emit_event(block(first, b"block"));
         assert!(!service.observe_block_announcement(b"block", "test"));
@@ -10133,16 +10154,16 @@ mod view_report_tests {
             [
                 NetworkEvent::Gov5Block {
                     source,
-                    rlp: Vec::new(),
+                    rlp: Vec::<u8>::new().into(),
                 },
                 NetworkEvent::Gov5BlockFetched {
                     source,
                     requested_hash: B256::ZERO,
-                    rlp: Vec::new(),
+                    rlp: Vec::<u8>::new().into(),
                 },
                 NetworkEvent::BlockAnnouncement {
                     source,
-                    data: Vec::new(),
+                    data: Vec::<u8>::new().into(),
                 },
             ]
         };

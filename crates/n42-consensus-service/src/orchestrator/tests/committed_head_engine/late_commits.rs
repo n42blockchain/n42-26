@@ -638,7 +638,7 @@ async fn a_missing_block_is_fetched_and_then_committed() {
     orch.handle_network_event(NetworkEvent::Gov5BlockFetched {
         source,
         requested_hash: block2,
-        rlp: body2,
+        rlp: body2.into(),
     })
     .await;
     orch.engine.recheck_committed_head().unwrap();

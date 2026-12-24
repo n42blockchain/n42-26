@@ -61,7 +61,7 @@ pub use mobile::{
     ShardedStarHubHandle, StarHub, StarHubConfig, StarHubHandle,
 };
 pub use service::{
-    Gov5CommitQcOutcome, Gov5RangeOutcome, NetworkCommand, NetworkEvent, NetworkHandle,
+    BlockBytes, Gov5CommitQcOutcome, Gov5RangeOutcome, NetworkCommand, NetworkEvent, NetworkHandle,
     GossipValidationStats, NetworkService,
 };
 pub use sync_v11::{
