@@ -20,7 +20,7 @@ locks `--datadir`, a different directory, so the consensus directory has a lock 
 ## Operators
 
 - One process per consensus directory, whatever `--datadir` and the ports are.
-- `process.lock` may stay where it is. Do not delete it while a node runs: a second process would lock a new file.
+- `process.lock` may stay where it is; there is never a reason to delete it.
 - The lock is on one directory. It says nothing about a copy of it, and a copy of a vote log is never put to use.
 - `scripts/local-testnet.sh` now gives each validator its own consensus directory.
 
@@ -29,3 +29,12 @@ locks `--datadir`, a different directory, so the consensus directory has a lock 
 `dir_lock::tests`: a second process is refused, also some time after the first took the lock; after a KILL the next
 one takes it at once although the file is there; a directory that does not exist yet is made and held.
 `cp1_init_needs_the_consensus_directory_to_itself`; `the_consensus_directory_is_locked_first` (order in `main.rs`).
+
+## 2026-12-24: the directory itself is locked too
+
+A lock on the file alone ends its use when the file is deleted or replaced while the node runs: the next process locks
+the new file. The node now also takes the `flock` on the directory, first, and then the one on the file as before, so a
+process that knows the file alone is kept out as well. A refused start creates no file. Not covered: the whole directory
+moved away and another one put in its place; that one is another record.
+
+Tests: `a_deleted_or_replaced_lock_file_lets_nobody_in`, `a_holder_of_the_file_alone_is_respected`.

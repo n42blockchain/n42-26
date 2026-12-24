@@ -2,8 +2,10 @@
 //!
 //! The vote log, the durable lock and the snapshot in `N42_DATA_DIR` are the
 //! record of what this node's key signed. reth's own lock covers `--datadir`,
-//! which is a different directory. An exclusive `flock` on a file beside the
-//! vote log lets one process at a time use the record.
+//! which is a different directory. An exclusive `flock` on the directory itself
+//! and on a file beside the vote log lets one process at a time use the record.
+//! A file that is deleted or replaced while the process runs lets nobody in: the
+//! lock on the directory stays.
 
 use std::{
     fs::{File, OpenOptions, TryLockError},
@@ -16,9 +18,16 @@ use std::{
 /// ends. The file stays.
 pub const LOCK_FILE: &str = "process.lock";
 
+/// The locks on a consensus directory, held as long as this value lives.
+#[derive(Debug)]
+pub struct Held {
+    _directory: File,
+    _file: File,
+}
+
 /// Takes the consensus directory for the rest of this process's life.
 ///
-/// The handle is never closed on purpose, so no owner has to outlive the
+/// The handles are never closed on purpose, so no owner has to outlive the
 /// record's users. Call before anything in the directory is read or written.
 pub fn hold_for_process_life(data_dir: &Path) -> io::Result<()> {
     std::mem::forget(take(data_dir)?);
@@ -26,8 +35,8 @@ pub fn hold_for_process_life(data_dir: &Path) -> io::Result<()> {
 }
 
 /// Takes the consensus directory for a tool that writes there and ends: the
-/// lock lasts as long as the returned file is open.
-pub fn take(data_dir: &Path) -> io::Result<File> {
+/// lock lasts as long as the returned value lives.
+pub fn take(data_dir: &Path) -> io::Result<Held> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(LOCK_FILE);
     let failed = |kind, what: String| {
@@ -36,14 +45,8 @@ pub fn take(data_dir: &Path) -> io::Result<File> {
             format!("the consensus directory {}: {what}", data_dir.display()),
         )
     };
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| failed(e.kind(), format!("cannot open {LOCK_FILE}: {e}")))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
+    let lock = |file: &File, name: &str| match file.try_lock() {
+        Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(failed(
             io::ErrorKind::WouldBlock,
             "another running process uses it. One process per consensus directory \
@@ -54,10 +57,24 @@ pub fn take(data_dir: &Path) -> io::Result<File> {
         Err(TryLockError::Error(e)) => Err(failed(
             e.kind(),
             format!(
-                "cannot lock {LOCK_FILE}: {e}. The directory must lie on a filesystem with file locks."
+                "cannot lock {name}: {e}. The directory must lie on a filesystem with file locks."
             ),
         )),
-    }
+    };
+    let directory = File::open(data_dir)
+        .map_err(|e| failed(e.kind(), format!("cannot open the directory: {e}")))?;
+    lock(&directory, "the directory")?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| failed(e.kind(), format!("cannot open {LOCK_FILE}: {e}")))?;
+    lock(&file, LOCK_FILE)?;
+    Ok(Held {
+        _directory: directory,
+        _file: file,
+    })
 }
 
 #[cfg(test)]
@@ -124,6 +141,39 @@ mod tests {
         first.wait().unwrap();
         assert!(dir.path().join(LOCK_FILE).exists());
         take(dir.path()).unwrap();
+    }
+
+    /// The lock file is deleted, and then another one put in its place, while the
+    /// first process runs. The file alone would let a second one in.
+    #[test]
+    fn a_deleted_or_replaced_lock_file_lets_nobody_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOCK_FILE);
+        let mut first = holder(dir.path());
+        for replace in [false, true] {
+            std::fs::remove_file(&path).unwrap();
+            if replace {
+                std::fs::write(&path, b"").unwrap();
+            }
+            let refused = take(dir.path()).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+            // The refused start has touched nothing.
+            assert_eq!(path.exists(), replace);
+            std::fs::write(&path, b"").unwrap();
+        }
+        first.kill().unwrap();
+        first.wait().unwrap();
+        take(dir.path()).unwrap();
+    }
+
+    /// A process that locks the file alone (an earlier version) keeps this one out.
+    #[test]
+    fn a_holder_of_the_file_alone_is_respected() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::create(dir.path().join(LOCK_FILE)).unwrap();
+        file.try_lock().unwrap();
+        let refused = take(dir.path()).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
     }
 
     #[test]
