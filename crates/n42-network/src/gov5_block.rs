@@ -1088,6 +1088,40 @@ pub fn decode_gov5_block_rlp(encoded: &[u8]) -> Result<Gov5GossipBlock, Gov5Bloc
     decode_gov5_block_body(payload, header_rlp, header, native.mobile_registry_root, false)
 }
 
+/// The header of a Profile-1 block in wire form and the hash of its bytes, the
+/// seal included, without reading the body.
+pub fn decode_profile1_wire_header(
+    encoded: &[u8],
+) -> Result<(Profile1Header, B256), Gov5BlockError> {
+    let mut payload = encoded;
+    let outer = RlpHeader::decode(&mut payload).map_err(|_| Gov5BlockError::InvalidRlp)?;
+    if !outer.list || outer.payload_length != payload.len() {
+        return Err(Gov5BlockError::InvalidRlp);
+    }
+    let header_rlp = take_rlp_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
+    let header = Profile1Header::decode(header_rlp)
+        .map_err(|error| Gov5BlockError::HeaderProfile(error.to_string()))?;
+    Ok((header, keccak256(header_rlp)))
+}
+
+/// As [`decode_profile1_wire_header`], from the first bytes of a block; `None`
+/// when the header does not end within them.
+pub(crate) fn decode_profile1_header_prefix(
+    prefix: &[u8],
+) -> Option<Result<(Profile1Header, B256), Gov5BlockError>> {
+    let list = match *prefix.first()? {
+        0xc0..=0xf7 => 1,
+        byte @ 0xf8.. => 1 + usize::from(byte - 0xf7),
+        _ => return Some(Err(Gov5BlockError::InvalidRlp)),
+    };
+    let header_rlp = take_rlp_item(&mut prefix.get(list..)?)?;
+    Some(
+        Profile1Header::decode(header_rlp)
+            .map(|header| (header, keccak256(header_rlp)))
+            .map_err(|error| Gov5BlockError::HeaderProfile(error.to_string())),
+    )
+}
+
 /// Decodes a block of a Profile-1 chain: the gov5 wire form of
 /// [`decode_gov5_block_rlp`] with the strict 24-element Profile-1 header
 /// (mixed production standard B10-B12). Any other header layout is a
@@ -2325,6 +2359,7 @@ mod tests {
         let block = encode_block_wire(&header.encode(), &raw, &[]);
         let read = decode_block_rlp_for(&block, true).unwrap();
         assert_eq!(read.transactions.len(), raw.len());
+        assert_eq!(decode_profile1_wire_header(&block).unwrap().0, header);
 
         header.header.gas_limit = u64::MAX;
         let mut items = header.encode();
@@ -2344,6 +2379,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// What reading a full block of the smallest transactions costs, and of that
+    /// their root alone, at a gas limit of 30 M and of 480 M.
+    #[test]
+    #[ignore = "a measurement; run in release"]
+    fn the_transactions_root_of_a_full_block() {
+        for gas_limit in [30_000_000_usize, 480_000_000] {
+            let raw = vec![smallest_transaction(); gas_limit / 15_000];
+            let transactions: Vec<N42TxEnvelope> = raw
+                .iter()
+                .map(|raw| N42TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap())
+                .collect();
+            let mut header = v1_header();
+            header.header.transactions_root = calculate_transaction_root(&transactions);
+            header.header.withdrawals_root = Some(n42_consensus::gov5_native_rewards_root(&[]));
+            let block = encode_block_wire(&header.encode(), &raw, &[]);
+            let median = |run: &dyn Fn()| {
+                let mut times: Vec<_> = (0..51)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        run();
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                times[25]
+            };
+            let root = median(&|| {
+                std::hint::black_box(calculate_transaction_root(&transactions));
+            });
+            let read = median(&|| {
+                std::hint::black_box(decode_block_rlp_for(&block, true).unwrap());
+            });
+            println!(
+                "gas limit {gas_limit}: {} transactions, root {root:?}, whole block {read:?}",
+                raw.len()
+            );
+        }
     }
 
     /// The ruled Profile-1 body `[header, transactions, verifiers, rewards]`:

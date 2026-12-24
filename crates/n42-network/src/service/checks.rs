@@ -10,8 +10,8 @@ use crate::message_checks::{
     PeerQueues, QueueCaps, Road, claimed_signer, leads_to,
 };
 
-/// Checks that run at the same time.
-const WORKERS: usize = 4;
+/// Checks that run at the same time, those of blocks included.
+pub(super) const WORKERS: usize = 4;
 /// Failed checks a peer may deliver at once, and per second after that.
 const FAILED_BURST: u32 = 32;
 const FAILED_PER_SECOND: f64 = 3.2;
@@ -80,7 +80,7 @@ pub(super) struct MessageChecks {
     budget: Budget,
     far: Far<Work>,
     cut: HashSet<PeerId>,
-    running: usize,
+    pub(super) running: usize,
     done_tx: mpsc::UnboundedSender<(Work, Found)>,
     done_rx: mpsc::UnboundedReceiver<(Work, Found)>,
     ticked: Instant,
@@ -263,7 +263,9 @@ impl NetworkService {
     }
 
     /// The last resort against a member whose queue is full: its messages are
-    /// refused before gossip notes them, and reach this node through others.
+    /// refused before gossip notes them, and reach this node through others. Not
+    /// those above 1,024 bytes: gossip has told the others by then (IDONTWANT)
+    /// that a copy is here.
     fn pause_member(&mut self, peer: PeerId) {
         metrics::counter!("n42_message_checks_member_paused_total").increment(1);
         let now = Instant::now();
@@ -303,10 +305,11 @@ impl NetworkService {
     fn run_checks(&mut self) {
         loop {
             let now = Instant::now();
+            let blocks = self.block_checks.as_ref().map_or(0, |b| b.running());
             let Some(checks) = self.message_checks.as_mut() else {
                 return;
             };
-            if checks.running >= WORKERS {
+            if checks.running + blocks >= WORKERS {
                 break;
             }
             let budget = &checks.budget;
@@ -393,6 +396,8 @@ impl NetworkService {
             checks.ticked = now;
             checks.counted.prune(checks.marks.view());
         }
+        // Blocks first: they leave workers to the messages, not the other way.
+        self.keep_blocks_going();
         self.run_checks();
     }
 
@@ -673,8 +678,13 @@ impl NetworkService {
 }
 
 impl MessageChecks {
-    fn is_member(&self, peer: &PeerId) -> bool {
-        self.members.is_empty() || self.members.contains(peer)
+    pub(super) fn is_member(&self, peer: &PeerId) -> bool {
+        self.members.is_empty() || self.is_listed(peer)
+    }
+
+    /// Whether `peer` is in the list of the members, which may be empty.
+    pub(super) fn is_listed(&self, peer: &PeerId) -> bool {
+        self.members.contains(peer)
     }
 
     /// Counts a charged check, whatever its kind. Only a listed member is named:

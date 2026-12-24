@@ -4,10 +4,11 @@
 //! busy consensus loop delays no check.
 
 use arc_swap::ArcSwap;
+use n42_chainspec::profile1::Profile1Header;
 use n42_consensus::ValidatorSet;
 use n42_network::gossipsub::profile1::h2_message_view;
 use n42_network::h2_v4::H2V4Envelope;
-use n42_network::message_checks::{Checked, MessageVerifier};
+use n42_network::message_checks::{BlockSealVerifier, Checked, MessageVerifier};
 use std::sync::Arc;
 
 use crate::h2_finality::{H2V4ShadowError, verify_h2_v4_certificates, verify_h2_v4_sender};
@@ -60,6 +61,10 @@ impl SetVerifier {
         Self(ArcSwap::from_pointee(sets))
     }
 
+    /// Runs before the first block of a new set: until then the blocks of its
+    /// views are not handed up, and later copies are repeats to gossip. Verdicts
+    /// on seals are remembered by header (`service/block_topic.rs` of the network
+    /// crate): one given under another set of the same view must go with it.
     pub fn replace(&self, sets: MemberSets) {
         self.0.store(Arc::new(sets));
     }
@@ -80,6 +85,29 @@ impl SetVerifier {
                 tracing::debug!(target: "n42::net::checks", %error, "consensus message failed its check");
                 bad
             }
+        }
+    }
+
+    /// Runs `holds` with the member set of the header's own view and the index
+    /// of that view's leader.
+    fn check_leader(
+        &self,
+        header: &Profile1Header,
+        holds: impl FnOnce(&ValidatorSet, u32) -> bool,
+    ) -> Checked {
+        let Ok(view) = header.extra().map(|extra| extra.view) else {
+            return Checked::BadSender;
+        };
+        let sets = self.0.load();
+        let Some(members) = sets.of(view).filter(|set| !set.is_empty()) else {
+            return Checked::NotYet;
+        };
+        let tenure = n42_consensus::leader_schedule().tenure;
+        let leader = n42_consensus::leader_index(view, u64::from(members.len()), tenure);
+        if holds(members, leader) {
+            Checked::Good
+        } else {
+            Checked::BadSender
         }
     }
 }
@@ -107,6 +135,24 @@ impl MessageVerifier for SetVerifier {
     }
 }
 
+impl BlockSealVerifier for SetVerifier {
+    fn names_leader(&self, header: &Profile1Header) -> Checked {
+        self.check_leader(header, |members, leader| {
+            members
+                .get_address(leader)
+                .is_ok_and(|address| *address == header.header.beneficiary)
+        })
+    }
+
+    fn block_seal(&self, header: &Profile1Header) -> Checked {
+        self.check_leader(header, |members, leader| {
+            members
+                .get_public_key(leader)
+                .is_ok_and(|key| header.verify_seal(key).is_ok())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +167,51 @@ mod tests {
     use n42_primitives::consensus::{
         ConsensusMessage, Proposal, QuorumCertificate, TimeoutMessage,
     };
+
+    /// A header's beneficiary and seal are checked against the leader of the view
+    /// it names; of a view whose set is not known nothing is said.
+    #[test]
+    fn a_seal_is_the_one_of_the_leader_of_the_headers_view() {
+        let v1: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../n42-chainspec/testdata/profile1/V1/header_profile_v1.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let raw = alloy_primitives::hex::decode(v1["headers"][0]["rlp"].as_str().unwrap()).unwrap();
+        let mut header = Profile1Header::decode(&raw).unwrap();
+        let keys: Vec<_> = (1..=4u8)
+            .map(|seed| BlsSecretKey::key_gen(&[seed; 32]).unwrap())
+            .collect();
+        let infos: Vec<_> = keys
+            .iter()
+            .zip(1..)
+            .map(|(key, index)| ValidatorInfo {
+                address: Address::repeat_byte(index),
+                bls_public_key: key.public_key(),
+                p2p_peer_id: None,
+            })
+            .collect();
+        let sets = MemberSets::new([(0, ValidatorSet::new(&infos, 1))], 10, 0);
+        let verifier = SetVerifier::new(sets);
+        let tenure = n42_consensus::leader_schedule().tenure;
+        let leader = n42_consensus::leader_index(9, 4, tenure) as usize;
+        header.header.extra_data = n42_chainspec::profile1::profile1_extra(9, &[]);
+        header.header.beneficiary = infos[(leader + 1) % 4].address;
+        assert_eq!(verifier.names_leader(&header), Checked::BadSender);
+        header.header.beneficiary = infos[leader].address;
+        assert_eq!(verifier.names_leader(&header), Checked::Good);
+        assert_eq!(verifier.block_seal(&header), Checked::BadSender, "no seal");
+        header.seal(&keys[(leader + 1) % 4]).unwrap();
+        assert_eq!(verifier.block_seal(&header), Checked::BadSender);
+        header.seal(&keys[leader]).unwrap();
+        assert_eq!(verifier.block_seal(&header), Checked::Good);
+        header.header.extra_data = n42_chainspec::profile1::profile1_extra(11, &[]);
+        assert_eq!(verifier.block_seal(&header), Checked::NotYet);
+        assert_eq!(verifier.names_leader(&header), Checked::NotYet);
+    }
 
     /// A chain starts with the genesis QC, in the form the bridge sends and the
     /// decoder takes.

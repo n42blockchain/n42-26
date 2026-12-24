@@ -54,10 +54,12 @@
 //!   [`Deactivation::Diverged`].
 //! - **Peers**: refusals, busy, empty or short replies and transport failures
 //!   back off without a score. Provable faults (broken link, wrong start,
-//!   undecodable block, malformed `Extra`, a QC that fails verification
+//!   malformed `Extra`, a QC that fails verification
 //!   against a known set, more blocks than requested, a block that contradicts
 //!   a strict anchor) score; three within ten minutes exclude the peer for an
-//!   hour, across reconnects.
+//!   hour, across reconnects. A block that does not decode or is not the one of
+//!   its header does not score: the range is asked of another peer at once, and
+//!   the one that sent it is asked last for ten minutes, after a fixed pause.
 
 use alloy_primitives::{B256, keccak256};
 use n42_network::PeerId;
@@ -70,9 +72,12 @@ pub const ANCHOR_MODE_ENV: &str = "N42_SYNC_ANCHOR";
 
 const SEAL_BYTES: usize = 96;
 const EXTRA_PREFIX: usize = 12;
-const FAULT_WINDOW: Duration = Duration::from_secs(600);
+/// How long a fault, or a wrong body, is remembered of a peer.
+pub(crate) const FAULT_WINDOW: Duration = Duration::from_secs(600);
 const FAULTS_TO_EXCLUDE: usize = 3;
 const EXCLUSION: Duration = Duration::from_secs(3600);
+/// The fault of a block that does not decode or is not the one of its header.
+const WRONG_BODY: &str = "invalid block";
 const BACKOFF_BASE: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const UNSUPPORTED_BACKOFF: Duration = Duration::from_secs(3600);
@@ -301,6 +306,8 @@ struct PeerState {
     backoff_until: Option<Instant>,
     faults: VecDeque<Instant>,
     excluded_until: Option<Instant>,
+    /// When it last sent a block with a wrong body.
+    wrong_body_at: Option<Instant>,
     /// EWMA (alpha 0.3) of delivered bytes per second.
     throughput: f64,
     /// `commit_qc/1` requests this peer refused, failed or answered with a
@@ -318,9 +325,16 @@ impl PeerState {
             && self.backoff_until.is_none_or(|until| now >= until)
     }
 
+    /// It sent a wrong body lately: it is asked when no other peer can be.
+    fn asked_last(&self, now: Instant) -> bool {
+        self.wrong_body_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= FAULT_WINDOW)
+    }
+
     /// Worth remembering after a disconnect (a score or an exclusion).
     fn carries_a_score(&self, now: Instant) -> bool {
-        self.excluded_until.is_some_and(|until| now < until)
+        self.asked_last(now)
+            || self.excluded_until.is_some_and(|until| now < until)
             || self
                 .faults
                 .back()
@@ -1233,7 +1247,8 @@ impl RangeCatchup {
         requests
     }
 
-    /// Best available peer: those advertising the whole range first, then by
+    /// Best available peer: one that sent no wrong body lately before one that
+    /// did, those advertising the whole range first, then by
     /// throughput. Peers advertising less are still used (status heights are
     /// only refreshed on connect).
     fn pick_peer(&self, start: u64, count: u64, now: Instant) -> Option<PeerId> {
@@ -1250,8 +1265,9 @@ impl RangeCatchup {
                 let tier = |state: &PeerState| {
                     u8::from(state.height >= end) * 2 + u8::from(state.height >= start)
                 };
-                tier(a)
-                    .cmp(&tier(b))
+                b.asked_last(now)
+                    .cmp(&a.asked_last(now))
+                    .then(tier(a).cmp(&tier(b)))
                     .then(a.throughput.total_cmp(&b.throughput))
                     .then(b_id.cmp(a_id))
             })
@@ -1270,6 +1286,15 @@ impl RangeCatchup {
                     .min(BACKOFF_MAX)
             };
             state.backoff_until = Some(now + backoff);
+        }
+    }
+
+    /// Counts a wrong body: an order of asking and a pause, no score.
+    fn wrong_body(&mut self, peer: &PeerId, now: Instant) {
+        self.stats.faults += 1;
+        if let Some(state) = self.peers.get_mut(peer) {
+            state.wrong_body_at = Some(now);
+            state.backoff_until = state.backoff_until.max(Some(now + BACKOFF_BASE));
         }
     }
 
@@ -1379,7 +1404,7 @@ impl RangeCatchup {
             let block = match block {
                 Ok(block) => block,
                 Err(_) => {
-                    fault = Some("invalid block");
+                    fault = Some(WRONG_BODY);
                     break;
                 }
             };
@@ -1469,7 +1494,11 @@ impl RangeCatchup {
 
         if let Some(reason) = fault {
             report.fault = Some(reason);
-            report.peer_excluded = self.fault(&peer, now);
+            if reason == WRONG_BODY {
+                self.wrong_body(&peer, now);
+            } else {
+                report.peer_excluded = self.fault(&peer, now);
+            }
             if enforce {
                 // The whole reply is dropped; its links stay (they are only
                 // ever authenticated from above by a verified anchor).
@@ -2615,6 +2644,73 @@ mod tests {
         assert!(requests.iter().any(|request| request.peer == honest));
     }
 
+    /// `blocks` with one wrong body in the middle.
+    fn one_wrong(blocks: &[RangeBlock]) -> RangeReply {
+        let mut blocks: Vec<_> = blocks.iter().cloned().map(Ok).collect();
+        let middle = blocks.len() / 2;
+        blocks[middle] = Err("gov5 block transaction root mismatch".to_owned());
+        RangeReply::Blocks(blocks)
+    }
+
+    /// The first peer answers with one wrong body: the range is asked of the
+    /// second at once, though the first is the faster one, and is complete.
+    #[test]
+    fn a_range_with_a_wrong_body_is_asked_of_another_peer_at_once() {
+        for mode in [AnchorMode::Enforce, AnchorMode::Observe] {
+            let (wrong, right) = (PeerId::random(), PeerId::random());
+            let (mut client, now) = active(mode, &[wrong, right], 17);
+            client.peers.get_mut(&wrong).unwrap().throughput = 1e9;
+            let blocks = chain(1, GENESIS, 17, 1);
+            bind(&mut client, &blocks[16], true);
+            let (requests, _) = client.poll(now, 0, 1, Some(16));
+            let first = RangeRequest {
+                peer: wrong,
+                start: 1,
+                count: 16,
+            };
+            assert_eq!(requests, [first]);
+            let mut calls = 0;
+            let mut verify = verifier(&mut calls);
+            let report = client.on_reply(wrong, 1, one_wrong(&blocks[..16]), now, &mut verify);
+            assert_eq!(report.fault, Some(WRONG_BODY));
+            let (requests, _) = client.poll(now, 0, 1, Some(16));
+            assert!(!requests.is_empty());
+            for request in requests {
+                assert_eq!(request.peer, right);
+                let from = request.start as usize - 1;
+                let asked = &blocks[from..from + request.count as usize];
+                let report = client.on_reply(right, request.start, reply(asked), now, &mut verify);
+                assert_eq!(report.fault, None);
+            }
+            assert_eq!(client.take_ready(0, GENESIS, Some(16), 64).len(), 16);
+            // Last also when its pause is over.
+            let later = now + BACKOFF_BASE;
+            assert_eq!(client.pick_peer(1, 16, later), Some(right));
+            let much_later = now + FAULT_WINDOW + Duration::from_secs(1);
+            assert_eq!(client.pick_peer(1, 16, much_later), Some(wrong));
+        }
+    }
+
+    /// The only peer is asked again after a pause each time, and not excluded.
+    #[test]
+    fn a_lone_peer_that_sends_wrong_bodies_is_asked_again_after_a_pause() {
+        let peer = PeerId::random();
+        let (mut client, mut now) = active(AnchorMode::Enforce, &[peer], 17);
+        let blocks = chain(1, GENESIS, 17, 1);
+        bind(&mut client, &blocks[16], true);
+        let mut calls = 0;
+        for _ in 0..=FAULTS_TO_EXCLUDE {
+            let (requests, _) = client.poll(now, 0, 1, Some(16));
+            assert_eq!(requests.len(), 1);
+            let wrong = one_wrong(&blocks[..16]);
+            let report = client.on_reply(peer, 1, wrong, now, &mut verifier(&mut calls));
+            assert!(!report.peer_excluded);
+            assert!(client.poll(now, 0, 1, Some(16)).0.is_empty());
+            now += BACKOFF_BASE;
+        }
+        assert_eq!(client.pick_peer(1, 16, now), Some(peer));
+    }
+
     #[test]
     fn a_score_survives_a_reconnect() {
         let bad = PeerId::random();
@@ -3457,6 +3553,60 @@ mod tests {
             let (head, stopped) = run(&mut net, 0, K, 120);
             assert_eq!(head, (94, net.chain[93].hash), "the honest head, exactly");
             assert_eq!(stopped, Some(Deactivation::CaughtUp));
+        }
+
+        /// A follower whose only road is another follower, itself 40 blocks
+        /// behind a chain that makes a block every one or four seconds: runs
+        /// started by that one's Status keep it within the gap that starts a run
+        /// and what comes in the pause between two runs.
+        #[test]
+        fn a_follower_behind_a_follower_keeps_up_by_ranges() {
+            const LAG: u64 = 40;
+            const SECONDS: u64 = 900;
+            for period in [1, 4] {
+                let mut net = Net::new(100 + SECONDS / period, None);
+                let chain = net.chain.clone();
+                let config = RangeCatchupConfig::default();
+                let bound = config.activate_gap + STATUS_RUN_COOLDOWN.as_secs() / period + 10;
+                let mut client = RangeCatchup::new(config, AnchorMode::Enforce);
+                let start = Instant::now();
+                let mut head = (0u64, ROOT);
+                for second in 0..SECONDS {
+                    let at = start + Duration::from_secs(second);
+                    // The one asked holds what it executed, and says so.
+                    let height = 100 + second / period - LAG;
+                    net.chain = chain[..height as usize].to_vec();
+                    client.note_peer_status(net.honest, height);
+                    client.activate_from_status(head.0, 1, at);
+                    let (requests, stopped) = client.poll(at, head.0, 1, None);
+                    if let Some(reason) = stopped {
+                        assert_eq!(reason, Deactivation::CaughtUp, "at {second} s");
+                        // By the test's clock, not the machine's.
+                        client.status_cooldown_until = Some(at + STATUS_RUN_COOLDOWN);
+                    }
+                    for request in requests {
+                        let reply = net.serve(request).expect("it answers");
+                        client.on_reply(request.peer, request.start, reply, at, &mut verify);
+                    }
+                    if let Some((_, number, hash)) = client.tail_anchor_request(at) {
+                        client.note_commit_qc_anchor(&n42_network::CommitQcAnchor {
+                            qc: qc(number + 1, hash, VERIFIED),
+                            qc_block: Some((number, hash)),
+                            chain: vec![(number, hash)],
+                        });
+                    }
+                    for block in client.take_ready(head.0, head.1, None, usize::MAX) {
+                        assert_eq!(block.parent, head.1, "released in chain order");
+                        head = (block.number, block.hash);
+                        client.imported(block.number, block.hash);
+                    }
+                    if second >= 30 {
+                        let behind = height - head.0;
+                        assert!(behind <= bound, "{behind} blocks behind at {second} s");
+                    }
+                }
+                assert_eq!(client.stats().faults, 0);
+            }
         }
 
         /// A lying peer next to an honest one, asked first: whether it

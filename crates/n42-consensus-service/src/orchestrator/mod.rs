@@ -25,6 +25,7 @@ use crate::el::{ExecutionLayer, ExecutionPath};
 use crate::epoch_schedule::EpochSchedule;
 use crate::exec_cache::ExecutionOutputCache;
 use crate::net_port::ConsensusNetwork;
+use crate::range_catchup::FAULT_WINDOW;
 use crate::sinks::{StakingSink, StateSink, WithdrawalSource, ZkSink};
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{ExecutionData, ForkchoiceState, PayloadStatusEnum};
@@ -108,6 +109,8 @@ fn rejected_message_log_due(kind: &'static str) -> Option<u64> {
 // timeout makes a long reverse ancestry effectively serial at one block per
 // timeout whenever a command is suppressed or a swarm terminal event is lost.
 const H2_V4_FETCH_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Peers whose wrong bodies by hash are remembered.
+const MAX_WRONG_BODY_PEERS: usize = 1024;
 const H2_V4_FETCH_RETRY_ROUND: Duration = Duration::from_secs(30);
 // A body can be delivered and committed before duplicate H2 proposals/QCs
 // already queued on the consensus lane are drained. Keep the same short
@@ -1490,6 +1493,9 @@ pub struct ConsensusService {
     /// that same peer forever prevents either Rust node from reaching a Gov
     /// peer that already has the missing parent.
     h2_v4_fetch_failed_peers: BTreeMap<B256, (Instant, HashSet<PeerId>)>,
+    /// When a peer last answered a fetch by hash, of whatever block, with a
+    /// wrong body.
+    h2_v4_wrong_body_at: HashMap<PeerId, Instant>,
     /// When an expired fetch of a hash was last warned about.
     h2_v4_fetch_warned_at: HashMap<B256, Instant>,
     /// The missing header the committed-head rule asks for now. It may be the
@@ -2006,6 +2012,13 @@ impl ConsensusService {
                 .park(&block_hash, (peer, native_copy_counts));
             return;
         }
+        let peer = if self.sent_wrong_body(&peer, now) {
+            let asked = self.h2_v4_fetch_failed_peers.get(&block_hash);
+            self.next_fetch_peer(asked.map(|(_, asked)| asked), now)
+                .unwrap_or(peer)
+        } else {
+            peer
+        };
         match self.network.request_gov5_block_by_hash(peer, block_hash) {
             Ok(()) => {
                 self.h2_v4_fetch_requested_at
@@ -2035,6 +2048,27 @@ impl ConsensusService {
                 }
             }
         }
+    }
+
+    /// Whether `peer` lately answered a fetch by hash with a wrong body.
+    fn sent_wrong_body(&self, peer: &PeerId, now: Instant) -> bool {
+        self.h2_v4_wrong_body_at
+            .get(peer)
+            .is_some_and(|at| now.saturating_duration_since(*at) <= FAULT_WINDOW)
+    }
+
+    /// The next connected peer for a fetch by hash that is not among `asked`:
+    /// validators first, others after them, one that lately sent a wrong body last.
+    fn next_fetch_peer(&self, asked: Option<&HashSet<PeerId>>, now: Instant) -> Option<PeerId> {
+        let validators = self.network.all_validator_peers();
+        self.connected_peers
+            .iter()
+            .filter(|peer| asked.is_none_or(|asked| !asked.contains(*peer)))
+            .min_by_key(|peer| {
+                let validator = validators.iter().any(|(_, known)| known == *peer);
+                (self.sent_wrong_body(peer, now), !validator)
+            })
+            .copied()
     }
 
     /// Whether `block_hash` is the execution head and nothing of it is missing.
@@ -2089,11 +2123,7 @@ impl ConsensusService {
             while self.h2_v4_fetch_failed_peers.len() > 2048 {
                 self.h2_v4_fetch_failed_peers.pop_first();
             }
-            let mut retry_peer = self
-                .connected_peers
-                .iter()
-                .copied()
-                .find(|peer| !attempted.contains(peer));
+            let mut retry_peer = self.next_fetch_peer(Some(&attempted), now);
             if retry_peer.is_none() {
                 // Every connected peer has had one bounded attempt. Start a
                 // fresh round instead of leaving this ancestry hash stranded.
@@ -2101,7 +2131,7 @@ impl ConsensusService {
                     entry.0 = now;
                     entry.1.clear();
                 }
-                retry_peer = self.connected_peers.iter().copied().next();
+                retry_peer = self.next_fetch_peer(None, now);
             }
             if let Some(retry_peer) = retry_peer {
                 counter!("n42_h2_v4_block_fetch_deadline_retries_total").increment(1);
@@ -2124,7 +2154,7 @@ impl ConsensusService {
     }
 
     /// Sends the parked fetches whose backoff has ended, to the parked peer
-    /// while it is connected, else to any connected peer.
+    /// while it is connected, else to the next one in the usual order.
     fn release_due_h2_v4_fetches(&mut self, now: Instant) {
         for (block_hash, (parked_peer, native_copy_counts)) in
             self.h2_v4_fetch_backoff.take_due(now)
@@ -2132,7 +2162,7 @@ impl ConsensusService {
             let peer = if self.connected_peers.contains(&parked_peer) {
                 Some(parked_peer)
             } else {
-                self.connected_peers.iter().copied().next()
+                self.next_fetch_peer(None, now)
             };
             match peer {
                 Some(peer) => {
@@ -4624,6 +4654,7 @@ impl ConsensusService {
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
+            h2_v4_wrong_body_at: HashMap::new(),
             h2_v4_fetch_warned_at: HashMap::new(),
             committed_head_gap: None,
             h2_v4_fetch_requested_at: HashMap::new(),
@@ -4948,6 +4979,7 @@ impl ConsensusService {
             range_pipeline_depth: range_import::range_pipeline_depth_from_env(),
             range_sender_ahead: range_import::range_sender_ahead_from_env(),
             h2_v4_fetch_failed_peers: BTreeMap::new(),
+            h2_v4_wrong_body_at: HashMap::new(),
             h2_v4_fetch_warned_at: HashMap::new(),
             committed_head_gap: None,
             h2_v4_fetch_requested_at: HashMap::new(),
@@ -7475,6 +7507,7 @@ impl ConsensusService {
                 block_hash,
                 error,
                 permanent,
+                wrong_body,
             } if self.h2_v4_identity.is_some() => {
                 self.h2_v4_fetch_requested_at.remove(&block_hash);
                 if permanent {
@@ -7494,12 +7527,40 @@ impl ConsensusService {
                     return;
                 }
                 let now = Instant::now();
+                if wrong_body {
+                    self.h2_v4_wrong_body_at
+                        .retain(|_, at| now.saturating_duration_since(*at) <= FAULT_WINDOW);
+                    if self.h2_v4_wrong_body_at.len() < MAX_WRONG_BODY_PEERS {
+                        self.h2_v4_wrong_body_at.insert(source, now);
+                    }
+                }
+                // In every round the next peer is asked at once, each once. When
+                // none is left the hash backs off as below, and a new round
+                // begins.
+                let asked = self.h2_v4_fetch_failed_peers.get(&block_hash);
+                let at_once = self.connected_peers.iter().any(|peer| {
+                    *peer != source && asked.is_none_or(|(_, asked)| !asked.contains(peer))
+                });
                 // Back off this hash: the retry below is parked until the
                 // delay (250 ms doubling to 30 s) ends, and only the first
                 // failure and every power of two warn.
-                let (retry_in, failures) = self.h2_v4_fetch_backoff.record_failure(block_hash, now);
-                counter!("n42_h2_v4_block_fetch_backoffs_total").increment(1);
-                if crate::fetch_backoff::FetchBackoff::<B256, (PeerId, bool)>::should_warn(failures) {
+                let (retry_in, failures) = if at_once {
+                    (
+                        Duration::ZERO,
+                        self.h2_v4_fetch_backoff.failures(&block_hash),
+                    )
+                } else {
+                    counter!("n42_h2_v4_block_fetch_backoffs_total").increment(1);
+                    self.h2_v4_fetch_backoff.record_failure(block_hash, now)
+                };
+                if at_once {
+                    if wrong_body {
+                        counter!("n42_h2_v4_block_fetch_wrong_body_total").increment(1);
+                    }
+                    debug!(target: "n42::interop::h2v4", %source, %block_hash, %error, wrong_body, "a peer did not serve the block; asking the next one");
+                } else if crate::fetch_backoff::FetchBackoff::<B256, (PeerId, bool)>::should_warn(
+                    failures,
+                ) {
                     warn!(
                         target: "n42::interop::h2v4",
                         %source,
@@ -7535,17 +7596,13 @@ impl ConsensusService {
                 while self.h2_v4_fetch_failed_peers.len() > 2048 {
                     self.h2_v4_fetch_failed_peers.pop_first();
                 }
-                let mut retry_peer = self
-                    .connected_peers
-                    .iter()
-                    .copied()
-                    .find(|peer| !attempted.contains(peer));
+                let mut retry_peer = self.next_fetch_peer(Some(&attempted), now);
                 if retry_peer.is_none() {
                     if let Some(entry) = self.h2_v4_fetch_failed_peers.get_mut(&block_hash) {
                         entry.0 = now;
                         entry.1.clear();
                     }
-                    retry_peer = self.connected_peers.iter().copied().next();
+                    retry_peer = self.next_fetch_peer(None, now);
                 }
                 if let Some(retry_peer) = retry_peer {
                     counter!("n42_h2_v4_block_fetch_retries_total").increment(1);
@@ -11374,14 +11431,30 @@ mod tests {
             NetworkCommand::RequestGov5BlockByHash { block_hash: hash, .. } if hash == block_hash
         ));
 
+        // The other peer is asked at once, but once.
+        orch.handle_network_event(NetworkEvent::Gov5BlockFetchFailed {
+            source: peers[0],
+            block_hash,
+            error: "all fan-out peers failed".into(),
+            permanent: false,
+            wrong_body: false,
+        })
+        .await;
+        assert!(matches!(
+            prx.try_recv().expect("the other peer"),
+            NetworkCommand::RequestGov5BlockByHash { peer, .. } if peer == peers[1]
+        ));
+
         // Every peer refuses, as when they cannot serve the block. Before the
         // backoff each refusal re-sent the request at once (~1000/s).
-        for _ in 0..50 {
+        // Each pass ends one round and begins the next.
+        for source in [peers[1], peers[0]].repeat(50) {
             orch.handle_network_event(NetworkEvent::Gov5BlockFetchFailed {
-                source: peers[0],
+                source,
                 block_hash,
                 error: "all fan-out peers failed".into(),
                 permanent: false,
+                wrong_body: false,
             })
             .await;
             // Other triggers (proposals, the reverse walk) ask again.
@@ -11399,8 +11472,9 @@ mod tests {
         orch.remember_h2_v4_fetch_fulfilled(block_hash, Instant::now());
         assert_eq!(orch.h2_v4_fetch_backoff.failures(&block_hash), 0);
 
-        // After one refusal (250 ms hold) the parked retry goes out exactly
-        // once when the fetch timer runs after the hold.
+        // After one refusal by the only peer (250 ms hold) the parked retry goes
+        // out exactly once when the fetch timer runs after the hold.
+        orch.connected_peers.remove(&peers[1]);
         let other = B256::repeat_byte(0xb7);
         orch.request_h2_v4_gov5_block(peers[0], other);
         prx.try_recv().expect("initial fetch of the second hash");
@@ -11409,6 +11483,7 @@ mod tests {
             block_hash: other,
             error: "refused".into(),
             permanent: false,
+            wrong_body: false,
         })
         .await;
         assert!(prx.try_recv().is_err());
@@ -11422,6 +11497,143 @@ mod tests {
         ));
         orch.retry_expired_h2_v4_fetches();
         assert!(prx.try_recv().is_err(), "released once");
+    }
+
+    /// Six peers without the block: in every round each is asked once, without a
+    /// pause; the hash backs off between rounds only.
+    #[tokio::test]
+    async fn every_round_of_a_fetch_asks_all_peers_without_a_pause() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, mut prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.h2_v4_identity = Some(test_h2_identity());
+        let peers: Vec<_> = (0..6).map(|_| libp2p::PeerId::random()).collect();
+        orch.connected_peers.extend(peers.iter().copied());
+        let block_hash = B256::repeat_byte(0xb9);
+        orch.request_h2_v4_gov5_block(peers[0], block_hash);
+        for round in 1..=3 {
+            let mut asked = Vec::new();
+            while let Ok(command) = prx.try_recv() {
+                let NetworkCommand::RequestGov5BlockByHash { peer, .. } = command else {
+                    panic!("not a fetch");
+                };
+                asked.push(peer);
+                orch.handle_network_event(NetworkEvent::Gov5BlockFetchFailed {
+                    source: peer,
+                    block_hash,
+                    error: "not here".into(),
+                    permanent: false,
+                    wrong_body: false,
+                })
+                .await;
+            }
+            let distinct: HashSet<_> = asked.iter().copied().collect();
+            assert_eq!((asked.len(), distinct.len()), (6, 6), "round {round}");
+            assert_eq!(orch.h2_v4_fetch_backoff.failures(&block_hash), round);
+            let due = orch.h2_v4_fetch_backoff.next_due().expect("asked again");
+            orch.retry_expired_h2_v4_fetches();
+            assert!(prx.try_recv().is_err(), "a pause between rounds");
+            tokio::time::sleep_until(due).await;
+            orch.retry_expired_h2_v4_fetches();
+        }
+    }
+
+    /// Wrong bodies for a hash: every other peer is asked once, at once, the
+    /// ones that answered wrongly not again before; then the hash backs off.
+    #[tokio::test]
+    async fn after_a_wrong_body_another_peer_is_asked_at_once() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, mut prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.h2_v4_identity = Some(test_h2_identity());
+        let peers: Vec<_> = (0..4).map(|_| libp2p::PeerId::random()).collect();
+        orch.connected_peers.extend(peers.iter().copied());
+        let block_hash = B256::repeat_byte(0xb8);
+        orch.request_h2_v4_gov5_block(peers[0], block_hash);
+        let mut asked = Vec::new();
+        while let Ok(command) = prx.try_recv() {
+            let NetworkCommand::RequestGov5BlockByHash { peer, .. } = command else {
+                panic!("not a fetch");
+            };
+            asked.push(peer);
+            orch.handle_network_event(NetworkEvent::Gov5BlockFetchFailed {
+                source: peer,
+                block_hash,
+                error: "gov5 block rewards do not match the header commitment".into(),
+                permanent: false,
+                wrong_body: true,
+            })
+            .await;
+        }
+        let distinct: HashSet<_> = asked.iter().copied().collect();
+        assert_eq!((asked.len(), distinct.len()), (4, 4));
+        assert_eq!(orch.h2_v4_fetch_backoff.failures(&block_hash), 1);
+        assert!(
+            orch.h2_v4_fetch_backoff.next_due().is_some(),
+            "asked again later"
+        );
+        assert!(!orch.bad_blocks.should_skip(block_hash, "test"));
+    }
+
+    /// Three peers, the first of which answered one hash with a wrong body: for
+    /// the next hashes it is asked last, whoever is named first, and it is asked.
+    /// A lone one is asked as before, and after ten minutes there is no mark.
+    #[tokio::test]
+    async fn a_peer_that_sent_a_wrong_body_is_asked_last_for_every_hash() {
+        let (engine, output_rx) = make_test_engine();
+        let (network, _cmd_rx, mut prx) = make_test_network();
+        let (_net_event_tx, net_event_rx) = mpsc::channel(8192);
+        let mut orch = ConsensusService::new(engine, Arc::new(network), net_event_rx, output_rx);
+        orch.h2_v4_identity = Some(test_h2_identity());
+        let peers: Vec<_> = (0..3).map(|_| libp2p::PeerId::random()).collect();
+        orch.connected_peers.extend(peers.iter().copied());
+        let mut asked = || match prx.try_recv() {
+            Ok(NetworkCommand::RequestGov5BlockByHash { peer, .. }) => Some(peer),
+            Ok(_) => panic!("not a fetch"),
+            Err(_) => None,
+        };
+        let failed = |source, block_hash, wrong_body| NetworkEvent::Gov5BlockFetchFailed {
+            source,
+            block_hash,
+            error: "failed".into(),
+            permanent: false,
+            wrong_body,
+        };
+
+        let first = B256::repeat_byte(0xc1);
+        orch.request_h2_v4_gov5_block(peers[0], first);
+        assert_eq!(asked(), Some(peers[0]));
+        orch.handle_network_event(failed(peers[0], first, true))
+            .await;
+        assert_ne!(asked().expect("asked at once"), peers[0]);
+
+        for tag in [0xc2, 0xc3] {
+            let hash = B256::repeat_byte(tag);
+            orch.request_h2_v4_gov5_block(peers[0], hash);
+            let one = asked().expect("asked");
+            assert_ne!(one, peers[0]);
+            // Its turn comes when the others have failed.
+            let other = *peers[1..].iter().find(|peer| **peer != one).unwrap();
+            let round = HashSet::from([one, other]);
+            assert_eq!(
+                orch.next_fetch_peer(Some(&round), Instant::now()),
+                Some(peers[0])
+            );
+            orch.h2_v4_fetch_failed_peers
+                .insert(hash, (Instant::now(), round));
+            orch.h2_v4_fetch_requested_at.remove(&hash);
+            orch.request_h2_v4_gov5_block(peers[0], hash);
+            assert_eq!(asked(), Some(peers[0]));
+        }
+
+        orch.connected_peers.retain(|peer| *peer == peers[0]);
+        orch.request_h2_v4_gov5_block(peers[0], B256::repeat_byte(0xc4));
+        assert_eq!(asked(), Some(peers[0]));
+        let later = Instant::now() + FAULT_WINDOW + Duration::from_secs(1);
+        assert!(orch.sent_wrong_body(&peers[0], Instant::now()));
+        assert!(!orch.sent_wrong_body(&peers[0], later));
     }
 
     #[tokio::test]

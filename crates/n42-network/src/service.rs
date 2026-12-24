@@ -58,6 +58,7 @@ use crate::tx_forward::{TxForwardRequest, TxForwardResponse};
 const MAX_GOV5_GOSSIP_BLOCK_BYTES: usize = 1 << 20;
 
 mod arrivals;
+mod block_topic;
 mod checks;
 mod unsent;
 
@@ -85,6 +86,8 @@ const MAX_PENDING_DATA_EVENTS: usize = 8192;
 const BACKLOG_PLACES_PER_PEER: usize = 256;
 /// How far a backlog may grow by those places.
 const BACKLOG_KEPT_PLACES: usize = 2048;
+/// The error of a fetch whose block came and was not handed up.
+const NO_LANE_ROOM: &str = "no room in the lane to the engine";
 // Bound work done before polling the swarm. Draining an always-ready priority
 // lane to exhaustion can prevent libp2p from opening the substreams requested
 // by the commands that were just accepted.
@@ -97,16 +100,24 @@ const MAX_SYNC_REQUESTS_VALIDATOR: u32 = 32;
 const MAX_PENDING_GOV5_BLOCK_REQUESTS: usize = 256;
 // A reverse ancestry is intrinsically serial: the next parent hash is learned
 // from the current body. Sending every step to every validator leaves several
-// redundant ten-second request streams alive after the first response and
+// redundant request streams alive after the first response and
 // eventually starves useful requests. Hedge by rotating peers after a short
 // deadline instead of eagerly duplicating every request.
 const MAX_GOV5_BLOCK_FETCH_FANOUT: usize = 1;
 const MAX_RECENT_GOV5_BLOCK_REQUESTS: usize = 4096;
 const GOV5_BLOCK_FULFILLED_RETENTION: Duration = Duration::from_secs(30);
 const GOV5_BLOCK_REQUEST_COOLDOWN: Duration = Duration::from_millis(750);
-// Re-arm before the orchestrator's two-second retry. Late transport responses
-// are redundant and safely ignored after their request id is reaped.
+// Before the orchestrator's two-second retry. The first request goes on: the
+// first good reply of any is taken.
 const GOV5_BLOCK_REQUEST_STALE_AFTER: Duration = Duration::from_millis(1500);
+/// A third and a fourth request go out when all open ones have been silent for
+/// this long, a little less than the orchestrator's two-second retry.
+const GOV5_BLOCK_REQUESTS_SILENT_AFTER: Duration = Duration::from_millis(1900);
+/// Requests for one hash that may be open at a time.
+const MAX_GOV5_BLOCK_COPIES: usize = 4;
+/// A request without a reply or a failure is given up a little after the
+/// transport's own deadline of 30 s.
+const GOV5_BLOCK_REQUEST_LOST_AFTER: Duration = Duration::from_secs(31);
 const MAX_SERVED_GOV5_BLOCKS: usize = 1024;
 /// Bytes of block bodies the serve cache holds. A body is retained with only
 /// its header read and may be 64 MiB, so the entry count alone lets peers pin
@@ -387,19 +398,28 @@ fn h2_v4_direct_fanout_peers(
         .collect()
 }
 
-fn stale_gov5_block_fetches(
-    pending_hashes: &HashSet<B256>,
-    recent_requests: &HashMap<B256, (Instant, PeerId)>,
-    now: Instant,
-) -> Vec<B256> {
-    recent_requests
-        .iter()
-        .filter_map(|(hash, (attempted, _))| {
-            (pending_hashes.contains(hash)
-                && now.saturating_duration_since(*attempted) >= GOV5_BLOCK_REQUEST_STALE_AFTER)
-                .then_some(*hash)
-        })
-        .collect()
+fn range_stream_slot_free<'a>(
+    pending: impl Iterator<Item = &'a PeerId> + Clone,
+    peer: &PeerId,
+    listed: impl Fn(&PeerId) -> bool,
+) -> bool {
+    let own = pending.clone().filter(|pending| *pending == peer).count();
+    let unlisted = || pending.filter(|pending| !listed(pending)).count();
+    own < MAX_PENDING_GOV5_RANGES_PER_PEER && (listed(peer) || unlisted() < MAX_PENDING_GOV5_RANGES)
+}
+
+/// The hash asked for, the peer and when.
+type PendingGov5Block = (B256, PeerId, Instant);
+
+/// Whether one more request for a hash may go out beside the `open` ones.
+/// `newest` is the age of the last one, `None` when one of them has failed since.
+fn one_more_gov5_block_fetch(open: usize, newest: Option<Duration>) -> bool {
+    let after = match open {
+        0 => return true,
+        1 => GOV5_BLOCK_REQUEST_STALE_AFTER,
+        _ => GOV5_BLOCK_REQUESTS_SILENT_AFTER,
+    };
+    open < MAX_GOV5_BLOCK_COPIES && newest.is_none_or(|age| age >= after)
 }
 
 fn gov5_block_fulfilled_recently(
@@ -797,6 +817,8 @@ pub enum NetworkEvent {
         /// Consumers must stop re-requesting the hash; see
         /// [`Gov5BlockError::is_permanent`].
         permanent: bool,
+        /// `source` answered with bytes that are not the block asked for.
+        wrong_body: bool,
     },
     H2V4Message {
         source: PeerId,
@@ -1579,8 +1601,8 @@ pub struct NetworkService {
     /// 4-5).
     profile1: Option<Profile1Gossip>,
     /// The view of the newest CommitQC the node reported
-    /// ([`NetworkCommand::NoteCommittedQc`]); H2 gossip below it is stale on
-    /// profile 1 (AM36 rule 3).
+    /// ([`NetworkCommand::NoteCommittedQc`]) or had stored at its start; H2
+    /// gossip below it is stale on profile 1 (AM36 rule 3).
     profile1_committed_view: Option<u64>,
     /// Gossip validation reports on profile 1 (AM36).
     gossip_validation: Arc<GossipValidationStats>,
@@ -1664,6 +1686,11 @@ pub struct NetworkService {
     consensus_msg_checked_rx: mpsc::UnboundedReceiver<ConsensusMsgChecked>,
     /// Checks before a consensus message is passed on or handed up.
     message_checks: Option<checks::MessageChecks>,
+    /// What a block of the topic must show before its body is read (Profile 1),
+    /// and those that wait for it.
+    block_checks: Option<block_topic::BlockChecks>,
+    /// When a refused block of the topic was last named in a line.
+    block_refusal_logged: Option<Instant>,
     unsent: unsent::Unsent,
     /// Whether messages nobody took are offered again: with the checks on.
     keep_unsent: bool,
@@ -1695,10 +1722,10 @@ pub struct NetworkService {
     /// One-entry identity cache: fanout commands for a block share the same Arc,
     /// so its transfer digest is calculated once rather than once per peer.
     block_direct_digest_cache: BlockDirectDigestCache,
-    pending_gov5_block_requests: HashMap<libp2p::request_response::OutboundRequestId, B256>,
     /// Hash-level de-duplication keeps a stream of QCs for the same missing
     /// ancestry from creating an unbounded request-response storm.
-    pending_gov5_block_hashes: HashSet<B256>,
+    pending_gov5_block_requests:
+        HashMap<libp2p::request_response::OutboundRequestId, PendingGov5Block>,
     /// Last attempt and peer per hash, used for bounded retry and peer rotation.
     recent_gov5_block_requests: HashMap<B256, (Instant, PeerId)>,
     /// Short tombstones for bodies already delivered through any authenticated
@@ -2329,6 +2356,8 @@ impl NetworkService {
             consensus_msg_checked_tx,
             consensus_msg_checked_rx,
             message_checks: None,
+            block_checks: None,
+            block_refusal_logged: None,
             unsent: unsent::Unsent::default(),
             keep_unsent: false,
             pending_consensus_msg_sends: HashMap::new(),
@@ -2343,7 +2372,6 @@ impl NetworkService {
             queued_block_direct_by_peer: HashMap::new(),
             block_direct_digest_cache: BlockDirectDigestCache::default(),
             pending_gov5_block_requests: HashMap::new(),
-            pending_gov5_block_hashes: HashSet::new(),
             recent_gov5_block_requests: HashMap::new(),
             recent_gov5_block_fulfilled: HashMap::new(),
             gov5_block_by_hash_peers: HashSet::new(),
@@ -2511,6 +2539,10 @@ impl NetworkService {
     /// Runs the event loop. Should be spawned as a background task.
     pub async fn run(mut self) {
         tracing::info!("network service started");
+        if self.profile1.is_some() && self.block_checks.is_none() {
+            tracing::info!(target: "n42::interop::block",
+                "this node has no member sets: it takes blocks of the topic for itself and does not pass them on");
+        }
 
         let mut reconnect_interval = interval(Duration::from_secs(5));
         reconnect_interval.tick().await;
@@ -2626,6 +2658,11 @@ impl NetworkService {
                 }
                 (work, found) = checks::finished(&mut self.message_checks) => {
                     self.finish_check(work, found);
+                }
+                done = block_topic::judged(&mut self.block_checks) => {
+                    if let Some(done) = done {
+                        self.finish_block(done);
+                    }
                 }
                 _ = wake_interval.tick() => {}
                 Some(checked) = self.consensus_msg_checked_rx.recv() => {
@@ -3452,6 +3489,10 @@ impl NetworkService {
         // The topic hash string is bounded by the subscribed set (G2 only on
         // Profile 1), so it is safe as a metric label.
         let topic = message.topic.to_string();
+        // A block gets its report when it is judged.
+        let Some(message) = self.queue_block_check(source, &message_id, message) else {
+            return;
+        };
         let (verdict, event) = self.classify_gossipsub_message(source, message);
         if self.profile1.is_none() {
             // Other lines: the router forwarded the message already
@@ -3475,9 +3516,20 @@ impl NetworkService {
             }
             nothing => nothing,
         };
-        // Profile 1 (AM36): the router holds the message until this report.
-        // Every message gets exactly one, here; only Accept forwards it and
-        // hands it to the node.
+        self.report_gossip(source, &message_id, topic, verdict, event);
+    }
+
+    /// Profile 1 (AM36): the router holds a message until this report. Every
+    /// message gets exactly one, here or when its checks are done; only Accept
+    /// forwards it and hands it to the node.
+    fn report_gossip(
+        &mut self,
+        source: PeerId,
+        message_id: &gossipsub::MessageId,
+        topic: String,
+        verdict: gossipsub::MessageAcceptance,
+        event: Option<NetworkEvent>,
+    ) -> bool {
         self.gossip_validation.record(verdict);
         let label = match verdict {
             gossipsub::MessageAcceptance::Accept => "accept",
@@ -3495,17 +3547,19 @@ impl NetworkService {
             // logged so a round can count them per topic and per peer.
             tracing::info!(target: "n42::net", %source, %topic, verdict = label, "AM36 gossip verdict");
         }
-        self.swarm
+        let in_time = self
+            .swarm
             .behaviour_mut()
             .gossipsub
-            .report_message_validation_result(&message_id, &source, verdict);
+            .report_message_validation_result(message_id, &source, verdict);
+        if verdict == gossipsub::MessageAcceptance::Accept && !in_time {
+            // Out of gossip's cache: this node uses it, but does not pass it on.
+            metrics::counter!("n42_message_checks_late_verdict_total").increment(1);
+        }
         // Accept goes up; so does Ignore when it carries an event (a stale H2
         // message, kept for late-message handling, AM36 rule 3). Reject never.
-        if verdict != gossipsub::MessageAcceptance::Reject
-            && let Some(event) = event
-        {
-            self.emit_event(event);
-        }
+        verdict != gossipsub::MessageAcceptance::Reject
+            && event.is_some_and(|event| self.hand_up_event(event))
     }
 
     /// Decodes and checks one gossip message: the AM36 verdict and, if the
@@ -3543,6 +3597,9 @@ impl NetworkService {
                 .as_ref()
                 .is_some_and(|hash| topic == hash) =>
             {
+                if profile1 {
+                    return self.judge_block_here(source, &message.data);
+                }
                 let decoded_len = match snap::raw::decompress_len(&message.data) {
                     Ok(len) if self.gov5_block_fits_gossip(len) => len,
                     Ok(len) => {
@@ -3561,33 +3618,6 @@ impl NetworkService {
                 match crate::snappy_pool::raw_decompress(&message.data) {
                     Ok(rlp) if rlp.len() == decoded_len => {
                         metrics::counter!("n42_gov5_blocks_observed_total").increment(1);
-                        // AM36 rule 1 on profile 1: the whole block decodes in
-                        // the chain's 24-element layout before it is forwarded.
-                        if profile1 {
-                            let block = match crate::gov5_block::decode_block_rlp_for(&rlp, true) {
-                                Ok(block) => block,
-                                Err(error) => {
-                                    metrics::counter!("n42_gov5_blocks_rejected_total", "reason" => "rlp")
-                                        .increment(1);
-                                    tracing::warn!(target: "n42::interop::block", %source, %error, "rejected undecodable profile-1 block gossip");
-                                    return (Reject, None);
-                                }
-                            };
-                            // B4 live bound: a header more than 2 s ahead of
-                            // this node's clock is neither forwarded nor
-                            // delivered. Not misbehaviour, so Ignore (no
-                            // penalty); catch-up still imports the block.
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |elapsed| elapsed.as_secs());
-                            let time = block.header.timestamp;
-                            if crate::gossipsub::profile1::block_time_verdict(time, now) != Accept {
-                                metrics::counter!("n42_gov5_blocks_rejected_total", "reason" => "time_future")
-                                    .increment(1);
-                                tracing::info!(target: "n42::interop::block", %source, hash = %block.block_hash, time, bound = crate::gossipsub::profile1::live_time_bound(now), "ignored profile-1 block gossip ahead of the local clock (B4)");
-                                return (Ignore, None);
-                            }
-                        }
                         if let Err(error) = self.retain_gov5_served_block_unverified(&rlp) {
                             tracing::warn!(
                                 target: "n42::interop::block",
@@ -3595,9 +3625,6 @@ impl NetworkService {
                                 %error,
                                 "refusing to retain malformed gov5 block gossip"
                             );
-                            if profile1 {
-                                return (Reject, None);
-                            }
                         }
                         NetworkEvent::Gov5Block { source, rlp }
                     }
@@ -4846,7 +4873,8 @@ impl NetworkService {
                     },
                 ..
             } => {
-                let Some(requested_hash) = self.pending_gov5_block_requests.remove(&request_id)
+                let Some((requested_hash, ..)) =
+                    self.pending_gov5_block_requests.remove(&request_id)
                 else {
                     tracing::debug!(%peer, "received redundant gov5 block response after another fan-out peer succeeded");
                     return;
@@ -4860,26 +4888,20 @@ impl NetworkService {
                         let permanent = error.is_permanent()
                             && attributable_hash(&response.rlp) == Some(requested_hash);
                         metrics::counter!("n42_gov5_block_fetch_failed_total").increment(1);
-                        if !self
-                            .pending_gov5_block_requests
-                            .values()
-                            .any(|hash| *hash == requested_hash)
-                        {
-                            self.pending_gov5_block_hashes.remove(&requested_hash);
-                            self.recent_gov5_block_requests.remove(&requested_hash);
-                            self.emit_event(NetworkEvent::Gov5BlockFetchFailed {
-                                source: peer,
-                                block_hash: requested_hash,
-                                error: format!("all fan-out peers failed; final response: {error}"),
-                                permanent,
-                            });
-                        }
+                        // Others may be open; the next peer is asked all the same.
+                        self.recent_gov5_block_requests.remove(&requested_hash);
+                        self.emit_event(NetworkEvent::Gov5BlockFetchFailed {
+                            source: peer,
+                            block_hash: requested_hash,
+                            error: format!("the response is refused: {error}"),
+                            permanent,
+                            wrong_body: !permanent && !response.rlp.is_empty(),
+                        });
                         return;
                     }
                 }
-                self.pending_gov5_block_hashes.remove(&requested_hash);
                 self.pending_gov5_block_requests
-                    .retain(|_, hash| *hash != requested_hash);
+                    .retain(|_, (hash, ..)| *hash != requested_hash);
                 // This entry only guards an in-flight attempt and its short
                 // retry cooldown. Keeping every successful historical hash
                 // makes the overflow cleanup scan thousands of entries on
@@ -4903,7 +4925,8 @@ impl NetworkService {
                 error,
                 ..
             } => {
-                if let Some(block_hash) = self.pending_gov5_block_requests.remove(&request_id) {
+                if let Some((block_hash, ..)) = self.pending_gov5_block_requests.remove(&request_id)
+                {
                     let error_text = error.to_string();
                     if error_text.contains("supports none")
                         || error_text.contains("UnsupportedProtocols")
@@ -4911,21 +4934,15 @@ impl NetworkService {
                         self.gov5_block_by_hash_peers.remove(&peer);
                     }
                     metrics::counter!("n42_gov5_block_fetch_failed_total").increment(1);
-                    if !self
-                        .pending_gov5_block_requests
-                        .values()
-                        .any(|hash| *hash == block_hash)
-                    {
-                        self.pending_gov5_block_hashes.remove(&block_hash);
-                        self.recent_gov5_block_requests.remove(&block_hash);
-                        self.emit_event(NetworkEvent::Gov5BlockFetchFailed {
-                            source: peer,
-                            block_hash,
-                            error: format!("all fan-out peers failed; final failure: {error_text}"),
-                            // Transport-level: the content was never seen.
-                            permanent: false,
-                        });
-                    }
+                    self.recent_gov5_block_requests.remove(&block_hash);
+                    self.emit_event(NetworkEvent::Gov5BlockFetchFailed {
+                        source: peer,
+                        block_hash,
+                        error: format!("the request failed: {error_text}"),
+                        // Transport-level: the content was never seen.
+                        permanent: false,
+                        wrong_body: false,
+                    });
                 }
             }
             libp2p::request_response::Event::InboundFailure { peer, error, .. } => {
@@ -5257,19 +5274,17 @@ impl NetworkService {
         }
     }
 
-    /// Range streams (v1 and v2 together) stay within 2 per peer and 8 in
-    /// total (sync standard section 6.3).
+    /// Range streams (v1 and v2 together) stay within 2 per peer, and within 8
+    /// for all peers that are not listed as members.
     fn gov5_range_stream_slot_free(&self, peer: &PeerId) -> bool {
         let pending = self
             .pending_gov5_ranges
             .values()
             .chain(self.pending_gov5_range_v2s.values());
-        let (mut total, mut for_peer) = (0usize, 0usize);
-        for pending_peer in pending {
-            total += 1;
-            for_peer += usize::from(pending_peer == peer);
-        }
-        total < MAX_PENDING_GOV5_RANGES && for_peer < MAX_PENDING_GOV5_RANGES_PER_PEER
+        let checks = self.message_checks.as_ref();
+        range_stream_slot_free(pending, peer, |peer| {
+            checks.is_some_and(|checks| checks.is_listed(peer))
+        })
     }
 
     fn gov5_fork_digest(&self) -> Option<[u8; 4]> {
@@ -6417,9 +6432,38 @@ impl NetworkService {
     /// BlockData is critical for follower import pipeline — deprioritizing it
     /// delays block import → delays voting → delays commit.
     fn emit_event(&mut self, event: NetworkEvent) {
-        if self.try_emit(event, false) == Backlogged::Lost {
+        self.hand_up_event(event);
+    }
+
+    /// [`Self::emit_event`]; returns whether the event was kept. A fetched block
+    /// that was not is told of as a failed fetch and may be asked for at once.
+    fn hand_up_event(&mut self, event: NetworkEvent) -> bool {
+        let fetched = match &event {
+            NetworkEvent::Gov5BlockFetched {
+                source,
+                requested_hash,
+                ..
+            } => Some((*source, *requested_hash)),
+            _ => None,
+        };
+        let became = self.try_emit(event, false);
+        // A fetched block is asked for again, so it is not lost.
+        if became == Backlogged::Lost && fetched.is_none() {
             self.arrivals.arrival().not_checked();
         }
+        if became != Backlogged::Kept
+            && let Some((source, block_hash)) = fetched
+        {
+            self.recent_gov5_block_fulfilled.remove(&block_hash);
+            self.emit_event(NetworkEvent::Gov5BlockFetchFailed {
+                source,
+                block_hash,
+                error: NO_LANE_ROOM.to_owned(),
+                permanent: false,
+                wrong_body: false,
+            });
+        }
+        became == Backlogged::Kept
     }
 
     /// [`Self::emit_event`]; returns what became of the event. One that is
@@ -6688,6 +6732,9 @@ impl NetworkService {
                 }
             }
             NetworkCommand::RequestGov5BlockByHash { peer, block_hash } => {
+                if self.hold_fetch(peer, block_hash) {
+                    return;
+                }
                 let now = Instant::now();
                 if gov5_block_fulfilled_recently(
                     &mut self.recent_gov5_block_fulfilled,
@@ -6705,30 +6752,31 @@ impl NetworkService {
                 // that created it. In live catch-up a request could lose
                 // every terminal swarm event, leaving the orchestrator's
                 // orchestrator retry suppressed even though all
-                // Gov5 peers already served the body. Reap every overdue hash
-                // before applying pending/capacity checks; late responses are
-                // safely treated as redundant by the response handler.
-                let stale = stale_gov5_block_fetches(
-                    &self.pending_gov5_block_hashes,
-                    &self.recent_gov5_block_requests,
-                    now,
-                );
-                for stale_hash in stale {
-                    let requests_before = self.pending_gov5_block_requests.len();
-                    self.pending_gov5_block_requests
-                        .retain(|_, hash| *hash != stale_hash);
-                    self.pending_gov5_block_hashes.remove(&stale_hash);
-                    self.recent_gov5_block_requests.remove(&stale_hash);
-                    let reaped = requests_before - self.pending_gov5_block_requests.len();
-                    metrics::counter!("n42_gov5_block_fetch_stale_rearmed_total").increment(1);
+                // Gov5 peers already served the body. Give up every request
+                // the transport must have ended before the checks below.
+                let requests_before = self.pending_gov5_block_requests.len();
+                self.pending_gov5_block_requests.retain(|_, (_, _, sent)| {
+                    now.saturating_duration_since(*sent) < GOV5_BLOCK_REQUEST_LOST_AFTER
+                });
+                let lost = requests_before - self.pending_gov5_block_requests.len();
+                if lost > 0 {
+                    metrics::counter!("n42_gov5_block_fetch_lost_total").increment(lost as u64);
                     tracing::warn!(
-                        %stale_hash,
-                        reaped,
-                        "re-armed stale Gov5 block fetch after transport deadline"
+                        lost,
+                        "gave up Gov5 block fetches after the transport deadline"
                     );
                 }
-                if self.pending_gov5_block_hashes.contains(&block_hash)
-                    || self.pending_gov5_block_requests.len() >= MAX_PENDING_GOV5_BLOCK_REQUESTS
+                let requests = self.pending_gov5_block_requests.values();
+                let open: Vec<_> = requests
+                    .filter(|(hash, ..)| *hash == block_hash)
+                    .map(|(_, peer, _)| *peer)
+                    .collect();
+                let others = self.swarm.connected_peers().any(|p| !open.contains(p));
+                let previous = self.recent_gov5_block_requests.get(&block_hash).copied();
+                let newest = previous.map(|(attempted, _)| now.duration_since(attempted));
+                if self.pending_gov5_block_requests.len() >= MAX_PENDING_GOV5_BLOCK_REQUESTS
+                    || !one_more_gov5_block_fetch(open.len(), newest)
+                    || open.contains(&peer) && !(others && self.h2_v4_participant)
                 {
                     metrics::counter!(
                         "n42_gov5_block_fetch_suppressed_total",
@@ -6737,13 +6785,23 @@ impl NetworkService {
                     .increment(1);
                     return;
                 }
+                if open.contains(&peer) {
+                    // The engine asks the next one at once.
+                    self.emit_event(NetworkEvent::Gov5BlockFetchFailed {
+                        source: peer,
+                        block_hash,
+                        error: "its request is still open".to_owned(),
+                        permanent: false,
+                        wrong_body: false,
+                    });
+                    return;
+                }
 
                 if self.recent_gov5_block_requests.len() >= MAX_RECENT_GOV5_BLOCK_REQUESTS {
                     self.recent_gov5_block_requests.retain(|_, (attempted, _)| {
                         now.duration_since(*attempted) < Duration::from_secs(60)
                     });
                 }
-                let previous = self.recent_gov5_block_requests.get(&block_hash).copied();
                 if previous.is_some_and(|(attempted, _)| {
                     now.duration_since(attempted) < GOV5_BLOCK_REQUEST_COOLDOWN
                 }) {
@@ -6764,7 +6822,13 @@ impl NetworkService {
                 // Falling back across all connected peers also avoids a
                 // Rust↔Rust missing-parent loop when only Rust peers happened
                 // to advertise the capability.
-                let connected: Vec<_> = self.swarm.connected_peers().copied().collect();
+                // A peer whose request for this hash is open is not asked again.
+                let connected: Vec<_> = self
+                    .swarm
+                    .connected_peers()
+                    .copied()
+                    .filter(|connected| !open.contains(connected))
+                    .collect();
                 let advertised_connected: Vec<_> = self
                     .gov5_block_by_hash_peers
                     .iter()
@@ -6796,9 +6860,8 @@ impl NetworkService {
                         .gov5_block_by_hash
                         .send_request(selected_peer, Gov5BlockByHashRequest { block_hash });
                     self.pending_gov5_block_requests
-                        .insert(request_id, block_hash);
+                        .insert(request_id, (block_hash, *selected_peer, now));
                 }
-                self.pending_gov5_block_hashes.insert(block_hash);
                 self.recent_gov5_block_requests
                     .insert(block_hash, (now, selected_peers[0]));
                 metrics::counter!("n42_gov5_block_fetch_fanout_total")
@@ -6973,28 +7036,25 @@ impl NetworkService {
                 if let Some(reader) = &self.gov5_canonical_blocks {
                     reader.note_committed(qc.block_hash);
                 }
-                self.profile1_committed_view = Some(
-                    self.profile1_committed_view
-                        .map_or(qc.view, |held| held.max(qc.view)),
-                );
+                self.note_committed_view(qc.view);
                 self.gov5_committed_qc = Some(wire);
             }
             NetworkCommand::RearmGov5BlockFetch { block_hash } => {
                 self.recent_gov5_block_fulfilled.remove(&block_hash);
             }
             NetworkCommand::CancelGov5BlockFetch { block_hash } => {
+                self.forget_held_fetch(&block_hash);
                 let requests_before = self.pending_gov5_block_requests.len();
                 self.pending_gov5_block_requests
-                    .retain(|_, pending_hash| *pending_hash != block_hash);
+                    .retain(|_, (pending_hash, ..)| *pending_hash != block_hash);
                 let reaped = requests_before - self.pending_gov5_block_requests.len();
-                let pending = self.pending_gov5_block_hashes.remove(&block_hash);
                 let recent = self.recent_gov5_block_requests.remove(&block_hash);
                 remember_gov5_block_fulfilled(
                     &mut self.recent_gov5_block_fulfilled,
                     block_hash,
                     Instant::now(),
                 );
-                if reaped > 0 || pending || recent.is_some() {
+                if reaped > 0 || recent.is_some() {
                     metrics::counter!("n42_gov5_block_fetch_cross_path_retired_total").increment(1);
                     tracing::debug!(
                         %block_hash,
@@ -7383,6 +7443,22 @@ mod tests {
         assert!(!plain.gov5_block_fits_gossip((1 << 20) + 1));
     }
 
+    struct AnySeal;
+    impl crate::message_checks::BlockSealVerifier for AnySeal {
+        fn names_leader(
+            &self,
+            _: &n42_chainspec::profile1::Profile1Header,
+        ) -> crate::message_checks::Checked {
+            crate::message_checks::Checked::Good
+        }
+        fn block_seal(
+            &self,
+            _: &n42_chainspec::profile1::Profile1Header,
+        ) -> crate::message_checks::Checked {
+            crate::message_checks::Checked::Good
+        }
+    }
+
     /// AM36 on a live three-node line, publisher -> profile-1 service ->
     /// observer (the publisher and observer are not connected): on every G2
     /// topic a valid message is forwarded and a malformed one is reported
@@ -7460,6 +7536,8 @@ mod tests {
             let mut header = n42_chainspec::profile1::Profile1Header::decode(&raw).unwrap();
             header.header.transactions_root = alloy_consensus::EMPTY_ROOT_HASH;
             header.header.withdrawals_root = Some(n42_consensus::gov5_native_rewards_root(&[]));
+            // In the window of the committed view 50.
+            header.header.extra_data = n42_chainspec::profile1::profile1_extra(50, &[]);
             snappy(&crate::gov5_block::encode_profile1_block_rlp(
                 &header,
                 &[],
@@ -7591,6 +7669,7 @@ mod tests {
             )
             .unwrap();
         let stats = service.gossip_validation_stats();
+        service.judge_blocks(480_000_000, Arc::new(AnySeal));
         service
             .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
             .unwrap();
@@ -9427,47 +9506,44 @@ mod tests {
         assert_eq!(peers, vec![last]);
     }
 
+    /// A second request goes out when the first is stale, a third and a fourth
+    /// when all are silent, a fifth never; one at once when another has failed.
     #[test]
-    fn stale_gov5_block_fetch_is_rearmed_after_transport_deadline() {
-        let now = Instant::now();
-        let stale_hash = B256::repeat_byte(0x41);
-        let live_hash = B256::repeat_byte(0x42);
-        let peer = PeerId::random();
-        let pending = HashSet::from([stale_hash, live_hash]);
-        let recent = HashMap::from([
-            (stale_hash, (now - GOV5_BLOCK_REQUEST_STALE_AFTER, peer)),
-            (
-                live_hash,
-                (
-                    now - GOV5_BLOCK_REQUEST_STALE_AFTER + Duration::from_millis(1),
-                    peer,
-                ),
-            ),
-        ]);
-
-        assert_eq!(
-            stale_gov5_block_fetches(&pending, &recent, now),
-            vec![stale_hash],
-            "only a hash at or beyond the transport deadline may bypass pending de-duplication"
+    fn a_silent_gov5_block_fetch_lets_one_more_out() {
+        let (stale, silent) = (
+            Some(GOV5_BLOCK_REQUEST_STALE_AFTER),
+            Some(GOV5_BLOCK_REQUESTS_SILENT_AFTER),
         );
+        assert!(one_more_gov5_block_fetch(0, Some(Duration::ZERO)));
+        assert!(!one_more_gov5_block_fetch(1, Some(Duration::ZERO)));
+        assert!(one_more_gov5_block_fetch(1, stale));
+        for open in [2, 3] {
+            assert!(!one_more_gov5_block_fetch(open, stale));
+            assert!(one_more_gov5_block_fetch(open, silent));
+            assert!(one_more_gov5_block_fetch(open, None));
+        }
+        assert!(!one_more_gov5_block_fetch(4, silent));
+        assert!(!one_more_gov5_block_fetch(4, None));
     }
 
+    /// Four unlisted peers with two ranges each leave a member its own two.
     #[test]
-    fn stale_gov5_block_fetch_ignores_hashes_no_longer_pending() {
-        let now = Instant::now();
-        let pending_hash = B256::repeat_byte(0x51);
-        let completed_hash = B256::repeat_byte(0x52);
-        let peer = PeerId::random();
-        let pending = HashSet::from([pending_hash]);
-        let recent = HashMap::from([
-            (pending_hash, (now - GOV5_BLOCK_REQUEST_STALE_AFTER, peer)),
-            (completed_hash, (now - GOV5_BLOCK_REQUEST_STALE_AFTER, peer)),
-        ]);
-
-        assert_eq!(
-            stale_gov5_block_fetches(&pending, &recent, now),
-            vec![pending_hash]
-        );
+    fn a_member_has_its_range_streams_whatever_others_have() {
+        let others: [_; 4] = std::array::from_fn(|_| PeerId::random());
+        let (member, unlisted) = (PeerId::random(), PeerId::random());
+        let mut pending = [others, others].concat();
+        let free = |pending: &[PeerId], peer| {
+            range_stream_slot_free(pending.iter(), peer, |peer| *peer == member)
+        };
+        assert!(!free(&pending, &unlisted));
+        assert!(free(&pending, &member));
+        pending.push(member);
+        assert!(free(&pending, &member));
+        pending.push(member);
+        assert!(!free(&pending, &member));
+        // What a member has takes nothing from the others.
+        pending.drain(..2);
+        assert!(free(&pending, &unlisted));
     }
 
     #[test]
@@ -9511,6 +9587,7 @@ mod tests {
                 block_hash,
                 error: "deadline".to_owned(),
                 permanent: false,
+                wrong_body: false,
             },
         ];
 

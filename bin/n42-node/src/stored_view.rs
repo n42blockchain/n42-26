@@ -85,6 +85,18 @@ where
     })
 }
 
+/// The view of the highest commit stored beside the vote log or in the snapshot; 0
+/// when there is none. A marker that can't be read counts as none here: the start of
+/// the committed head reports it.
+pub(crate) fn stored_commit_view(
+    vote_log_path: &Path,
+    snapshot: Option<&ConsensusSnapshot>,
+) -> u64 {
+    let marker = persistence::load_committed_head(vote_log_path);
+    let marker = marker.ok().flatten().map_or(0, |qc| qc.view);
+    marker.max(snapshot.map_or(0, |saved| saved.last_committed_qc.view))
+}
+
 /// What [`StoredViews`] says about blocks and certificates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Stored {
@@ -346,6 +358,23 @@ mod tests {
                 "{lock}, {commit}"
             );
         }
+    }
+
+    /// The higher one of the two places counts, and a lock does not.
+    #[test]
+    fn the_highest_stored_commit_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        assert_eq!(stored_commit_view(&path, None), 0);
+        assert_eq!(stored_commit_view(&path, Some(&snapshot(24, 20))), 20);
+        let bytes = encode_committed_head(&qc(22)).unwrap();
+        let marker = persistence::committed_head_path(&path);
+        std::fs::write(&marker, bytes).unwrap();
+        assert_eq!(stored_commit_view(&path, None), 22);
+        assert_eq!(stored_commit_view(&path, Some(&snapshot(24, 20))), 22);
+        assert_eq!(stored_commit_view(&path, Some(&snapshot(24, 23))), 23);
+        std::fs::write(&marker, b"no marker").unwrap();
+        assert_eq!(stored_commit_view(&path, Some(&snapshot(24, 20))), 20);
     }
 
     fn snapshot(lock: u64, commit: u64) -> ConsensusSnapshot {

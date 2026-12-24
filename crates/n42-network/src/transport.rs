@@ -681,7 +681,7 @@ fn build_swarm_with_transports(
                 libp2p::request_response::ProtocolSupport::Full,
             )],
             libp2p::request_response::Config::default()
-                .with_request_timeout(Duration::from_secs(10)),
+                .with_request_timeout(Duration::from_secs(30)),
         );
 
         let gov5_range_protocols = enable_gov5_tcp

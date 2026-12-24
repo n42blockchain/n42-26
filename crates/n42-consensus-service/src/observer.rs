@@ -515,6 +515,7 @@ impl ObserverOrchestrator {
                 block_hash,
                 error,
                 permanent,
+                wrong_body: _,
             } => {
                 if permanent {
                     // Log once per hash. The retry loop used to re-derive this

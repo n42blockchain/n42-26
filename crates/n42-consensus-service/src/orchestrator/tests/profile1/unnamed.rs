@@ -1652,6 +1652,79 @@ async fn a_dropped_unbound_body_is_fetched_once_named() {
     assert_eq!(t.el.started(), [blocks[2].hash()]);
 }
 
+/// A block of which nothing came is asked for as soon as its proposal names it,
+/// first from the peer that named it; when that one has it not, from the next at
+/// once. The vote leaves in the same view.
+#[tokio::test]
+async fn a_block_that_never_came_is_fetched_when_named_and_voted_for() {
+    let mut t = fleet(1, 1, true);
+    t.orch.connected_peers.insert(PeerId::random());
+    let block = t.block(&t.genesis, 1, 0);
+    let hash = block.hash();
+    t.propose(1, hash).await;
+    assert_eq!(t.fetches(), [hash]);
+    assert_eq!(t.orch.h2_v4_fetch_requested_at[&hash].1, t.peer);
+    t.orch
+        .handle_network_event(NetworkEvent::Gov5BlockFetchFailed {
+            source: t.peer,
+            block_hash: hash,
+            error: "not here".into(),
+            permanent: false,
+            wrong_body: false,
+        })
+        .await;
+    assert_eq!(t.fetches(), [hash, hash]);
+    assert_ne!(t.orch.h2_v4_fetch_requested_at[&hash].1, t.peer);
+    t.gov5(&block, true).await;
+    t.settle().await;
+    assert!(t.voted(hash));
+    assert_eq!(t.orch.engine.current_view(), 1);
+}
+
+/// The validators are asked first, whichever peers are connected, then the
+/// others; a validator that lately sent a wrong body comes last of all.
+#[tokio::test]
+async fn validators_are_asked_for_a_block_before_other_peers() {
+    let mut t = fleet(1, 8, true);
+    let [one, two, faulty]: [PeerId; 3] = std::array::from_fn(|_| PeerId::random());
+    let others: HashSet<_> = (0..20).map(|_| PeerId::random()).collect();
+    t.orch.connected_peers = others.iter().copied().chain([one, two, faulty]).collect();
+    *t.network.peers.write().unwrap() = [(0, one), (1, two), (2, faulty)].into();
+    let now = Instant::now();
+    t.orch.h2_v4_wrong_body_at.insert(faulty, now);
+    let mut asked = HashSet::new();
+    let mut order = Vec::new();
+    while let Some(peer) = t.orch.next_fetch_peer(Some(&asked), now) {
+        asked.insert(peer);
+        order.push(peer);
+    }
+    assert_eq!(order.len(), 23);
+    assert_eq!(
+        HashSet::from([order[0], order[1]]),
+        HashSet::from([one, two])
+    );
+    assert!(order[2..22].iter().all(|peer| others.contains(peer)));
+    assert_eq!(order[22], faulty);
+}
+
+/// Two blocks of a view came by the topic; the third, named by a certificate, is
+/// fetched by hash and executed.
+#[tokio::test]
+async fn a_third_block_of_a_view_is_fetched_once_certified() {
+    let mut t = fleet(1, 8, true);
+    let blocks = t.blocks(1, 3);
+    for block in &blocks[..2] {
+        t.gov5(block, false).await;
+    }
+    t.settle().await;
+    let third = blocks[2].hash();
+    assert!(!t.fetches().contains(&third));
+    t.certify(1, third).await;
+    t.serve(&blocks).await;
+    assert!(t.fetches().contains(&third));
+    assert!(t.executed().contains(&third));
+}
+
 /// A bound body goes after all others, and is asked for again at once.
 #[tokio::test]
 async fn a_dropped_bound_body_is_fetched_at_once() {

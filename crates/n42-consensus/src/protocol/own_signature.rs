@@ -442,6 +442,8 @@ mod tests {
             "n42-consensus/src/protocol/withheld.rs 1",
             // The road to the seal, and its short form.
             "n42-network/src/gov5_block.rs 4",
+            // Checks a seal, makes none.
+            "n42-network/src/service/block_topic.rs 1",
         ];
         assert_eq!(places, known);
     }

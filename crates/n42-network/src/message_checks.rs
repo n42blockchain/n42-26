@@ -8,7 +8,8 @@
 //! - Nothing that was let in is dropped unchecked. Memory is bounded by
 //!   refusing a DELIVERING peer below gossipsub (its blacklist, which acts
 //!   before the id is noted): for good for a stranger, until its queue is half
-//!   empty for a configured member.
+//!   empty for a configured member. Blocks have bounds of their own and give
+//!   way instead (`service/block_topic.rs`): they are also had by hash.
 //! - The order of the checks: what is already counted ([`Counted`]), the
 //!   sender's signature, the certificates that belong to the message. Nothing
 //!   that is given once (a place, a repeat, a limit of the member named) is
@@ -85,6 +86,16 @@ pub trait MessageVerifier: Send + Sync + 'static {
     fn sender(&self, envelope: &H2V4Envelope) -> Checked;
     /// The certificates that belong to the message, after [`Self::sender`].
     fn certificates(&self, envelope: &H2V4Envelope) -> Checked;
+}
+
+/// The check of a block of the topic by its header alone.
+pub trait BlockSealVerifier: Send + Sync + 'static {
+    /// Whether `header` names the address of the leader of its own view as its
+    /// beneficiary; `NotYet` when the member set of that view is not known.
+    fn names_leader(&self, header: &n42_chainspec::profile1::Profile1Header) -> Checked;
+    /// The seal of `header` against the leader of the view the header names, in
+    /// the member set of that view; `NotYet` when that set is not known.
+    fn block_seal(&self, header: &n42_chainspec::profile1::Profile1Header) -> Checked;
 }
 
 /// Where the engine stands, written by the orchestrator, read here.
@@ -738,8 +749,9 @@ pub struct QueueCaps {
 impl Default for QueueCaps {
     fn default() -> Self {
         Self {
-            // Three full ones are checked in about 0.3 s, which bounds how
-            // long a true message can wait behind false ones of its peer.
+            // Three full ones are checked in about 0.3 s, twice that while
+            // blocks take workers, which bounds how long a true message can
+            // wait behind false ones of its peer.
             member: 256,
             stranger: 64,
             strangers: 256,

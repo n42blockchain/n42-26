@@ -53,6 +53,63 @@ pub fn raw_decompress(input: &[u8]) -> snap::Result<Vec<u8>> {
     with_decoder(|decoder| decoder.decompress_vec(input))
 }
 
+/// The first `want` bytes of a raw Snappy message, or fewer where it ends or is
+/// malformed. What comes after them is not looked at.
+pub fn raw_decompress_prefix(input: &[u8], want: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(want);
+    // The length of the whole, in at most five bytes.
+    let Some(length_end) = input.iter().take(5).position(|byte| byte & 0x80 == 0) else {
+        return out;
+    };
+    let mut at = length_end + 1;
+    while out.len() < want
+        && let Some(tag) = input.get(at).copied()
+    {
+        let little_endian = |bytes: usize| {
+            input.get(at + 1..at + 1 + bytes).map(|bytes| {
+                bytes
+                    .iter()
+                    .rev()
+                    .fold(0_usize, |n, b| (n << 8) | usize::from(*b))
+            })
+        };
+        let high = usize::from(tag >> 2);
+        let (len, offset, extra) = match tag & 3 {
+            0 if high < 60 => (Some(high + 1), None, 0),
+            0 => (little_endian(high - 59).map(|n| n + 1), None, high - 59),
+            1 => (
+                Some((high & 7) + 4),
+                little_endian(1).map(|n| (usize::from(tag >> 5) << 8) | n),
+                1,
+            ),
+            2 => (Some(high + 1), little_endian(2), 2),
+            _ => (Some(high + 1), little_endian(4), 4),
+        };
+        at += 1 + extra;
+        let Some(len) = len.map(|len| len.min(want - out.len())) else {
+            return out;
+        };
+        if tag & 3 == 0 {
+            let Some(literal) = input.get(at..at + len) else {
+                return out;
+            };
+            out.extend_from_slice(literal);
+            at += len;
+        } else {
+            let Some(from) = offset
+                .filter(|offset| *offset > 0)
+                .and_then(|offset| out.len().checked_sub(offset))
+            else {
+                return out;
+            };
+            for byte in from..from + len {
+                out.push(out[byte]);
+            }
+        }
+    }
+    out
+}
+
 /// Encode `payload` in the Snappy frame format, byte-identical to
 /// `snap::write::FrameEncoder`. An empty payload produces an empty frame,
 /// exactly as the `FrameEncoder` writes nothing for it.
@@ -272,6 +329,28 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The prefix is that of the whole message, and what is cut off or malformed
+    /// gives what came before it.
+    #[test]
+    fn a_prefix_is_the_start_of_the_whole() {
+        for (len, seed) in [(0, 1), (1, 2), (59, 3), (300, 4), (70_000, 5), (200_000, 6)] {
+            for plain in [sample(len, seed), noise(len, seed), vec![7; len]] {
+                let wire = raw_compress(&plain).unwrap();
+                for want in [0, 1, 60, 1000, 8 << 10, len, len + 1] {
+                    let prefix = raw_decompress_prefix(&wire, want);
+                    assert_eq!(prefix, plain[..want.min(len)], "{len} {want}");
+                }
+                for end in 0..wire.len().min(200) {
+                    assert!(plain.starts_with(&raw_decompress_prefix(&wire[..end], len)));
+                }
+            }
+        }
+        // No length, a copy from before the start, one from nowhere.
+        assert!(raw_decompress_prefix(&[0xff; 64], 8).is_empty());
+        assert_eq!(raw_decompress_prefix(&[9, 0, 7, 0b10, 2, 0], 8), [7]);
+        assert_eq!(raw_decompress_prefix(&[9, 0, 7, 0b10, 0, 0], 8), [7]);
     }
 
     fn noise(len: usize, seed: u64) -> Vec<u8> {

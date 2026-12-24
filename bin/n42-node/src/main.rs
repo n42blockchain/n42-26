@@ -4738,10 +4738,17 @@ fn main() {
                 if profile1_max_block_bytes.is_some() && h2_v4_participant {
                     use n42_consensus_service::message_verifier::{MemberSets, SetVerifier};
                     // Profile 1 refuses an epoch schedule: one set for every view.
-                    let verifier = SetVerifier::new(MemberSets::fixed(
+                    let verifier = std::sync::Arc::new(SetVerifier::new(MemberSets::fixed(
                         startup_validator_set.clone(),
                         consensus_config.epoch_length,
-                    ));
+                    )));
+                    if let Some(config) = n42_chainspec::profile1::profile1_config() {
+                        net_service.judge_blocks(config.gas_limit, verifier.clone());
+                        net_service.note_committed_view(stored_view::stored_commit_view(
+                            &vote_log_path,
+                            snapshot.as_ref(),
+                        ));
+                    }
                     let members = if allowlist_on {
                         // The operator's own relays too: slowed, never cut.
                         peer_allowlist.allowed(&local_peer_id)
@@ -4750,7 +4757,7 @@ fn main() {
                     };
                     net_service
                         .check_messages(
-                            std::sync::Arc::new(verifier),
+                            verifier,
                             engine_marks.clone(),
                             members,
                             n42_network::message_checks::QueueCaps::default(),
@@ -7258,6 +7265,27 @@ mod am50_start_guard_tests {
             from += body[from..].find(next).unwrap_or_else(|| panic!("{next}")) + next.len();
         }
         assert_eq!(body.matches("FileVoteLog::open(").count(), 1);
+    }
+
+    /// The network knows the highest stored commit before it takes a block.
+    #[test]
+    fn the_network_is_told_of_the_stored_commit_before_it_starts() {
+        let source = include_str!("main.rs");
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        let code: String = body.split_whitespace().collect();
+        let told = code
+            .find(
+                "net_service.note_committed_view(stored_view::stored_commit_view(\
+                 &vote_log_path,snapshot.as_ref(),));",
+            )
+            .expect("told");
+        let built = code
+            .find("NetworkService::new_profile1_participant(")
+            .expect("a member's service");
+        for later in ["net_service.listen_on(", "net_service.run()"] {
+            let later = code[built..].find(later).expect(later);
+            assert!(told < built + later);
+        }
     }
 
     /// The consensus directory is locked before its first use by the node.
