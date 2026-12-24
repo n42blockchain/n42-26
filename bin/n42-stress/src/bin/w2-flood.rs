@@ -146,6 +146,49 @@ struct Args {
     /// Transactions taken from the start of each file; whole batches.
     #[arg(long)]
     corpus_txs_per_file: Option<usize>,
+    /// Reads the corpus while it is sent and keeps at most this many
+    /// transactions of each file in memory (whole batches). Unset: all of them.
+    #[arg(long, requires = "corpus")]
+    corpus_ahead: Option<usize>,
+}
+
+/// The batches of a run, by their number `round * groups + group`.
+#[derive(Clone)]
+enum Batches {
+    Held(Arc<Vec<Vec<u8>>>),
+    Streamed(Arc<corpus::CorpusStream>),
+}
+
+/// One batch, for as long as it is written.
+enum Batch<'a> {
+    Held(&'a [u8]),
+    Streamed(Arc<Vec<u8>>),
+}
+
+impl std::ops::Deref for Batch<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Held(bytes) => bytes,
+            Self::Streamed(bytes) => bytes,
+        }
+    }
+}
+
+impl Batches {
+    fn get(&self, index: usize) -> Batch<'_> {
+        match self {
+            Self::Held(all) => Batch::Held(&all[index]),
+            Self::Streamed(stream) => Batch::Streamed(stream.get(index)),
+        }
+    }
+
+    /// The node has taken batch `index`; it is not sent again.
+    fn taken(&self, index: usize) {
+        if let Self::Streamed(stream) = self {
+            stream.taken(index);
+        }
+    }
 }
 
 /// Header bit of a hold batch (see `--hold-ingest`).
@@ -155,7 +198,7 @@ const HOLD_BATCH: u32 = 0x2000_0000;
 /// in flight, reading the acks; ends when the channel closes.
 fn hold_sender(
     endpoint: String,
-    batches: Arc<Vec<Vec<u8>>>,
+    batches: Batches,
     receiver: std::sync::mpsc::Receiver<usize>,
     window: usize,
     held: Arc<AtomicU64>,
@@ -174,7 +217,7 @@ fn hold_sender(
             Ok(())
         };
         for index in receiver {
-            let batch = &batches[index];
+            let batch = batches.get(index);
             let header = u32::from_le_bytes(batch[..4].try_into().unwrap()) | HOLD_BATCH;
             stream.write_all(&header.to_le_bytes())?;
             stream.write_all(&batch[4..])?;
@@ -512,7 +555,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("nonces past --pertx would reuse g".into());
     }
     let started = Instant::now();
-    let signing = if args.corpus.is_some() { 0 } else { args.senders as u64 };
+    let signing = if args.corpus.is_some() {
+        0
+    } else {
+        args.senders as u64
+    };
     let keys: Vec<PrivateKeySigner> = (0..signing)
         .into_par_iter()
         .map(|i| sender_key(args.offset, i))
@@ -538,9 +585,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_fee: args.max_fee,
         priority_fee: args.priority_fee,
     };
+    if args.corpus_ahead.is_some()
+        && (args.recover_bench.is_some()
+            || args.hold_ingest.is_some()
+            || args.group_depth > 1
+            || args.max_attempts > 0)
+    {
+        return Err("--corpus-ahead gives a batch's memory back once the node has taken it: not with --recover-bench, --hold-ingest, --group-depth over 1 or --max-attempts".into());
+    }
     // Batch `round * groups + group` is the `round`-th of its group.
-    let (batches, groups, rounds) = match &args.corpus {
-        Some(dir) => {
+    let (batches, groups, rounds) = match (&args.corpus, args.corpus_ahead) {
+        (Some(dir), Some(ahead)) => {
+            if args.batch_size == 0 || ahead == 0 || !ahead.is_multiple_of(args.batch_size) {
+                return Err("--corpus-ahead must be whole batches".into());
+            }
+            let stream = corpus::CorpusStream::open(
+                dir,
+                args.corpus_files,
+                args.corpus_senders,
+                args.corpus_txs_per_file.unwrap_or_default(),
+                args.batch_size,
+                args.chain_id,
+                ahead / args.batch_size,
+            )?;
+            let rounds = stream.rounds;
+            (Batches::Streamed(stream), args.corpus_files, rounds)
+        }
+        (Some(dir), None) => {
             let corpus = corpus::load(
                 dir,
                 args.corpus_files,
@@ -549,9 +620,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.batch_size,
                 args.chain_id,
             )?;
-            (corpus.batches, corpus.files, corpus.rounds)
+            (
+                Batches::Held(Arc::new(corpus.batches)),
+                corpus.files,
+                corpus.rounds,
+            )
         }
-        None => {
+        (None, _) => {
             let groups = args.senders / args.batch_size;
             let batches: Vec<Vec<u8>> = (args.start_nonce..args.start_nonce + args.nonces)
                 .flat_map(|nonce| (0..groups).map(move |group| (nonce, group)))
@@ -568,19 +643,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     encode_batch(&signed)
                 })
                 .collect();
-            (batches, groups, args.nonces as usize)
+            (
+                Batches::Held(Arc::new(batches)),
+                groups,
+                args.nonces as usize,
+            )
         }
     };
-    let total_txs = batches.len() as u64 * args.batch_size as u64;
-    if let Some(sizes) = &args.recover_bench {
-        return recover_bench(&batches, total_txs, sizes);
+    let total_batches = groups * rounds;
+    let total_txs = total_batches as u64 * args.batch_size as u64;
+    if let (Some(sizes), Batches::Held(all)) = (&args.recover_bench, &batches) {
+        return recover_bench(all, total_txs, sizes);
     }
     if let Some(dir) = &args.corpus {
         eprintln!(
-            "corpus {}: the first {} transactions of each of {groups} files, {total_txs} in all, read in {:.1}s; \
+            "corpus {}: the first {} transactions of each of {groups} files, {total_txs} in all, {} in {:.1}s; \
              chain {}, senders claimed from each file's first round",
             dir.display(),
             rounds * args.batch_size,
+            match args.corpus_ahead {
+                Some(ahead) => format!("the first {ahead} of each read"),
+                None => "read".into(),
+            },
             started.elapsed().as_secs_f64(),
             args.chain_id,
         );
@@ -594,7 +678,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!(
             "presigned {} batches ({total_txs} txs) in {:.1}s; chain {} max_fee {} priority {} gas {}; \
              token 0 share {:.2}%",
-            batches.len(),
+            total_batches,
             started.elapsed().as_secs_f64(),
             args.chain_id,
             args.max_fee,
@@ -612,7 +696,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let batches = Arc::new(batches);
     // `--hold-ingest`: one sender per endpoint; each batch goes to every one of
     // them once, when it is first sent to `--ingest`.
     let held = Arc::new(AtomicU64::new(0));
@@ -656,7 +739,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let hold_channels = Arc::new(std::sync::Mutex::new(hold_channels));
     let forwarded: Arc<Vec<AtomicBool>> =
-        Arc::new((0..batches.len()).map(|_| AtomicBool::new(false)).collect());
+        Arc::new((0..total_batches).map(|_| AtomicBool::new(false)).collect());
     let connections: Vec<String> = endpoints
         .iter()
         .flat_map(|endpoint| std::iter::repeat_n(endpoint.clone(), args.connections))
@@ -729,7 +812,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let _ = channel.send(index);
                             }
                         }
-                        stream.write_all(&batches[index])?;
+                        stream.write_all(&batches.get(index))?;
                         in_flight.push_back(index);
                     }
                     let Some(index) = in_flight.pop_front() else {
@@ -773,7 +856,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     } else {
-                        let sent = u32::from_le_bytes(batches[index][..4].try_into().unwrap());
+                        let sent =
+                            u32::from_le_bytes(batches.get(index)[..4].try_into().unwrap());
+                        batches.taken(index);
                         if count != u64::from(sent) {
                             short.fetch_add(1, Ordering::Relaxed);
                             eprintln!("batch {index} of group {group}: {count} of {sent} accepted");
