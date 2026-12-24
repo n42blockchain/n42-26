@@ -64,6 +64,33 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// it is written before any message the node signs.
     fn record_vote_floor(&self, view: u64) -> ConsensusResult<()>;
 
+    /// The vote record is lost: from now on this member waits, and no floor of it lies
+    /// below `least`. MUST `fsync` before returning. No vote, commit vote or Timeout is
+    /// recorded until [`Self::end_wait`] or a floor.
+    fn begin_wait(&self, _least: u64) -> ConsensusResult<()> {
+        self.record_vote_floor(VOTE_FLOOR_UNKNOWN)
+    }
+
+    /// A round of reports gave `floor`, and the member goes on waiting. After a restart
+    /// no floor may lie below it, and no commit ends the wait by it. MUST `fsync` before
+    /// returning; on `Err` the engine does not take the floor.
+    fn raise_least_floor(&self, _floor: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    /// A Vote, CommitVote or Proposal of this key for `view` came back during the wait: it
+    /// ends only with a commit above `view`, after a restart too. MUST `fsync` before
+    /// returning.
+    fn raise_own_view(&self, _view: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    /// The wait ends with `commit`, which is the durable lock, and `floor`. MUST `fsync`
+    /// before returning; on `Err` the member goes on waiting.
+    fn end_wait(&self, floor: u64, _commit: &QuorumCertificate) -> ConsensusResult<()> {
+        self.record_vote_floor(floor)
+    }
+
     /// Durably record the lock held when an R2 CommitVote is about to be
     /// signed. The vote log alone only stops re-signing a view: a validator
     /// that lost its lock could still vote for a conflicting proposal in a

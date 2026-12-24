@@ -598,6 +598,7 @@ fn cp1_init_refuses_every_file_of_a_node() {
     qc.view = 3;
     log.record_timeout_count(3, 1).unwrap();
     log.record_lock(&qc).unwrap();
+    log.end_wait(3, &qc).unwrap();
     log.record_committed_head(&qc).unwrap();
     log.record_view_entry(&n42_consensus::EntryCertificate::Qc(qc))
         .unwrap();

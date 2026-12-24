@@ -189,6 +189,7 @@ const NODE_STATE_NAMES: &[&str] = &[
     "vote_log",
     "vote_record_loss",
     "vote_floor_request",
+    "signer_state",
     "locked_qc",
     "view_entry",
     "timeout_count",

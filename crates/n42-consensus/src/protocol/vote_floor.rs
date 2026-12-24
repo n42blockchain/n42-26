@@ -133,9 +133,9 @@ impl ConsensusEngine {
     /// abstaining engine takes it. It doesn't end the abstention by itself
     /// (ruling 52 (h)): this key may have locked on a QC that no report names.
     /// It ends with a commit above the highest floor collected
-    /// ([`Self::try_end_abstention`]), so nothing is written here: a restart
-    /// before that collects again. Returns the floor kept, or `None` when the
-    /// engine was not abstaining.
+    /// ([`Self::try_end_abstention`]). What is written here is only the least value
+    /// of a later floor: a restart before the end collects again. Returns the floor
+    /// kept, or `None` when the engine was not abstaining.
     pub fn adopt_view_report_floor(
         &mut self,
         floor: ViewNumber,
@@ -154,6 +154,7 @@ impl ConsensusEngine {
                 .max(engine.round_state.vote_floor())
                 .max(engine.entered_or_known_view())
                 .max(engine.collected_floor.unwrap_or(0));
+            engine.vote_log.raise_least_floor(floor)?;
             engine.collected_floor = Some(floor);
             Ok(Some(floor))
         })
@@ -199,6 +200,9 @@ impl ConsensusEngine {
             return;
         };
         if !end && self.abstention.due.is_some_and(|view| view > collected) {
+            return;
+        }
+        if !self.write_own_views() {
             return;
         }
         self.abstention.due = None;
@@ -285,7 +289,7 @@ impl ConsensusEngine {
         let floor = collected
             .max(self.entered_or_known_view())
             .max(self.abstention.own_timeout_view);
-        if let Err(error) = self.vote_log.record_vote_floor(floor) {
+        if let Err(error) = self.vote_log.end_wait(floor, commit) {
             tracing::error!(target: "n42::cl::rejoin", floor, %error, "V14-1: failed to journal the vote floor; still abstaining");
             return AbstentionEnd::NotWritten;
         }

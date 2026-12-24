@@ -1,3 +1,7 @@
+use crate::wait_record::{
+    SignerState, WAIT_BYTES, WaitReason, WaitRecord, load_signer_state, load_wait,
+    store_signer_state,
+};
 use alloy_primitives::B256;
 use n42_chainspec::ValidatorInfo;
 use n42_consensus::error::{ConsensusError, ConsensusResult};
@@ -561,7 +565,7 @@ fn invalid_vote_log_length(len: u64) -> String {
     } else {
         String::new()
     };
-    format!("invalid vote log length {len}; expected 8, 16, 24, 32 or 40 bytes{help}")
+    format!("invalid vote log length {len}; expected 8, 16, 24, 32, 40 or {WAIT_BYTES} bytes{help}")
 }
 
 /// Reads every persisted watermark. A missing file means no votes and no
@@ -569,6 +573,14 @@ fn invalid_vote_log_length(len: u64) -> String {
 /// view as already R2-voted; this may suppress one vote after upgrade but
 /// cannot enable a double signature. Fields a shorter file lacks load as 0.
 pub fn load_vote_log(path: &Path) -> io::Result<VoteLogRecord> {
+    if let Some(wait) = load_wait(path)? {
+        return Ok(VoteLogRecord {
+            last_voted_view: wait.last_voted_view,
+            last_commit_voted_view: wait.last_commit_voted_view,
+            last_timeout_view: wait.last_timeout_view,
+            vote_floor: n42_consensus::VOTE_FLOOR_UNKNOWN,
+        });
+    }
     match std::fs::File::open(path) {
         Ok(mut f) => {
             let len = f.metadata()?.len();
@@ -914,7 +926,13 @@ fn record_started_with_io(
     }
     let found = load_vote_log_mark(vote_log_path)?;
     let record = load_vote_log_or_empty(vote_log_path)?;
+    // The long form says more than any marker.
+    let waits = load_wait(vote_log_path)?.is_some();
     let mark = match &found {
+        _ if waits => {
+            io.sync_data(JournalFile::VoteLog, &File::open(vote_log_path)?)?;
+            return io.sync_dir(JournalFile::VoteLog, vote_log_path);
+        }
         Some(mark) if STARTED_MARKS.contains(&mark) => {
             // It may be from a start that ended before its last sync.
             io.sync_data(JournalFile::VoteLog, &File::open(vote_log_path)?)?;
@@ -1086,18 +1104,26 @@ pub fn begin_abstention(
         Some(VoteRecordLoss::Abstaining(view) | VoteRecordLoss::Floor(view)) => view,
         None => 0,
     };
+    // An earlier wait ended with this floor and this lock.
+    let ended = load_signer_state(vote_log_path)?.map_or(0, |state| {
+        state.floor.max(state.lock_view).max(state.base)
+    });
     let known = stored
+        .max(ended)
         .max(snapshot_view)
         .max(engine.current_view())
         .max(engine.locked_qc().view)
         .max(recorded);
-    engine.note_stored_view(known);
+    // A floor collected before a stop: the next one is not below it.
+    let (least, own_view) =
+        load_wait(vote_log_path)?.map_or((0, 0), |wait| (wait.least, wait.own_view));
+    engine.note_stored_view(known.max(least));
     store_vote_record_loss(vote_log_path, VoteRecordLoss::Abstaining(known))?;
-    vote_log
-        .record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
-        .map_err(io::Error::other)?;
+    vote_log.begin_wait(known).map_err(io::Error::other)?;
     engine.abstain_without_vote_floor();
-    Ok(known)
+    // A message of this key that came back before a stop asks for as much as before.
+    engine.note_own_signed_view(own_view, true);
+    Ok(known.max(least))
 }
 
 /// The abstention of a validator that lost its vote record is a mark in the vote
@@ -1146,6 +1172,12 @@ pub fn refuse_older_vote_log(
         VoteRecordLoss::Abstaining(known) if known > 1 => known.saturating_add(1),
         VoteRecordLoss::Abstaining(_) => 0,
         VoteRecordLoss::Floor(floor) => floor,
+    };
+    // A floor collected here once lies above the views known at that start.
+    let collected = load_wait(vote_log_path)?.map_or(0, |wait| wait.least);
+    let least = match collected {
+        0 | 1 => least,
+        collected => least.max(collected),
     };
     match operator_floor {
         Some(floor) if (unknown || no_record) && floor < least => refuse(format!(
@@ -2169,6 +2201,9 @@ impl FileVoteLog {
                 file.read_exact(&mut mark)?;
                 check_vote_log_mark(&path, &mark)?;
             }
+            len if len == WAIT_BYTES as u64 => {
+                load_wait(&path)?;
+            }
             len => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2248,6 +2283,11 @@ impl FileVoteLog {
         use crate::view_entry::JournalFile;
         let log = &mut *guard;
         self.sync_replaced(log).map_err(map_io_err)?;
+        if let Some(wait) = read_wait(&mut log.file).map_err(map_io_err)? {
+            return self
+                .record_while_waiting(log, &wait, offset, view, abort_point)
+                .map_err(map_io_err);
+        }
         let mut stored = [0u8; 8];
         log.file
             .seek(SeekFrom::Start(offset))
@@ -2283,6 +2323,101 @@ impl FileVoteLog {
             .sync_data(JournalFile::VoteLog, &log.file)
             .map_err(map_io_err)?;
         crate::qualification_abort_at(abort_point);
+        Ok(())
+    }
+
+    /// The log says that the member waits. A floor ends that, by one rename; nothing else
+    /// is recorded.
+    fn record_while_waiting(
+        &self,
+        log: &mut LogFile,
+        wait: &WaitRecord,
+        offset: u64,
+        view: u64,
+        abort_point: &str,
+    ) -> io::Result<()> {
+        let refuse = |what: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, what));
+        if offset != VOTE_LOG_FLOOR_OFFSET {
+            return refuse(format!(
+                "this member waits: view {view} is not recorded and nothing is signed there"
+            ));
+        }
+        if view == n42_consensus::VOTE_FLOOR_UNKNOWN {
+            return self.io.sync_data(crate::view_entry::JournalFile::VoteLog, &log.file);
+        }
+        if wait.least > 1 && view < wait.least {
+            return refuse(format!(
+                "vote floor {view} lies below {}, the least one of this member",
+                wait.least
+            ));
+        }
+        let mut bytes = Vec::with_capacity(VOTE_LOG_OPEN_BYTES as usize);
+        for field in [
+            wait.last_voted_view,
+            wait.last_commit_voted_view,
+            wait.last_timeout_view,
+            view,
+        ] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(STARTED_MARK);
+        self.replace(log, &bytes)?;
+        crate::qualification_abort_at(abort_point);
+        Ok(())
+    }
+
+    /// Writes the long form of a member that waits, or raises its least floor
+    /// and the view of its own messages.
+    fn wait_with(&self, least: u64, own_view: u64) -> io::Result<()> {
+        let mut log = self
+            .file
+            .lock()
+            .map_err(|e| io::Error::other(format!("vote log mutex poisoned: {e}")))?;
+        self.sync_replaced(&mut log)?;
+        let found = read_wait(&mut log.file)?;
+        let wait = match found {
+            Some(wait) => WaitRecord {
+                least: wait.least.max(least),
+                own_view: wait.own_view.max(own_view),
+                ..wait
+            },
+            None => {
+                let bytes = read_vote_log(&mut log.file)?;
+                let field = |at: usize| {
+                    let mut field = [0u8; 8];
+                    field.copy_from_slice(&bytes[at..at + 8]);
+                    u64::from_le_bytes(field)
+                };
+                let floor = match field(VOTE_LOG_FLOOR_OFFSET as usize) {
+                    n42_consensus::VOTE_FLOOR_UNKNOWN => 0,
+                    floor => floor,
+                };
+                // No floor lies below a view that this key is known to have signed in.
+                let signed = field(0).max(field(8)).max(field(16));
+                let mut mark = [0u8; 8];
+                mark.copy_from_slice(&bytes[VOTE_LOG_BYTES as usize..]);
+                WaitRecord {
+                    last_voted_view: field(0),
+                    last_commit_voted_view: field(8),
+                    last_timeout_view: field(16),
+                    reason: WaitReason::Lost,
+                    barred: false,
+                    new_key: is_new_key(&mark),
+                    given: 0,
+                    least: least.max(floor).max(signed),
+                    own_view,
+                    count: 0,
+                }
+            }
+        };
+        if found == Some(wait) {
+            // It may be from a start that ended before its last sync.
+            return self
+                .io
+                .sync_data(crate::view_entry::JournalFile::VoteLog, &log.file);
+        }
+        self.replace(&mut log, &wait.encode())?;
+        crate::qualification_abort_at("vote_wait_persisted");
         Ok(())
     }
 
@@ -2368,6 +2503,17 @@ fn read_vote_log(file: &mut File) -> io::Result<[u8; VOTE_LOG_OPEN_BYTES as usiz
     Ok(bytes)
 }
 
+/// The wait that the open log says, `None` when it says none.
+fn read_wait(file: &mut File) -> io::Result<Option<WaitRecord>> {
+    if file.metadata()?.len() != WAIT_BYTES as u64 {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; WAIT_BYTES];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut bytes)?;
+    WaitRecord::decode(&bytes).map(Some)
+}
+
 /// Whether the record of `view` at `offset` ends what the open log's marker says. "No
 /// log was found" ends with any record. "This key starts new" ends with the first
 /// signature or an abstention; a floor keeps it.
@@ -2441,6 +2587,33 @@ impl VoteLogWriter for FileVoteLog {
     fn record_timeout(&self, view: u64) -> ConsensusResult<()> {
         // A separate abort point: the vote kill tools keep matching votes only.
         self.record_at(VOTE_LOG_TIMEOUT_OFFSET, view, "timeout_persisted", None)
+    }
+
+    fn begin_wait(&self, least: u64) -> ConsensusResult<()> {
+        self.wait_with(least, 0).map_err(map_io_err)
+    }
+
+    fn raise_least_floor(&self, floor: u64) -> ConsensusResult<()> {
+        self.wait_with(floor, 0).map_err(map_io_err)
+    }
+
+    fn raise_own_view(&self, view: u64) -> ConsensusResult<()> {
+        self.wait_with(0, view).map_err(map_io_err)
+    }
+
+    fn end_wait(&self, floor: u64, commit: &QuorumCertificate) -> ConsensusResult<()> {
+        let count = load_wait(&self.path)
+            .map_err(map_io_err)?
+            .map_or(0, |wait| wait.count);
+        let state = SignerState {
+            floor,
+            lock_view: commit.view,
+            lock_hash: commit.block_hash,
+            base: floor,
+            count,
+        };
+        store_signer_state(&self.path, &state).map_err(map_io_err)?;
+        self.record_vote_floor(floor)
     }
 
     fn record_vote_floor(&self, view: u64) -> ConsensusResult<()> {

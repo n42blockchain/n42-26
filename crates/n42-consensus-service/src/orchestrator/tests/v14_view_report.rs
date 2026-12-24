@@ -25,6 +25,7 @@ mod arrived;
 mod halts;
 mod lock_alone;
 mod lost_records;
+mod wait_log;
 mod withheld_certificate;
 
 const N: u8 = 4;

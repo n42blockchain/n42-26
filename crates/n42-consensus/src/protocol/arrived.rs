@@ -35,6 +35,8 @@ pub(crate) struct Abstention {
     /// The highest view of a Vote, CommitVote or Proposal of this key that
     /// came back.
     pub(super) own_vote_view: ViewNumber,
+    /// One of the two views above is not on the disk yet. Nothing ends until it is.
+    pub(super) own_view_unwritten: bool,
 }
 
 impl Abstention {
@@ -110,13 +112,35 @@ impl ConsensusEngine {
         };
         if view > *known {
             *known = view;
+            self.abstention.own_view_unwritten = true;
+            self.write_own_views();
             tracing::info!(target: "n42::cl::rejoin", view, vote, "abstaining: a message signed by this key came back");
         }
     }
 
+    /// Writes the views of [`Self::note_own_signed_view`] if they are not on the disk.
+    /// Returns whether they are.
+    pub(super) fn write_own_views(&mut self) -> bool {
+        if self.abstention.own_view_unwritten {
+            let written = self
+                .vote_log
+                .raise_own_view(self.abstention.own_vote_view)
+                .and_then(|()| {
+                    self.vote_log
+                        .raise_least_floor(self.abstention.own_timeout_view)
+                });
+            if let Err(error) = &written {
+                tracing::error!(target: "n42::cl::rejoin", %error, "abstaining: the view of a message signed by this key was not written; the wait does not end before it is");
+            }
+            self.abstention.own_view_unwritten = written.is_err();
+        }
+        !self.abstention.own_view_unwritten
+    }
+
     /// The view that a commit must lie above to end the abstention: the
     /// collected floor or a higher vote of this key. `None` when nothing is
-    /// collected or the node does not abstain.
+    /// collected or the node does not abstain: without a floor nothing ends it, for
+    /// this key may have signed above every message of its own that came back.
     pub(super) fn floor_for_the_end(&self) -> Option<ViewNumber> {
         self.collected_floor
             .filter(|_| self.round_state.abstaining())

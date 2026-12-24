@@ -65,6 +65,42 @@ a member can do better, since its lock is whole.
 Tests, all in `v14_view_report/lock_alone.rs`; the order of the checks in the node's start is held by
 `a_start_with_a_lost_file_keeps_the_lock_and_the_view_bound`.
 
+## Step 4: what the vote log holds during a wait
+
+While a member waits, `vote_log.bin` has a long form of 104 bytes (`wait_record.rs`), written as a whole by a temporary file,
+a sync, a rename and a sync of the directory.
+
+| Bytes | Field |
+|---|---|
+| 0..24 | the last vote, commit vote and Timeout, kept |
+| 24..32 | 2^64 - 1, "no floor in force" |
+| 32..40 | the marker `N42WAIT1` |
+| 40..44 | version 1; the reason (1 lost, 2 no own signature, 3 an own message heard); bits: 1 a message was lost unchecked, 2 the marker of a new key lay here |
+| 44..52 | the GIVEN floor, 0 for none |
+| 52..60 | the LEAST value of any later floor |
+| 60..68 | the highest own message that asks for a commit above it |
+| 68..72 | how often the key was heard elsewhere |
+| 72..104 | blake3 of the bytes before |
+
+- **A floor collected from reports is only a least value on the disk.** After a restart it is collected anew, not below the
+  old one, and no commit ends the wait by it: the messages that had come before the stop are gone, and one of them may have
+  shown a higher view of this key. A given floor has a field of its own; nothing writes it yet.
+- The floor is on the disk before the engine takes it. If that write fails, the round is asked again.
+- An own message that came back is on the disk too. Alone it ends nothing: it shows a view that the key signed in, not that it
+  signed nowhere above. With a floor, the commit lies above both, after a restart as before it.
+- While the log has this form it takes no vote, commit vote or Timeout. That stands behind the engine, which signs nothing.
+- `signer_state.bin` is written before the end: the floor, the view and block of the lock that ended the wait. The end itself
+  is one rename to the ordinary log. A stop before it leaves a wait.
+- A log of another length, or with a marker, version, reason, bit or checksum that is not known refuses the start. A version
+  that does not know the form refuses it by its length.
+- The least value also covers what an earlier wait ended with, and the views in the log itself.
+
+Not chosen: a second file beside the short log. Two files can disagree after a stop, and a version that knows only the log
+would go on by it.
+
+Tests: `v14_view_report/wait_log.rs`. Two of them start a child process: one is stopped at each write of the beginning, the
+collected floor and the end; the other is killed while it waits.
+
 ## State
 
-Steps 1 to 3 are done. Next: the file form of a wait, so that a floor and the reason of a wait outlive a restart.
+Steps 1 to 4 are done. Next: floor 0 in one write, and what lies beside it.
