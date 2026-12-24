@@ -147,12 +147,20 @@ const DEFAULT_BLOCK_DIRECT_QUEUE_DEPTH: usize = 64;
 const MAX_BLOCK_DIRECT_RETRIES: u8 = 2;
 
 /// A Gov5 block body kept for block-by-hash requests.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ServedGov5Block {
-    rlp: Vec<u8>,
+    rlp: Arc<Vec<u8>>,
     /// Whether the body was decoded and checked against its header. Bodies
     /// observed on the hot path are checked only when a peer asks for them.
     verified: bool,
+    /// The last different body that came while this one was unchecked.
+    other: Option<Arc<Vec<u8>>>,
+}
+
+impl ServedGov5Block {
+    fn bytes(&self) -> usize {
+        self.rlp.len() + self.other.as_ref().map_or(0, |other| other.len())
+    }
 }
 
 /// Checks a body as a fetch by hash does, then puts it into the serve cache.
@@ -165,20 +173,23 @@ fn cache_gov5_served_block(
 ) -> Result<B256, Gov5BlockError> {
     let hash = attributable_hash(rlp).ok_or(Gov5BlockError::InvalidRlp)?;
     crate::gov5_block::glance_at_block(rlp, expected_hash.unwrap_or(hash))?;
-    let rlp = block_topic::decode_fetched(rlp)?;
-    let verified = true;
-    insert_served_gov5_block(blocks, order, hash, ServedGov5Block { rlp, verified });
+    let block = ServedGov5Block {
+        rlp: block_topic::decode_fetched(rlp)?.into(),
+        verified: true,
+        other: None,
+    };
+    insert_served_gov5_block(blocks, order, hash, block);
     Ok(hash)
 }
 
 /// Retain a block seen on gossip, a direct push or the local broadcast without
 /// decoding its transactions: the node imports it through its own path, and
-/// the body is checked by [`servable_gov5_block`] only if a peer requests it.
+/// the body is checked only if a peer requests it.
 /// The first body retained for a hash is kept while it is the only one seen.
-/// A different body for the same hash settles the matter at once: the held
-/// one is decoded, kept if it passes and replaced by the new unchecked copy if
-/// it does not, so a corrupt body that arrived first cannot keep the honest
-/// one out. Identical copies, the usual case, cost one comparison.
+/// A different body for the same hash waits beside it until the held one is
+/// decoded: it takes its place if that one is wrong, so a corrupt body that
+/// arrived first cannot keep the honest one out. Identical copies, the usual
+/// case, cost one comparison.
 fn cache_gov5_served_block_unverified(
     blocks: &mut HashMap<B256, ServedGov5Block>,
     order: &mut VecDeque<B256>,
@@ -191,17 +202,13 @@ fn cache_gov5_served_block_unverified(
             order,
             hash,
             ServedGov5Block {
-                rlp: rlp.to_vec(),
-                verified: false,
+                rlp: rlp.to_vec().into(),
+                ..Default::default()
             },
         ),
-        Some(held) if !held.verified && held.rlp != rlp => {
-            if decode_wire_block_rlp(&held.rlp).is_ok() {
-                held.verified = true;
-            } else {
-                held.rlp = rlp.to_vec();
-                evict_served_gov5_blocks_over(blocks, order, MAX_SERVED_GOV5_BLOCK_BYTES);
-            }
+        Some(held) if !held.verified && *held.rlp != rlp => {
+            held.other = Some(rlp.to_vec().into());
+            evict_served_gov5_blocks_over(blocks, order, MAX_SERVED_GOV5_BLOCK_BYTES);
         }
         Some(_) => {}
     }
@@ -233,13 +240,13 @@ fn evict_served_gov5_blocks_over(
     order: &mut VecDeque<B256>,
     budget: usize,
 ) {
-    let mut held: usize = blocks.values().map(|block| block.rlp.len()).sum();
+    let mut held: usize = blocks.values().map(ServedGov5Block::bytes).sum();
     while held > budget && order.len() > 1 {
         let Some(oldest) = order.pop_front() else {
             break;
         };
         if let Some(dropped) = blocks.remove(&oldest) {
-            held -= dropped.rlp.len();
+            held -= dropped.bytes();
         }
     }
     crate::mem_stats::SERVED_GOV5_BLOCKS
@@ -248,25 +255,48 @@ fn evict_served_gov5_blocks_over(
         .store(held as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The body to answer a block-by-hash request with, or empty. An unchecked
-/// body is decoded first; one that fails is dropped so it is never served.
+/// Ends the check of `body`, held for `hash`, unless another one took its place.
+/// A wrong one gives way to the other body that came meanwhile, if there is one.
+fn settle_served_gov5_block(
+    blocks: &mut HashMap<B256, ServedGov5Block>,
+    order: &mut VecDeque<B256>,
+    hash: &B256,
+    body: &Arc<Vec<u8>>,
+    good: bool,
+) {
+    let Some(held) = blocks.get_mut(hash) else {
+        return;
+    };
+    if !Arc::ptr_eq(&held.rlp, body) {
+        return;
+    }
+    let other = held.other.take();
+    if good {
+        held.verified = true;
+    } else if let Some(other) = other {
+        held.rlp = other;
+    } else {
+        blocks.remove(hash);
+        order.retain(|retained| retained != hash);
+    }
+}
+
+/// The body to answer a block-by-hash request with. An unchecked one is decoded
+/// first; one that fails is dropped so it is never served.
 fn servable_gov5_block(
     blocks: &mut HashMap<B256, ServedGov5Block>,
     order: &mut VecDeque<B256>,
     hash: &B256,
-) -> Vec<u8> {
-    let Some(block) = blocks.get_mut(hash) else {
-        return Vec::new();
-    };
-    if !block.verified {
-        if decode_wire_block_rlp(&block.rlp).is_err() {
-            blocks.remove(hash);
-            order.retain(|retained| retained != hash);
-            return Vec::new();
+) -> Option<Arc<Vec<u8>>> {
+    loop {
+        let held = blocks.get(hash)?;
+        let body = held.rlp.clone();
+        if held.verified {
+            return Some(body);
         }
-        block.verified = true;
+        let good = decode_wire_block_rlp(&body).is_ok();
+        settle_served_gov5_block(blocks, order, hash, &body, good);
     }
-    block.rlp.clone()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3457,11 +3487,16 @@ impl NetworkService {
     }
 
     fn retain_gov5_served_block_unverified(&mut self, rlp: &[u8]) -> Result<B256, Gov5BlockError> {
-        cache_gov5_served_block_unverified(
+        let hash = cache_gov5_served_block_unverified(
             &mut self.gov5_served_blocks,
             &mut self.gov5_served_block_order,
             rlp,
-        )
+        )?;
+        let held = self.gov5_served_blocks.get(&hash);
+        if held.is_some_and(|held| held.other.is_some()) {
+            self.settle_two_bodies(hash);
+        }
+        Ok(hash)
     }
 
     fn handle_gossipsub_message(
@@ -4804,54 +4839,7 @@ impl NetworkService {
                     },
                 ..
             } => {
-                let response = servable_gov5_block(
-                    &mut self.gov5_served_blocks,
-                    &mut self.gov5_served_block_order,
-                    &request.block_hash,
-                );
-                let found = !response.is_empty();
-                let has_storage = !found && self.gov5_canonical_blocks.is_some();
-                if self
-                    .swarm
-                    .behaviour_mut()
-                    .gov5_block_by_hash
-                    .send_response(
-                        channel,
-                        Gov5BlockByHashResponse {
-                            rlp: response,
-                            fork_digest: self
-                                .gov5_status
-                                .map(|s| {
-                                    s.genesis_hash.as_slice()[..4]
-                                        .try_into()
-                                        .expect("four genesis bytes")
-                                })
-                                .unwrap_or_default(),
-                            fallback: if found {
-                                None
-                            } else {
-                                self.gov5_canonical_blocks
-                                    .clone()
-                                    .map(|r| (r, request.block_hash))
-                            },
-                        },
-                    )
-                    .is_err()
-                {
-                    tracing::warn!(%peer, block_hash = %request.block_hash, "failed to answer Gov5 block-by-hash request");
-                } else {
-                    metrics::counter!(
-                        "n42_gov5_block_fetch_responses_total",
-                        "result" => if found { "found" } else if has_storage { "storage" } else { "missing" }
-                    )
-                    .increment(1);
-                    tracing::debug!(
-                        %peer,
-                        block_hash = %request.block_hash,
-                        found,
-                        "answered Gov5 block-by-hash request"
-                    );
-                }
+                self.serve_gov5_block(peer, request.block_hash, channel);
             }
             libp2p::request_response::Event::Message {
                 peer,
@@ -4862,7 +4850,8 @@ impl NetworkService {
                     },
                 ..
             } => {
-                self.take_fetched_block(peer, request_id, response.rlp);
+                let rlp = Arc::unwrap_or_clone(response.rlp);
+                self.take_fetched_block(peer, request_id, rlp);
             }
             libp2p::request_response::Event::OutboundFailure {
                 peer,
@@ -8861,7 +8850,7 @@ mod tests {
             ));
         }
         assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[&hash].rlp, rlp);
+        assert_eq!(*blocks[&hash].rlp, rlp);
         assert_eq!(order, VecDeque::from([hash]));
     }
 
@@ -8880,7 +8869,7 @@ mod tests {
         *corrupt.last_mut().unwrap() = 0x80;
         assert_eq!(attributable_hash(&corrupt), Some(hash));
         assert!(cache_gov5_served_block(&mut blocks, &mut order, &corrupt, Some(hash)).is_err());
-        assert_eq!(blocks[&hash].rlp, rlp);
+        assert_eq!(*blocks[&hash].rlp, rlp);
         assert_eq!(order, VecDeque::from([hash]));
     }
 
@@ -8895,24 +8884,25 @@ mod tests {
         // dropped instead of served.
         let hash = cache_gov5_served_block_unverified(&mut blocks, &mut order, &corrupt).unwrap();
         assert!(!blocks[&hash].verified);
-        assert!(servable_gov5_block(&mut blocks, &mut order, &hash).is_empty());
+        assert!(servable_gov5_block(&mut blocks, &mut order, &hash).is_none());
         assert!(blocks.is_empty() && order.is_empty());
-        // A corrupt body that arrived first gives way to a different copy,
-        // and that copy, once it is the one held, is not displaced in turn.
-        cache_gov5_served_block_unverified(&mut blocks, &mut order, &corrupt).unwrap();
+        // Of a corrupt body and a good one the good one is served, whichever
+        // came first, and is not displaced in turn.
+        for (first, second) in [(&corrupt, &rlp), (&rlp, &corrupt)] {
+            for body in [first, second] {
+                cache_gov5_served_block_unverified(&mut blocks, &mut order, body).unwrap();
+            }
+            assert_eq!(blocks[&hash].bytes(), 2 * rlp.len());
+            let served = servable_gov5_block(&mut blocks, &mut order, &hash);
+            assert_eq!(*served.unwrap(), rlp);
+            cache_gov5_served_block_unverified(&mut blocks, &mut order, &corrupt).unwrap();
+            assert_eq!(*blocks[&hash].rlp, rlp);
+            assert!(blocks[&hash].verified && blocks[&hash].other.is_none());
+            assert_eq!(order, VecDeque::from([hash]));
+            blocks.clear();
+            order.clear();
+        }
         cache_gov5_served_block_unverified(&mut blocks, &mut order, &rlp).unwrap();
-        assert_eq!(blocks[&hash].rlp, rlp);
-        cache_gov5_served_block_unverified(&mut blocks, &mut order, &corrupt).unwrap();
-        assert_eq!(blocks[&hash].rlp, rlp);
-        assert!(blocks[&hash].verified);
-        assert_eq!(order, VecDeque::from([hash]));
-        assert_eq!(servable_gov5_block(&mut blocks, &mut order, &hash), rlp);
-        blocks.clear();
-        order.clear();
-        // A good body is served once checked and stays verified.
-        cache_gov5_served_block_unverified(&mut blocks, &mut order, &rlp).unwrap();
-        assert_eq!(servable_gov5_block(&mut blocks, &mut order, &hash), rlp);
-        assert!(blocks[&hash].verified);
         // A checked fetch response replaces an unchecked body.
         let other = served_block_fixture(2);
         let other_hash =

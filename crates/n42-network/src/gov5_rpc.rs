@@ -619,7 +619,7 @@ pub struct Gov5BlockByHashRequest {
 
 #[derive(Clone, Debug, Default)]
 pub struct Gov5BlockByHashResponse {
-    pub rlp: Vec<u8>,
+    pub rlp: Arc<Vec<u8>>,
     pub fork_digest: [u8; 4],
     /// Local response source only; never serialized on the wire.
     pub fallback: Option<(Gov5CanonicalBlockReader, B256)>,
@@ -1429,7 +1429,7 @@ impl request_response::Codec for Gov5BlockByHashCodec {
     {
         let encoded = read_bounded(io, MAX_SNAPPY_FRAME_SIZE).await?;
         Ok(Gov5BlockByHashResponse {
-            rlp: decode_chunked_block(&encoded)?,
+            rlp: decode_chunked_block(&encoded)?.into(),
             ..Default::default()
         })
     }
@@ -1484,7 +1484,8 @@ impl request_response::Codec for Gov5BlockByHashCodec {
                     }
                     io::Error::other(error)
                 })?
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into();
         }
         if response.rlp.is_empty() {
             // Gov5's first response byte is its RPC status. A non-zero status
@@ -1777,7 +1778,7 @@ mod tests {
             &protocol,
             &mut writer,
             Gov5BlockByHashResponse {
-                rlp: b"block-rlp".to_vec(),
+                rlp: b"block-rlp".to_vec().into(),
                 ..Default::default()
             },
         ))
@@ -1791,7 +1792,7 @@ mod tests {
         futures::executor::block_on(Gov5BlockByHashCodec.write_response(
             &protocol,
             &mut miss,
-            Gov5BlockByHashResponse { rlp: Vec::new(), ..Default::default() },
+            Gov5BlockByHashResponse::default(),
         ))
         .unwrap();
         assert!(decode_chunked_block(&miss.into_inner()).is_err());
@@ -1812,7 +1813,7 @@ mod tests {
         futures::executor::block_on(Gov5BlockByHashCodec.write_response(
             &protocol,
             &mut wire,
-            Gov5BlockByHashResponse { rlp: large.clone(), ..Default::default() },
+            Gov5BlockByHashResponse { rlp: large.clone().into(), ..Default::default() },
         ))
         .unwrap();
         let decoded = futures::executor::block_on(
@@ -1820,7 +1821,7 @@ mod tests {
                 .read_response(&protocol, &mut futures::io::Cursor::new(wire.into_inner())),
         )
         .unwrap();
-        assert_eq!(decoded.rlp, large);
+        assert_eq!(*decoded.rlp, large);
     }
 
     #[test]
