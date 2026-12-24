@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -271,6 +272,28 @@ fn encode_frame(record: &JournalRecord) -> io::Result<Vec<u8>> {
     frame.extend_from_slice(blake3::hash(&payload).as_bytes());
     frame.extend_from_slice(&payload);
     Ok(frame)
+}
+
+/// Longest single read of [`FileAt`]: a file system may hold a write to the
+/// same file for as long as one read lasts.
+const READ_STEP: usize = 1 << 20;
+
+/// Reads a file from `at` on without its shared position.
+struct FileAt<'a> {
+    file: &'a File,
+    at: u64,
+    /// How a read of the file failed.
+    failed: Option<io::ErrorKind>,
+}
+
+impl Read for FileAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let step = buf.len().min(READ_STEP);
+        let read = self.file.read_at(&mut buf[..step], self.at);
+        let read = read.inspect_err(|error| self.failed = Some(error.kind()))?;
+        self.at += read as u64;
+        Ok(read)
+    }
 }
 
 /// Reads the frame at the reader's position. `Ok(None)` at a clean end of
@@ -860,13 +883,47 @@ impl BlockJournal {
         }
     }
 
-    /// The durable record of `hash`, for serving peers.
+    /// The durable record of `hash`, for serving peers. The lock is held for
+    /// its place only, not for the read.
     pub fn get(&self, hash: &B256) -> io::Result<Option<JournalRecord>> {
-        let mut inner = self.lock();
-        let Some(meta) = inner.durable.get(hash).copied() else {
+        let Some((file, meta)) = self.place(hash)? else {
             return Ok(None);
         };
-        Self::read_at(&mut inner, meta).map(Some)
+        self.read_placed(hash, &file, meta)
+    }
+
+    fn place(&self, hash: &B256) -> io::Result<Option<(File, DurableMeta)>> {
+        let inner = self.lock();
+        let placed = |meta: &DurableMeta| Ok((inner.file.try_clone()?, *meta));
+        inner.durable.get(hash).map(placed).transpose()
+    }
+
+    /// Reads the frame at `meta`. A compaction leaves the file behind `file`
+    /// as it was; after a truncation other frames may stand there, which the
+    /// checksum and the hash of the record tell. `None` for a record that was
+    /// dropped or moved meanwhile, `InvalidData` for a damaged one.
+    fn read_placed(
+        &self,
+        hash: &B256,
+        file: &File,
+        meta: DurableMeta,
+    ) -> io::Result<Option<JournalRecord>> {
+        let mut reader = FileAt {
+            file,
+            at: meta.offset,
+            failed: None,
+        };
+        let reason = match read_frame(&mut reader, meta.len) {
+            Ok(Some((record, _))) if record.block_hash == *hash => return Ok(Some(record)),
+            Ok(_) => "the frame holds another block".to_string(),
+            Err(reason) => reason,
+        };
+        let now = self.lock().durable.get(hash).copied();
+        if now.is_none_or(|now| now.offset != meta.offset) {
+            return Ok(None);
+        }
+        let kind = reader.failed.unwrap_or(io::ErrorKind::InvalidData);
+        Err(io::Error::new(kind, reason))
     }
 
     /// Every live record in height order (then view), for restart replay.
@@ -909,12 +966,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn execution(
-        parent: B256,
-        hash: B256,
-        number: u64,
-        txs: usize,
-    ) -> ExecutionData {
+    pub(crate) fn execution(parent: B256, hash: B256, number: u64, txs: usize) -> ExecutionData {
         ExecutionData::new(
             ExecutionPayload::V1(ExecutionPayloadV1 {
                 parent_hash: parent,
@@ -1001,6 +1053,79 @@ pub(crate) mod tests {
         );
         assert_eq!(record.block_data, *data);
         assert_eq!(journal.records().unwrap(), vec![record]);
+    }
+
+    /// A record placed before a rewrite or a truncation is read as it was or
+    /// not at all, and a damaged one is an error.
+    #[test]
+    fn a_read_beside_a_rewrite_gives_the_record_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, _) = open(dir.path());
+        let chain = persisted(&[h(0)]);
+        journal.set_persisted_chain(chain.clone());
+        let append = |parent: u8, hash: u8| {
+            journal.stage_data(h(hash), 1, block_data(h(parent), h(hash), hash.into(), 1));
+            journal.ensure_durable(h(hash)).unwrap();
+        };
+        append(0, 1);
+        append(1, 2);
+        let read = |hash: u8, (file, meta): &(File, DurableMeta)| {
+            journal.read_placed(&h(hash), file, *meta)
+        };
+
+        // The rewrite moves the second record; the old file still holds it.
+        let placed = journal.place(&h(2)).unwrap().unwrap();
+        chain.0.lock().unwrap().push(h(1));
+        let mut inner = journal.lock();
+        BlockJournal::prune(&mut inner, Some(&*chain));
+        journal.rewrite_live(&mut inner).unwrap();
+        assert_ne!(inner.durable[&h(2)].offset, placed.1.offset);
+        drop(inner);
+        assert_eq!(read(2, &placed).unwrap().unwrap().number, 2);
+        assert_eq!(journal.get(&h(2)).unwrap().unwrap().number, 2);
+
+        // The truncation drops it, and another one of its length follows.
+        let placed = journal.place(&h(2)).unwrap().unwrap();
+        chain.0.lock().unwrap().push(h(2));
+        journal.maybe_compact().unwrap();
+        assert!(read(2, &placed).unwrap().is_none(), "nothing there");
+        append(2, 3);
+        assert_eq!(journal.place(&h(3)).unwrap().unwrap().1.len, placed.1.len);
+        assert!(read(2, &placed).unwrap().is_none(), "another block there");
+        assert!(journal.get(&h(2)).unwrap().is_none());
+
+        let placed = journal.place(&h(3)).unwrap().unwrap();
+        placed.0.write_at(&[0xff; 4], placed.1.len - 4).unwrap();
+        let damaged = journal.get(&h(3)).unwrap_err();
+        assert_eq!(damaged.kind(), io::ErrorKind::InvalidData);
+        // A handle that cannot be read is no damage.
+        let closed = OpenOptions::new().write(true).open(journal.path()).unwrap();
+        let failed = read(3, &(closed, placed.1)).unwrap_err();
+        assert_ne!(failed.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// The lock is free while a large record is read.
+    #[test]
+    fn the_journal_is_free_while_a_record_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, _) = open(dir.path());
+        journal.set_persisted_chain(persisted(&[h(0)]));
+        journal.note_lineage(h(1), h(0), 1);
+        journal.stage_data(h(1), 1, Arc::new(vec![7; 32 << 20]));
+        journal.ensure_durable(h(1)).unwrap();
+        let (mut free, mut held) = (0u32, 0u32);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| journal.get(&h(1)).unwrap().unwrap());
+            while !reader.is_finished() {
+                match journal.inner.try_lock() {
+                    Ok(_) => free += 1,
+                    Err(_) => held += 1,
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            assert_eq!(reader.join().unwrap().block_data.len(), 32 << 20);
+        });
+        assert!(free > 9 * held, "free {free}, held {held}");
     }
 
     #[test]

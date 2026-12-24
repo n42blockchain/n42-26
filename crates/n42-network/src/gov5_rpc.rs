@@ -1,6 +1,6 @@
 use alloy_primitives::B256;
 use futures::prelude::*;
-use libp2p::{StreamProtocol, request_response};
+use libp2p::{PeerId, StreamProtocol, request_response};
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -42,6 +42,7 @@ pub const MAX_GOV5_RANGE_RESPONSE_BYTES: usize =
 const GOV5_RANGE_REQUEST_SSZ_LEN: usize = 52;
 type Gov5BestBlockNumber = dyn Fn() -> Result<u64, String> + Send + Sync;
 type Gov5BlockRlpByHash = dyn Fn(B256) -> Result<Option<Vec<u8>>, String> + Send + Sync;
+type Gov5KeptBody = dyn Fn(Option<PeerId>, B256) -> Option<Arc<Vec<u8>>> + Send + Sync;
 type Gov5BlockRlpByNumber = dyn Fn(u64) -> Result<Option<Vec<u8>>, String> + Send + Sync;
 type Gov5BlockRlpsByRange =
     dyn Fn(std::ops::RangeInclusive<u64>) -> Result<Vec<Vec<u8>>, String> + Send + Sync;
@@ -70,6 +71,8 @@ pub(crate) const GOV5_RANGE_BATCH_BLOCKS: u64 = 32;
 pub struct Gov5CanonicalBlockReader {
     best_block_number: Arc<Gov5BestBlockNumber>,
     block_rlp_by_hash: Option<Arc<Gov5BlockRlpByHash>>,
+    /// Bodies held apart from the canonical chain, for by-hash replies only.
+    kept_body: Option<Arc<Gov5KeptBody>>,
     block_rlp_by_number: Arc<Gov5BlockRlpByNumber>,
     /// Contiguous blocks from the start of the range up to the first missing
     /// one, all read from one consistent view.
@@ -104,6 +107,7 @@ impl Gov5CanonicalBlockReader {
         Self {
             best_block_number: Arc::new(best_block_number),
             block_rlp_by_hash: None,
+            kept_body: None,
             block_rlp_by_number,
             header_rlps_by_range: None,
             canonical_number_of: None,
@@ -136,6 +140,7 @@ impl Gov5CanonicalBlockReader {
         Self {
             best_block_number: Arc::new(best_block_number),
             block_rlp_by_hash: None,
+            kept_body: None,
             block_rlp_by_number: Arc::new(move |number| {
                 Ok(per_range(number..=number)?.into_iter().next())
             }),
@@ -252,6 +257,27 @@ impl Gov5CanonicalBlockReader {
         let block = crate::gov5_block::decode_wire_block_rlp(&rlp).map_err(|e| e.to_string())?;
         if block.block_hash != hash { return Err("stored block differs from requested hash".into()) }
         Ok(Some(rlp))
+    }
+
+    /// Installs the source asked by hash after the canonical chain. It
+    /// returns bodies checked against the hash asked for, and is told the listed
+    /// peer that asks, `None` for any other.
+    pub fn with_kept_body<R>(mut self, reader: R) -> Self
+    where
+        R: Fn(Option<PeerId>, B256) -> Option<Arc<Vec<u8>>> + Send + Sync + 'static,
+    {
+        self.kept_body = Some(Arc::new(reader));
+        self
+    }
+
+    /// The body that answers `whose` request for `hash`: the canonical block,
+    /// else the one kept apart.
+    pub fn block_rlp_for(&self, whose: Option<PeerId>, hash: B256) -> Result<Option<Arc<Vec<u8>>>, String> {
+        if let Some(rlp) = self.block_rlp_by_hash(hash)? {
+            return Ok(Some(Arc::new(rlp)));
+        }
+        let kept = self.kept_body.as_ref().and_then(|kept| kept(whose, hash));
+        Ok(kept.filter(|rlp| rlp.len() <= MAX_GOV5_BLOCK_SIZE))
     }
 
     pub fn best_block_number(&self) -> Result<u64, String> {
@@ -622,7 +648,7 @@ pub struct Gov5BlockByHashResponse {
     pub rlp: Arc<Vec<u8>>,
     pub fork_digest: [u8; 4],
     /// Local response source only; never serialized on the wire.
-    pub fallback: Option<(Gov5CanonicalBlockReader, B256)>,
+    pub fallback: Option<(Gov5CanonicalBlockReader, Option<PeerId>, B256)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1457,9 +1483,9 @@ impl request_response::Codec for Gov5BlockByHashCodec {
     {
         let mut response = response;
         if response.rlp.is_empty()
-            && let Some((reader, hash)) = response.fallback.take()
+            && let Some((reader, whose, hash)) = response.fallback.take()
         {
-            let lookup = move || reader.block_rlp_by_hash(hash);
+            let lookup = move || reader.block_rlp_for(whose, hash);
             let result = if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::task::spawn_blocking(lookup)
                     .await
@@ -1484,8 +1510,7 @@ impl request_response::Codec for Gov5BlockByHashCodec {
                     }
                     io::Error::other(error)
                 })?
-                .unwrap_or_default()
-                .into();
+                .unwrap_or_default();
         }
         if response.rlp.is_empty() {
             // Gov5's first response byte is its RPC status. A non-zero status
@@ -1746,7 +1771,7 @@ mod tests {
         let mut wire = futures::io::Cursor::new(Vec::new());
         Gov5BlockByHashCodec.write_response(
             &StreamProtocol::new(GOV5_BLOCK_BY_HASH_PROTOCOL), &mut wire,
-            Gov5BlockByHashResponse { fallback: Some((reader, hash)), fork_digest: [1,2,3,4], ..Default::default() }
+            Gov5BlockByHashResponse { fallback: Some((reader, None, hash)), fork_digest: [1,2,3,4], ..Default::default() }
         ).await.unwrap();
         let wire = wire.into_inner();
         assert_eq!(&wire[1..5], &[1,2,3,4]);
@@ -1768,6 +1793,21 @@ mod tests {
         assert!(failed.block_rlp_by_hash(hash).is_err());
         let absent = Gov5CanonicalBlockReader::new(|| Ok(0), |_| Ok(None));
         assert!(absent.block_rlp_by_hash(hash).unwrap().is_none());
+    }
+
+    /// A body kept apart answers its hash, and no range, number or header.
+    #[test]
+    fn a_kept_body_answers_by_hash_only() {
+        let (hash, rlp) = range_block(1, B256::ZERO);
+        let kept = Arc::new(rlp.clone());
+        let reader = Gov5CanonicalBlockReader::new(|| Ok(1), |_| Ok(None))
+            .with_kept_body(move |_, wanted| (wanted == hash).then(|| Arc::clone(&kept)));
+        let peer = Some(PeerId::random());
+        assert_eq!(*reader.block_rlp_for(peer, hash).unwrap().unwrap(), rlp);
+        assert!(reader.block_rlp_for(peer, B256::ZERO).unwrap().is_none());
+        assert!(reader.block_rlps_by_range(0..=2).unwrap().is_empty());
+        assert!(reader.header_rlps_by_range(0..=2).unwrap().is_empty());
+        assert!(reader.block_rlp_by_number(1).unwrap().is_none());
     }
 
     #[test]

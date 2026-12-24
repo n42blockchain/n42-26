@@ -4705,13 +4705,19 @@ fn main() {
                 #[cfg(not(feature = "test-hooks"))]
                 let _ = gossip_oversize;
                 if h2_v4_participant {
-                    net_service.set_gov5_canonical_block_reader(gov5_committed_block_reader(
+                    let mut reader = gov5_committed_block_reader(
                         full_node.provider.clone(),
                         snapshot
                             .as_ref()
                             .map(|snapshot| snapshot.last_committed_qc.block_hash)
                             .filter(|hash| !hash.is_zero()),
-                    )?);
+                    )?;
+                    if let Some(journal) = block_journal.clone() {
+                        let bodies =
+                            n42_consensus_service::journal_bodies::JournalBodies::new(journal);
+                        reader = reader.with_kept_body(move |whose, hash| bodies.body(whose, hash));
+                    }
+                    net_service.set_gov5_canonical_block_reader(reader);
                 }
                 if profile1_unbound_validator
                     || (follower_mode

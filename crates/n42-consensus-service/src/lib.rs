@@ -24,6 +24,7 @@ pub mod exec_cache;
 pub mod fcu_tags;
 pub mod halt;
 pub mod fetch_backoff;
+pub mod journal_bodies;
 pub mod mem_stats;
 pub mod message_verifier;
 pub mod native_header_store;

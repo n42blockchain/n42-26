@@ -128,6 +128,8 @@ const MAX_SERVED_GOV5_BLOCKS: usize = 1024;
 /// a canonical block it no longer holds is answered from storage. This holds
 /// four blocks of the largest size and about 1,000 of 1,200 transfers.
 const MAX_SERVED_GOV5_BLOCK_BYTES: usize = 256 * 1024 * 1024;
+/// The last blocks published here, whose bodies give way to later own ones only.
+const OWN_SERVED_GOV5_BLOCKS: usize = 4;
 const GOV5_RANGE_BLOCKS_PER_SECOND: f64 = 1024.0;
 const GOV5_RANGE_BLOCKS_BURST: f64 = 4096.0;
 const MAX_PENDING_GOV5_RANGES: usize = 8;
@@ -155,6 +157,8 @@ struct ServedGov5Block {
     verified: bool,
     /// The last different body that came while this one was unchecked.
     other: Option<Arc<Vec<u8>>>,
+    /// One of the last [`OWN_SERVED_GOV5_BLOCKS`] published here.
+    own: bool,
 }
 
 impl ServedGov5Block {
@@ -176,20 +180,46 @@ fn cache_gov5_served_block(
     let block = ServedGov5Block {
         rlp: block_topic::decode_fetched(rlp)?.into(),
         verified: true,
-        other: None,
+        ..Default::default()
     };
     insert_served_gov5_block(blocks, order, hash, block);
     Ok(hash)
 }
 
-/// Retain a block seen on gossip, a direct push or the local broadcast without
-/// decoding its transactions: the node imports it through its own path, and
-/// the body is checked only if a peer requests it.
+/// Retains a block published here, in place of any other body under its hash.
+/// This node executed it, so it needs no check.
+fn cache_own_gov5_served_block(
+    blocks: &mut HashMap<B256, ServedGov5Block>,
+    order: &mut VecDeque<B256>,
+    rlp: &[u8],
+) -> Result<B256, Gov5BlockError> {
+    let hash = attributable_hash(rlp).ok_or(Gov5BlockError::InvalidRlp)?;
+    blocks.remove(&hash);
+    order.retain(|retained| *retained != hash);
+    let block = ServedGov5Block {
+        rlp: rlp.to_vec().into(),
+        verified: true,
+        own: true,
+        other: None,
+    };
+    let own = |hash: &&B256| blocks.get(*hash).is_some_and(|held| held.own);
+    let mut own = order.iter().rev().filter(own);
+    let last = own.nth(OWN_SERVED_GOV5_BLOCKS - 1).copied();
+    if let Some(held) = last.and_then(|hash| blocks.get_mut(&hash)) {
+        held.own = false;
+    }
+    insert_served_gov5_block(blocks, order, hash, block);
+    Ok(hash)
+}
+
+/// Retain a block of a direct push, or of the topic outside Profile 1, without
+/// decoding its transactions: the node imports it through its own path, and the
+/// body is checked only if a peer requests it.
 /// The first body retained for a hash is kept while it is the only one seen.
 /// A different body for the same hash waits beside it until the held one is
-/// decoded: it takes its place if that one is wrong, so a corrupt body that
-/// arrived first cannot keep the honest one out. Identical copies, the usual
-/// case, cost one comparison.
+/// decoded, and takes its place if that one is wrong. A checked body takes the
+/// place of an unchecked one. Identical copies, the usual case, cost one
+/// comparison.
 fn cache_gov5_served_block_unverified(
     blocks: &mut HashMap<B256, ServedGov5Block>,
     order: &mut VecDeque<B256>,
@@ -221,28 +251,32 @@ fn insert_served_gov5_block(
     hash: B256,
     block: ServedGov5Block,
 ) {
-    if !blocks.contains_key(&hash) {
-        if blocks.len() >= MAX_SERVED_GOV5_BLOCKS
-            && let Some(oldest) = order.pop_front()
-        {
-            blocks.remove(&oldest);
-        }
-        order.push_back(hash);
+    match blocks.get(&hash) {
+        // It is the block's own body, and nothing is better.
+        Some(held) if held.verified => return,
+        Some(_) => order.retain(|retained| *retained != hash),
+        None => {}
     }
+    order.push_back(hash);
     blocks.insert(hash, block);
     evict_served_gov5_blocks_over(blocks, order, MAX_SERVED_GOV5_BLOCK_BYTES);
 }
 
-/// Drops the oldest retained blocks until the bodies held fit in `budget`,
-/// always leaving the newest.
+/// Drops the oldest retained blocks until their number is within its bound and
+/// the bodies held fit in `budget`, always leaving the newest. The last own ones
+/// go for a newer own one only.
 fn evict_served_gov5_blocks_over(
     blocks: &mut HashMap<B256, ServedGov5Block>,
     order: &mut VecDeque<B256>,
     budget: usize,
 ) {
     let mut held: usize = blocks.values().map(ServedGov5Block::bytes).sum();
-    while held > budget && order.len() > 1 {
-        let Some(oldest) = order.pop_front() else {
+    while held > budget || blocks.len() > MAX_SERVED_GOV5_BLOCKS {
+        let own = |hash: &B256| blocks.get(hash).is_some_and(|held| held.own);
+        let older = order.len().saturating_sub(1);
+        let of_others = order.iter().take(older).position(|hash| !own(hash));
+        let oldest_own = (older > 0 && order.back().is_some_and(own)).then_some(0);
+        let Some(oldest) = of_others.or(oldest_own).and_then(|at| order.remove(at)) else {
             break;
         };
         if let Some(dropped) = blocks.remove(&oldest) {
@@ -3486,6 +3520,22 @@ impl NetworkService {
         )
     }
 
+    /// Retains a block whose header, roots and entries were checked here.
+    fn retain_checked_gov5_served_block(&mut self, rlp: &[u8]) -> Result<B256, Gov5BlockError> {
+        let hash = attributable_hash(rlp).ok_or(Gov5BlockError::InvalidRlp)?;
+        insert_served_gov5_block(
+            &mut self.gov5_served_blocks,
+            &mut self.gov5_served_block_order,
+            hash,
+            ServedGov5Block {
+                rlp: rlp.to_vec().into(),
+                verified: true,
+                ..Default::default()
+            },
+        );
+        Ok(hash)
+    }
+
     fn retain_gov5_served_block_unverified(&mut self, rlp: &[u8]) -> Result<B256, Gov5BlockError> {
         let hash = cache_gov5_served_block_unverified(
             &mut self.gov5_served_blocks,
@@ -6599,7 +6649,11 @@ impl NetworkService {
                     return;
                 };
 
-                if let Err(error) = self.retain_gov5_served_block_unverified(&rlp) {
+                if let Err(error) = cache_own_gov5_served_block(
+                    &mut self.gov5_served_blocks,
+                    &mut self.gov5_served_block_order,
+                    &rlp,
+                ) {
                     tracing::warn!(
                         target: "n42::interop::h2v4",
                         %error,
@@ -8939,6 +8993,52 @@ mod tests {
         evict_served_gov5_blocks_over(&mut blocks, &mut order, 0);
         assert_eq!(order, VecDeque::from([hashes[3]]));
         assert!(blocks.contains_key(&hashes[3]));
+    }
+
+    /// The last own bodies are neither replaced nor pushed out by those of others,
+    /// however many come; older own ones are as any other.
+    #[test]
+    fn an_own_body_gives_way_to_later_own_ones_only() {
+        let (mut blocks, mut order) = (HashMap::new(), VecDeque::new());
+        let of_a_peer = |blocks: &mut _, order: &mut _, rlp: &[u8]| {
+            cache_gov5_served_block_unverified(blocks, order, rlp).unwrap()
+        };
+        let own = served_block_fixture(1);
+        let mut wrong = own.clone();
+        *wrong.last_mut().unwrap() = 0x80;
+        let hash = of_a_peer(&mut blocks, &mut order, &wrong);
+        assert_eq!(
+            cache_own_gov5_served_block(&mut blocks, &mut order, &own).unwrap(),
+            hash
+        );
+        of_a_peer(&mut blocks, &mut order, &wrong);
+        assert_eq!(*blocks[&hash].rlp, own);
+        assert!(blocks[&hash].verified && blocks[&hash].other.is_none());
+        for number in 2..5 {
+            let last = of_a_peer(&mut blocks, &mut order, &served_block_fixture(number));
+            evict_served_gov5_blocks_over(&mut blocks, &mut order, 0);
+            assert_eq!(order, VecDeque::from([hash, last]));
+        }
+        for number in 5..=10 + MAX_SERVED_GOV5_BLOCKS as u64 {
+            of_a_peer(&mut blocks, &mut order, &served_block_fixture(number));
+        }
+        assert_eq!(blocks.len(), MAX_SERVED_GOV5_BLOCKS);
+        assert_eq!((order[0], *blocks[&hash].rlp == own), (hash, true));
+
+        let later: Vec<_> = (2_000..2_000 + OWN_SERVED_GOV5_BLOCKS as u64)
+            .map(|number| {
+                let rlp = served_block_fixture(number);
+                cache_own_gov5_served_block(&mut blocks, &mut order, &rlp).unwrap()
+            })
+            .collect();
+        let last = of_a_peer(&mut blocks, &mut order, &served_block_fixture(3_000));
+        evict_served_gov5_blocks_over(&mut blocks, &mut order, 0);
+        assert_eq!(order, [&later[..], &[last]].concat());
+        // Beyond the budget the own ones give way to a newer own one.
+        let newest = served_block_fixture(4_000);
+        let newest = cache_own_gov5_served_block(&mut blocks, &mut order, &newest).unwrap();
+        evict_served_gov5_blocks_over(&mut blocks, &mut order, 0);
+        assert_eq!(order, VecDeque::from([newest]));
     }
 
     #[test]
