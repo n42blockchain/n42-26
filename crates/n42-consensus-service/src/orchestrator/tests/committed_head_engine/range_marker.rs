@@ -205,6 +205,41 @@ async fn a_catch_up_goes_on_after_a_restart() {
     assert_eq!(known.map(|qc| qc.block_hash), Some(far));
 }
 
+/// The commit that the headers of a range reply carry is far above the first batch and has
+/// no place yet, because one header is not known here: it is in the file of the waiting
+/// commits when the reply was handled.
+#[tokio::test]
+async fn a_commit_in_a_range_reply_is_in_the_file_at_once() {
+    let chain = chain_with(7000, |_| true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut member = chain.member(dir.path(), 1, 1);
+    commit(&mut member.orch.engine, 1, chain.blocks[1].0);
+    member.deliver().await;
+    let peer = n42_network::PeerId::random();
+    let orch = &mut member.orch;
+    orch.note_range_peer_status(peer, TOP as u64);
+    let now = std::time::Instant::now();
+    assert!(orch.range_catchup.activate(1, TOP as u64, now));
+    orch.drive_range_catchup().await;
+    let (start, count) = std::iter::from_fn(|| member.lanes.0.try_recv().ok())
+        .chain(std::iter::from_fn(|| member.lanes.1.try_recv().ok()))
+        .find_map(|command| match command {
+            NetworkCommand::RequestGov5Range { start, count, .. } => Some((start, count)),
+            _ => None,
+        })
+        .unwrap();
+    let end = (start + count).min(TOP as u64 + 1) as usize;
+    let part = &chain.blocks[start as usize..end];
+    (part.iter().enumerate())
+        .filter(|(at, _)| *at != 48)
+        .for_each(|(_, block)| chain.sees(block));
+    let rlps = part.iter().map(|(_, rlp)| rlp.clone()).collect();
+    deliver_range_reply(orch, peer, start, rlps).await;
+    let waits = super::waiting_file::on_disk(dir.path());
+    let last = (end as u64 - 2, chain.blocks[end - 2].0);
+    assert_eq!(waits.last(), Some(&last));
+}
+
 /// A batch ends at the last block that a held header names as committed.
 #[tokio::test]
 async fn a_batch_ends_at_a_committed_block() {
@@ -224,8 +259,8 @@ async fn a_batch_ends_at_a_committed_block() {
 /// follows when a commit is placed.
 #[tokio::test]
 async fn blocks_without_a_placed_commit_are_executed_and_the_head_follows_it() {
-    for depth in [0, 4] {
-        let chain = chain_with(4000 + depth as u64, |_| false);
+    for (depth, handled) in [(0, true), (4, true), (0, false)] {
+        let chain = chain_with(4000 + depth as u64 + 10 * u64::from(handled), |_| false);
         let dir = tempfile::tempdir().unwrap();
         let mut member = chain.member(dir.path(), 1, 1);
         commit(&mut member.orch.engine, 1, chain.blocks[1].0);
@@ -237,9 +272,21 @@ async fn blocks_without_a_placed_commit_are_executed_and_the_head_follows_it() {
         assert_eq!(chain.number(member.orch.head_block_hash), 1);
         let top = qc(&member.orch.engine, TOP as u64, chain.blocks[TOP].0, true);
         member.orch.engine.offer_commit(&top);
-        member.orch.follow_committed_head().await;
+        if handled {
+            // The commit's own handler comes first.
+            member.orch.engine.enter_known_commit().unwrap();
+            member.orch.engine.recheck_committed_head().unwrap();
+            member.orch.follow_committed_head().await;
+            assert_eq!(chain.number(member.orch.head_block_hash), 1);
+            while let Ok(output) = member.orch.output_rx.try_recv() {
+                member.orch.handle_engine_output(output).await;
+            }
+        } else {
+            // It is above the view and not told yet.
+            member.orch.follow_committed_head().await;
+            assert_eq!(member.orch.head_block_number, TOP as u64);
+        }
         assert_eq!(chain.number(member.orch.head_block_hash), TOP);
-        assert_eq!(member.orch.head_block_number, TOP as u64);
         assert_eq!(marker_on_disk(dir.path()), chain.blocks[TOP].0);
         let told = member.el.fcu_heads().len();
         member.orch.follow_committed_head().await;

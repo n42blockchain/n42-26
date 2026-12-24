@@ -638,9 +638,15 @@ impl ConsensusService {
         let identity = self.h2_v4_identity;
         let fixed_set = self.profile1.as_ref().map(|gate| gate.validators());
         let mut shown = 0;
+        let mut commit = None;
         let mut verify = |qc: &H2QuorumCertificate| {
             let check = range_qc_check(engine, schedule, identity, fixed_set, qc);
             shown = shown.max(view_entered_on(qc, check));
+            if check == QcCheck::Verified
+                && (commit.as_ref()).is_none_or(|held: &H2QuorumCertificate| held.view < qc.view)
+            {
+                commit = Some(qc.clone());
+            }
             check
         };
         let report = self.range_catchup.on_reply(
@@ -651,6 +657,10 @@ impl ConsensusService {
             &mut verify,
         );
         self.note_shown_view(shown);
+        // A verified commit counts at once, whatever becomes of the reply.
+        if let Some(Ok(qc)) = commit.map(n42_network::quorum_certificate_from_h2) {
+            self.engine.offer_commit(&qc);
+        }
         if let Some(fault) = report.fault {
             counter!("n42_range_catchup_faults_total", "reason" => fault).increment(1);
             warn!(

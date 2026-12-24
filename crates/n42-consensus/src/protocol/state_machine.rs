@@ -296,6 +296,15 @@ pub enum EngineOutput {
         /// Validator changes committed with this block (if any).
         validator_changes: Option<Vec<n42_primitives::consensus::ValidatorChange>>,
     },
+    /// A verified CommitQC that came by another road than the present view's own
+    /// Decide or commit votes: its block, and with it every ancestor not
+    /// committed yet, is committed. Sent once, in the order of the chain, and
+    /// not for a block a `BlockCommitted` covers. The present view goes on.
+    CommittedLate {
+        view: ViewNumber,
+        block_hash: B256,
+        commit_qc: QuorumCertificate,
+    },
     /// A late Proposal recovered validator changes for an already-committed block.
     /// The orchestrator must patch any cached sync metadata for that block.
     CommittedBlockValidatorChangesRecovered {
@@ -495,6 +504,20 @@ pub struct ConsensusEngine {
     /// The last verified certificates, newest last: each is tried once as a
     /// commit (ruling 60).
     pub(super) seen_qcs: std::collections::VecDeque<QuorumCertificate>,
+    /// Commits placed on the chain and not committed yet, lowest view first
+    /// ([`Self::commit_late`]).
+    late_commits: Vec<QuorumCertificate>,
+    /// A placed commit that waits for its block: [`Self::committed_head_missing_link`]
+    /// names it.
+    pub(super) commit_without_block: Option<(B256, ViewNumber)>,
+    /// The committed head's certificate that the resolver placed by itself, until the
+    /// marker names it ([`Self::mark_placed_commit`]).
+    unmarked_commit: Option<QuorumCertificate>,
+    /// Whether the marker file says what it holds, once looked at: one that cannot be read
+    /// or does not verify stays until the marker of a later commit stands.
+    marker_is_known: Option<bool>,
+    /// How often it was a choice between that block and a missing header.
+    pub(super) block_or_header: std::sync::atomic::AtomicU64,
     /// Blocks named by a proposal and not taken by the outer node yet; at
     /// most one for each near view.
     proposed_block_bindings: Vec<(B256, ViewNumber)>,
@@ -674,6 +697,11 @@ impl ConsensusEngine {
             verified_block_bindings: Vec::new(),
             first_signed_proposals: Default::default(),
             seen_qcs: Default::default(),
+            late_commits: Vec::new(),
+            commit_without_block: None,
+            unmarked_commit: None,
+            marker_is_known: None,
+            block_or_header: Default::default(),
             proposed_block_bindings: Vec::new(),
             durable_locked_qc: QuorumCertificate::genesis(),
             committed_head_view: 0,
@@ -816,6 +844,11 @@ impl ConsensusEngine {
             verified_block_bindings: Vec::new(),
             first_signed_proposals: Default::default(),
             seen_qcs: Default::default(),
+            late_commits: Vec::new(),
+            commit_without_block: None,
+            unmarked_commit: None,
+            marker_is_known: None,
+            block_or_header: Default::default(),
             proposed_block_bindings: Vec::new(),
             durable_locked_qc,
             committed_head_view: 0,
@@ -879,7 +912,7 @@ impl ConsensusEngine {
     ) {
         // Second review 12-17, finding 3: a start may place C above the
         // marker file (a higher source decided from the own store); the file
-        // is never written at or below it.
+        // is never written below it; for it by `mark_committed_head`.
         if let Some(view) = resolver.committed_view() {
             self.committed_head_view = self.committed_head_view.max(view);
         }
@@ -1410,7 +1443,7 @@ impl ConsensusEngine {
         // Ruling 60: a commit counts by whatever message it comes.
         if self.may_be_new_commit(qc) {
             self.note_seen_qc(qc);
-            self.offer_commit(qc);
+            self.place_commit(qc);
         }
         self.keep_lock_after_a_fork();
     }
@@ -1632,14 +1665,23 @@ impl ConsensusEngine {
         }
     }
 
-    /// With no marker file, or one of a lower view, writes the committed head's own
-    /// certificate as the marker, before the lock file takes a certificate for a view above
-    /// it. One that cannot be read stays. A failure is an ERROR line once a minute.
+    /// [`Self::mark_committed_head`] before the lock file takes a certificate for a view
+    /// above it.
     fn committed_head_on_disk(&mut self, for_view: ViewNumber) -> ConsensusResult<()> {
+        match self.committed_head.committed_qc() {
+            Some(head) if for_view > head.view => self.mark_committed_head(),
+            _ => Ok(()),
+        }
+    }
+
+    /// With no marker file, or one of a lower view, writes the committed head's own
+    /// certificate as the marker. One that cannot be read stays. A failure is an ERROR line
+    /// once a minute.
+    fn mark_committed_head(&mut self) -> ConsensusResult<()> {
         let Some(head) = self.committed_head.committed_qc() else {
             return Ok(());
         };
-        if for_view <= head.view || self.marker_seen_for.is_some_and(|view| view >= head.view) {
+        if self.marker_seen_for.is_some_and(|view| view >= head.view) {
             return Ok(());
         }
         if self.vote_log.lacks_committed_head(head.view)
@@ -1652,11 +1694,10 @@ impl ConsensusEngine {
                     target: "n42::cl::committed_head",
                     view = head.view,
                     block_hash = %head.block_hash,
-                    for_view,
                     %error,
-                    "could not write the marker of the committed head before a later lock: the \
-                     lock file stays, votes and proposals wait and go on by themselves once it \
-                     is written; no restart is needed"
+                    "could not write the marker of the committed head: no later lock is written, votes \
+                     that need one wait and the head's commit is not carried out; they go on \
+                     by themselves once it is written; no restart is needed"
                 );
             }
             return Err(error);
@@ -1704,6 +1745,8 @@ impl ConsensusEngine {
             Ok(()) => {
                 self.committed_head_view = commit_qc.view;
                 self.marker_seen_for = Some(commit_qc.view);
+                // The marker names it or a later one now.
+                (self.unmarked_commit, self.marker_is_known) = (None, None);
                 self.committed_head
                     .advance(commit_qc.block_hash, commit_qc.view);
             }
@@ -1753,16 +1796,162 @@ impl ConsensusEngine {
             if ready.is_empty() {
                 break;
             }
+            let mut locks = None;
             for commit_qc in ready {
                 // The durable lock does not go above the lock in memory.
                 if self.record_committed_head_on_commit(&commit_qc)
                     && commit_qc.view <= self.round_state.locked_qc().view
                 {
-                    self.raise_durable_lock(&commit_qc);
+                    locks = Some(commit_qc.clone());
                 }
+                // Placed by its header: it is C, and holds the marker against a commit
+                // beside it. `commit_late` commits it when the event ends and its block
+                // is here, unless the event's own commit covers it.
+                if self.committed_head.committed_view() == Some(commit_qc.view) {
+                    self.late_commits.push(commit_qc);
+                }
+            }
+            // Written once, for the highest of them.
+            if let Some(commit_qc) = locks {
+                self.raise_durable_lock(&commit_qc);
             }
         }
         self.committed_head.keep_waiting();
+    }
+
+    /// Commits the certificates that became the committed head outside a Decide or
+    /// this node's own commit votes: the last commit moves and the node is told. No
+    /// vote, no view, phase or timer; the timeout count only by a commit of the
+    /// present view. Called at the end of every entry point, never inside a Decide,
+    /// whose own commit comes first. Many may wait, so an event that can commit none
+    /// walks no headers, writes nothing and asks the execution layer for one block.
+    pub(super) fn commit_late(&mut self) {
+        if let Some(qc) = self.committed_head.take_placed() {
+            self.unmarked_commit = Some(qc.clone());
+            self.late_commits.push(qc);
+        }
+        self.mark_placed_commit();
+        if self.late_commits.is_empty() {
+            return;
+        }
+        let mut commits = std::mem::take(&mut self.late_commits);
+        commits.sort_by_key(|qc| qc.view);
+        // The last commit is never above the lock.
+        let lock = self.round_state.locked_qc().view;
+        let below_lock = commits.partition_point(|qc| qc.view <= lock);
+        let Some(highest) = commits[..below_lock].last().cloned() else {
+            self.late_commits = commits;
+            return;
+        };
+        // They are one chain. So the answer for the highest one holds for all: a fork may
+        // have been found since it was placed, and at a start not every source is compared
+        // yet. It is asked at most once, when something can move.
+        let mut placed = None;
+        // And below a block that was imported all are here, and with one that is missing
+        // the ones above it are not.
+        let imported = commits[..below_lock]
+            .iter()
+            .rposition(|qc| self.imported_blocks.contains(&qc.block_hash));
+        let mut next = 0;
+        while let Some(qc) = commits[..below_lock].get(next) {
+            let last = self.round_state.last_committed_qc().view;
+            if qc.view <= last {
+                next += 1;
+                continue;
+            }
+            // The block is asked for, whatever else the commit waits for.
+            if imported.is_none_or(|imported| next > imported)
+                && !self.vote_log.block_is_durable(qc.block_hash)
+            {
+                self.commit_without_block = Some((highest.block_hash, highest.view));
+                break;
+            }
+            // Not carried out before the marker names it or a later one.
+            if self
+                .unmarked_commit
+                .as_ref()
+                .is_some_and(|marked| marked.view > last && marked.view <= qc.view)
+            {
+                break;
+            }
+            // Not committed without its output; a full channel ends the turn.
+            let Ok(slot) = self.reserve_output("CommittedLate") else {
+                break;
+            };
+            match *placed
+                .get_or_insert_with(|| self.committed_head.on_committed_chain(highest.block_hash))
+            {
+                Some(true) => {}
+                Some(false) => {
+                    next = below_lock;
+                    break;
+                }
+                None => break,
+            }
+            let qc = qc.clone();
+            next += 1;
+            tracing::info!(target: "n42::cl::committed_head",
+                view = qc.view,
+                block_hash = %qc.block_hash,
+                current_view = self.round_state.current_view(),
+                "committing the block of a verified CommitQC that came late");
+            self.round_state.commit_late(qc.clone());
+            self.committed_head.note_carried_out(&qc);
+            slot.send(EngineOutput::CommittedLate {
+                view: qc.view,
+                block_hash: qc.block_hash,
+                commit_qc: qc,
+            });
+        }
+        self.late_commits = commits.split_off(next);
+    }
+
+    /// Writes the marker for a committed head that the resolver placed by itself: at a
+    /// start from any source, or from the headers below the stored head. Only when every
+    /// source not above it is compared, because the old marker is one of them. A marker
+    /// that is there and cannot be read, or does not verify, says nothing about what it
+    /// held: it stays until a new commit takes its place. A failed write is tried again.
+    fn mark_placed_commit(&mut self) {
+        let Some(qc) = self
+            .unmarked_commit
+            .clone()
+            .filter(|_| self.marker_is_known != Some(false))
+        else {
+            return;
+        };
+        match self.committed_head.on_committed_chain(qc.block_hash) {
+            Some(true) if self.committed_head.compares_sources() => return,
+            Some(true) => {}
+            Some(false) => {
+                self.unmarked_commit = None;
+                return;
+            }
+            None => return,
+        }
+        if self.marker_is_known.is_none() {
+            self.marker_is_known = Some(match self.vote_log.committed_head() {
+                Ok(marker) => marker.is_none_or(|marker| self.verifies_as_commit(&marker)),
+                Err(_) => false,
+            });
+        }
+        if self.marker_is_known == Some(true)
+            && self.mark_committed_head().is_ok()
+            && !self.vote_log.lacks_committed_head(qc.view)
+        {
+            self.unmarked_commit = None;
+        }
+    }
+
+    /// Whether the commit of `block` in `view` was announced already.
+    pub(super) fn commit_is_announced(&self, view: ViewNumber, block: B256) -> bool {
+        let last = self.round_state.last_committed_qc();
+        view > 0 && (last.view, last.block_hash) == (view, block)
+    }
+
+    /// Whether this node has `block` itself, not only its header: imported in this run,
+    /// or durable in the journal or the execution layer.
+    pub(super) fn block_is_here(&self, block: B256) -> bool {
+        self.imported_blocks.contains(&block) || self.vote_log.block_is_durable(block)
     }
 
     /// AM35: the R2 prologue shared by the follower commit vote and the
@@ -2013,6 +2202,7 @@ impl ConsensusEngine {
             ConsensusEvent::BlockDataStaged(block_hash) => self.on_block_data_staged(block_hash),
         };
         self.recheck_unverified_at_restore()?;
+        self.commit_late();
         self.try_end_abstention();
         result
     }
@@ -3480,6 +3670,7 @@ impl ConsensusEngine {
             EngineOutput::SendToValidator(_, _) => "SendToValidator",
             EngineOutput::ExecuteBlock(_) => "ExecuteBlock",
             EngineOutput::BlockCommitted { .. } => "BlockCommitted",
+            EngineOutput::CommittedLate { .. } => "CommittedLate",
             EngineOutput::CommittedBlockValidatorChangesRecovered { .. } => {
                 "CommittedBlockValidatorChangesRecovered"
             }

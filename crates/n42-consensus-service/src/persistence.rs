@@ -2488,6 +2488,10 @@ impl VoteLogWriter for FileVoteLog {
         load_committed_head(&self.path).is_ok_and(|marker| marker.is_none_or(|qc| qc.view < view))
     }
 
+    fn committed_head(&self) -> ConsensusResult<Option<QuorumCertificate>> {
+        load_committed_head(&self.path).map_err(map_io_err)
+    }
+
     fn record_restore_corruption(&self, view: u64, reason: &str) -> ConsensusResult<()> {
         // The vote-log mutex serializes it with the other journal writers.
         let _guard = self

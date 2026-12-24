@@ -79,6 +79,18 @@ pub(super) fn start_with<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
     last_commit: QuorumCertificate,
     links: impl Fn() -> L,
 ) -> (ConsensusService, Lanes) {
+    start_having(dir, view, last_commit, links, None)
+}
+
+/// [`start_with`] with a block journal beside an execution layer that holds `chain`;
+/// without one every block counts as here.
+pub(super) fn start_having<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
+    dir: &std::path::Path,
+    view: u64,
+    last_commit: QuorumCertificate,
+    links: impl Fn() -> L,
+    chain: Option<&[B256]>,
+) -> (ConsensusService, Lanes) {
     let log = dir.join("vote_log.bin");
     let flag = dir.join(DIVERGENCE_FLAG_FILE);
     let journal = p::classify_journal(&log).unwrap();
@@ -91,7 +103,9 @@ pub(super) fn start_with<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
     .unwrap();
     let waiting = crate::waiting_commits::waiting_commits_at_start(&log);
     let inputs = SeedInputs {
-        marker: p::load_committed_head(&log).unwrap().map(Ok),
+        marker: p::load_committed_head(&log)
+            .map_err(|error| error.to_string())
+            .transpose(),
         snapshot_commit: Some(last_commit.clone()).filter(|qc| qc.view > 0),
         lock: Some(lock.clone()).filter(|qc| qc.view > 0),
         waiting: waiting.commits,
@@ -102,13 +116,19 @@ pub(super) fn start_with<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
     let marker = load_divergence_flag(&flag)
         .unwrap()
         .map_or(seed.marker, |(marker, _)| marker);
+    let untold = seed.untold(&inputs);
     let resolver = MarkerResolver::new(marker, links())
+        .with_untold_commit(untold)
         .with_reseed(identity(), vset())
         .with_divergence_flag(flag)
         .with_unread_waiting_file(waiting.unread)
         .with_start(seed.commit, None)
         .with_seed_sources(seed.others);
     let (output_tx, rx) = mpsc::channel(256);
+    let mut vote_log = FileVoteLog::open(log.clone()).unwrap();
+    if let Some(chain) = chain {
+        vote_log = vote_log.with_block_journal(super::sources::blocks_beside(&log, chain));
+    }
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         u32::from(ME),
         test_key(ME),
@@ -122,7 +142,7 @@ pub(super) fn start_with<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
         0,
         record.last_voted_view,
         record.last_commit_voted_view,
-        Arc::new(FileVoteLog::open(log.clone()).unwrap()),
+        Arc::new(vote_log),
     );
     engine.set_timeout_floor(record.last_timeout_view);
     engine.enable_h2_v4_signing(identity());

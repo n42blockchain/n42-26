@@ -642,7 +642,12 @@ impl ConsensusService {
         let Some((block_hash, view)) = gap else {
             return;
         };
-        if view == 0 && self.range_catchup.is_active() {
+        // The range brings these blocks, that of a committed head whose header is here
+        // included.
+        let by_range = view == 0
+            || (self.engine.committed_head_resolver().committed_block())
+                .is_some_and(|(head, _)| head == block_hash);
+        if by_range && self.range_catchup.is_active() {
             return;
         }
         let mut peers: Vec<PeerId> = self.connected_peers.iter().copied().collect();
@@ -1720,6 +1725,7 @@ impl ConsensusService {
             .find(|block| self.verify_sync_block_qc(block))
         {
             self.note_shown_view(block.commit_qc.view.saturating_add(1));
+            self.engine.offer_commit(&block.commit_qc);
         }
     }
 

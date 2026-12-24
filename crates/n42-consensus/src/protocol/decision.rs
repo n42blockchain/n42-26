@@ -246,6 +246,7 @@ impl ConsensusEngine {
             None
         };
 
+        let announced = self.commit_is_announced(decide.view, decide.block_hash);
         self.round_state.update_locked_qc(&decide.commit_qc);
         self.round_state.commit(decide.commit_qc.clone());
         self.committed_head.note_carried_out(&decide.commit_qc);
@@ -254,12 +255,14 @@ impl ConsensusEngine {
         // Clean up pending tx_root_hash for the committed block.
         self.pending_tx_roots.remove(&decide.block_hash);
 
-        committed.send(EngineOutput::BlockCommitted {
-            view: decide.view,
-            block_hash: decide.block_hash,
-            commit_qc: decide.commit_qc,
-            validator_changes: committed_changes,
-        });
+        if !announced {
+            committed.send(EngineOutput::BlockCommitted {
+                view: decide.view,
+                block_hash: decide.block_hash,
+                commit_qc: decide.commit_qc,
+                validator_changes: committed_changes,
+            });
+        }
 
         // Advance and notify the orchestrator so the next leader can start
         // building immediately instead of waiting for a pacemaker timeout.

@@ -187,6 +187,11 @@ pub struct MarkerResolver<L> {
     look_every: std::time::Duration,
     /// Under Genesis: the last look at the store's chain ended in a wait.
     genesis_waits: std::sync::atomic::AtomicBool,
+    /// A commit found below the stored head that became C here, or the start's C, for
+    /// the engine.
+    placed: std::sync::Mutex<Option<QuorumCertificate>>,
+    /// [`CommittedHeadResolver::commits_held`].
+    held: std::sync::atomic::AtomicU64,
     /// The height in the CP1 anchor record: places the anchor while its own
     /// header is missing.
     anchor_height: Option<u64>,
@@ -481,6 +486,8 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
                 HEADER_LOOK_EVERY
             },
             genesis_waits: Default::default(),
+            placed: Default::default(),
+            held: Default::default(),
             anchor_height: None,
             store_walk: Default::default(),
             below: Default::default(),
@@ -634,6 +641,7 @@ impl<L: ChainView + Send + Sync> MarkerResolver<L> {
             entry.tell();
         }
         pending.insert(qc.view, entry);
+        self.held.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let between = || pending.values().rev().skip(1).take(PENDING_COMMITS_MAX - 1);
         let lost = between()
             .find(|entry| entry.qc.view < c_view || !entry.suspect && !entry.kept)
@@ -1097,6 +1105,7 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
                     hash: qc.block_hash,
                     view: qc.view,
                 });
+                *locked(&self.placed) = Some(qc);
             } else {
                 self.set(Marker::Unavailable);
                 self.offer_commit(&qc);
@@ -2468,6 +2477,18 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> MarkerResolver<L> {
         self
     }
 
+    /// [`Seed::untold`]: given to the engine once, which commits it when it is above
+    /// the last commit.
+    pub fn with_untold_commit(self, commit: Option<QuorumCertificate>) -> Self {
+        *locked(&self.placed) = commit;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn carried_out(&self) -> Option<(u64, B256)> {
+        *locked(&self.carried_out)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_real_interval(mut self) -> Self {
         self.redecide_every = REDECIDE_EVERY;
@@ -2760,6 +2781,14 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         ready
     }
 
+    fn take_placed(&self) -> Option<QuorumCertificate> {
+        locked(&self.placed).take()
+    }
+
+    fn compares_sources(&self) -> bool {
+        locked(&self.below).iter().any(|check| !check.unverified)
+    }
+
     fn note_lock(&self, lock: &QuorumCertificate) {
         {
             let mut held = locked(&self.lock);
@@ -2978,6 +3007,10 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
 
     fn pending_commits(&self) -> usize {
         self.pending_map().len()
+    }
+
+    fn commits_held(&self) -> u64 {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn committed_view(&self) -> Option<u64> {
@@ -3359,6 +3392,22 @@ pub struct Seed {
 thread_local! {
     /// Signature checks of headers' CommitQCs on this thread.
     pub(crate) static EMBEDDED_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Seed {
+    /// C's certificate for the engine to commit: the node may have stopped between
+    /// the marker and the snapshot. Not the CP1 anchor, which the engine adopts as
+    /// the lock only.
+    pub fn untold(&self, inputs: &SeedInputs) -> Option<QuorumCertificate> {
+        let anchor = inputs
+            .cp1_anchor
+            .as_ref()
+            .and_then(|at| at.qc.as_ref().ok());
+        let named = |qc: &QuorumCertificate| (qc.view, qc.block_hash);
+        self.commit
+            .clone()
+            .filter(|commit| anchor.map(named) != Some(named(commit)))
+    }
 }
 
 /// `qc` in its native form, when it verifies as a CommitQC of `validator_set`.

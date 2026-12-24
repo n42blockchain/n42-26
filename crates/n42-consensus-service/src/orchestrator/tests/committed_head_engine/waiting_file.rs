@@ -8,7 +8,7 @@ use crate::waiting_commits::{
     WAITING_COMMITS_KEPT, load_waiting_commits, waiting_commits_path, write_waiting_commits,
 };
 
-fn on_disk(dir: &std::path::Path) -> Vec<(u64, B256)> {
+pub(super) fn on_disk(dir: &std::path::Path) -> Vec<(u64, B256)> {
     let commits = load_waiting_commits(&waiting_commits_path(&dir.join("vote_log.bin"))).unwrap();
     (commits.iter().map(|qc| (qc.view, qc.block_hash))).collect()
 }
@@ -273,7 +273,7 @@ fn the_committed_head_is_the_marker_before_the_lock_file_takes_another_commit() 
         }
         let (mut orch, _lanes) = start_with(dir.path(), 61, s, || links_of(&store));
         crate::persistence::record_journal_open(&log).unwrap();
-        let line = "could not write the marker of the committed head before a later lock";
+        let line = "could not write the marker of the committed head";
         let ((), told) = ErrorLines::count(line, || {
             commit(&mut orch.engine, 61, known);
             orch.engine.recheck_committed_head().unwrap();

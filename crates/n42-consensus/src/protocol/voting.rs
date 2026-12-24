@@ -455,6 +455,7 @@ impl ConsensusEngine {
             None
         };
 
+        let announced = self.commit_is_announced(view, block_hash);
         self.round_state.commit(commit_qc.clone());
         self.committed_head.note_carried_out(&commit_qc);
         // AM50 1c (ii): this node's own CommitQC, built from commit votes
@@ -475,12 +476,14 @@ impl ConsensusEngine {
         // Clean up pending tx_root_hash for the committed block.
         self.pending_tx_roots.remove(&block_hash);
 
-        committed_slot.send(EngineOutput::BlockCommitted {
-            view,
-            block_hash,
-            commit_qc,
-            validator_changes: committed_changes,
-        });
+        if !announced {
+            committed_slot.send(EngineOutput::BlockCommitted {
+                view,
+                block_hash,
+                commit_qc,
+                validator_changes: committed_changes,
+            });
+        }
 
         // Advance and notify the orchestrator so the next leader can start
         // building immediately instead of waiting for a pacemaker timeout.

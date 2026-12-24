@@ -15,6 +15,12 @@ const MAGIC: &[u8; 4] = b"N42W";
 pub const WAITING_COMMITS_KEPT: usize =
     4 * (crate::committed_head_resolver::PENDING_COMMITS_MAX + 1);
 
+#[cfg(test)]
+thread_local! {
+    /// Writes of the file on this thread.
+    pub(crate) static WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The path in the directory of `beside`.
 pub fn waiting_commits_path(beside: &Path) -> PathBuf {
     beside.with_file_name(WAITING_COMMITS_FILE)
@@ -24,6 +30,8 @@ pub fn waiting_commits_path(beside: &Path) -> PathBuf {
 /// durable when it returns.
 pub(crate) fn write_waiting_commits(path: &Path, commits: &[QuorumCertificate]) -> io::Result<()> {
     use std::io::Write;
+    #[cfg(test)]
+    WRITES.with(|writes| writes.set(writes.get() + 1));
     let payload = bincode::serialize(commits).map_err(io::Error::other)?;
     let tmp = path.with_extension("bin.tmp");
     let mut file = std::fs::File::create(&tmp)?;

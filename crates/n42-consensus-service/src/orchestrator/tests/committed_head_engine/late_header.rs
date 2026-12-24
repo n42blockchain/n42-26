@@ -350,8 +350,10 @@ async fn a_start_compares_the_lower_commit_first() {
         assert_eq!(signed.is_empty(), holds, "{at}");
         let halted = member.orch.engine.committed_head_diverged();
         assert_eq!(halted, case == "beside", "{at}");
-        // The next commit writes it.
-        assert_eq!(marker_on_disk(dir.path()), main[45], "{at}");
+        // The marker follows once every source below the committed head is compared.
+        let follows = !holds && !halted;
+        let marker = if follows { main[48] } else { main[45] };
+        assert_eq!(marker_on_disk(dir.path()), marker, "{at}");
         if holds && case != "beside" {
             store.lock().unwrap().insert(known, raw);
             member.orch.engine.enter_known_commit().unwrap();

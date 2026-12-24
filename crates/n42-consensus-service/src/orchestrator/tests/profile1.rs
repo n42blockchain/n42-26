@@ -659,7 +659,7 @@ async fn non_profile_votes_are_not_gated() {
 
 /// A Profile-1 header remembered in the native header registry: V1's
 /// block 2 moved to `number` under `parent`, with `change` applied.
-fn remembered_header(number: u64, parent: B256, change: impl FnOnce(&mut Profile1Header)) -> Profile1Header {
+pub(super) fn remembered_header(number: u64, parent: B256, change: impl FnOnce(&mut Profile1Header)) -> Profile1Header {
     let (f, _) = v1();
     let mut header = Profile1Header::decode(&f.block2).unwrap();
     header.header.number = number;

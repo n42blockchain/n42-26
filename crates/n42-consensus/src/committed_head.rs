@@ -293,8 +293,22 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     }
     /// Has the next [`Self::redecide_pending`] look at them, whatever the interval.
     fn decide_now(&self) {}
+    /// A verified commit that became C inside the resolver, or the start's C,
+    /// once: the engine commits it like one that [`Self::redecide_pending`] hands
+    /// back.
+    fn take_placed(&self) -> Option<n42_primitives::consensus::QuorumCertificate> {
+        None
+    }
+    /// Whether a start source below C is not compared with it yet.
+    fn compares_sources(&self) -> bool {
+        false
+    }
     /// How many verified commits are pending (undecided relation to C).
     fn pending_commits(&self) -> usize {
+        0
+    }
+    /// How many verified commits have begun to wait since the start.
+    fn commits_held(&self) -> u64 {
         0
     }
     /// C's view, when C is a committed block (the engine never writes the

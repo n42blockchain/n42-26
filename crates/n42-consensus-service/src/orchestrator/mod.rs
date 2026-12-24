@@ -34,7 +34,7 @@ use n42_network::{NetworkError, NetworkEvent, PeerId, SyncPayload};
 #[cfg(debug_assertions)]
 use n42_primitives::BlsSecretKey;
 use n42_primitives::{ConsensusMessage, QuorumCertificate};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,6 +68,8 @@ const HELD_COMMIT_VOTE_RETRY: Duration = Duration::from_millis(200);
 /// re-checked (headers can land on paths that send the engine no event).
 /// A re-check only re-evaluates the verdict; time never releases a vote.
 const COMMITTED_HEAD_RECHECK: Duration = Duration::from_millis(200);
+/// Between two re-checks that a commit which begins to wait brings forward.
+const COMMITTED_HEAD_HURRY: Duration = Duration::from_millis(50);
 
 /// Rejected participant messages are logged at most once per this interval
 /// per kind, with the count suppressed since (the flood sweep of 2026-12-16
@@ -1508,6 +1510,13 @@ pub struct ConsensusService {
     /// in every step and a relative one would never end under load.
     held_commit_retry_at: Option<Instant>,
     committed_head_recheck_at: Option<Instant>,
+    /// When it was looked at last, and how many commits had begun to wait
+    /// ([`Self::hurry_committed_head_recheck`]).
+    committed_head_checked_at: Option<Instant>,
+    committed_head_held_seen: u64,
+    /// Views of late commits in the commit lifecycle: they do not move a build
+    /// that is planned.
+    late_commit_views: BTreeSet<u64>,
     /// What an abstaining engine waits for before its abstention ends.
     arrivals: abstention::ArrivalWait,
     /// When each peer was last asked for its highest CommitQC.
@@ -3101,7 +3110,9 @@ impl ConsensusService {
         else {
             return;
         };
+        // The engine may have told this commit a moment ago: its handler does it all.
         if view <= self.execution_validated_head_view
+            || !self.output_rx.is_empty()
             || !self.executed_above_head(hash, number)
             || self.async_commit_states.values().any(|commit| {
                 commit.finalize_in_flight
@@ -4580,6 +4591,9 @@ impl ConsensusService {
             arrivals: Default::default(),
             held_commit_retry_at: None,
             committed_head_recheck_at: None,
+            committed_head_checked_at: None,
+            committed_head_held_seen: 0,
+            late_commit_views: BTreeSet::new(),
             commit_asked: HashMap::new(),
             net_event_rx,
             output_rx,
@@ -4899,6 +4913,9 @@ impl ConsensusService {
             arrivals: Default::default(),
             held_commit_retry_at: None,
             committed_head_recheck_at: None,
+            committed_head_checked_at: None,
+            committed_head_held_seen: 0,
+            late_commit_views: BTreeSet::new(),
             commit_asked: HashMap::new(),
             net_event_rx,
             output_rx,
@@ -5064,7 +5081,29 @@ impl ConsensusService {
         if let Err(error) = self.engine.enter_known_commit() {
             warn!(target: "n42::cl::committed_head", %error, "the entry on the start's commit failed");
         }
+        // Before the journal's replay: the start goes on as after a snapshot that
+        // names this commit.
+        if !self.halted() {
+            self.engine.commit_found_at_start();
+        }
         self.view_cert_on_start_view();
+    }
+
+    /// Moves the re-check to now when a commit began to wait since the last look,
+    /// so that its block is asked for at once; [`COMMITTED_HEAD_HURRY`] after the
+    /// last one at the earliest, however many commits come.
+    fn hurry_committed_head_recheck(&mut self) {
+        let held = self.engine.commits_held();
+        if held == self.committed_head_held_seen {
+            return;
+        }
+        self.committed_head_held_seen = held;
+        let now = Instant::now();
+        let soonest = self
+            .committed_head_checked_at
+            .map_or(now, |at| now.max(at + COMMITTED_HEAD_HURRY));
+        let at = self.committed_head_recheck_at.get_or_insert(soonest);
+        *at = soonest.min(*at);
     }
 
     /// AM48 1.5b: moves the restored engine to its restart view, the max of
@@ -6155,6 +6194,7 @@ impl ConsensusService {
             };
             tokio::pin!(held_commit_retry_timer);
 
+            self.hurry_committed_head_recheck();
             let committed_head_recheck_at = arm(
                 &mut self.committed_head_recheck_at,
                 self.h2_v4_identity.is_some() || self.engine.committed_head_holding(),
@@ -6304,6 +6344,7 @@ impl ConsensusService {
 
                 _ = &mut committed_head_timer => {
                     self.committed_head_recheck_at = None;
+                    self.committed_head_checked_at = Some(Instant::now());
                     if let Err(error) = self.engine.enter_known_commit() {
                         warn!(target: "n42::cl::committed_head", %error,
                             "the entry on a verified commit failed");

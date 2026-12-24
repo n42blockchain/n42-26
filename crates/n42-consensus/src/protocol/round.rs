@@ -359,6 +359,17 @@ impl RoundState {
         self.consecutive_timeouts = 0;
     }
 
+    /// A commit that came outside the present view's own round: only the last
+    /// commit moves. One of the present view also ends the count of timeouts.
+    pub fn commit_late(&mut self, commit_qc: QuorumCertificate) {
+        if commit_qc.view == self.current_view {
+            self.consecutive_timeouts = 0;
+        }
+        if commit_qc.view > self.last_committed_qc.view {
+            self.last_committed_qc = commit_qc;
+        }
+    }
+
     /// Advances to a new view, resetting the phase.
     /// Enforces monotonicity: the view can only move forward.
     pub fn advance_view(&mut self, new_view: ViewNumber) {

@@ -20,6 +20,7 @@ mod beside;
 mod evidence;
 mod found_fork;
 mod higher_view;
+mod late_commits;
 mod late_header;
 mod passed_by;
 mod range_marker;

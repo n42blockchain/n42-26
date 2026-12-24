@@ -629,6 +629,7 @@ impl ConsensusEngine {
         self.recheck_unverified_at_restore()?;
         let result = entry(self);
         self.recheck_unverified_at_restore()?;
+        self.commit_late();
         self.try_end_abstention();
         result
     }

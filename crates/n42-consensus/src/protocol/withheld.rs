@@ -81,7 +81,7 @@ impl ConsensusEngine {
             // and have it durably, so it can be fetched. The QC is this node's
             // lock and is sent; a CommitVote of its own waits for the block.
             // On another chain than the committed head it's a found fork: no lock.
-            self.offer_commit(qc);
+            self.place_commit(qc);
             self.round_state.update_locked_qc(qc);
             self.offer_held_certificates();
             return;

@@ -133,6 +133,12 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// The committed-head marker on disk, `None` without one; `Err` when it is there and
+    /// cannot be read. The certificate is not checked.
+    fn committed_head(&self) -> ConsensusResult<Option<QuorumCertificate>> {
+        Ok(None)
+    }
+
     /// v1.4 entry record: durably record the certificate the node entered
     /// its view by (`view_entry.bin`). The engine calls it before the first
     /// signature in a view and before that view's vote-log watermark. MUST

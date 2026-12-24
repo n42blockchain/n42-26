@@ -68,11 +68,41 @@ impl ConsensusEngine {
             || self.lock_below_known_commit()
     }
 
-    /// The block to fetch now, with its certified view (0: not known): the
-    /// committed head's, else the first unknown one between it and the held
-    /// vote's block, else between it and the lock's block, on which this node
-    /// builds when it leads, else the one a check of the start waits for.
+    /// How many verified commits have begun to wait for their place since the
+    /// start: the node fetches at once when it grows.
+    pub fn commits_held(&self) -> u64 {
+        self.committed_head.commits_held()
+    }
+
+    /// The block to fetch now, with its certified view (0: not known): a header the
+    /// rule misses, or the block of a placed commit whose header alone is here. With
+    /// both, each in about half of the calls: nobody may have the header.
     pub fn committed_head_missing_link(&self) -> Option<(B256, ViewNumber)> {
+        let header = self.missing_header();
+        let last = self.round_state.last_committed_qc().view;
+        let block = self.commit_without_block.filter(|(block, view)| {
+            *view > last && !self.committed_head.diverged() && !self.block_is_here(*block)
+        });
+        if header.is_none() || block.is_none() {
+            return header.or(block);
+        }
+        // Steps of the square root of 2 keep no pace with the peers that are asked in
+        // turn, nor with the resolver's own turns.
+        let turn = self
+            .block_or_header
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if turn.wrapping_mul(0x6A09_E667_F3BC_C909) >> 63 == 0 {
+            block
+        } else {
+            header
+        }
+    }
+
+    /// The header the rule misses, with its certified view: the committed head's, else
+    /// the first unknown one between it and the held vote's block, else between it and
+    /// the lock's block, on which this node builds when it leads, else the one a check
+    /// of the start waits for.
+    fn missing_header(&self) -> Option<(B256, ViewNumber)> {
         self.tell_lock();
         let gap = |block| {
             self.committed_head
@@ -292,6 +322,12 @@ impl ConsensusEngine {
         }
     }
 
+    /// At the start, after [`Self::enter_known_commit`]: commits the committed
+    /// head when the node stopped before it was the last commit.
+    pub fn commit_found_at_start(&mut self) {
+        self.commit_late();
+    }
+
     /// Whether no commit is known here and votes wait for one: the node asks its
     /// peers for theirs.
     pub fn wants_commit(&self) -> bool {
@@ -301,6 +337,12 @@ impl ConsensusEngine {
     /// Offers `qc` to the committed-head rule when it verifies as a CommitQC
     /// (ruling 60: a verified one counts by any road).
     pub fn offer_commit(&mut self, qc: &QuorumCertificate) {
+        self.place_commit(qc);
+        self.commit_late();
+    }
+
+    /// [`Self::offer_commit`] inside an event, which commits at its end.
+    pub(super) fn place_commit(&mut self, qc: &QuorumCertificate) {
         if qc.view == 0 || !self.verifies_as_commit(qc) {
             return;
         }
@@ -331,7 +373,7 @@ impl ConsensusEngine {
         }
     }
 
-    fn verifies_as_commit(&self, qc: &QuorumCertificate) -> bool {
+    pub(super) fn verifies_as_commit(&self, qc: &QuorumCertificate) -> bool {
         self.resolve_qc_validator_set(qc).is_ok_and(|set| {
             super::quorum::verify_commit_qc_with_profile(qc, set, &B256::ZERO, self.signing_profile)
                 .is_ok()
@@ -361,6 +403,7 @@ impl ConsensusEngine {
     /// A held vote of an earlier view is dropped.
     pub fn recheck_committed_head(&mut self) -> ConsensusResult<()> {
         self.retry_pending_committed_heads();
+        self.commit_late();
         let Some(held) = self.committed_head_held.take() else {
             return Ok(());
         };

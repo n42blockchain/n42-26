@@ -322,6 +322,14 @@ impl ConsensusService {
                 self.handle_block_committed(view, block_hash, commit_qc, validator_changes)
                     .await;
             }
+            EngineOutput::CommittedLate {
+                view,
+                block_hash,
+                commit_qc,
+            } => {
+                self.commit_block(view, block_hash, commit_qc, None, true)
+                    .await;
+            }
             EngineOutput::CommittedBlockValidatorChangesRecovered {
                 view,
                 block_hash,
@@ -548,6 +556,20 @@ impl ConsensusService {
         commit_qc: QuorumCertificate,
         validator_changes: Option<Vec<n42_primitives::consensus::ValidatorChange>>,
     ) {
+        self.commit_block(view, block_hash, commit_qc, validator_changes, false)
+            .await;
+    }
+
+    /// Commits a block with its ancestors. `late`: by a CommitQC that came outside
+    /// the present view's round ([`EngineOutput::CommittedLate`]).
+    async fn commit_block(
+        &mut self,
+        view: u64,
+        block_hash: B256,
+        commit_qc: QuorumCertificate,
+        validator_changes: Option<Vec<n42_primitives::consensus::ValidatorChange>>,
+        late: bool,
+    ) {
         // A fork was found after the engine sent this: nothing moves any more.
         if self.engine.committed_head_diverged() {
             return;
@@ -563,6 +585,19 @@ impl ConsensusService {
             && let Some(header_qc) = n42_network::Gov5HeaderQc::from_commit_qc(&commit_qc)
         {
             self.network.note_committed_qc(header_qc.wire);
+        }
+        // Catch-up made a block at or above this one the committed head already:
+        // nothing to execute, and the forkchoice must not go back to it.
+        if late && view <= self.execution_validated_head_view {
+            // The certificate is news all the same.
+            if self.last_commit_qc.as_ref().is_none_or(|qc| qc.view < view) {
+                if let Some(ref state) = self.consensus_state {
+                    state.update_committed_qc(commit_qc.clone());
+                }
+                self.last_commit_qc = Some(commit_qc);
+            }
+            self.save_consensus_state();
+            return;
         }
         // Range and commit_qc servers serve up to the committed tip. Every
         // commit advances it, whatever this node's role, so a follower or a
@@ -648,6 +683,12 @@ impl ConsensusService {
                     .get(&block_hash)
                     .and_then(|data| Self::execution_parent_and_number(data))
                     .map(|(_, block_number)| block_number)
+            })
+            .or_else(|| {
+                // Its data may have left the caches long ago; its header is here.
+                late.then(|| n42_consensus::remembered_profile1_header(&block_hash))
+                    .flatten()
+                    .map(|header| header.header.number)
             });
         match committed_execution_number {
             Some(block_number) => {
@@ -676,7 +717,9 @@ impl ConsensusService {
             counter!("n42_implicit_ancestor_commits_total")
                 .increment(execution_blocks_committed - 1);
         }
-        gauge!("n42_consensus_view").set(view as f64);
+        if !late {
+            gauge!("n42_consensus_view").set(view as f64);
+        }
         gauge!("n42_pool_pending_at_commit").set(pool_depth.pending as f64);
         gauge!("n42_pool_queued_at_commit").set(pool_depth.queued as f64);
         info!(
@@ -688,7 +731,12 @@ impl ConsensusService {
             async_finalize_fcu = self.async_finalize_fcu,
             "N42_POOL_AT_COMMIT"
         );
-        let elapsed = self.view_started_at.take().map(|t| t.elapsed());
+        // The present view's clock and the pacemaker see no late commit.
+        let elapsed = if late {
+            None
+        } else {
+            self.view_started_at.take().map(|t| t.elapsed())
+        };
         let elapsed_ms = elapsed.map(|d| d.as_millis() as u64);
         if let Some(ms) = elapsed_ms {
             histogram!("n42_consensus_commit_latency_ms").record(ms as f64);
@@ -732,6 +780,8 @@ impl ConsensusService {
             state.update_committed_qc(commit_qc.clone());
         }
 
+        // Also by a late commit in the middle of a view: a build takes it when it
+        // starts, and on Profile 1 the header's field is zero.
         self.prev_randao_cache =
             alloy_primitives::keccak256(commit_qc.aggregate_signature.to_bytes());
         self.last_commit_qc = Some(commit_qc.clone());
@@ -789,7 +839,9 @@ impl ConsensusService {
             || self
                 .eager_execution_validated
                 .iter()
-                .any(|hash| *hash == block_hash);
+                .any(|hash| *hash == block_hash)
+            // The engine tells a late commit when its block is here.
+            || late;
 
         // Leader eager-imported blocks can finalize via Case A before the select
         // loop processes `leader_payload_rx`. Drain it here so state-tree
@@ -949,6 +1001,12 @@ impl ConsensusService {
         }
         let staking_done_at = Instant::now();
 
+        if late {
+            self.late_commit_views.insert(view);
+            if self.late_commit_views.len() > 256 {
+                self.late_commit_views.pop_first();
+            }
+        }
         self.enqueue_async_commit(view, block_hash, commit_qc, execution_ready);
         // Complete the authenticated H2/vote and committed-lifecycle actions
         // for messages prefetched above. They are deliberately not requeued:
@@ -1426,6 +1484,17 @@ impl ConsensusService {
             .await;
     }
 
+    /// Starts the leader's build once the block committed in `view` is the head. A
+    /// late commit is no news for the build of the present view: one that is
+    /// planned keeps its time and its slot.
+    async fn build_after_commit(&mut self, view: u64) {
+        if self.late_commit_views.contains(&view) && self.next_build_at.is_some() {
+            return;
+        }
+        self.begin_leader_build_wait(LeaderBuildWaitMode::Scheduled, None);
+        self.evaluate_leader_build_wait(None).await;
+    }
+
     pub(super) async fn handle_finalize_done(
         &mut self,
         view: u64,
@@ -1467,8 +1536,7 @@ impl ConsensusService {
                     // Don't clear yet — let handle_view_changed see it too.
                 } else {
                     debug!(target: "n42::cl::consensus_loop", next_view = self.engine.current_view(), "leader: scheduling next build (Case A)");
-                    self.begin_leader_build_wait(LeaderBuildWaitMode::Scheduled, None);
-                    self.evaluate_leader_build_wait(None).await;
+                    self.build_after_commit(view).await;
                 }
             }
         } else if let Some(data) = self.pending_block_data.remove(&block_hash) {
@@ -2186,8 +2254,7 @@ impl ConsensusService {
             self.spawn_bg_import(data, next_hash, next_view);
         } else if self.engine.is_current_leader() {
             debug!(target: "n42::cl::consensus_loop", next_view = self.engine.current_view(), "leader: scheduling build after all bg imports done");
-            self.begin_leader_build_wait(LeaderBuildWaitMode::Scheduled, None);
-            self.evaluate_leader_build_wait(None).await;
+            self.build_after_commit(view).await;
         }
     }
 

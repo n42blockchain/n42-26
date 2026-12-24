@@ -444,7 +444,10 @@ fn a_failing_lock_write_lets_no_commit_vote_out() {
 }
 
 /// The block journal beside `log`; the execution layer holds `chain`.
-fn blocks_beside(log: &std::path::Path, chain: &[B256]) -> Arc<crate::block_journal::BlockJournal> {
+pub(super) fn blocks_beside(
+    log: &std::path::Path,
+    chain: &[B256],
+) -> Arc<crate::block_journal::BlockJournal> {
     let path = log.with_file_name("blocks.journal");
     let (journal, _) = crate::block_journal::BlockJournal::open(path).unwrap();
     let persisted = crate::block_journal::tests::FixedPersisted(Mutex::new(chain.to_vec()));
@@ -483,9 +486,11 @@ fn from_files<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
         ..Default::default()
     };
     let seed = seed_marker(&inputs, &links(), identity(), &vset());
+    let untold = seed.untold(&inputs);
     let resolver = Arc::new(
         MarkerResolver::new(seed.marker, links())
             .with_reseed(identity(), vset())
+            .with_untold_commit(untold)
             .with_start(seed.commit, inputs.head)
             .with_seed_sources(seed.others),
     );

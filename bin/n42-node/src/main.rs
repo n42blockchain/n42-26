@@ -5727,6 +5727,7 @@ fn main() {
                             })?;
                         }
                         // Delta review A: Genesis asks the execution store.
+                        let untold = seed.untold(&inputs);
                         let store = full_node.provider.clone();
                         let store_head: n42_consensus_service::committed_head_resolver::StoreHead =
                             Box::new(move || {
@@ -5741,6 +5742,7 @@ fn main() {
                                 .with_divergence_flag(divergence_flag)
                                 .with_unread_waiting_file(waiting.unread)
                                 .with_start(seed.commit, inputs.head)
+                                .with_untold_commit(untold)
                                 .with_anchor_height(
                                     cp1_anchor_qc.committed.as_ref().and_then(|at| at.height),
                                 )
@@ -7226,6 +7228,8 @@ mod am50_start_guard_tests {
         // The commits that waited in the last run are a source, and an unread file is told of.
         assert!(body.contains("waiting: waiting.commits,"));
         assert!(body.contains(".with_unread_waiting_file(waiting.unread)"));
+        assert!(body.contains("let untold = seed.untold(&inputs);"));
+        assert!(body.contains(".with_untold_commit(untold)"));
         assert!(body.contains("cp1_anchor_qc.committed.as_ref().and_then(|at| at.height),"));
         assert!(body.contains("if let Some(qc) = cp1_anchor_qc.adopt.clone() {"));
         let restore = body.find("orchestrator.restore_restart_view()").unwrap();
