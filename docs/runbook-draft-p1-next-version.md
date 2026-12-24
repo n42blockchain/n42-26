@@ -7,12 +7,33 @@ Not for the pin. Draft for the version that carries the committed-head rule (dev
 1. Do not delete the flag, do not restart-loop, do not rebuild yet; copy the flag, the marker, the vote journal and the node log off the datadir first.
 2. Report at once to the chain's operations owner — removing the flag is the owner's decision, never the operator's alone and never an automated step.
 3. Compare the flag's two blocks and its CommitQC with the committed chain of at least 2f+1 other validators (5 of 7), by hash at both heights.
-4. If this node's own data is wrong: the node starts in a new data directory under R5 (floor = the higher of: highest network view + 60; one above every view this key may have signed in, Timeouts included; one at a time), and the flag goes with the old datadir; it is not removed in place.
+4. Not after a found fork (next section; then no other directory is started with this key). If only this node's own data is wrong, which the owner decides after step 3: the node starts in a new data directory under R5 (floor = the higher of: highest network view + 60; one above every view this key may have signed in, Timeouts included; one at a time), and the flag goes with the old datadir; it is not removed in place.
 5. If two conflicting commits both verify: this is a safety failure — no validator is restarted, rebuilt or upgraded, all evidence is kept, and the owner decides.
 
 A single node's flag does not by itself halt the others; the instruction is to freeze changes.
 
+### Halted by a found fork
+The ERROR line "HALTED BY A FOUND FORK" stands in the log once, when the fork is found and at each start, and names the flag file and the evidence file, `fork-evidence.json` beside it. From then on the node signs nothing at all: no vote, proposal, Timeout or NewView, and no view report. It still receives, follows the others' certificates, serves blocks and answers queries, so a running process and a moving view are no sign that it takes part. Its execution head stays where it was; its own answers are no proof of which chain is right. `n42_committed_head_diverged` is 1.
+1. Stop: change nothing on any validator, and restart none.
+2. Delete, move and edit nothing: not the flag, nor `fork-evidence.json`, nor a `.tmp` of either, which counts at a start too. Copy the files off as in step 1 above.
+3. Put no older copy of the data directory back.
+4. Start no other directory with this node's key; step 4 above does not hold here.
+5. Call the chain's operations owner.
+
+Moving the flag does not end the halt: the next start halts by the evidence file, which holds both certificates. What happens to the evidence is the owner's decision, for all nodes together, after people have found which chain stands. A start that is refused with "could not read whether a fork was found" is a disk error, not a fork.
+
+Where the halt does not carry over a restart by the flag alone:
+- The line "could not write the divergence flag or its evidence file" means that only this process knows. It tries again every second and signs nothing meanwhile. Do not stop it; free the disk first.
+- A node without a data directory for consensus files keeps no flag.
+- A verified commit that waits for its header and is only in memory (it came late or inside another message, or a higher one took its place on disk) is not known after a restart, and nothing is held for it. When it comes again with its header the node compares it, and halts if it is on another chain, also after a vote. So do not restart a node while the ERROR line about the pending commit stands (next paragraph).
+- A verified commit whose header nobody serves gives no flag, unless a later commit's chain shows that it is on another one: votes and proposals wait, and the ERROR line about the pending commit says so (next paragraph).
+
 Pending commit (n42-52 ruling 2026-12-17): the ERROR "a verified commit is pending ..." (the node waits to vote until it can place the commit against its committed head) lasting minutes is reported to the operations owner like a divergence report: steps 1-3 apply, nothing is deleted or restarted, and the owner decides. The ERROR "pending commits at their bound" means this node signs nothing until it is restarted; report it the same way before any restart.
+
+Three more ERROR lines name a wait, not a found fork, and write no flag; report them the same way:
+- "votes and proposals wait for this header" (at a start "no marker, no anchor and no commit on the stored chain"): the field `missing` names the header. The node asks its peers for it; votes go on when it is here. A node started from a snapshot without a certificate for its block also goes on with the first verified commit that a peer sends; if none comes, start it again from a snapshot that carries a certificate for its block (the line's field `remedy`).
+- "the lock is of a higher view than a verified commit and its block is not above it": both blocks are named. All votes go on when a higher certificate takes the lock's place; report it at once, since two certificates disagree.
+- "could not write the committed-head marker", then once a minute "a write of the committed-head marker failed": the field `error` says why. The node signs no vote and no proposal until it is restarted, also when a later write succeeds. Mend the disk first, then restart, unless one of the lines above stands too.
 
 Health of a 26 member on a mixed fleet (n42-52 ruling 2026-12-17, rehearsal B):
 - A 26 member votes only after it has executed the block (import-gated vote; a permitted stricter local policy). The other clients vote before executing.

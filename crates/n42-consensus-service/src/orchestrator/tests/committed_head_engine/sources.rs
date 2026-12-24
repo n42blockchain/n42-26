@@ -246,8 +246,36 @@ async fn a_commit_by_any_way_ends_the_abstention_only_after_the_marks() {
         }
         assert!(!orch.engine.is_abstaining(), "{way}");
         assert_eq!(orch.engine.vote_floor(), floor, "{way}");
-        assert_eq!(lock_on_disk(dir.path()).map(|lock| lock.0), Some(73));
+        // The highest commit known here is on disk.
+        let on_disk = if way == "known" { 90 } else { 73 };
+        assert_eq!(lock_on_disk(dir.path()).map(|lock| lock.0), Some(on_disk));
     }
+}
+
+/// The marker file cannot be read. A Decide for a block without a header here leaves that
+/// file and the lock file as they are; once the headers place it the marker is written.
+#[test]
+fn an_unplaced_commit_leaves_an_unreadable_marker_file_alone() {
+    let (store, main, _) = chain_with_a_fork();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("vote_log.bin");
+    let file = crate::persistence::committed_head_path(&log);
+    std::fs::write(&file, b"N42C junk").unwrap();
+    let lock = QuorumCertificate::genesis();
+    let resolver =
+        MarkerResolver::new(Marker::Unavailable, links_of(&store)).with_reseed(identity(), vset());
+    let (mut engine, _rx) = engine_locked_at(60, lock, log, Arc::new(resolver));
+    let raw = store.lock().unwrap().remove(&main[45]).unwrap();
+    for (view, number) in [(60, 45), (61, 46)] {
+        commit(&mut engine, view, main[number]);
+        engine.recheck_committed_head().unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"N42C junk");
+    }
+    assert_eq!(lock_on_disk(dir.path()), None);
+    store.lock().unwrap().insert(main[45], raw);
+    engine.recheck_committed_head().unwrap();
+    assert_eq!(super::evidence::marker_on_disk(dir.path()), main[46]);
+    assert!(!engine.committed_head_diverged());
 }
 
 /// Three of seven start together and know no commit; the other four are no
@@ -510,11 +538,12 @@ async fn recheck_until(engine: &mut ConsensusEngine, done: impl Fn() -> bool) {
 
 /// The member votes for block 1, which commits, learns block 40's commit of view
 /// 200, whose links are missing, and enters view 206 by a certificate of block 45,
-/// which it does not hold. It stops. No file names the commit then, and the
-/// certificate is in the entry record only. The next start asks for block 45 at
-/// once and knows the commit again from a header or from a peer.
+/// which it does not hold. It stops, and the lock file names the commit. With an older
+/// lock file no file does, and the certificate is in the entry record only. The next start
+/// asks for block 45 at once and knows the commit again from a header or from a peer.
 #[tokio::test]
 async fn a_waiting_commit_is_known_again_from_the_headers_or_a_peer() {
+    use n42_consensus::VoteLogWriter;
     for by_a_header in [true, false] {
         let (store, main, _) = chain_with_a_fork();
         let dir = tempfile::tempdir().unwrap();
@@ -541,7 +570,12 @@ async fn a_waiting_commit_is_known_again_from_the_headers_or_a_peer() {
             orch.engine.adopt_verified_qc(&entry).unwrap();
             assert_eq!(orch.engine.current_view(), 206);
         }
-        assert_eq!(lock_on_disk(dir.path()), Some((1, main[1])));
+        assert_eq!(lock_on_disk(dir.path()), Some((200, main[40])));
+        std::fs::remove_file(dir.path().join("locked_qc.bin")).unwrap();
+        FileVoteLog::open(log.clone())
+            .unwrap()
+            .record_lock(&qc(&probe, 1, main[1], true))
+            .unwrap();
 
         let (mut orch, (_commands, mut priority), resolver, _) =
             from_files(&log, &main[..=1], links);
@@ -639,7 +673,11 @@ async fn the_lock_of_the_last_commit_vote_outlives_a_certificate_without_its_blo
 }
 
 /// TC(`view`) by members 0, 1, 2, 4 and 5.
-fn tc(engine: &ConsensusEngine, view: u64, high_qc: QuorumCertificate) -> TimeoutCertificate {
+pub(super) fn tc(
+    engine: &ConsensusEngine,
+    view: u64,
+    high_qc: QuorumCertificate,
+) -> TimeoutCertificate {
     let profile = engine.signing_profile();
     let message = profile.timeout_message(view);
     let members = [0u8, 1, 2, 4, 5];
@@ -790,4 +828,32 @@ fn only_a_commit_that_waits_is_told_as_waiting() {
     engine.recheck_committed_head().unwrap();
     assert_eq!(resolver.committed_view(), Some(61));
     assert_eq!(told(), (0, Some(0.0)));
+}
+
+/// Nothing is committed yet and a Decide names block 3, whose header is not here. It has no
+/// place on genesis: no marker file, but the lock file, and the next start knows it.
+#[tokio::test]
+async fn a_first_commit_without_its_header_is_known_after_a_restart() {
+    let (store, main, _) = chain_with_a_fork();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("vote_log.bin");
+    let raw = store.lock().unwrap().remove(&main[3]).unwrap();
+    let links = || links_of(&store);
+    {
+        let (mut orch, _lanes, resolver, _journal) = from_files(&log, &main[..1], links);
+        orch.engine.on_timeout().unwrap();
+        commit(&mut orch.engine, 3, main[3]);
+        assert_eq!(resolver.marker(), genesis());
+    }
+    assert_eq!(crate::persistence::load_committed_head(&log).unwrap(), None);
+    assert_eq!(lock_on_disk(dir.path()), Some((3, main[3])));
+
+    let (mut orch, _lanes, resolver, _journal) = from_files(&log, &main[..1], links);
+    assert_eq!(resolver.marker(), genesis());
+    assert_eq!(resolver.pending(), vec![(3, main[3])]);
+    store.lock().unwrap().insert(main[3], raw);
+    recheck_until(&mut orch.engine, || {
+        resolver.known_commit().is_some() && resolver.committed_view() == Some(3)
+    })
+    .await;
 }

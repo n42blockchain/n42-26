@@ -16,7 +16,13 @@ use n42_consensus::committed_head::{ChainView, CommittedHeadResolver, Link, Mark
 use n42_consensus::protocol::quorum::VoteCollector;
 use n42_primitives::consensus::{Decide, Proposal};
 
+mod beside;
+mod evidence;
+mod found_fork;
+mod higher_view;
+mod late_header;
 mod passed_by;
+mod range_marker;
 mod restored_lock;
 mod sources;
 
@@ -848,7 +854,9 @@ fn a_header_missing_above_genesis_is_fetched_and_releases_the_vote() {
 /// that finds the flag stays halted until the flag is removed.
 #[test]
 fn a_divergence_survives_a_restart() {
-    use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, load_divergence_flag};
+    use crate::committed_head_resolver::{
+        DIVERGENCE_FLAG_FILE, FORK_EVIDENCE_FILE, load_divergence_flag,
+    };
     let dir = tempfile::tempdir().unwrap();
     let vote_log = dir.path().join("vote_log.bin");
     let flag_path = dir.path().join(DIVERGENCE_FLAG_FILE);
@@ -909,7 +917,9 @@ fn a_divergence_survives_a_restart() {
     assert!(matches!(resolver.marker(), Marker::Diverged { .. }));
 
     // Restart: the flag records both sides and the start marker is Diverged.
-    let (start, flag) = load_divergence_flag(&flag_path).expect("flag present");
+    let (start, flag) = load_divergence_flag(&flag_path)
+        .unwrap()
+        .expect("flag present");
     let flag = flag.expect("flag parses");
     assert_eq!(
         (flag.head, flag.head_height, flag.head_view),
@@ -922,14 +932,16 @@ fn a_divergence_survives_a_restart() {
     assert!(!flag.commit_qc_bincode_hex.is_empty());
     let restarted = MarkerResolver::new(start, links_of(&store));
     assert_eq!(restarted.verdict(main[46], None).label(), "diverged");
-    // A damaged flag still halts; only removing it lifts the halt.
+    // A damaged flag still halts, and so does the evidence without it.
+    let evidence = dir.path().join(FORK_EVIDENCE_FILE);
+    std::fs::remove_file(&evidence).unwrap();
     std::fs::write(&flag_path, b"not json").unwrap();
     assert!(matches!(
         load_divergence_flag(&flag_path),
-        Some((Marker::Diverged { .. }, None))
+        Ok(Some((Marker::Diverged { .. }, None)))
     ));
     std::fs::remove_file(&flag_path).unwrap();
-    assert!(load_divergence_flag(&flag_path).is_none());
+    assert!(load_divergence_flag(&flag_path).unwrap().is_none());
 }
 
 /// Whether the member sends a view report and a view certificate when asked.
@@ -950,7 +962,9 @@ fn answers(orch: &mut ConsensusService, rx: &mut mpsc::Receiver<NetworkCommand>)
 /// other member back in, before and after a restart (devlog-294).
 #[test]
 fn a_diverged_member_answers_no_view_request() {
-    use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, load_divergence_flag};
+    use crate::committed_head_resolver::{
+        DIVERGENCE_FLAG_FILE, FORK_EVIDENCE_FILE, load_divergence_flag,
+    };
     let dir = tempfile::tempdir().unwrap();
     let flag_path = dir.path().join(DIVERGENCE_FLAG_FILE);
     let store: Store = Arc::default();
@@ -993,13 +1007,15 @@ fn a_diverged_member_answers_no_view_request() {
     assert!(orch.engine.committed_head_diverged());
     assert_eq!(answers(&mut orch, &mut commands), (false, false));
 
-    // Two starts with a certificate to offer: with the flag, and once an
-    // operator has removed it.
+    // Two starts with a certificate to offer: with the flag, and without its files.
     for removed in [false, true] {
         if removed {
             std::fs::remove_file(&flag_path).unwrap();
+            std::fs::remove_file(dir.path().join(FORK_EVIDENCE_FILE)).unwrap();
         }
-        let start = load_divergence_flag(&flag_path).map(|(marker, _)| marker);
+        let start = load_divergence_flag(&flag_path)
+            .unwrap()
+            .map(|(marker, _)| marker);
         assert_eq!(start.is_none(), removed);
         let start = start.unwrap_or(Marker::Committed {
             hash: main[45],
@@ -1138,33 +1154,28 @@ fn after_an_upgrade_restart_a_commit_before_its_block_is_pending_then_written() 
             .is_none(),
         "no marker written"
     );
-    // Undecided and no marker file: a restart would take a CommitQC lock as
-    // its committed head, so the lock waits too.
-    assert!(
-        crate::persistence::load_durable_lock(&vote_log)
-            .unwrap()
-            .is_none(),
-        "no lock written"
-    );
-    assert_eq!(engine.durable_locked_qc().view, 0);
+    // Undecided: it is the lock on disk, and a restart compares it with the
+    // snapshot's.
+    assert_eq!(lock_on_disk(dir.path()), Some((61, main[46])));
 
     // View 62 proposes block 47 on block 46, the lock's and the commit's: the
-    // vote goes, and the commit is still undecided.
+    // vote waits for block 46's header, and the commit is still undecided.
     let justify = qc(&engine, 61, main[46], false);
     let message = proposal(&engine, 62, main[47], justify);
     engine
         .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(message)))
         .unwrap();
     import(&mut engine, main[47], main[46]);
-    assert_eq!(round1_votes(&mut rx), vec![(62, main[47])]);
+    assert_eq!(round1_votes(&mut rx), vec![]);
     assert!(engine.committed_head_holding());
     engine.recheck_committed_head().unwrap();
     assert_eq!(resolver.pending(), vec![(61, main[46])], "still undecided");
 
     // Block 46's header lands (range sync or the leader's block): the
-    // re-check decides the commit and writes the marker.
+    // re-check decides the commit, writes the marker and lets the vote go.
     store.lock().unwrap().insert(main[46], raw46);
     engine.recheck_committed_head().unwrap();
+    assert_eq!(round1_votes(&mut rx), vec![(62, main[47])]);
     assert!(resolver.pending().is_empty());
     assert_eq!(
         resolver.marker(),
@@ -1238,7 +1249,8 @@ const KILL_DIR: &str = "N42_TEST_DIVERGENCE_KILL_DIR";
 /// The process is killed between the divergence flag and the durable lock: a
 /// child process aborts at the point after the flag. The disk then holds the
 /// flag and still the old lock, and a restart signs nothing. Without the
-/// abort the conflicting CommitQC becomes the lock after the flag.
+/// abort the same is on disk: the conflicting CommitQC is no lock. Killed between the
+/// evidence and the flag, the evidence alone does it.
 #[test]
 fn a_kill_between_the_divergence_flag_and_the_lock_leaves_the_flag_only() {
     use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, load_divergence_flag};
@@ -1252,23 +1264,26 @@ fn a_kill_between_the_divergence_flag_and_the_lock_leaves_the_flag_only() {
         "{}::a_kill_between_the_divergence_flag_and_the_lock_leaves_the_flag_only",
         module.split_once("::").unwrap().1
     );
-    for kill in [true, false] {
+    for point in ["fork_evidence_persisted", "divergence_flag_persisted", ""] {
+        let kill = !point.is_empty();
         let dir = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args([name.as_str(), "--exact"])
             .env(KILL_DIR, dir.path());
         if kill {
-            child.env("N42_QUALIFICATION_ABORT_AT", "divergence_flag_persisted");
+            child.env("N42_QUALIFICATION_ABORT_AT", point);
         } else {
             child.env_remove("N42_QUALIFICATION_ABORT_AT");
         }
         let output = child.output().unwrap();
         assert_eq!(output.status.success(), !kill, "{output:?}");
-        let expected = if kill { (60, main[45]) } else { (61, fork44) };
-        assert_eq!(lock_on_disk(dir.path()), Some(expected), "kill {kill}");
-        let (start, flag) = load_divergence_flag(&dir.path().join(DIVERGENCE_FLAG_FILE))
-            .expect("the flag is on disk before the lock");
+        assert_eq!(lock_on_disk(dir.path()), Some((60, main[45])), "{point}");
+        let flag = dir.path().join(DIVERGENCE_FLAG_FILE);
+        assert_eq!(flag.exists(), point != "fork_evidence_persisted");
+        let (start, flag) = load_divergence_flag(&flag)
+            .unwrap()
+            .expect("the evidence is on disk before the lock");
         assert_eq!(flag.unwrap().commit, fork44);
         let restarted = MarkerResolver::new(start, links_of(&store));
         assert_eq!(restarted.verdict(main[46], None).label(), "diverged");
@@ -1277,8 +1292,8 @@ fn a_kill_between_the_divergence_flag_and_the_lock_leaves_the_flag_only() {
 }
 
 /// The flag cannot be written: the conflicting CommitQC does not become the
-/// durable lock (so no snapshot names it as one). Once the flag is written,
-/// the next commit moves the lock.
+/// lock, in memory or on disk (so no snapshot names it as one). Once the flag is
+/// written, a later commit does not move it either.
 #[test]
 fn a_conflicting_commit_is_no_durable_lock_while_the_flag_is_not_written() {
     use crate::committed_head_resolver::DIVERGENCE_FLAG_FILE;
@@ -1290,20 +1305,19 @@ fn a_conflicting_commit_is_no_durable_lock_while_the_flag_is_not_written() {
     assert!(!dir.path().join(DIVERGENCE_FLAG_FILE).exists());
     assert_eq!(lock_on_disk(dir.path()), Some((60, main[45])));
     assert_eq!(engine.durable_locked_qc().view, 60);
-    assert_eq!(engine.locked_qc().view, 61, "in memory only");
+    assert_eq!(engine.locked_qc().view, 60);
     assert_eq!(resolver.verdict(main[46], None).label(), "diverged");
 
     std::fs::remove_dir(&blocker).unwrap();
     commit(&mut engine, 62, main[47]);
     assert!(dir.path().join(DIVERGENCE_FLAG_FILE).exists());
-    assert_eq!(lock_on_disk(dir.path()), Some((62, main[47])));
+    assert_eq!(lock_on_disk(dir.path()), Some((60, main[45])));
+    assert_eq!(engine.locked_qc().view, 60);
 }
 
-/// A conflicting commit whose block is not here yet. With the marker on disk
-/// the lock may move: a restart takes this highest verified commit as C, votes
-/// for nothing on the marker's chain, and records the divergence when the block
-/// shows the other chain. Without a marker the lock does not move, also not
-/// when the conflict is found.
+/// A conflicting commit whose block is not here yet is the lock on disk, with a marker
+/// file or with C from the snapshot: a restart votes for nothing on C's chain, and records
+/// the divergence when the block shows the other chain.
 #[test]
 fn an_undecided_conflicting_commit_is_found_by_a_restart() {
     use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, SeedSource};
@@ -1330,7 +1344,7 @@ fn an_undecided_conflicting_commit_is_found_by_a_restart() {
         }
         commit(&mut engine, 61, fork44);
         assert_eq!(resolver.pending(), vec![(61, fork44)]);
-        let expected = marker_on_disk.then_some((61, fork44));
+        let expected = Some((61, fork44));
         assert_eq!(lock_on_disk(dir.path()), expected);
 
         // Killed here: what a restart finds.
@@ -1347,21 +1361,21 @@ fn an_undecided_conflicting_commit_is_found_by_a_restart() {
         let seed = seed_marker(&inputs, &links_of(&store), identity(), &vset());
         assert_eq!(
             (seed.source, seed.marker),
-            if marker_on_disk {
-                let (hash, view) = (fork44, 61);
-                let lock = SeedSource::CommitDomainLock;
-                (Some(lock), Marker::Committed { hash, view })
-            } else {
-                let (hash, view) = (main[45], 60);
-                let snapshot = SeedSource::SnapshotCommit;
-                (Some(snapshot), Marker::Committed { hash, view })
-            }
+            (
+                Some(if marker_on_disk {
+                    SeedSource::Marker
+                } else {
+                    SeedSource::SnapshotCommit
+                }),
+                Marker::Committed {
+                    hash: main[45],
+                    view: 60
+                }
+            )
         );
         let restarted =
             MarkerResolver::new(seed.marker, links_of(&store)).with_seed_sources(seed.others);
-        if marker_on_disk {
-            assert_eq!(restarted.verdict(main[46], None).label(), "head_unknown");
-        }
+        assert_eq!(restarted.verdict(main[46], None).label(), "pending_commit");
 
         // The block arrives in the running node: flag, and no new lock.
         store.lock().unwrap().insert(fork44, raw);
@@ -1371,16 +1385,12 @@ fn an_undecided_conflicting_commit_is_found_by_a_restart() {
         assert_eq!(lock_on_disk(dir.path()), expected);
         // And in the restarted one.
         assert!(restarted.redecide_pending().is_empty());
-        assert_eq!(
-            matches!(restarted.marker(), Marker::Diverged { .. }),
-            marker_on_disk
-        );
+        assert!(matches!(restarted.marker(), Marker::Diverged { .. }));
     }
 }
 
-/// The abstention does not end by a commit that conflicts with C, or whose
-/// relation to C is undecided while there is no marker file (a restart would
-/// take its lock as C).
+/// The abstention does not end by a commit that conflicts with C, or whose relation to C is
+/// undecided. That one is the lock on disk all the same.
 #[test]
 fn an_abstention_does_not_end_by_a_conflicting_or_undecided_commit() {
     let (store, main, fork44) = chain_with_a_fork();
@@ -1402,8 +1412,7 @@ fn an_abstention_does_not_end_by_a_conflicting_or_undecided_commit() {
             .unwrap();
         commit(&mut engine, 73, block);
         assert_eq!(engine.is_abstaining(), !ends, "{block}");
-        if ends {
-            assert_eq!(lock_on_disk(dir.path()), Some((73, block)));
-        }
+        let expected = (block != fork44).then_some((73, block));
+        assert_eq!(lock_on_disk(dir.path()), expected);
     }
 }

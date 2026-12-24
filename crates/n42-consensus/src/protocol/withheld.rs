@@ -80,6 +80,8 @@ impl ConsensusEngine {
             // Ruling 49 (b): f+1 sound members sent a CommitVote for the block
             // and have it durably, so it can be fetched. The QC is this node's
             // lock and is sent; a CommitVote of its own waits for the block.
+            // On another chain than the committed head it's a found fork: no lock.
+            self.offer_commit(qc);
             self.round_state.update_locked_qc(qc);
             self.offer_held_certificates();
             return;
@@ -244,7 +246,7 @@ impl ConsensusEngine {
         let interval = self.pacemaker.timeout_duration(0);
         let answers = &self.view_entry.late_answers;
         if !self.vote_rules.profile1
-            || self.round_state.abstaining()
+            || self.signs_nothing()
             || timeout.sender == self.my_index
             || w >= current
             || current - w > ANSWERED_VIEWS_BACK
@@ -438,14 +440,32 @@ mod tests {
         }
     }
 
-    /// No answer to its own Timeout, from a node that is no validator, or off Profile 1.
+    /// A resolver that found a fork.
+    #[derive(Debug)]
+    struct Forked;
+
+    impl crate::committed_head::CommittedHeadResolver for Forked {
+        fn verdict(&self, _: B256, _: Option<B256>) -> crate::committed_head::Verdict {
+            self.child_verdict(B256::ZERO)
+        }
+        fn child_verdict(&self, _: B256) -> crate::committed_head::Verdict {
+            crate::committed_head::Verdict::Refuse(crate::committed_head::Refuse::Diverged)
+        }
+        fn diverged(&self) -> bool {
+            true
+        }
+    }
+
+    /// No answer to its own Timeout, from a node that is no validator, off Profile 1,
+    /// or after a found fork; the Timeout itself is taken.
     #[test]
     fn who_does_not_answer() {
-        for (me, sender, profile1, sent) in [
-            (0, 1, true, 1),
-            (0, 0, true, 0),
-            (9, 1, true, 0),
-            (0, 1, false, 0),
+        for (me, sender, profile1, forked, sent) in [
+            (0, 1, true, false, 1),
+            (0, 0, true, false, 0),
+            (9, 1, true, false, 0),
+            (0, 1, false, false, 0),
+            (0, 1, true, true, 0),
         ] {
             let (mut engine, mut rx) = member(me, &Arc::default());
             engine.on_timeout().unwrap();
@@ -453,8 +473,23 @@ mod tests {
             if !profile1 {
                 engine.set_vote_rules(crate::VoteRules::default());
             }
-            let answers = ask(&mut engine, &mut rx, sender).1;
-            assert_eq!(answers, sent, "{me} {sender} {profile1}");
+            if forked {
+                engine.set_committed_head_resolver(Arc::new(Forked));
+                // Nor is a restored certificate the lock again.
+                let mut restored = QuorumCertificate::genesis();
+                restored.view = 1;
+                engine.round_state.update_locked_qc(&restored);
+                assert_eq!(engine.locked_qc().view, 0);
+            }
+            let (taken, answers) = ask(&mut engine, &mut rx, sender);
+            assert_eq!(answers, sent, "{me} {sender} {profile1} {forked}");
+            assert!(taken || !forked);
+            if forked {
+                let announced = engine.announce_timeout().unwrap();
+                assert_eq!(announced, crate::RejoinEntry::Silent);
+                let report = engine.sign_view_report(4, B256::ZERO, B256::ZERO);
+                assert!(report.is_none());
+            }
         }
     }
 }

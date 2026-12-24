@@ -116,6 +116,20 @@ impl ConsensusEngine {
         self.note_verified_qc(&decide.commit_qc);
         self.note_entering(decide.view.saturating_add(1));
 
+        // A commit on another chain than the committed head is evidence, no commit:
+        // only the view and its entry record move.
+        if self.commit_is_no_commit(&decide.commit_qc) {
+            let next_view = decide.view.saturating_add(1);
+            let advance = self.reserve_view_advance(next_view, false)?;
+            if decide.view > current_view {
+                self.journal_view_entry(super::view_entry::EntryCertificate::Qc(
+                    decide.commit_qc.clone(),
+                ))?;
+            }
+            self.finish_view_advance(next_view, advance);
+            return Ok(());
+        }
+
         // Cache the committed block's changes hash so a late Proposal for the same
         // block can still recover validator_changes after this Decide advances the view.
         self.pending_changes_hashes
@@ -234,6 +248,7 @@ impl ConsensusEngine {
 
         self.round_state.update_locked_qc(&decide.commit_qc);
         self.round_state.commit(decide.commit_qc.clone());
+        self.committed_head.note_carried_out(&decide.commit_qc);
         self.advance_durable_lock_on_commit(&decide.commit_qc);
 
         // Clean up pending tx_root_hash for the committed block.

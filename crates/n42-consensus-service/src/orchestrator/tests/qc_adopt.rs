@@ -324,6 +324,31 @@ fn a_restart_before_the_first_commit_needs_the_cp1_anchor_again() {
     assert_eq!(orch.engine.current_view(), 41);
 }
 
+/// After a found fork the lock stays and the node goes on without the anchor.
+#[test]
+fn a_halted_profile1_start_does_not_need_its_cp1_anchor() {
+    use crate::committed_head_resolver::{MarkerResolver, native_header_links};
+    let (orch, _commands) = fresh_member();
+    let gate = super::p1_fixed_set::gate_with(|config| {
+        config.validators.truncate(usize::from(N));
+        for (i, validator) in (0..N).zip(&mut config.validators) {
+            validator.bls_key = test_key(i).public_key();
+        }
+    });
+    let mut orch = orch
+        .with_profile1_gate(gate)
+        .with_cp1_anchor_qc(commit_qc(40));
+    let halted = n42_consensus::committed_head::Marker::Diverged {
+        head: B256::repeat_byte(1),
+        commit: B256::repeat_byte(2),
+    };
+    let resolver = MarkerResolver::new(halted, native_header_links());
+    orch.engine.set_committed_head_resolver(Arc::new(resolver));
+    orch.adopt_cp1_anchor_qc();
+    assert_eq!(orch.engine.locked_qc().view, 0);
+    assert_eq!(orch.engine.current_view(), 41);
+}
+
 /// On Profile 1 a start whose anchor QC is not adopted stops instead of
 /// running with the genesis lock.
 #[test]

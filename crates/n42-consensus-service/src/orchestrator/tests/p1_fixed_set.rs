@@ -14,11 +14,18 @@ use n42_chainspec::profile1::profile1_chain_spec;
 use n42_primitives::consensus::h2_v4_timeout_signing_message;
 
 pub(super) fn gate() -> Profile1ImportGate {
+    gate_with(|_| {})
+}
+
+pub(super) fn gate_with(
+    change: impl FnOnce(&mut n42_chainspec::profile1::Profile1Config),
+) -> Profile1ImportGate {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../n42-chainspec/testdata/profile1/V1/genesis_8s.json");
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (_, config, genesis) = profile1_chain_spec(&json).unwrap();
+    let (_, mut config, genesis) = profile1_chain_spec(&json).unwrap();
+    change(&mut config);
     Profile1ImportGate::new(&config, genesis).unwrap()
 }
 

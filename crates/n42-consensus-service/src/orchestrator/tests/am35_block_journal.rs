@@ -305,7 +305,11 @@ async fn a_far_record_view_of_the_committed_block_does_not_make_later_commits_st
 
 /// Journals `blocks` (parent, hash, number, view) with the EL persisted at
 /// `persisted`, as a node does before its R2 votes.
-fn journal_blocks(dir: &std::path::Path, persisted: Vec<B256>, blocks: &[(B256, B256, u64, u64)]) {
+pub(super) fn journal_blocks(
+    dir: &std::path::Path,
+    persisted: Vec<B256>,
+    blocks: &[(B256, B256, u64, u64)],
+) {
     let (journal, _) = BlockJournal::open(dir.join(BLOCK_JOURNAL_FILE)).unwrap();
     journal.set_persisted_chain(persisted_chain(persisted));
     for (parent, hash, number, view) in blocks.iter().copied() {
@@ -322,7 +326,7 @@ fn journal_blocks(dir: &std::path::Path, persisted: Vec<B256>, blocks: &[(B256, 
     ));
 }
 
-fn persisted_chain(chain: Vec<B256>) -> Arc<dyn crate::block_journal::PersistedChain> {
+pub(super) fn persisted_chain(chain: Vec<B256>) -> Arc<dyn crate::block_journal::PersistedChain> {
     Arc::new(FnPersistedChain::new(
         {
             let len = chain.len() as u64;

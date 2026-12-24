@@ -31,7 +31,7 @@ impl ConsensusEngine {
         }
 
         let current_view = self.round_state.current_view();
-        if proposal.view >= current_view {
+        if proposal.view >= current_view || self.committed_head.diverged() {
             return Ok(false);
         }
 

@@ -733,6 +733,9 @@ impl ConsensusService {
         let Some(el) = self.el.clone() else {
             return;
         };
+        if self.engine.committed_head_diverged() {
+            return;
+        }
         let state = ForkchoiceState {
             head_block_hash: head,
             safe_block_hash: B256::ZERO,
@@ -1893,6 +1896,18 @@ impl ConsensusService {
             metrics::counter!("n42_import_fcu_skipped_backward_total").increment(1);
             return;
         }
+        if !self.engine.block_on_committed_chain(broadcast.block_hash) {
+            warn!(target: "n42::cl::exec_bridge", hash = %broadcast.block_hash, view = broadcast.view, "imported block is not placed on the committed chain yet; the head stays");
+            self.note_executed_unplaced(broadcast.block_hash);
+            let imported = ConsensusEvent::BlockImportedWithParent {
+                block_hash: broadcast.block_hash,
+                parent_hash,
+            };
+            if let Err(error) = self.engine.process_event(imported) {
+                error!(target: "n42::cl::exec_bridge", %error, "error processing BlockImported");
+            }
+            return;
+        }
 
         let fcu_state = self.fcu_state(broadcast.block_hash, broadcast.block_hash);
         self.publish_ahead_of_forkchoice(broadcast.block_hash, broadcast.view);
@@ -2103,6 +2118,11 @@ impl ConsensusService {
                             "skipping retry fork-choice update for a block at or below the execution-validated head"
                         );
                         metrics::counter!("n42_import_fcu_skipped_backward_total").increment(1);
+                        continue;
+                    }
+                    if !self.engine.block_on_committed_chain(retry_hash) {
+                        warn!(target: "n42::cl::exec_bridge", %retry_hash, view = retry_broadcast.view, "retried block is not placed on the committed chain yet; the head stays");
+                        self.note_executed_unplaced(retry_hash);
                         continue;
                     }
                     info!(target: "n42::cl::exec_bridge", %retry_hash, "syncing block retry succeeded");

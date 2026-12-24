@@ -468,8 +468,11 @@ impl ConsensusService {
     fn range_block_imported(&mut self, number: u64, hash: B256, loose_only: bool) {
         self.range_catchup.imported(number, hash);
         // Below a strict (commit) anchor: committed, so `/1`, `/2` and
-        // commit_qc may serve it once it is canonical.
-        if !loose_only && self.h2_v4_identity.is_some() {
+        // commit_qc may serve it once it is canonical; not one left beside the head.
+        if !loose_only
+            && self.h2_v4_identity.is_some()
+            && !self.replayed_side_blocks.contains_key(&hash)
+        {
             self.network.note_committed_block(hash);
         }
         counter!("n42_range_catchup_imported_total").increment(1);
@@ -768,9 +771,30 @@ impl ConsensusService {
             .enumerate()
             .map(|(index, block)| {
                 advancing[index]
+                    && !self.engine.committed_head_diverged()
                     && self.persisted_canonical_suffix.get(&block.hash) == Some(&block.number)
             })
             .collect();
+        // Not placed on the committed chain, or above the committed head: executed, and
+        // the head stays below it.
+        let top = (0..valid)
+            .rev()
+            .find(|index| advancing[*index] && !persisted[*index]);
+        let covered = top.map_or(valid, |top| {
+            (0..=top)
+                .rev()
+                .find(|index| self.engine.block_under_committed_head(blocks[*index].hash))
+                .map_or(0, |index| index + 1)
+        });
+        if let Some(top) = top.filter(|top| covered <= *top) {
+            info!(target: "n42::interop::h2v4", block_hash = %blocks[top].hash, view = blocks[top].view, "the catch-up blocks are not placed on the committed chain yet; executed, head and floor unchanged");
+            for (index, block) in blocks[..valid].iter().enumerate().skip(covered) {
+                if advancing[index] && !persisted[index] {
+                    advancing[index] = false;
+                    self.note_uncommitted_catchup_block(block.hash, block.number);
+                }
+            }
+        }
         let needs_fcu = |index: usize| advancing[index] && !persisted[index];
         let last_fcu = (0..valid).rev().find(|index| needs_fcu(*index));
         // One forkchoice update for the batch, to its last head-advancing

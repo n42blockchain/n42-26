@@ -178,6 +178,19 @@ impl ConsensusService {
         }
     }
 
+    /// Writes a snapshot and returns its view. `None`: the lock on disk is a known commit
+    /// above the view, which the next tick enters; the earlier snapshot stays.
+    fn write_snapshot(&self, path: &std::path::Path) -> std::io::Result<Option<u64>> {
+        let snapshot = self.build_snapshot();
+        if snapshot.locked_qc.view > snapshot.current_view {
+            debug!(target: "n42::cl::sync", view = snapshot.current_view, "the lock on disk is above the view: no snapshot now");
+            return Ok(None);
+        }
+        persistence::save_consensus_state(path, &snapshot)?;
+        self.note_persisted_view(snapshot.current_view);
+        Ok(Some(snapshot.current_view))
+    }
+
     /// Persists the current consensus state to disk.
     /// Called after each BlockCommitted event and on graceful shutdown.
     pub(super) fn save_consensus_state(&self) {
@@ -186,12 +199,10 @@ impl ConsensusService {
             None => return,
         };
 
-        let snapshot = self.build_snapshot();
-        if let Err(e) = persistence::save_consensus_state(path, &snapshot) {
-            error!(target: "n42::cl::sync", error = %e, "failed to save consensus state");
-        } else {
-            self.note_persisted_view(snapshot.current_view);
-            debug!(target: "n42::cl::sync", view = snapshot.current_view, "consensus state persisted");
+        match self.write_snapshot(path) {
+            Ok(None) => {}
+            Ok(view) => debug!(target: "n42::cl::sync", ?view, "consensus state persisted"),
+            Err(e) => error!(target: "n42::cl::sync", error = %e, "failed to save consensus state"),
         }
 
         // Also persist staking state
@@ -239,10 +250,10 @@ impl ConsensusService {
         if path.try_exists()? {
             return Ok(());
         }
-        let snapshot = self.build_snapshot();
-        persistence::save_consensus_state(path, &snapshot)?;
-        self.note_persisted_view(snapshot.current_view);
-        info!(target: "n42::cl::sync", view = snapshot.current_view, "first consensus snapshot written");
+        let Some(view) = self.write_snapshot(path)? else {
+            return Err(std::io::Error::other("the lock on disk is above the view"));
+        };
+        info!(target: "n42::cl::sync", view, "first consensus snapshot written");
         Ok(())
     }
 
@@ -253,12 +264,12 @@ impl ConsensusService {
             None => return,
         };
 
-        let snapshot = self.build_snapshot();
-        if let Err(e) = persistence::save_consensus_state(path, &snapshot) {
-            error!(target: "n42::cl::sync", error = %e, "failed to persist final consensus state on shutdown");
-        } else {
-            self.note_persisted_view(snapshot.current_view);
-            info!(target: "n42::cl::sync", view = snapshot.current_view, "final consensus state persisted");
+        match self.write_snapshot(path) {
+            Ok(None) => {}
+            Ok(view) => info!(target: "n42::cl::sync", ?view, "final consensus state persisted"),
+            Err(e) => {
+                error!(target: "n42::cl::sync", error = %e, "failed to persist final consensus state on shutdown")
+            }
         }
     }
 
@@ -331,17 +342,18 @@ impl ConsensusService {
         {
             return;
         }
-        let snapshot = self.build_snapshot();
-        match persistence::save_consensus_state(path, &snapshot) {
-            Ok(()) => {
-                self.note_persisted_view(snapshot.current_view);
-                debug!(target: "n42::cl::sync", view, consecutive_timeouts = snapshot.consecutive_timeouts, "view change persisted (AM38)");
+        let written = self.write_snapshot(path);
+        if !matches!(written, Ok(Some(_))) {
+            // AM38 item 9 / E15: no production in this view until a
+            // snapshot covering it is written.
+            self.unpersisted_view
+                .fetch_max(view, std::sync::atomic::Ordering::Relaxed);
+        }
+        match written {
+            Ok(written) => {
+                debug!(target: "n42::cl::sync", view, ?written, consecutive_timeouts = self.engine.consecutive_timeouts(), "view change persisted (AM38)");
             }
             Err(error) => {
-                // AM38 item 9 / E15: no production in this view until a
-                // snapshot covering it is written.
-                self.unpersisted_view
-                    .fetch_max(view, std::sync::atomic::Ordering::Relaxed);
                 error!(target: "n42::cl::sync", view, %error, "failed to persist the view change");
             }
         }

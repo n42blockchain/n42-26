@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(engine.may_propose(5), Err(ProposeRefusal::CatchingUp));
         // devlog-283: a failed committed-head marker write.
         let (mut engine, _rx, _) = leader();
-        engine.round_state.fail_commit_marker();
+        engine.round_state.fail_commit_marker("test".into());
         assert_eq!(
             engine.may_propose(5),
             Err(ProposeRefusal::CommitMarkerFailed)

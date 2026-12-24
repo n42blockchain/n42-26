@@ -2352,29 +2352,12 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn record_committed_head(&self, qc: &QuorumCertificate) -> ConsensusResult<()> {
-        let bytes = encode_committed_head(qc)
-            .map_err(|e| ConsensusError::VoteLogFsync(format!("encode committed head: {e}")))?;
         // The vote-log mutex serializes it with the other journal writers.
         let _guard = self
             .file
             .lock()
             .map_err(|e| ConsensusError::VoteLogFsync(format!("vote log mutex poisoned: {e}")))?;
-        let path = committed_head_path(&self.path);
-        // Monotone across restarts: never move the marker to a lower or
-        // equal view. An unreadable marker is replaced only by a commit, the
-        // only writer (the reader waits on it meanwhile).
-        if let Ok(Some(on_disk)) = load_committed_head(&self.path)
-            && on_disk.view >= qc.view
-        {
-            return Ok(());
-        }
-        let tmp_path = path.with_extension("bin.tmp");
-        let mut tmp = File::create(&tmp_path).map_err(map_io_err)?;
-        tmp.write_all(&bytes).map_err(map_io_err)?;
-        tmp.sync_data().map_err(map_io_err)?;
-        drop(tmp);
-        std::fs::rename(&tmp_path, &path).map_err(map_io_err)?;
-        n42_jmt::snapshot::sync_parent_directory(&path).map_err(map_io_err)
+        write_committed_head(&self.path, qc).map_err(map_io_err)
     }
 
     fn has_committed_head(&self) -> bool {
@@ -2390,6 +2373,28 @@ impl VoteLogWriter for FileVoteLog {
         write_restore_corruption_marker(&restore_corruption_marker_path(&self.path), view, reason)
             .map_err(map_io_err)
     }
+}
+
+/// Writes the committed-head marker beside `vote_log_path`, durable when it returns.
+///
+/// Monotone across restarts: never moves the marker to a lower or equal view. An
+/// unreadable marker is replaced only by a commit (the reader waits on it meanwhile);
+/// a start writes only where there is none.
+pub fn write_committed_head(vote_log_path: &Path, qc: &QuorumCertificate) -> io::Result<()> {
+    if let Ok(Some(on_disk)) = load_committed_head(vote_log_path)
+        && on_disk.view >= qc.view
+    {
+        return Ok(());
+    }
+    let bytes = encode_committed_head(qc).map_err(io::Error::other)?;
+    let path = committed_head_path(vote_log_path);
+    let tmp_path = path.with_extension("bin.tmp");
+    let mut tmp = File::create(&tmp_path)?;
+    tmp.write_all(&bytes)?;
+    tmp.sync_data()?;
+    drop(tmp);
+    std::fs::rename(&tmp_path, &path)?;
+    n42_jmt::snapshot::sync_parent_directory(&path)
 }
 
 /// devlog-283: the committed-head marker C beside `vote_log.bin`. Consensus

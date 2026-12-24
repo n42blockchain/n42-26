@@ -332,6 +332,7 @@ struct Buffered {
     hash: B256,
     parent: B256,
     view: u64,
+    qc: ExtraQc,
     rlp: Vec<u8>,
 }
 
@@ -1549,6 +1550,7 @@ impl RangeCatchup {
                 hash: block.hash,
                 parent: block.parent,
                 view: block.view,
+                qc: block.qc,
                 rlp: block.rlp,
             },
         );
@@ -1723,6 +1725,37 @@ impl RangeCatchup {
                 }
             }
         }
+    }
+
+    /// The certificate, in a held header, for the highest of the next `max` blocks that
+    /// has one, else for the first block above them; with that block's height.
+    pub fn commit_ahead(
+        &mut self,
+        head_number: u64,
+        head_hash: B256,
+        max: usize,
+    ) -> Option<(u64, H2QuorumCertificate)> {
+        self.advance_head(head_number, Some(head_hash));
+        let mut hash = self.head_hash?;
+        let end = self.head_number.saturating_add(max as u64);
+        let mut heights = HashMap::new();
+        let mut best: Option<(u64, &H2QuorumCertificate)> = None;
+        let mut number = self.head_number;
+        while number <= end || best.is_none() {
+            number = number.saturating_add(1);
+            let Some(block) = self.buffer.get(&number).filter(|b| b.parent == hash) else {
+                break;
+            };
+            hash = block.hash;
+            heights.insert(hash, number);
+            if let ExtraQc::Present(qc) = &block.qc
+                && let Some(at) = heights.get(&qc.block_hash)
+                && best.is_none_or(|(top, _)| top < *at && *at <= end)
+            {
+                best = Some((*at, qc));
+            }
+        }
+        best.map(|(at, qc)| (at, qc.clone()))
     }
 
     /// Pops the authenticated blocks that extend the importer position, in

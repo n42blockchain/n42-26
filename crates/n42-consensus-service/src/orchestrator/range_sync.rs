@@ -533,6 +533,8 @@ impl ConsensusService {
                     "it does not verify against this node's validator set",
                 );
             }
+            // The lock stays after a found fork: the node goes on and signs nothing.
+            Ok(_) if self.engine.committed_head_diverged() => {}
             // Not above the restart view, and the engine did not take it as
             // the lock either.
             Ok(outcome) if self.engine.locked_qc().view < qc.view => {
@@ -704,11 +706,32 @@ impl ConsensusService {
             debug!(target: "n42::interop::range", %peer, number, %error, "could not queue commit_qc request");
         }
 
+        // The batch ends at a committed block, and the marker is there before the
+        // batch is released.
+        let mut most = RANGE_IMPORT_BATCH;
+        if self.engine.committed_head_resolver().enforced()
+            && let Some((number, qc)) = self.range_catchup.commit_ahead(
+                self.head_block_number,
+                self.head_block_hash,
+                RANGE_IMPORT_BATCH,
+            )
+        {
+            if !self.engine.block_under_committed_head(qc.block_hash)
+                && let Ok(qc) = n42_network::quorum_certificate_from_h2(qc)
+            {
+                self.engine.offer_commit(&qc);
+            }
+            let below = number.saturating_sub(self.range_catchup.position().0);
+            most = most.min(below as usize);
+        }
+        if self.engine.committed_head_diverged() {
+            return;
+        }
         let ready = self.range_catchup.take_ready(
             self.head_block_number,
             self.head_block_hash,
             stop_at,
-            RANGE_IMPORT_BATCH,
+            most,
         );
         if !ready.is_empty() {
             self.catchup_timings.begin_batch();

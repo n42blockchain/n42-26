@@ -875,6 +875,7 @@ impl ConsensusEngine {
             self.committed_head_view = self.committed_head_view.max(view);
         }
         self.committed_head = resolver;
+        self.keep_lock_after_a_fork();
     }
 
     /// Replaces the vote rules. A chain constant: call before the engine
@@ -1396,11 +1397,13 @@ impl ConsensusEngine {
         self.note_verified_binding(qc.block_hash, qc.view);
         self.keep_certificate_while_abstaining(qc);
         self.keep_commit_while_abstaining(qc);
+        self.replace_unchecked_lock(qc);
         // Ruling 60: a commit counts by whatever message it comes.
         if self.may_be_new_commit(qc) {
             self.note_seen_qc(qc);
             self.offer_commit(qc);
         }
+        self.keep_lock_after_a_fork();
     }
 
     /// AM38 item 1 (N3): adopts the QCs a late message carries. A message
@@ -1571,12 +1574,11 @@ impl ConsensusEngine {
     /// at least 2f+1 members can re-import and serve it. `Round::commit`
     /// already treats the CommitQC as the in-memory lock.
     ///
-    /// A commit that conflicts with the committed head becomes the durable
-    /// lock only after the flag that stops this node's votes is on disk; one
-    /// not decided yet only if the marker file is there, else once it is decided
-    /// (`retry_pending_committed_heads`). A restart takes the undecided commit
-    /// as the committed head, asks for its header, and checks the marker's commit
-    /// against it; without a marker nothing would show the conflict.
+    /// A commit that conflicts with the committed head never becomes the durable
+    /// lock; one not decided yet only if a committed head is known from any source, or
+    /// genesis is it, else once it is decided (`retry_pending_committed_heads`). A restart
+    /// keeps that head or a higher one whose header is here, and the undecided one waits
+    /// for its header; without any nothing would show the conflict.
     /// Until then the durable lock and the snapshot stay as they are.
     pub(super) fn advance_durable_lock_on_commit(&mut self, commit_qc: &QuorumCertificate) {
         if self.record_committed_head_on_commit(commit_qc) {
@@ -1586,13 +1588,13 @@ impl ConsensusEngine {
                 target: "n42::am35",
                 view = commit_qc.view,
                 block_hash = %commit_qc.block_hash,
-                "the CommitQC is not the durable lock: it conflicts with the committed head and \
-                 the divergence flag is not on disk, or it is undecided and there is no marker file"
+                "the CommitQC is not the durable lock: it conflicts with the committed head, or \
+                 it is undecided and no committed head is known"
             );
         }
     }
 
-    fn raise_durable_lock(&mut self, commit_qc: &QuorumCertificate) {
+    pub(super) fn raise_durable_lock(&mut self, commit_qc: &QuorumCertificate) {
         if commit_qc.view <= self.durable_locked_qc.view {
             return;
         }
@@ -1628,17 +1630,18 @@ impl ConsensusEngine {
         match self.committed_head.admit_commit(commit_qc) {
             crate::committed_head::CommitAdmission::Extends => {}
             crate::committed_head::CommitAdmission::Conflict => {
-                tracing::error!(
+                tracing::warn!(
                     target: "n42::cl::committed_head",
                     view = commit_qc.view,
                     block_hash = %commit_qc.block_hash,
-                    "verified commit conflicts with the committed head: marker kept, voting \
-                     halted (devlog-283)"
+                    "verified commit conflicts with the committed head: marker kept (devlog-283)"
                 );
-                return self.committed_head.divergence_durable();
+                self.committed_head.divergence_durable();
+                return false;
             }
             crate::committed_head::CommitAdmission::Pending => {
-                return self.vote_log.has_committed_head();
+                // Before the first commit the next start compares it with genesis.
+                return self.next_start_compares_the_lock();
             }
             crate::committed_head::CommitAdmission::Settled => return true,
         }
@@ -1649,17 +1652,34 @@ impl ConsensusEngine {
                     .advance(commit_qc.block_hash, commit_qc.view);
             }
             Err(error) => {
-                self.round_state.fail_commit_marker();
-                tracing::error!(
-                    target: "n42::cl::committed_head",
-                    view = commit_qc.view,
-                    block_hash = %commit_qc.block_hash,
-                    %error,
-                    "could not write the committed-head marker; this node signs no vote \
-                     and no proposal until restarted (devlog-283)"
-                );
+                // Tried again with the commit; the line comes once a minute.
+                if self.round_state.fail_commit_marker(error.to_string()) {
+                    tracing::error!(
+                        target: "n42::cl::committed_head",
+                        view = commit_qc.view,
+                        block_hash = %commit_qc.block_hash,
+                        %error,
+                        "could not write the committed-head marker; this node signs no vote \
+                         and no proposal until restarted (devlog-283)"
+                    );
+                }
             }
         }
+        true
+    }
+
+    /// Repeats, once a minute, that a failed marker write stopped the votes. Returns
+    /// whether it did.
+    pub(super) fn tell_failed_marker(&mut self) -> bool {
+        let Some(error) = self.round_state.commit_marker_error_due() else {
+            return false;
+        };
+        tracing::error!(
+            target: "n42::cl::committed_head",
+            error,
+            "a write of the committed-head marker failed; this node signs no vote and no \
+             proposal until restarted, also when a later write succeeds (devlog-283)"
+        );
         true
     }
 
@@ -1672,6 +1692,7 @@ impl ConsensusEngine {
         for _ in 0..2 {
             self.tell_lock();
             let ready = self.committed_head.redecide_pending();
+            self.keep_lock_after_a_fork();
             self.raise_lock_to_known_commit();
             if ready.is_empty() {
                 break;
@@ -5736,6 +5757,17 @@ mod tests {
         decide(&mut engine, &sks, &vs, 1);
         assert_eq!(engine.last_committed_qc().view, 1, "the view still follows");
         assert!(engine.round_state.commit_marker_failed());
+        // Said when it fails, and again each minute, on the tick.
+        assert!(!engine.tell_failed_marker());
+        for _ in 0..2 {
+            let minute = std::time::Duration::from_secs(60);
+            engine.round_state.age_commit_marker_line(minute);
+            assert!(engine.tell_failed_marker());
+            assert!(!engine.tell_failed_marker());
+            engine.round_state.age_commit_marker_line(minute);
+            engine.enter_known_commit().unwrap();
+            assert!(!engine.tell_failed_marker());
+        }
         for view in [2, 3, 50] {
             assert!(!engine.round_state.may_vote_in(view), "{view}");
             assert!(!engine.round_state.may_commit_vote_in(view), "{view}");
@@ -5765,6 +5797,22 @@ mod tests {
         fn set(&self, verdict: crate::committed_head::Verdict) {
             *self.vote.lock().unwrap() = verdict;
             *self.child.lock().unwrap() = verdict;
+        }
+    }
+
+    /// A fork was found.
+    #[derive(Debug)]
+    struct Halted;
+
+    impl crate::committed_head::CommittedHeadResolver for Halted {
+        fn verdict(&self, _: B256, _: Option<B256>) -> crate::committed_head::Verdict {
+            crate::committed_head::Verdict::Allow
+        }
+        fn child_verdict(&self, _: B256) -> crate::committed_head::Verdict {
+            crate::committed_head::Verdict::Allow
+        }
+        fn diverged(&self) -> bool {
+            true
         }
     }
 
@@ -7501,6 +7549,11 @@ mod tests {
             tx_root_hash: None,
             validator_changes: Some(changes),
         };
+        // Not after a found fork.
+        engine.set_committed_head_resolver(Arc::new(Halted));
+        assert!(!engine.recover_late_committed_proposal(&proposal).unwrap());
+        assert!(!engine.epoch_manager().has_staged_next());
+        engine.set_committed_head_resolver(Arc::new(crate::committed_head::AllowAll));
         engine
             .process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(
                 proposal,

@@ -104,9 +104,68 @@ impl ConsensusEngine {
         })
     }
 
+    /// Whether this node signs nothing at all: it abstains (ruling 52 (h)), or a
+    /// fork was found here, now or by an earlier run. It goes on receiving, follows
+    /// the others' certificates and serves what it has.
+    pub(super) fn signs_nothing(&self) -> bool {
+        self.round_state.abstaining() || self.committed_head.diverged()
+    }
+
+    /// After a found fork the lock stays: it stands for what this node voted for.
+    pub(super) fn keep_lock_after_a_fork(&mut self) {
+        if self.committed_head.diverged() {
+            self.round_state.keep_lock();
+        }
+    }
+
+    /// Asked before a commit is carried out: whether it is on another chain than the
+    /// committed head, or a fork was found before. The divergence is on record then,
+    /// and nothing but the view may move for `qc`.
+    pub(super) fn commit_is_no_commit(&mut self, qc: &QuorumCertificate) -> bool {
+        if !self.committed_head.enforced() {
+            return false;
+        }
+        self.tell_lock();
+        let fork = self.committed_head.diverged()
+            || (qc.view > self.committed_head_view
+                && self.committed_head.admit_commit(qc)
+                    == crate::committed_head::CommitAdmission::Conflict);
+        if fork {
+            // Tries a failed write of the record again.
+            self.committed_head.divergence_durable();
+        }
+        fork
+    }
+
+    /// Asked before the execution layer's head moves to `block`: whether the headers
+    /// place it on the committed head's chain now, and no fork was found.
+    pub fn block_on_committed_chain(&mut self, block: B256) -> bool {
+        if !self.committed_head.enforced() {
+            return true;
+        }
+        self.committed_head.note_block(block);
+        self.committed_head.decide_now();
+        self.retry_pending_committed_heads();
+        self.committed_head.on_committed_chain(block) == Some(true)
+    }
+
+    /// [`Self::block_on_committed_chain`], and not above a known committed head: what a
+    /// catch-up may make the execution head.
+    pub fn block_under_committed_head(&mut self, block: B256) -> bool {
+        self.block_on_committed_chain(block)
+            && self.committed_head.committed_head_reaches(block) != Some(false)
+    }
+
     /// Whether this node holds proof of two conflicting commits (devlog-283).
     pub fn committed_head_diverged(&self) -> bool {
         self.committed_head.diverged()
+    }
+
+    /// The resolver, for a task off the engine's.
+    pub fn committed_head_resolver(
+        &self,
+    ) -> std::sync::Arc<dyn crate::committed_head::CommittedHeadResolver> {
+        self.committed_head.clone()
     }
 
     /// The verdict for a vote on `block` now (the node's re-send of a vote
@@ -157,21 +216,60 @@ impl ConsensusEngine {
     }
 
     /// A verified commit is above the lock and not taken as the lock yet: it is
-    /// above the view, and [`Self::enter_known_commit`] takes both.
+    /// above the view, and [`Self::enter_known_commit`] takes both; or it is above the
+    /// lock on disk, whose write failed and is tried again.
     fn lock_below_known_commit(&self) -> bool {
-        self.committed_head
-            .known_commit()
-            .is_some_and(|qc| qc.view > self.round_state.locked_qc().view)
+        self.committed_head.known_commit().is_some_and(|qc| {
+            qc.view > self.round_state.locked_qc().view
+                || qc.view > self.durable_locked_qc.view && self.next_start_compares_the_lock()
+        })
+    }
+
+    /// Whether the next start has something to compare a commit in the lock file with: a
+    /// committed head from any source, or genesis. Else it would take it as its head.
+    pub(super) fn next_start_compares_the_lock(&self) -> bool {
+        self.committed_head.committed_view().is_some()
+            || !self.committed_head.wants_commit()
+            || self.vote_log.has_committed_head()
+    }
+
+    /// A restored lock that does not verify ends with a certificate of its own view
+    /// that does: for its block, or a commit. A later one replaces it as any lock.
+    pub(super) fn replace_unchecked_lock(&mut self, qc: &QuorumCertificate) {
+        let lock = self.round_state.locked_qc();
+        if qc.view != lock.view
+            || !self.committed_head.enforced()
+            || self.lock_is_checked(lock)
+            || !(self.verifies_as_commit(qc)
+                || qc.block_hash == lock.block_hash && self.restored_qc_verifies(qc))
+        {
+            return;
+        }
+        tracing::warn!(target: "n42::cl::committed_head",
+            view = qc.view, block_hash = %qc.block_hash, was = %lock.block_hash,
+            "a verified certificate takes the place of the restored lock that does not verify");
+        self.round_state.replace_unverified_lock(qc);
     }
 
     /// Ruling 60: takes a verified commit above the lock as the lock too, where
-    /// it is not above the view.
+    /// it is not above the view. On disk it is the lock at once, before anything is signed.
     pub(super) fn raise_lock_to_known_commit(&mut self) {
-        if let Some(qc) = self.committed_head.known_commit()
-            && qc.view > self.round_state.locked_qc().view
-            && qc.view <= self.round_state.current_view()
-        {
-            self.round_state.update_locked_qc(&qc);
+        let known = self.committed_head.known_commit();
+        if let Some(qc) = &known {
+            self.replace_unchecked_lock(qc);
+        }
+        if let Some(qc) = known {
+            if qc.view > self.round_state.locked_qc().view
+                && qc.view <= self.round_state.current_view()
+            {
+                self.round_state.update_locked_qc(&qc);
+            }
+            if qc.view > self.durable_locked_qc.view
+                && !self.committed_head.diverged()
+                && self.next_start_compares_the_lock()
+            {
+                self.raise_durable_lock(&qc);
+            }
         }
     }
 
@@ -179,7 +277,11 @@ impl ConsensusEngine {
     /// present one, with that commit as the lock. The node calls it at the start
     /// and on the re-check tick.
     pub fn enter_known_commit(&mut self) -> ConsensusResult<()> {
+        self.tell_failed_marker();
         self.retry_pending_committed_heads();
+        if self.committed_head.diverged() {
+            return Ok(());
+        }
         match self.committed_head.known_commit() {
             Some(qc) if qc.view > self.round_state.locked_qc().view => {
                 self.adopt_verified_qc(&qc).map(|_| ())?;
@@ -246,7 +348,7 @@ impl ConsensusEngine {
         let Some(lock) = fork else {
             return false;
         };
-        tracing::error!(target: "n42::cl::committed_head",
+        tracing::warn!(target: "n42::cl::committed_head",
             view = qc.view, locked = %lock.block_hash, certified = %qc.block_hash,
             "two blocks are certified in one view: no commit vote");
         if self.lock_is_checked(lock) {

@@ -24,7 +24,7 @@ pub enum Marker {
     /// A verified commit did not extend C: divergence evidence. Every gated
     /// vote and proposal is refused. The resolver records it in a persistent
     /// flag beside the marker (the marker keeps C); a start that finds the
-    /// flag comes up in this state until an operator removes the flag.
+    /// flag or the evidence beside it comes up in this state.
     Diverged { head: B256, commit: B256 },
 }
 
@@ -284,6 +284,8 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     fn redecide_pending(&self) -> Vec<n42_primitives::consensus::QuorumCertificate> {
         Vec::new()
     }
+    /// Has the next [`Self::redecide_pending`] look at them, whatever the interval.
+    fn decide_now(&self) {}
     /// How many verified commits are pending (undecided relation to C).
     fn pending_commits(&self) -> usize {
         0
@@ -314,6 +316,25 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     /// The highest verified commit seen, placed or not. The lock is never below
     /// it.
     fn known_commit(&self) -> Option<n42_primitives::consensus::QuorumCertificate> {
+        None
+    }
+    /// `qc` was carried out as this node's last commit. A fork found later names it.
+    fn note_carried_out(&self, _qc: &n42_primitives::consensus::QuorumCertificate) {}
+    /// Whether the links here place `block` on one chain with C: `None` while one is
+    /// missing or the walk is not done. With no committed block there is nothing to
+    /// compare. Changes nothing.
+    fn on_committed_chain(&self, _block: B256) -> Option<bool> {
+        Some(true)
+    }
+    /// The node's execution head moved to `block`: named when a fork is found.
+    fn note_execution_head(&self, _block: B256) {}
+    /// The committed head's block and height, once a commit is known and its header here.
+    fn committed_block(&self) -> Option<(B256, u64)> {
+        None
+    }
+    /// Whether the committed head is at the height of `block` or above it; `None`
+    /// while genesis is the only commit known.
+    fn committed_head_reaches(&self, _block: B256) -> Option<bool> {
         None
     }
     /// Two verified certificates of one view name different blocks: the alarm.

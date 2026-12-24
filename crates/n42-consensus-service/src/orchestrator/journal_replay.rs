@@ -345,7 +345,8 @@ impl ConsensusService {
             // The view is the CommitQC's, as for a live commit. The record's
             // view is the one the block data came with; a higher one would make
             // every later commit look stale (`advance_execution_validated_head`).
-            .map(|block| (committed_qc_view, block.number));
+            .map(|block| (committed_qc_view, block.number))
+            .filter(|_| self.engine.block_on_committed_chain(committed_hash));
         if let Some((view, number)) = committed {
             let forkchoice = self.fcu_state(committed_hash, committed_hash);
             match el

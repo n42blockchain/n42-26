@@ -483,6 +483,11 @@ impl ConsensusEngine {
         }
     }
 
+    /// Whether `qc` verifies in either domain, checked anew.
+    pub(super) fn restored_qc_verifies(&self, qc: &QuorumCertificate) -> bool {
+        matches!(self.check_restored_qc(qc), Checked::Verified)
+    }
+
     /// Whether the committed-head rule may use `lock` as a verified certificate.
     pub(super) fn lock_is_checked(&self, lock: &QuorumCertificate) -> bool {
         !self.unverified_at_restore(lock)
@@ -644,6 +649,12 @@ impl ConsensusEngine {
         if self.round_state.abstaining() {
             return Err(ConsensusError::VoteLogFsync(
                 "this node abstains and signs nothing".to_string(),
+            ));
+        }
+        // The callers that must not fail skip the signature (`signs_nothing`).
+        if self.committed_head.diverged() {
+            return Err(ConsensusError::VoteLogFsync(
+                "a fork was found: this node signs nothing until an operator lifts it".to_string(),
             ));
         }
         Ok(self.signing_profile.sign(&self.secret_key, message))

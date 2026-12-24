@@ -1206,6 +1206,8 @@ enum ImportOutcome {
     Valid,
     Syncing,
     Invalid,
+    /// Executed; the committed-head rule does not place it yet, so the head stayed.
+    Unplaced,
 }
 type ImportDone = (B256, u64, ImportOutcome, u64);
 type SidecarDiffWork = (u64, B256, n42_execution::state_diff::StateDiff);
@@ -2938,7 +2940,9 @@ impl ConsensusService {
         // above proved the parent chain, and an FCU here would point reth at an
         // ancestor of its persisted head ("too deep reorg"). The first block
         // that differs from reth's chain still takes the FCU (a sibling reorg).
-        if self.persisted_canonical_suffix.get(&block_hash) == Some(&block_number) {
+        if self.persisted_canonical_suffix.get(&block_hash) == Some(&block_number)
+            && !self.engine.committed_head_diverged()
+        {
             self.persisted_canonical_suffix.remove(&block_hash);
             info!(target: "n42::interop::h2v4", %block_hash, block_number, view, "authenticated Gov5 catch-up block is already reth's persisted canonical block; skipping its FCU");
             let started = Instant::now();
@@ -2949,8 +2953,8 @@ impl ConsensusService {
             return finished;
         }
 
-        if !commit_covered {
-            info!(target: "n42::interop::h2v4", %block_hash, block_number, view, "authenticated Gov5 catch-up block has no CommitQC here yet; executed, head and floor unchanged");
+        if !commit_covered || !self.engine.block_under_committed_head(block_hash) {
+            info!(target: "n42::interop::h2v4", %block_hash, block_number, view, commit_covered, "authenticated Gov5 catch-up block has no CommitQC here yet or is not placed on the committed chain yet; executed, head and floor unchanged");
             self.note_uncommitted_catchup_block(block_hash, block_number);
             let started = Instant::now();
             self.finish_h2_v4_catchup_block(
@@ -3086,6 +3090,52 @@ impl ConsensusService {
                 .iter()
                 .any(|block| block.block_hash == hash)
             || self.h2_v4_catchup_finalized.contains(&hash)
+            || self.under_committed_head(hash)
+    }
+
+    /// Moves the execution head to the committed head's block when it was executed
+    /// before its commit was placed and no commit of this run is about to do it.
+    pub(super) async fn follow_committed_head(&mut self) {
+        let rule = self.engine.committed_head_resolver();
+        let (Some((hash, number)), Some(view)) = (rule.committed_block(), rule.committed_view())
+        else {
+            return;
+        };
+        if view <= self.execution_validated_head_view
+            || !self.executed_above_head(hash, number)
+            || self.async_commit_states.values().any(|commit| {
+                commit.finalize_in_flight
+                    || commit.block_hash == hash && commit.stage != AsyncCommitStage::Finalized
+            })
+            || !self.engine.block_under_committed_head(hash)
+        {
+            return;
+        }
+        let Some(el) = self.el.clone() else {
+            return;
+        };
+        let forkchoice = self.fcu_state(hash, hash);
+        self.publish_ahead_of_forkchoice(hash, view);
+        let result = el
+            .fork_choice_updated_for(ExecutionPath::HISTORICAL_SEQUENTIAL, forkchoice)
+            .await;
+        match result {
+            Ok(result) if matches!(result.payload_status.status, PayloadStatusEnum::Valid) => {
+                info!(target: "n42::cl::committed_head", block_hash = %hash, block_number = number, view, "the execution head follows the committed head");
+                self.advance_catchup_head(hash, number, 0, view).await;
+            }
+            outcome => {
+                warn!(target: "n42::cl::committed_head", block_hash = %hash, block_number = number, view, ?outcome, "the execution head could not follow the committed head; asked again");
+            }
+        }
+    }
+
+    /// Whether `hash` is the committed head's block or one below it, also right after a
+    /// start.
+    fn under_committed_head(&self, hash: B256) -> bool {
+        let rule = self.engine.committed_head_resolver();
+        rule.committed_head_reaches(hash) == Some(true)
+            && rule.on_committed_chain(hash) == Some(true)
     }
 
     /// N1(b): a catch-up block executed without a CommitQC. Like an
@@ -3094,7 +3144,14 @@ impl ConsensusService {
     /// it (or of a descendant) finds it execution-ready and moves the head.
     pub(super) fn note_uncommitted_catchup_block(&mut self, block_hash: B256, block_number: u64) {
         self.replayed_side_blocks.insert(block_hash, block_number);
+        self.note_executed_unplaced(block_hash);
+    }
+
+    /// An executed block the head did not move to: a commit of it is finalized once
+    /// the committed-head rule places it.
+    pub(super) fn note_executed_unplaced(&mut self, block_hash: B256) {
         self.record_eager_execution_validated(block_hash);
+        self.mark_async_commit_execution_ready(block_hash);
     }
 
     /// True when `block` builds directly on a block the AM35 journal replay
@@ -5000,6 +5057,9 @@ impl ConsensusService {
     /// the stored or genesis view) and arms the TC-gap R3(a) asks in it, on
     /// every start path.
     pub(super) fn enter_start_view(&mut self) {
+        self.engine
+            .committed_head_resolver()
+            .note_execution_head(self.head_block_hash);
         self.adopt_cp1_anchor_qc();
         if let Err(error) = self.engine.enter_known_commit() {
             warn!(target: "n42::cl::committed_head", %error, "the entry on the start's commit failed");
@@ -5340,7 +5400,7 @@ impl ConsensusService {
 
     /// Whether two conflicting commits are proven here: the E12 halt for a
     /// conflicting commit, or the divergence flag of the committed head
-    /// (devlog-283), which stops votes only. Both survive a restart. The chain
+    /// (devlog-283), with which nothing is signed. Both survive a restart. The chain
     /// has forked, so this node helps no other member back in: it sends no
     /// view report and no view certificate until an operator has decided.
     pub(super) fn safety_halted(&self) -> bool {
@@ -5706,7 +5766,7 @@ impl ConsensusService {
             return;
         };
         let head = self.head_block_hash;
-        if head == B256::ZERO {
+        if head == B256::ZERO || self.engine.committed_head_diverged() {
             return;
         }
         let committed = self.engine.last_committed_qc().block_hash;
@@ -6254,6 +6314,8 @@ impl ConsensusService {
                             "re-check of the vote held by the committed-head rule failed");
                     }
                     self.fetch_committed_head_gap();
+                    self.drive_async_commits().await;
+                    self.follow_committed_head().await;
                 }
 
                 // A block becomes durable without an event.

@@ -166,7 +166,7 @@ mod tests {
         take(dir.path()).unwrap();
     }
 
-    /// A process that locks the file alone (an earlier version) keeps this one out.
+    /// A process that locks the file alone keeps this one out.
     #[test]
     fn a_holder_of_the_file_alone_is_respected() {
         let dir = tempfile::tempdir().unwrap();

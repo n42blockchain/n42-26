@@ -246,7 +246,7 @@ impl ConsensusEngine {
             tracing::warn!(target: "n42::cl::timeout", view, "view timed out (repeat, re-broadcasting timeout)");
             // Profile 1: the repeat comes every base, not every timeout(c).
             self.arm_timeout_repeat_timer(view);
-            let timeout_msg = if self.round_state.abstaining() {
+            let timeout_msg = if self.signs_nothing() {
                 None
             } else {
                 Some(self.sign_and_emit_timeout(view)?)
@@ -314,8 +314,8 @@ impl ConsensusEngine {
             .get_or_insert_with(|| TimeoutCollector::new(view, n_validators));
 
         // Ruling 52 (h): the view is left, but no Timeout is signed. The others
-        // form the TC; a floor needs 2f+1 of them anyway.
-        if self.round_state.abstaining() {
+        // form the TC; a floor needs 2f+1 of them anyway. After a found fork alike.
+        if self.signs_nothing() {
             return Ok(());
         }
         let timeout_msg = self.sign_and_emit_timeout(view)?;
@@ -843,10 +843,10 @@ impl ConsensusEngine {
         // Outputs first: a full output channel leaves lock, epoch and view
         // as they were, and the next timeout retries. VAT's leader still
         // sends NewView(VAT) when it enters a later view (AM48 1.3).
-        // An abstaining leader signs no NewView either (ruling 52 (h)); every
+        // A leader that signs nothing signs no NewView either; every
         // member forms this TC from the Timeouts themselves.
         let is_leader = self.is_leader_for_view(next_view);
-        let new_view_slot = if is_leader && !self.round_state.abstaining() {
+        let new_view_slot = if is_leader && !self.signs_nothing() {
             Some(self.reserve_output("BroadcastMessage")?)
         } else {
             None

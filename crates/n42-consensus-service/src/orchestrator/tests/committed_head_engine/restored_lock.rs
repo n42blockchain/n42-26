@@ -1,6 +1,7 @@
 //! The lock a start reads: whether its signature verifies, and whether its chain is
 //! the committed head's, at or below the persisted view too.
 
+use super::evidence::marker_on_disk;
 use super::*;
 use crate::committed_head_resolver::{DIVERGENCE_FLAG_FILE, load_divergence_flag};
 use crate::persistence as p;
@@ -13,18 +14,31 @@ pub(super) struct ErrorLines(Arc<Mutex<Vec<String>>>);
 impl ErrorLines {
     /// How many of the lines `run` writes hold `text`.
     pub(super) fn count<T>(text: &str, run: impl FnOnce() -> T) -> (T, usize) {
+        let (lines, _listens) = Self::listen();
+        (run(), lines.with(text))
+    }
+
+    /// Listens on this thread as long as the guard lives.
+    pub(super) fn listen() -> (Self, tracing::subscriber::DefaultGuard) {
+        // With one dispatcher alive, a call site first reached on another test's thread
+        // would be off for all of them.
+        static ALIVE: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        ALIVE.get_or_init(|| [(); 2].map(|()| tracing::Dispatch::new(Self::default())));
         let lines = Self::default();
-        let done = tracing::subscriber::with_default(lines.clone(), run);
-        let held = lines.0.lock().unwrap();
-        (done, held.iter().filter(|line| line.contains(text)).count())
+        let guard = tracing::subscriber::set_default(lines.clone());
+        (lines, guard)
+    }
+
+    pub(super) fn with(&self, text: &str) -> usize {
+        let held = self.0.lock().unwrap();
+        held.iter().filter(|line| line.contains(text)).count()
     }
 }
 
 impl tracing::field::Visit for ErrorLines {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0.lock().unwrap().push(format!("{value:?}"));
-        }
+        let line = format!("{}={value:?}", field.name());
+        self.0.lock().unwrap().push(line);
     }
 }
 
@@ -55,6 +69,16 @@ pub(super) fn start_on<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
     view: u64,
     links: impl Fn() -> L,
 ) -> (ConsensusService, Lanes) {
+    start_with(dir, view, QuorumCertificate::genesis(), links)
+}
+
+/// [`start_on`] with `last_commit` in the snapshot.
+pub(super) fn start_with<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
+    dir: &std::path::Path,
+    view: u64,
+    last_commit: QuorumCertificate,
+    links: impl Fn() -> L,
+) -> (ConsensusService, Lanes) {
     let log = dir.join("vote_log.bin");
     let flag = dir.join(DIVERGENCE_FLAG_FILE);
     let journal = p::classify_journal(&log).unwrap();
@@ -67,12 +91,15 @@ pub(super) fn start_on<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
     .unwrap();
     let inputs = SeedInputs {
         marker: p::load_committed_head(&log).unwrap().map(Ok),
+        snapshot_commit: Some(last_commit.clone()).filter(|qc| qc.view > 0),
         lock: Some(lock.clone()).filter(|qc| qc.view > 0),
         chain_has_blocks: true,
         ..Default::default()
     };
     let seed = seed_marker(&inputs, &links(), identity(), &vset());
-    let marker = load_divergence_flag(&flag).map_or(seed.marker, |(marker, _)| marker);
+    let marker = load_divergence_flag(&flag)
+        .unwrap()
+        .map_or(seed.marker, |(marker, _)| marker);
     let resolver = MarkerResolver::new(marker, links())
         .with_reseed(identity(), vset())
         .with_divergence_flag(flag)
@@ -88,7 +115,7 @@ pub(super) fn start_on<L: ChainView + EmbeddedQcs + Send + Sync + 'static>(
         output_tx,
         view,
         lock,
-        QuorumCertificate::genesis(),
+        last_commit,
         0,
         record.last_voted_view,
         record.last_commit_voted_view,
@@ -128,7 +155,11 @@ fn restarted(
 }
 
 /// A certificate of `view` for `block` with the signatures of another view.
-fn wrongly_signed(engine: &ConsensusEngine, view: u64, block: B256) -> QuorumCertificate {
+pub(super) fn wrongly_signed(
+    engine: &ConsensusEngine,
+    view: u64,
+    block: B256,
+) -> QuorumCertificate {
     QuorumCertificate {
         view,
         ..qc(engine, view - 1, block, false)
@@ -144,16 +175,118 @@ fn vote(orch: &mut ConsensusService, main: &[B256], justify: u64) -> Vec<(u64, B
     round1_votes(&mut orch.output_rx)
 }
 
-/// A verified lock of a later view on another chain than the commit's is the alarm.
+/// The marker file reads but does not verify, and the lock file holds a commit without a
+/// header here. A start does not take it as the committed head: votes wait, the marker file
+/// stays, and the header is asked for. With it the commit is placed and the vote goes.
+#[test]
+fn a_restored_commit_does_not_take_the_place_of_a_marker_that_does_not_verify() {
+    let (store, main, _) = chain_with_a_fork();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut orch, _lanes) = start(dir.path(), 59, &store);
+    orch.engine.on_timeout().unwrap();
+    let marker = wrongly_signed(&orch.engine, 50, main[40]);
+    let lock = qc(&orch.engine, 60, main[46], true);
+    drop(orch);
+    let log = dir.path().join("vote_log.bin");
+    p::write_committed_head(&log, &marker).unwrap();
+    let writer = FileVoteLog::open(log).unwrap();
+    writer.record_lock_ext(&lock, None).unwrap();
+    drop(writer);
+    let raw = store.lock().unwrap().remove(&main[46]).unwrap();
+
+    let (mut orch, _lanes) = start(dir.path(), 61, &store);
+    assert_eq!(orch.engine.current_view(), 61);
+    let resolver = orch.engine.committed_head_resolver();
+    assert_eq!(resolver.committed_view(), None);
+    assert!(orch.engine.wants_commit());
+    assert_eq!(vote(&mut orch, &main, 60), vec![]);
+    assert_eq!(marker_on_disk(dir.path()), main[40]);
+    let asked = orch.engine.committed_head_missing_link();
+    assert_eq!(asked, Some((main[46], 60)));
+
+    store.lock().unwrap().insert(main[46], raw);
+    orch.engine.recheck_committed_head().unwrap();
+    assert_eq!(marker_on_disk(dir.path()), main[46]);
+    assert_eq!(round1_votes(&mut orch.output_rx), vec![(61, main[47])]);
+    assert!(!orch.engine.committed_head_diverged());
+}
+
+/// No marker, no anchor and no header of the snapshot's commit: nothing is signed, an
+/// ERROR line names that header, and it is asked for before any message. With it the marker
+/// is on disk first, then the member votes; when the marker cannot be written it does not.
+#[test]
+fn a_start_that_waits_for_a_commits_header_names_it() {
+    for writable in [true, false] {
+        let (store, main, _) = chain_with_a_fork();
+        let dir = tempfile::tempdir().unwrap();
+        let (probe, _) = engine_at(1, dir.path().join("p.bin"), Arc::new(Unasked));
+        let commit = qc(&probe, 60, main[45], true);
+        let raw = store.lock().unwrap().remove(&main[45]).unwrap();
+        let line = format!("missing={}", main[45]);
+        let ((mut orch, mut lanes), told) = ErrorLines::count(&line, || {
+            start_with(dir.path(), 61, commit, || links_of(&store))
+        });
+        assert_eq!(told, 1);
+        orch.connected_peers.insert(PeerId::random());
+        orch.fetch_committed_head_gap();
+        assert_eq!(asked(&mut lanes.1), vec![main[45]]);
+        orch.engine.on_timeout().unwrap();
+        let lock = qc(&orch.engine, 81, main[46], false);
+        orch.engine.adopt_verified_qc(&lock).unwrap();
+        assert_eq!(vote(&mut orch, &main, 81), vec![]);
+        let resolver = orch.engine.committed_head_resolver();
+        assert_eq!(resolver.committed_view(), None);
+        let marker = || p::load_committed_head(&dir.path().join("vote_log.bin")).unwrap();
+        assert!(marker().is_none());
+
+        if !writable {
+            std::fs::create_dir(dir.path().join("committed_head.bin.tmp")).unwrap();
+        }
+        store.lock().unwrap().insert(main[45], raw);
+        let ((), stopped) = ErrorLines::count("no vote and no proposal until restarted", || {
+            for _ in 0..3 {
+                let _ = orch.engine.recheck_committed_head();
+            }
+        });
+        assert_eq!(stopped, usize::from(!writable));
+        let voted = round1_votes(&mut orch.output_rx);
+        if writable {
+            assert_eq!(marker().unwrap().block_hash, main[45]);
+            assert_eq!(voted, vec![(82, main[47])]);
+        } else {
+            assert!(marker().is_none());
+            assert_eq!(voted, vec![]);
+        }
+    }
+}
+
+/// A verified lock of a later view on another chain than the commit's is the alarm; one
+/// that stands lower than the commit holds the votes with an ERROR line.
 #[test]
 fn a_restored_lock_of_a_later_view_on_another_chain_gives_the_alarm() {
     let (store, main, fork44) = chain_with_a_fork();
     let dir = tempfile::tempdir().unwrap();
     let lock = |engine: &ConsensusEngine| qc(engine, 70, fork44, false);
+    let ((mut orch, _lanes), told) = ErrorLines::count("its block is not above it", || {
+        let mut started = restarted(dir.path(), &store, lock, main[45], 81);
+        assert_eq!(vote(&mut started.0, &main, 70), vec![]);
+        started
+    });
+    assert_eq!(told, 1);
+    assert!(!orch.engine.committed_head_diverged());
+    let next = qc(&orch.engine, 82, main[46], false);
+    orch.engine.adopt_verified_qc(&next).unwrap();
+    assert_eq!(vote(&mut orch, &main, 82), vec![(83, main[47])]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let fork45 = put(&store, fork44, 45, 9);
+    let lock = |engine: &ConsensusEngine| qc(engine, 70, fork45, false);
     let (mut orch, _lanes) = restarted(dir.path(), &store, lock, main[45], 81);
     assert_eq!(vote(&mut orch, &main, 70), vec![]);
     assert!(orch.engine.committed_head_diverged());
-    let (_, flag) = load_divergence_flag(&dir.path().join(DIVERGENCE_FLAG_FILE)).unwrap();
+    let (_, flag) = load_divergence_flag(&dir.path().join(DIVERGENCE_FLAG_FILE))
+        .unwrap()
+        .unwrap();
     assert_eq!(flag.unwrap().reason, "lock_on_another_chain");
 }
 
@@ -171,7 +304,9 @@ fn a_restored_lock_that_does_not_verify_holds_the_votes() {
             restarted(dir.path(), &store, lock, main[45], 81)
         });
         assert_eq!(told, 1);
-        assert_eq!(vote(&mut orch, &main, 70), vec![], "{on_the_chain}");
+        if !on_the_chain {
+            assert_eq!(vote(&mut orch, &main, 70), vec![]);
+        }
         let verdict = orch.engine.committed_head_verdict(main[47]);
         assert_eq!(verdict.label(), "unchecked_lock");
         assert_eq!(orch.engine.locked_qc().block_hash, block);
@@ -197,6 +332,42 @@ fn a_restored_lock_that_does_not_verify_holds_the_votes() {
             sources::commit_votes(&mut orch.output_rx),
             Vec::<u64>::new()
         );
+        assert!(!orch.engine.committed_head_diverged());
+    }
+}
+
+/// A restored lock that does not verify ends with a certificate of its own view that
+/// does: for its block, or a commit. One prepared for another block does not end it.
+#[test]
+fn a_verified_certificate_of_its_view_ends_a_lock_that_does_not_verify() {
+    for (block, commit, ends) in [
+        (46, false, true),
+        (46, true, true),
+        (45, true, true),
+        (45, false, false),
+    ] {
+        let (store, main, _) = chain_with_a_fork();
+        let dir = tempfile::tempdir().unwrap();
+        let lock = |engine: &ConsensusEngine| wrongly_signed(engine, 70, main[46]);
+        let (mut orch, _lanes) = restarted(dir.path(), &store, lock, main[44], 81);
+        let bad = orch.engine.locked_qc().clone();
+        for certificate in [bad.clone(), qc(&orch.engine, 70, main[block], commit)] {
+            let view = orch.engine.current_view();
+            let profile = orch.engine.signing_profile();
+            let message = n42_primitives::consensus::TimeoutMessage {
+                view,
+                sender: 0,
+                signature: profile.sign(&test_key(0), &profile.timeout_message(view)),
+                high_qc: certificate.clone(),
+            };
+            let event = ConsensusEvent::Message(ConsensusMessage::Timeout(message));
+            let _ = orch.engine.process_event(event);
+            let ended = ends && certificate != bad;
+            let expected = if ended { &certificate } else { &bad };
+            assert_eq!(orch.engine.locked_qc(), expected, "{block} {commit}");
+            let verdict = orch.engine.committed_head_verdict(main[47]);
+            assert_eq!(verdict.label() != "unchecked_lock", ended);
+        }
         assert!(!orch.engine.committed_head_diverged());
     }
 }
@@ -237,5 +408,59 @@ fn an_ordinary_restored_lock_holds_no_vote() {
         assert_eq!(vote(&mut orch, &main, justify), vec![(81, main[47])]);
         assert!(!orch.engine.committed_head_diverged());
         assert!(!dir.path().join(DIVERGENCE_FLAG_FILE).exists());
+    }
+}
+
+/// The member entered a view by a certificate for a block beside the one that a later view
+/// commits, and starts again with it in the entry record, as the lock or as the snapshot's
+/// commit. A Round-1 certificate of the lower view changes nothing: it votes. A commit is
+/// the other chain.
+#[test]
+fn a_lower_certificate_beside_the_commit_halts_only_as_a_commit() {
+    for place in ["entry", "lock", "snapshot"] {
+        for committed in [false, true] {
+            let at = format!("{place} {committed}");
+            let (store, main, _) = chain_with_a_fork();
+            let beside = put(&store, main[45], 46, 7);
+            let dir = tempfile::tempdir().unwrap();
+            let (mut orch, _lanes) = start(dir.path(), 59, &store);
+            orch.engine.on_timeout().unwrap();
+            commit(&mut orch.engine, 60, main[45]);
+            let lower = qc(&orch.engine, 61, beside, committed);
+            if place == "entry" && !committed {
+                assert!(orch.engine.enter_on_view_cert_qc(&lower).unwrap());
+                assert_eq!(orch.engine.current_view(), 62);
+            }
+            commit(&mut orch.engine, 62, main[46]);
+            assert_eq!(evidence::marker_on_disk(dir.path()), main[46], "{at}");
+            assert!(!orch.engine.committed_head_diverged(), "{at}");
+            drop(orch);
+            if place == "entry" {
+                std::fs::remove_file(dir.path().join("view_entry.bin")).ok();
+            }
+            let log = FileVoteLog::open(dir.path().join("vote_log.bin")).unwrap();
+            match place {
+                "entry" => log
+                    .record_view_entry(&n42_consensus::EntryCertificate::Qc(lower.clone()))
+                    .unwrap(),
+                "lock" => {
+                    std::fs::remove_file(dir.path().join("locked_qc.bin")).unwrap();
+                    log.record_lock_ext(&lower, None).unwrap();
+                }
+                _ => {}
+            }
+            drop(log);
+            let snapshot = if place == "snapshot" {
+                lower
+            } else {
+                QuorumCertificate::genesis()
+            };
+            let (mut orch, _lanes) = start_with(dir.path(), 63, snapshot, || links_of(&store));
+            orch.enter_start_view();
+            orch.engine.recheck_committed_head().unwrap();
+            let voted = evidence::vote_for(&mut orch, main[47], main[46]);
+            assert_eq!(voted.is_empty(), committed, "{at}");
+            assert_eq!(orch.engine.committed_head_diverged(), committed, "{at}");
+        }
     }
 }

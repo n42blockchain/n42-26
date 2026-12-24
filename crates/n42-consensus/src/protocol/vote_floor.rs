@@ -182,7 +182,8 @@ impl ConsensusEngine {
     ///
     /// Any such commit will do, not only the last one: an import that runs
     /// behind the commits never has the newest block. It must also lie above
-    /// every vote of this key that came back ([`Self::note_own_signed_view`]).
+    /// every vote of this key that came back ([`Self::note_own_signed_view`]), and
+    /// have its place on the committed head's chain: the lock file may name it before.
     ///
     /// An engine that waits for the messages that have arrived
     /// ([`Self::wait_for_arrived_messages`]) only notes here that the end is
@@ -264,6 +265,13 @@ impl ConsensusEngine {
                 tracing::warn!(target: "n42::cl::rejoin", view = commit.view, %error, "abstaining: the block of the commit above the floor was not written");
                 return AbstentionEnd::NotWritten;
             }
+        }
+        if self.committed_head.enforced()
+            && (!self.block_on_committed_chain(commit.block_hash)
+                || self.committed_head.committed_view().is_none())
+        {
+            tracing::debug!(target: "n42::cl::rejoin", view = commit.view, "abstaining: the commit above the floor has no place yet");
+            return AbstentionEnd::NoBlock;
         }
         if !end {
             return AbstentionEnd::Due;
@@ -394,8 +402,8 @@ impl ConsensusEngine {
             return None;
         };
         // AM50 (second review N2): nothing is signed after a failed re-check,
-        // nor while abstaining (ruling 52 (h)).
-        if self.restore_corruption().is_some() || self.round_state.abstaining() {
+        // nor while abstaining (ruling 52 (h)) or after a found fork.
+        if self.restore_corruption().is_some() || self.signs_nothing() {
             return None;
         }
         let message = n42_primitives::consensus::h2_v4_view_report_signing_message(

@@ -548,6 +548,10 @@ impl ConsensusService {
         commit_qc: QuorumCertificate,
         validator_changes: Option<Vec<n42_primitives::consensus::ValidatorChange>>,
     ) {
+        // A fork was found after the engine sent this: nothing moves any more.
+        if self.engine.committed_head_diverged() {
+            return;
+        }
         // E12: a commit that conflicts with this node's committed chain or
         // execution halts the node before anything acts on it.
         if self.profile1_check_committed(view, block_hash, Some(&commit_qc)) {
@@ -1049,7 +1053,7 @@ impl ConsensusService {
         );
     }
 
-    fn mark_async_commit_execution_ready(&mut self, block_hash: B256) -> bool {
+    pub(super) fn mark_async_commit_execution_ready(&mut self, block_hash: B256) -> bool {
         let mut matched = false;
         for state in self
             .async_commit_states
@@ -1223,6 +1227,10 @@ impl ConsensusService {
                 break;
             };
             if stage != AsyncCommitStage::ExecutionReady || in_flight {
+                break;
+            }
+            // Asked again now that the block is here, and on the re-check tick.
+            if !self.engine.block_on_committed_chain(block_hash) {
                 break;
             }
             if let Some(state) = self.async_commit_states.get_mut(&view) {
@@ -1590,6 +1598,7 @@ impl ConsensusService {
         let bad_blocks = self.bad_blocks.clone();
         let finalized_mark = self.finalized_view_mark.clone();
         let fcu_tags = self.fcu_tags.clone();
+        let committed_chain = self.engine.committed_head_resolver();
         let committed_head = self
             .committed_head
             .clone()
@@ -1605,6 +1614,7 @@ impl ConsensusService {
                 Some((view, finalized_mark)),
                 fcu_tags,
                 committed_head,
+                committed_chain,
             )
             .await;
             if done_tx
@@ -1629,6 +1639,7 @@ impl ConsensusService {
         finalized: Option<(u64, Arc<std::sync::atomic::AtomicU64>)>,
         fcu_tags: Option<crate::fcu_tags::ForkchoiceTags>,
         committed_head: Option<(crate::committed_head::CommittedHeadHandle, u64)>,
+        committed_chain: Arc<dyn n42_consensus::committed_head::CommittedHeadResolver>,
     ) -> (ImportOutcome, u64) {
         if bad_blocks.should_skip(block_hash, "committed_import") {
             return (ImportOutcome::Invalid, 0);
@@ -1708,6 +1719,10 @@ impl ConsensusService {
             .await
         {
             Ok(status) if matches!(status.status, PayloadStatusEnum::Valid) => {
+                if committed_chain.on_committed_chain(block_hash) != Some(true) {
+                    warn!(target: "n42::cl::consensus_loop", %block_hash, "bg import: block executed, not placed on the committed chain yet; the head stays");
+                    return (ImportOutcome::Unplaced, 0);
+                }
                 let fcu = crate::fcu_tags::forkchoice_state(
                     fcu_tags.as_ref(),
                     block_hash,
@@ -2036,6 +2051,9 @@ impl ConsensusService {
         }
 
         self.head_block_hash = hash;
+        self.engine
+            .committed_head_resolver()
+            .note_execution_head(hash);
         self.execution_validated_head_view = view;
         n42_consensus::note_applied_head(hash);
         // JSON-RPC's `latest` follows this head and nothing else.
@@ -2108,6 +2126,9 @@ impl ConsensusService {
             }
             self.enqueue_mobile_packet(hash, view, "background import completed")
                 .await;
+        } else if outcome == ImportOutcome::Unplaced {
+            self.note_executed_unplaced(hash);
+            self.release_after(hash);
         } else {
             self.release_after(hash);
             let committed = self
@@ -2493,7 +2514,7 @@ impl ConsensusService {
             .pending_finalization
             .as_ref()
             .is_some_and(|pf| pf.block_hash == hash);
-        if should_finalize {
+        if should_finalize && self.engine.block_on_committed_chain(hash) {
             info!(target: "n42::cl::consensus_loop", %hash, "leader block data arrived, completing deferred finalization");
             if let Some(pf) = self.pending_finalization.take() {
                 self.finalize_committed_block(pf.view, pf.block_hash, pf.commit_qc)

@@ -24,8 +24,15 @@ certificate that verifies, wherever it is found.
   genesis, waits for a verified commit. The walk is resumable as well.
 - **Start.** Genesis is C only when there is no marker, no snapshot commit, no
   anchor, and the stored head is genesis or leads down to it without a CommitQC.
-- **The highest source that verifies at this start is C**: marker, snapshot commit,
-  lock in the commit domain, CP1 anchor, and the CommitQCs in the stored headers
+- **The first commits are placed on genesis.** While genesis is C, a verified commit
+  is placed once its headers lead down to genesis and through every lower waiting one;
+  until then it waits, and it is the durable lock, so a start knows it again. One of
+  them that a higher one's headers pass by is the fork. On an imported chain the headers
+  end above genesis: the first commit is placed on the lowest block that the stored chain
+  names, and an old commit that cannot be compared does not hold it back.
+- **The highest source that verifies at this start is C** (one above the marker, or
+  above what stands for it, without a header here is compared first, see below): marker,
+  snapshot commit, lock in the commit domain, CP1 anchor, and the CommitQCs in the stored headers
   from the head and from the lock's block down. One that cannot be read or does not
   verify is an ERROR line beside one that does, and no wait. Alone it is not an
   absent one: no commit is known, votes wait, and every connected peer is asked at
@@ -38,12 +45,15 @@ certificate that verifies, wherever it is found.
   the fork alarm. A missing header is asked for. No walk has a total bound.
 - **The CommitQC in the header of an imported or checked block** above the highest
   known one is offered before the votes that wait for that block, also when the block
-  it names is not here. A lower one counts only when it names a second block in the view
-  of a commit or a lock held here; other lower ones are not placed yet.
+  it names is not here. A lower one is a fork alarm at once when it names a second block
+  in the view of a commit or a lock held here. Any other lower one is looked for on
+  the known commit's chain, and on the committed head's while the known one's header is
+  missing. It holds no vote, and its signature is checked only when it is not there: a catch-up over 1,000 blocks with the
+  tip's commit known checks none and writes the marker once.
 - **While running** a CommitQC in a Timeout, a TC, a proposal, a late Decide or a
   header counts as well, also below the lock: each verified certificate is tried once as a commit
   (the last 64 are remembered), so a repeated one costs no signature check.
-- **A refusal by the anchor's recorded height** holds votes and asks for the header;
+- **A refusal by the anchor's recorded height** holds nothing, asks for the header, and
   the divergence flag is written once the header confirms the height.
 - **Every other source** is placed against C, 1024 headers a turn, and holds no
   vote. The first turn runs before the first verdict: a check that could not start,
@@ -69,6 +79,22 @@ certificate that verifies, wherever it is found.
   there is the anchor's block or proves two chains. The member comes back to the
   anchor's chain by its block journal; without the block there it needs the
   operator, and the line says so.
+- **Without a marker file** the sources are measured against the highest commit that the
+  stored chain shows, when that chain has the anchor too or there is none; else against
+  the anchor; else genesis, where the start rule holds. A commit that the stored chain
+  shows is written as the marker before anything is signed. On another chain than the
+  anchor it is the fork: nothing is written as the marker and nothing signed. With none
+  of these the highest verified commit counts, once its header is here; until then no commit
+  is known, nothing but Timeouts is signed, an ERROR line names that header and the tick
+  asks for it. A source above the base is C at once only when its headers lead
+  down to the base in one turn (1024); else it waits, the walk goes on from where it
+  stopped, and the marker is written when it is through.
+- **With no source that can be read** a verified commit is C only when its own header is
+  here and the headers lead from it down to the lowest block that the stored chain names
+  too, or to genesis while the store is empty; the lock's rule holds beside it. Until then
+  it waits and is asked for, and the marker file does not change. A start beside such a
+  source takes no commit of its own files as C either, unless the stored chain or the
+  anchor shows it: they wait to be placed in the same way.
 - **A failed read of the store head** is a wait; the marker stays.
 - **Fetch.** The first unknown block between a held vote and C is asked for by
   hash, from one peer in turn (`fetch_committed_head_gap`); see the follow-up.
@@ -81,25 +107,28 @@ walk does not find it, and the anchor has to be offered.
 
 ## Commits that wait for their links
 
-A verified commit whose place is not known yet is kept (`hold_pending`). Votes are
-held against the highest one only. A block whose way down to the committed head meets
-it gets the vote; the commit's own header need not be here for that, its child names
-it. While a link on that way is missing, a block shown to extend the lock's block gets
-the vote when the lock is above the commit's view; the commit's header is asked for
-first. When the way is through and the commit is not on it, no vote, no commit vote and no proposal
-goes: one ERROR line a minute says so, and the headers decide. A way longer than one
+A verified commit whose place is not known yet is kept (`hold_pending`). A block gets the
+vote when its way down meets that commit and goes on to the committed head, or to genesis,
+without a gap; the committed head's own header need not be here for that, its child names
+it. A gap above the committed head holds the vote also when a lower waiting commit became
+the head meanwhile. While a link on that way is missing the vote waits, also for a block on
+the lock's block: a Round-1 certificate of a higher view does not show that the commit is
+on its chain. The commit's header and the missing one are asked for. When the way is
+through and the commit is not on it, no vote, no commit vote and no proposal goes: one ERROR line a minute says so, and the headers decide. A way longer than one
 turn waits and goes on; it is kept, so the next block's costs a few lookups. The lower
 waiting commits above the committed head are looked for from the highest one down, on
-the same way: one that is passed by holds the votes until it is decided. In the lock's own view the commit
+the same way: one that is passed by holds the votes until it is decided, and so does a
+missing link on the way to it. In the lock's own view the commit
 names the lock's block, or it is the fork alarm at once, with or without its header
 and whichever of the two came first. It is forgotten only when it
 is shown to be C or an ancestor of C, never by its view or height: one on C's chain
 above C stays, also with a lower view. The lower ones are
 looked for once the higher one's chain is linked: there, forgotten; another block at
 that height or in that view, the fork alarm. A CommitQC names no height, so when the
-chain is linked and a lower commit's own header is missing, votes wait and the header
-is asked for, and any other missing below it down to the committed head's height;
-votes wait until these headers decide it, and the flag comes then. The list holds 1024. A full one loses
+chain under a voted block or a lock is linked and a lower commit's own header is missing,
+votes wait and the header is asked for, and any other missing below it down to the
+committed head's height; the flag comes with them. Under a higher commit the flag comes at
+once. The list holds 1024. A full one loses
 the entry below the highest with an ERROR line; the lowest, the highest and one that
 holds every vote stay.
 
@@ -142,7 +171,8 @@ start waits for nothing here.
 ## Follow-up: the missing block is asked for without a held vote
 
 - C can be a verified commit whose block is not here. `committed_head_missing_link`
-  names that block first, then the first unknown one between C and the held vote's
+  names that block first (while a commit waits above it, in turn with the first unknown
+  one below that commit), then the first unknown one between C and the held vote's
   block, then between C and the lock's block, on which this node builds when it
   leads, then the header a start check stopped at. `fetch_committed_head_gap` asks
   one peer for it by hash when a peer connects and on every re-check tick (200 ms),
@@ -204,13 +234,157 @@ floor: a member that abstains signs nothing on it, also after a restart.
 
 A commit learned by any way of this change (a late Decide, an answer to the question
 for the highest CommitQC, a stored header) ends the abstention only as devlog-304 says:
-after the marks. Every collected floor and the floor written at the end also cover the
+after the marks, and only once the headers place it on the committed head's chain. Until
+then it is the lock on disk, and a start in between abstains again. Every collected floor and the floor written at the end also cover the
 highest commit that the rule knows and the engine has not entered yet. A floor that is
 given up there and collected again needs the snapshot on disk in the same way.
 
 A snapshot of view 1 is no trace of taking part (`StoredViews::reached`), and the
 CP1 anchor is adopted by the lock, not by the snapshot. A leader that restarts in
 view 1 does not propose there again: the proposal floor is the snapshot's view.
+
+## After a found fork nothing is signed
+
+`signs_nothing` (abstaining, or a found fork) is asked at every place that signs, and
+`sign_consensus_message` refuses once more. So Timeouts, their repeats and answers, the
+rejoin announcement and NewViews stop as votes and proposals do, for a flag found while
+running and for one loaded at the start. An idle loop as for the deferred-execution
+halt was not taken: the member goes on receiving, enters views by the others'
+certificates, serves blocks and answers queries.
+
+One ERROR line says it, when the fork is found and at a start. A flag that could not be
+written is tried again every second, on the re-check tick too, with an ERROR line a
+minute. A temporary file of the flag counts as the flag at a start. Moving the flag does
+not lift the halt: the evidence file halts too.
+
+Every verified certificate is noted for the rule before it moves the view, so what
+waits for the new view is replayed after the rule was asked.
+
+The header of the highest waiting commit is no longer the only one asked for: the
+others that are missing get every other request (`in_turn`). Steps of the golden ratio
+choose, since a plain alternation would go in step with the turns of the peers, and
+half of them would never be asked for one of the headers.
+
+A restored lock that does not verify ends also with a verified certificate of its own
+view: for its block, or a commit.
+
+## A commit is placed before it is carried out
+
+A Decide and the own CommitQC first ask the rule (`commit_is_no_commit`). On another
+chain than the committed head's, or once a fork was found, only the view and its entry
+record move: lock, durable lock, marker, last commit and staged validator changes stay,
+no Decide is sent and the node is not told of a commit. The lock stays for good after a
+found fork (`RoundState::keep_lock`), by whatever message a higher certificate comes.
+
+A commit whose relation is not known yet goes on as before, so that its block is
+fetched. Every forkchoice update asks again when the block is executed
+(`block_on_committed_chain`): commit, background and sync import, serial and range
+catch-up, journal replay. A block not placed is kept as a side block; the commit is
+finalized on the re-check tick once it is placed. A start source below the committed head is
+compared on the side and holds neither votes nor the head. Nothing on disk says that it was
+compared: each start walks to the anchor again, 1024 headers a turn. If it turns out to be
+another chain, the ERROR line names the lock and the last commit held then.
+
+A commit whose headers lead down to the committed head is compared with the waiting
+ones of lower views too (`stands_beside`): one that is not met on that way is on another
+chain, its header here or not, and the member halts and names both. While a header below
+the higher one is missing, votes on it wait, and that header and the lower one's own are
+asked for in turn. Either may show the fork; the vote waits until both are here.
+
+A waiting commit of a lower view than the committed head's holds nothing, the anchor of the
+start included: it is an ancestor, or the fork lies behind the head already. It is kept,
+asked for and compared by hash. A view here is always the certificate's, never the
+header's: a leader may propose its locked block again in a later view, so a certificate can
+be of a higher view than its block's header, and than the header of a child. Of two commits
+the one of the higher view stands on the other. So the commit's own header is not needed
+where the headers below the head are here down to a commit whose certificate is of a still
+lower view, or to genesis: its hash is among them, or it is the fork (`is_among`). Headers
+that end higher say nothing, whatever their views; it stays kept. One of a lower view that
+stands higher than a newer commit does not hold that one back: it is not on its way, so
+the marker does not pass it. It is named, its missing links are asked for, and its headers
+decide.
+
+A start source below the committed head that is found on its chain counts as such a lower
+commit too, with the view of its own certificate. When a lower commit is placed after a
+search has gone past it, that search is through where it is: the headers above were all
+compared, so none is walked again, however many old commits come.
+
+A certificate of a higher view for a block that is not above a verified commit is the
+fork (`not_above`). Three things show it: both headers are here and the block stands no
+higher than the commit, or one higher on another parent; or the block has a commit of its
+own below the commit's view too, with no header needed. Links between the two are not
+needed. Only a block's own verified commits are compared, the lowest and the highest view
+of each. This also holds for a commit above the committed head on its chain, which was
+kept before. If the later certificate is of Round 1 the node goes on: one ERROR line a
+minute names both, and no block beside the commit gets a vote.
+
+A verified commit that comes by any road is the lock on disk at once, also above the view;
+votes, commit votes and proposals wait while that write fails, Timeouts do not. While the
+lock on disk is above the view no snapshot is written; the next tick enters the view.
+This needs a committed head from any source (marker, snapshot, lock, anchor, headers) or
+genesis, with which the next start compares the lock file. With no commit known at all the
+lock file and the votes stay as they were.
+
+A marker write that fails stops votes and proposals until a restart, as before, also when a
+later write succeeds. An ERROR line says so with the write error, and again once a minute.
+
+A found fork is written to `fork-evidence.json` first and to the flag after it, with both
+certificates in each, and the lower one too where a block has two. A start with either halts, also when it cannot be parsed; evidence
+that is in the flag only is put into its file. A read that fails refuses the start.
+
+While the committed head's own header is missing, a waiting commit counts as passed by only
+when the walk that looks for it ends at that missing header. A walk under way, or one that
+ends at another missing header, decides nothing.
+
+A lock of a higher view whose block stands lower than the commit, and beside its chain, is
+no recorded fork: its headers do not reach the commit's height. An ERROR line names both and
+nothing is signed until a higher certificate takes its place.
+
+An older commit may move the marker while the highest known one has no header here. The
+known one stays in the list, whatever else comes, and its header is asked for. Each
+commit and each forkchoice update is preceded by a look at the waiting ones, whatever
+the interval between two looks (`decide_now`), so it is compared first. On another chain
+the halt names it and the marker; the marker is not taken back.
+
+A start does the same: a verified commit on disk above the marker without a header here
+is compared before anything above it. The committed head is the highest source with a
+header below that one, and never one below the marker. The others wait as any verified
+commit does. Each is named and the missing header is asked for, so a block on the marker
+that does not lead through it gets no vote, with the marker's own header here or not. A
+marker without its header stays known beside a later commit in the same way, also after
+the next commit and another start.
+
+Which certificate says what: two verified commits on two chains are the fork, whatever
+their views; so are two verified certificates of one view for two blocks, and a verified
+certificate of a higher view than a commit whose headers lead past it. While the commit
+has no header here and the higher certificate is a Round-1 one, the member votes no more
+on that side and writes the ERROR line; the halt comes with the commit's header. A
+Round-1 certificate of a lower view than the commit's, for a block beside it, is ordinary
+as the entry certificate, the lock or in the snapshot. A proposal alone halts nothing.
+
+Marker and lock move when the header places a commit; the last commit's forkchoice update
+waits for the block. A start between the two has the marker above the execution head: it
+goes on and asks for the block, a child gets no vote before the block is here, and the
+head moves to it as soon as it is executed.
+
+Known rest: a waiting commit whose place in the lock file and the entry record a higher
+certificate took is not known after a restart. It counts again when it comes again, and is
+compared then.
+
+A start offers the commit of the entry record to the rule before it becomes the lock
+(`withhold_restored_certificate`). So without the flag file the next start finds the
+fork again from the lock or the entry record.
+
+Before a range batch (at most 32 blocks) is released, the highest commit that a held header
+names in it is checked, compared with the known one and written as the marker, and the batch
+ends at its block; so the head is never above the marker, and with a found fork nothing of
+the batch is executed. A batch without a placed commit is executed and the head follows once
+one is placed (`follow_committed_head`), also after a stop between marker and batch. After a
+found fork a block that the
+execution layer holds as its own does not move the head either, and a block left beside
+the head is not named as committed to the peers.
+
+The operators' section is in `runbook-draft-p1-next-version.md` under R10.
 
 ## Status
 

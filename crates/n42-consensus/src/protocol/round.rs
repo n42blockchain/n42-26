@@ -1,5 +1,8 @@
 use n42_primitives::consensus::{QuorumCertificate, ViewNumber};
 
+/// How often the line about a failed marker write is repeated.
+const MARKER_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The phase within a consensus round (view).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -28,6 +31,8 @@ pub struct RoundState {
     /// The highest QC this node has seen (safety lock).
     /// Nodes only vote for proposals that extend this QC (justify_qc.view >= locked_qc.view).
     locked_qc: QuorumCertificate,
+    /// A fork was found.
+    lock_stays: bool,
     last_committed_qc: QuorumCertificate,
     consecutive_timeouts: u32,
     /// The view of the last timer expiry counted into `consecutive_timeouts`
@@ -62,8 +67,9 @@ pub struct RoundState {
     /// AM42: the node is in catch-up and casts no votes.
     votes_suspended: bool,
     /// devlog-283: the committed-head marker could not be written at a
-    /// commit; sticky, the node signs no vote and no proposal again.
-    commit_marker_failed: bool,
+    /// commit; sticky, the node signs no vote and no proposal again. The write error,
+    /// and when it was last logged.
+    commit_marker_failed: Option<(String, std::time::Instant)>,
 }
 
 impl RoundState {
@@ -73,6 +79,7 @@ impl RoundState {
             current_view: 1,
             phase: Phase::WaitingForProposal,
             locked_qc: genesis_qc.clone(),
+            lock_stays: false,
             last_committed_qc: genesis_qc,
             consecutive_timeouts: 0,
             counted_timeout_view: 0,
@@ -83,7 +90,7 @@ impl RoundState {
             vote_floor: 0,
             abstaining: false,
             votes_suspended: false,
-            commit_marker_failed: false,
+            commit_marker_failed: None,
         }
     }
 
@@ -103,6 +110,7 @@ impl RoundState {
             current_view: view,
             phase: Phase::WaitingForProposal,
             locked_qc,
+            lock_stays: false,
             last_committed_qc,
             consecutive_timeouts,
             counted_timeout_view: 0,
@@ -113,7 +121,7 @@ impl RoundState {
             vote_floor: 0,
             abstaining: false,
             votes_suspended: false,
-            commit_marker_failed: false,
+            commit_marker_failed: None,
         }
     }
 
@@ -219,17 +227,40 @@ impl RoundState {
     /// sent in `view` (E7a).
     /// devlog-283: the committed-head marker write failed (sticky).
     pub fn commit_marker_failed(&self) -> bool {
-        self.commit_marker_failed
+        self.commit_marker_failed.is_some()
     }
 
-    /// devlog-283: stop every vote for good after a failed marker write.
-    pub fn fail_commit_marker(&mut self) {
-        self.commit_marker_failed = true;
+    /// The error of the failed marker write, when a line about it is due again.
+    pub(super) fn commit_marker_error_due(&mut self) -> Option<&str> {
+        let (error, logged) = self.commit_marker_failed.as_mut()?;
+        if logged.elapsed() < MARKER_LOG_EVERY {
+            return None;
+        }
+        *logged = std::time::Instant::now();
+        Some(error)
+    }
+
+    #[cfg(test)]
+    pub(super) fn age_commit_marker_line(&mut self, by: std::time::Duration) {
+        if let Some((_, logged)) = &mut self.commit_marker_failed {
+            *logged -= by;
+        }
+    }
+
+    /// devlog-283: stop every vote for good after a failed marker write. Returns whether
+    /// it is the first one.
+    pub fn fail_commit_marker(&mut self, error: String) -> bool {
+        if let Some((last, _)) = &mut self.commit_marker_failed {
+            *last = error;
+            return false;
+        }
+        self.commit_marker_failed = Some((error, std::time::Instant::now()));
+        true
     }
 
     fn vote_permitted(&self, view: ViewNumber) -> bool {
         !self.votes_suspended
-            && !self.commit_marker_failed
+            && self.commit_marker_failed.is_none()
             && !self.abstaining
             && view > self.vote_floor
             && !self.timed_out_in(view)
@@ -358,9 +389,23 @@ impl RoundState {
 
     /// Updates the locked QC if the given QC has a higher view.
     pub fn update_locked_qc(&mut self, qc: &QuorumCertificate) {
-        if qc.view > self.locked_qc.view {
+        if qc.view > self.locked_qc.view && !self.lock_stays {
             self.locked_qc = qc.clone();
             super::failed_aggregate_cache::prune_process_cache(qc.view);
+        }
+    }
+
+    /// A fork was found: the lock stays where it is for good.
+    pub(super) fn keep_lock(&mut self) {
+        self.lock_stays = true;
+    }
+
+    /// Puts a verified certificate in the place of a lock of its view that does not
+    /// verify.
+    pub(super) fn replace_unverified_lock(&mut self, qc: &QuorumCertificate) {
+        debug_assert_eq!(qc.view, self.locked_qc.view);
+        if !self.lock_stays {
+            self.locked_qc = qc.clone();
         }
     }
 
@@ -396,6 +441,23 @@ mod tests {
             block_hash: B256::repeat_byte(view as u8),
             aggregate_signature: sig,
             signers: bitvec![u8, Msb0; 1, 1, 0, 1],
+        }
+    }
+
+    #[test]
+    fn a_kept_lock_is_neither_raised_nor_replaced() {
+        for kept in [false, true] {
+            let mut state = RoundState::new();
+            state.update_locked_qc(&make_qc(5));
+            if kept {
+                state.keep_lock();
+            }
+            let mut other = make_qc(5);
+            other.block_hash = B256::repeat_byte(0xEE);
+            state.replace_unverified_lock(&other);
+            assert_eq!(state.locked_qc() == &other, !kept);
+            state.update_locked_qc(&make_qc(9));
+            assert_eq!(state.locked_qc().view, if kept { 5 } else { 9 });
         }
     }
 

@@ -409,6 +409,15 @@ impl ConsensusEngine {
 
         let commit_vote_count = collector.vote_count() as u32;
 
+        // As for a Decide: on another chain it is evidence, no commit, and no Decide
+        // goes out for it. No entry record: a restart may enter this view again.
+        if self.commit_is_no_commit(&commit_qc) {
+            let next_view = view.saturating_add(1);
+            let advance = self.reserve_view_advance(next_view, false)?;
+            self.finish_view_advance(next_view, advance);
+            return Ok(());
+        }
+
         // Reserve every output of the commit before any state changes, so
         // a full output channel leaves commit, lock, epoch and view as they
         // were; the next commit vote retries the whole commit.
@@ -447,6 +456,7 @@ impl ConsensusEngine {
         };
 
         self.round_state.commit(commit_qc.clone());
+        self.committed_head.note_carried_out(&commit_qc);
         // AM50 1c (ii): this node's own CommitQC, built from commit votes
         // over `changes_hash`: an authoritative changes hash for its block
         // (persisted with the lock, AM50 1b source (b)).

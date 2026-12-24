@@ -5667,25 +5667,25 @@ fn main() {
                             identity,
                             &initial_validator_set,
                         );
-                        // Delta review B: a recorded divergence survives a
-                        // restart; voting stays halted until an operator
-                        // removes the flag.
+                        // Delta review B: a found fork survives a restart: with its flag
+                        // or its evidence there, nothing is signed.
                         let divergence_flag = vote_log_path.with_file_name(
                             n42_consensus_service::committed_head_resolver::DIVERGENCE_FLAG_FILE,
                         );
-                        let start_marker = match n42_consensus_service::committed_head_resolver::load_divergence_flag(&divergence_flag) {
-                            Some((marker, flag)) => {
-                                tracing::error!(
-                                    target: "n42::cl::committed_head",
-                                    flag = %divergence_flag.display(),
-                                    recorded = ?flag,
-                                    "divergence flag present at start: this node signs no vote and \
-                                     no proposal until an operator removes it (devlog-283)"
-                                );
-                                marker
-                            }
-                            None => seed.marker,
-                        };
+                        let start_marker = n42_consensus_service::committed_head_resolver::load_divergence_flag(&divergence_flag)
+                            .map_err(|e| eyre::eyre!("could not read whether a fork was found: {e}"))?
+                            .map_or(seed.marker, |(marker, _)| marker);
+                        // Durable before the first signature.
+                        if let Some(qc) = &seed.record
+                            && !matches!(
+                                start_marker,
+                                n42_consensus::committed_head::Marker::Diverged { .. }
+                            )
+                        {
+                            persistence::write_committed_head(&vote_log_path, qc).map_err(|e| {
+                                eyre::eyre!("could not write the committed-head marker: {e}")
+                            })?;
+                        }
                         // Delta review A: Genesis asks the execution store.
                         let store = full_node.provider.clone();
                         let store_head: n42_consensus_service::committed_head_resolver::StoreHead =
