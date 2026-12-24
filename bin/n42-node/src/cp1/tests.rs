@@ -122,7 +122,10 @@ fn the_manifest_must_name_this_chain_and_format() {
     assert_refused(&fixture, "bundle is for chain 1144");
 
     fixture.write_manifest(|m| m.deferred_depth = 2);
-    assert_refused(&fixture, "deferred depth 2");
+    assert_refused(
+        &fixture,
+        "deferred_depth: the manifest says 2, the files give 1",
+    );
 
     fixture.write_manifest(|m| {
         m.files_sha256.remove(STATE);
@@ -137,13 +140,19 @@ fn the_manifest_must_name_this_chain_and_format() {
     }
 
     fixture.write_manifest(|m| m.anchor_qc_view = 99);
-    assert_refused(&fixture, "bundle manifest says anchor view 99");
+    assert_refused(
+        &fixture,
+        "anchor_qc_view: the manifest says 99, the files give 4",
+    );
 
     fixture.write_manifest(|m| m.post_state_root = B256::repeat_byte(9));
-    assert_refused(&fixture, "bundle manifest says");
+    assert_refused(&fixture, "post_state_root: the manifest says 0x0909");
 
     fixture.write_manifest(|m| m.pivot_number = 2);
-    assert_refused(&fixture, "bundle manifest pivot 2");
+    assert_refused(
+        &fixture,
+        "pivot_number: the manifest says 2, the files give 3",
+    );
 
     fixture.write_manifest(|_| {});
     fixture.verify().unwrap();
@@ -978,7 +987,7 @@ fn the_manifest_counters_must_equal_the_bundle() {
                 outcome.unwrap();
             } else {
                 let error = outcome.unwrap_err().to_string();
-                assert!(error.contains("differ from its manifest"), "{error}");
+                assert!(error.contains("the manifest says"), "{error}");
             }
         }
     }
@@ -1087,6 +1096,8 @@ fn a_storage_slot_named_twice_in_a_row_is_refused() {
         // The committed value last, then first.
         format!("\"{slot}\":\"{wrong}\",{good}"),
         format!("{good},\"{slot}\":\"{wrong}\""),
+        // Another slot is missing, so the number of entries is right.
+        format!("\"{slot}\":\"{value}\",\"{slot}\":\"{value}\""),
         // The same value twice.
         format!("{good},\"{slot}\":\"{value}\""),
         // The same slot in its short spelling.
@@ -1098,10 +1109,15 @@ fn a_storage_slot_named_twice_in_a_row_is_refused() {
             B256::ZERO
         ),
     ];
+    let mut wrong = Vec::new();
     for storage in refused {
         with_raw_storage(&fixture, &format!("\"storage\":{{{storage}}}"));
-        assert_refused(&fixture, "names a storage slot twice");
+        let outcome = fixture.verify().map(|_| "taken").map_err(|e| e.to_string());
+        if !matches!(&outcome, Err(e) if e.contains("names a storage slot twice")) {
+            wrong.push(format!("{storage}: {outcome:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 
     // The whole object twice is not a way around it.
     with_raw_storage(
@@ -1144,11 +1160,19 @@ fn the_reader_refuses_a_slot_named_twice_in_one_row_or_two() {
     for last in [&plain, &empty, &null] {
         assert_eq!(read(&[&one, last]), Ok(2));
     }
-    assert!(
-        read(&[&twice])
-            .unwrap_err()
-            .contains("names a storage slot twice")
+    // The shortest spelling of slot 0 beside the full one.
+    let zero = B256::ZERO;
+    let shortest = row(
+        a,
+        &format!(",\"storage\":{{\"{zero}\":\"0x02\",\"0x\":\"0x02\"}}"),
     );
+    for doubled in [&twice, &shortest] {
+        let outcome = read(&[doubled]);
+        assert!(
+            matches!(&outcome, Err(e) if e.contains("names a storage slot twice")),
+            "{outcome:?}"
+        );
+    }
     for rows in [[&one, &other], [&plain, &one]] {
         let error = read(&[rows[0], rows[1]]).unwrap_err();
         assert!(

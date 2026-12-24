@@ -212,6 +212,37 @@ pub fn sha256_file(path: &Path) -> eyre::Result<String> {
     Ok(alloy_primitives::hex::encode(hasher.finalize()))
 }
 
+/// Compares manifest fields (name, the manifest's value, the files' value);
+/// the refusal names each one that differs.
+fn check_fields(
+    fields: &[(&str, &dyn std::fmt::Display, &dyn std::fmt::Display)],
+) -> eyre::Result<()> {
+    let differ: Vec<String> = fields
+        .iter()
+        .filter(|(_, given, found)| given.to_string() != found.to_string())
+        .map(|(name, given, found)| field_differs(name, given, found))
+        .collect();
+    if differ.is_empty() {
+        return Ok(());
+    }
+    Err(fields_differ(&differ))
+}
+
+fn field_differs(
+    name: &str,
+    given: &dyn std::fmt::Display,
+    found: &dyn std::fmt::Display,
+) -> String {
+    format!("{name}: the manifest says {given}, the files give {found}")
+}
+
+fn fields_differ(differ: &[String]) -> eyre::Report {
+    eyre::eyre!(
+        "the bundle's manifest differs from its files ({}); do not start; call the coordinator",
+        differ.join(", ")
+    )
+}
+
 /// Section 2 and ruling 6: the manifest's format, chain, genesis and depth,
 /// and the sha256 of every file it lists, which must include the five data
 /// files.
@@ -236,10 +267,11 @@ pub fn check_manifest(dir: &Path, chain: &Cp1Chain) -> eyre::Result<Manifest> {
         );
     }
     if manifest.deferred_depth != 1 {
-        eyre::bail!(
-            "bundle deferred depth {}: Profile 1 is depth 1",
-            manifest.deferred_depth
-        );
+        return Err(fields_differ(&[field_differs(
+            "deferred_depth",
+            &manifest.deferred_depth,
+            &1,
+        )]));
     }
     for name in DATA_FILES {
         if !manifest.files_sha256.contains_key(name) {
@@ -349,14 +381,10 @@ pub fn check_anchor(
     if p == 0 {
         eyre::bail!("a CP1 pivot is a block above genesis");
     }
-    if (manifest.pivot_number, manifest.pivot_hash) != (p, pivot.hash) {
-        eyre::bail!(
-            "bundle manifest pivot {} {} is not header {p} {}",
-            manifest.pivot_number,
-            manifest.pivot_hash,
-            pivot.hash
-        );
-    }
+    check_fields(&[
+        ("pivot_number", &manifest.pivot_number, &p),
+        ("pivot_hash", &manifest.pivot_hash, &pivot.hash),
+    ])?;
     if next.number() != p + 1 || next.header.header.parent_hash != pivot.hash {
         eyre::bail!(
             "{NEXT_HEADER} is block {} with parent {}, not the child of block {p} {}",
@@ -470,35 +498,29 @@ pub fn check_anchor(
         }
     }
 
-    let expected = (
-        manifest.anchor_qc_view,
-        manifest.anchor_block_number,
-        manifest.anchor_block_hash,
-        manifest.anchor_lowest_header,
-        manifest.post_state_root,
-    );
-    let found = (
-        qc.view,
-        qc_block.0,
-        qc_block.1,
-        lowest,
-        next.header.header.state_root,
-    );
-    if expected != found {
-        eyre::bail!(
-            "bundle manifest says anchor view {} block {} {} lowest {} root {}; the payload has view {} block {} {} lowest {} root {}",
-            expected.0,
-            expected.1,
-            expected.2,
-            expected.3,
-            expected.4,
-            found.0,
-            found.1,
-            found.2,
-            found.3,
-            found.4
-        );
-    }
+    check_fields(&[
+        ("anchor_qc_view", &manifest.anchor_qc_view, &qc.view),
+        (
+            "anchor_block_number",
+            &manifest.anchor_block_number,
+            &qc_block.0,
+        ),
+        (
+            "anchor_block_hash",
+            &manifest.anchor_block_hash,
+            &qc_block.1,
+        ),
+        (
+            "anchor_lowest_header",
+            &manifest.anchor_lowest_header,
+            &lowest,
+        ),
+        (
+            "post_state_root",
+            &manifest.post_state_root,
+            &next.header.header.state_root,
+        ),
+    ])?;
 
     let above_next = headers.split_off(at(p + 2).min(headers.len()));
     headers.truncate(at(p));
@@ -995,16 +1017,13 @@ pub fn check_manifest_counts(
                 })?;
                 lines.push(format!("{name}: {ours}, manifest {theirs}"));
                 if theirs != ours {
-                    mismatches.push(format!("{name} {ours} != manifest {theirs}"));
+                    mismatches.push(field_differs(name, &theirs, &ours));
                 }
             }
         }
     }
     if !mismatches.is_empty() {
-        eyre::bail!(
-            "the bundle's counts differ from its manifest ({}); do not start; call the coordinator",
-            mismatches.join(", ")
-        );
+        return Err(fields_differ(&mismatches));
     }
     Ok(lines)
 }

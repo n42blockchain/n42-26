@@ -312,6 +312,150 @@ fn cp1_init_writes_a_datadir_the_node_starts_from() {
     assert!(message.contains("the datadir is at block 3"), "{message}");
 }
 
+/// Runs the whole init on `bundle` with a new datadir; also whether that
+/// datadir exists afterwards.
+fn init_bundle(genesis: &Path, bundle: &Path) -> (eyre::Result<Cp1Written>, bool) {
+    let root = tempfile::tempdir().unwrap();
+    let datadir = root.path().join("datadir");
+    let args = Args::try_parse_from([
+        "n42-init-snapshot",
+        DB_MAX_SIZE,
+        "--chain",
+        genesis.to_str().unwrap(),
+        "--datadir",
+        datadir.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
+    ])
+    .unwrap();
+    let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
+    let outcome = cp1_init(args, runner.runtime(), &[]);
+    (outcome, datadir.exists())
+}
+
+/// A manifest field that differs from the files refuses the bundle before the
+/// datadir exists; the line names the field and both values.
+#[test]
+fn a_manifest_field_that_differs_from_the_files_is_refused_by_name() {
+    let run = Run::new(3, 1);
+    let fixture = &run.fixture;
+    let live = |storage: Option<&BTreeMap<B256, B256>>| storage.map_or(0, BTreeMap::len) as u64;
+    let accounts = fixture.state.accounts.len() as u64;
+    let slots: u64 = fixture
+        .state
+        .accounts
+        .values()
+        .map(|account| live(account.storage.as_ref()))
+        .sum();
+    let other = B256::repeat_byte(9);
+    type Edit = Box<dyn Fn(&mut cp1::Manifest)>;
+    let counter = |name: &'static str, files: u64| -> (&str, String, String, Edit) {
+        let given = files + 1;
+        (
+            name,
+            given.to_string(),
+            files.to_string(),
+            Box::new(move |m| {
+                m.extra.insert(name.to_owned(), serde_json::json!(given));
+            }),
+        )
+    };
+    let cases: [(&str, String, String, Edit); 9] = [
+        counter("accounts", accounts),
+        counter("storage_slots", slots),
+        counter("qmdb_live_leaves", accounts + slots),
+        (
+            "post_state_root",
+            other.to_string(),
+            fixture.root().to_string(),
+            Box::new(move |m| m.post_state_root = other),
+        ),
+        (
+            "deferred_depth",
+            "2".into(),
+            "1".into(),
+            Box::new(|m| m.deferred_depth = 2),
+        ),
+        (
+            "anchor_qc_view",
+            "5".into(),
+            "4".into(),
+            Box::new(|m| m.anchor_qc_view = 5),
+        ),
+        (
+            "anchor_block_number",
+            "5".into(),
+            "4".into(),
+            Box::new(|m| m.anchor_block_number = 5),
+        ),
+        (
+            "anchor_block_hash",
+            other.to_string(),
+            fixture.headers[4].hash().to_string(),
+            Box::new(move |m| m.anchor_block_hash = other),
+        ),
+        (
+            "anchor_lowest_header",
+            "2".into(),
+            "1".into(),
+            Box::new(|m| m.anchor_lowest_header = 2),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (field, given, found, edit) in cases {
+        fixture.write_manifest(edit);
+        let (outcome, datadir_exists) = init_bundle(&run.genesis, fixture.dir.path());
+        let outcome = outcome.map(|_| "taken").map_err(|e| format!("{e:#}"));
+        let line = format!("({field}: the manifest says {given}, the files give {found})");
+        if datadir_exists || !matches!(&outcome, Err(e) if e.contains(&line)) {
+            wrong.push(format!("{field}: datadir {datadir_exists}, {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The shared vectors in the directory `N42_IMPORT_FIELDS`, which are not in
+/// the repository: each has the outcome it names, a refusal comes before the
+/// datadir exists, and one for a field names that field and both values.
+#[test]
+#[ignore = "needs the vectors' directory"]
+fn import_fields_vectors_have_the_named_outcome() {
+    let dir = PathBuf::from(std::env::var_os("N42_IMPORT_FIELDS").unwrap());
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("vectors.json")).unwrap()).unwrap();
+    let text = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), ToOwned::to_owned)
+    };
+    let mut wrong = Vec::new();
+    for case in index["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let (outcome, datadir_exists) = init_bundle(&dir.join("genesis.json"), &dir.join(name));
+        let outcome = outcome.map(|_| "taken").map_err(|e| format!("{e:#}"));
+        println!("{name}: {outcome:?}");
+        let right = match (case["expected"].as_str().unwrap(), &outcome) {
+            ("accept", outcome) => outcome.is_ok(),
+            ("refuse", Err(error)) => {
+                let named = case.get("field").is_none_or(|field| {
+                    error.contains(&format!(
+                        "({}: the manifest says {}, the files give {})",
+                        text(field),
+                        text(&case["given_value"]),
+                        text(&case["true_value"])
+                    ))
+                });
+                !datadir_exists && named
+            }
+            _ => false,
+        };
+        if !right {
+            wrong.push(format!("{name}: datadir {datadir_exists}, {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Every case of the shared vectors `import-append-position-1`, a complete
 /// bundle each: taken, or refused for the reason the case names and before
 /// the datadir exists.
@@ -322,6 +466,9 @@ fn append_position_vectors_have_the_named_outcome() {
         serde_json::from_slice(&std::fs::read(dir.join("vectors.json")).unwrap()).unwrap();
     let cases = index["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 11);
+    let genesis = std::fs::read_to_string(dir.join("genesis.json")).unwrap();
+    let (spec, _, _) = n42_chainspec::profile1::profile1_chain_spec_from_text(&genesis).unwrap();
+    let chain = cp1::Cp1Chain::from_genesis(&spec.genesis).unwrap();
     let mut wrong = Vec::new();
     for case in cases {
         let name = case["name"].as_str().unwrap();
@@ -334,22 +481,7 @@ fn append_position_vectors_have_the_named_outcome() {
             ("refuse", 2) => Some(&["qmdb_next_slot", "slot log is not contiguous"]),
             other => panic!("{name}: {other:?}"),
         };
-        let root = tempfile::tempdir().unwrap();
-        let datadir = root.path().join("datadir");
-        let args = Args::try_parse_from([
-            "n42-init-snapshot",
-            DB_MAX_SIZE,
-            "--chain",
-            dir.join("genesis.json").to_str().unwrap(),
-            "--datadir",
-            datadir.to_str().unwrap(),
-            "--bundle",
-            dir.join(name).to_str().unwrap(),
-        ])
-        .unwrap();
-        let chain = cp1::Cp1Chain::from_genesis(&args.env.chain.genesis).unwrap();
-        let runner = reth_cli_runner::CliRunner::try_default_runtime().unwrap();
-        let outcome = cp1_init(args, runner.runtime(), &[]);
+        let (outcome, datadir_exists) = init_bundle(&dir.join("genesis.json"), &dir.join(name));
         match (&outcome, expected) {
             (Ok(_), None) => {
                 let verified = cp1::verify_bundle(&dir.join(name), &chain).unwrap();
@@ -364,7 +496,7 @@ fn append_position_vectors_have_the_named_outcome() {
                     .iter()
                     .any(|needle| format!("{error:#}").contains(needle)) =>
             {
-                assert!(!datadir.exists(), "{name}: refused after the datadir");
+                assert!(!datadir_exists, "{name}: refused after the datadir");
             }
             _ => wrong.push(format!("{name}: {:?}", outcome.map(|_| "taken"))),
         }
