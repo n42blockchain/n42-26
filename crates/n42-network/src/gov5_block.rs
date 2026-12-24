@@ -1259,6 +1259,30 @@ fn decode_rewards(encoded: &[u8]) -> Result<Vec<Gov5Reward>, Gov5BlockError> {
     Ok(rewards)
 }
 
+/// What costs little of the check of a block asked for as `hash`: the hash of
+/// its header and the number of its transactions and rewards. Nothing of the
+/// body is decoded.
+pub(crate) fn glance_at_block(encoded: &[u8], hash: B256) -> Result<(), Gov5BlockError> {
+    let actual = attributable_hash(encoded).ok_or(Gov5BlockError::InvalidRlp)?;
+    if actual != hash {
+        return Err(Gov5BlockError::UnexpectedBlockHash {
+            expected: hash,
+            actual,
+        });
+    }
+    let mut payload = encoded;
+    RlpHeader::decode(&mut payload).map_err(|_| Gov5BlockError::InvalidRlp)?;
+    take_rlp_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
+    let mut list = || {
+        let mut entries = take_rlp_list_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
+        RlpHeader::decode(&mut entries).map_err(|_| Gov5BlockError::InvalidRlp)?;
+        Ok(entries)
+    };
+    check_entries(list()?, "transactions", max_body_transactions())?;
+    let _verifiers = list()?;
+    check_entries(list()?, "rewards", MAX_BODY_ENTRIES)
+}
+
 /// Walks the items of a list's payload, without decoding them, and refuses
 /// one more than `max`.
 fn check_entries(mut payload: &[u8], list: &'static str, max: usize) -> Result<(), Gov5BlockError> {

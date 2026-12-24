@@ -155,8 +155,8 @@ struct ServedGov5Block {
     verified: bool,
 }
 
-/// Check the requested hash before touching the serve cache. Only byte-identical
-/// verified bodies can bypass transaction decoding and root verification.
+/// Checks a body as a fetch by hash does, then puts it into the serve cache.
+#[cfg(test)]
 fn cache_gov5_served_block(
     blocks: &mut HashMap<B256, ServedGov5Block>,
     order: &mut VecDeque<B256>,
@@ -164,30 +164,10 @@ fn cache_gov5_served_block(
     expected_hash: Option<B256>,
 ) -> Result<B256, Gov5BlockError> {
     let hash = attributable_hash(rlp).ok_or(Gov5BlockError::InvalidRlp)?;
-    if let Some(expected) = expected_hash
-        && hash != expected
-    {
-        return Err(Gov5BlockError::UnexpectedBlockHash {
-            expected,
-            actual: hash,
-        });
-    }
-    if blocks
-        .get(&hash)
-        .is_some_and(|cached| cached.verified && cached.rlp == rlp)
-    {
-        return Ok(hash);
-    }
-    decode_wire_block_rlp(rlp)?;
-    insert_served_gov5_block(
-        blocks,
-        order,
-        hash,
-        ServedGov5Block {
-            rlp: rlp.to_vec(),
-            verified: true,
-        },
-    );
+    crate::gov5_block::glance_at_block(rlp, expected_hash.unwrap_or(hash))?;
+    let rlp = block_topic::decode_fetched(rlp)?;
+    let verified = true;
+    insert_served_gov5_block(blocks, order, hash, ServedGov5Block { rlp, verified });
     Ok(hash)
 }
 
@@ -3462,6 +3442,7 @@ impl NetworkService {
         }
     }
 
+    #[cfg(test)]
     fn retain_gov5_served_block(
         &mut self,
         rlp: &[u8],
@@ -4881,51 +4862,7 @@ impl NetworkService {
                     },
                 ..
             } => {
-                let Some((requested_hash, ..)) =
-                    self.pending_gov5_block_requests.remove(&request_id)
-                else {
-                    tracing::debug!(%peer, "received redundant gov5 block response after another fan-out peer succeeded");
-                    return;
-                };
-                match self.retain_gov5_served_block(&response.rlp, Some(requested_hash)) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        // Only an invalid matching header rules out the hash.
-                        // An empty response or a corrupt body attached to an
-                        // honest header must remain retryable through another peer.
-                        let permanent = error.is_permanent()
-                            && attributable_hash(&response.rlp) == Some(requested_hash);
-                        metrics::counter!("n42_gov5_block_fetch_failed_total").increment(1);
-                        // Others may be open; the next peer is asked all the same.
-                        self.recent_gov5_block_requests.remove(&requested_hash);
-                        self.emit_event(NetworkEvent::Gov5BlockFetchFailed {
-                            source: peer,
-                            block_hash: requested_hash,
-                            error: format!("the response is refused: {error}"),
-                            permanent,
-                            wrong_body: !permanent && !response.rlp.is_empty(),
-                        });
-                        return;
-                    }
-                }
-                self.pending_gov5_block_requests
-                    .retain(|_, (hash, ..)| *hash != requested_hash);
-                // This entry only guards an in-flight attempt and its short
-                // retry cooldown. Keeping every successful historical hash
-                // makes the overflow cleanup scan thousands of entries on
-                // every step of a long reverse ancestry.
-                self.recent_gov5_block_requests.remove(&requested_hash);
-                remember_gov5_block_fulfilled(
-                    &mut self.recent_gov5_block_fulfilled,
-                    requested_hash,
-                    Instant::now(),
-                );
-                metrics::counter!("n42_gov5_block_fetch_succeeded_total").increment(1);
-                self.emit_event(NetworkEvent::Gov5BlockFetched {
-                    source: peer,
-                    requested_hash,
-                    rlp: response.rlp.into(),
-                });
+                self.take_fetched_block(peer, request_id, response.rlp);
             }
             libp2p::request_response::Event::OutboundFailure {
                 peer,
@@ -6796,6 +6733,7 @@ impl NetworkService {
                 let previous = self.recent_gov5_block_requests.get(&block_hash).copied();
                 let newest = previous.map(|(attempted, _)| now.duration_since(attempted));
                 if self.pending_gov5_block_requests.len() >= MAX_PENDING_GOV5_BLOCK_REQUESTS
+                    || self.is_decoding(&block_hash)
                     || !one_more_gov5_block_fetch(open.len(), newest)
                     || open.contains(&peer) && !(others && self.h2_v4_participant)
                 {
@@ -8928,17 +8866,16 @@ mod tests {
     }
 
     #[test]
-    fn gov5_duplicate_reuses_cached_allocation_but_validates_changed_body() {
+    fn gov5_duplicate_keeps_one_entry_and_validates_changed_body() {
         let mut blocks = HashMap::new();
         let mut order = VecDeque::new();
         let rlp = served_block_fixture(1);
         let hash = cache_gov5_served_block(&mut blocks, &mut order, &rlp, None).unwrap();
-        let allocation = blocks[&hash].rlp.as_ptr();
         assert_eq!(
             cache_gov5_served_block(&mut blocks, &mut order, &rlp, Some(hash)).unwrap(),
             hash
         );
-        assert_eq!(blocks[&hash].rlp.as_ptr(), allocation);
+        assert_eq!(blocks.len(), 1);
         let mut corrupt = rlp.clone();
         *corrupt.last_mut().unwrap() = 0x80;
         assert_eq!(attributable_hash(&corrupt), Some(hash));

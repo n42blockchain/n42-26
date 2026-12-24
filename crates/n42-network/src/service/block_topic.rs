@@ -5,12 +5,16 @@
 //! Beyond a peer's bound the block gives way, never the peer: it is ignored, and
 //! nothing of it is kept or noted. Gossip gives no copy of it a second time; it
 //! is fetched by hash as soon as a proposal or a certificate names it.
+//!
+//! The bodies that come by hash are decoded on the same workers, before the
+//! blocks of the topic and one at a time for each hash.
 
 use super::checks::WORKERS;
 use super::*;
 use crate::gossipsub::profile1 as limits;
 use crate::message_checks::{BlockSealVerifier, Checked, PeerQueues, QueueCaps};
 use libp2p::gossipsub::MessageAcceptance::{self, Accept, Ignore, Reject};
+use libp2p::request_response::OutboundRequestId;
 use n42_chainspec::profile1::Profile1Header;
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -27,6 +31,8 @@ const PEER_BLOCKS: usize = 256;
 const PEER_BYTES: usize = 128 << 20;
 /// Bytes of a block in which its header is looked for before it has a place.
 const HEADER_PREFIX: usize = 8 << 10;
+/// Bytes of bodies by hash that may wait for a worker. The first always fits.
+const FETCHED_BYTES: usize = 256 << 20;
 /// How long a fetch by hash waits for a block that came and is not judged yet.
 const HOLD_FETCH: Duration = Duration::from_millis(50);
 /// Headers whose seal's verdict is remembered.
@@ -123,7 +129,7 @@ fn not_good(reason: &'static str, checked: Checked) -> Option<Judged> {
 }
 
 /// What became of a block of the topic; the bytes are its RLP.
-enum Judged {
+pub(super) enum Judged {
     PassOn {
         rlp: Vec<u8>,
         hash: B256,
@@ -147,6 +153,14 @@ struct Waiting {
     hash: Option<B256>,
 }
 
+/// A body that came by hash and waits for a worker.
+pub(super) struct Fetched {
+    peer: PeerId,
+    request: OutboundRequestId,
+    hash: B256,
+    rlp: Vec<u8>,
+}
+
 /// The blocks of one header view that were passed on.
 #[derive(Default)]
 struct PassedOn {
@@ -165,6 +179,9 @@ pub(super) struct BlockChecks {
     coming: HashMap<B256, usize>,
     /// Fetches by hash that wait for one of these, until when, and from whom.
     held: HashMap<B256, (Instant, PeerId)>,
+    /// Bodies by hash that wait, and the hashes of those a worker has.
+    fetched: VecDeque<Fetched>,
+    decoding: HashSet<B256>,
     /// By header view, for the views of the window.
     passed_on: BTreeMap<u64, PassedOn>,
     running: usize,
@@ -172,11 +189,20 @@ pub(super) struct BlockChecks {
     done_rx: mpsc::UnboundedReceiver<Done>,
 }
 
-pub(super) struct Done(PeerId, gossipsub::MessageId, Option<B256>, Judged);
+pub(super) enum Done {
+    Topic(PeerId, gossipsub::MessageId, Option<B256>, Judged),
+    /// With a copy to serve when it is the block's own body.
+    Fetched(Fetched, Result<Vec<u8>, Gov5BlockError>),
+}
 
 impl BlockChecks {
     pub(super) const fn running(&self) -> usize {
         self.running
+    }
+
+    /// Whether a body of `hash` waits or is being decoded.
+    fn has_fetched(&self, hash: &B256) -> bool {
+        self.decoding.contains(hash) || self.fetched.iter().any(|of| of.hash == *hash)
     }
 
     /// Takes a place for `bytes` more; returns whether there was one.
@@ -216,6 +242,11 @@ pub(super) async fn judged(checks: &mut Option<BlockChecks>) -> Option<Done> {
         done = checks.done_rx.recv() => done,
         () = held => None,
     }
+}
+
+/// Decodes a body that came by hash; returns a copy of it to serve.
+pub(super) fn decode_fetched(rlp: &[u8]) -> Result<Vec<u8>, Gov5BlockError> {
+    decode_wire_block_rlp(rlp).map(|_| rlp.to_vec())
 }
 
 /// Judges a block, the cheap comparisons first: size, gas limit, the address of
@@ -305,6 +336,8 @@ impl NetworkService {
             places: HashMap::new(),
             coming: HashMap::new(),
             held: HashMap::new(),
+            fetched: VecDeque::new(),
+            decoding: HashSet::new(),
             passed_on: BTreeMap::new(),
             running: 0,
             done_tx,
@@ -382,8 +415,151 @@ impl NetworkService {
         None
     }
 
-    /// Starts blocks, one of each peer in turn, up to [`BLOCK_WORKERS`].
+    /// Whether a body of `hash` came and is not decoded yet: until then no other
+    /// request for it goes out.
+    pub(super) fn is_decoding(&self, hash: &B256) -> bool {
+        let blocks = self.block_checks.as_ref();
+        blocks.is_some_and(|blocks| blocks.has_fetched(hash))
+    }
+
+    /// Takes the answer to a fetch by hash. Only its header's hash and the number
+    /// of its entries are checked here, the rest on a worker; without the message
+    /// checks all of it here. The request stays open until then.
+    pub(super) fn take_fetched_block(
+        &mut self,
+        peer: PeerId,
+        request: OutboundRequestId,
+        rlp: Vec<u8>,
+    ) {
+        let Some(pending) = self.pending_gov5_block_requests.get_mut(&request) else {
+            tracing::debug!(%peer, "received redundant gov5 block response after another fan-out peer succeeded");
+            return;
+        };
+        // The time for the transfer does not run on.
+        pending.2 = Instant::now();
+        let hash = pending.0;
+        let fetched = Fetched {
+            peer,
+            request,
+            hash,
+            rlp,
+        };
+        if let Err(error) = crate::gov5_block::glance_at_block(&fetched.rlp, hash) {
+            return self.end_fetched_block(fetched, Err(error));
+        }
+        let (Some(_), Some(blocks)) = (&self.message_checks, self.block_checks.as_mut()) else {
+            let decoded = decode_fetched(&fetched.rlp);
+            return self.end_fetched_block(fetched, decoded);
+        };
+        let waiting: usize = blocks.fetched.iter().map(|of| of.rlp.len()).sum();
+        if waiting > 0 && waiting + fetched.rlp.len() > FETCHED_BYTES {
+            metrics::counter!("n42_block_checks_dropped_total").increment(1);
+            return self.fail_gov5_block_fetch(&fetched, "no room for its check", false, false);
+        }
+        blocks.fetched.push_back(fetched);
+        self.run_block_checks();
+    }
+
+    fn run_fetched_checks(&mut self) {
+        while let (Some(checks), Some(blocks)) = (&self.message_checks, self.block_checks.as_mut())
+            && blocks.running < BLOCK_WORKERS
+            && blocks.running + checks.running < WORKERS
+        {
+            // Another body of the hash was good, or nobody wants it any more.
+            let open = &self.pending_gov5_block_requests;
+            blocks.fetched.retain(|of| open.contains_key(&of.request));
+            let decoding = &blocks.decoding;
+            let next = blocks
+                .fetched
+                .iter()
+                .position(|of| !decoding.contains(&of.hash));
+            let Some(fetched) = next.and_then(|at| blocks.fetched.remove(at)) else {
+                break;
+            };
+            blocks.running += 1;
+            blocks.decoding.insert(fetched.hash);
+            let done = blocks.done_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let check = || decode_fetched(&fetched.rlp);
+                // A panic must not keep the place of this check for ever.
+                let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+                    .unwrap_or(Err(Gov5BlockError::InvalidRlp));
+                let _ = done.send(Done::Fetched(fetched, decoded));
+            });
+        }
+    }
+
+    /// Ends the fetch of a body that was looked at: it is handed up, or the
+    /// engine is told that the fetch failed.
+    fn end_fetched_block(&mut self, of: Fetched, decoded: Result<Vec<u8>, Gov5BlockError>) {
+        if !self.pending_gov5_block_requests.contains_key(&of.request) {
+            return;
+        }
+        let served = match decoded {
+            Ok(served) => served,
+            Err(error) => {
+                // Only an invalid matching header rules out the hash. An empty
+                // response or a corrupt body attached to an honest header must
+                // remain retryable through another peer.
+                let permanent = error.is_permanent() && attributable_hash(&of.rlp) == Some(of.hash);
+                let wrong_body = !permanent && !of.rlp.is_empty();
+                let error = format!("the response is refused: {error}");
+                return self.fail_gov5_block_fetch(&of, &error, permanent, wrong_body);
+            }
+        };
+        insert_served_gov5_block(
+            &mut self.gov5_served_blocks,
+            &mut self.gov5_served_block_order,
+            of.hash,
+            ServedGov5Block {
+                rlp: served,
+                verified: true,
+            },
+        );
+        self.pending_gov5_block_requests
+            .retain(|_, (hash, ..)| *hash != of.hash);
+        // This entry only guards an in-flight attempt and its short retry
+        // cooldown. Keeping every successful historical hash makes the overflow
+        // cleanup scan thousands of entries on every step of a long reverse
+        // ancestry.
+        self.recent_gov5_block_requests.remove(&of.hash);
+        remember_gov5_block_fulfilled(
+            &mut self.recent_gov5_block_fulfilled,
+            of.hash,
+            Instant::now(),
+        );
+        metrics::counter!("n42_gov5_block_fetch_succeeded_total").increment(1);
+        self.emit_event(NetworkEvent::Gov5BlockFetched {
+            source: of.peer,
+            requested_hash: of.hash,
+            rlp: of.rlp.into(),
+        });
+    }
+
+    fn fail_gov5_block_fetch(
+        &mut self,
+        of: &Fetched,
+        error: &str,
+        permanent: bool,
+        wrong_body: bool,
+    ) {
+        self.pending_gov5_block_requests.remove(&of.request);
+        metrics::counter!("n42_gov5_block_fetch_failed_total").increment(1);
+        // Others may be open; the next peer is asked all the same.
+        self.recent_gov5_block_requests.remove(&of.hash);
+        self.emit_event(NetworkEvent::Gov5BlockFetchFailed {
+            source: of.peer,
+            block_hash: of.hash,
+            error: error.to_owned(),
+            permanent,
+            wrong_body,
+        });
+    }
+
+    /// Starts blocks, those by hash first, then one of each peer in turn, up to
+    /// [`BLOCK_WORKERS`].
     fn run_block_checks(&mut self) {
+        self.run_fetched_checks();
         let max_block_bytes = self.profile1.as_ref().map_or(0, |p| p.max_block_bytes);
         let window = self.block_window();
         while let (Some(checks), Some(blocks)) = (&self.message_checks, self.block_checks.as_mut())
@@ -406,7 +582,7 @@ impl NetworkService {
                             "the check of a block panicked; the block is not used");
                         Judged::Leave
                     });
-                let _ = done.send(Done(peer, id, hash, judged));
+                let _ = done.send(Done::Topic(peer, id, hash, judged));
             });
         }
         if let Some(blocks) = &self.block_checks {
@@ -438,7 +614,17 @@ impl NetworkService {
         self.run_block_checks();
     }
 
-    pub(super) fn finish_block(&mut self, Done(peer, id, hash, judged): Done) {
+    pub(super) fn finish_block(&mut self, done: Done) {
+        let (peer, id, hash, judged) = match done {
+            Done::Topic(peer, id, hash, judged) => (peer, id, hash, judged),
+            Done::Fetched(fetched, decoded) => {
+                if let Some(blocks) = self.block_checks.as_mut() {
+                    blocks.running -= 1;
+                    blocks.decoding.remove(&fetched.hash);
+                }
+                return self.end_fetched_block(fetched, decoded);
+            }
+        };
         let mut held = None;
         if let Some(blocks) = self.block_checks.as_mut() {
             blocks.running -= 1;
@@ -783,17 +969,26 @@ mod tests {
         assert_eq!(service.gov5_served_blocks.len(), 1);
     }
 
-    /// What a body by hash of 64 MiB costs the network's task: at one
-    /// transaction, and at the most that gas limits of 30 M and 480 M let in.
-    #[tokio::test]
-    #[ignore = "a measurement; run in release"]
-    async fn a_largest_body_by_hash_on_the_networks_task() {
-        for count in [1_usize, 30_000, 480_000] {
-            let mut service = member(20);
-            // Without its data a transaction and its list entry take 18 bytes or so.
-            let data = alloy_primitives::Bytes::from(vec![7; (64 << 20) / count - 20]);
+    /// A sealed block of 64 MiB in `count` transactions, as it comes by hash. No
+    /// part of it can be compressed.
+    fn largest_block(count: usize) -> (Profile1Header, Vec<u8>) {
+        // Without its data a transaction and its list entry take 14 bytes, or up to
+        // 20 with much data.
+        let size = ((64 << 20) - 4096) / count - if count > 100_000 { 15 } else { 20 };
+        let mut state = 1_u64;
+        let mut transaction = |_| {
+            let data: Vec<u8> = std::iter::repeat_with(|| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()
+            })
+            .take(size.div_ceil(8))
+            .flatten()
+            .take(size)
+            .collect();
             let mut payload = vec![0x80; 5];
-            alloy_rlp::Encodable::encode(&data, &mut payload);
+            alloy_rlp::Encodable::encode(&alloy_primitives::Bytes::from(data), &mut payload);
             payload.extend([0x1b, 0x01, 0x01]);
             let mut raw = Vec::new();
             alloy_rlp::Header {
@@ -802,30 +997,129 @@ mod tests {
             }
             .encode(&mut raw);
             raw.extend(payload);
-            let transaction = N42TxEnvelope::decode_2718(&mut raw.as_slice()).unwrap();
-            let transactions = vec![transaction; count];
-            let mut header = sealed(20, GAS_LIMIT, 1);
-            header.header.transactions_root =
-                alloy_consensus::proofs::calculate_transaction_root(&transactions);
-            let hash = hash_of(&header);
-            let rlp = crate::gov5_block::encode_profile1_block_rlp(&header, &transactions, &[]);
-            drop(transactions);
-            let mut times: Vec<_> = (0..11)
-                .map(|_| {
-                    service.gov5_served_blocks.clear();
-                    service.gov5_served_block_order.clear();
-                    let start = Instant::now();
-                    service.retain_gov5_served_block(&rlp, Some(hash)).unwrap();
-                    start.elapsed()
+            N42TxEnvelope::decode_2718(&mut raw.as_slice()).unwrap()
+        };
+        let transactions: Vec<_> = (0..count).map(&mut transaction).collect();
+        let mut header = sealed(20, GAS_LIMIT, 1);
+        header.header.transactions_root =
+            alloy_consensus::proofs::calculate_transaction_root(&transactions);
+        header.seal(&key(1)).unwrap();
+        let rlp = crate::gov5_block::encode_profile1_block_rlp(&header, &transactions, &[]);
+        assert!((63 << 20..=64 << 20).contains(&rlp.len()), "{}", rlp.len());
+        (header, rlp)
+    }
+
+    /// The longest single turn of the network's task while a body of 64 MiB
+    /// comes by hash, from its first bytes to its event, and the longest way of a
+    /// vote and of a Timeout of another peer, without the body and with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    #[ignore = "a measurement; run in release"]
+    async fn a_largest_body_by_hash_holds_up_nothing() {
+        use std::sync::atomic::AtomicU64;
+        const EVERY: Duration = Duration::from_millis(5);
+        for count in [1_usize, 30_000, 480_000] {
+            let (block, rlp) = largest_block(count);
+            let (mut client, handle, mut events) = member_with_events(20);
+            let address = listening(&mut client).await;
+            let genesis = client.h2_v4_identity.unwrap().genesis_hash;
+            let [vote, timeout] = vote_and_timeout();
+            let (H2Message::Vote(vote), H2Message::Timeout(timeout)) = (vote, timeout) else {
+                unreachable!()
+            };
+            // Signer 4 to 9 at views 21 to 70: each is counted once.
+            let say = |n: usize, votes: bool| {
+                let (view, signer) = (21 + n as u64 % 50, 4 + (n / 50) as u32);
+                let message = if votes {
+                    let mut vote = vote.clone();
+                    (vote.view, vote.voter) = (view, signer);
+                    H2Message::Vote(vote)
+                } else {
+                    let mut timeout = timeout.clone();
+                    (timeout.view, timeout.sender) = (view, signer);
+                    H2Message::Timeout(timeout)
+                };
+                ((votes, view, signer), message)
+            };
+            let said: Vec<_> = (0..600)
+                .map(|n| {
+                    let (id, message) = say(n / 2, n % 2 == 0);
+                    (id, on_the_wire(&client, message))
                 })
                 .collect();
-            times.sort();
-            println!(
-                "{count} transactions, {} bytes: median {:?}, highest {:?}",
-                rlp.len(),
-                times[5],
-                times[10]
-            );
+            let longest = Arc::new(AtomicU64::new(0));
+            let turns = longest.clone();
+            let mut service = Box::pin(client.run());
+            tokio::spawn(std::future::poll_fn(move |cx| {
+                let start = Instant::now();
+                let polled = service.as_mut().poll(cx);
+                turns.fetch_max(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                polled
+            }));
+            let (server, seen) =
+                answering(raw_peer(genesis, &address), Some((Duration::ZERO, rlp)));
+            let mut other = raw_peer(genesis, &address);
+            // The connections and the meshes.
+            let ready = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < ready {
+                let _ = tokio::time::timeout(EVERY, other.select_next_some()).await;
+            }
+            assert!(seen[0].load(Ordering::Relaxed) > 0);
+
+            let hash = hash_of(&block);
+            for with_body in [false, true] {
+                longest.store(0, Ordering::Relaxed);
+                let mut open = HashMap::new();
+                let mut delays: [Vec<Duration>; 2] = Default::default();
+                let mut said = said.iter().skip(usize::from(with_body) * 300).take(300);
+                let started = Instant::now();
+                let mut fetched = None;
+                if with_body {
+                    handle.request_gov5_block_by_hash(server, hash).unwrap();
+                }
+                let mut tick = tokio::time::interval(EVERY);
+                tokio::time::timeout(Duration::from_secs(40), async {
+                    loop {
+                        tokio::select! {
+                            _ = other.select_next_some() => {}
+                            _ = tick.tick() => match said.next() {
+                                Some((id, data)) => {
+                                    open.insert(*id, Instant::now());
+                                    let gossip = &mut other.behaviour_mut().gossipsub;
+                                    gossip.publish(h2_v4_topic(), data.clone()).unwrap();
+                                }
+                                None if open.is_empty() && (fetched.is_some() || !with_body) => break,
+                                None => {}
+                            },
+                            event = events.recv() => match event.expect("the member runs") {
+                                NetworkEvent::H2V4Message { envelope, .. } => {
+                                    let id = match &envelope.message {
+                                        H2Message::Vote(vote) => (true, vote.view, vote.voter),
+                                        H2Message::Timeout(said) => (false, said.view, said.sender),
+                                        _ => continue,
+                                    };
+                                    if let Some(at) = open.remove(&id) {
+                                        delays[usize::from(!id.0)].push(at.elapsed());
+                                    }
+                                }
+                                NetworkEvent::Gov5BlockFetched { .. } => fetched = Some(started.elapsed()),
+                                NetworkEvent::Gov5BlockFetchFailed { error, .. } => panic!("{error}"),
+                                _ => {}
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{} messages did not come", open.len()));
+                let [votes, timeouts] = delays.map(|mut of| {
+                    of.sort();
+                    (of.len(), of[of.len() / 2], of[of.len() - 1])
+                });
+                let held = Duration::from_micros(longest.load(Ordering::Relaxed));
+                println!(
+                    "{count} transactions, with the body: {with_body}: longest turn {held:?}; count, median, longest of votes {votes:?}, of Timeouts {timeouts:?}; body after {fetched:?}"
+                );
+                assert!(held < Duration::from_millis(50), "{held:?}");
+            }
         }
     }
 
@@ -910,6 +1204,13 @@ mod tests {
             } else {
                 Checked::BadSender
             }
+        }
+    }
+
+    fn any_reward() -> n42_consensus::Gov5Reward {
+        n42_consensus::Gov5Reward {
+            address: alloy_primitives::Address::repeat_byte(1),
+            amount: alloy_primitives::U256::from(1),
         }
     }
 
@@ -1844,16 +2145,27 @@ mod tests {
     impl Fetching {
         /// `Some((after, true))` answers with the block, `false` with nothing.
         async fn start<const N: usize>(answers: [Option<(Duration, bool)>; N]) -> Self {
-            let (mut client, handle, events) = member_with_events(20);
-            let address = listening(&mut client).await;
-            let genesis = client.h2_v4_identity.unwrap().genesis_hash;
             let block = sealed(20, GAS_LIMIT, 1);
             let rlp = crate::gov5_block::encode_profile1_block_rlp(&block, &[], &[]);
-            tokio::spawn(client.run());
             let bytes = |has: bool| if has { rlp.clone() } else { Vec::new() };
+            let answers = answers.map(|answer| answer.map(|(after, has)| (after, bytes(has))));
+            Self::with(member_with_events(20), &block, answers).await
+        }
+
+        async fn with<const N: usize>(
+            (mut client, handle, events): (
+                NetworkService,
+                NetworkHandle,
+                mpsc::Receiver<NetworkEvent>,
+            ),
+            block: &Profile1Header,
+            answers: [Option<(Duration, Vec<u8>)>; N],
+        ) -> Self {
+            let address = listening(&mut client).await;
+            let genesis = client.h2_v4_identity.unwrap().genesis_hash;
+            tokio::spawn(client.run());
             let peers: Vec<_> = answers
                 .into_iter()
-                .map(|answer| answer.map(|(after, has)| (after, bytes(has))))
                 .map(|answer| answering(raw_peer(genesis, &address), answer))
                 .collect();
             tokio::time::timeout(Duration::from_secs(30), async {
@@ -1871,7 +2183,7 @@ mod tests {
             Self {
                 handle,
                 events,
-                hash: hash_of(&block),
+                hash: hash_of(block),
                 peers,
             }
         }
@@ -1938,6 +2250,120 @@ mod tests {
             assert!(again.is_err(), "it comes once");
             assert_eq!(fetching.asked(), requests, "{seconds} s");
         }
+    }
+
+    /// A wrong body under the right header is no answer: the engine is told so and
+    /// the next peer's body is taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_a_wrong_body_by_hash_the_next_peers_is_taken() {
+        let block = sealed(20, GAS_LIMIT, 1);
+        let answers = [Some(any_reward()), None].map(|reward| {
+            let rewards: Vec<_> = reward.into_iter().collect();
+            let rlp = crate::gov5_block::encode_profile1_block_rlp(&block, &[], &rewards);
+            Some((Duration::ZERO, rlp))
+        });
+        let mut fetching = Fetching::with(member_with_events(20), &block, answers).await;
+        for (peer, good) in [(0, false), (1, true)] {
+            fetching.ask(peer);
+            let ended = tokio::time::timeout(Duration::from_secs(5), fetching.ended()).await;
+            assert_eq!(ended.expect("at once"), (fetching.peers[peer].0, good));
+        }
+        assert_eq!(fetching.asked(), [1, 1]);
+    }
+
+    /// A body that waits for a worker keeps its request open: no other peer is
+    /// asked for the hash meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_other_peer_is_asked_while_a_body_waits_for_its_check() {
+        let mut client = member_with_events(20);
+        blocks(&mut client.0).running = BLOCK_WORKERS;
+        let block = sealed(20, GAS_LIMIT, 1);
+        let rlp = crate::gov5_block::encode_profile1_block_rlp(&block, &[], &[]);
+        let good = Some((Duration::ZERO, rlp));
+        let mut fetching = Fetching::with(client, &block, [good.clone(), good]).await;
+        fetching.ask(0);
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            fetching.ask(1);
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(1), fetching.ended()).await;
+        assert!(ended.is_err(), "still in its check");
+        assert_eq!(fetching.asked(), [1, 0]);
+    }
+
+    /// Of two bodies of one hash one is decoded at a time: the second, when the
+    /// first was wrong. One without room for its bytes is told of as a failed
+    /// fetch that is no fault of its sender.
+    #[tokio::test]
+    async fn bodies_by_hash_wait_for_the_workers() {
+        let (mut service, _handle, mut events) = member_with_events(20);
+        let block = sealed(20, GAS_LIMIT, 1);
+        let hash = hash_of(&block);
+        let asked = |service: &mut NetworkService, hash| {
+            let (peer, now) = (PeerId::random(), Instant::now());
+            let by_hash = &mut service.swarm.behaviour_mut().gov5_block_by_hash;
+            let request = crate::gov5_rpc::Gov5BlockByHashRequest { block_hash: hash };
+            let id = by_hash.send_request(&peer, request);
+            let pending = &mut service.pending_gov5_block_requests;
+            pending.insert(id, (hash, peer, now));
+            (peer, id)
+        };
+        let body =
+            |rewards: &[_]| crate::gov5_block::encode_profile1_block_rlp(&block, &[], rewards);
+        blocks(&mut service).running = BLOCK_WORKERS;
+        let ((first, one), (second, two)) = (asked(&mut service, hash), asked(&mut service, hash));
+        service.take_fetched_block(first, one, body(&[any_reward()]));
+        service.take_fetched_block(second, two, body(&[]));
+        assert_eq!(blocks(&mut service).fetched.len(), 2);
+        assert_eq!(service.pending_gov5_block_requests.len(), 2);
+
+        blocks(&mut service).running = 0;
+        for (peer, waits) in [(first, 1), (second, 0)] {
+            service.run_block_checks();
+            assert_eq!(blocks(&mut service).running, 1, "one of a hash at a time");
+            assert_eq!(blocks(&mut service).fetched.len(), waits);
+            assert!(events.try_recv().is_err());
+            let done = super::judged(&mut service.block_checks).await;
+            service.finish_block(done.unwrap());
+            match events.try_recv().unwrap() {
+                NetworkEvent::Gov5BlockFetchFailed {
+                    source,
+                    permanent,
+                    wrong_body,
+                    ..
+                } => assert_eq!(
+                    (source, permanent, wrong_body, waits),
+                    (peer, false, true, 1)
+                ),
+                NetworkEvent::Gov5BlockFetched { source, .. } => {
+                    assert_eq!((source, waits), (peer, 0));
+                }
+                other => panic!("not expected: {other:?}"),
+            }
+        }
+        assert!(service.pending_gov5_block_requests.is_empty());
+        assert!(!service.is_decoding(&hash));
+
+        blocks(&mut service).running = BLOCK_WORKERS;
+        let (peer, request) = asked(&mut service, B256::ZERO);
+        blocks(&mut service).fetched.push_back(Fetched {
+            peer,
+            request,
+            hash: B256::ZERO,
+            rlp: vec![0; FETCHED_BYTES],
+        });
+        let (peer, id) = asked(&mut service, hash);
+        service.take_fetched_block(peer, id, body(&[]));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            NetworkEvent::Gov5BlockFetchFailed { source, wrong_body: false, permanent: false, .. }
+                if source == peer
+        ));
+        assert!(!service.pending_gov5_block_requests.contains_key(&id));
+        blocks(&mut service).fetched.clear();
+        let (peer, id) = asked(&mut service, hash);
+        service.take_fetched_block(peer, id, body(&[]));
+        assert!(service.is_decoding(&hash), "the first always fits");
     }
 
     /// Two peers that never answer: a third is asked two seconds after the second.
