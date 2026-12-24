@@ -1200,6 +1200,51 @@ mod tests {
         (header, rlp)
     }
 
+    /// A block of the topic of exactly the chain's 64 MiB is passed on, one of a
+    /// byte more is refused; both are right in all else and cannot be compressed.
+    #[tokio::test]
+    async fn a_block_of_max_block_bytes_is_passed_on_and_one_of_a_byte_more_refused() {
+        let block = |data: usize| {
+            let mut state = 1_u64;
+            let words = std::iter::repeat_with(|| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()
+            });
+            let noise: Vec<u8> = words.take(data.div_ceil(8)).flatten().take(data).collect();
+            let mut payload = vec![0x80; 5];
+            alloy_rlp::Encodable::encode(&alloy_primitives::Bytes::from(noise), &mut payload);
+            payload.extend([0x1b, 0x01, 0x01]);
+            let mut raw = Vec::new();
+            let list = alloy_rlp::Header {
+                list: true,
+                payload_length: payload.len(),
+            };
+            list.encode(&mut raw);
+            raw.extend(payload);
+            let transactions = [N42TxEnvelope::decode_2718(&mut raw.as_slice()).unwrap()];
+            let mut header = sealed(20, GAS_LIMIT, 1);
+            header.header.transactions_root =
+                alloy_consensus::proofs::calculate_transaction_root(&transactions);
+            header.seal(&key(1)).unwrap();
+            (header, transactions)
+        };
+        let size = |(header, transactions): &(Profile1Header, [N42TxEnvelope; 1])| {
+            crate::gov5_block::encode_profile1_block_rlp(header, transactions, &[]).len()
+        };
+        let bound = 67_108_864;
+        let mut service = member(20);
+        let data = bound - 4096;
+        let data = data + bound - size(&block(data));
+        for (more, verdict) in [(0, PASSED_ON), (1, REFUSED)] {
+            let block = block(data + more);
+            assert_eq!(size(&block), bound + more);
+            let (header, transactions) = &block;
+            assert_eq!(judged(&mut service, header, transactions, &[]), verdict);
+        }
+    }
+
     /// While a body of 64 MiB comes by hash, from its first bytes to its event.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     #[ignore = "a measurement; run in release"]
