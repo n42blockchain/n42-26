@@ -532,6 +532,7 @@ where
                     sent,
                     asked,
                 )?;
+                batch_reader.note_sent(&batch.sent);
                 room.keep(&batch.frames);
                 io::Result::Ok((batch, room))
             })

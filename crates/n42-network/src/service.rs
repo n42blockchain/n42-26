@@ -5,7 +5,8 @@ use libp2p::swarm::SwarmEvent;
 use libp2p::{Multiaddr, PeerId, Swarm};
 use n42_primitives::ConsensusMessage;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::interval;
@@ -592,6 +593,43 @@ impl Gov5RangeQuota {
         }
         self.tokens -= cost;
         true
+    }
+
+    fn give_back(&mut self, blocks: u64) {
+        self.tokens = (self.tokens + blocks as f64).min(GOV5_RANGE_BLOCKS_BURST);
+    }
+}
+
+/// What one range answer took from its peer's quota: all blocks asked for, from
+/// the start. When the answer and its last read are gone, however they end, the
+/// blocks that were not sent go back; one at least stays taken.
+pub(crate) struct RangeCharge {
+    quota: Arc<Mutex<Gov5RangeQuota>>,
+    asked: u64,
+    sent: AtomicU64,
+}
+
+impl RangeCharge {
+    fn take(quota: &Arc<Mutex<Gov5RangeQuota>>, now: Instant, asked: u64) -> Option<Self> {
+        let mut held = quota.lock().unwrap_or_else(PoisonError::into_inner);
+        held.allow(now, asked).then(|| Self {
+            quota: Arc::clone(quota),
+            asked,
+            sent: AtomicU64::new(0),
+        })
+    }
+
+    /// The answer has `blocks` in all, written or ready to be.
+    pub(crate) fn note_sent(&self, blocks: u64) {
+        self.sent.fetch_max(blocks, Ordering::Relaxed);
+    }
+}
+
+impl Drop for RangeCharge {
+    fn drop(&mut self) {
+        let rest = self.asked.saturating_sub((*self.sent.get_mut()).max(1));
+        let mut quota = self.quota.lock().unwrap_or_else(PoisonError::into_inner);
+        quota.give_back(rest);
     }
 }
 
@@ -1665,7 +1703,7 @@ pub struct NetworkService {
     gov5_canonical_blocks: Option<Gov5CanonicalBlockReader>,
     /// Per-peer block-cost token buckets matching Gov5's 1024 block/s and
     /// 4x burst defaults.
-    gov5_range_quotas: HashMap<PeerId, Gov5RangeQuota>,
+    gov5_range_quotas: HashMap<PeerId, Arc<Mutex<Gov5RangeQuota>>>,
     /// Accepted range streams still being written by request-response.
     pending_gov5_ranges: HashMap<libp2p::request_response::InboundRequestId, PeerId>,
     /// Outbound range requests of the catch-up client: peer, start, count.
@@ -5103,13 +5141,7 @@ impl NetworkService {
                     );
                     return;
                 }
-                let now = Instant::now();
-                if !self
-                    .gov5_range_quotas
-                    .entry(peer)
-                    .or_insert_with(|| Gov5RangeQuota::new(now))
-                    .allow(now, request.count)
-                {
+                let Some(charge) = self.charge_gov5_range(peer, request.count) else {
                     metrics::counter!(
                         "n42_gov5_range_requests_rejected_total",
                         "reason" => "rate_limit"
@@ -5121,7 +5153,7 @@ impl NetworkService {
                         "range block-rate limit exceeded".to_owned(),
                     );
                     return;
-                }
+                };
 
                 let fork_digest = self
                     .gov5_status
@@ -5133,7 +5165,9 @@ impl NetworkService {
                 let response = Gov5BodiesByRangeResponse::Stream {
                     request,
                     fork_digest,
-                    reader: reader.answering(self.listed_for_answers(peer)),
+                    reader: reader
+                        .answering(self.listed_for_answers(peer))
+                        .charged(charge),
                 };
                 if self
                     .swarm
@@ -5269,6 +5303,17 @@ impl NetworkService {
             .then_some(peer)
     }
 
+    /// Takes `blocks` from the range quota of `peer`, `None` when it has not as
+    /// many left.
+    fn charge_gov5_range(&mut self, peer: PeerId, blocks: u64) -> Option<RangeCharge> {
+        let now = Instant::now();
+        let quota = self
+            .gov5_range_quotas
+            .entry(peer)
+            .or_insert_with(|| Arc::new(Mutex::new(Gov5RangeQuota::new(now))));
+        RangeCharge::take(quota, now, blocks)
+    }
+
     /// Range streams (v1 and v2 together) stay within 2 per peer, and within 8
     /// for all peers that are not listed as members.
     fn gov5_range_stream_slot_free(&self, peer: &PeerId) -> bool {
@@ -5362,13 +5407,7 @@ impl NetworkService {
                     );
                     return;
                 }
-                let now = Instant::now();
-                if !self
-                    .gov5_range_quotas
-                    .entry(peer)
-                    .or_insert_with(|| Gov5RangeQuota::new(now))
-                    .allow(now, request.count)
-                {
+                let Some(charge) = self.charge_gov5_range(peer, request.count) else {
                     self.reject_gov5_range_v2(
                         channel,
                         "rate_limit",
@@ -5376,8 +5415,10 @@ impl NetworkService {
                         GOV5_RETRY_AFTER_MS.to_owned(),
                     );
                     return;
-                }
-                let reader = reader.answering(self.listed_for_answers(peer));
+                };
+                let reader = reader
+                    .answering(self.listed_for_answers(peer))
+                    .charged(charge);
                 let response = range_v2_response(request, fork_digest, reader);
                 if self
                     .swarm
@@ -9387,6 +9428,258 @@ mod tests {
         assert!(!quota.allow(now, 1));
         assert!(quota.allow(now + Duration::from_secs(1), 1024));
         assert!(!quota.allow(now + Duration::from_secs(1), 1));
+    }
+
+    /// A listed asker of 1,024 large blocks gets two an answer and asks on at
+    /// once: every request is answered, in either version.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_range_answers_leave_the_rest_of_the_quota() {
+        use crate::transport::N42BehaviourEvent;
+        use futures::StreamExt;
+        use libp2p::request_response::{Event, Message};
+        use libp2p::swarm::SwarmEvent;
+
+        let (identity, _) = h2_v4_fixture_envelope();
+        let (mut service, _handle, _consensus_rx, _data_rx) =
+            h2_participant_service(identity, 3, HashMap::new());
+        let mut asker = crate::transport::build_interop_participant_swarm(
+            libp2p::identity::Keypair::generate_ed25519(),
+            crate::transport::TransportConfig::for_network_size(4),
+            0,
+            identity.genesis_hash,
+        )
+        .unwrap();
+        let (peer, server) = (*asker.local_peer_id(), *service.swarm.local_peer_id());
+        service.reconnection.register_peer(peer, Vec::new(), true);
+        service.gov5_chain_authenticated_peers.insert(peer);
+        let mut parent = B256::ZERO;
+        let blocks: Vec<_> = (0..1024)
+            .map(|number| {
+                let (hash, block) = crate::gov5_rpc::tests::range_block(number, parent);
+                parent = hash;
+                block
+            })
+            .collect();
+        let reader = Gov5CanonicalBlockReader::new(
+            || Ok(1023),
+            move |number| Ok(blocks.get(number as usize).cloned()),
+        );
+        // One byte an answer: it ends after the two blocks that go whole.
+        service.set_gov5_canonical_block_reader(reader.with_range_bytes(1));
+        service
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } =
+                service.swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        let service_task = tokio::spawn(service.run());
+        asker.dial(address).unwrap();
+
+        let ask = async {
+            loop {
+                if let SwarmEvent::ConnectionEstablished { .. } = asker.select_next_some().await {
+                    break;
+                }
+            }
+            for round in 0..12 {
+                let (start, count) = (0, 1024);
+                if round % 2 == 0 {
+                    let (step, v1) = (1, &mut asker.behaviour_mut().gov5_bodies_by_range);
+                    v1.send_request(&server, Gov5BodiesByRangeRequest { start, count, step });
+                } else {
+                    let request = RangeV2Request {
+                        start,
+                        count,
+                        max_bytes: 0,
+                        flags: 0,
+                    };
+                    let v2 = &mut asker.behaviour_mut().gov5_bodies_by_range_v2;
+                    v2.send_request(&server, request);
+                }
+                let served = loop {
+                    let SwarmEvent::Behaviour(event) = asker.select_next_some().await else {
+                        continue;
+                    };
+                    match event {
+                        N42BehaviourEvent::Gov5BodiesByRange(Event::Message {
+                            message: Message::Response { response, .. },
+                            ..
+                        }) => match response {
+                            Gov5BodiesByRangeResponse::Blocks(blocks) => break blocks.len(),
+                            other => panic!("round {round}: {other:?}"),
+                        },
+                        N42BehaviourEvent::Gov5BodiesByRangeV2(Event::Message {
+                            message: Message::Response { response, .. },
+                            ..
+                        }) => match response {
+                            RangeV2Response::Reply(reply) if reply.error.is_none() => {
+                                break reply.chunks.len();
+                            }
+                            other => panic!("round {round}: {other:?}"),
+                        },
+                        N42BehaviourEvent::Gov5BodiesByRange(Event::OutboundFailure {
+                            error,
+                            ..
+                        })
+                        | N42BehaviourEvent::Gov5BodiesByRangeV2(Event::OutboundFailure {
+                            error,
+                            ..
+                        }) => panic!("round {round}: {error}"),
+                        _ => {}
+                    }
+                };
+                assert_eq!(served, 2, "round {round}");
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(20), ask).await;
+        service_task.abort();
+        done.expect("twelve answers");
+    }
+
+    /// Requests under way hold all they ask for, so together they never take more
+    /// than the quota has; the rest of each comes back once.
+    #[test]
+    fn ranges_under_way_hold_all_they_ask_for() {
+        let now = Instant::now();
+        let quota = Arc::new(Mutex::new(Gov5RangeQuota::new(now)));
+        let take = |asked| RangeCharge::take(&quota, now, asked);
+        let left = || quota.lock().unwrap().tokens;
+        let mut held: Vec<_> = (0..4).map(|_| take(1024).unwrap()).collect();
+        assert!(take(1).is_none(), "four times 1,024 are all there is");
+
+        let sends = held.pop().unwrap();
+        sends.note_sent(1);
+        sends.note_sent(2);
+        assert_eq!(left(), 0.0, "nothing back while it is under way");
+        drop(sends);
+        assert_eq!(left(), 1022.0);
+        assert!(take(1023).is_none());
+        held.iter().for_each(|charge| charge.note_sent(1024));
+        drop(held);
+        assert_eq!(left(), 1022.0, "what was sent stays taken");
+
+        // One at least, and never more than the quota holds.
+        let quota = Arc::new(Mutex::new(Gov5RangeQuota::new(now)));
+        drop(RangeCharge::take(&quota, now, 1));
+        assert_eq!(quota.lock().unwrap().tokens, 4095.0);
+        let charge = RangeCharge::take(&quota, now, 1024);
+        let later = now + Duration::from_secs(60);
+        assert!(quota.lock().unwrap().allow(later, 1));
+        drop(charge);
+        assert_eq!(quota.lock().unwrap().tokens, 4096.0);
+    }
+
+    /// However a range answer ends, its peer's quota keeps the blocks that were
+    /// sent or ready, one at least, over `/1` and `/2`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_quota_keeps_what_a_range_answer_sent() {
+        use crate::gov5_rpc::{Gov5BodiesByRangeCodec, tests::range_block};
+        use crate::sync_v11::{Gov5BodiesByRangeV2Codec, range_v2_response};
+        use libp2p::request_response::Codec;
+
+        let mut parent = B256::ZERO;
+        let blocks: Vec<_> = (0..40)
+            .map(|number| {
+                let (hash, block) = range_block(number, parent);
+                parent = hash;
+                block
+            })
+            .collect();
+        let head = |head: Result<u64, String>, missing: u64| {
+            let blocks = blocks.clone();
+            Gov5CanonicalBlockReader::new(
+                move || head.clone(),
+                move |number| match blocks.get(number as usize) {
+                    Some(block) if number < missing => Ok(Some(block.clone())),
+                    _ => Err("no such block".to_owned()),
+                },
+            )
+        };
+        let count = 1024;
+        let quota = || Arc::new(Mutex::new(Gov5RangeQuota::new(Instant::now())));
+        let taken = |quota: &Arc<Mutex<Gov5RangeQuota>>| 4096.0 - quota.lock().unwrap().tokens;
+        let answer = |quota: &Arc<Mutex<Gov5RangeQuota>>, reader: Gov5CanonicalBlockReader, v2| {
+            let now = quota.lock().unwrap().updated_at;
+            let reader = reader.charged(RangeCharge::take(quota, now, count).unwrap());
+            async move {
+                let protocol = libp2p::StreamProtocol::new("/any");
+                // Takes 300 kB; the short one breaks in the first part.
+                let room = vec![0; if v2 > 1 { 9 } else { 300_000 }];
+                let mut wire = futures::io::Cursor::new(room.into_boxed_slice());
+                if v2 % 2 == 1 {
+                    let request = RangeV2Request {
+                        start: 0,
+                        count,
+                        max_bytes: 0,
+                        flags: 0,
+                    };
+                    let response = range_v2_response(request, [0; 4], reader);
+                    let mut codec = Gov5BodiesByRangeV2Codec;
+                    codec.write_response(&protocol, &mut wire, response).await
+                } else {
+                    let response = Gov5BodiesByRangeResponse::Stream {
+                        request: Gov5BodiesByRangeRequest {
+                            start: 0,
+                            count,
+                            step: 1,
+                        },
+                        fork_digest: [0; 4],
+                        reader,
+                    };
+                    let mut codec = Gov5BodiesByRangeCodec;
+                    codec.write_response(&protocol, &mut wire, response).await
+                }
+            }
+        };
+        for v2 in [0, 1] {
+            for (case, reader, kept) in [
+                ("up to the head", head(Ok(39), 40), 40.0),
+                ("cut", head(Ok(39), 40).with_range_bytes(1), 2.0),
+                ("a read that fails", head(Ok(39), 0), 1.0),
+                ("a later read that fails", head(Ok(39), 35), 32.0),
+                ("no head", head(Err("none".to_owned()), 40), 1.0),
+            ] {
+                let quota = quota();
+                answer(&quota, reader, v2).await.unwrap();
+                assert_eq!(taken(&quota), kept, "{case}, version {}", v2 + 1);
+            }
+            let broken = quota();
+            let written = answer(&broken, head(Ok(39), 40), v2 + 2).await;
+            assert!(written.is_err());
+            assert_eq!(taken(&broken), 32.0, "the part that was ready");
+            let unwritten = quota();
+            drop(answer(&unwritten, head(Ok(39), 40), v2));
+            assert_eq!(taken(&unwritten), 1.0);
+
+            // The stream goes while its part is read: all stays taken until the
+            // read has ended, and then what it read.
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let (wait, stored) = (Mutex::new(wait), blocks.clone());
+            let slow = Gov5CanonicalBlockReader::new(
+                || Ok(39),
+                move |number| {
+                    if number == 0 {
+                        let _ = wait.lock().unwrap().recv();
+                    }
+                    Ok(stored.get(number as usize).cloned())
+                },
+            );
+            let gone = quota();
+            let stream = answer(&gone, slow, v2);
+            let stream = tokio::time::timeout(Duration::from_millis(200), stream).await;
+            assert!(stream.is_err());
+            assert_eq!(taken(&gone), 1024.0);
+            go.send(()).unwrap();
+            let start = Instant::now();
+            while taken(&gone) == 1024.0 && start.elapsed() < Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(taken(&gone), 32.0);
+        }
     }
 
     #[test]

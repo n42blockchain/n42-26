@@ -231,6 +231,8 @@ pub struct Gov5CanonicalBlockReader {
     range_room: Arc<Shares>,
     /// The listed peer whose share the range answers of this copy count in.
     range_for: Option<Box<PeerId>>,
+    /// What the answer took from its peer's quota.
+    range_charge: Option<Arc<crate::service::RangeCharge>>,
     range_bytes: u64,
     part_bytes: u64,
     /// Exact header encodings (the first item of the block wire form) for a
@@ -273,6 +275,7 @@ impl Gov5CanonicalBlockReader {
             committed: Arc::default(),
             range_room: Arc::new(Shares::ranges()),
             range_for: None,
+            range_charge: None,
             range_bytes: RANGE_ANSWER_BYTES,
             part_bytes: RANGE_PART_BYTES,
             range_reader: Arc::new(move |numbers, take| {
@@ -318,6 +321,7 @@ impl Gov5CanonicalBlockReader {
             range_reader,
             range_room: Arc::new(Shares::ranges()),
             range_for: None,
+            range_charge: None,
             range_bytes: RANGE_ANSWER_BYTES,
             part_bytes: RANGE_PART_BYTES,
             header_rlps_by_range: None,
@@ -512,6 +516,20 @@ impl Gov5CanonicalBlockReader {
     pub fn answering(mut self, whose: Option<PeerId>) -> Self {
         self.range_for = whose.map(Box::new);
         self
+    }
+
+    /// This reader for one range answer that counts in `charge`, which lasts
+    /// until the answer and its reads have dropped every copy of the reader.
+    pub(crate) fn charged(mut self, charge: crate::service::RangeCharge) -> Self {
+        self.range_charge = Some(Arc::new(charge));
+        self
+    }
+
+    /// Counts the blocks of the answer up to a part that is ready.
+    pub(crate) fn note_sent(&self, sent: &RangeSent) {
+        if let Some(charge) = &self.range_charge {
+            charge.note_sent(sent.blocks);
+        }
     }
 
     /// Room for the next part of a range answer that has sent `sent`, and a turn
@@ -1614,6 +1632,7 @@ impl request_response::Codec for Gov5BodiesByRangeCodec {
                         let numbers = gov5_range_batch(next, end);
                         let batch =
                             build_gov5_range_batch(&batch_reader, numbers, fork_digest, sent)?;
+                        batch_reader.note_sent(&batch.sent);
                         room.keep(&batch.frames);
                         io::Result::Ok((batch, room))
                     })
@@ -1987,7 +2006,7 @@ impl request_response::Codec for Gov5StatusCodec {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloy_consensus::{Header, TxEnvelope, proofs::calculate_transaction_root};
     use alloy_primitives::{Bytes, U256, keccak256};
@@ -2024,7 +2043,7 @@ mod tests {
         encoded
     }
 
-    fn range_block(number: u64, parent_hash: B256) -> (B256, Vec<u8>) {
+    pub(crate) fn range_block(number: u64, parent_hash: B256) -> (B256, Vec<u8>) {
         let mut extra_data = Vec::from(&b"N42H"[..]);
         extra_data.extend_from_slice(&number.to_le_bytes());
         let header = Header {
