@@ -48,9 +48,10 @@ const GOV5_RANGE_REQUEST_SSZ_LEN: usize = 52;
 /// together. Each keeps a thread.
 pub(crate) const BY_HASH_READS: usize = 16;
 pub(crate) const PEER_BY_HASH_READS: usize = 4;
-/// Reads of blocks at the same time, whatever their size: in all, of a listed
-/// peer and of all others together, so two are for listed peers at any time. A
-/// read holds a block about four times, one of the journal five times.
+/// Reads by hash and of parts of ranges at the same time, whatever their size: in
+/// all, of a listed peer and of all others together, so two are for listed peers
+/// at any time. A read holds a block about four times, one of the journal five
+/// times.
 pub(crate) const STORE_READS: usize = 3;
 const PEER_STORE_READS: usize = 2;
 const OTHER_STORE_READS: usize = 1;
@@ -64,6 +65,30 @@ const BY_HASH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const fn answer_bytes(bytes: usize) -> usize {
     2 * bytes + bytes / 1024 + 32 * 1024
 }
+
+/// Bytes of blocks after which a range answer ends, the default of
+/// `bodies_by_range/2`; its first [`RANGE_WHOLE_BLOCKS`] go out whatever their
+/// size. The reader stops there too.
+const RANGE_ANSWER_BYTES: u64 = crate::sync_v11::RANGE_V2_DEFAULT_BYTES;
+/// Two, because an asker may take a block as final only by the certificate in a
+/// later block of the same answer, or start at the block it has: an answer of
+/// one block would not move it on. In `/2` the bytes the asker names bound the
+/// second one too.
+const RANGE_WHOLE_BLOCKS: u64 = 2;
+/// Bytes of blocks after which a part of a range answer ends, with the block that
+/// brings it there. So a turn is short, and reads by hash pass between parts.
+const RANGE_PART_BYTES: u64 = 8 * 1024 * 1024;
+/// Room for one part of a range answer on its way: blocks read together, at most
+/// [`RANGE_ANSWER_BYTES`] or a single one, in frames, and the encoder's reserve
+/// for each. Two blocks of the largest size go out as two parts, one after the
+/// other.
+const RANGE_PART_ROOM: usize = MAX_GOV5_RANGE_BLOCK_SIZE
+    + MAX_GOV5_RANGE_BLOCK_SIZE / 1024
+    + GOV5_RANGE_BATCH_BLOCKS as usize * 12 * 1024;
+/// Listed peers beside this node that have a whole share of their own.
+const RANGE_LISTED_PEERS: usize = 6;
+/// How long a listed peer's range waits for room: as long as its stream lasts.
+const RANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Something counted, in all and of each that has or waits for a part: of a
 /// listed peer, or of all others together (`None`).
@@ -110,6 +135,17 @@ impl Shares {
         Self::new(7 * largest, 2 * largest, largest)
     }
 
+    /// The bytes of the parts of range answers. A listed peer has room for two
+    /// parts, all others together too, and the total holds every share whole: no
+    /// one waits for room that another peer holds.
+    fn ranges() -> Self {
+        let share = 2 * RANGE_PART_ROOM;
+        Self {
+            others_wait: true,
+            ..Self::new((RANGE_LISTED_PEERS + 1) * share, share, share)
+        }
+    }
+
     /// The share of a listed peer, or of all others together.
     fn own(&self, whose: Option<PeerId>) -> Arc<Semaphore> {
         let mut of = self.of.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,6 +189,10 @@ type Gov5BlockRlpByHash = dyn Fn(B256) -> Result<Option<Vec<u8>>, String> + Send
 type Gov5KeptBody = dyn Fn(Option<PeerId>, B256) -> Option<Arc<Vec<u8>>> + Send + Sync;
 type Gov5HeldBody = dyn Fn(B256) -> Option<Arc<Vec<u8>>> + Send + Sync;
 type Gov5BlockRlpByNumber = dyn Fn(u64) -> Result<Option<Vec<u8>>, String> + Send + Sync;
+/// Hands over blocks in order until it is told to stop or one is missing.
+type Gov5RangeReader = dyn Fn(std::ops::RangeInclusive<u64>, &mut dyn FnMut(Vec<u8>) -> bool) -> Result<(), String>
+    + Send
+    + Sync;
 type Gov5BlockRlpsByRange =
     dyn Fn(std::ops::RangeInclusive<u64>) -> Result<Vec<Vec<u8>>, String> + Send + Sync;
 type Gov5CanonicalNumberOf = dyn Fn(B256) -> Result<Option<u64>, String> + Send + Sync;
@@ -165,8 +205,7 @@ struct Gov5CommittedTip {
     latest: Option<B256>,
     confirmed: Option<(u64, B256)>,
 }
-/// Blocks read, validated and encoded per blocking batch while the previous
-/// batch is being written to the peer. One batch is one consistent storage
+/// Blocks read, validated and encoded per blocking batch. One batch is one consistent storage
 /// view on the node side, so the view never spans socket writes.
 pub(crate) const GOV5_RANGE_BATCH_BLOCKS: u64 = 32;
 
@@ -188,7 +227,12 @@ pub struct Gov5CanonicalBlockReader {
     block_rlp_by_number: Arc<Gov5BlockRlpByNumber>,
     /// Contiguous blocks from the start of the range up to the first missing
     /// one, all read from one consistent view.
-    block_rlps_by_range: Arc<Gov5BlockRlpsByRange>,
+    range_reader: Arc<Gov5RangeReader>,
+    range_room: Arc<Shares>,
+    /// The listed peer whose share the range answers of this copy count in.
+    range_for: Option<Box<PeerId>>,
+    range_bytes: u64,
+    part_bytes: u64,
     /// Exact header encodings (the first item of the block wire form) for a
     /// range, stopping at the first missing one. When unset, headers are cut
     /// out of the block RLPs.
@@ -227,31 +271,35 @@ impl Gov5CanonicalBlockReader {
             header_rlps_by_range: None,
             canonical_number_of: None,
             committed: Arc::default(),
-            block_rlps_by_range: Arc::new(move |numbers| {
-                let mut rlps = Vec::new();
+            range_room: Arc::new(Shares::ranges()),
+            range_for: None,
+            range_bytes: RANGE_ANSWER_BYTES,
+            part_bytes: RANGE_PART_BYTES,
+            range_reader: Arc::new(move |numbers, take| {
                 for number in numbers {
-                    match per_block(number)? {
-                        Some(rlp) => rlps.push(rlp),
-                        None => break,
+                    let Some(rlp) = per_block(number)? else { break };
+                    if !take(rlp) {
+                        break;
                     }
                 }
-                Ok(rlps)
+                Ok(())
             }),
         }
     }
 
     /// A reader whose primary source serves whole ranges from one consistent
-    /// view; single-block reads go through the same source.
-    pub fn new_ranged<B, R>(best_block_number: B, block_rlps_by_range: R) -> Self
+    /// view, handing over block by block until it is told to stop or one is
+    /// missing; single-block reads go through the same source.
+    pub fn new_ranged<B, R>(best_block_number: B, range_reader: R) -> Self
     where
         B: Fn() -> Result<u64, String> + Send + Sync + 'static,
-        R: Fn(std::ops::RangeInclusive<u64>) -> Result<Vec<Vec<u8>>, String>
+        R: Fn(std::ops::RangeInclusive<u64>, &mut dyn FnMut(Vec<u8>) -> bool) -> Result<(), String>
             + Send
             + Sync
             + 'static,
     {
-        let block_rlps_by_range: Arc<Gov5BlockRlpsByRange> = Arc::new(block_rlps_by_range);
-        let per_range = Arc::clone(&block_rlps_by_range);
+        let range_reader: Arc<Gov5RangeReader> = Arc::new(range_reader);
+        let per_range = Arc::clone(&range_reader);
         Self {
             best_block_number: Arc::new(best_block_number),
             block_rlp_by_hash: None,
@@ -260,9 +308,18 @@ impl Gov5CanonicalBlockReader {
             by_hash_reads: Arc::new(Shares::reads()),
             store_reads: Arc::new(Shares::store_reads()),
             block_rlp_by_number: Arc::new(move |number| {
-                Ok(per_range(number..=number)?.into_iter().next())
+                let mut block = None;
+                per_range(number..=number, &mut |rlp| {
+                    block = Some(rlp);
+                    false
+                })?;
+                Ok(block)
             }),
-            block_rlps_by_range,
+            range_reader,
+            range_room: Arc::new(Shares::ranges()),
+            range_for: None,
+            range_bytes: RANGE_ANSWER_BYTES,
+            part_bytes: RANGE_PART_BYTES,
             header_rlps_by_range: None,
             canonical_number_of: None,
             committed: Arc::default(),
@@ -292,14 +349,17 @@ impl Gov5CanonicalBlockReader {
         if let Some(reader) = &self.header_rlps_by_range {
             return reader(numbers);
         }
-        self.block_rlps_by_range(numbers)?
-            .iter()
-            .map(|block| {
-                crate::sync_v11::header_rlp_of_block(block)
-                    .map(<[u8]>::to_vec)
-                    .ok_or_else(|| "stored block has no decodable header".to_owned())
-            })
-            .collect()
+        let (mut headers, mut whole) = (Vec::new(), true);
+        (self.range_reader)(numbers, &mut |block| {
+            match crate::sync_v11::header_rlp_of_block(&block) {
+                Some(header) => headers.push(header.to_vec()),
+                None => whole = false,
+            }
+            whole
+        })?;
+        whole
+            .then_some(headers)
+            .ok_or_else(|| "stored block has no decodable header".to_owned())
     }
 
     /// Bounds every served range by the committed tip instead of the storage
@@ -424,20 +484,133 @@ impl Gov5CanonicalBlockReader {
     }
 
     /// Canonical blocks for `numbers`, in order, stopping at the first block
-    /// that is not (yet) persisted.
-    pub fn block_rlps_by_range(
+    /// that is not (yet) persisted, at `limit` bytes and with the one that brings
+    /// a part to its own bytes; the first one is read whatever its size.
+    pub(crate) fn block_rlps_by_range(
         &self,
         numbers: std::ops::RangeInclusive<u64>,
-    ) -> Result<Vec<Vec<u8>>, String> {
-        (self.block_rlps_by_range)(numbers)
+        limit: u64,
+    ) -> Result<(Vec<Vec<u8>>, PartEnd), String> {
+        let (mut rlps, mut bytes, mut end) = (Vec::new(), 0u64, PartEnd::Blocks);
+        (self.range_reader)(numbers, &mut |rlp| {
+            let with = bytes.saturating_add(rlp.len() as u64);
+            if with >= limit {
+                end = PartEnd::Answer;
+            } else if with >= self.part_bytes {
+                end = PartEnd::Part;
+            }
+            if rlps.is_empty() || with <= limit {
+                bytes = with;
+                rlps.push(rlp);
+            }
+            end == PartEnd::Blocks
+        })?;
+        Ok((rlps, end))
+    }
+
+    /// This reader, its range answers counted in the share of `whose`.
+    pub fn answering(mut self, whose: Option<PeerId>) -> Self {
+        self.range_for = whose.map(Box::new);
+        self
+    }
+
+    /// Room for the next part of a range answer that has sent `sent`, and a turn
+    /// to read it. A listed peer waits for both as long as its stream lasts. Any
+    /// other waits 5 s; for the room after the first two blocks it does not wait.
+    pub(crate) async fn room_for_part(&self, sent: &RangeSent) -> Option<PartRoom> {
+        let whose = self.range_for.as_deref().copied();
+        let wait = whose.map_or(BY_HASH_WAIT, |_| RANGE_WAIT);
+        let waits = whose.is_some() || sent.blocks < RANGE_WHOLE_BLOCKS;
+        let until = Instant::now() + if waits { wait } else { Default::default() };
+        let bytes = self.range_room.take(whose, RANGE_PART_ROOM, until);
+        let bytes = bytes.await?;
+        let turn = self.store_reads.take(whose, 1, Instant::now() + wait);
+        let turn = Some(turn.await?);
+        Some(PartRoom { bytes, turn })
+    }
+
+    /// What the next part may read after `sent`; `asked` are the bytes the
+    /// asker named.
+    pub(crate) fn part_limit(&self, sent: &RangeSent, asked: u64) -> u64 {
+        self.range_bytes.min(asked).saturating_sub(sent.bytes)
+    }
+
+    /// Whether a block of `len` bytes still goes into the answer.
+    pub(crate) fn admits(&self, sent: &RangeSent, len: usize, asked: u64) -> bool {
+        let bytes = sent.bytes.saturating_add(len as u64);
+        let whole = sent.blocks < RANGE_WHOLE_BLOCKS;
+        sent.blocks == 0 || (bytes <= asked && (whole || bytes <= self.range_bytes))
+    }
+
+    /// Whether an answer ends where its bytes ended a part.
+    pub(crate) fn ends_cut(&self, sent: &RangeSent, asked: u64) -> bool {
+        sent.blocks >= RANGE_WHOLE_BLOCKS || sent.bytes >= asked
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_range_bytes(mut self, bytes: u64) -> Self {
+        self.range_bytes = bytes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_part_bytes(mut self, bytes: u64) -> Self {
+        self.part_bytes = bytes;
+        self
     }
 }
 
-/// One served batch: wire frames ready to write, the hash the next batch
-/// must link to, and whether serving stops after it.
+/// What ended the read of a part.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PartEnd {
+    /// The last block asked for, or one that is not here.
+    Blocks,
+    /// The bytes of a part; the answer goes on with the next one.
+    Part,
+    /// The bytes left of the answer.
+    Answer,
+}
+
+/// What a range answer has sent, or has ready to be written.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RangeSent {
+    pub(crate) blocks: u64,
+    pub(crate) bytes: u64,
+    /// The hash the next block must link to.
+    pub(crate) last_hash: Option<B256>,
+}
+
+impl RangeSent {
+    pub(crate) fn add(&mut self, bytes: usize, hash: B256) {
+        self.blocks += 1;
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.last_hash = Some(hash);
+    }
+}
+
+/// Room of one part of a range answer and its turn to be read. Both go with the
+/// read, so they are held until that ends, also when the stream is gone before.
+pub(crate) struct PartRoom {
+    bytes: Share,
+    turn: Option<Share>,
+}
+
+impl PartRoom {
+    /// The part is read and encoded: gives back its turn, and all room but the
+    /// bytes that `frames` hold.
+    pub(crate) fn keep(&mut self, frames: &[Vec<u8>]) {
+        self.turn = None;
+        let held: usize = frames.iter().map(Vec::capacity).sum();
+        let done = self.bytes.0.num_permits().saturating_sub(held);
+        drop((self.bytes.0.split(done), self.bytes.1.split(done)));
+    }
+}
+
+/// One served batch: wire frames ready to write, what the answer has sent with
+/// it, and whether serving stops after it.
 struct Gov5RangeBatch {
     frames: Vec<Vec<u8>>,
-    last_hash: Option<B256>,
+    sent: RangeSent,
     stop: bool,
 }
 
@@ -448,7 +621,7 @@ fn build_gov5_range_batch(
     reader: &Gov5CanonicalBlockReader,
     numbers: std::ops::RangeInclusive<u64>,
     fork_digest: [u8; 4],
-    mut previous_hash: Option<B256>,
+    mut sent: RangeSent,
 ) -> io::Result<Gov5RangeBatch> {
     let start = *numbers.start();
     let expected = numbers
@@ -456,117 +629,79 @@ fn build_gov5_range_batch(
         .checked_sub(start)
         .and_then(|span| span.checked_add(1))
         .unwrap_or(0) as usize;
-    let rlps = match reader.block_rlps_by_range(numbers) {
-        Ok(rlps) => rlps,
-        Err(error) => {
-            // After a served prefix the stream just ends (W2, below).
-            let frames = if previous_hash.is_some() {
-                Vec::new()
-            } else {
-                vec![encode_range_error(2, &error)?]
-            };
-            return Ok(Gov5RangeBatch {
-                frames,
-                last_hash: previous_hash,
-                stop: true,
-            });
-        }
-    };
-    let mut frames = Vec::with_capacity(rlps.len() + 1);
-    let mut stop = false;
+    let mut frames = Vec::new();
     // N42 sync standard (W2): once a block has been served (in this batch
     // or an earlier one), an early stop closes the stream cleanly; an error
     // chunk is only written before the first block.
-    let mut served = previous_hash.is_some();
-    let error_unless_served = |frames: &mut Vec<Vec<u8>>, served: bool, message: &str| {
-        if !served {
+    let error_unless_served = |frames: &mut Vec<Vec<u8>>, sent: &RangeSent, message: &str| {
+        if sent.blocks == 0 {
             frames.push(encode_range_error(2, message)?);
         }
         io::Result::Ok(())
     };
+    let limit = reader.part_limit(&sent, u64::MAX);
+    let (rlps, end) = match reader.block_rlps_by_range(numbers, limit) {
+        Ok(read) => read,
+        Err(error) => {
+            error_unless_served(&mut frames, &sent, &error)?;
+            return Ok(Gov5RangeBatch {
+                frames,
+                sent,
+                stop: true,
+            });
+        }
+    };
+    let short = rlps.len() < expected;
+    let mut stop = false;
     for (offset, rlp) in rlps.into_iter().take(expected).enumerate() {
         let number = start + offset as u64;
         if rlp.len() > MAX_GOV5_RANGE_BLOCK_SIZE {
-            error_unless_served(&mut frames, served, "block exceeds 64 MiB chunk limit")?;
+            error_unless_served(&mut frames, &sent, "block exceeds 64 MiB chunk limit")?;
             stop = true;
             break;
         }
         // Either header layout: gov5's native one or Profile 1's (PR 8).
-        let decoded = match crate::gov5_block::decode_wire_block_rlp(&rlp) {
-            Ok(decoded) => decoded,
+        let (found, parent, hash) = match crate::gov5_block::decode_wire_block_rlp(&rlp) {
+            Ok(block) => (
+                block.header.number,
+                block.header.parent_hash,
+                block.block_hash,
+            ),
             Err(error) => {
                 error_unless_served(
                     &mut frames,
-                    served,
+                    &sent,
                     &format!("invalid canonical block: {error}"),
                 )?;
                 stop = true;
                 break;
             }
         };
-        if decoded.header.number != number {
-            error_unless_served(&mut frames, served, "canonical block number mismatch")?;
+        if found != number {
+            error_unless_served(&mut frames, &sent, "canonical block number mismatch")?;
             stop = true;
             break;
         }
-        if previous_hash.is_some_and(|previous| decoded.header.parent_hash != previous) {
-            // Match gov5: a broken by-number canonical sequence is
-            // truncated at the linked prefix rather than poisoning
-            // the requester with a disjoint block.
+        // Match gov5: a broken by-number canonical sequence is truncated at the
+        // linked prefix rather than poisoning the requester with a disjoint
+        // block. A block over the bytes of an answer ends it as cleanly.
+        if sent.last_hash.is_some_and(|previous| parent != previous)
+            || !reader.admits(&sent, rlp.len(), u64::MAX)
+        {
             stop = true;
             break;
         }
-        previous_hash = Some(decoded.block_hash);
-        served = true;
-        frames.push(encode_range_chunk(&Gov5RangeBlockChunk {
-            fork_digest,
-            rlp,
-        })?);
+        let (head, body) = chunked_block(&rlp, fork_digest)?;
+        frames.extend([head, body]);
+        sent.add(rlp.len(), hash);
     }
-    if !stop && frames.len() < expected {
-        error_unless_served(&mut frames, served, "block not found")?;
+    if !stop && end == PartEnd::Answer {
+        stop = reader.ends_cut(&sent, u64::MAX);
+    } else if !stop && short && end == PartEnd::Blocks {
+        error_unless_served(&mut frames, &sent, "block not found")?;
         stop = true;
     }
-    Ok(Gov5RangeBatch {
-        frames,
-        last_hash: previous_hash,
-        stop,
-    })
-}
-
-enum Gov5RangeBatchFuture {
-    Blocking(tokio::task::JoinHandle<io::Result<Gov5RangeBatch>>),
-    Ready(io::Result<Gov5RangeBatch>),
-}
-
-impl Gov5RangeBatchFuture {
-    fn spawn(
-        reader: Gov5CanonicalBlockReader,
-        numbers: std::ops::RangeInclusive<u64>,
-        fork_digest: [u8; 4],
-        previous_hash: Option<B256>,
-    ) -> Self {
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => Self::Blocking(handle.spawn_blocking(move || {
-                build_gov5_range_batch(&reader, numbers, fork_digest, previous_hash)
-            })),
-            // No runtime (codec unit tests drive the future directly): do the
-            // work inline.
-            Err(_) => Self::Ready(build_gov5_range_batch(
-                &reader,
-                numbers,
-                fork_digest,
-                previous_hash,
-            )),
-        }
-    }
-
-    async fn wait(self) -> io::Result<Gov5RangeBatch> {
-        match self {
-            Self::Blocking(handle) => handle.await.map_err(io::Error::other)?,
-            Self::Ready(batch) => batch,
-        }
-    }
+    Ok(Gov5RangeBatch { frames, sent, stop })
 }
 
 fn gov5_range_batch(start: u64, end: u64) -> std::ops::RangeInclusive<u64> {
@@ -1071,7 +1206,7 @@ fn decode_chunked_block(encoded: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// What goes before the block, and the block in Snappy frames.
-fn chunked_block(rlp: &[u8], fork_digest: [u8; 4]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn chunked_block(rlp: &[u8], fork_digest: [u8; 4]) -> io::Result<(Vec<u8>, Vec<u8>)> {
     if rlp.len() > MAX_GOV5_BLOCK_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1464,29 +1599,31 @@ impl request_response::Codec for Gov5BodiesByRangeCodec {
                         return io.close().await;
                     }
                 };
-                // Batches are prepared one ahead on a blocking thread: while
-                // batch k streams to the peer, batch k+1 is already being read
-                // and encoded.
-                let mut next_start = request.start;
-                let mut pending = Some(Gov5RangeBatchFuture::spawn(
-                    reader.clone(),
-                    gov5_range_batch(next_start, end),
-                    fork_digest,
-                    None,
-                ));
-                while let Some(current) = pending.take() {
-                    let batch = current.wait().await?;
-                    next_start = gov5_range_batch(next_start, end).end().saturating_add(1);
-                    if !batch.stop && next_start <= end && next_start != 0 {
-                        pending = Some(Gov5RangeBatchFuture::spawn(
-                            reader.clone(),
-                            gov5_range_batch(next_start, end),
-                            fork_digest,
-                            batch.last_hash,
-                        ));
-                    }
+                let mut sent = RangeSent::default();
+                loop {
+                    let next = request.start + sent.blocks;
+                    let Some(mut room) = reader.room_for_part(&sent).await else {
+                        if sent.blocks == 0 {
+                            io.write_all(&encode_range_error(1, "no room for a range now")?)
+                                .await?;
+                        }
+                        break;
+                    };
+                    let batch_reader = reader.clone();
+                    let (batch, _room) = crate::sync_v11::run_blocking(move || {
+                        let numbers = gov5_range_batch(next, end);
+                        let batch =
+                            build_gov5_range_batch(&batch_reader, numbers, fork_digest, sent)?;
+                        room.keep(&batch.frames);
+                        io::Result::Ok((batch, room))
+                    })
+                    .await??;
                     for frame in &batch.frames {
                         io.write_all(frame).await?;
+                    }
+                    sent = batch.sent;
+                    if batch.stop || sent.blocks > end - request.start {
+                        break;
                     }
                 }
             }
@@ -2692,7 +2829,8 @@ mod tests {
         let peer = Some(PeerId::random());
         assert_eq!(*reader.block_rlp_for(peer, hash).unwrap().unwrap(), rlp);
         assert!(reader.block_rlp_for(peer, B256::ZERO).unwrap().is_none());
-        assert!(reader.block_rlps_by_range(0..=2).unwrap().is_empty());
+        let (blocks, end) = reader.block_rlps_by_range(0..=2, u64::MAX).unwrap();
+        assert!(blocks.is_empty() && end == PartEnd::Blocks);
         assert!(reader.header_rlps_by_range(0..=2).unwrap().is_empty());
         assert!(reader.block_rlp_by_number(1).unwrap().is_none());
     }
@@ -3088,12 +3226,12 @@ mod tests {
         );
     }
 
-    /// Under a Tokio runtime batches are built on blocking threads, one ahead
-    /// of the batch being written; a ranged reader is asked for whole batches
+    /// Under a Tokio runtime batches are built on blocking threads, each after the
+    /// one before it is written; a ranged reader is asked for whole batches
     /// and a missing block on a batch boundary ends the stream cleanly (EOF)
     /// after the linked prefix, with no error chunk (N42 sync standard W2).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bodies_by_range_pipelines_batches_on_blocking_threads() {
+    async fn bodies_by_range_reads_batches_on_blocking_threads() {
         let missing = 2 * GOV5_RANGE_BATCH_BLOCKS + 1;
         let mut parent = B256::repeat_byte(9);
         let mut stored = HashMap::new();
@@ -3110,20 +3248,13 @@ mod tests {
         let observed_calls = Arc::clone(&range_calls);
         let reader = Gov5CanonicalBlockReader::new_ranged(
             || Ok(3 * GOV5_RANGE_BATCH_BLOCKS),
-            move |numbers| {
+            move |numbers, take| {
                 observed_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 assert!(
                     numbers.end() - numbers.start() < GOV5_RANGE_BATCH_BLOCKS,
                     "a batch never exceeds {GOV5_RANGE_BATCH_BLOCKS} blocks: {numbers:?}"
                 );
-                let mut rlps = Vec::new();
-                for number in numbers {
-                    match reader_blocks.get(&number) {
-                        Some(block) => rlps.push(block.clone()),
-                        None => break,
-                    }
-                }
-                Ok(rlps)
+                hand_over(numbers, |number| reader_blocks.get(&number).cloned(), take)
             },
         );
         assert_eq!(
@@ -3269,34 +3400,558 @@ mod tests {
         let by_hash = rlp.clone();
         let reader = Gov5CanonicalBlockReader::new_ranged(
             move || Ok(number),
-            move |numbers| Ok(if *numbers.start() == number { vec![served.clone()] } else { Vec::new() }),
+            move |numbers, take| {
+                hand_over(numbers, |n| (n == number).then(|| served.clone()), take)
+            },
         )
         .with_hash_reader(move |_| Ok(Some(by_hash.clone())));
-        let batch = build_gov5_range_batch(&reader, number..=number, [1, 2, 3, 4], None).unwrap();
-        assert_eq!(batch.frames.len(), 1);
+        let batch =
+            build_gov5_range_batch(&reader, number..=number, [1, 2, 3, 4], RangeSent::default())
+                .unwrap();
+        assert_eq!(batch.sent.blocks, 1);
         assert_eq!(batch.frames[0][0], 0, "the block is served, not an error chunk");
-        assert_eq!(batch.last_hash, Some(decoded.block_hash));
+        assert_eq!(batch.sent.last_hash, Some(decoded.block_hash));
         assert_eq!(reader.block_rlp_by_hash(decoded.block_hash).unwrap(), Some(rlp));
+    }
+
+    /// A source of [`Gov5CanonicalBlockReader::new_ranged`].
+    fn hand_over(
+        numbers: std::ops::RangeInclusive<u64>,
+        block: impl Fn(u64) -> Option<Vec<u8>>,
+        take: &mut dyn FnMut(Vec<u8>) -> bool,
+    ) -> Result<(), String> {
+        for rlp in numbers.map_while(block) {
+            if !take(rlp) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Six linked blocks of the same size, from 1, and a reader of them that
+    /// counts what it reads.
+    fn six_blocks() -> (
+        Vec<Vec<u8>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Gov5CanonicalBlockReader,
+    ) {
+        let mut parent = B256::repeat_byte(9);
+        let mut blocks = Vec::new();
+        for number in 1..=6 {
+            let (hash, block) = range_block(number, parent);
+            parent = hash;
+            blocks.push(block);
+        }
+        assert!(blocks.iter().all(|block| block.len() == blocks[0].len()));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (stored, count) = (blocks.clone(), Arc::clone(&reads));
+        let reader = Gov5CanonicalBlockReader::new(
+            || Ok(6),
+            move |number| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(stored.get(number as usize - 1).cloned())
+            },
+        );
+        (blocks, reads, reader)
+    }
+
+    fn range_stream(reader: &Gov5CanonicalBlockReader, count: u64) -> Gov5BodiesByRangeResponse {
+        Gov5BodiesByRangeResponse::Stream {
+            request: Gov5BodiesByRangeRequest {
+                start: 1,
+                count,
+                step: 1,
+            },
+            fork_digest: [1, 2, 3, 4],
+            reader: reader.clone(),
+        }
+    }
+
+    /// The answer as this node's own asker reads it.
+    async fn range_answer(
+        reader: Gov5CanonicalBlockReader,
+        count: u64,
+    ) -> Gov5BodiesByRangeResponse {
+        let protocol = StreamProtocol::new(GOV5_BODIES_BY_RANGE_PROTOCOL);
+        let mut wire = futures::io::Cursor::new(Vec::new());
+        let response = range_stream(&reader, count);
+        Gov5BodiesByRangeCodec
+            .write_response(&protocol, &mut wire, response)
+            .await
+            .unwrap();
+        let mut wire = futures::io::Cursor::new(wire.into_inner());
+        Gov5BodiesByRangeCodec
+            .read_response(&protocol, &mut wire)
+            .await
+            .unwrap()
+    }
+
+    /// A range answer ends at its bytes, never before the second block, and no
+    /// more is read than the block that does not fit.
+    #[test]
+    fn a_range_answer_ends_at_its_bytes_after_two_blocks() {
+        let (blocks, reads, reader) = six_blocks();
+        let one = blocks[0].len() as u64;
+        for (bytes, count, sent, read) in [
+            (1, 6, 2, 2),
+            (one, 6, 2, 2),
+            (2 * one - 1, 6, 2, 3),
+            (3 * one, 6, 3, 3),
+            (4 * one - 1, 6, 3, 4),
+            (RANGE_ANSWER_BYTES, 6, 6, 6),
+            (1, 1, 1, 1),
+        ] {
+            reads.store(0, std::sync::atomic::Ordering::SeqCst);
+            let reader = reader.clone().with_range_bytes(bytes);
+            let answer = futures::executor::block_on(range_answer(reader, count));
+            let Gov5BodiesByRangeResponse::Blocks(answer) = answer else {
+                panic!("blocks for {bytes} bytes");
+            };
+            let answer: Vec<_> = answer.into_iter().map(|chunk| chunk.rlp).collect();
+            assert_eq!(answer, blocks[..sent], "{bytes} bytes");
+            let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(reads, read, "read for {bytes} bytes");
+        }
+    }
+
+    /// A part ends with the block that brings it to its bytes, and the answer goes
+    /// on with the next one until its own bytes or the last block, over `/1` and
+    /// `/2`. No block is read twice.
+    #[test]
+    fn a_range_answer_goes_on_after_the_bytes_of_a_part() {
+        use crate::sync_v11::{
+            Gov5BodiesByRangeV2Codec, RangeEnd, RangeV2Request, RangeV2Response, end_reason,
+            range_v2_response,
+        };
+        let (blocks, _, _) = six_blocks();
+        let one = blocks[0].len() as u64;
+        let (cut, complete) = (end_reason::BYTE_BUDGET, end_reason::COMPLETE);
+        let most = RANGE_ANSWER_BYTES;
+        // The bytes of a part and of the answer; the first block of each part,
+        // the blocks read and those sent.
+        for (part, bytes, starts, read, sent, reason) in [
+            (1, most, vec![1, 2, 3, 4, 5, 6], 6, 6, complete),
+            (one, most, vec![1, 2, 3, 4, 5, 6], 6, 6, complete),
+            (one + 1, most, vec![1, 3, 5], 6, 6, complete),
+            (4 * one, most, vec![1, 5], 6, 6, complete),
+            (one + 1, 3 * one, vec![1, 3], 3, 3, cut),
+            (one + 1, 4 * one - 1, vec![1, 3], 4, 3, cut),
+            (one, 1, vec![1, 2], 2, 2, cut),
+        ] {
+            let case = format!("{part} bytes a part, {bytes} in all");
+            let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (at, count, stored) = (Arc::clone(&started), Arc::clone(&reads), blocks.clone());
+            let reader = Gov5CanonicalBlockReader::new_ranged(
+                || Ok(6),
+                move |numbers, take| {
+                    at.lock().unwrap().push(*numbers.start());
+                    let block = |number: u64| {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        stored.get(number as usize - 1).cloned()
+                    };
+                    hand_over(numbers, block, take)
+                },
+            )
+            .with_part_bytes(part)
+            .with_range_bytes(bytes);
+            let seen = || {
+                let starts = std::mem::take(&mut *started.lock().unwrap());
+                (starts, reads.swap(0, std::sync::atomic::Ordering::SeqCst))
+            };
+
+            let answer = futures::executor::block_on(range_answer(reader.clone(), 6));
+            let Gov5BodiesByRangeResponse::Blocks(answer) = answer else {
+                panic!("{case}: blocks");
+            };
+            let answer: Vec<_> = answer.into_iter().map(|chunk| chunk.rlp).collect();
+            assert_eq!(answer, blocks[..sent], "{case}");
+            assert_eq!(seen(), (starts.clone(), read), "{case}");
+
+            let request = RangeV2Request {
+                start: 1,
+                count: 6,
+                max_bytes: 0,
+                flags: 0,
+            };
+            let protocol = StreamProtocol::new(crate::sync_v11::GOV5_BODIES_BY_RANGE_V2_PROTOCOL);
+            let mut codec = Gov5BodiesByRangeV2Codec;
+            let mut wire = futures::io::Cursor::new(Vec::new());
+            let response = range_v2_response(request, [0; 4], reader);
+            let written = codec.write_response(&protocol, &mut wire, response);
+            futures::executor::block_on(written).unwrap();
+            let mut wire = futures::io::Cursor::new(wire.into_inner());
+            let reply = codec.read_response(&protocol, &mut wire);
+            let RangeV2Response::Reply(reply) = futures::executor::block_on(reply).unwrap() else {
+                panic!("{case}: a reply");
+            };
+            let end = RangeEnd {
+                next: 1 + sent as u64,
+                served_bytes: sent as u64 * one,
+                reason,
+            };
+            assert_eq!(reply.end, Some(end), "{case}");
+            assert_eq!(seen(), (starts, read), "{case}, version 2");
+        }
+    }
+
+    /// While all room, or every turn, is taken for more than 5 s, a listed peer
+    /// waits and then has all its blocks, over `/1` and `/2`: it is never told of
+    /// an end or refused where a block exists. The others are refused after 5 s,
+    /// and don't wait for the room of a later part.
+    #[tokio::test]
+    async fn a_range_of_a_listed_peer_waits_for_room() {
+        use crate::sync_v11::{
+            Gov5BodiesByRangeV2Codec, RangeV2Request, RangeV2Response, end_reason,
+            range_v2_response,
+        };
+        let (_, _, reader) = six_blocks();
+        // One block a part, so that the first two are two parts.
+        let reader = reader.with_range_bytes(1);
+        let (room, turns) = (&reader.range_room, &reader.store_reads);
+        let all = room.all.available_permits();
+        assert!(room.listed >= 2 * RANGE_PART_ROOM && room.others >= RANGE_PART_ROOM);
+        assert!(all <= 903 << 20, "the figure of the devlog");
+        let second = |reader| async move {
+            let request = RangeV2Request {
+                start: 1,
+                count: 2,
+                max_bytes: 0,
+                flags: 0,
+            };
+            let protocol = StreamProtocol::new(crate::sync_v11::GOV5_BODIES_BY_RANGE_V2_PROTOCOL);
+            let mut wire = futures::io::Cursor::new(Vec::new());
+            let response = range_v2_response(request, [0; 4], reader);
+            let mut codec = Gov5BodiesByRangeV2Codec;
+            let written = codec.write_response(&protocol, &mut wire, response);
+            written.await.unwrap();
+            let mut wire = futures::io::Cursor::new(wire.into_inner());
+            codec.read_response(&protocol, &mut wire).await.unwrap()
+        };
+        for shares in [room, turns] {
+            let count = shares.all.available_permits() as u32;
+            let held = shares.all.try_acquire_many(count).unwrap();
+            let listed = || reader.clone().answering(Some(PeerId::random()));
+            let waits = (
+                tokio::spawn(range_answer(listed(), 2)),
+                tokio::spawn(second(listed())),
+            );
+            let later = tokio::spawn({
+                let listed = listed();
+                let sent = RangeSent {
+                    blocks: RANGE_WHOLE_BLOCKS,
+                    ..Default::default()
+                };
+                async move { listed.room_for_part(&sent).await.is_some() }
+            });
+            assert!(matches!(
+                range_answer(reader.clone(), 2).await,
+                Gov5BodiesByRangeResponse::Error { code: 1, .. }
+            ));
+            assert!(!waits.0.is_finished() && !waits.1.is_finished() && !later.is_finished());
+            drop(held);
+            let answer = tokio::time::timeout(IN_TIME, waits.0).await.unwrap();
+            assert!(matches!(
+                answer.unwrap(),
+                Gov5BodiesByRangeResponse::Blocks(blocks) if blocks.len() == 2
+            ));
+            let answer = tokio::time::timeout(IN_TIME, waits.1).await.unwrap();
+            let RangeV2Response::Reply(reply) = answer.unwrap() else {
+                panic!("a reply");
+            };
+            let end = reply.end.unwrap();
+            assert_eq!((end.next, end.reason), (3, end_reason::COMPLETE));
+            assert!(later.await.unwrap(), "a later part has waited too");
+        }
+        assert_eq!(room.all.available_permits(), all);
+
+        let _held = room.all.try_acquire_many(all as u32).unwrap();
+        let sent = RangeSent {
+            blocks: RANGE_WHOLE_BLOCKS,
+            ..Default::default()
+        };
+        let later = reader.room_for_part(&sent);
+        let later = tokio::time::timeout(std::time::Duration::from_secs(1), later);
+        assert!(later.await.unwrap().is_none(), "at once");
+    }
+
+    /// A part that is being read counts until the read ends, also when its
+    /// stream is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_part_counts_until_its_read_ends() {
+        let (blocks, _, _) = six_blocks();
+        let (opens, opened) = std::sync::mpsc::channel::<()>();
+        let opened = std::sync::Mutex::new(opened);
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let at = Arc::clone(&started);
+        let reader = Gov5CanonicalBlockReader::new(
+            || Ok(6),
+            move |number| {
+                at.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Ends with the test at the latest, when the sender goes.
+                let _ = opened.lock().unwrap().recv();
+                Ok(blocks.get(number as usize - 1).cloned())
+            },
+        );
+        let room = Arc::clone(&reader.range_room);
+        let all = room.all.available_permits();
+        let stream = tokio::spawn(range_answer(reader, 6));
+        until(|| started.load(std::sync::atomic::Ordering::SeqCst)).await;
+        stream.abort();
+        assert!(stream.await.is_err());
+        assert_eq!(room.all.available_permits(), all - RANGE_PART_ROOM);
+        drop(opens);
+        until(|| room.all.available_permits() == all).await;
+    }
+
+    /// Three parts are read at the same time, one of them for all unlisted peers:
+    /// beside their reads and one of a listed peer that do not end, another
+    /// listed peer has its blocks in their usual time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unlisted_reads_of_ranges_leave_listed_peers_their_turns() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let (blocks, _, _) = six_blocks();
+        // The slow reads end with the test at the latest, when the sender goes.
+        let (opens, opened) = std::sync::mpsc::channel::<()>();
+        let opened = std::sync::Mutex::new(opened);
+        let slow = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(AtomicUsize::new(0));
+        let (is_slow, at, stored) = (Arc::clone(&slow), Arc::clone(&started), blocks.clone());
+        let reader = Gov5CanonicalBlockReader::new(
+            || Ok(6),
+            move |number| {
+                if is_slow.load(SeqCst) {
+                    at.fetch_add(1, SeqCst);
+                    let _ = opened.lock().unwrap().recv();
+                }
+                Ok(stored.get(number as usize - 1).cloned())
+            },
+        );
+        let (room, turns) = (
+            Arc::clone(&reader.range_room),
+            Arc::clone(&reader.store_reads),
+        );
+        let all = room.all.available_permits();
+        let ask = |whose| tokio::spawn(range_answer(reader.clone().answering(whose), 6));
+        ask(Some(PeerId::random()));
+        until(|| started.load(SeqCst) == 1).await;
+        for _ in 0..8 {
+            ask(None);
+        }
+        // As many as have room; each of them has a turn or waits for one.
+        let parts = 1 + room.others / RANGE_PART_ROOM;
+        until(|| room.all.available_permits() == all - parts * RANGE_PART_ROOM).await;
+        until(|| {
+            let of = turns.of.lock().unwrap();
+            of.get(&None)
+                .is_some_and(|own| Arc::strong_count(own) > room.others / RANGE_PART_ROOM)
+        })
+        .await;
+        until(|| started.load(SeqCst) == 1 + OTHER_STORE_READS).await;
+
+        slow.store(false, SeqCst);
+        let start = std::time::Instant::now();
+        let answer = ask(Some(PeerId::random())).await.unwrap();
+        let Gov5BodiesByRangeResponse::Blocks(answer) = answer else {
+            panic!("blocks");
+        };
+        assert_eq!(answer.len(), blocks.len());
+        assert!(start.elapsed() < BY_HASH_WAIT / 2, "in their usual time");
+        assert_eq!(started.load(SeqCst), 1 + OTHER_STORE_READS);
+
+        slow.store(true, SeqCst);
+        for _ in 0..3 {
+            ask(Some(PeerId::random()));
+        }
+        // All three have room beside the two reads.
+        let parts = 1 + OTHER_STORE_READS + 3;
+        until(|| room.all.available_permits() <= all - parts * RANGE_PART_ROOM).await;
+        until(|| started.load(SeqCst) == STORE_READS).await;
+        assert_eq!(turns.all.available_permits(), 0);
+        drop(opens);
+    }
+
+    /// While five other listed peers and the unlisted ones read ranges without a
+    /// pause, a listed peer's block by hash waits for no more turns than were
+    /// asked for before it: two of each listed one and one of the others.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_by_hash_has_its_turn_beside_ranges() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (blocks, _, _) = six_blocks();
+        let (hash, rlp) = range_block(1, B256::ZERO);
+        let started = Arc::new(AtomicUsize::new(0));
+        let (at, by_hash) = (Arc::clone(&started), rlp.clone());
+        let reader = Gov5CanonicalBlockReader::new(
+            || Ok(6),
+            move |number| {
+                at.fetch_add(1, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                Ok(blocks.get(number as usize - 1).cloned())
+            },
+        )
+        .with_hash_reader(move |_| Ok(Some(by_hash.clone())))
+        // One block a part.
+        .with_range_bytes(1);
+        let turns = Arc::clone(&reader.store_reads);
+        let mut asks = tokio::task::JoinSet::new();
+        for whose in (0..5).map(|_| Some(PeerId::random())).chain([None]) {
+            for _ in 0..2 {
+                let reader = reader.clone().answering(whose);
+                asks.spawn(async move {
+                    loop {
+                        range_answer(reader.clone(), 6).await;
+                    }
+                });
+            }
+        }
+        until(|| turns.all.available_permits() == 0 && started.load(SeqCst) > 6).await;
+        let before = started.load(SeqCst);
+        let start = std::time::Instant::now();
+        let listed = Some(PeerId::random());
+        let answer = ask_by_hash(reader.clone(), listed, hash).await.unwrap();
+        assert_eq!(decode_chunked_block(&answer).unwrap(), rlp);
+        // Eight that wait before it, and those that start while it is asked and
+        // answered.
+        let others = started.load(SeqCst) - before;
+        assert!(others <= 8 + 2 * STORE_READS, "{others} reads before it");
+        assert!(start.elapsed() < BY_HASH_WAIT / 2, "in time");
+        asks.shutdown().await;
+    }
+
+    /// A listed peer has two of the largest blocks on their way while all other
+    /// peers hold as much as they can get.
+    #[tokio::test]
+    async fn a_listed_peer_gets_two_largest_blocks_beside_all_others() {
+        let (_, _, reader) = six_blocks();
+        let room = &reader.range_room;
+        let now = Instant::now();
+        let mut held = Vec::new();
+        let others = (1..RANGE_LISTED_PEERS).map(|_| Some(PeerId::random()));
+        for whose in others.chain([None]) {
+            let share = whose.map_or(room.others, |_| room.listed);
+            let share = room.take(whose, share, now).await;
+            held.push(share.expect("the total holds every share whole"));
+        }
+        let peer = Some(PeerId::random());
+        let two = room.take(peer, 2 * RANGE_PART_ROOM, now).await;
+        assert!(two.is_some(), "room for two of the largest");
+        drop(two);
+
+        // One block a part, as for blocks of the largest size.
+        let reader = reader.clone().with_range_bytes(1).answering(peer);
+        let answer = tokio::time::timeout(IN_TIME, range_answer(reader, 6)).await;
+        let Ok(Gov5BodiesByRangeResponse::Blocks(blocks)) = answer else {
+            panic!("blocks in time");
+        };
+        assert_eq!(blocks.len(), 2);
+        drop(held);
+    }
+
+    /// When the room is gone after the first block, an unlisted peer gets that
+    /// one after 5 s: `/2` with an exact END, `/1` with a clean end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_without_room_for_a_second_block_ends_exactly() {
+        use crate::sync_v11::{
+            Gov5BodiesByRangeV2Codec, RangeEnd, RangeV2Request, RangeV2Response, RangeV2Verdict,
+            check_range_v2_reply, end_reason, range_v2_response,
+        };
+        let (blocks, _, _) = six_blocks();
+        let one = blocks[0].len() as u64;
+        // While the first block is read, someone queues for all the room there is.
+        let reader = || {
+            let stored = blocks.clone();
+            let room = Arc::new(std::sync::OnceLock::<Arc<Shares>>::new());
+            let queued = Arc::clone(&room);
+            let reader = Gov5CanonicalBlockReader::new(
+                || Ok(6),
+                move |number| {
+                    let all = Arc::clone(&queued.get().unwrap().all);
+                    if number == 1 {
+                        let total = (2 * (RANGE_LISTED_PEERS + 1) * RANGE_PART_ROOM) as u32;
+                        let waits = Arc::clone(&all).acquire_many_owned(total);
+                        tokio::runtime::Handle::current().spawn(async move {
+                            let _held = waits.await;
+                            std::future::pending::<()>().await;
+                        });
+                        while all.available_permits() > 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Ok(stored.get(number as usize - 1).cloned())
+                },
+            )
+            .with_range_bytes(1);
+            assert!(room.set(Arc::clone(&reader.range_room)).is_ok());
+            reader
+        };
+        let Gov5BodiesByRangeResponse::Blocks(sent) = range_answer(reader(), 6).await else {
+            panic!("a block and a clean end");
+        };
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].rlp, blocks[0]);
+
+        let request = RangeV2Request {
+            start: 1,
+            count: 6,
+            max_bytes: 0,
+            flags: 0,
+        };
+        let digest = [1, 2, 3, 4];
+        let protocol = StreamProtocol::new(crate::sync_v11::GOV5_BODIES_BY_RANGE_V2_PROTOCOL);
+        let mut wire = futures::io::Cursor::new(Vec::new());
+        let response = range_v2_response(request, digest, reader());
+        let mut codec = Gov5BodiesByRangeV2Codec;
+        let written = codec.write_response(&protocol, &mut wire, response);
+        written.await.unwrap();
+        let mut wire = futures::io::Cursor::new(wire.into_inner());
+        let read = codec.read_response(&protocol, &mut wire).await.unwrap();
+        let RangeV2Response::Reply(reply) = read else {
+            panic!("a reply");
+        };
+        let end = RangeEnd {
+            next: 2,
+            served_bytes: one,
+            reason: end_reason::RATE_LIMITED,
+        };
+        assert_eq!(reply.end, Some(end));
+        assert!(matches!(
+            check_range_v2_reply(&request, reply, digest),
+            RangeV2Verdict::Payloads(sent) if sent == blocks[..1]
+        ));
+    }
+
+    /// The largest part fits its room, and a listed peer's share both blocks.
+    #[test]
+    fn the_largest_part_of_a_range_has_room() {
+        let largest = MAX_GOV5_RANGE_BLOCK_SIZE;
+        assert!(RANGE_ANSWER_BYTES as usize <= largest);
+        let parts = GOV5_RANGE_BATCH_BLOCKS as usize;
+        let (head, body) = chunked_block(&noise(1 << 16), [0; 4]).unwrap();
+        let reserve = head.capacity() + body.capacity() - (1 << 16);
+        let headers = 8 * (largest >> 16);
+        assert!(largest + parts * reserve + headers <= RANGE_PART_ROOM);
     }
 
     #[test]
     fn range_batch_reports_errors_only_before_the_first_block() {
-        let (hash, block) = range_block(1, B256::repeat_byte(9));
+        let (_, block) = range_block(1, B256::repeat_byte(9));
         let reader = Gov5CanonicalBlockReader::new_ranged(
             || Ok(5),
-            move |numbers| Ok(if *numbers.start() == 1 { vec![block.clone()] } else { Vec::new() }),
+            move |numbers, take| hand_over(numbers, |n| (n == 1).then(|| block.clone()), take),
         );
-        let first = build_gov5_range_batch(&reader, 2..=3, [1, 2, 3, 4], None).unwrap();
+        let first =
+            build_gov5_range_batch(&reader, 2..=3, [1, 2, 3, 4], RangeSent::default()).unwrap();
         assert!(first.stop);
         assert_eq!(first.frames.len(), 1);
         assert_eq!(first.frames[0][0], 2, "error chunk before any block");
 
-        let prefix = build_gov5_range_batch(&reader, 1..=3, [1, 2, 3, 4], None).unwrap();
+        let prefix =
+            build_gov5_range_batch(&reader, 1..=3, [1, 2, 3, 4], RangeSent::default()).unwrap();
         assert!(prefix.stop);
-        assert_eq!(prefix.frames.len(), 1);
+        assert_eq!((prefix.sent.blocks, prefix.frames.len()), (1, 2));
         assert_eq!(prefix.frames[0][0], 0, "only the served block, no error chunk");
 
-        let later = build_gov5_range_batch(&reader, 2..=3, [1, 2, 3, 4], Some(hash)).unwrap();
+        let later = build_gov5_range_batch(&reader, 2..=3, [1, 2, 3, 4], prefix.sent).unwrap();
         assert!(later.stop);
         assert!(later.frames.is_empty(), "a later batch after a prefix ends cleanly");
     }
@@ -3333,7 +3988,7 @@ mod tests {
         let reader_views = Arc::clone(&views);
         let reader = Gov5CanonicalBlockReader::new_ranged(
             move || Ok(total),
-            move |numbers| {
+            move |numbers, take| {
                 // Each batch takes the next view: the first batch the old
                 // chain, the second the reorged one.
                 let view = reader_views
@@ -3341,14 +3996,7 @@ mod tests {
                     .unwrap()
                     .pop()
                     .expect("no more than two batches are read");
-                let mut rlps = Vec::new();
-                for number in numbers {
-                    match view.get(&number) {
-                        Some(block) => rlps.push(block.clone()),
-                        None => break,
-                    }
-                }
-                Ok(rlps)
+                hand_over(numbers, |number| view.get(&number).cloned(), take)
             },
         );
         let response = Gov5BodiesByRangeResponse::Stream {

@@ -14,8 +14,8 @@
 use crate::gov5_rpc::{
     FRAMED_PAYLOAD_OVER_LIMIT, GOV5_RANGE_BATCH_BLOCKS, Gov5CanonicalBlockReader,
     Gov5RangeBlockChunk, MAX_GOV5_RANGE_BLOCK_SIZE, MAX_GOV5_RANGE_BLOCKS,
-    MAX_GOV5_RANGE_WIRE_SIZE, encode_framed_payload, encode_range_chunk, encode_range_error,
-    read_framed_payload,
+    MAX_GOV5_RANGE_WIRE_SIZE, PartEnd, RangeSent, chunked_block, encode_framed_payload,
+    encode_range_error, read_framed_payload,
 };
 use crate::h2_wire::{H2QuorumCertificate, decode_h2_qc, encode_h2_qc};
 use alloy_primitives::{B256, keccak256};
@@ -367,29 +367,26 @@ enum V2Stop {
 
 struct V2Batch {
     frames: Vec<Vec<u8>>,
-    last_hash: Option<B256>,
-    next: u64,
-    served_bytes: u64,
+    sent: RangeSent,
     stop: Option<V2Stop>,
 }
 
 /// Reads, checks and encodes one batch of a `/2` reply. A storage or decode
 /// failure before the first block is an error chunk; after it the reply ends
-/// with NOT_AVAILABLE. A block that would push `served_bytes` above `budget`
-/// ends it with BYTE_BUDGET, except the first block of the reply.
+/// with NOT_AVAILABLE. A block that would push the bytes sent above `asked`
+/// ends it with BYTE_BUDGET, except the first block of the reply; so does one
+/// over the bytes of an answer, except the first two.
 fn build_range_v2_batch(
     reader: &Gov5CanonicalBlockReader,
     numbers: std::ops::RangeInclusive<u64>,
     fork_digest: [u8; 4],
     headers_only: bool,
-    mut previous_hash: Option<B256>,
-    mut served_bytes: u64,
-    budget: u64,
+    mut sent: RangeSent,
+    asked: u64,
 ) -> io::Result<V2Batch> {
     let start = *numbers.start();
     let expected = (numbers.end() - start + 1) as usize;
     let mut frames = Vec::new();
-    let mut next = start;
     let fail = |served: bool, frames: &mut Vec<Vec<u8>>, message: &str| -> io::Result<V2Stop> {
         if served {
             Ok(V2Stop::End(end_reason::NOT_AVAILABLE))
@@ -399,19 +396,19 @@ fn build_range_v2_batch(
         }
     };
     let read = if headers_only {
-        reader.header_rlps_by_range(numbers)
+        reader
+            .header_rlps_by_range(numbers)
+            .map(|headers| (headers, PartEnd::Blocks))
     } else {
-        reader.block_rlps_by_range(numbers)
+        reader.block_rlps_by_range(numbers, reader.part_limit(&sent, asked))
     };
-    let payloads = match read {
-        Ok(payloads) => payloads,
+    let (payloads, end) = match read {
+        Ok(read) => read,
         Err(error) => {
-            let stop = fail(previous_hash.is_some(), &mut frames, &error)?;
+            let stop = fail(sent.blocks > 0, &mut frames, &error)?;
             return Ok(V2Batch {
                 frames,
-                last_hash: previous_hash,
-                next,
-                served_bytes,
+                sent,
                 stop: Some(stop),
             });
         }
@@ -420,7 +417,7 @@ fn build_range_v2_batch(
     let mut stop = None;
     for (offset, payload) in payloads.into_iter().take(expected).enumerate() {
         let number = start + offset as u64;
-        let served = previous_hash.is_some();
+        let served = sent.blocks > 0;
         let limit = if headers_only {
             MAX_SYNC_HEADER_BYTES
         } else {
@@ -463,36 +460,31 @@ fn build_range_v2_batch(
             )?);
             break;
         }
-        if previous_hash.is_some_and(|previous| parent != previous) {
+        if sent.last_hash.is_some_and(|previous| parent != previous) {
             // The canonical chain moved under the read: end the linked prefix.
             stop = Some(V2Stop::End(end_reason::NOT_AVAILABLE));
             break;
         }
-        let length = payload.len() as u64;
-        if served && served_bytes.saturating_add(length) > budget {
+        if !reader.admits(&sent, payload.len(), asked) {
             stop = Some(V2Stop::End(end_reason::BYTE_BUDGET));
             break;
         }
-        frames.push(encode_range_chunk(&Gov5RangeBlockChunk {
-            fork_digest,
-            rlp: payload,
-        })?);
-        served_bytes = served_bytes.saturating_add(length);
-        previous_hash = Some(hash);
-        next = number + 1;
+        let (head, body) = chunked_block(&payload, fork_digest)?;
+        frames.extend([head, body]);
+        sent.add(payload.len(), hash);
     }
     if stop.is_none() && available < expected {
-        // A committed height this node does not hold (below its earliest
-        // body, or pruned): zero or more blocks, then NOT_AVAILABLE.
-        stop = Some(V2Stop::End(end_reason::NOT_AVAILABLE));
+        stop = match end {
+            PartEnd::Answer => reader
+                .ends_cut(&sent, asked)
+                .then_some(V2Stop::End(end_reason::BYTE_BUDGET)),
+            PartEnd::Part => None,
+            // A committed height this node does not hold (below its earliest
+            // body, or pruned): zero or more blocks, then NOT_AVAILABLE.
+            PartEnd::Blocks => Some(V2Stop::End(end_reason::NOT_AVAILABLE)),
+        };
     }
-    Ok(V2Batch {
-        frames,
-        last_hash: previous_hash,
-        next,
-        served_bytes,
-        stop,
-    })
+    Ok(V2Batch { frames, sent, stop })
 }
 
 async fn write_range_v2_stream<T>(
@@ -511,41 +503,47 @@ where
             .await;
     }
     let requested_end = request.start + request.count;
-    let budget = request.byte_budget();
+    let asked = request.byte_budget();
     let headers_only = request.headers_only();
-    let mut next = request.start;
-    let mut served_bytes = 0u64;
-    let mut last_hash = None;
+    let mut sent = RangeSent::default();
     let mut stop = None;
     if request.start <= committed_head {
         let last = (requested_end - 1).min(committed_head);
-        while next <= last {
+        while stop.is_none() && request.start + sent.blocks <= last {
+            let next = request.start + sent.blocks;
             let numbers = next..=last.min(next.saturating_add(GOV5_RANGE_BATCH_BLOCKS - 1));
+            let Some(mut room) = reader.room_for_part(&sent).await else {
+                if sent.blocks == 0 {
+                    let after = crate::service::GOV5_RETRY_AFTER_MS;
+                    return io
+                        .write_all(&encode_range_error(result_code::RATE_LIMITED, after)?)
+                        .await;
+                }
+                stop = Some(V2Stop::End(end_reason::RATE_LIMITED));
+                break;
+            };
             let batch_reader = reader.clone();
-            let batch = run_blocking(move || {
-                build_range_v2_batch(
+            let (batch, _room) = run_blocking(move || {
+                let batch = build_range_v2_batch(
                     &batch_reader,
                     numbers,
                     fork_digest,
                     headers_only,
-                    last_hash,
-                    served_bytes,
-                    budget,
-                )
+                    sent,
+                    asked,
+                )?;
+                room.keep(&batch.frames);
+                io::Result::Ok((batch, room))
             })
             .await??;
             for frame in &batch.frames {
                 io.write_all(frame).await?;
             }
-            next = batch.next;
-            served_bytes = batch.served_bytes;
-            last_hash = batch.last_hash;
-            if batch.stop.is_some() {
-                stop = batch.stop;
-                break;
-            }
+            sent = batch.sent;
+            stop = batch.stop;
         }
     }
+    let next = request.start + sent.blocks;
     let reason = match stop {
         Some(V2Stop::Error) => return Ok(()),
         Some(V2Stop::End(reason)) => reason,
@@ -555,7 +553,7 @@ where
     };
     io.write_all(&encode_end_chunk(&RangeEnd {
         next,
-        served_bytes,
+        served_bytes: sent.bytes,
         reason,
     })?)
     .await

@@ -142,7 +142,7 @@ const GOV5_COMMIT_QC_PER_SECOND: u32 = 4;
 /// `commit_qc/1` replies being written at once, over all peers.
 const MAX_PENDING_GOV5_COMMIT_QCS: usize = 16;
 /// The `retry_after_ms` of a RATE_LIMITED (0x04) refusal.
-const GOV5_RETRY_AFTER_MS: &str = "1000";
+pub(crate) const GOV5_RETRY_AFTER_MS: &str = "1000";
 const MAX_INBOUND_BLOCK_DIRECT_TRANSFERS: usize = 32;
 const BLOCK_DIRECT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_BLOCK_DIRECT_QUEUE_DEPTH: usize = 64;
@@ -5133,7 +5133,7 @@ impl NetworkService {
                 let response = Gov5BodiesByRangeResponse::Stream {
                     request,
                     fork_digest,
-                    reader,
+                    reader: reader.answering(self.listed_for_answers(peer)),
                 };
                 if self
                     .swarm
@@ -5260,6 +5260,15 @@ impl NetworkService {
         }
     }
 
+    /// The peer whose share its range answers count in, as for a block by hash:
+    /// itself when listed or without a list, `None` for all others together.
+    fn listed_for_answers(&self, peer: PeerId) -> Option<PeerId> {
+        let checks = self.message_checks.as_ref();
+        checks
+            .is_none_or(|checks| checks.is_member(&peer))
+            .then_some(peer)
+    }
+
     /// Range streams (v1 and v2 together) stay within 2 per peer, and within 8
     /// for all peers that are not listed as members.
     fn gov5_range_stream_slot_free(&self, peer: &PeerId) -> bool {
@@ -5368,6 +5377,7 @@ impl NetworkService {
                     );
                     return;
                 }
+                let reader = reader.answering(self.listed_for_answers(peer));
                 let response = range_v2_response(request, fork_digest, reader);
                 if self
                     .swarm

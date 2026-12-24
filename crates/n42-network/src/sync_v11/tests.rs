@@ -10,11 +10,10 @@ use request_response::Codec;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 const BODIES_VECTORS: &str = include_str!("../../tests/fixtures/sync-v11/bodies_by_range_2.json");
 const COMMIT_QC_VECTORS: &str = include_str!("../../tests/fixtures/sync-v11/commit_qc_1.json");
-const BODIES_SHA256: &str = "27d5edfc766de64d87c1dc0a5d16ce34624ca91407fb3f2595a6f54ad60217d6";
+const BODIES_SHA256: &str = "c8d74bf5643ebb12d2e405360db02e387ed60eb4895ab1d08aebc6b42a4d494d";
 const COMMIT_QC_SHA256: &str = "bf1ab9a872868730a809b13b2a19c6d8c5a56d063dc2d4a094a759b8108d1fe9";
 
 /// The vector chain's committed head (`chain` field of the JSON files).
@@ -71,15 +70,22 @@ fn vector_reader() -> Gov5CanonicalBlockReader {
         headers.keys().copied().collect::<Vec<_>>(),
         vec![6, 7, 8, 9, 10]
     );
-    let contiguous = |map: Arc<BTreeMap<u64, Vec<u8>>>| {
-        move |numbers: std::ops::RangeInclusive<u64>| {
-            Ok(numbers
-                .map_while(|number| map.get(&number).cloned())
-                .collect::<Vec<_>>())
-        }
-    };
-    Gov5CanonicalBlockReader::new_ranged(|| Ok(VECTOR_HEAD), contiguous(Arc::new(blocks)))
-        .with_header_reader(contiguous(Arc::new(headers)))
+    Gov5CanonicalBlockReader::new_ranged(
+        || Ok(VECTOR_HEAD),
+        move |numbers, take| {
+            for block in numbers.map_while(|number| blocks.get(&number).cloned()) {
+                if !take(block) {
+                    break;
+                }
+            }
+            Ok(())
+        },
+    )
+    .with_header_reader(move |numbers| {
+        Ok(numbers
+            .map_while(|number| headers.get(&number).cloned())
+            .collect())
+    })
 }
 
 fn read_reply(wire: &[u8]) -> RangeV2Reply {
@@ -216,9 +222,15 @@ fn bodies_by_range_2_server_reproduces_every_vector() {
     let mut names = Vec::new();
     for case in vectors["cases"].as_array().unwrap() {
         let request = RangeV2Request::decode(&bytes(&case["request_payload"])).unwrap();
-        let wire = write_range_response(range_v2_response(request, digest, reader.clone()));
+        let name = case["name"].as_str().unwrap();
+        let mut reader = reader.clone();
+        if name == "own_limit" {
+            let first = &case["response_chunks"][0]["payload"];
+            reader = reader.with_range_bytes(bytes(first).len() as u64 + 1);
+        }
+        let wire = write_range_response(range_v2_response(request, digest, reader));
         assert_reply_matches(case, &read_reply(&wire));
-        names.push(case["name"].as_str().unwrap().to_owned());
+        names.push(name.to_owned());
     }
     assert_eq!(
         names,
@@ -226,6 +238,7 @@ fn bodies_by_range_2_server_reproduces_every_vector() {
             "complete",
             "headers_only",
             "byte_budget",
+            "own_limit",
             "canonical_end",
             "empty_range",
             "not_available",
@@ -375,6 +388,67 @@ fn bodies_by_range_2_client_faults_a_reply_over_its_budget() {
     ));
     // The client reads no more than the 64 MiB it asks for.
     assert_eq!(RANGE_V2_CLIENT_BUDGET as u64, RANGE_V2_DEFAULT_BYTES);
+}
+
+/// END is exactly what was sent wherever an answer is cut, and this node's own
+/// asker takes each as a part. After the first block the bytes the asker named
+/// are never passed; this node's own bytes only by the second block.
+#[test]
+fn bodies_by_range_2_end_is_exact_where_an_answer_is_cut() {
+    let digest = fork_digest(&json(BODIES_VECTORS));
+    let blocks: Vec<u64> = (7..=10)
+        .map(|number| {
+            vector_reader()
+                .block_rlp_by_number(number)
+                .unwrap()
+                .unwrap()
+                .len() as u64
+        })
+        .collect();
+    let bytes = |sent: usize| blocks[..sent].iter().sum::<u64>();
+    let (cut, complete) = (end_reason::BYTE_BUDGET, end_reason::COMPLETE);
+    // This node's bytes, the asker's, blocks asked for; blocks sent, reason.
+    for (own, max_bytes, count, sent, reason) in [
+        (1, 0, 4, 2, cut),
+        (1, 0, 2, 2, complete),
+        (1, RANGE_V2_SERVER_CAP, 4, 2, cut),
+        (bytes(1), 0, 4, 2, cut),
+        (bytes(3), 0, 4, 3, cut),
+        (bytes(4) - 1, 0, 4, 3, cut),
+        (bytes(4), 0, 4, 4, complete),
+        (RANGE_V2_DEFAULT_BYTES, 1, 4, 1, cut),
+        (RANGE_V2_DEFAULT_BYTES, bytes(1), 4, 1, cut),
+        (RANGE_V2_DEFAULT_BYTES, bytes(2) - 1, 4, 1, cut),
+        (RANGE_V2_DEFAULT_BYTES, bytes(2), 4, 2, cut),
+        (RANGE_V2_DEFAULT_BYTES, bytes(4) - 1, 4, 3, cut),
+        (1, bytes(2) - 1, 4, 1, cut),
+        (1, 1, 1, 1, complete),
+    ] {
+        let case = format!("own {own}, asked {max_bytes}, count {count}");
+        let request = RangeV2Request {
+            start: 7,
+            count,
+            max_bytes,
+            flags: 0,
+        };
+        let reader = vector_reader().with_range_bytes(own);
+        let reply = read_reply(&write_range_response(range_v2_response(
+            request, digest, reader,
+        )));
+        let end = RangeEnd {
+            next: 7 + sent as u64,
+            served_bytes: bytes(sent),
+            reason,
+        };
+        assert_eq!(reply.end, Some(end), "{case}");
+        assert!(
+            matches!(
+                check_range_v2_reply(&request, reply, digest),
+                RangeV2Verdict::Payloads(payloads) if payloads.len() == sent
+            ),
+            "{case}"
+        );
+    }
 }
 
 /// The vector chain's block hashes by number (6..=10).
@@ -595,7 +669,7 @@ fn bodies_by_range_2_request_bounds() {
 
 #[test]
 fn bodies_by_range_2_server_reports_a_storage_failure_before_the_first_block() {
-    let reader = Gov5CanonicalBlockReader::new_ranged(|| Ok(5), |_| Err("disk".to_owned()));
+    let reader = Gov5CanonicalBlockReader::new_ranged(|| Ok(5), |_, _| Err("disk".to_owned()));
     let request = RangeV2Request {
         start: 1,
         count: 2,

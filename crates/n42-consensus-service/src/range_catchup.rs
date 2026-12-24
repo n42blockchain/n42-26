@@ -2165,6 +2165,65 @@ mod tests {
         assert_eq!(client.target(), 50);
     }
 
+    /// Answers cut after two blocks, or after one, bring the whole range in
+    /// without a fault or a pause, from one peer and from two.
+    #[test]
+    fn answers_cut_after_two_blocks_bring_the_whole_range() {
+        for (cut, peers) in [(2, 1), (2, 2), (1, 1), (1, 2)] {
+            let peers: Vec<_> = (0..peers).map(|_| PeerId::random()).collect();
+            let (mut client, now) = active(AnchorMode::Enforce, &peers, 41);
+            let blocks = chain(1, GENESIS, 41, 1);
+            bind(&mut client, &blocks[40], true);
+            let mut calls = 0;
+            let mut answers = 0;
+            loop {
+                let (requests, stopped) = client.poll(now, 0, 1, Some(40));
+                assert_eq!(stopped, None);
+                if requests.is_empty() {
+                    break;
+                }
+                for RangeRequest { peer, start, count } in requests {
+                    answers += 1;
+                    assert!(answers <= 40, "cut after {cut}");
+                    let from = start as usize - 1;
+                    let sent = &blocks[from..from + cut.min(count as usize)];
+                    let verify = &mut verifier(&mut calls);
+                    let report = client.on_reply(peer, start, reply(sent), now, verify);
+                    assert_eq!((report.accepted, report.fault), (sent.len(), None));
+                    assert!(client.peers[&peer].backoff_until.is_none());
+                }
+            }
+            let ready = client.take_ready(0, GENESIS, Some(40), 64);
+            let numbers: Vec<_> = ready.iter().map(|block| block.number).collect();
+            assert_eq!(numbers, (1..=40).collect::<Vec<_>>(), "cut after {cut}");
+            assert_eq!(client.stats().faults, 0);
+        }
+    }
+
+    /// A peer that sends one block an answer, 34 blocks ahead: every block with
+    /// a certificate is applied without a pause; the next answer brings it.
+    #[test]
+    fn answers_of_one_block_move_a_status_run_on() {
+        let peer = PeerId::random();
+        let mut client = RangeCatchup::new(config(), AnchorMode::Enforce);
+        client.note_peer_status(peer, 34);
+        let now = Instant::now();
+        assert!(client.activate_from_status(0, 1, now));
+        let blocks = with_parent_qcs(chain(1, GENESIS, 34, 1), VERIFIED);
+        let mut calls = 0;
+        for block in &blocks {
+            let (requests, _) = client.poll(now, 0, 1, None);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].start, block.number);
+            let sent = reply(std::slice::from_ref(block));
+            let verify = &mut verifier(&mut calls);
+            let report = client.on_reply(peer, block.number, sent, now, verify);
+            assert_eq!((report.accepted, report.fault), (1, None));
+        }
+        let ready = client.take_ready(0, GENESIS, None, 64);
+        assert_eq!(ready.len(), 33, "the last one waits for its certificate");
+    }
+
     #[test]
     fn descent_is_top_down_and_short_replies_keep_the_prefix() {
         let peer = PeerId::random();

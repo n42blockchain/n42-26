@@ -178,11 +178,10 @@ where
                 .best_block_number()
                 .map_err(|error| error.to_string())
         },
-        move |numbers| {
+        move |numbers, take| {
             let view = provider
                 .consistent_provider()
                 .map_err(|error| error.to_string())?;
-            let mut rlps = Vec::with_capacity(numbers.size_hint().0);
             for number in numbers {
                 let Some(block) = view
                     .block_by_number(number)
@@ -201,12 +200,15 @@ where
                 // does not hash to it in general.
                 ensure_serving_native_header(&block.header, block_hash)?;
                 let execution = ExecutionData::from_block_unchecked(block_hash, &block);
-                rlps.push(
-                    n42_network::encode_gov5_block_rlp(&execution)
-                        .map_err(|error| error.to_string())?,
-                );
+                drop(block);
+                let rlp = n42_network::encode_gov5_block_rlp(&execution)
+                    .map_err(|error| error.to_string())?;
+                drop(execution);
+                if !take(rlp) {
+                    break;
+                }
             }
-            Ok(rlps)
+            Ok(())
         },
     )
     // Headers only (bodies_by_range/2 HEADERS_ONLY, commit_qc/1): the exact
