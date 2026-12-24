@@ -51,6 +51,14 @@ devlog-305), so a start knows it too. No road ends anywhere else.
   of an old start source. After a found fork neither is asked for.
 - A range reply's verified CommitQC is offered when the reply comes, not when its batch is
   executed; so is that of a sync reply that an abstaining member looks at.
+  Certificates in a reply's headers for blocks that are not on the chain of its blocks are
+  checked and offered as well, up to the first false one: one on another chain is the fork
+  alarm.
+- A view report outside its round is not counted, but its CommitQC, or the one that its TC
+  carries as the high QC, is offered.
+- The leader's own CommitQC is known before any output is reserved. With a full output
+  channel it is told at a later event or tick, without another commit vote; the Decide goes
+  out with the next commit vote, if one comes.
 - A commit that a member without one finds below its stored head is sent as well
   (`take_placed`); C moves inside the resolver there, and the engine writes the marker
   for it.

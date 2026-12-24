@@ -349,6 +349,12 @@ impl ConsensusService {
         // verified, and it leads to the lowest view among them.
         self.note_shown_view(counted.enter);
         if !of_the_round {
+            // Not counted, but a CommitQC in it is a commit all the same.
+            match &counted.certificate {
+                ReportCertificate::Qc { qc, .. } => self.engine.offer_commit(qc),
+                ReportCertificate::Tc(tc) => self.engine.offer_commit(&tc.high_qc),
+                ReportCertificate::Jc(_) => {}
+            }
             return;
         }
         // AM44 item 2: certificates of a counted report are verified; one

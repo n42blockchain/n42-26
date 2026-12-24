@@ -378,34 +378,57 @@ fn a_commit_above_the_view_waits_for_the_lock() {
     assert_eq!(engine.durable_locked_qc().view, 70);
 }
 
+/// The view that the member leads.
+const LED: u64 = 66;
+
+/// The member's own block 46 has its Round-1 QC in the view that it leads.
+fn leads(engine: &mut ConsensusEngine, main: &[B256]) {
+    use n42_primitives::consensus::Vote;
+    let entry = qc(engine, LED - 1, main[45], false);
+    engine.adopt_verified_qc(&entry).unwrap();
+    import(engine, main[46], main[45]);
+    engine
+        .process_event(ConsensusEvent::BlockReady(main[46], None))
+        .unwrap();
+    let profile = engine.signing_profile();
+    for i in [0u8, 1, 2, 4] {
+        let message = profile.vote_message(LED, main[46]);
+        let vote = ConsensusMessage::Vote(Vote {
+            view: LED,
+            block_hash: main[46],
+            voter: u32::from(i),
+            signature: profile.sign(&test_key(i), &message),
+        });
+        engine.process_event(ConsensusEvent::Message(vote)).unwrap();
+    }
+    assert_eq!(engine.locked_qc().view, LED);
+}
+
+fn commit_vote(
+    engine: &mut ConsensusEngine,
+    voter: u8,
+    block_hash: B256,
+) -> Result<(), n42_consensus::N42ConsensusError> {
+    let profile = engine.signing_profile();
+    let message = profile.commit_message(LED, block_hash, B256::ZERO);
+    let vote = ConsensusMessage::CommitVote(n42_primitives::consensus::CommitVote {
+        view: LED,
+        block_hash,
+        voter: u32::from(voter),
+        signature: profile.sign(&test_key(voter), &message),
+    });
+    engine.process_event(ConsensusEvent::Message(vote))
+}
+
 /// The leader learns its own view's commit from another member first: its own
 /// CommitQC makes the Decide and leaves the view, and tells no second commit.
 #[test]
 fn a_leader_that_knows_its_views_commit_tells_it_once() {
-    use n42_primitives::consensus::{CommitVote, Vote};
-    const LED: u64 = 66;
     for known in [true, false] {
         let (store, main, _) = chain_with_a_fork();
         let dir = tempfile::tempdir().unwrap();
         let (mut engine, mut rx) = member(dir.path(), &store, &main);
-        let entry = qc(&engine, LED - 1, main[45], false);
-        engine.adopt_verified_qc(&entry).unwrap();
-        import(&mut engine, main[46], main[45]);
-        engine
-            .process_event(ConsensusEvent::BlockReady(main[46], None))
-            .unwrap();
-        let profile = engine.signing_profile();
-        for i in [0u8, 1, 2, 4] {
-            let message = profile.vote_message(LED, main[46]);
-            let vote = ConsensusMessage::Vote(Vote {
-                view: LED,
-                block_hash: main[46],
-                voter: u32::from(i),
-                signature: profile.sign(&test_key(i), &message),
-            });
-            engine.process_event(ConsensusEvent::Message(vote)).unwrap();
-        }
-        assert_eq!(engine.locked_qc().view, LED);
+        leads(&mut engine, &main);
         told(&mut rx);
         if known {
             let found = qc(&engine, LED, main[46], true);
@@ -413,19 +436,49 @@ fn a_leader_that_knows_its_views_commit_tells_it_once() {
             assert_eq!(told(&mut rx).0, vec![(LED, main[46])]);
         }
         for i in [0u8, 1, 2, 4] {
-            let message = profile.commit_message(LED, main[46], B256::ZERO);
-            let vote = ConsensusMessage::CommitVote(CommitVote {
-                view: LED,
-                block_hash: main[46],
-                voter: u32::from(i),
-                signature: profile.sign(&test_key(i), &message),
-            });
-            let _ = engine.process_event(ConsensusEvent::Message(vote));
+            let _ = commit_vote(&mut engine, i, main[46]);
         }
         let once = if known { vec![] } else { vec![(LED, main[46])] };
         assert_eq!(told(&mut rx).0, once, "known={known}");
         assert_eq!(engine.current_view(), LED + 1);
     }
+}
+
+/// The output channel is full when the leader's last commit vote comes: the commit is
+/// known at once, and told when there is room, without another vote. A vote that comes
+/// later still sends the Decide and tells no second commit.
+#[test]
+fn a_leaders_commit_with_a_full_channel_is_told_later() {
+    let (store, main, _) = chain_with_a_fork();
+    let dir = tempfile::tempdir().unwrap();
+    let resolver = Arc::new(MarkerResolver::new(head(&main), links_of(&store)));
+    let (mut engine, tx, mut rx) = member_with(dir.path(), resolver.clone(), 256);
+    leads(&mut engine, &main);
+    told(&mut rx);
+    let filler = || EngineOutput::ViewChanged { new_view: LED };
+    while tx.try_send(filler()).is_ok() {}
+    for i in [0u8, 1, 2, 4] {
+        let _ = commit_vote(&mut engine, i, main[46]);
+    }
+    assert_eq!(resolver.committed_view(), Some(LED));
+    assert_eq!(marker_on_disk(dir.path()), main[46]);
+    assert_eq!(engine.current_view(), LED);
+    assert_eq!(told(&mut rx), (vec![], false));
+    engine.recheck_committed_head().unwrap();
+    assert_eq!(told(&mut rx), (vec![(LED, main[46])], false));
+
+    commit_vote(&mut engine, 5, main[46]).unwrap();
+    let mut decides = 0;
+    while let Ok(output) = rx.try_recv() {
+        match output {
+            EngineOutput::BroadcastMessage(ConsensusMessage::Decide(_)) => decides += 1,
+            EngineOutput::BlockCommitted { .. } | EngineOutput::CommittedLate { .. } => {
+                panic!("told twice")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((decides, engine.current_view()), (1, LED + 1));
 }
 
 /// The CommitQC in the header of an imported block, and one that a member without a

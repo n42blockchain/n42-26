@@ -31,8 +31,8 @@ use super::ConsensusService;
 use super::range_import::BatchEnd;
 use crate::h2_finality::{H2V4AnchorVerdict, verify_h2_v4_sync_anchor};
 use crate::range_catchup::{
-    AnchorMode, CommitQcRejection, Deactivation, QcCheck, RangeBlock, RangeReply, extra_qc,
-    verify_commit_qc_reply,
+    AnchorMode, CommitQcRejection, Deactivation, ExtraQc, QcCheck, RangeBlock, RangeReply,
+    extra_qc, verify_commit_qc_reply,
 };
 use alloy_primitives::B256;
 use metrics::{counter, gauge};
@@ -40,6 +40,7 @@ use n42_consensus::{ConsensusEngine, ValidatorSet};
 use n42_network::h2_v4::H2V4ChainIdentity;
 use n42_network::h2_wire::H2QuorumCertificate;
 use n42_network::{CommitQcRequest, Gov5CommitQcOutcome, Gov5RangeOutcome, PeerId};
+use std::collections::HashSet;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -174,6 +175,31 @@ pub(super) fn range_qc_check(
         H2V4AnchorVerdict::PrepareDomain => QcCheck::PrepareDomain,
         H2V4AnchorVerdict::Invalid => QcCheck::Invalid,
     }
+}
+
+/// The certificates in the headers of a range reply for blocks that are not on the chain
+/// of its blocks, as far as the reply shows it, each once: they may be on another chain.
+fn certified_beside(reply: &RangeReply) -> Vec<H2QuorumCertificate> {
+    let RangeReply::Blocks(blocks) = reply else {
+        return Vec::new();
+    };
+    let blocks = || blocks.iter().flatten();
+    let (mut chain, mut tip) = (HashSet::new(), None);
+    for block in blocks() {
+        if tip.is_none_or(|tip| tip == block.parent) {
+            chain.extend([block.hash, block.parent]);
+            tip = Some(block.hash);
+        }
+    }
+    let mut seen = HashSet::new();
+    blocks()
+        .filter_map(|block| match &block.qc {
+            ExtraQc::Present(qc) if !chain.contains(&qc.block_hash) => Some(qc),
+            _ => None,
+        })
+        .filter(|qc| seen.insert((qc.view, qc.block_hash)))
+        .cloned()
+        .collect()
 }
 
 /// The view that a quorum certificate leads to; 0 when it does not verify.
@@ -638,14 +664,13 @@ impl ConsensusService {
         let identity = self.h2_v4_identity;
         let fixed_set = self.profile1.as_ref().map(|gate| gate.validators());
         let mut shown = 0;
-        let mut commit = None;
+        let mut commits = Vec::new();
+        let beside = certified_beside(&reply);
         let mut verify = |qc: &H2QuorumCertificate| {
             let check = range_qc_check(engine, schedule, identity, fixed_set, qc);
             shown = shown.max(view_entered_on(qc, check));
-            if check == QcCheck::Verified
-                && (commit.as_ref()).is_none_or(|held: &H2QuorumCertificate| held.view < qc.view)
-            {
-                commit = Some(qc.clone());
+            if check == QcCheck::Verified {
+                commits.push(qc.clone());
             }
             check
         };
@@ -656,10 +681,19 @@ impl ConsensusService {
             std::time::Instant::now(),
             &mut verify,
         );
+        // The reply itself has only its highest certificate checked. The first false
+        // one ends the look: its sender made it.
+        for qc in &beside {
+            if verify(qc) == QcCheck::Invalid {
+                break;
+            }
+        }
         self.note_shown_view(shown);
         // A verified commit counts at once, whatever becomes of the reply.
-        if let Some(Ok(qc)) = commit.map(n42_network::quorum_certificate_from_h2) {
-            self.engine.offer_commit(&qc);
+        for qc in commits {
+            if let Ok(qc) = n42_network::quorum_certificate_from_h2(qc) {
+                self.engine.offer_commit(&qc);
+            }
         }
         if let Some(fault) = report.fault {
             counter!("n42_range_catchup_faults_total", "reason" => fault).increment(1);

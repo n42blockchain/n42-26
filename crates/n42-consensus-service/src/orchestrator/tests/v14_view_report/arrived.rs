@@ -1509,6 +1509,35 @@ async fn certificates_of_view_reports_are_covered() {
     }
 }
 
+/// The CommitQC of a view report that comes after its round is a known commit at once,
+/// also the one that a TC carries as its high QC.
+#[tokio::test]
+async fn the_commit_of_a_report_after_its_round_is_known() {
+    use crate::committed_head_resolver::{HashBoundLinks, MarkerResolver};
+    use n42_consensus::committed_head::{CommittedHeadResolver, Marker};
+    let found = commit_qc_for(30, block_of(30));
+    let mut with_tc = responder(2, 1, QuorumCertificate::genesis());
+    let tc = quorum_tc(40, [1, 2, 3], found.clone());
+    with_tc.orch.engine.process_view_cert_tc(tc).unwrap();
+    let with_qc = responder(2, 31, found.clone());
+    for (name, mut other) in [("QC", with_qc), ("TC", with_tc)] {
+        let (mut node, _log) = asking_member();
+        let marker = Marker::Genesis {
+            hash: identity().genesis_hash,
+        };
+        let links = HashBoundLinks::new(|_: &B256| None);
+        let resolver = Arc::new(MarkerResolver::new(marker, links));
+        node.orch
+            .engine
+            .set_committed_head_resolver(resolver.clone());
+        assert_ne!(resolver.known_commit().as_ref(), Some(&found), "{name}");
+        let nonce = B256::repeat_byte(9);
+        let body = answer(&mut other, node.peer, nonce).await.unwrap();
+        deliver(&mut node, other.peer, nonce, body).await;
+        assert_eq!(resolver.known_commit().as_ref(), Some(&found), "{name}");
+    }
+}
+
 /// The certificate in the header of a block is covered on every road by which a
 /// live block comes; a false one shows nothing.
 #[tokio::test]

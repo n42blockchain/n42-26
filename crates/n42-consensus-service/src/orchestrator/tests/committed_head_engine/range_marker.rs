@@ -50,12 +50,23 @@ fn chain(salt: u64) -> Chain {
 }
 
 fn chain_with(salt: u64, carries: impl Fn(u64) -> bool) -> Chain {
+    chain_naming(salt, carries, None)
+}
+
+/// As [`chain_with`]; the header of the block `names` has a CommitQC of its parent's view for the
+/// sibling of block 11 in place of the one for the block below.
+fn chain_naming(salt: u64, carries: impl Fn(u64) -> bool, names: Option<u64>) -> Chain {
     let dir = tempfile::tempdir().unwrap();
     let (probe, _) = engine_at(1, dir.path().join("p.bin"), Arc::new(Unasked));
     let mut blocks = vec![(identity().genesis_hash, Vec::new())];
     for number in 1..=TOP as u64 {
         let parent = blocks.last().unwrap().0;
-        let qc = (number > 1 && carries(number)).then(|| qc(&probe, number - 1, parent, true));
+        let qc = if names == Some(number) {
+            let beside = block(blocks[10].0, 11, None, salt + 1).0;
+            Some(qc(&probe, number - 1, beside, true))
+        } else {
+            (number > 1 && carries(number)).then(|| qc(&probe, number - 1, parent, true))
+        };
         blocks.push(block(parent, number, qc, salt));
     }
     let beside = block(blocks[10].0, 11, None, salt + 1);
@@ -205,6 +216,53 @@ async fn a_catch_up_goes_on_after_a_restart() {
     assert_eq!(known.map(|qc| qc.block_hash), Some(far));
 }
 
+async fn first_request(member: &mut Member) -> (n42_network::PeerId, u64, u64) {
+    let peer = n42_network::PeerId::random();
+    let orch = &mut member.orch;
+    orch.note_range_peer_status(peer, TOP as u64);
+    let now = std::time::Instant::now();
+    assert!(orch.range_catchup.activate(1, TOP as u64, now));
+    orch.drive_range_catchup().await;
+    std::iter::from_fn(|| member.lanes.0.try_recv().ok())
+        .chain(std::iter::from_fn(|| member.lanes.1.try_recv().ok()))
+        .find_map(|command| match command {
+            NetworkCommand::RequestGov5Range { start, count, .. } => Some((peer, start, count)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// A header in the middle of a range reply has the CommitQC of a block on another chain,
+/// and the headers above it those of their parents: that commit is offered too. The fork
+/// is found when the reply was handled, or, while headers are missing, the commit is in the
+/// file of the waiting commits.
+#[tokio::test]
+async fn a_lower_commit_beside_a_range_reply_is_offered() {
+    for known in [true, false] {
+        let chain = chain_naming(8000 + u64::from(known), |_| true, Some(20));
+        let dir = tempfile::tempdir().unwrap();
+        let mut member = chain.member(dir.path(), 1, 1);
+        commit(&mut member.orch.engine, 1, chain.blocks[1].0);
+        member.deliver().await;
+        if known {
+            chain.sees(&chain.beside);
+        }
+        let (peer, start, count) = first_request(&mut member).await;
+        let end = (start + count).min(TOP as u64 + 1) as usize;
+        let part = &chain.blocks[start as usize..end];
+        (part.iter().enumerate())
+            .filter(|(at, _)| known || *at != 3)
+            .for_each(|(_, block)| chain.sees(block));
+        let rlps = part.iter().map(|(_, rlp)| rlp.clone()).collect();
+        deliver_range_reply(&mut member.orch, peer, start, rlps).await;
+        assert_eq!(member.orch.engine.committed_head_diverged(), known);
+        if !known {
+            let waits = super::waiting_file::on_disk(dir.path());
+            assert!(waits.contains(&(19, chain.beside.0)), "{waits:?}");
+        }
+    }
+}
+
 /// The commit that the headers of a range reply carry is far above the first batch and has
 /// no place yet, because one header is not known here: it is in the file of the waiting
 /// commits when the reply was handled.
@@ -215,26 +273,14 @@ async fn a_commit_in_a_range_reply_is_in_the_file_at_once() {
     let mut member = chain.member(dir.path(), 1, 1);
     commit(&mut member.orch.engine, 1, chain.blocks[1].0);
     member.deliver().await;
-    let peer = n42_network::PeerId::random();
-    let orch = &mut member.orch;
-    orch.note_range_peer_status(peer, TOP as u64);
-    let now = std::time::Instant::now();
-    assert!(orch.range_catchup.activate(1, TOP as u64, now));
-    orch.drive_range_catchup().await;
-    let (start, count) = std::iter::from_fn(|| member.lanes.0.try_recv().ok())
-        .chain(std::iter::from_fn(|| member.lanes.1.try_recv().ok()))
-        .find_map(|command| match command {
-            NetworkCommand::RequestGov5Range { start, count, .. } => Some((start, count)),
-            _ => None,
-        })
-        .unwrap();
+    let (peer, start, count) = first_request(&mut member).await;
     let end = (start + count).min(TOP as u64 + 1) as usize;
     let part = &chain.blocks[start as usize..end];
     (part.iter().enumerate())
         .filter(|(at, _)| *at != 48)
         .for_each(|(_, block)| chain.sees(block));
     let rlps = part.iter().map(|(_, rlp)| rlp.clone()).collect();
-    deliver_range_reply(orch, peer, start, rlps).await;
+    deliver_range_reply(&mut member.orch, peer, start, rlps).await;
     let waits = super::waiting_file::on_disk(dir.path());
     let last = (end as u64 - 2, chain.blocks[end - 2].0);
     assert_eq!(waits.last(), Some(&last));

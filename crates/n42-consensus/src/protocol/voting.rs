@@ -409,6 +409,10 @@ impl ConsensusEngine {
 
         let commit_vote_count = collector.vote_count() as u32;
 
+        // Known before any output is reserved: with a full channel it is told at a
+        // later event or tick, also when no other commit vote comes.
+        self.note_verified_qc(&commit_qc);
+
         // As for a Decide: on another chain it is evidence, no commit, and no Decide
         // goes out for it. No entry record: a restart may enter this view again.
         if self.commit_is_no_commit(&commit_qc) {
