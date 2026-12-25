@@ -3037,6 +3037,10 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         self.pending_map().len()
     }
 
+    fn commit_waits_for(&self, block: B256) -> bool {
+        (self.pending_map().values()).any(|entry| entry.qc.block_hash == block)
+    }
+
     fn commits_held(&self) -> u64 {
         self.held.load(std::sync::atomic::Ordering::Relaxed)
     }

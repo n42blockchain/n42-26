@@ -24,7 +24,7 @@ It is written to `void_views.txt` beside the vote log, synced, before the networ
 ## Three points of the catch-up
 - The walk to missing blocks that stands at the same parent for a minute, with the execution head standing still, is an ERROR line once a minute.
 - The commit in the header of a fetched block is placed against the committed head as soon as the header is here, not only when the block is checked.
-- Blocks that link to the head are released when what is staged above them is an older branch: its lowest block names another parent than the linked block below it and is of an earlier view. On a gap, or under a later view, all waits as before. The checks before a vote are unchanged.
+- Blocks that link to the head are released when what is staged above them is an older branch: its lowest block names another parent than the linked block below it and is of an earlier view. On a gap, or under a later view, all waits as before; so it does when a block of that branch is locked, committed, waits for its commit or was named with a view that is no earlier, for a proposal alone also gives a block its view. What is dropped can be asked for again at once. The checks before a vote are unchanged.
 
 ## Not chosen
 - A list of ranges: one is enough, and the refusals stay a comparison of two numbers.

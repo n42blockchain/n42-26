@@ -365,3 +365,118 @@ async fn an_older_branch_above_does_not_hold_back_the_linked_block() {
         }
     }
 }
+
+/// What the older branch above holds that is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Above {
+    Nothing,
+    Lock,
+    Commit,
+    WaitingCommit,
+    /// A block of it was named again, with this view.
+    Named(u64),
+}
+
+/// Says that the commit of one block waits.
+#[derive(Debug)]
+struct Waits(B256);
+
+impl n42_consensus::committed_head::CommittedHeadResolver for Waits {
+    fn verdict(&self, _: B256, _: Option<B256>) -> n42_consensus::committed_head::Verdict {
+        n42_consensus::committed_head::Verdict::Allow
+    }
+    fn child_verdict(&self, _: B256) -> n42_consensus::committed_head::Verdict {
+        n42_consensus::committed_head::Verdict::Allow
+    }
+    fn commit_waits_for(&self, block: B256) -> bool {
+        block == self.0
+    }
+}
+
+/// A later proposal on the head does not displace a staged branch that holds a block a
+/// certificate stands for: it waits for its parent. What is dropped can be asked for at once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_proposal_does_not_displace_a_certified_branch() {
+    let missing = test_gov5_block_rlp(HEAD, HEAD_NUMBER + 1, 50);
+    let second = test_gov5_block_rlp(missing.0, HEAD_NUMBER + 2, 55);
+    let third = test_gov5_block_rlp(second.0, HEAD_NUMBER + 3, 56);
+    let proposed = test_gov5_block_rlp(HEAD, HEAD_NUMBER + 1, 60);
+    for (above, kept) in [
+        (Above::Nothing, false),
+        (Above::Named(59), false),
+        (Above::Named(60), true),
+        (Above::Lock, true),
+        (Above::Commit, true),
+        (Above::WaitingCommit, true),
+    ] {
+        for needed in [second.0, third.0] {
+            let (mut orch, _network, mock, peer) = member();
+            match above {
+                Above::Nothing => {}
+                Above::Lock => {
+                    let mut lock = n42_primitives::consensus::QuorumCertificate::genesis();
+                    (lock.view, lock.block_hash) = (55, needed);
+                    let validators: Vec<_> = (0..4)
+                        .map(|i| ValidatorInfo {
+                            address: Address::with_last_byte(i),
+                            bls_public_key: test_key(i).public_key(),
+                            p2p_peer_id: None,
+                        })
+                        .collect();
+                    orch.engine = ConsensusEngine::with_recovered_state(
+                        0,
+                        test_key(0),
+                        EpochManager::new(ValidatorSet::new(&validators, 1)),
+                        60_000,
+                        120_000,
+                        mpsc::channel(64).0,
+                        57,
+                        lock,
+                        n42_primitives::consensus::QuorumCertificate::genesis(),
+                        0,
+                        0,
+                    );
+                    orch.engine
+                        .set_vote_rules(n42_consensus::VoteRules::PROFILE1);
+                }
+                Above::Commit => {
+                    orch.h2_v4_catchup_finalized.insert(needed);
+                }
+                Above::WaitingCommit => orch
+                    .engine
+                    .set_committed_head_resolver(Arc::new(Waits(needed))),
+                Above::Named(view) => orch.remember_h2_v4_block_view(needed, view),
+            }
+            for (block, height, view) in [(&third, 3, 56), (&second, 2, 55)] {
+                assert!(orch.stage_h2_v4_catchup_block(
+                    peer,
+                    block.1.clone(),
+                    HEAD_NUMBER + height,
+                    view,
+                    true
+                ));
+                orch.h2_v4_fetch_fulfilled_at
+                    .insert(block.0, Instant::now());
+            }
+            assert!(orch.stage_h2_v4_catchup_block(
+                peer,
+                proposed.1.clone(),
+                HEAD_NUMBER + 1,
+                60,
+                true
+            ));
+            turn(&mut orch).await;
+            let at = format!("{above:?}, {needed}");
+            assert_eq!(mock.new_payload_hashes().is_empty(), kept, "{at}");
+            let left = usize::from(kept) * 3;
+            assert_eq!(orch.h2_v4_catchup_blocks.len(), left, "{at}");
+            for hash in [second.0, third.0] {
+                assert_eq!(
+                    orch.h2_v4_fetch_fulfilled_at.contains_key(&hash),
+                    kept,
+                    "{at}"
+                );
+            }
+        }
+    }
+}

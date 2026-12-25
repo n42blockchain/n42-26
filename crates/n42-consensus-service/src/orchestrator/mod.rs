@@ -2526,14 +2526,16 @@ impl ConsensusService {
     /// Drops what is staged above the blocks that link to the base, when it is an older
     /// branch: the lowest of it names another parent than the block staged below it and is of
     /// an earlier view. That branch cannot grow down to the base any more, and it kept the
-    /// linked blocks from being released. On a gap, or under a later view, nothing is dropped.
+    /// linked blocks from being released. On a gap, or under a later view, nothing is dropped;
+    /// nor when a block of it is committed, locked, waits for its commit or was named with a
+    /// view that is no earlier: a proposal alone gives the linked block its view.
     fn drop_older_branch_above(&mut self, base_number: u64, base_hash: B256) -> bool {
         if !self.h2_v4_catchup_active {
             return false;
         }
         let mut below: Option<u64> = None;
         let (mut parent, mut number) = (base_hash, base_number);
-        let stale = loop {
+        let (stale, linked_view) = loop {
             let Some(height) = number.checked_add(1) else {
                 return false;
             };
@@ -2545,13 +2547,38 @@ impl ConsensusService {
             };
             if names != parent {
                 match below {
-                    Some(below) if *view < below => break height,
+                    Some(below) if *view < below => break (height, below),
                     _ => return false,
                 }
             }
             (parent, number, below) = (hash, height, Some(*view));
         };
+        let resolver = self.engine.committed_head_resolver();
+        let needed = |height: u64, rlp: &[u8], view: u64| {
+            let Some(hash) = n42_network::gov5_attributable_hash(rlp) else {
+                return false;
+            };
+            let named = self.h2_v4_block_views.get(&hash).copied().unwrap_or(0);
+            view.max(named) >= linked_view
+                || self.engine.locked_qc().block_hash == hash
+                || self.h2_v4_commit_names(hash)
+                || resolver.committed_block().is_some_and(|(c, _)| c == hash)
+                || resolver.commit_waits_for(hash)
+                // Under C with any block of the branch is its lowest one: one walk.
+                || (height == stale && self.under_committed_head(hash))
+        };
+        if (self.h2_v4_catchup_blocks.range(stale..))
+            .any(|(height, (_, rlp, view))| needed(*height, rlp, *view))
+        {
+            return false;
+        }
         let dropped = self.h2_v4_catchup_blocks.split_off(&stale);
+        for (_, rlp, _) in dropped.values() {
+            // Asked for again at once if a certificate names it later.
+            if let Some(hash) = n42_network::gov5_attributable_hash(rlp) {
+                self.forget_fulfilled_fetch(hash);
+            }
+        }
         warn!(
             target: "n42::interop::h2v4",
             blocks = dropped.len(),
@@ -3255,6 +3282,11 @@ impl ConsensusService {
     /// engine's committed QC, the commit lifecycle, the committed ring, or a
     /// block an earlier catch-up made canonical under such a QC.
     pub(super) fn h2_v4_known_committed(&self, hash: B256) -> bool {
+        self.h2_v4_commit_names(hash) || self.under_committed_head(hash)
+    }
+
+    /// The same without the walk down from the committed head.
+    fn h2_v4_commit_names(&self, hash: B256) -> bool {
         self.engine.last_committed_qc().block_hash == hash
             || self
                 .async_commit_states
@@ -3265,7 +3297,6 @@ impl ConsensusService {
                 .iter()
                 .any(|block| block.block_hash == hash)
             || self.h2_v4_catchup_finalized.contains(&hash)
-            || self.under_committed_head(hash)
     }
 
     /// Moves the execution head to the committed head's block when it was executed

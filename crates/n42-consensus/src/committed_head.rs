@@ -307,6 +307,10 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     fn pending_commits(&self) -> usize {
         0
     }
+    /// Whether a verified commit of `block` is pending.
+    fn commit_waits_for(&self, _block: B256) -> bool {
+        false
+    }
     /// How many verified commits have begun to wait since the start.
     fn commits_held(&self) -> u64 {
         0
