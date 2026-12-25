@@ -1647,19 +1647,67 @@ fn review2_kill(envs: &[(&str, String)], sleep_ms: Option<u64>) -> tempfile::Tem
         cmd.env(key, value);
     }
     let mut child = cmd.spawn().unwrap();
-    match sleep_ms {
-        Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
-        None => {
-            let start = std::time::Instant::now();
-            while !dir.path().join(K9_MARKER).exists() {
-                assert!(start.elapsed().as_secs() < 120, "child never parked");
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+    let start = std::time::Instant::now();
+    let mut longest = 0;
+    loop {
+        longest = longest.max(vote_log_len(dir.path()).unwrap_or(0));
+        match sleep_ms {
+            Some(ms) if start.elapsed().as_millis() >= u128::from(ms) => break,
+            None if dir.path().join(K9_MARKER).exists() => break,
+            _ => assert!(start.elapsed().as_secs() < 120, "child never parked"),
         }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     child.kill().unwrap(); // SIGKILL
     child.wait().unwrap();
+    check_log_kept(dir.path(), longest);
     dir
+}
+
+fn vote_log_len(dir: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(dir.join("vote_log.bin"));
+    meta.ok().map(|meta| meta.len())
+}
+
+/// After a kill: the vote log is not shorter than it was seen (`longest`), and
+/// one of under 32 bytes is alone in its directory, so it never held a record:
+/// the kill fell between the creation of the file and its first bytes.
+fn check_log_kept(dir: &Path, longest: u64) {
+    let len = vote_log_len(dir);
+    assert!(
+        len.unwrap_or(0) >= longest,
+        "the vote log had {longest} bytes, now {len:?}"
+    );
+    if len.is_some_and(|len| len < 32) {
+        let beside: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "vote_log.bin")
+            .collect();
+        assert!(beside.is_empty(), "a vote log of {len:?} beside {beside:?}");
+    }
+}
+
+/// The check of the kill tests is red for a log that lost what it held.
+#[test]
+fn a_vote_log_that_became_shorter_is_seen() {
+    let red = |dir: &Path, longest| {
+        let check = std::panic::AssertUnwindSafe(|| check_log_kept(dir, longest));
+        std::panic::catch_unwind(check).is_err()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("vote_log.bin");
+    assert!(!red(dir.path(), 0), "no log yet");
+    std::fs::write(&log, []).unwrap();
+    assert!(!red(dir.path(), 0), "created, nothing written");
+    assert!(red(dir.path(), 32), "emptied");
+    std::fs::write(dir.path().join("locked_qc.bin"), [1]).unwrap();
+    assert!(red(dir.path(), 0), "empty beside a lock");
+    std::fs::write(&log, [0; 32]).unwrap();
+    assert!(!red(dir.path(), 32), "kept");
+    assert!(red(dir.path(), 40), "cut");
+    std::fs::remove_file(&log).unwrap();
+    assert!(red(dir.path(), 32), "gone");
 }
 
 /// What one start of main.rs does with the files: classify the journal
