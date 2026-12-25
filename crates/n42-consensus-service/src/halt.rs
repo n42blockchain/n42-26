@@ -121,7 +121,9 @@ impl HaltReason {
             Self::ConflictingCommit { .. } => {
                 "a committed block conflicts with this node's committed chain"
             }
-            Self::Unexecutable { .. } => "this node's own execution refuses a committed block",
+            Self::Unexecutable { .. } => {
+                "this node's own execution refuses a committed block"
+            }
             Self::SecondSigner { .. } => {
                 "this node's key has signed elsewhere, and not for the first time: a second process or a copied directory is at work"
             }
@@ -179,26 +181,31 @@ impl Halt {
     /// discarded because it cannot be parsed.
     pub fn open(dir: &Path) -> std::io::Result<Self> {
         let path = dir.join(HALT_FILE);
-        let read = std::fs::read(dir.join(FINAL_HALT_FILE)).or_else(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => std::fs::read(&path),
-            _ => Err(error),
-        });
-        let evidence = match read {
-            Ok(bytes) => {
-                Some(
-                    serde_json::from_slice(&bytes).unwrap_or_else(|error| HaltEvidence {
+        // The first file that can be read says which halt it was; one that cannot halts too.
+        let mut evidence: Option<HaltEvidence> = None;
+        for file in [&dir.join(FINAL_HALT_FILE), &path] {
+            let bytes = match std::fs::read(file) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            match serde_json::from_slice(&bytes) {
+                Ok(read) => {
+                    evidence = Some(read);
+                    break;
+                }
+                Err(error) => {
+                    evidence.get_or_insert(HaltEvidence {
                         reason: HaltReason::Unreadable {
                             error: error.to_string(),
                         },
                         view: 0,
                         commit_qc: None,
                         at_unix_ms: 0,
-                    }),
-                )
+                    });
+                }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
+        }
         let halt = Self {
             path: Some(path),
             // A file of the two that is gone is written again.
@@ -282,11 +289,6 @@ impl Halt {
         }
     }
 
-    /// Whether the evidence is held and its file is not written yet.
-    pub fn is_unwritten(&self) -> bool {
-        self.unwritten.load(Ordering::SeqCst)
-    }
-
     /// The line of a start that finds the evidence; none if not halted.
     pub fn log_start(&self) {
         if let Some(evidence) = self.evidence() {
@@ -310,6 +312,11 @@ impl Halt {
             evidence.reason.text(),
             if evidence.reason.is_final() { FINAL_ADVICE } else { "" }
         );
+    }
+
+    /// Whether the evidence is held and its file is not written yet.
+    pub fn is_unwritten(&self) -> bool {
+        self.unwritten.load(Ordering::SeqCst)
     }
 
     fn publish(&self) {
@@ -496,8 +503,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let halt = Halt::open(dir.path()).unwrap();
         assert!(halt.ensure_written(), "nothing to write");
-        let blockers =
-            [HALT_FILE, FINAL_HALT_FILE].map(|file| dir.path().join(format!("{file}.tmp")));
+        let blockers = [HALT_FILE, FINAL_HALT_FILE].map(|file| dir.path().join(format!("{file}.tmp")));
         for blocker in &blockers {
             std::fs::create_dir(blocker).unwrap();
         }
@@ -516,6 +522,20 @@ mod tests {
         );
     }
 
+    /// A halt that is final needs both files gone, and each one brings the other back. The
+    /// first evidence stays.
+    #[test]
+    fn a_final_halt_outlives_its_first_file() {
+        let dir = tempfile::tempdir().unwrap();
+        Halt::open(dir.path()).unwrap().trip(evidence(1));
+        for file in [HALT_FILE, FINAL_HALT_FILE] {
+            std::fs::remove_file(dir.path().join(file)).unwrap();
+            let halt = Halt::open(dir.path()).unwrap();
+            assert_eq!(halt.evidence(), Some(evidence(1)), "{file}");
+            assert!(dir.path().join(file).exists());
+        }
+    }
+
     /// While the first write runs a restart would not be halted yet: the evidence counts as
     /// unwritten from before the write until it is through.
     #[test]
@@ -524,7 +544,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let halt = std::sync::Arc::new(Halt::open(dir.path()).unwrap());
         // Opening a pipe for writing waits for a reader.
-        let pipe = dir.path().join("profile1_halt.json.tmp");
+        let pipe = dir.path().join(format!("{FINAL_HALT_FILE}.tmp"));
         let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
         // SAFETY: a NUL-terminated path that lives through the call.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
@@ -552,20 +572,6 @@ mod tests {
         assert!(!halt.is_unwritten(), "written at once");
     }
 
-    /// A halt that is final needs both files gone, and each one brings the other back. The
-    /// first evidence stays.
-    #[test]
-    fn a_final_halt_outlives_its_first_file() {
-        let dir = tempfile::tempdir().unwrap();
-        Halt::open(dir.path()).unwrap().trip(evidence(1));
-        for file in [HALT_FILE, FINAL_HALT_FILE] {
-            std::fs::remove_file(dir.path().join(file)).unwrap();
-            let halt = Halt::open(dir.path()).unwrap();
-            assert_eq!(halt.evidence(), Some(evidence(1)), "{file}");
-            assert!(dir.path().join(file).exists());
-        }
-    }
-
     #[test]
     fn unreadable_evidence_still_halts() {
         let dir = tempfile::tempdir().unwrap();
@@ -573,19 +579,28 @@ mod tests {
         assert!(Halt::open(dir.path()).unwrap().is_halted());
     }
 
+    /// With one of the two files damaged the other one says which halt it was. The damaged
+    /// one stays as it is.
+    #[test]
+    fn a_damaged_file_beside_a_whole_one() {
+        for file in [HALT_FILE, FINAL_HALT_FILE] {
+            let dir = tempfile::tempdir().unwrap();
+            Halt::open(dir.path()).unwrap().trip(evidence(1));
+            let damaged = dir.path().join(file);
+            std::fs::write(&damaged, b"{not json").unwrap();
+            let halt = Halt::open(dir.path()).unwrap();
+            assert_eq!(halt.evidence(), Some(evidence(1)), "{file}");
+            assert_eq!(std::fs::read(damaged).unwrap(), b"{not json");
+        }
+    }
+
     #[test]
     fn committed_block_verdicts() {
         let (block, parent) = (B256::repeat_byte(0xb), B256::repeat_byte(0xa));
         // Carried = own result: no halt.
-        assert_eq!(
-            committed_block_verdict(block, parent, Some(fields(1)), Some(fields(1)), None, None),
-            None
-        );
+        assert_eq!(committed_block_verdict(block, parent, Some(fields(1)), Some(fields(1)), None, None), None);
         // Parent not executed here yet: the import decides.
-        assert_eq!(
-            committed_block_verdict(block, parent, Some(fields(1)), None, None, None),
-            None
-        );
+        assert_eq!(committed_block_verdict(block, parent, Some(fields(1)), None, None, None), None);
         // Any field differs: halt with both values.
         let mut wrong = fields(1);
         wrong.gas_used += 1;
@@ -601,9 +616,7 @@ mod tests {
             expected: fields(1),
         };
         match committed_block_verdict(block, parent, None, None, Some(refused), None) {
-            Some(HaltReason::CarriedFields {
-                field, parent: p, ..
-            }) => {
+            Some(HaltReason::CarriedFields { field, parent: p, .. }) => {
                 assert_eq!((field.as_str(), p), ("stateRoot", parent))
             }
             other => panic!("{other:?}"),

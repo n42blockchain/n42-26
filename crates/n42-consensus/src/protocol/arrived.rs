@@ -341,6 +341,11 @@ impl ConsensusEngine {
         ) {
             return;
         }
+        // The vote log has the wait before the evidence of the halt is written: a stop in
+        // between, or a failed write of that file, leaves a member that waits.
+        if !self.round_state.abstaining() && self.abstention.watched {
+            self.wait_for_own_message(heard.view);
+        }
         self.round_state.set_abstaining(true);
         tracing::error!(target: "n42::cl::rejoin", view = heard.view, kind = ?heard.kind, %own, heard = %heard.block, "{SIGNED_ELSEWHERE}: it signed two blocks in one view");
         self.abstention.halt = Some(OwnKeyHalt::DoubleSignature {

@@ -370,8 +370,9 @@ impl Cp1Anchor {
     }
 
     /// The least vote floor of a chain whose members start from this import: two above the
-    /// highest view of a certificate in it. The command names `head`, the block AFTER the
-    /// pivot, which the CommitQC of the import names. `Err` where it is another one, or its
+    /// highest view of a certificate in it. The command names `head`, the block of the
+    /// CommitQC that the member is locked on at the start: with a bundle the block AFTER
+    /// the pivot. `Err` where it is another one, or its
     /// body or that CommitQC is missing: no member could go on from it then. (Used by the node, not
     /// by the init binary.)
     #[allow(dead_code)]
@@ -388,8 +389,16 @@ impl Cp1Anchor {
         let after = (anchor.anchor_block_number, anchor.anchor_block_hash);
         if after != head {
             return Err(format!(
-                "the block after the import here is {} {}, as its CommitQC names it, and the flag names {} {}",
-                after.0, after.1, head.0, head.1
+                "the command must name {}:{}, the block of the CommitQC of this import, on which the member is locked; it names {}:{}{}",
+                after.0,
+                after.1,
+                head.0,
+                head.1,
+                if head == (anchor.pivot_number, anchor.pivot_hash) {
+                    ", the block before it"
+                } else {
+                    ""
+                }
             ));
         }
         if anchor.anchor_block_number != anchor.pivot_number + 1

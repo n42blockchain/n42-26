@@ -629,6 +629,28 @@ fn what_is_left_of_a_halt_without_its_file() {
     }
 }
 
+/// An own double signature at a member that signs, and the node stops before the evidence
+/// of the halt is written: the vote log has the wait already.
+#[test]
+fn an_own_double_signature_leaves_a_wait_without_its_halt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut member = tenure8_member(3, &log_of(&dir, 3), Some(0));
+    enter(&mut member, 9);
+    assert_eq!(offer(&mut member, 16, &vote_qc(8), block("A")).len(), 1);
+    let other = own_message(&member, "vote", 16, block("B"));
+    receive_own(&mut member, other);
+    assert!(matches!(
+        member.orch.engine.own_key_halt(),
+        Some(OwnKeyHalt::DoubleSignature { .. })
+    ));
+    drop(member);
+    let wait = load_wait(&log_of(&dir, 3)).unwrap().unwrap();
+    assert_eq!((wait.reason, wait.own_view), (WaitReason::OwnMessage, 16));
+    let mut member = tenure8_member(3, &log_of(&dir, 3), None);
+    assert!(is_silent(&mut member));
+    ends_above(&mut member, Some(16), "after a restart");
+}
+
 /// The view could not be written before the halt: then the halt is final.
 #[test]
 fn a_second_signer_that_the_vote_log_does_not_know_halts_for_good() {
@@ -1058,4 +1080,31 @@ fn the_flag_of_a_first_start_does_nothing_beside_a_record() {
     member = started_by(dir.path(), Some(22), false).unwrap();
     assert!(member.orch.engine.is_abstaining());
     assert!(is_silent(&mut member));
+}
+
+/// A certificate that moves the view is looked at first: after a floor from view reports the
+/// view entered counts for what the key signed, and it would hide itself.
+#[test]
+fn a_certificate_is_looked_at_before_it_moves_the_view() {
+    let ConsensusMessage::Decide(decide) = certificate("commit", 40, 0, true, true) else {
+        unreachable!()
+    };
+    let qc = decide.commit_qc;
+    for fetched in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut member = started_by(dir.path(), None, true).unwrap();
+        member.orch.engine.adopt_view_report_floor(22).unwrap();
+        ends_above(&mut member, Some(22), "collected");
+        if fetched {
+            let wire = n42_network::h2_bridge::quorum_certificate_to_h2(&qc).unwrap();
+            member.orch.adopt_fetched_commit_qc(&wire);
+        } else {
+            member.orch = member.orch.with_cp1_anchor_qc(qc.clone());
+            member.orch.adopt_cp1_anchor_qc();
+        }
+        assert_eq!(member.orch.engine.current_view(), 41, "{fetched}");
+        assert!(member.orch.engine.is_abstaining(), "{fetched}");
+        let wait = load_wait(&dir.path().join("vote_log.bin")).unwrap();
+        assert_eq!(wait.unwrap().own_view, 40, "{fetched}");
+    }
 }

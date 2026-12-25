@@ -208,6 +208,10 @@ pub trait Profile1HeaderCheck: Send + Sync + Debug {
     ) -> Result<(), Profile1GateRefusal>;
 }
 
+/// Starts the text of a refusal that says nothing of the block. The engine reports only that
+/// text, with the status INVALID, so whoever keeps a list of bad blocks looks for it.
+pub const BLOCK_NOT_JUDGED: &str = "block not judged";
+
 /// A refusal of the Profile-1 header gate ([`Profile1HeaderCheck`]).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Profile1GateRefusal {
@@ -218,8 +222,12 @@ pub enum Profile1GateRefusal {
     /// be zero) and the block can bind once its header is remembered.
     /// Retryable: [`N42Consensus::is_transient_error`] keeps it out of
     /// reth's invalid-block cache.
-    #[error("{0}")]
+    #[error("{mark}: {0}", mark = BLOCK_NOT_JUDGED)]
     Unbound(String),
+    /// This node has no gate on a Profile-1 chain. It takes no block then, and that says
+    /// nothing of any.
+    #[error("{}: no Profile-1 header gate is installed", BLOCK_NOT_JUDGED)]
+    NoGate,
     /// The header breaks a Profile-1 rule: permanent.
     #[error("{0}")]
     Invalid(String),
@@ -355,9 +363,7 @@ where
                     parent.hash(),
                 )
                 .err(),
-            None => Some(Profile1GateRefusal::Invalid(
-                "no Profile-1 header gate is installed".to_owned(),
-            )),
+            None => Some(Profile1GateRefusal::NoGate),
         };
         match refusal {
             None => Ok(()),
@@ -1775,9 +1781,7 @@ mod tests {
             gate_error(Profile1GateRefusal::Invalid(
                 "profile 1 (B2): seal does not verify".to_owned(),
             )),
-            gate_error(Profile1GateRefusal::Invalid(
-                "no Profile-1 header gate is installed".to_owned(),
-            )),
+            gate_error(Profile1GateRefusal::NoGate),
             // The same words outside the typed error are not a marker.
             ConsensusError::other(std::io::Error::other(
                 "not held under its Profile-1 header hash",

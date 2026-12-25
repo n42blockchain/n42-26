@@ -1171,7 +1171,8 @@ fn cp1_init_stores_the_verified_next_block_of_gov5_vector_v2() {
     assert_eq!(floor(head), Ok(anchor.q + 2));
     let pivot = floor((anchor.pivot_number, anchor.pivot_hash)).unwrap_err();
     assert!(
-        pivot.contains("the block after the import here is"),
+        pivot.contains(&format!("must name {}:{},", head.0, head.1))
+            && pivot.contains("the block before it"),
         "{pivot}"
     );
     assert!(floor((head.0, B256::repeat_byte(9))).is_err());

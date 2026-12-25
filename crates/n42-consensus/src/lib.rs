@@ -26,6 +26,7 @@ pub mod executed_fields;
 pub mod vote_rules;
 
 pub use adapter::{
+    BLOCK_NOT_JUDGED,
     GOV5_HEADER_EXTRA_MAGIC, MAX_GOV5_HEADER_EXTRA_BYTES, MIN_GOV5_HEADER_EXTRA_BYTES,
     N42Consensus, N42HeaderProfile, N42HeaderProfileError, Profile1GateRefusal, Profile1HeaderCheck,
     Profile1HeaderGateError, ValidatorSetResolver, validate_gov5_h2_header, validate_gov5_header_extra, validate_gov5_interop_header,

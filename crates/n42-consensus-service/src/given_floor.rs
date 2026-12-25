@@ -39,7 +39,8 @@ pub fn take_floor_from_reports_flag(
 }
 
 /// `--consensus.first-start-head NUMBER:HASH`: the chain starts from an import, and this is
-/// the block after it, which the CommitQC of the import names.
+/// the block that the CommitQC names on which the member is locked at the start. With a
+/// bundle that is the block after the import's head.
 pub const FIRST_START_FLAG: &str = "--consensus.first-start-head";
 
 static FIRST_START: std::sync::OnceLock<(u64, B256)> = std::sync::OnceLock::new();

@@ -214,6 +214,16 @@ The operator's text on the flag of a first start is wider and stricter: it may a
 - The flag of a first start on a record of the member's own is left out with a warning, and the start goes on by the record. A test now holds that for a member that signed, one that waits after an own message, and one whose wait is over.
 - `--consensus.first-start-head` names the block AFTER the import's head, number and hash, as the CommitQC of the import names it. The head itself is refused. The least floor is as it was.
 
+
+## Step 14: refusals that judge no block, and what comes first
+
+- The header gate refuses twice without a look at the block: its header is not known under that hash yet, or the node has no gate. The engine reports INVALID for both, and the list of bad blocks took them; a commit for such a block would halt the node for good. Their text starts with `BLOCK_NOT_JUDGED`, and the list leaves them out.
+- A fetched commit certificate, and that of an import, is looked at for the own key before it moves the view. After a floor from view reports the views entered count as signed, so such a certificate hid itself.
+- An own double signature at a member that signs is one write of the vote log first, the wait after an own message. A stop before the evidence is written leaves a member that waits, not one that signs.
+- If one file of the evidence of a halt is damaged, the other one says which halt it was.
+- `--consensus.first-start-head` names the block of the CommitQC on which the member is locked at the start; with a bundle that is the block after its head. The refusal names the number and hash that are wanted. An import whose CommitQC names its head itself is refused.
+- After a restart another block of the own key, for a view signed in before, is not noticed: the vote log holds views, no blocks. The runbook says so.
+
 ## State
 
-Steps 1 to 13 are done.
+Steps 1 to 14 are done.

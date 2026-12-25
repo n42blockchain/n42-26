@@ -557,6 +557,8 @@ impl ConsensusService {
             self.start_without_cp1_anchor(&error);
             return;
         }
+        // Before it moves the view, which may count for what the own key signed.
+        self.engine.note_own_key_in_qc(&qc);
         let view = self.engine.current_view();
         match self.engine.adopt_verified_qc(&qc) {
             Ok(outcome @ n42_consensus::QcAdoption::Unverified) => {
@@ -634,6 +636,8 @@ impl ConsensusService {
                 return;
             }
         };
+        // Before it moves the view, which may count for what the own key signed.
+        self.engine.note_own_key_in_qc(&native);
         let view = self.engine.current_view();
         match self.engine.adopt_verified_qc(&native) {
             Ok(n42_consensus::QcAdoption::Jumped) => {

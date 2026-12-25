@@ -126,6 +126,16 @@ impl BadBlockCache {
             );
             return false;
         }
+        // The header gate did not look at the block: its header isn't known yet, or there
+        // is no gate. A later try may take it.
+        if validation_error.contains(n42_consensus::BLOCK_NOT_JUDGED) {
+            counter!(
+                "n42_bad_block_cache_unjudged_skips_total",
+                "source" => source
+            )
+            .increment(1);
+            return false;
+        }
         // Reth answers from its own invalid-header cache here; nothing was
         // executed. That cache also holds hashes rejected over a forged compact
         // output, and reth expires its entries after repeated lookups. Recording
@@ -281,6 +291,30 @@ mod tests {
         assert!(!cache.insert_if_invalid(honest_hash, &status, "test"));
         assert!(!cache.should_skip(honest_hash, "test"));
         assert_eq!(cache.len(), 0);
+    }
+
+    /// The engine gives the status INVALID for a refusal of the header gate that says
+    /// nothing of the block, too. A rule that the header breaks does count.
+    #[test]
+    fn a_block_that_the_header_gate_did_not_judge_is_no_bad_block() {
+        use n42_consensus::Profile1GateRefusal as Refusal;
+        for (refusal, bad) in [
+            (
+                Refusal::Unbound("held under another hash".to_owned()),
+                false,
+            ),
+            (Refusal::NoGate, false),
+            (Refusal::Invalid("seal does not verify".to_owned()), true),
+        ] {
+            let cache = BadBlockCache::with_capacity(2);
+            let hash = B256::repeat_byte(9);
+            let status = PayloadStatusEnum::Invalid {
+                validation_error: format!("profile 1 header gate: block 1 {hash}: {refusal}"),
+            };
+            assert_eq!(cache.insert_if_invalid(hash, &status, "test"), bad);
+            assert_eq!(cache.reason(&hash).is_some(), bad, "{refusal}");
+            assert_eq!(cache.take_new().len(), usize::from(bad));
+        }
     }
 
     #[test]
