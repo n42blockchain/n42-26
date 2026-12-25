@@ -332,3 +332,4 @@ New entries: append to the corresponding category file, or create a new numbered
 - [devlog-313-static-file-boundary-20261224](docs/devlog-313-static-file-boundary-20261224.md) — reth patch 25: an empty new static file without its `.conf` is set aside at the start, under the write lock only
 - [devlog-315-dial-at-once-20261225](docs/devlog-315-dial-at-once-20261225.md) — two nodes that dial each other at once: the lower peer id retries first
 - [devlog-314-free-disk-guard-20261224](docs/devlog-314-free-disk-guard-20261224.md) — the free disk space is watched: `--n42.min-free-disk` (default 5GB), `stop_reason.txt`, the `STOPPED:` line, exit code 28
+- [devlog-316-commit-passed-by-catch-up-20261225](docs/devlog-316-commit-passed-by-catch-up-20261225.md) — a commit that waits for its turn while a catch-up passes its block is finished without a forkchoice update; WARN after a minute

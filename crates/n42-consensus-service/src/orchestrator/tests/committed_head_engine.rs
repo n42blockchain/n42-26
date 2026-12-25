@@ -24,6 +24,7 @@ mod higher_view;
 mod late_commits;
 mod late_header;
 mod passed_by;
+mod passed_while_waiting;
 mod range_marker;
 mod restored_lock;
 mod sources;

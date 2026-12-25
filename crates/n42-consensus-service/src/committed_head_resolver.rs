@@ -2981,6 +2981,14 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         Some(reached == want)
     }
 
+    fn committed_below(&self, block: B256, head: B256) -> bool {
+        let lower = |low, high| matches!((self.height_of(low), self.height_of(high)), (Some(low), Some(high)) if low < high);
+        lower(block, head)
+            && self.committed_head_reaches(head) == Some(true)
+            && self.on_committed_chain(head) == Some(true)
+            && self.on_committed_chain(block) == Some(true)
+    }
+
     fn note_execution_head(&self, block: B256) {
         *locked(&self.execution_head) = Some(block);
     }

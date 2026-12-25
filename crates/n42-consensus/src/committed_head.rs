@@ -347,6 +347,12 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     fn on_committed_chain(&self, _block: B256) -> Option<bool> {
         Some(true)
     }
+    /// Whether `block` is an ancestor of `head`, by the hashes on the way down, and
+    /// `head` is the committed head or an ancestor of it. `false` while a link is
+    /// missing. Changes nothing.
+    fn committed_below(&self, _block: B256, _head: B256) -> bool {
+        false
+    }
     /// The node's execution head moved to `block`: named when a fork is found.
     fn note_execution_head(&self, _block: B256) {}
     /// The committed head's block and height, once a commit is known and its header here.

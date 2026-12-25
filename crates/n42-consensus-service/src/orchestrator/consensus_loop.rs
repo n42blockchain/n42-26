@@ -1285,11 +1285,16 @@ impl ConsensusService {
             let Some((view, block_hash, commit_qc, stage, in_flight)) = next else {
                 break;
             };
+            if !in_flight && self.finalize_below_head(view, block_hash).await {
+                continue;
+            }
             if stage != AsyncCommitStage::ExecutionReady || in_flight {
+                self.warn_of_a_long_wait();
                 break;
             }
             // Asked again now that the block is here, and on the re-check tick.
             if !self.engine.block_on_committed_chain(block_hash) {
+                self.warn_of_a_long_wait();
                 break;
             }
             if let Some(state) = self.async_commit_states.get_mut(&view) {
@@ -1301,6 +1306,48 @@ impl ConsensusService {
                 break;
             }
         }
+    }
+
+    /// A commit may wait for its turn while a catch-up makes later blocks of the
+    /// committed chain canonical. Its block is final with them then: the execution layer
+    /// refuses a forkchoice update to it, and the entry must not hold up the commits
+    /// after it. Finishes the entry without one; `false` changes nothing.
+    async fn finalize_below_head(&mut self, view: u64, block_hash: B256) -> bool {
+        let rule = self.engine.committed_head_resolver();
+        if !rule.committed_below(block_hash, self.head_block_hash) {
+            return false;
+        }
+        info!(target: "n42::cl::consensus_loop", view, %block_hash, head = %self.head_block_hash, "committed block is final below the execution head");
+        self.finalized_view_mark
+            .fetch_max(view, std::sync::atomic::Ordering::Relaxed);
+        self.mark_async_commit_finalized(view, block_hash);
+        self.pending_block_data.remove(&block_hash);
+        self.pending_executions.remove(&block_hash);
+        self.enqueue_mobile_packet(block_hash, view, "final below the execution head")
+            .await;
+        true
+    }
+
+    /// Commits are finalized in the order of their views, so the first one that waits
+    /// holds up the rest. Told once a minute when that takes longer than a minute.
+    fn warn_of_a_long_wait(&mut self) {
+        const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+        let mut waiting = self
+            .async_commit_states
+            .values()
+            .filter(|state| state.stage != AsyncCommitStage::Finalized);
+        let Some(first) = waiting.next().filter(|first| first.committed_at.elapsed() >= LONG)
+        else {
+            return;
+        };
+        if self
+            .long_wait_told
+            .is_some_and(|told| told.elapsed() < LONG)
+        {
+            return;
+        }
+        warn!(target: "n42::cl::consensus_loop", view = first.view, block_hash = %first.block_hash, stage = ?first.stage, in_flight = first.finalize_in_flight, waited_s = first.committed_at.elapsed().as_secs(), behind_it = waiting.count(), "a commit waits to be finalized for over a minute, and the later ones behind it");
+        self.long_wait_told = Some(Instant::now());
     }
 
     pub(super) async fn finalize_committed_block(
@@ -1511,6 +1558,10 @@ impl ConsensusService {
                 state.block_hash == block_hash && state.stage == AsyncCommitStage::Finalized
             })
         {
+            return;
+        }
+        // The head may have passed this block while the update was on its way.
+        if !finalized && self.finalize_below_head(view, block_hash).await {
             return;
         }
         if finalized {

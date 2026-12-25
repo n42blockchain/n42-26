@@ -1621,6 +1621,8 @@ pub struct ConsensusService {
     /// Ordered commit lifecycle. A later execution-ready child never overtakes
     /// an earlier committed parent when canonical FCUs are dispatched.
     async_commit_states: BTreeMap<u64, AsyncCommitState>,
+    /// When it was last told that the first of them waits long.
+    long_wait_told: Option<Instant>,
     /// Catch-up can complete its Valid FCU before the CommitQC output arrives.
     /// Retain exact hashes so late outputs do not re-arm a completed lifecycle.
     h2_v4_catchup_finalized: HashSet<B256>,
@@ -4704,6 +4706,7 @@ impl ConsensusService {
             pending_executions: HashSet::new(),
             pending_finalization: None,
             async_commit_states: BTreeMap::new(),
+            long_wait_told: None,
             h2_v4_catchup_finalized: HashSet::new(),
             h2_v4_catchup_finalized_order: VecDeque::new(),
             syncing_blocks: VecDeque::new(),
@@ -5029,6 +5032,7 @@ impl ConsensusService {
             pending_executions: HashSet::new(),
             pending_finalization: None,
             async_commit_states: BTreeMap::new(),
+            long_wait_told: None,
             h2_v4_catchup_finalized: HashSet::new(),
             h2_v4_catchup_finalized_order: VecDeque::new(),
             syncing_blocks: VecDeque::new(),
@@ -8014,6 +8018,8 @@ mod tests {
         /// forkchoiceUpdated arrives (E14 order).
         rpc_head: Arc<Mutex<Option<crate::committed_head::CommittedHeadHandle>>>,
         rpc_heads_at_fcu: Arc<Mutex<Vec<Option<B256>>>>,
+        /// Blocks below the finalized one: a forkchoiceUpdated to them is refused.
+        below_finalized: Arc<Mutex<HashSet<B256>>>,
     }
 
     impl MockExecutionLayer {
@@ -8030,6 +8036,7 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 rpc_head: Arc::new(Mutex::new(None)),
                 rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
+                below_finalized: Arc::default(),
             }
         }
 
@@ -8054,6 +8061,7 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 rpc_head: Arc::new(Mutex::new(None)),
                 rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
+                below_finalized: Arc::default(),
             }
         }
 
@@ -8078,6 +8086,7 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 rpc_head: Arc::new(Mutex::new(None)),
                 rpc_heads_at_fcu: Arc::new(Mutex::new(Vec::new())),
+                below_finalized: Arc::default(),
             }
         }
 
@@ -8178,6 +8187,13 @@ mod tests {
                     .expect("mock execution-layer lock")
                     .push(published);
             }
+            let below = self.below_finalized.lock().expect("mock execution-layer lock");
+            if below.contains(&state.head_block_hash) {
+                return Err(crate::el::ElError(
+                    "forkchoice update error: too deep reorg".to_owned(),
+                ));
+            }
+            drop(below);
             let mut statuses = self.fcu_statuses.lock().expect("mock execution-layer lock");
             let status = if statuses.len() > 1 {
                 statuses.pop_front().expect("non-empty FCU status queue")

@@ -88,6 +88,7 @@ Health of a 26 member on a mixed fleet (n42-52 ruling 2026-12-17, rehearsal B):
 - A 26 member votes only after it has executed the block (import-gated vote; a permitted stricter local policy). The other clients vote before executing.
 - So the max view in a 26 member's vote journal may lag the committed view. In rehearsal B, m6 voted in 275 of 784 follower views and m5 in 57 of 212. This is normal.
 - The health signal is EL head = fleet head plus "Finalized" lines, never the member's own votes.
+- WARN "a commit waits to be finalized for over a minute, and the later ones behind it": the line names the first waiting commit, its stage and how many wait behind it. Expected while a member catches up; if it stays when the member is at the head of the fleet, RPC shows old blocks: keep the log and report it.
 
 ## Connection allowlist (Profile-1 validators; devlog-284)
 - `N42_PEER_ALLOWLIST_MEMBERS` = every validator as `<index>=<peer id>`, including this node; `N42_PEER_ALLOWLIST_EXTRA` = the operator's relays, followers and observers.
