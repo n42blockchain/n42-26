@@ -27,10 +27,26 @@ use super::state_machine::ConsensusEngine;
 /// The abstain log line, shared with n42-rs; keep the text exactly.
 pub const ABSTAIN_LOG: &str = "journal missing, no floor source, abstaining";
 
+macro_rules! floor_help {
+    () => {
+        "The floor: stop the old process for good; no copy of it may run. Only then read at least 2f+1 OTHER members (seven members: five). Of each take the higher one of its present view and the view that its highest certificate enters. N is the highest single value of all that were read. The floor is at or above ALL of: the view after a timeout of N; N + one leader tenure; one above every view found for this key in any record, log or message; every floor ever given to this key; the view of an entry without a certificate. Higher is always safe and costs waiting only. With fewer than 2f+1 others read there is no floor: wait."
+    };
+}
+
+/// How an operator works out a floor.
+pub const FLOOR_HELP: &str = floor_help!();
+
 /// The way out for one member that cannot collect its floor (devlog-294, rule 5c).
 /// A new data directory has no lock, and a floor replaces none, so the members
 /// must not do it together.
-pub const NEW_DIRECTORY_HELP: &str = "start this member in a new data directory (keep the old one aside), with the state fetched or imported again and a vote floor above every view that its key may ever have signed in, Timeouts included. Do this for ONE member at a time, and for the next one only when this member's lock on disk is above the highest committed view seen at its start";
+pub const NEW_DIRECTORY_HELP: &str = concat!(
+    "start this member in a new data directory (keep the old one aside), with the state fetched or imported again and a vote floor above every view that its key may ever have signed in, Timeouts included. ",
+    floor_help!(),
+    " Do this for ONE member at a time, and for the next one only when this member's lock on disk is above the highest committed view seen at its start"
+);
+
+/// What a member without a floor says, when its start may not collect one.
+pub const NEEDS_GIVEN_FLOOR: &str = "this member signs nothing and needs a vote floor from the operator: this start does not collect one from view reports (--consensus.floor-from-reports allows it, for one start)";
 
 /// How a whole chain starts over (devlog-294, rule 5c). Members that only waited
 /// signed Timeouts, and a TC made of them (it covers the identity and the view only)
@@ -38,22 +54,22 @@ pub const NEW_DIRECTORY_HELP: &str = "start this member in a new data directory 
 /// taken into an old view, vote, lose its log and get a floor below that view from
 /// the others. Old votes and QCs still verify too, and the locks behind them are
 /// gone: after any vote only a new genesis is safe.
-pub const START_OVER_HELP: &str = "If the whole chain starts over: only if no key ever cast a vote (Round-1 or commit) on this genesis, every member can take a new data directory and all of them one common floor, above every view that any member reached or timed out in (at least the highest snapshot view of all members + 1). Floor 0 there only if no key ever signed anything on this genesis, Timeouts included. If any key voted, or nobody can prove that none did, only a new genesis is safe";
+pub const START_OVER_HELP: &str = "If the whole chain starts over: only if no key ever cast a vote (Round-1 or commit) on this genesis, every member can take a new data directory and all of them one common floor, above every view that any member reached or timed out in (at least the highest snapshot view of all members + 1). With a floor alone every member waits for a commit, so nobody makes one. Floor 0 there only if no key ever signed anything on this genesis, Timeouts included. If any key voted, or nobody can prove that none did, only a new genesis is safe";
 
 /// What an operator can do about an abstention; logged after [`ABSTAIN_LOG`]. Members
 /// that abstain do not answer each other, so a brand-new chain never starts by
-/// itself: its members are told that it is new (devlog-294). A running member has
-/// saved a snapshot, beside which no floor is accepted.
+/// itself: its members are told that it is new (devlog-294). A directory that
+/// was used takes no floor.
 pub fn abstain_ways_out() -> String {
     format!(
-        "waiting for view reports from 2f+1 other members that hold a vote record; a member without one sends none. No floor is accepted in this data directory once it holds a consensus snapshot. If the reports cannot come: (1) existing chain: {NEW_DIRECTORY_HELP}; (2) brand-new chain: {START_OVER_HELP}"
+        "waiting for view reports from 2f+1 other members that hold a vote record; a member without one sends none. No floor from the operator is accepted in this data directory unless it holds one collected from reports. If the reports cannot come: (1) existing chain: {NEW_DIRECTORY_HELP}; (2) brand-new chain: {START_OVER_HELP}"
     )
 }
 
 /// What a node waits for that has its floor from the view reports.
 pub fn waiting_for_a_commit() -> String {
     format!(
-        "the vote floor is collected; waiting for a CommitQC of a view above it, with its block and all blocks before it. The other members must make that commit: where 2f+1 of them do not vote (collecting members and absent ones together are more than f), it never comes. Then the floor must come from the operator: {NEW_DIRECTORY_HELP}"
+        "the vote floor is known; waiting for a CommitQC of a view above it, with its block and all blocks before it. The other members must make that commit: where 2f+1 of them do not vote (collecting members and absent ones together are more than f), it never comes. Then the floor must come from the operator: {NEW_DIRECTORY_HELP}"
     )
 }
 
@@ -145,6 +161,12 @@ impl ConsensusEngine {
             if !engine.round_state.abstaining() {
                 return Ok(None);
             }
+            // Only in a start that allows it.
+            if !engine.may_collect_floor() {
+                return Err(crate::error::ConsensusError::VoteLogFsync(
+                    "this start may not take a floor from view reports".to_owned(),
+                ));
+            }
             // Never below the view the engine is in or could enter on a
             // certificate it holds, nor below a view named on its disk (rule
             // 5e): the reports may have been answered before a certificate
@@ -154,7 +176,7 @@ impl ConsensusEngine {
                 .max(engine.round_state.vote_floor())
                 .max(engine.entered_or_known_view())
                 .max(engine.collected_floor.unwrap_or(0));
-            engine.vote_log.raise_least_floor(floor)?;
+            engine.vote_log.collected_floor(floor)?;
             engine.collected_floor = Some(floor);
             Ok(Some(floor))
         })
@@ -433,9 +455,15 @@ impl ConsensusEngine {
         }
         self.last_abstain_log = Some(now);
         tracing::warn!(target: "n42::cl::rejoin", view = self.round_state.current_view(), "{ABSTAIN_LOG}");
-        match self.collected_floor {
+        match self.floor_for_the_end() {
             Some(floor) => {
                 tracing::warn!(target: "n42::cl::rejoin", floor, "{}", waiting_for_a_commit())
+            }
+            None if self.abstention.own_unknown => {
+                tracing::warn!(target: "n42::cl::rejoin", "abstaining: the signature of a message that names this node's own key could not be checked; a restart checks anew")
+            }
+            None if !self.may_collect_floor() => {
+                tracing::warn!(target: "n42::cl::rejoin", "{NEEDS_GIVEN_FLOOR}. {NEW_DIRECTORY_HELP}. {START_OVER_HELP}")
             }
             None => tracing::warn!(target: "n42::cl::rejoin", "{}", abstain_ways_out()),
         }
@@ -451,7 +479,7 @@ mod tests {
     fn the_abstain_line_names_safe_ways_out() {
         let line = abstain_ways_out();
         for text in [
-            "No floor is accepted in this data directory once it holds a consensus snapshot",
+            "No floor from the operator is accepted in this data directory unless it holds one collected",
             "(1) existing chain: start this member in a new data directory",
             "ONE member at a time",
             "(2) brand-new chain:",

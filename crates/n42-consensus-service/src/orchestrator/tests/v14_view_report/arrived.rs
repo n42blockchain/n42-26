@@ -105,9 +105,11 @@ fn collected_member() -> (Node, Arc<Log>) {
         output_tx,
         log.clone(),
     );
+    engine.allow_floor_from_reports();
     engine.abstain_without_vote_floor();
     let mut node = node(engine, output_rx);
     node.orch = node.orch.with_view_cert();
+    node.orch.engine.allow_floor_from_reports();
     let floor = node.orch.engine.adopt_view_report_floor(COLLECTED).unwrap();
     assert_eq!(floor, Some(COLLECTED));
     (node, log)
@@ -628,6 +630,7 @@ async fn serve(
                     ticket,
                     data,
                     all_checked,
+                    own_checked: true,
                 };
                 events.send((mark, data)).unwrap();
             }
@@ -965,7 +968,7 @@ async fn a_floor_given_up_leaves_nothing_that_stops_a_restart() {
     commit(&mut member, 12);
     member.orch.drive_abstention_end();
     for data in [false, true] {
-        member.orch.note_arrivals_handed_up(1, data, data);
+        member.orch.note_arrivals_handed_up(1, data, data, true);
     }
     member.orch.drive_abstention_end();
     assert_eq!(collected(&member), None);
@@ -1433,7 +1436,7 @@ async fn the_end_waits_for_both_marks_and_the_running_decodes() {
     for (ticket, data) in [(7, false), (7, true), (1, true), (1, false)] {
         node.orch.drive_abstention_end();
         assert!(node.orch.engine.is_abstaining());
-        node.orch.note_arrivals_handed_up(ticket, data, true);
+        node.orch.note_arrivals_handed_up(ticket, data, true, true);
     }
     node.orch.drive_abstention_end();
     assert!(node.orch.engine.is_abstaining(), "a reply is being decoded");
@@ -1463,7 +1466,7 @@ async fn a_mark_that_is_lost_is_asked_for_again() {
 /// The member of [`asking_member`] once both marks came: its floor.
 fn end(mut node: Node) -> u64 {
     for data in [false, true] {
-        node.orch.note_arrivals_handed_up(1, data, true);
+        node.orch.note_arrivals_handed_up(1, data, true, true);
     }
     node.orch.drive_abstention_end();
     assert!(!node.orch.engine.is_abstaining());
@@ -1507,6 +1510,7 @@ async fn certificates_of_view_reports_are_covered() {
         let body = answer(&mut other, node.peer, nonce).await.unwrap();
         deliver(&mut node, other.peer, nonce, body).await;
         node.orch.start_view_report_round();
+        node.orch.engine.allow_floor_from_reports();
         let kept = node.orch.engine.adopt_view_report_floor(COLLECTED).unwrap();
         assert_eq!(kept, Some(floor), "{name} of a round that did not complete");
     }

@@ -31,6 +31,7 @@ use n42_consensus_service::disk_guard;
 use n42_consensus_service::el::ExecutionPath;
 use n42_consensus_service::{
     ReplayExecutionPlan, bootstrap::Gov5BootstrapBundle, build_replay_execution_plan_with_profile,
+    given_floor,
 };
 use n42_jmt::{EMPTY_CODE_HASH, PersistentSbmt, PersistentTwig};
 use n42_network::NetworkService;
@@ -2306,6 +2307,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let (args, from_reports) = given_floor::take_floor_from_reports_flag(args);
+    if from_reports {
+        given_floor::allow_floor_from_reports();
+    }
     // The same for the limit of free disk space.
     let (args, min_free_disk) = match disk_guard::take_limit(args) {
         Ok(taken) => taken,
@@ -3141,13 +3146,32 @@ fn main() {
         } else {
             journal_state
         };
+        // A member of a set with others waits with a floor above 0; the only one takes
+        // none for a lost record.
+        let floor_given = if may_wait {
+            given_floor::given_floor_of_a_start(&vote_log_path, journal_state, operator_vote_floor)
+                .map_err(|e| eyre::eyre!("refusing to start: {e}"))?
+        } else {
+            Default::default()
+        };
+        let only_validator = profile1_node && !observer_mode && !follower_mode && !may_wait;
+        // What is stored is looked at once it can be read.
+        let only_validator_lost = only_validator
+            && given_floor::check_only_validator(
+                &vote_log_path,
+                journal_state,
+                operator_vote_floor,
+                snapshot.is_some(),
+            )
+            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        let start_floor = floor_given.beside(operator_vote_floor);
         // A vote log from before the loss of this key's record does not end the
         // abstention (nothing is created yet, so a refusal changes nothing).
         // A follower journals a floor too, the operator's or the old log's, so
         // in the directory of an abstaining validator it is held to the same
         // record. An observer returns before that.
         if !observer_mode {
-            persistence::refuse_older_vote_log(&vote_log_path, operator_vote_floor)
+            persistence::refuse_older_vote_log(&vote_log_path, start_floor)
                 .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
         }
         // Durability audit F6: a Profile-1 validator that lost its vote log
@@ -3157,7 +3181,7 @@ fn main() {
         if profile1_node && !observer_mode && !follower_mode {
             persistence::refuse_floor_for_lost_vote_log(
                 &vote_log_path,
-                operator_vote_floor,
+                start_floor,
                 snapshot.as_ref(),
             )
             .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
@@ -3178,6 +3202,9 @@ fn main() {
         }
         // The first write of a start that may sign. There is no way back for this
         // directory from here on, and no start without it.
+        floor_given
+            .record(&vote_log_path)
+            .map_err(|e| eyre::eyre!("refusing to start: the vote floor cannot be written: {e}"))?;
         if !observer_mode {
             persistence::record_started(&vote_log_path).map_err(|e| {
                 eyre::eyre!(
@@ -3190,7 +3217,7 @@ fn main() {
             persistence::begin_vote_floor_request(
                 &vote_log_path,
                 journal_state,
-                operator_vote_floor,
+                start_floor,
             )
             .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
         }
@@ -5273,14 +5300,40 @@ fn main() {
                 // member's: a floor given to it is checked as well.
                 if header_profile == N42HeaderProfile::Gov5H2
                     && !observer_mode
-                    && (!follower_mode || operator_vote_floor.is_some())
+                    && (!follower_mode || start_floor.is_some())
                 {
                     checked_start = persistence::check_stored_views(
                         &vote_log_path,
                         journal_state,
-                        operator_vote_floor,
+                        start_floor,
                         abstain_path,
                         || stored_views(&consensus_engine),
+                    )
+                    .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                }
+                let highest = || {
+                    if let Some(anchor) = cp1_anchor::Cp1Anchor::read(&data_dir)
+                        .map_err(|error| error.to_string())?
+                    {
+                        let head = full_node
+                            .provider
+                            .best_block_number()
+                            .map_err(|error| error.to_string())?;
+                        if head != anchor.pivot_number {
+                            return Err(format!(
+                                "the import ended at block {}, and the chain here is at block {head}: a node used this directory",
+                                anchor.pivot_number
+                            ));
+                        }
+                    }
+                    stored_views(&consensus_engine).map(|views| views.followed())
+                };
+                if floor_given.waits {
+                    given_floor::prove_given_floor(&vote_log_path, highest)
+                        .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                } else if only_validator_lost {
+                    given_floor::check_only_validator_followed_nothing(
+                        stored_views(&consensus_engine).map(|views| views.followed()),
                     )
                     .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
                 }
@@ -5298,7 +5351,7 @@ fn main() {
                 }
                 let vote_floor_plan = checked_start.hold(persistence::plan_vote_floor(
                     journal_state,
-                    operator_vote_floor,
+                    start_floor,
                     abstain_path,
                 ));
                 // An operator floor for a lost vote log beside a snapshot (a
@@ -5343,6 +5396,9 @@ fn main() {
                         info!(target: "n42::cli", vote_floor = floor, operator_floor = ?operator_vote_floor, cp1_q = ?cp1_q, journal = ?journal_state, "AM43: effective vote floor {floor}");
                     }
                     persistence::VoteFloorPlan::Abstain => {
+                        if given_floor::floor_from_reports_allowed() {
+                            consensus_engine.allow_floor_from_reports();
+                        }
                         // Unreadable: the reports alone bound the floor.
                         let stored = if header_profile == N42HeaderProfile::Gov5H2 {
                             stored_views(&consensus_engine)
@@ -7174,7 +7230,7 @@ mod am50_start_guard_tests {
         // A follower's floor too, but a follower without one starts as before.
         let guard: String = body[..stored].split_whitespace().collect();
         assert!(guard.ends_with(
-            "&&!observer_mode&&(!follower_mode||operator_vote_floor.is_some()){checked_start="
+            "&&!observer_mode&&(!follower_mode||start_floor.is_some()){checked_start="
         ));
         assert!(stored < body.find("persistence::plan_vote_floor(").unwrap());
         let journalled = body.find("vote_log.record_vote_floor(floor)").unwrap();
@@ -7190,6 +7246,37 @@ mod am50_start_guard_tests {
         let other: String = body[new_key..journalled].split_whitespace().collect();
         assert!(other.ends_with("}else{"), "{other}");
         assert!(body.find("persistence::journal_beside_snapshot(").unwrap() < refused);
+    }
+
+    /// A floor is decided on before anything is written; that the member waits with it is
+    /// the first write. It is held against what is stored before the wait begins, and only
+    /// the flag of this command lets a floor come from reports.
+    #[test]
+    fn a_given_floor_is_the_first_write_of_a_start() {
+        let source = include_str!("main.rs");
+        let code: String = source[..source.find("#[cfg(test)]").unwrap()]
+            .split_whitespace()
+            .collect();
+        let at = |part: &str| {
+            assert_eq!(code.matches(part).count(), 1, "{part}");
+            code.find(part).unwrap()
+        };
+        let order = [
+            at("persistence::classify_journal_at_start("),
+            at("letfloor_given=ifmay_wait{given_floor::given_floor_of_a_start("),
+            at("letstart_floor=floor_given.beside(operator_vote_floor);"),
+            at("floor_given.record(&vote_log_path)"),
+            at("persistence::record_started(&vote_log_path)"),
+            at("iffloor_given.waits{given_floor::prove_given_floor(&vote_log_path,highest)"),
+            at("persistence::VoteFloorPlan::Abstain=>{ifgiven_floor::floor_from_reports_allowed(){consensus_engine.allow_floor_from_reports();}"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        assert_eq!(code.matches("allow_floor_from_reports()").count(), 2);
+        assert!(at("given_floor::check_only_validator(") < order[3]);
+        at("elseifonly_validator_lost{given_floor::check_only_validator_followed_nothing(");
+        // After it the floor of the command is `start_floor`, none where the member waits.
+        let after = &code[order[2] + 60..];
+        assert_eq!(after.matches("operator_vote_floor").count(), 2, "the bound of an import, a log line");
     }
 
     /// Every start that may sign marks the directory after its journal checks and

@@ -131,6 +131,26 @@ as well. Nothing writes the file yet.
 
 Tests: `a_retired_directory_is_refused`, `an_unfinished_import_is_refused_first`, `cp1_init_refuses_every_file_of_a_node`.
 
+## Step 6b: a floor from the operator, and the flag for one from reports
+
+A floor above 0 waits like a collected one. `given_floor.rs` decides about it before anything is written, and that the member waits is the first write of the start (`vote_log.bin`, long form, field GIVEN). It is taken in three cases:
+
+1. The directory is new: no file that a node writes. What an import leaves is allowed, and the head must still be the one of the import. The floor is then held once against the views that are stored.
+2. The log says that the member waits with a given floor: the same or a higher one.
+3. The log holds a floor collected from reports: at or above the least floor.
+
+A lost record takes none: nothing here can check a floor against what the key signed. The refusal carries the way out, and `FLOOR_HELP` says how a floor is worked out. The only validator of a set signs at once in a directory without any trace of a view; everything else about a lost record is refused there.
+
+`--consensus.floor-from-reports` is for the command line only and is kept nowhere. Two places look at it: the one that asks for reports and the one that takes their floor.
+
+What counts against a given floor: an own message of any kind above it (the end then needs a commit above that message), and a lost message beside such an own one (then only a floor collected since ends the wait, also after a restart). A lost message of anybody else counts nothing: the floor lies above all that this key may have signed.
+
+In the network, while the engine waits: messages that name the own key come first in the queue of their peer, and the peer before the others; they take its places. Their signature is checked apart from the certificates, and twice if the check breaks off. If it breaks off again, the given floor ends nothing in this process. An own view that finds no room stays in one place, is offered in every turn, and holds back the answer that would end the wait. What a full peer sends is refused unread, so a copy from another peer still comes in; one line a minute names the peer and the count.
+
+This helps, it proves nothing: an own message that nobody sends again is not heard, and more than f members in this state stop the chain.
+
+Shared vectors: `lost-records` 7, `late-floor` 6, `start-commands` 1 to 3. Not run: the cases of a handover (no such command here), of the flag for a first start, and of own messages heard by a member with a complete record.
+
 ## State
 
-Steps 1 to 7 are done. Next: a floor from the operator that waits for a commit above it.
+Steps 1 to 7 are done. Next: the first start of a whole chain with a floor.

@@ -145,6 +145,7 @@ fn start(path: &Path, base_ms: u64) -> (Node, Arc<BlockJournal>) {
     engine.set_timeout_floor(record.last_timeout_view);
     match checked.hold(plan_vote_floor(checked.journal, None, true)) {
         VoteFloorPlan::Abstain => {
+            engine.allow_floor_from_reports();
             begin_abstention(&mut engine, log.as_ref(), path, 0, 0).unwrap();
         }
         VoteFloorPlan::Floor(floor) => engine.set_vote_floor(floor),

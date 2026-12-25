@@ -733,16 +733,16 @@ mod tests {
         assert!(journal.is_durable(&hash));
     }
 
-    /// The cases of `lost-records-late-floor-4.json` with an operator's floor and
+    /// The cases of `lost-records-late-floor-6.json` with an operator's floor and
     /// blocks on the disk: a floor at or below the view of a stored block is
     /// refused, and a block that was refused leaves no trace for the check.
     #[test]
     fn an_operator_floor_against_the_stored_blocks_of_the_late_floor_vectors() {
         let file: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../crates/n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-4.json"
+            "../../../crates/n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-6.json"
         ))
         .unwrap();
-        assert_eq!(file["schema"], "n42-v14-lost-records-late-floor-4");
+        assert_eq!(file["schema"], "n42-v14-lost-records-late-floor-6");
         let steps = |name: &str| {
             let vectors = file["vectors"].as_array().unwrap().iter();
             let mut found = vectors.filter(|vector| vector["name"] == name);

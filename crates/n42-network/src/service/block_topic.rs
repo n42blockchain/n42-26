@@ -434,7 +434,7 @@ impl NetworkService {
             }
             let id = id.clone();
             let block = Waiting { id, data, hash };
-            let _ = blocks.queues.push(peer, whose.is_some(), block);
+            let _ = blocks.queues.push(peer, whose.is_some(), block, false);
             self.run_block_checks();
         }
         None

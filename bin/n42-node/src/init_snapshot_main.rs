@@ -180,71 +180,24 @@ fn run(args: Args, runtime: reth_tasks::Runtime, env_names: &[String]) -> eyre::
     }
 }
 
-/// What a node writes into its data directory, by the name up to the first dot: the
-/// temporary files of these and the copies moved aside carry it too. CP1 writes into a
-/// directory with none of them. A lock, a certificate or a fork's evidence left there
-/// would be taken for the new node's own.
-const NODE_STATE_NAMES: &[&str] = &[
-    // What the key signed, and the certificates behind it.
-    "vote_log",
-    "vote_record_loss",
-    "vote_floor_request",
-    "signer_state",
-    // The key signs from another directory.
-    n42_consensus_service::persistence::RETIRED_FILE,
-    "locked_qc",
-    "view_entry",
-    "timeout_count",
-    "committed_head",
-    "waiting_commits",
-    "consensus_state",
-    // Halts and evidence.
-    "profile1_halt",
-    "fork-evidence",
-    "am50_restore_corruption",
-    "equivocations",
-    "evidence",
-    // Blocks, headers and state; the QMDB checkpoint, its base, WAL and replay files.
-    "gov5_qmdb_branches",
-    "blocks",
-    "native_headers",
-    "executed_fields",
-    "staking_state",
-    "attestation_store",
-    "certs",
-    "sbmt",
-    "twig",
-    "gov5-bootstrap",
-    "gov5-bootstrap-receipt",
-    "cp1-anchor",
-    "cp1-next-block",
-];
-
 /// The QMDB branch checkpoint the node opens (`main.rs`).
 const QMDB_CHECKPOINT: &str = "gov5_qmdb_branches.bin";
 
-/// Refuses a node directory that holds anything of [`NODE_STATE_NAMES`]. One that is
+/// Refuses a node directory that holds anything a node or an import writes. One that is
 /// not there yet is empty; one that cannot be read is refused.
 fn refuse_used_node_dir(dir: &Path) -> eyre::Result<()> {
-    let unreadable =
-        |error: std::io::Error| eyre::eyre!("the node data directory {}: {error}", dir.display());
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(unreadable(error)),
-    };
-    for entry in entries {
-        let name = entry.map_err(unreadable)?.file_name();
-        let name = name.to_string_lossy();
-        let stem = name.split('.').next().unwrap_or_default();
-        if NODE_STATE_NAMES.contains(&stem) {
-            return Err(eyre::eyre!(
-                "the node data directory {} already holds {name}; CP1 init needs an empty one",
-                dir.display()
-            ));
-        }
+    use n42_consensus_service::given_floor::{IMPORTED_NAMES, NODE_STATE_NAMES, first_file_of};
+    match first_file_of(dir, &[NODE_STATE_NAMES, IMPORTED_NAMES]) {
+        Ok(None) => Ok(()),
+        Ok(Some(name)) => Err(eyre::eyre!(
+            "the node data directory {} already holds {name}; CP1 init needs an empty one",
+            dir.display()
+        )),
+        Err(error) => Err(eyre::eyre!(
+            "the node data directory {}: {error}",
+            dir.display()
+        )),
     }
-    Ok(())
 }
 
 /// CP1 writes into a datadir whose stores do not exist yet.

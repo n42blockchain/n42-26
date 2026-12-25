@@ -1409,7 +1409,9 @@ fn an_abstention_does_not_end_by_a_conflicting_or_undecided_commit() {
             links_of(&store),
         ));
         let (mut engine, _rx) = engine_at(60, dir.path().join("vote_log.bin"), resolver);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
+        engine.allow_floor_from_reports();
         assert_eq!(engine.adopt_view_report_floor(72).unwrap(), Some(72));
         engine
             .process_event(ConsensusEvent::BlockImported(block))

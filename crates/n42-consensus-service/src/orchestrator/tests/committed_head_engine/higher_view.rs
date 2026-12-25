@@ -293,7 +293,9 @@ fn an_abstention_with_no_known_commit_waits_for_the_place_too() {
             MarkerResolver::new(marker, links_of(&store)).with_reseed(identity(), vset());
         let log = dir.path().join("vote_log.bin");
         let (mut engine, _rx) = engine_at(61, log, Arc::new(resolver));
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
+        engine.allow_floor_from_reports();
         assert_eq!(engine.adopt_view_report_floor(72).unwrap(), Some(72));
         let away =
             [main[1], main[2]].map(|hash| (hash, store.lock().unwrap().remove(&hash).unwrap()));
@@ -360,12 +362,14 @@ fn an_abstention_ends_only_with_a_commit_that_has_its_place() {
             log.record_vote_floor(n42_consensus::VOTE_FLOOR_UNKNOWN)
                 .unwrap();
             let mut member = start_with(dir.path(), 61, last.clone(), || links_of(&store));
+            member.0.engine.allow_floor_from_reports();
             member.0.engine.abstain_without_vote_floor();
             member
         };
         let away =
             [main[46], main[47]].map(|hash| (hash, store.lock().unwrap().remove(&hash).unwrap()));
         let (mut orch, mut _lanes) = begin();
+        orch.engine.allow_floor_from_reports();
         assert_eq!(orch.engine.adopt_view_report_floor(72).unwrap(), Some(72));
         import(&mut orch.engine, main[47], main[46]);
         commit(&mut orch.engine, 73, main[47]);

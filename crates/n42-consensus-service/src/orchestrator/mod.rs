@@ -7681,7 +7681,8 @@ impl ConsensusService {
                 ticket,
                 data,
                 all_checked,
-            } => self.note_arrivals_handed_up(ticket, data, all_checked),
+                own_checked,
+            } => self.note_arrivals_handed_up(ticket, data, all_checked, own_checked),
             NetworkEvent::BlobSidecarReceived { source: _, data } => {
                 self.handle_blob_sidecar(data);
             }
@@ -12040,7 +12041,7 @@ mod tests {
         assert_eq!(orch.execution_validated_head_view, 12);
     }
 
-    /// The last case of `lost-records-late-floor-4.json` (rule 5e iii): a child
+    /// The sixth case of `lost-records-late-floor-6.json` (rule 5e iii): a child
     /// whose header view is 0 or unreadable lifts no bound for its parent. With 0
     /// the bound of the child itself, here the certified view, stays in force. The
     /// unreadable child is refused as early as the decode. The floor that the
@@ -12048,10 +12049,10 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_child_without_a_view_lifts_no_bound_for_its_parent() {
         let file: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-4.json"
+            "../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-6.json"
         ))
         .unwrap();
-        let vector = file["vectors"].as_array().unwrap().last().unwrap();
+        let vector = &file["vectors"][5];
         assert_eq!(vector["name"], "a_child_without_a_view_lifts_no_bound");
         let certified = vector["steps"][1]["view"].as_u64().unwrap();
         let mut cases: Vec<(Option<u64>, u64, bool)> = vector["steps"][2]["pulls"]
@@ -12085,6 +12086,7 @@ mod tests {
             orch.el = Some(mock.clone());
             orch.async_finalize_fcu = false;
             orch.execution_validated_head_view = 0;
+            orch.engine.allow_floor_from_reports();
             orch.engine.abstain_without_vote_floor();
             let number = orch.head_block_number;
             let (r, r_rlp) = test_gov5_block_rlp(orch.head_block_hash, number + 1, parent_view);
@@ -12107,6 +12109,7 @@ mod tests {
             );
             orch.handle_h2_v4_gov5_block(peer, r_rlp, Some(r)).await;
             assert_eq!(mock.new_payload_hashes().contains(&r), stored, "{at}");
+            orch.engine.allow_floor_from_reports();
             let taken = orch.engine.adopt_view_report_floor(floor).unwrap().unwrap();
             assert!((floor..floor_below).contains(&taken), "{at}: floor {taken}");
         }

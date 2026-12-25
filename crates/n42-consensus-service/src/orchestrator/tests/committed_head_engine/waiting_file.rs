@@ -423,6 +423,7 @@ fn a_known_commit_above_the_view_does_not_put_off_the_first_snapshot() {
     let (probe, _) = engine_at(1, dir.path().join("p.bin"), Arc::new(Unasked));
     let last = qc(&probe, 60, main[45], true);
     let (mut orch, _lanes) = start_with(dir.path(), 61, last, || links_of(&store));
+    orch.engine.allow_floor_from_reports();
     orch.engine.abstain_without_vote_floor();
     let snapshot = dir.path().join("consensus_state.json");
     orch.state_file = Some(snapshot.clone());

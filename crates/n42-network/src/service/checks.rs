@@ -67,8 +67,24 @@ pub(super) struct Item {
     arrived: Instant,
     /// This node's own key signed it, as its check found.
     own: bool,
+    /// It names this node's key while the engine abstains, and the check of the signature
+    /// broke off: nobody knows whether this node signed it.
+    own_unknown: bool,
     arrival: Arrival,
 }
+
+/// Messages that name this node's key and were refused unread, from one peer.
+#[derive(Debug)]
+struct OwnRefused {
+    count: u64,
+    since: Instant,
+    /// Gossip of the peer is refused too, and nobody sees how much.
+    gossip: bool,
+    logged: Option<Instant>,
+}
+
+/// Peers with an [`OwnRefused`] of their own.
+const OWN_REFUSED_PEERS: usize = 1024;
 
 impl Item {
     /// The road as far as passing on goes: a message of a view already left
@@ -126,6 +142,10 @@ pub(super) struct MessageChecks {
     /// The highest view of a Timeout or NewView, and of another message, with
     /// this node's own signature that was shown to the engine.
     own_shown: [u64; 2],
+    /// The highest such view that found no room yet, with the first arrival that did not:
+    /// no ticket from then on is answered before it is shown.
+    own_unsent: [Option<(u64, Arrival)>; 2],
+    own_refused: HashMap<PeerId, OwnRefused>,
     /// The highest view that a checked certificate handed up leads to, while
     /// the engine abstains.
     cert_shown: u64,
@@ -175,6 +195,8 @@ impl NetworkService {
             charge_logged: HashMap::new(),
             connected_paused: HashSet::new(),
             own_shown: [0; 2],
+            own_unsent: [None, None],
+            own_refused: HashMap::new(),
             cert_shown: 0,
         });
         self.keep_unsent = true;
@@ -214,6 +236,7 @@ impl NetworkService {
         channel: libp2p::request_response::ResponseChannel<u8>,
     ) -> Result<(), libp2p::request_response::ResponseChannel<u8>> {
         if !self.has_room(&peer) {
+            self.note_own_refused(peer, Some(&envelope.message));
             return Err(channel);
         }
         let request = Request {
@@ -250,6 +273,7 @@ impl NetworkService {
             return Some(message);
         };
         if !self.has_room(&peer) {
+            self.note_own_refused(peer, Some(&message));
             metrics::counter!("n42_message_checks_direct_refused_total").increment(1);
             return None;
         }
@@ -277,6 +301,8 @@ impl NetworkService {
             return;
         };
         let member = checks.is_member(&peer);
+        // They count towards the places of the peer, and a false one is charged to it.
+        let urgent = checks.shows_own_view(&envelope.message);
         let item = Item {
             envelope,
             road,
@@ -286,9 +312,10 @@ impl NetworkService {
             request,
             arrived: Instant::now(),
             own: false,
+            own_unknown: false,
             arrival: self.arrivals.arrival(),
         };
-        match checks.queues.push(peer, member, item) {
+        match checks.queues.push(peer, member, item, urgent) {
             Admit::Queued => {}
             Admit::Cut => self.cut_peer(peer, "queue"),
             Admit::Pause => self.pause_member(peer),
@@ -313,7 +340,38 @@ impl NetworkService {
             tracing::error!(target: "n42::net::checks", %peer,
                 "ALARM: a configured member sends more consensus messages than can be checked; its gossip is refused until half of them are done (at most one line a minute)");
         }
+        self.note_own_refused(peer, None);
         self.swarm.behaviour_mut().gossipsub.blacklist_peer(&peer);
+    }
+
+    /// Notes for the log that a message that names this node's key was refused unread while
+    /// the engine abstains, or (`None`) that all gossip of `peer` is refused. Nothing notes
+    /// such a message as seen: another copy, or a repeat, still comes in.
+    fn note_own_refused(&mut self, peer: PeerId, message: Option<&H2Message>) {
+        let Some(checks) = self.message_checks.as_mut() else {
+            return;
+        };
+        let Some(me) = checks.marks.abstaining() else {
+            return;
+        };
+        if message.is_some_and(|message| claimed_signer(message) != Some(me))
+            || (checks.own_refused.len() >= OWN_REFUSED_PEERS
+                && !checks.own_refused.contains_key(&peer))
+        {
+            return;
+        }
+        let now = Instant::now();
+        let of_peer = checks.own_refused.entry(peer).or_insert(OwnRefused {
+            count: 0,
+            since: now,
+            gossip: false,
+            logged: None,
+        });
+        match message {
+            Some(_) => of_peer.count += 1,
+            None => of_peer.gossip = true,
+        }
+        checks.log_own_refused(now);
     }
 
     /// Refuses a stranger for good. What it left in its queue is still served.
@@ -429,7 +487,9 @@ impl NetworkService {
         {
             checks.ticked = now;
             checks.counted.prune(checks.marks.view());
+            checks.log_own_refused(now);
         }
+        self.show_unsent_own_views();
         // Blocks first: they leave workers to the messages, not the other way.
         self.keep_blocks_going();
         self.run_checks();
@@ -446,7 +506,10 @@ impl NetworkService {
         let checked = match found {
             Found::All(checked) => checked,
             Found::Panicked => {
-                work.2.arrival.not_checked();
+                match work.2.own_unknown {
+                    true => work.2.arrival.own_not_checked(),
+                    false => work.2.arrival.not_checked(),
+                }
                 Checked::BadCertificate
             }
             Found::Far(checked) => {
@@ -595,13 +658,39 @@ impl NetworkService {
             return;
         }
         let view = crate::gossipsub::profile1::h2_message_view(message);
-        let vote = own_vote(message);
-        if self.try_emit(NetworkEvent::OwnSignedView { view, vote }, true) == Backlogged::Kept {
-            if let Some(checks) = self.message_checks.as_mut() {
-                checks.own_shown[usize::from(vote)] = view;
+        let kind = usize::from(own_vote(message));
+        if let Some(checks) = self.message_checks.as_mut() {
+            match &mut checks.own_unsent[kind] {
+                Some((unsent, _)) => *unsent = view.max(*unsent),
+                empty => *empty = Some((view, item.arrival.same())),
             }
-        } else {
-            item.arrival.not_checked();
+        }
+        self.show_unsent_own_views();
+    }
+
+    /// Shows the engine what found no room before. Called in every turn.
+    fn show_unsent_own_views(&mut self) {
+        for kind in 0..2 {
+            let Some(checks) = self.message_checks.as_mut() else {
+                return;
+            };
+            let Some((view, _)) = &checks.own_unsent[kind] else {
+                continue;
+            };
+            let view = *view;
+            // The wait is over: its end came before this message did.
+            if checks.marks.abstaining().is_none() {
+                checks.own_unsent[kind] = None;
+                continue;
+            }
+            let vote = kind == 1;
+            let shown = self.try_emit(NetworkEvent::OwnSignedView { view, vote }, true);
+            if shown == Backlogged::Kept
+                && let Some(checks) = self.message_checks.as_mut()
+            {
+                checks.own_shown[kind] = view;
+                checks.own_unsent[kind] = None;
+            }
         }
     }
 
@@ -744,6 +833,32 @@ impl MessageChecks {
         }
     }
 
+    /// One line a minute for each peer.
+    fn log_own_refused(&mut self, now: Instant) {
+        if self.marks.abstaining().is_none() {
+            self.own_refused.clear();
+            return;
+        }
+        for (peer, refused) in &mut self.own_refused {
+            let early = refused
+                .logged
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(60));
+            if early || (refused.count == 0 && !refused.gossip) {
+                continue;
+            }
+            tracing::warn!(target: "n42::net::checks", %peer, count = refused.count,
+                more_by_gossip = refused.gossip,
+                since_seconds = now.duration_since(refused.since).as_secs(),
+                "messages that name this node's own key were refused unread: their peer has too many waiting; copies from others still come in (at most one line a minute for each peer)");
+            *refused = OwnRefused {
+                count: 0,
+                since: now,
+                gossip: self.queues.is_paused(peer),
+                logged: Some(now),
+            };
+        }
+    }
+
     /// Whether `message` claims this node's own signature in a view higher than
     /// any shown to the engine, which abstains.
     fn shows_own_view(&self, message: &H2Message) -> bool {
@@ -761,6 +876,17 @@ impl MessageChecks {
             && leads_to(message) > self.cert_shown.max(self.marks.view())
     }
 
+    #[cfg(test)]
+    pub(super) fn own_refused_count(&self, peer: &PeerId) -> Option<u64> {
+        self.own_refused.get(peer).map(|refused| refused.count)
+    }
+
+    /// Messages that wait before the others.
+    #[cfg(test)]
+    pub(super) fn waiting_own(&self) -> usize {
+        self.queues.urgent()
+    }
+
     pub(super) fn engine(&self) -> Engine {
         Engine {
             view: self.marks.view(),
@@ -775,41 +901,48 @@ impl MessageChecks {
         let abstaining = self.marks.abstaining();
         let more = self.may_show_more(&work.2.envelope.message);
         threads.run(move || {
-            let check = || {
-                let item = &work.2;
-                let message = &item.envelope.message;
-                let far = claimed_signer(message).is_some()
-                    && crate::gossipsub::profile1::h2_message_view(message)
-                        > engine_view.saturating_add(n42_consensus::FUTURE_VIEW_WINDOW);
-                let sender = if item.sender_checked {
-                    Checked::Good
-                } else {
-                    verifier.sender(&item.envelope)
-                };
-                let own = sender == Checked::Good
-                    && claimed_signer(message).is_some_and(|signer| abstaining == Some(signer));
-                let found = match sender {
-                    Checked::Good if far && !item.sender_checked => match more {
-                        true => Found::Far(verifier.certificates(&item.envelope)),
-                        false => Found::FarSender,
-                    },
-                    Checked::Good => Found::All(verifier.certificates(&item.envelope)),
-                    other => Found::All(other),
-                };
-                (found, own)
+            let item = &work.2;
+            let message = &item.envelope.message;
+            let names_own = abstaining.is_some() && claimed_signer(message) == abstaining;
+            let far = claimed_signer(message).is_some()
+                && crate::gossipsub::profile1::h2_message_view(message)
+                    > engine_view.saturating_add(n42_consensus::FUTURE_VIEW_WINDOW);
+            // The signature is a run of its own: when the certificates' check breaks off, it
+            // is known who signed. A message that may be this node's own gets a second try.
+            let signed = || match item.sender_checked {
+                true => Checked::Good,
+                false => verifier.sender(&item.envelope),
             };
-            // A panic must not keep the place of this check for ever.
-            let (found, own) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
-                .unwrap_or_else(|_| {
-                    metrics::counter!("n42_message_checks_panicked_total").increment(1);
-                    tracing::error!(target: "n42::net::checks", peer = %work.0,
-                        "the check of a consensus message panicked; the message is not used");
-                    (Found::Panicked, false)
-                });
-            work.2.own = own;
+            let certificates = || verifier.certificates(&item.envelope);
+            let sender = unbroken(&work.0, &signed)
+                .or_else(|| names_own.then(|| unbroken(&work.0, &signed)).flatten());
+            let found = match sender {
+                None => Found::Panicked,
+                Some(Checked::Good) if far && !item.sender_checked && !more => Found::FarSender,
+                Some(Checked::Good) => match unbroken(&work.0, &certificates) {
+                    None => Found::Panicked,
+                    Some(checked) if far && !item.sender_checked => Found::Far(checked),
+                    Some(checked) => Found::All(checked),
+                },
+                Some(other) => Found::All(other),
+            };
+            work.2.own = names_own && sender == Some(Checked::Good);
+            work.2.own_unknown = names_own && sender.is_none();
             let _ = done.send((work, found));
         });
     }
+}
+
+/// The outcome of `check`, `None` when it broke off: a panic must not keep the place of
+/// the check for ever.
+fn unbroken(peer: &PeerId, check: &dyn Fn() -> Checked) -> Option<Checked> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+        .inspect_err(|_| {
+            metrics::counter!("n42_message_checks_panicked_total").increment(1);
+            tracing::error!(target: "n42::net::checks", %peer,
+                "the check of a consensus message panicked");
+        })
+        .ok()
 }
 
 /// Whether a message of a signer votes (a proposer votes for its block) and may

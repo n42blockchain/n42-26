@@ -14164,6 +14164,7 @@ mod tests {
     #[test]
     fn am43_abstaining_node_signs_nothing() {
         let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         assert!(engine.is_abstaining());
         let block_hash = B256::repeat_byte(0x46);
@@ -14203,6 +14204,7 @@ mod tests {
 
         // Leader of a later view: no proposal either.
         let (mut leader, _, _, mut rx) = make_engine(4, 1);
+        leader.allow_floor_from_reports();
         leader.abstain_without_vote_floor();
         leader
             .process_event(ConsensusEvent::BlockReady(B256::repeat_byte(0x47), None))
@@ -14292,6 +14294,7 @@ mod tests {
         let (mut engine, sks, vs, _rx) = make_engine(4, 3);
         let log = Arc::new(RecordingVoteLog::default());
         engine.set_vote_log(log.clone());
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         assert_eq!(engine.adopt_view_report_floor(2).unwrap(), Some(2));
         commit_with_block(&mut engine, 2, &sks, &vs);
@@ -14324,6 +14327,7 @@ mod tests {
     fn the_abstention_ends_when_asked_over_what_was_handled() {
         let (mut engine, sks, vs, _rx) = make_engine(4, 3);
         engine.wait_for_arrived_messages();
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         engine.adopt_view_report_floor(2).unwrap();
         assert!(!engine.end_abstention(), "no commit yet");
@@ -14354,6 +14358,7 @@ mod tests {
     fn a_carried_certificate_is_covered_whatever_becomes_of_its_message() {
         for (view, good) in [(22, true), (30, true), (30, false)] {
             let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
+            engine.allow_floor_from_reports();
             engine.abstain_without_vote_floor();
             engine.adopt_view_report_floor(2).unwrap();
             let carried =
@@ -14390,6 +14395,7 @@ mod tests {
         let (view, me) = (31u64, 3u32);
         let run = |kind: usize, key: usize| {
             let (mut engine, sks, vs, _rx) = make_engine(4, me);
+            engine.allow_floor_from_reports();
             engine.abstain_without_vote_floor();
             engine.adopt_view_report_floor(2).unwrap();
             let sign = |message: &[u8]| sks[key].sign(message);
@@ -14448,6 +14454,7 @@ mod tests {
         // Member 3 leads view 7.
         for (proposer, own) in [(3u32, true), (1, false)] {
             let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+            engine.allow_floor_from_reports();
             engine.abstain_without_vote_floor();
             engine.adopt_view_report_floor(2).unwrap();
             let proposal = e7a_native_proposal(7, B256::repeat_byte(0x70), proposer, &sks);
@@ -14472,6 +14479,7 @@ mod tests {
     #[test]
     fn v14_1_the_block_of_the_commit_is_needed() {
         let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         engine.adopt_view_report_floor(2).unwrap();
         let block_hash = B256::repeat_byte(5);
@@ -14499,6 +14507,7 @@ mod tests {
     fn v14_1_a_commit_of_a_view_already_left_ends_the_abstention() {
         for by_decide in [true, false] {
             let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+            engine.allow_floor_from_reports();
             engine.abstain_without_vote_floor();
             engine.adopt_view_report_floor(2).unwrap();
             let block_hash = B256::repeat_byte(5);
@@ -14535,6 +14544,7 @@ mod tests {
     #[test]
     fn v14_1_a_commit_before_the_last_one_ends_the_abstention() {
         let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         engine.adopt_view_report_floor(2).unwrap();
         for view in [3u64, 4] {
@@ -14568,6 +14578,7 @@ mod tests {
         for lag in [1u64, 2, 30, 63, 64, 65, 100] {
             let (mut engine, sks, vs, _rx) = make_engine(4, 3);
             engine.wait_for_arrived_messages();
+            engine.allow_floor_from_reports();
             engine.abstain_without_vote_floor();
             engine.adopt_view_report_floor(2).unwrap();
             let commit = |engine: &mut ConsensusEngine, view: u64| {
@@ -14617,6 +14628,7 @@ mod tests {
     #[test]
     fn v14_1_the_commits_kept_while_abstaining_are_bounded() {
         let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         engine.adopt_view_report_floor(2).unwrap();
         for view in (3..=70u64).rev() {
@@ -14662,6 +14674,7 @@ mod tests {
         let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
         let log = Arc::new(NoLock::default());
         engine.set_vote_log(log.clone());
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         engine.adopt_view_report_floor(2).unwrap();
         // Every import comes one commit late.
@@ -14688,6 +14701,7 @@ mod tests {
     #[test]
     fn v14_1_the_high_qc_of_a_stale_tc_ends_the_abstention() {
         let (mut engine, sks, vs, _rx) = make_engine(4, 3);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         engine.adopt_view_report_floor(2).unwrap();
         let block_hash = B256::repeat_byte(5);
@@ -14718,6 +14732,7 @@ mod tests {
     fn v14_1_an_abstaining_leader_enters_by_the_tc_it_forms() {
         // Leader of view 2 is member 2.
         let (mut engine, sks, _, mut rx) = make_engine(4, 2);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         engine.on_timeout().unwrap();
         for sender in [0u32, 1, 3] {
@@ -14751,6 +14766,7 @@ mod tests {
         let (mut engine, _, _, _rx) = make_engine(4, 0);
         let log = Arc::new(RecordingVoteLog::default());
         engine.set_vote_log(log.clone());
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         engine.hold_votes_through(9).unwrap();
         assert!(engine.is_abstaining());
@@ -14766,6 +14782,7 @@ mod tests {
         for (floor, effective) in [(0, 16), (15, 16), (16, 16), (17, 17)] {
             // Leaders: 16 -> member 0, 17 -> 1, 18 -> 2; this node is 3.
             let (mut engine, sks, vs, mut rx) = make_engine(4, 3);
+            engine.allow_floor_from_reports();
             engine.abstain_without_vote_floor();
             let hash = |view: u64| B256::repeat_byte(view as u8);
             let qc = |view| build_test_prepare_qc(view, hash(view), &sks, &vs, &[0, 1, 2]);
@@ -14800,6 +14817,7 @@ mod tests {
     #[test]
     fn v14_1_view_report_floor_covers_a_view_whose_entry_failed() {
         let (mut engine, sks, vs, _rx) = make_engine_with_output_capacity(4, 3, 1);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         let qc = build_test_prepare_qc(15, B256::repeat_byte(15), &sks, &vs, &[0, 1, 2]);
         assert!(engine.adopt_view_report_qc(&qc).is_err());
@@ -14815,6 +14833,7 @@ mod tests {
     #[test]
     fn v14_1_view_report_qc_above_the_view_jumps_and_locks() {
         let (mut engine, sks, vs, mut rx) = make_engine(4, 0);
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         assert_eq!(engine.current_view(), 1);
         let far = build_test_prepare_qc(40, B256::repeat_byte(0x40), &sks, &vs, &[0, 1, 2]);

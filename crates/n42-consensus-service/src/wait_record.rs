@@ -20,6 +20,8 @@ const VERSION: u16 = 1;
 const SUM: std::ops::Range<usize> = 72..WAIT_BYTES;
 const BARRED: u8 = 1;
 const NEW_KEY: u8 = 2;
+const COLLECTED: u8 = 4;
+const UNPROVEN: u8 = 8;
 
 /// Why a member waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,10 @@ pub struct WaitRecord {
     pub barred: bool,
     /// The log said that the key starts new.
     pub new_key: bool,
+    /// [`Self::least`] is a floor collected from view reports, or lies above one.
+    pub collected: bool,
+    /// The given floor was not yet held against what is stored here.
+    pub unproven: bool,
     /// The floor that was given, 0 for none. Only this one lasts over a restart.
     pub given: u64,
     /// No floor lies below: earlier floors, the views known here, a floor collected
@@ -73,6 +79,34 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 
 impl WaitRecord {
+    /// The beginning of a wait: what the vote log held before, as the four fields of
+    /// `log`. No later floor lies below its floor, nor below a view signed in.
+    pub(crate) fn after(log: &[u8], new_key: bool) -> Self {
+        let [voted, committed, timeout, floor] = [0, 8, 16, 24].map(|at| u64_at(log, at));
+        let floor = match floor {
+            n42_consensus::VOTE_FLOOR_UNKNOWN => 0,
+            floor => floor,
+        };
+        let signed = voted.max(committed).max(timeout);
+        Self {
+            last_voted_view: voted,
+            last_commit_voted_view: committed,
+            last_timeout_view: timeout,
+            reason: match signed == 0 && floor > 0 {
+                true => WaitReason::NoSignature,
+                false => WaitReason::Lost,
+            },
+            barred: false,
+            new_key,
+            collected: false,
+            unproven: false,
+            given: 0,
+            least: floor.max(signed),
+            own_view: 0,
+            count: 0,
+        }
+    }
+
     pub(crate) fn encode(&self) -> [u8; WAIT_BYTES] {
         let mut bytes = [0; WAIT_BYTES];
         for (at, field) in [
@@ -90,7 +124,10 @@ impl WaitRecord {
         bytes[MARK].copy_from_slice(WAIT_MARK);
         bytes[40..42].copy_from_slice(&VERSION.to_le_bytes());
         bytes[42] = self.reason as u8;
-        bytes[43] = u8::from(self.barred) * BARRED + u8::from(self.new_key) * NEW_KEY;
+        bytes[43] = u8::from(self.barred) * BARRED
+            + u8::from(self.new_key) * NEW_KEY
+            + u8::from(self.collected) * COLLECTED
+            + u8::from(self.unproven) * UNPROVEN;
         bytes[68..72].copy_from_slice(&self.count.to_le_bytes());
         let sum = blake3::hash(&bytes[..SUM.start]);
         bytes[SUM].copy_from_slice(sum.as_bytes());
@@ -117,7 +154,7 @@ impl WaitRecord {
             _ => return Err(damaged("its reason is not known")),
         };
         if u64_at(bytes, FLOOR.start) != n42_consensus::VOTE_FLOOR_UNKNOWN
-            || bytes[43] & !(BARRED | NEW_KEY) != 0
+            || bytes[43] & !(BARRED | NEW_KEY | COLLECTED | UNPROVEN) != 0
         {
             return Err(damaged("a field has a value that is not known"));
         }
@@ -130,6 +167,8 @@ impl WaitRecord {
             reason,
             barred: bytes[43] & BARRED != 0,
             new_key: bytes[43] & NEW_KEY != 0,
+            collected: bytes[43] & COLLECTED != 0,
+            unproven: bytes[43] & UNPROVEN != 0,
             given: u64_at(bytes, 44),
             least: u64_at(bytes, 52),
             own_view: u64_at(bytes, 60),

@@ -69,6 +69,9 @@ impl ConsensusService {
         if self.h2_v4_identity.is_none()
             || !self.engine.is_abstaining()
             || self.engine.collected_floor().is_some()
+            // The operator's floor stands, or this start may not collect one.
+            || self.engine.given_floor().is_some()
+            || !self.engine.may_collect_floor()
         {
             return;
         }

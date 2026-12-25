@@ -215,7 +215,11 @@ impl ConsensusService {
     /// after the restart view is set and before anything is signed; an error
     /// refuses the start. A snapshot that is there stays, and an abstaining
     /// member, which signs nothing, writes none.
-    pub fn save_first_snapshot(&self) -> std::io::Result<()> {
+    pub fn save_first_snapshot(&mut self) -> std::io::Result<()> {
+        // One that waits with a given floor restarts on it, and nothing else writes it.
+        if self.engine.given_floor().is_some() {
+            return self.snapshot_before_vote_floor();
+        }
         if self.engine.is_abstaining() {
             return Ok(());
         }

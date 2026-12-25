@@ -78,10 +78,22 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// [`Self::raise_least_floor`] for a floor that a round of view reports gave.
+    fn collected_floor(&self, floor: u64) -> ConsensusResult<()> {
+        self.raise_least_floor(floor)
+    }
+
     /// A Vote, CommitVote or Proposal of this key for `view` came back during the wait: it
     /// ends only with a commit above `view`, after a restart too. MUST `fsync` before
     /// returning.
     fn raise_own_view(&self, _view: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    /// A message was lost that may have shown one of this key above a message of its own
+    /// that is known: the given floor counts no more, after a restart neither. MUST
+    /// `fsync` before returning.
+    fn bar_given_floor(&self) -> ConsensusResult<()> {
         Ok(())
     }
 

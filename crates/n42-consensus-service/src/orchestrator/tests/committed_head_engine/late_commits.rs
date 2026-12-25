@@ -1599,6 +1599,7 @@ fn a_commit_above_the_lock_is_in_the_file_by_each_road() {
             }
             "future timeout" => Some(timeout(engine, 72, found.clone())),
             "refused timeout" => {
+                engine.allow_floor_from_reports();
                 engine.abstain_without_vote_floor();
                 let ConsensusMessage::Timeout(mut wrong) = timeout(engine, 62, found.clone())
                 else {
@@ -1608,6 +1609,7 @@ fn a_commit_above_the_lock_is_in_the_file_by_each_road() {
                 Some(ConsensusMessage::Timeout(wrong))
             }
             _ => {
+                engine.allow_floor_from_reports();
                 engine.abstain_without_vote_floor();
                 Some(ConsensusMessage::Decide(Decide {
                     view,
@@ -1653,6 +1655,7 @@ async fn a_commit_without_a_place_is_in_the_file_by_each_road() {
             "stored header" => import(&mut orch.engine, main[47], main[46]),
             // Only a member that does not know what it signed looks at one it did not ask for.
             "sync reply" => {
+                orch.engine.allow_floor_from_reports();
                 orch.engine.abstain_without_vote_floor();
                 let block = n42_network::SyncBlock {
                     view,

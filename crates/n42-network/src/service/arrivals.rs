@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 struct Generation {
     /// A message of it was dropped before its certificates were looked at.
     unchecked: AtomicBool,
+    /// One that may be this node's own was dropped before its signature was looked at.
+    own_unchecked: AtomicBool,
 }
 
 /// Held by a message until it is handed up or dropped.
@@ -28,15 +30,34 @@ impl Arrival {
     pub(super) fn not_checked(&self) {
         self.0.unchecked.store(true, Ordering::Release);
     }
+
+    /// Another hold on the same generation.
+    pub(super) fn same(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    /// The same of one that may carry this node's own signature.
+    pub(super) fn own_not_checked(&self) {
+        self.0.own_unchecked.store(true, Ordering::Release);
+        self.not_checked();
+    }
 }
 
 impl Drop for Arrival {
     fn drop(&mut self) {
         // The thread that checked the message breaks off.
         if std::thread::panicking() {
-            self.not_checked();
+            self.own_not_checked();
         }
     }
+}
+
+/// What is said of a ticket.
+#[derive(Debug, PartialEq, Eq)]
+struct Done {
+    ticket: u64,
+    all_checked: bool,
+    own_checked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -60,9 +81,8 @@ impl Arrivals {
         self.tickets.push_back((ticket, closed));
     }
 
-    /// The oldest ticket when nothing of it waits any more, and whether all of
-    /// it was checked.
-    fn done(&mut self) -> Option<(u64, bool)> {
+    /// The oldest ticket when nothing of it waits any more.
+    fn done(&mut self) -> Option<Done> {
         let (_, generation) = self.tickets.front()?;
         if Arc::strong_count(generation) > 1 {
             return None;
@@ -70,19 +90,29 @@ impl Arrivals {
         let (ticket, generation) = self.tickets.pop_front()?;
         // Pairs with the release of the last `Arrival` on another thread.
         std::sync::atomic::fence(Ordering::Acquire);
-        Some((ticket, !generation.unchecked.load(Ordering::Acquire)))
+        Some(Done {
+            ticket,
+            all_checked: !generation.unchecked.load(Ordering::Acquire),
+            own_checked: !generation.own_unchecked.load(Ordering::Acquire),
+        })
     }
 }
 
 impl NetworkService {
     /// Answers the tickets that are done, on both event channels.
     pub(super) fn answer_tickets(&mut self) {
-        while let Some((ticket, all_checked)) = self.arrivals.done() {
+        while let Some(done) = self.arrivals.done() {
+            let Done {
+                ticket,
+                all_checked,
+                own_checked,
+            } = done;
             for data in [false, true] {
                 self.emit_last(NetworkEvent::ArrivalsHandedUp {
                     ticket,
                     data,
                     all_checked,
+                    own_checked,
                 });
             }
         }
@@ -112,6 +142,13 @@ mod tests {
     /// them was dropped unchecked.
     #[test]
     fn a_ticket_waits_for_what_came_before_it() {
+        let done = |ticket, checked| {
+            Some(Done {
+                ticket,
+                all_checked: checked,
+                own_checked: checked,
+            })
+        };
         let mut arrivals = Arrivals::default();
         let (first, second) = (arrivals.arrival(), arrivals.arrival());
         arrivals.mark(1);
@@ -120,7 +157,7 @@ mod tests {
         drop(first);
         assert_eq!(arrivals.done(), None);
         drop(second);
-        assert_eq!(arrivals.done(), Some((1, true)));
+        assert_eq!(arrivals.done(), done(1, true));
 
         arrivals.mark(2);
         assert_eq!(arrivals.done(), None);
@@ -129,8 +166,12 @@ mod tests {
             panic!("a check breaks off");
         });
         assert!(broken.join().is_err());
-        assert_eq!(arrivals.done(), Some((2, false)));
+        assert_eq!(arrivals.done(), done(2, false));
         arrivals.mark(3);
-        assert_eq!(arrivals.done(), Some((3, true)));
+        assert_eq!(arrivals.done(), done(3, true));
+        arrivals.arrival().not_checked();
+        arrivals.mark(4);
+        let of_another = arrivals.done().unwrap();
+        assert!(!of_another.all_checked && of_another.own_checked);
     }
 }

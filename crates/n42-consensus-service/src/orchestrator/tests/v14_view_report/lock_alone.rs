@@ -62,7 +62,7 @@ async fn a_member_whose_lock_lost_its_vote_record_keeps_the_lock_and_waits() {
         let asked = ticket(&mut member).expect("the end is due");
         for data in [false, true] {
             assert!(member.orch.engine.is_abstaining(), "{lost}");
-            member.orch.note_arrivals_handed_up(asked, data, true);
+            member.orch.note_arrivals_handed_up(asked, data, true, true);
         }
         member.orch.drive_abstention_end();
         assert!(!member.orch.engine.is_abstaining(), "{lost}");

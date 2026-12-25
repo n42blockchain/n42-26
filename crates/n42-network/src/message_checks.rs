@@ -777,16 +777,32 @@ pub enum Admit {
 /// delays only itself. A peer over its budget comes after the others, but one
 /// message in [`LAST_EVERY`] is from such peers, in turn: the first copy of a real message, whose id
 /// gossip has noted, may be among what it left, and must not wait for ever.
+///
+/// A message may be `urgent`: it comes before the others of its peer, and the peer before
+/// the others. It takes one of the peer's places like any other.
 #[derive(Debug)]
 pub struct PeerQueues<T> {
     /// Messages of others served while a peer over its budget waited.
     since_last: u8,
     caps: QueueCaps,
-    queues: HashMap<PeerId, (bool, VecDeque<T>)>,
+    queues: HashMap<PeerId, Waiting<T>>,
     turn: VecDeque<PeerId>,
     strangers: usize,
     paused: HashSet<PeerId>,
     resumed: Vec<PeerId>,
+}
+
+#[derive(Debug)]
+struct Waiting<T> {
+    member: bool,
+    urgent: VecDeque<T>,
+    others: VecDeque<T>,
+}
+
+impl<T> Waiting<T> {
+    fn len(&self) -> usize {
+        self.urgent.len() + self.others.len()
+    }
 }
 
 impl<T> PeerQueues<T> {
@@ -807,7 +823,7 @@ impl<T> PeerQueues<T> {
     }
 
     pub fn len(&self) -> usize {
-        self.queues.values().map(|(_, queue)| queue.len()).sum()
+        self.queues.values().map(Waiting::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -825,12 +841,19 @@ impl<T> PeerQueues<T> {
     /// Queues `item`, always, and says what to do with the peer. What a cut
     /// peer left is still served: among it may be the first copy of a real
     /// message, whose id gossip has noted.
-    pub fn push(&mut self, peer: PeerId, member: bool, item: T) -> Admit {
-        let (_, queue) = self.queues.entry(peer).or_insert_with(|| {
+    pub fn push(&mut self, peer: PeerId, member: bool, item: T, urgent: bool) -> Admit {
+        let queue = self.queues.entry(peer).or_insert_with(|| {
             self.turn.push_back(peer);
-            (member, VecDeque::new())
+            Waiting {
+                member,
+                urgent: VecDeque::new(),
+                others: VecDeque::new(),
+            }
         });
-        queue.push_back(item);
+        match urgent {
+            true => queue.urgent.push_back(item),
+            false => queue.others.push_back(item),
+        }
         let waiting = queue.len();
         if member {
             return if waiting >= self.caps.member && self.paused.insert(peer) {
@@ -850,7 +873,11 @@ impl<T> PeerQueues<T> {
     /// The next message: in turn over the peers that are not `last`, and over
     /// those when no other waits or their turn has come.
     pub fn pop(&mut self, last: impl Fn(&PeerId) -> bool) -> Option<(PeerId, bool, T)> {
-        let first = self.turn.iter().position(|peer| !last(peer));
+        let urgent = |peer: &PeerId| self.queues.get(peer).is_some_and(|q| !q.urgent.is_empty());
+        let mut in_turn = self.turn.iter();
+        let first = in_turn
+            .position(|peer| !last(peer) && urgent(peer))
+            .or_else(|| self.turn.iter().position(|peer| !last(peer)));
         let spent = self.turn.iter().position(last);
         let at = match (first, spent) {
             (Some(_), Some(spent)) if self.since_last + 1 >= LAST_EVERY => spent,
@@ -863,9 +890,12 @@ impl<T> PeerQueues<T> {
             self.since_last + 1
         };
         let peer = self.turn.remove(at)?;
-        let (member, queue) = self.queues.get_mut(&peer)?;
-        let member = *member;
-        let item = queue.pop_front()?;
+        let queue = self.queues.get_mut(&peer)?;
+        let member = queue.member;
+        let item = queue
+            .urgent
+            .pop_front()
+            .or_else(|| queue.others.pop_front())?;
         let left = queue.len();
         if left == 0 {
             self.queues.remove(&peer);
@@ -886,9 +916,15 @@ impl<T> PeerQueues<T> {
         std::mem::take(&mut self.resumed)
     }
 
+    /// Urgent messages that wait.
+    #[cfg(test)]
+    pub(crate) fn urgent(&self) -> usize {
+        self.queues.values().map(|queue| queue.urgent.len()).sum()
+    }
+
     /// Messages of `peer` that wait.
     pub fn waiting(&self, peer: &PeerId) -> usize {
-        self.queues.get(peer).map_or(0, |(_, queue)| queue.len())
+        self.queues.get(peer).map_or(0, Waiting::len)
     }
 }
 
@@ -1690,13 +1726,21 @@ mod tests {
         let mut queues = PeerQueues::new(caps);
         let (member, s1, s2) = (PeerId::random(), PeerId::random(), PeerId::random());
         for n in 0..3 {
-            assert_eq!(queues.push(member, true, n), Admit::Queued);
+            assert_eq!(queues.push(member, true, n, false), Admit::Queued);
         }
-        assert_eq!(queues.push(member, true, 3), Admit::Pause);
-        assert_eq!(queues.push(member, true, 4), Admit::Queued, "paused once");
-        assert_eq!(queues.push(s1, false, 10), Admit::Queued);
-        assert_eq!(queues.push(s1, false, 11), Admit::Cut);
-        assert_eq!(queues.push(s2, false, 12), Admit::Cut, "all strangers");
+        assert_eq!(queues.push(member, true, 3, false), Admit::Pause);
+        assert_eq!(
+            queues.push(member, true, 4, false),
+            Admit::Queued,
+            "paused once"
+        );
+        assert_eq!(queues.push(s1, false, 10, false), Admit::Queued);
+        assert_eq!(queues.push(s1, false, 11, false), Admit::Cut);
+        assert_eq!(
+            queues.push(s2, false, 12, false),
+            Admit::Cut,
+            "all strangers"
+        );
         for left in [4, 3] {
             queues.pop(|peer| *peer != member).unwrap();
             assert_eq!(queues.waiting(&member), left);
@@ -1717,11 +1761,11 @@ mod tests {
         let mut queues = PeerQueues::new(QueueCaps::default());
         let (flood, spent) = (PeerId::random(), PeerId::random());
         for n in 0..10 {
-            queues.push(spent, false, n);
+            queues.push(spent, false, n, false);
         }
         let mut served = 0;
         for n in 0..40 {
-            queues.push(flood, true, n);
+            queues.push(flood, true, n, false);
             let (peer, _, _) = queues.pop(|p| *p == spent).unwrap();
             served += usize::from(peer == spent);
         }
@@ -1735,10 +1779,10 @@ mod tests {
         let mut queues = PeerQueues::new(QueueCaps::default());
         let (a, b, bad) = (PeerId::random(), PeerId::random(), PeerId::random());
         for n in 0..3 {
-            queues.push(bad, true, n);
-            queues.push(a, true, n);
+            queues.push(bad, true, n, false);
+            queues.push(a, true, n, false);
         }
-        queues.push(b, true, 0);
+        queues.push(b, true, 0, false);
         let order: Vec<_> =
             std::iter::from_fn(|| queues.pop(|p| *p == bad).map(|(p, _, _)| p)).collect();
         assert_eq!(order, [a, b, a, bad, a, bad, bad]);
@@ -1770,5 +1814,25 @@ mod tests {
         assert_eq!(far.next(now + FAR_CHECK_EVERY), Some("next"));
         far.finished(1, 1200, false, now);
         assert_eq!(far.next(now + FAR_CHECK_EVERY), None);
+    }
+
+    /// An urgent message comes first, whoever brought it. A peer over its budget has its
+    /// turn as before, whatever it brought. It takes a place of the peer.
+    #[test]
+    fn an_urgent_message_comes_first() {
+        let (a, b, spent) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let mut queues = PeerQueues::new(QueueCaps {
+            member: 3,
+            ..QueueCaps::default()
+        });
+        queues.push(spent, true, 30, true);
+        queues.push(a, true, 10, false);
+        queues.push(b, true, 20, false);
+        queues.push(b, true, 21, false);
+        assert_eq!(queues.push(b, true, 22, true), Admit::Pause);
+        assert_eq!(queues.waiting(&b), 3);
+        let order: Vec<_> =
+            std::iter::from_fn(|| queues.pop(|peer| *peer == spent).map(|(_, _, n)| n)).collect();
+        assert_eq!(order, [22, 10, 20, 30, 21]);
     }
 }

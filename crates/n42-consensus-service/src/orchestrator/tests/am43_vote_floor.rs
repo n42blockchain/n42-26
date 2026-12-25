@@ -60,6 +60,7 @@ fn start(
         }
         VoteFloorPlan::Abstain => {
             log.record_vote_floor(VOTE_FLOOR_UNKNOWN).unwrap();
+            engine.allow_floor_from_reports();
             engine.abstain_without_vote_floor();
         }
         VoteFloorPlan::None => {}

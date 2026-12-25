@@ -30,7 +30,7 @@ fn commit_and_look(member: &mut Node, view: u64) {
     commit(member, view);
     if let Some(asked) = ticket(member) {
         for data in [false, true] {
-            member.orch.note_arrivals_handed_up(asked, data, true);
+            member.orch.note_arrivals_handed_up(asked, data, true, true);
         }
         member.orch.drive_abstention_end();
     }
@@ -45,6 +45,7 @@ async fn a_collected_floor_ends_no_wait_after_a_restart() {
     let mut member = started_in(dir.path()).unwrap();
     round_of(&mut member).await;
     // The next round of this process gave more than its certificates show.
+    member.orch.engine.allow_floor_from_reports();
     let floor = member.orch.engine.adopt_view_report_floor(70).unwrap();
     let floor = floor.expect("it waits");
     let wait = load_wait(&path).unwrap().expect("it waits");
@@ -152,6 +153,7 @@ fn a_collected_floor_is_taken_only_once_it_is_on_disk() {
     // The next start knows it, and nothing else here names such a view.
     drop(member);
     let mut member = started_in(dir.path()).unwrap();
+    member.orch.engine.allow_floor_from_reports();
     let next = member.orch.engine.adopt_view_report_floor(5).unwrap();
     assert_eq!(next, Some(70));
 }
@@ -252,7 +254,7 @@ fn a_damaged_wait_refuses_the_start() {
     }
     refused(&[&whole[..], &[0]].concat(), "105 bytes");
     // Whole, and yet not known: a later version, another reason, a bit without a meaning.
-    for (at, value) in [(40, 2), (42, 0), (42, 4), (43, 4)] {
+    for (at, value) in [(40, 2), (42, 0), (42, 4), (43, 16)] {
         let mut bytes = whole.clone();
         bytes[at] = value;
         let sum = blake3::hash(&bytes[..72]);

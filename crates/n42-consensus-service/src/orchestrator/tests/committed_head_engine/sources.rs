@@ -167,16 +167,19 @@ async fn a_known_commit_raises_the_floor_of_each_round() {
     let engine = &mut orch.engine;
     engine.set_committed_head_resolver(knows(qc(&probe, 90, main[47], true), &store));
     engine.wait_for_arrived_messages();
+    engine.allow_floor_from_reports();
     engine.abstain_without_vote_floor();
     for block in 46..=48 {
         import(engine, main[block], main[block - 1]);
     }
     for _ in 0..2 {
+        engine.allow_floor_from_reports();
         assert_eq!(engine.adopt_view_report_floor(72).unwrap(), Some(91));
         commit(engine, 73, main[46]);
         assert!(!engine.abstention_end_due());
         engine.give_up_collected_floor();
     }
+    engine.allow_floor_from_reports();
     assert_eq!(engine.adopt_view_report_floor(72).unwrap(), Some(91));
     commit(engine, 95, main[48]);
     assert!(engine.abstention_end_due());
@@ -201,11 +204,14 @@ async fn a_commit_by_any_way_ends_the_abstention_only_after_the_marks() {
         let (mut orch, (_commands, mut priority), _events) =
             waiting_member(ME, 60, lock, dir.path(), &store);
         orch.engine.wait_for_arrived_messages();
+        orch.engine.allow_floor_from_reports();
         orch.engine.abstain_without_vote_floor();
+        orch.engine.allow_floor_from_reports();
         assert_eq!(orch.engine.adopt_view_report_floor(72).unwrap(), Some(72));
         import(&mut orch.engine, main[46], main[45]);
         if second_round {
             orch.engine.give_up_collected_floor();
+            orch.engine.allow_floor_from_reports();
             assert_eq!(orch.engine.adopt_view_report_floor(72).unwrap(), Some(72));
         }
         if way == "known" {
@@ -241,7 +247,7 @@ async fn a_commit_by_any_way_ends_the_abstention_only_after_the_marks() {
             .expect("the marks are asked for");
         for data in [false, true] {
             assert!(orch.engine.is_abstaining(), "{way}");
-            orch.note_arrivals_handed_up(ticket, data, true);
+            orch.note_arrivals_handed_up(ticket, data, true, true);
             orch.drive_abstention_end();
         }
         assert!(!orch.engine.is_abstaining(), "{way}");

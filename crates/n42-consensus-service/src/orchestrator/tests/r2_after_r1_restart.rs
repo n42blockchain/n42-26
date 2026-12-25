@@ -2416,6 +2416,7 @@ fn start(me: u8, dir: &Path) -> Result<ConsensusService, String> {
     }
     engine.set_timeout_floor(record.last_timeout_view);
     if persistence::plan_vote_floor(journal, floor, true) == persistence::VoteFloorPlan::Abstain {
+        engine.allow_floor_from_reports();
         persistence::begin_abstention(&mut engine, &log, &vote_log, 0, view).unwrap();
     }
     let mut orch = service(engine, rx, &state);
@@ -2572,6 +2573,7 @@ fn an_abstaining_member_writes_no_first_snapshot() {
     let state = dir.path().join("consensus_state.json");
     let vote_log = dir.path().join("vote_log.bin");
     let (mut engine, rx) = engine_at(1, QuorumCertificate::genesis(), 0, 0, &vote_log);
+    engine.allow_floor_from_reports();
     engine.abstain_without_vote_floor();
     service(engine, rx, &state).save_first_snapshot().unwrap();
     assert!(!state.exists());
@@ -2592,6 +2594,7 @@ fn an_abstaining_member_has_a_snapshot_before_its_floor_and_never_beside_a_vote(
             commit_voted,
             &vote_log,
         );
+        engine.allow_floor_from_reports();
         engine.abstain_without_vote_floor();
         let written = service(engine, rx, &state).snapshot_before_vote_floor();
         let sound = voted.max(commit_voted) == 0;

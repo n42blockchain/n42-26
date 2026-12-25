@@ -8,7 +8,9 @@
 //! that come later are behind the marks and delay nothing. After an end that
 //! failed the question is asked anew.
 //!
-//! A message that was lost before it was checked cannot be handled any more: the
+//! A given floor lies above all that this key may have signed: what a lost message of
+//! another member showed is not needed, as long as no own message lies above the floor.
+//! Otherwise a message that was lost before it was checked cannot be handled any more: the
 //! collected floor is given up, and a new one is collected from a new round of
 //! view reports, after a pause. What a peer sent beyond its own places counts as
 //! not delivered and does not do this.
@@ -35,6 +37,8 @@ struct Open {
     /// Range replies that were being decoded when the data mark was handled.
     decoding: Option<Arc<()>>,
     all_checked: bool,
+    /// No message was lost of which nobody knows whether this key signed it.
+    own_checked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -92,9 +96,13 @@ impl ConsensusService {
         let Some(open) = self.arrivals.open.take() else {
             return;
         };
-        if !open.all_checked {
-            warn!(target: "n42::cl::rejoin", ticket = open.ticket, "abstaining: a message that had arrived was lost before it was checked; the vote floor is collected anew");
-            self.engine.give_up_collected_floor();
+        let barred = !open.all_checked && self.engine.lose_unchecked_message();
+        if !barred && !open.own_checked {
+            warn!(target: "n42::cl::rejoin", ticket = open.ticket, "abstaining: the signature of a message that names this node's own key could not be checked; the given floor ends nothing in this process, a restart checks anew");
+            self.engine.distrust_given_floor();
+            self.collect_view_reports_again();
+        } else if barred {
+            warn!(target: "n42::cl::rejoin", ticket = open.ticket, may_collect = self.engine.may_collect_floor(), "abstaining: a message that had arrived was lost before it was checked; the vote floor counts no more, only one collected anew from view reports does");
             self.collect_view_reports_again();
         } else if !self.engine.end_abstention() {
             self.arrivals.retry_at = Some(now + END_RETRY);
@@ -122,6 +130,7 @@ impl ConsensusService {
             data: false,
             decoding: None,
             all_checked: true,
+            own_checked: true,
         });
     }
 
@@ -154,7 +163,13 @@ impl ConsensusService {
     }
 
     /// A mark of the network was handled.
-    pub(super) fn note_arrivals_handed_up(&mut self, ticket: u64, data: bool, all_checked: bool) {
+    pub(super) fn note_arrivals_handed_up(
+        &mut self,
+        ticket: u64,
+        data: bool,
+        all_checked: bool,
+        own_checked: bool,
+    ) {
         let Some(open) = &mut self.arrivals.open else {
             return;
         };
@@ -166,6 +181,7 @@ impl ConsensusService {
             false => open.consensus = true,
         }
         open.all_checked &= all_checked;
+        open.own_checked &= own_checked;
     }
 
     /// A verified certificate leads to `view`: the floor of an abstaining

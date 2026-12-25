@@ -247,6 +247,7 @@ async fn an_import_while_abstaining_counts_for_a_later_floor() {
     for catch_up in [false, true] {
         let (f, gate) = v1();
         let mut orch = profile1_orchestrator(gate);
+        orch.engine.allow_floor_from_reports();
         orch.engine.abstain_without_vote_floor();
         let hash = n42_consensus::remember_gov5_native_header(&f.block2);
         let parent = Profile1Header::decode(&f.block2).unwrap().header.parent_hash;
@@ -256,6 +257,7 @@ async fn an_import_while_abstaining_counts_for_a_later_floor() {
             orch.record_eager_import_completion(hash, 1, parent, 2, false, None);
         }
         assert_eq!(orch.engine.current_view(), 1);
+        orch.engine.allow_floor_from_reports();
         let floor = orch.engine.adopt_view_report_floor(0).unwrap();
         assert_eq!(floor, Some(2), "catch-up: {catch_up}");
     }

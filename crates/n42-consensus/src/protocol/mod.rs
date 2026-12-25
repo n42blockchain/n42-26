@@ -27,7 +27,7 @@ pub mod view_timer_anchor;
 mod vote_floor;
 #[cfg(test)]
 mod vote_order_vector;
-pub use vote_floor::{NEW_DIRECTORY_HELP, START_OVER_HELP, waiting_for_a_commit};
+pub use vote_floor::{FLOOR_HELP, NEW_DIRECTORY_HELP, START_OVER_HELP, waiting_for_a_commit};
 mod voting;
 mod withheld;
 

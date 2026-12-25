@@ -23,6 +23,7 @@ use n42_primitives::consensus::{
 
 mod arrived;
 mod halts;
+mod given_floor;
 mod lock_alone;
 mod lost_records;
 mod new_key;
@@ -208,7 +209,15 @@ fn started_member_with(
     operator_floor: Option<u64>,
     journal: Option<Arc<crate::block_journal::BlockJournal>>,
 ) -> Node {
+    let given = crate::given_floor::given_floor_of_a_start(
+        vote_log_path,
+        classify_journal(vote_log_path).unwrap(),
+        operator_floor,
+    )
+    .unwrap();
+    let operator_floor = given.beside(operator_floor);
     let checked = floor_check(vote_log_path, operator_floor).unwrap();
+    given.record(vote_log_path).unwrap();
     let lock = load_durable_lock_record(vote_log_path).unwrap();
     let mut log = FileVoteLog::open(vote_log_path.to_path_buf()).unwrap();
     if let Some(journal) = journal {
@@ -230,6 +239,7 @@ fn started_member_with(
     }
     match checked.hold(plan_vote_floor(checked.journal, operator_floor, true)) {
         VoteFloorPlan::Abstain => {
+            engine.allow_floor_from_reports();
             begin_abstention(&mut engine, log.as_ref(), vote_log_path, 0, 0).unwrap();
         }
         VoteFloorPlan::Floor(floor) => {
@@ -447,9 +457,18 @@ fn started_in(dir: &std::path::Path) -> Result<Node, String> {
     started_with(dir, None)
 }
 
-/// Member 0 started on the files in `dir`, with the checks of `bin/n42-node` in
-/// their order; it collects when it abstains.
+/// [`started_by`] a command that allows a floor from view reports.
 fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<Node, String> {
+    started_by(dir, operator_floor, true)
+}
+
+/// Member 0 started on the files in `dir`, with the checks of `bin/n42-node` in
+/// their order; it collects when it abstains and its command allows that.
+fn started_by(
+    dir: &std::path::Path,
+    operator_floor: Option<u64>,
+    from_reports: bool,
+) -> Result<Node, String> {
     use crate::persistence as p;
     let text = |error: std::io::Error| error.to_string();
     let path = dir.join("vote_log.bin");
@@ -466,8 +485,12 @@ fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<No
     let journal = p::journal_beside_snapshot(journal, snapshot.as_ref());
     // The network service is told here.
     let may_abstain = !journal.rules_out_abstention();
+    let given = crate::given_floor::given_floor_of_a_start(&path, journal, operator_floor)
+        .map_err(text)?;
+    let operator_floor = given.beside(operator_floor);
     p::refuse_older_vote_log(&path, operator_floor).map_err(text)?;
     refuse_floor_for_lost_vote_log(&path, operator_floor, snapshot.as_ref()).map_err(text)?;
+    given.record(&path).map_err(text)?;
     p::begin_vote_floor_request(&path, journal, operator_floor).map_err(text)?;
     let log = Arc::new(FileVoteLog::open(path.clone()).map_err(text)?);
     let record = load_vote_log(&path).map_err(text)?;
@@ -482,6 +505,7 @@ fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<No
         })
     })
     .map_err(text)?;
+    crate::given_floor::prove_given_floor(&path, || Ok(0)).map_err(text)?;
     let genesis = QuorumCertificate::genesis;
     let (snapshot_lock, committed) = snapshot.map_or_else(
         || (genesis(), genesis()),
@@ -508,6 +532,9 @@ fn started_with(dir: &std::path::Path, operator_floor: Option<u64>) -> Result<No
     p::refuse_signing_with_a_lock_alone(lock_alone, plan).map_err(text)?;
     match plan {
         VoteFloorPlan::Abstain => {
+            if from_reports {
+                engine.allow_floor_from_reports();
+            }
             begin_abstention(&mut engine, log.as_ref(), &path, 0, view).map_err(text)?;
         }
         VoteFloorPlan::Floor(floor) => {
@@ -583,7 +610,7 @@ async fn v14_1_a_kill_between_the_first_snapshot_and_the_floor_collects_again() 
         assert_eq!(load_vote_log(&path).unwrap().vote_floor, VOTE_FLOOR_UNKNOWN);
         for data in [false, true] {
             assert!(member.orch.engine.is_abstaining());
-            member.orch.note_arrivals_handed_up(asked, data, true);
+            member.orch.note_arrivals_handed_up(asked, data, true, true);
             member.orch.drive_abstention_end();
         }
         assert!(!member.orch.engine.is_abstaining());
@@ -607,7 +634,7 @@ async fn v14_1_a_dropped_floor_is_collected_again_beside_the_first_snapshot() {
         commit(&mut member, 8);
         let asked = ticket(&mut member).expect("the end is due");
         for data in [false, true] {
-            member.orch.note_arrivals_handed_up(asked, data, data);
+            member.orch.note_arrivals_handed_up(asked, data, data, true);
         }
         member.orch.drive_abstention_end();
         assert_eq!((collected(&member), recorded()), (None, VOTE_FLOOR_UNKNOWN));
@@ -635,7 +662,7 @@ async fn v14_1_a_dropped_floor_is_collected_again_beside_the_first_snapshot() {
         commit(&mut member, 23);
         let asked = ticket(&mut member).expect("the end is due");
         for data in [false, true] {
-            member.orch.note_arrivals_handed_up(asked, data, true);
+            member.orch.note_arrivals_handed_up(asked, data, true, true);
         }
         member.orch.drive_abstention_end();
         assert!(!member.orch.engine.is_abstaining());
@@ -1053,6 +1080,7 @@ async fn v14_1_an_abstaining_start_beside_a_snapshot_collects_its_floor() {
         snapshot.last_commit_voted_view,
         log.clone(),
     );
+    engine.allow_floor_from_reports();
     engine.abstain_without_vote_floor();
     let mut requester = node(engine, output_rx);
     assert!(with_floor().is_err(), "a stop here does not open the way");
@@ -1661,6 +1689,8 @@ async fn v14_1_an_operator_floor_is_silent_until_reached_and_then_survives_resta
     let dir = tempfile::tempdir().unwrap();
     let path = log_of(&dir, 1);
     let nonce = B256::repeat_byte(0x5a);
+    // A key that is new here; the floor rises before its first signature.
+    drop(tenure8_member(1, &path, Some(0)));
     let mut member = tenure8_member(1, &path, Some(24));
     let engine = &mut member.orch.engine;
     engine.adopt_view_report_qc(&vote_qc(9)).unwrap();
@@ -1831,7 +1861,7 @@ async fn v14_1_a_whole_chain_with_empty_logs_beside_snapshots_waits_for_new_dire
     let dir = tempfile::tempdir().unwrap();
     for i in [0, 1, 3] {
         let mut node = tenure8_member(i, &log_of(&dir, i), Some(9));
-        assert_eq!(offer_after_tc(&mut node, &tc9, block), [(16, block)]);
+        assert_eq!(offer_after_tc(&mut node, &tc9, block), [], "it waits with it");
     }
 }
 
@@ -1842,9 +1872,7 @@ async fn v14_1_a_whole_chain_with_empty_logs_beside_snapshots_waits_for_new_dire
 #[tokio::test]
 async fn v14_1_a_new_chain_that_waited_takes_no_floor_beside_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();
-    let genesis = QuorumCertificate::genesis();
-    let tc9 = quorum_tc(9, [0, 1, 2], genesis.clone());
-    let mut nodes = Vec::new();
+    let tc9 = quorum_tc(9, [0, 1, 2], QuorumCertificate::genesis());
     for i in 0..N {
         let path = log_of(&dir, i);
         let mut waiting = tenure8_member(i, &path, None);
@@ -1870,54 +1898,22 @@ async fn v14_1_a_new_chain_that_waited_takes_no_floor_beside_a_snapshot() {
             let error = floor_check(&path, Some(floor)).unwrap_err().to_string();
             assert!(error.contains("least accepted floor is 17"), "{error}");
         }
-        nodes.push(tenure8_member(i, &path, Some(17)));
-    }
-    let block = B256::repeat_byte(0xA1);
-    let tc16 = quorum_tc(16, [0, 1, 2], genesis);
-    for (i, node) in nodes.iter_mut().enumerate() {
-        assert!(!node.orch.engine.is_abstaining());
-        // Member 2 leads view 16, member 3 view 24.
-        if i != 2 {
-            assert_eq!(offer_after_tc(node, &tc9, block), [], "below the floor");
-        }
-        if i != 3 {
-            assert_eq!(offer_after_tc(node, &tc16, block), [(24, block)]);
-        }
-    }
-}
-
-/// Every member sends a Timeout and gets those of the others.
-fn time_out_together(nodes: &mut [Node]) {
-    let mut timeouts = Vec::new();
-    for node in nodes.iter_mut() {
-        while node.orch.output_rx.try_recv().is_ok() {}
-        node.orch.engine.on_timeout().unwrap();
-        while let Ok(output) = node.orch.output_rx.try_recv() {
-            if let EngineOutput::BroadcastMessage(message @ ConsensusMessage::Timeout(_)) = output {
-                timeouts.push((node.orch.engine.my_index(), message));
-            }
-        }
-    }
-    assert_eq!(timeouts.len(), nodes.len());
-    for node in nodes {
-        for (sender, message) in &timeouts {
-            if *sender != node.orch.engine.my_index() {
-                // The fourth comes after the TC.
-                let _ = node
-                    .orch
-                    .engine
-                    .process_event(ConsensusEvent::Message(message.clone()));
-            }
+        // Without the snapshot it is a used directory all the same.
+        let journal = classify_journal(&path).unwrap();
+        for floor in [17, 1_000] {
+            let refused =
+                crate::given_floor::given_floor_of_a_start(&path, journal, Some(floor));
+            assert!(refused.is_err(), "{floor}");
         }
     }
 }
 
 /// The members waited up to view 16 and signed Timeouts; TC(9) made of them is still
-/// valid. All start over in new data directories. With one common floor 17 nobody
-/// votes in view 16, nobody reports before it entered a view above the floor, and the
-/// members' own Timeouts take the chain to view 24, where it goes on.
+/// valid. All start over in new data directories. With floor 0 there a member could be
+/// taken into view 16 and vote. With one common floor 17 nobody votes there, and nobody
+/// signs anything at all: every member waits for a commit.
 #[tokio::test]
-async fn v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor() {
+async fn v14_1_a_chain_with_a_common_floor_alone_waits() {
     let genesis = QuorumCertificate::genesis();
     let old_tc = quorum_tc(9, [0, 1, 2], genesis.clone());
     let block = B256::repeat_byte(0xA1);
@@ -1942,23 +1938,16 @@ async fn v14_1_a_chain_starts_over_in_new_directories_with_a_common_floor() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     nodes.insert(1, tenure8_member(1, &path, Some(17)));
 
-    for (view, next) in [(1, 8), (8, 16), (16, 24)] {
-        for node in nodes.iter_mut() {
-            assert_eq!(node.orch.engine.current_view(), view);
-            assert_eq!(answer(node, asker, nonce).await, None, "view {view}");
-        }
-        time_out_together(&mut nodes);
-        for node in &nodes {
-            assert_eq!(node.orch.engine.current_view(), next);
-        }
-    }
-    // Member 3 leads view 24; the other three are a quorum.
-    assert_eq!(nodes[3].orch.engine.may_propose(24), Ok(()));
-    for node in &mut nodes[..3] {
-        assert_eq!(offer(node, 24, &genesis, block), [(24, block)]);
-    }
+    // With the floor alone every member waits, and nobody makes the commit.
     for node in nodes.iter_mut() {
-        assert!(answer(node, asker, nonce).await.is_some());
+        let view = node.orch.engine.current_view();
+        while node.orch.output_rx.try_recv().is_ok() {}
+        node.orch.engine.on_timeout().unwrap();
+        while let Ok(output) = node.orch.output_rx.try_recv() {
+            assert!(!matches!(output, EngineOutput::BroadcastMessage(_)));
+        }
+        assert_eq!(node.orch.engine.current_view(), view);
+        assert_eq!(answer(node, asker, nonce).await, None);
     }
 }
 

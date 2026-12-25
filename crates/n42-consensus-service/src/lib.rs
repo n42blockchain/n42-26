@@ -28,6 +28,7 @@ pub mod journal_bodies;
 pub mod mem_stats;
 pub mod message_verifier;
 pub mod native_header_store;
+pub mod given_floor;
 pub mod h2_finality;
 pub mod ingest;
 pub mod net_port;

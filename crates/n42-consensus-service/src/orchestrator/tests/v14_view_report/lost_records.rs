@@ -1,10 +1,17 @@
 //! The shared vectors for members that start without a vote record, schema
-//! `n42-v14-lost-records-5`; the file is a byte-exact copy of
-//! `vectors-next/lost-records-5.json`. Every step runs against this node's
+//! `n42-v14-lost-records-7`; the file is a byte-exact copy of
+//! `lost-records-7.json` of the shared set. Every step runs against this node's
 //! engine, its responder and its requester. `lost-records-view-1-2.json` holds the two
 //! cases of rule 5b, a vote and a Timeout in view 1, and
-//! `lost-records-late-floor-4.json` those of rule 5e, a floor that comes after a
+//! `lost-records-late-floor-6.json` those of rule 5e, a floor that comes after a
 //! certificate, or while the member enters its view.
+//!
+//! Where a vector gives an operator's floor on a lost record, this client refuses it with
+//! the way out, a new directory with that floor, and the vector goes on there. The views
+//! that the member had reached before are not known in it.
+
+#[path = "start_commands.rs"]
+mod start_commands;
 
 use super::*;
 use crate::block_journal::BlockJournal;
@@ -14,15 +21,15 @@ use sha2::{Digest, Sha256};
 
 const VECTORS: &str =
     include_str!("../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records.json");
-const VECTORS_SHA256: &str = "554d60718c0b5223a366ac59a58c7024948724d9b8accf5615b358a2421aed25";
+const VECTORS_SHA256: &str = "f1964ea84b107506414637eb70cf71d387bc7d618f84f9eafc22a0e0706a41d3";
 const VIEW_1: &str = include_str!(
     "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-view-1-2.json"
 );
 const VIEW_1_SHA256: &str = "fa693fd06c3d841d2d664fc8d8edd12c195fd3cf9f94ac48e3baf9215cea1b03";
 const LATE_FLOOR: &str = include_str!(
-    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-4.json"
+    "../../../../../n42-network/tests/fixtures/v14-lost-records/lost-records-late-floor-6.json"
 );
-const LATE_FLOOR_SHA256: &str = "46337f7175d2dd0a80080010d942a4e22e182b2812d4343de6a393879c4f35b4";
+const LATE_FLOOR_SHA256: &str = "285d32cb4ef851e2dbdbf563f9f601b3237c1cea509f4614f9d75cd567ebf342";
 
 fn block(name: &str) -> B256 {
     match name {
@@ -33,6 +40,8 @@ fn block(name: &str) -> B256 {
         "C" => B256::repeat_byte(0xC3),
         "D" => B256::repeat_byte(0xD4),
         "E" => B256::repeat_byte(0xE5),
+        "F" => B256::repeat_byte(0xF6),
+        "L" => B256::repeat_byte(0x17),
         other => panic!("unknown block {other}"),
     }
 }
@@ -117,6 +126,7 @@ fn has_block(node: &mut Node, journal: &BlockJournal, name: &str) {
         "C" => (block("P"), 2, 32),
         "D" => (block("C"), 3, 33),
         "E" => (block("D"), 4, 41),
+        "L" => (block("P"), 2, 32),
         other => panic!("no lineage of {other}"),
     };
     let data = execution(parent, block(name), number, 1);
@@ -160,11 +170,19 @@ async fn run(vector: &Value) {
             }
         })
         .collect();
+    let given = |path: &std::path::Path, floor| {
+        let journal = classify_journal(path).unwrap();
+        crate::given_floor::given_floor_of_a_start(path, journal, Some(floor))
+            .map_err(|error| error.to_string())
+    };
     let steps = vector["steps"].as_array().unwrap();
     // The vectors on the end of the abstention: member 1 keeps its blocks.
     let keeps_blocks = steps.iter().any(|step| step["has_block"].is_string());
     let mut journal = None;
     let mut held: Vec<&str> = Vec::new();
+    let mut paths: Vec<_> = (0..N).map(|i| log_of(&dir, i)).collect();
+    // The members whose floor was refused, and who went on in a new directory.
+    let mut moved = [false; N as usize];
 
     for (number, step) in vector["steps"].as_array().unwrap().iter().enumerate() {
         let at = format!("{name}, step {number}: {step}");
@@ -185,16 +203,33 @@ async fn run(vector: &Value) {
         }
 
         let member = step["member"].as_u64().unwrap() as usize;
-        let path = log_of(&dir, member as u8);
+        if let Some(floor) = step["operator_floor"].as_u64()
+            && let Err(refused) = given(&paths[member], floor)
+        {
+            assert_eq!(step["may_be_refused"], true, "{at}: {refused}");
+            assert!(refused.contains("new data directory"), "{at}: {refused}");
+            drop(nodes[member].take());
+            drop(journal.take());
+            paths[member] = log_of(&dir, member as u8 + 10);
+            moved[member] = true;
+            held.clear();
+        }
+        let path = paths[member].clone();
         let starts = step["loses_record"] == true
             || step["restarts"] == true
             || step["operator_floor"].is_u64();
         if keeps_blocks && starts {
-            let node = nodes[member].take().unwrap();
+            let node = nodes[member].take();
             drop(journal.take());
-            match step["loses_record"] == true {
-                true => lose_record(node, &path),
-                false => drop(node),
+            if step["loses_record"] == true {
+                lose_record(node.unwrap(), &path);
+            } else {
+                drop(node);
+            }
+            if step["operator_floor"].is_u64() {
+                // The floor is given before the block journal is opened.
+                let floor = step["operator_floor"].as_u64();
+                drop(tenure8_member(member as u8, &path, floor));
             }
             let (mut node, blocks) = with_journal(&path, step["operator_floor"].as_u64());
             // The vector goes on without giving the blocks again: the start
@@ -214,6 +249,7 @@ async fn run(vector: &Value) {
             held.push(name);
         } else if let Some(given) = step["collected_floor"].as_u64() {
             let engine = &mut nodes[member].as_mut().unwrap().orch.engine;
+            engine.allow_floor_from_reports();
             engine.adopt_view_report_floor(given).unwrap();
         } else if let Some(start) = step["restarts_with"].as_object() {
             // A start with a vote record, in a view above its certificate.
@@ -241,7 +277,16 @@ async fn run(vector: &Value) {
             drop(nodes[member].take());
             std::fs::remove_file(&path).unwrap();
             for start in step["starts"].as_array().unwrap() {
-                let checked = floor_check(&path, start["floor"].as_u64());
+                let floor = start["floor"].as_u64().unwrap();
+                if let Err(refused) = given(&path, floor) {
+                    let allowed = start["accepted"] == false || start["may_be_refused"] == true;
+                    assert!(
+                        allowed && refused.contains("new data directory"),
+                        "{refused}"
+                    );
+                    continue;
+                }
+                let checked = floor_check(&path, Some(floor));
                 assert_eq!(json!(checked.is_ok()), start["accepted"], "{at}: {start}");
                 if let Err(error) = checked {
                     let least = step["disk_shows_view"].as_u64().unwrap() + 1;
@@ -256,11 +301,10 @@ async fn run(vector: &Value) {
             drop(nodes[member].take());
             nodes[member] = Some(tenure8_member(member as u8, &path, Some(floor)));
             let engine = &nodes[member].as_ref().unwrap().orch.engine;
-            assert_eq!(
-                (engine.is_abstaining(), engine.vote_floor()),
-                (false, floor),
-                "{at}"
-            );
+            match engine.is_abstaining() {
+                true => assert_eq!(engine.given_floor(), Some(floor), "{at}"),
+                false => assert_eq!(engine.vote_floor(), floor, "{at}"),
+            }
         } else if let Some(offered) = step["offered"].as_str() {
             // Blocks A and B are offered in view 1, or in the view TC(9) enters.
             let node = nodes[member].as_mut().unwrap();
@@ -279,7 +323,9 @@ async fn run(vector: &Value) {
             assert_eq!(votes, expected, "{at}");
         } else if let Some(signs) = step.get("signs") {
             let node = nodes[member].as_mut().unwrap();
-            assert_eq!(Some(node.orch.engine.current_view()), view, "{at}");
+            if !(signs.is_null() && moved[member]) {
+                assert_eq!(Some(node.orch.engine.current_view()), view, "{at}");
+            }
             let before = node.orch.engine.signed_watermark();
             let sent = timer_expires(node);
             let after = node.orch.engine.signed_watermark();
@@ -359,6 +405,7 @@ async fn r52_a_block_persisted_between_two_tries_ends_the_abstention() {
     let path = log_of(&dir, 1);
     lose_record(tenure8_member(1, &path, Some(0)), &path);
     let (mut node, journal) = with_journal(&path, None);
+    node.orch.engine.allow_floor_from_reports();
     node.orch.engine.adopt_view_report_floor(2).unwrap();
     has_block(&mut node, &journal, "P");
     journal.ensure_durable(block("P")).unwrap();
@@ -376,12 +423,10 @@ async fn r52_a_block_persisted_between_two_tries_ends_the_abstention() {
     assert!(!node.orch.engine.is_abstaining());
 }
 
-/// The fourth case covers the trace rule (`check_stored_views`), not the rest of
-/// a start: beside a snapshot every floor is refused before it.
 #[tokio::test]
 async fn v14_1_lost_records_vectors() {
-    let vectors = vectors(VECTORS, VECTORS_SHA256, "n42-v14-lost-records-5");
-    assert_eq!(vectors.len(), 10);
+    let vectors = vectors(VECTORS, VECTORS_SHA256, "n42-v14-lost-records-7");
+    assert_eq!(vectors.len(), 12);
     for vector in vectors {
         run(&vector).await;
     }
@@ -454,6 +499,10 @@ async fn v14_1_a_floor_above_view_1_is_a_way_out() {
             assert!(error.contains("least accepted floor is 2"), "{error}");
         }
 
+        // Nor is a higher one taken here. In a new directory the member waits with it.
+        let journal = classify_journal(&path).unwrap();
+        assert!(crate::given_floor::given_floor_of_a_start(&path, journal, Some(floor)).is_err());
+        let path = log_of(&dir, index + 10);
         let mut member = tenure8_member(index, &path, Some(floor));
         assert_eq!(member.orch.engine.current_view(), 1);
         if index == 0 {
@@ -463,30 +512,15 @@ async fn v14_1_a_floor_above_view_1_is_a_way_out() {
         }
         prepare_view_1(&mut member);
         assert_eq!(member.orch.engine.last_commit_voted_view(), 0);
-        while member.orch.output_rx.try_recv().is_ok() {}
-        // Timeout(1) goes out below the floor (AM43).
-        member.orch.engine.on_timeout().unwrap();
-        let sent: Vec<_> = std::iter::from_fn(|| member.orch.output_rx.try_recv().ok()).collect();
-        assert!(sent.iter().any(|output| matches!(
-            output,
-            EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(timeout)) if timeout.view == 1
-        )));
-        assert!(!sent.iter().any(|output| matches!(
-            output,
-            EngineOutput::SendToValidator(
-                _,
-                ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)
-            )
-        )));
-
+        assert!(timer_expires(&mut member).is_empty(), "no Timeout either");
+        let tc = quorum_tc(9, [0, 1, 2], vote_qc(1));
+        assert_eq!(offer_after_tc(&mut member, &tc, block("B")), []);
         let (asker, nonce) = (PeerId::random(), B256::repeat_byte(7));
         assert_eq!(answer(&mut member, asker, nonce).await, None);
-        let tc = quorum_tc(9, [0, 1, 2], vote_qc(1));
-        assert_eq!(
-            offer_after_tc(&mut member, &tc, block("B")),
-            [(16, block("B"))]
-        );
-        assert!(answer(&mut member, asker, nonce).await.is_some());
+        // A commit above the floor ends the wait.
+        commit(&mut member, 17);
+        assert!(!member.orch.engine.is_abstaining());
+        assert!(!timer_expires(&mut member).is_empty());
     }
 }
 
@@ -590,8 +624,8 @@ fn files_beside(vote_log_path: &std::path::Path) -> Vec<(std::path::PathBuf, Vec
 }
 
 /// Rule 5e on the two roads a floor can take here after the certificate: a start
-/// with an operator floor on what the abstaining member wrote (refused at or below
-/// the view it was in), and the floor of the view reports in the running engine
+/// with an operator floor on what the abstaining member wrote (refused, and the floor
+/// taken in a new directory), and the floor of the view reports in the running engine
 /// (raised to that view).
 ///
 /// In the second vector the floor comes while the view is being entered. The engine
@@ -601,17 +635,16 @@ fn files_beside(vote_log_path: &std::path::Path) -> Vec<(std::path::PathBuf, Vec
 ///
 /// One step differs from the file. This engine locks on every PrepareQC it receives,
 /// also without a CommitVote of its own, so after PrepareQC(16) for B it refuses C,
-/// which stands on QC(8): no Round-1 vote. PrepareQC(24) for C is above that lock and
-/// gets one CommitVote. The two votes in view 24 are counted after one more restart:
-/// the lock on B was never backed by a vote and is not on the disk.
+/// which stands on QC(8): no Round-1 vote. The votes in view 24 are counted once more after
+/// a restart: the lock on B was never backed by a vote and is not on the disk.
 #[tokio::test]
 async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
     let vectors = vectors(
         LATE_FLOOR,
         LATE_FLOOR_SHA256,
-        "n42-v14-lost-records-late-floor-4",
+        "n42-v14-lost-records-late-floor-6",
     );
-    assert_eq!(vectors.len(), 6);
+    assert_eq!(vectors.len(), 7);
     assert_eq!(vectors[0]["steps"][3]["enters"], 16);
     assert_eq!(vectors[1]["steps"][3]["is_entering"], 16);
     for (vector, entering, by_reports) in [(0, false, false), (0, false, true), (1, true, true)] {
@@ -645,39 +678,45 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
             }
             assert!(member.orch.engine.is_abstaining(), "{at}");
 
-            let taken = if by_reports {
+            if by_reports {
                 let engine = &mut member.orch.engine;
+                engine.allow_floor_from_reports();
                 let floor = engine.adopt_view_report_floor(given).unwrap();
                 assert_eq!(floor, Some(given.max(16)), "{at}");
                 if entering {
                     std::fs::remove_dir(&entry_record).unwrap();
                     enter(&mut member, 9);
                 }
-                // The member goes on abstaining (ruling 52 (h)), and the restart
-                // below collects again.
-                assert!(member.orch.engine.is_abstaining(), "{at}");
-                false
             } else {
                 drop(member);
                 let before = files_beside(&path);
-                let accepted = floor_check(&path, Some(given)).is_ok();
-                assert_eq!(
-                    files_beside(&path),
-                    before,
-                    "{at}: the check writes nothing"
-                );
-                assert!(accepted || case["may_be_refused"] == true, "{at}");
-                member = tenure8_member(1, &path, accepted.then_some(given));
-                assert_eq!(accepted, given > 16, "{at}");
+                let journal = classify_journal(&path).unwrap();
+                let refused =
+                    crate::given_floor::given_floor_of_a_start(&path, journal, Some(given))
+                        .is_err()
+                        || floor_check(&path, Some(given)).is_err();
+                assert!(refused && case["may_be_refused"] == true, "{at}");
+                assert_eq!(files_beside(&path), before, "{at}: nothing is written");
+                member = tenure8_member(1, &path, None);
                 enter(&mut member, 9);
-                accepted
-            };
+                // The way out: a new directory with the floor.
+                let new = tempfile::tempdir().unwrap();
+                let mut in_new = tenure8_member(1, &log_of(&new, 1), Some(given.max(1)));
+                enter(&mut in_new, 9);
+                assert_eq!(votes_for(&mut in_new, "B"), 0, "{at}, new directory");
+                let new = tempfile::tempdir().unwrap();
+                let mut in_new = tenure8_member(1, &log_of(&new, 1), Some(given.max(1)));
+                enter(&mut in_new, 16);
+                assert_eq!(votes_for(&mut in_new, "C"), 0, "{at}, new directory");
+            }
+            assert_eq!(case["abstains"], true);
+            assert!(member.orch.engine.is_abstaining(), "{at}");
 
-            let in_16 = case["votes_in_view_16"].as_u64().unwrap();
+            let in_16 = votes_of(&case["votes_in_view_16"]);
             assert_eq!(votes_for(&mut member, "B"), in_16, "{at}");
             drop(member);
             let mut member = tenure8_member(1, &path, None);
-            assert_eq!(member.orch.engine.is_abstaining(), !taken, "{at}");
+            assert!(member.orch.engine.is_abstaining(), "{at}");
             enter(&mut member, 9);
             assert_eq!(votes_for(&mut member, "B"), in_16, "{at}, restarted");
             assert_eq!(member.orch.engine.locked_qc().view, 16, "{at}");
@@ -697,22 +736,71 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
                 })
                 .unwrap();
             assert_eq!(engine.locked_qc().view, 16, "{at}");
-            for commit_votes in [u64::from(taken), 0] {
+            for _ in 0..2 {
                 let votes = votes_on_the_prepare_qc(&mut member, "C");
-                assert_eq!(votes, (0, commit_votes), "{at}, running");
+                let expected = votes_of(&case["votes_in_view_24"]["running"]);
+                assert_eq!(votes.0 + votes.1, expected, "{at}, running");
                 assert_eq!(member.orch.engine.locked_qc().view, 24, "{at}");
             }
 
             drop(member);
             let mut member = tenure8_member(1, &path, None);
             enter(&mut member, 16);
-            let in_24 = match (by_reports, taken) {
-                (true, _) => 0,
-                (_, true) => case["votes_in_view_24_if_taken"].as_u64().unwrap(),
-                _ => case["votes_in_view_24_if_refused"].as_u64().unwrap(),
-            };
+            let in_24 = votes_of(&case["votes_in_view_24"]["restarted"]);
             assert_eq!(votes_for(&mut member, "C"), in_24, "{at}");
         }
+    }
+}
+
+/// The votes of both rounds, as the file has them: apart, or as one number.
+fn votes_of(votes: &Value) -> u64 {
+    votes.as_u64().unwrap_or_else(|| {
+        votes["first_round"].as_u64().unwrap() + votes["second_round"].as_u64().unwrap()
+    })
+}
+
+/// Seventh case: a member that runs on with the lock of PrepareQC(16) casts no Round-1 vote
+/// on a lower one, whether or not it voted for that block or has it.
+#[tokio::test]
+async fn v14_1_a_running_member_with_a_lock_keeps_it() {
+    let vectors = vectors(
+        LATE_FLOOR,
+        LATE_FLOOR_SHA256,
+        "n42-v14-lost-records-late-floor-6",
+    );
+    let vector = &vectors[6];
+    assert_eq!(vector["name"], "a_running_member_with_a_lock_keeps_it");
+    let cases = vector["steps"][3]["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut member = tenure8_member(1, &log_of(&dir, 1), Some(0));
+        let imported = |member: &mut Node, name: &str| {
+            let event = ConsensusEvent::BlockImportedWithParent {
+                block_hash: block(name),
+                parent_hash: block("P"),
+            };
+            member.orch.engine.process_event(event).unwrap();
+        };
+        enter(&mut member, 9);
+        if case["votes_for_B"] == true {
+            let votes = offer(&mut member, 16, &vote_qc(8), block("B"));
+            assert_eq!(votes, [(16, block("B"))]);
+        } else if case["has_block_B"] == true {
+            imported(&mut member, "B");
+        }
+        votes_on_the_prepare_qc(&mut member, "B");
+        assert_eq!(member.orch.engine.locked_qc().view, 16, "{case}");
+        imported(&mut member, "C");
+        enter(&mut member, 16);
+        assert_c_is_refused_by_the_lock(&mut member, "running");
+        let (round1, round2) = votes_on_the_prepare_qc(&mut member, "C");
+        let allowed = &case["votes_in_view_24"];
+        assert_eq!(json!(round1), allowed["first_round"], "{case}");
+        let one_of = allowed["second_round_one_of"].as_array().unwrap();
+        assert!(one_of.contains(&json!(round2)), "{case}: {round2}");
+        let lock = member.orch.engine.locked_qc().view;
+        assert_eq!(json!(lock), case["lock_at_the_end"], "{case}");
     }
 }
 
@@ -721,7 +809,7 @@ fn late_floors(name: &str, votes: &str) -> Vec<(u64, u64, bool)> {
     let vectors = vectors(
         LATE_FLOOR,
         LATE_FLOOR_SHA256,
-        "n42-v14-lost-records-late-floor-4",
+        "n42-v14-lost-records-late-floor-6",
     );
     let vector = vectors
         .iter()
@@ -735,7 +823,7 @@ fn late_floors(name: &str, votes: &str) -> Vec<(u64, u64, bool)> {
         .map(|case| {
             (
                 case["operator_floor"].as_u64().unwrap(),
-                case[votes].as_u64().unwrap(),
+                votes_of(&case[votes]),
                 case["may_be_refused"].as_bool().unwrap(),
             )
         })
@@ -763,6 +851,7 @@ async fn v14_1_a_late_floor_covers_the_view_after_the_certificate_of_its_own() {
             assert_eq!(votes_for(&mut member, "A"), 0, "{at}");
             assert_eq!(member.orch.engine.current_view(), 16, "{at}");
             if by_reports {
+                member.orch.engine.allow_floor_from_reports();
                 let floor = member.orch.engine.adopt_view_report_floor(given).unwrap();
                 assert_eq!(floor, Some(17), "{at}");
             } else {
@@ -793,6 +882,7 @@ async fn v14_1_a_reports_floor_covers_the_view_of_a_stored_block() {
         let path = log_of(&dir, 1);
         let mut member = tenure8_member(1, &path, None);
         member.orch.engine.note_stored_view(16);
+        member.orch.engine.allow_floor_from_reports();
         let floor = member.orch.engine.adopt_view_report_floor(given).unwrap();
         assert_eq!(floor, Some(16), "floor {given}");
         assert_eq!(member.orch.engine.current_view(), 1);
@@ -861,6 +951,8 @@ async fn v14_1_a_higher_floor_stops_a_recorded_proposal_that_was_not_sent() {
             .count() as u64
     };
     let dir = tempfile::tempdir().unwrap();
+    let free = tenure8_member(2, &log_of(&dir, 2), Some(0));
+    drop(free);
     let mut free = tenure8_member(2, &log_of(&dir, 2), Some(15));
     assert_eq!(proposals(&mut free), 1, "a floor below the view");
     for (given, votes, _) in late_floors(
@@ -899,6 +991,7 @@ async fn v14_1_a_certificate_got_while_abstaining_counts_after_a_restart() {
         let mut member = tenure8_member(1, &path, None);
         assert!(member.orch.engine.is_abstaining());
         assert_eq!(member.orch.engine.durable_entry_enter(), 17);
+        member.orch.engine.allow_floor_from_reports();
         let floor = member.orch.engine.adopt_view_report_floor(given).unwrap();
         assert_eq!(floor, Some(17), "floor {given}");
         let sent = offer(&mut member, 17, &vote_qc_for(16, block("A")), block("C"));
@@ -924,6 +1017,7 @@ async fn v14_1_a_reports_floor_covers_the_view_in_the_loss_record() {
             load_vote_record_loss(&path).unwrap(),
             Some(VoteRecordLoss::Abstaining(88))
         );
+        member.orch.engine.allow_floor_from_reports();
         let floor = member.orch.engine.adopt_view_report_floor(70).unwrap();
         assert_eq!(floor, Some(88), "{loss:?}");
         assert_eq!(

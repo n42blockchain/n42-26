@@ -1027,6 +1027,9 @@ pub enum NetworkEvent {
         ticket: u64,
         data: bool,
         all_checked: bool,
+        /// False when a message that may carry this node's own signature was lost before
+        /// that signature could be checked.
+        own_checked: bool,
     },
     /// A message with this node's own valid signature came in while its engine
     /// abstains: a `vote` (Vote, CommitVote, Proposal) or a Timeout or NewView.
@@ -5978,7 +5981,8 @@ impl NetworkService {
                     false,
                 )
         {
-            arrival.not_checked();
+            // Without message checks nobody looked at who signed it.
+            arrival.own_not_checked();
         }
     }
 
@@ -6486,7 +6490,12 @@ impl NetworkService {
         let became = self.try_emit(event, false);
         // A fetched block is asked for again, so it is not lost.
         if became == Backlogged::Lost && fetched.is_none() {
-            self.arrivals.arrival().not_checked();
+            let arrival = self.arrivals.arrival();
+            match self.message_checks {
+                Some(_) => arrival.not_checked(),
+                // Nobody looked at who signed it.
+                None => arrival.own_not_checked(),
+            }
         }
         if became != Backlogged::Kept
             && let Some((source, block_hash)) = fetched
@@ -10347,7 +10356,8 @@ mod view_report_tests {
             Some(NetworkEvent::ArrivalsHandedUp {
                 ticket: 1,
                 data: true,
-                all_checked: true
+                all_checked: true,
+                own_checked: true,
             })
         ));
         fill.try_send(NetworkEvent::PeerConnected(PeerId::random()))

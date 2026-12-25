@@ -289,3 +289,189 @@ fn no_signed_message_is_so_long_that_other_peers_are_told_to_keep_it() {
         );
     }
 }
+
+/// Checks that break off a number of times, at the sender's signature or the certificates.
+#[derive(Default)]
+struct Breaks {
+    sender: AtomicUsize,
+    certificates: AtomicUsize,
+}
+
+fn breaks_off(left: &AtomicUsize) {
+    let breaks = left.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1));
+    assert!(breaks.is_err(), "the check breaks off");
+}
+
+impl MessageVerifier for Breaks {
+    fn sender(&self, _: &H2V4Envelope) -> Checked {
+        breaks_off(&self.sender);
+        Checked::Good
+    }
+    fn certificates(&self, _: &H2V4Envelope) -> Checked {
+        breaks_off(&self.certificates);
+        Checked::Good
+    }
+}
+
+/// A service of validator 0, whose engine abstains, with a consensus channel of `room`.
+fn waiting_service(
+    verifier: Arc<dyn MessageVerifier>,
+    room: usize,
+) -> (NetworkService, mpsc::Receiver<NetworkEvent>) {
+    let mut service = NetworkService::new_profile1_participant(
+        swarm(),
+        HashMap::new(),
+        false,
+        IDENTITY.chain_id,
+        IDENTITY.genesis_hash,
+        64 << 20,
+    )
+    .unwrap()
+    .0;
+    let (tx, rx) = mpsc::channel(room);
+    service.consensus_event_tx = tx;
+    let marks = Arc::new(EngineMarks::default());
+    marks.set_abstaining(Some(0));
+    service
+        .check_messages(verifier, marks, [], QueueCaps::default())
+        .unwrap();
+    (service, rx)
+}
+
+fn vote_of(voter: u32) -> H2Message {
+    H2Message::Vote(H2Vote {
+        view: TRUE_VIEW,
+        block_hash: B256::repeat_byte(1),
+        voter,
+        signature: signature(TRUE_VIEW),
+        high_tc: Default::default(),
+    })
+}
+
+async fn check_one(service: &mut NetworkService, message: H2Message) {
+    assert!(
+        service
+            .queue_direct_check(PeerId::random(), message)
+            .is_none()
+    );
+    let (work, found) = checks::finished(&mut service.message_checks).await;
+    service.finish_check(work, found);
+}
+
+/// Whether the own view was shown, and `(all_checked, own_checked)` of the ticket.
+fn heard(rx: &mut mpsc::Receiver<NetworkEvent>) -> (bool, Option<(bool, bool)>) {
+    let (mut shown, mut done) = (false, None);
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            NetworkEvent::OwnSignedView { view, vote } => {
+                assert_eq!((view, vote), (TRUE_VIEW, true));
+                assert_eq!(done, None, "the view comes before the answer");
+                shown = true;
+            }
+            NetworkEvent::ArrivalsHandedUp {
+                all_checked,
+                own_checked,
+                ..
+            } => done = Some((all_checked, own_checked)),
+            _ => {}
+        }
+    }
+    (shown, done)
+}
+
+/// A check that breaks off proves nothing false. The own signature counts whatever becomes
+/// of the certificates; it is tried twice, and when both break off the engine is told.
+#[tokio::test]
+async fn a_check_that_breaks_off_hides_no_own_signature() {
+    for (voter, sender, certificates, expected) in [
+        (0, 0, 0, (true, Some((true, true)))),
+        (0, 0, 1, (true, Some((false, true)))),
+        (0, 1, 0, (true, Some((true, true)))),
+        (0, 2, 0, (false, Some((false, false)))),
+        (1, 1, 0, (false, Some((false, true)))),
+    ] {
+        let verifier = Breaks {
+            sender: sender.into(),
+            certificates: certificates.into(),
+        };
+        let (mut service, mut rx) = waiting_service(Arc::new(verifier), 64);
+        check_one(&mut service, vote_of(voter)).await;
+        service.arrivals.mark(1);
+        service.answer_tickets();
+        assert_eq!(heard(&mut rx), expected, "{voter} {sender} {certificates}");
+    }
+}
+
+/// With no room anywhere the own view waits, and so does the answer to every question asked
+/// since. It is shown as soon as there is room.
+#[tokio::test]
+async fn an_own_view_without_room_holds_the_answer_back() {
+    let (mut service, mut rx) = waiting_service(Arc::new(Breaks::default()), 1);
+    let filler = || NetworkEvent::OwnSignedView {
+        view: TRUE_VIEW,
+        vote: true,
+    };
+    while service.try_emit(filler(), true) == Backlogged::Kept {}
+    check_one(&mut service, vote_of(0)).await;
+    for ticket in [1, 2] {
+        service.arrivals.mark(ticket);
+        service.keep_checks_going();
+        service.answer_tickets();
+    }
+    assert_eq!(heard(&mut rx), (true, None), "the fillers alone");
+    service.pending_reliable_events.clear();
+    service.keep_checks_going();
+    service.answer_tickets();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(NetworkEvent::OwnSignedView { .. })
+    ));
+    let answers = service.pending_reliable_events.iter().filter(|event| {
+        matches!(
+            event,
+            NetworkEvent::ArrivalsHandedUp {
+                own_checked: true,
+                ..
+            }
+        )
+    });
+    assert_eq!(answers.count(), 2);
+}
+
+/// What names the own key goes before the rest that waits, of any peer; refused unread, it
+/// is counted for the log.
+#[tokio::test]
+async fn messages_that_name_the_own_key_come_first_and_are_counted_when_refused() {
+    let gate = Arc::new(Gate::default());
+    let (mut service, _rx) = waiting_service(gate.clone(), 4096);
+    let (busy, other) = (PeerId::random(), PeerId::random());
+    let cap = QueueCaps::default().member;
+    for _ in 0..cap + checks::WORKERS {
+        service.queue_direct_check(busy, vote_of(1));
+    }
+    // More than the next turns of the workers take.
+    for _ in 0..2 * checks::WORKERS {
+        assert!(service.queue_direct_check(other, vote_of(1)).is_none());
+    }
+    assert!(service.queue_direct_check(other, vote_of(0)).is_none());
+    let checks = service.message_checks.as_ref().unwrap();
+    assert_eq!(checks.waiting_own(), 1);
+    for _ in 0..3 {
+        service.queue_direct_check(busy, vote_of(0));
+    }
+    let refused = |service: &NetworkService| {
+        let checks = service.message_checks.as_ref().unwrap();
+        checks.own_refused_count(&busy)
+    };
+    // The pause was logged at once, these wait for their minute.
+    assert_eq!(refused(&service), Some(3));
+    gate.open.store(true, SeqCst);
+    for _ in 0..checks::WORKERS {
+        let (work, found) = checks::finished(&mut service.message_checks).await;
+        service.finish_check(work, found);
+    }
+    service.keep_checks_going();
+    // Those that ran before the gate opened are done; the own one was started next.
+    let started_first = service.message_checks.as_ref().unwrap().waiting_own();
+    assert_eq!(started_first, 0);
+}
