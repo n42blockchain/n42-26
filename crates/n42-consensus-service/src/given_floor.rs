@@ -119,6 +119,7 @@ pub const NODE_STATE_NAMES: &[&str] = &[
     "consensus_state",
     // Halts and evidence.
     "profile1_halt",
+    "profile1_halt_final",
     "fork-evidence",
     "am50_restore_corruption",
     "equivocations",

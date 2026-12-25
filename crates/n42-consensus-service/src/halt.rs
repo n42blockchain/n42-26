@@ -12,6 +12,12 @@
 //!   different hashes, or a committed block that does not extend this node's
 //!   committed chain (SYNC §3.3 "conflict" and "equivocation").
 //!
+//! - **unexecutable**: a committed block that this node's execution refused for any other
+//!   reason, before the commit or after it.
+//!
+//! Two more halts come from this node's own key ([`n42_consensus::OwnKeyHalt`]): it was
+//! heard elsewhere for the second time, or it signed two blocks in one view.
+//!
 //! The evidence is written durably to `profile1_halt.json` in the consensus
 //! data directory before anything else happens, and the gauge
 //! `n42_profile1_halted` is set to 1. A node that starts with that file
@@ -32,6 +38,10 @@ use crate::stop_lines::{HALT_STILL_UNWRITTEN, HALT_UNWRITTEN, HALTED, STARTING_H
 
 /// The file name of the halt evidence in the consensus data directory.
 pub const HALT_FILE: &str = "profile1_halt.json";
+
+/// The second copy of evidence that stands for good in its directory
+/// ([`HaltReason::is_final`]): without the first file the node is halted all the same.
+pub const FINAL_HALT_FILE: &str = "profile1_halt_final.json";
 
 /// What a halt is based on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,8 +71,40 @@ pub enum HaltReason {
         /// The conflicting block.
         conflicting: B256,
     },
+    /// This node's execution refused a committed block.
+    Unexecutable {
+        /// The committed block.
+        block: B256,
+        /// What the execution layer said.
+        error: String,
+    },
+    /// A message of this node's key came, above all that the node signed, and not for the
+    /// first time in this directory.
+    SecondSigner {
+        /// Its view.
+        view: u64,
+        /// How often that was so.
+        count: u32,
+        /// The vote log says that the node waits for a commit above it.
+        written: bool,
+    },
+    /// A message of this node's key came for another block than the one the node signed for
+    /// in that view, by the same kind.
+    OwnDoubleSignature {
+        view: u64,
+        /// The kind: proposal, vote or commit_vote.
+        signed: String,
+        /// The block that this node signed for.
+        own: B256,
+        /// The other one.
+        heard: B256,
+        /// The bytes that the message signs, and its signature: whoever has the public key
+        /// can check it.
+        heard_message: String,
+        heard_signature: String,
+    },
     /// The evidence file is there and cannot be read: which halt it was is not
-    /// known. Never written.
+    /// known.
     Unreadable {
         /// Why not.
         error: String,
@@ -79,12 +121,30 @@ impl HaltReason {
             Self::ConflictingCommit { .. } => {
                 "a committed block conflicts with this node's committed chain"
             }
+            Self::Unexecutable { .. } => "this node's own execution refuses a committed block",
+            Self::SecondSigner { .. } => {
+                "this node's key has signed elsewhere, and not for the first time: a second process or a copied directory is at work"
+            }
+            Self::OwnDoubleSignature { .. } => {
+                "this node's key has signed two blocks in one view: a second process or a copied directory is at work"
+            }
             Self::Unreadable { .. } => {
                 "the halt evidence on disk cannot be read, so which halt it was is not known"
             }
         }
     }
+
+    /// Whether the halt stands for good in its data directory: without its file too the
+    /// node is halted. After a second signer it waits instead, for a commit above the
+    /// message that was heard; its vote log says so, if it could be written.
+    pub fn is_final(&self) -> bool {
+        !matches!(self, Self::SecondSigner { written: true, .. })
+    }
 }
+
+/// Added to [`HALT_ADVICE`] for a halt that is final.
+const FINAL_ADVICE: &str = ". This data directory signs nothing any more, whatever file is \
+     taken away: the way back is a new directory, on their word only";
 
 /// What a halted node does not do, and what people do about it.
 const HALT_ADVICE: &str = "This node does not import, vote or propose. Leave the evidence \
@@ -119,25 +179,33 @@ impl Halt {
     /// discarded because it cannot be parsed.
     pub fn open(dir: &Path) -> std::io::Result<Self> {
         let path = dir.join(HALT_FILE);
-        let evidence = match std::fs::read(&path) {
-            Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                HaltEvidence {
-                    reason: HaltReason::Unreadable {
-                        error: error.to_string(),
-                    },
-                    view: 0,
-                    commit_qc: None,
-                    at_unix_ms: 0,
-                }
-            })),
+        let read = std::fs::read(dir.join(FINAL_HALT_FILE)).or_else(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => std::fs::read(&path),
+            _ => Err(error),
+        });
+        let evidence = match read {
+            Ok(bytes) => {
+                Some(
+                    serde_json::from_slice(&bytes).unwrap_or_else(|error| HaltEvidence {
+                        reason: HaltReason::Unreadable {
+                            error: error.to_string(),
+                        },
+                        view: 0,
+                        commit_qc: None,
+                        at_unix_ms: 0,
+                    }),
+                )
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         let halt = Self {
             path: Some(path),
+            // A file of the two that is gone is written again.
+            unwritten: AtomicBool::new(evidence.is_some()),
             evidence: Mutex::new(evidence),
-            unwritten: AtomicBool::new(false),
         };
+        halt.ensure_written();
         halt.publish();
         Ok(halt)
     }
@@ -179,10 +247,7 @@ impl Halt {
         self.log(HALTED, &evidence);
         // Until the write is through a restart would not be halted.
         self.unwritten.store(self.path.is_some(), Ordering::SeqCst);
-        let written = self
-            .path
-            .as_deref()
-            .map(|path| write_synced(path, &evidence));
+        let written = self.path.as_deref().map(|path| write_all(path, &evidence));
         if let (Some(path), Some(Err(error))) = (&self.path, written) {
             tracing::error!(target: "n42::profile1", %error, file = %path.display(), "{HALT_UNWRITTEN}. Do not restart this node: without the file it would not start halted");
         } else {
@@ -202,10 +267,12 @@ impl Halt {
         let (Some(path), Some(evidence)) = (&self.path, self.evidence()) else {
             return true;
         };
-        match write_synced(path, &evidence) {
-            Ok(()) => {
+        match write_all(path, &evidence) {
+            Ok(written) => {
                 self.unwritten.store(false, Ordering::SeqCst);
-                tracing::warn!(target: "n42::profile1", file = %path.display(), "the halt evidence is written now");
+                if written {
+                    tracing::warn!(target: "n42::profile1", file = %path.display(), "the halt evidence is written now");
+                }
                 true
             }
             Err(error) => {
@@ -239,14 +306,34 @@ impl Halt {
             target: "n42::profile1",
             ?evidence,
             file = ?self.path,
-            "{line}{}. {HALT_ADVICE}",
-            evidence.reason.text()
+            "{line}{}. {HALT_ADVICE}{}",
+            evidence.reason.text(),
+            if evidence.reason.is_final() { FINAL_ADVICE } else { "" }
         );
     }
 
     fn publish(&self) {
         metrics::gauge!("n42_profile1_halted").set(if self.is_halted() { 1.0 } else { 0.0 });
     }
+}
+
+/// Writes the files of the evidence that are not there. One that cannot be read stays as
+/// it is. Returns whether anything was written.
+fn write_all(path: &Path, evidence: &HaltEvidence) -> std::io::Result<bool> {
+    let mut written = false;
+    // The second copy first: with it alone the halt is final too.
+    if evidence.reason.is_final() {
+        let copy = path.with_file_name(FINAL_HALT_FILE);
+        if !copy.try_exists()? {
+            write_synced(&copy, evidence)?;
+            written = true;
+        }
+    }
+    if !path.try_exists()? {
+        write_synced(path, evidence)?;
+        written = true;
+    }
+    Ok(written)
 }
 
 fn write_synced(path: &Path, evidence: &HaltEvidence) -> std::io::Result<()> {
@@ -272,6 +359,11 @@ pub struct CommittedHeights {
 const HEIGHTS_KEPT: usize = 4096;
 
 impl CommittedHeights {
+    /// Whether this node committed `hash`.
+    pub fn holds(&self, hash: &B256) -> bool {
+        self.by_number.values().any(|known| known == hash)
+    }
+
     /// Records a block this node committed before it started. Conflicts are
     /// judged by [`Self::commit`] only.
     pub fn seed(&mut self, number: u64, hash: B256) {
@@ -307,13 +399,14 @@ impl CommittedHeights {
 /// `carried` is what the block carries, `own_parent` this node's result for
 /// its parent (`None` if this node has not executed the parent yet: the
 /// import's own check decides then), `refused` the mismatch the import
-/// recorded for the block, if any.
+/// recorded for the block, if any; `unexecutable` any other refusal of it.
 pub fn committed_block_verdict(
     block: B256,
     parent: B256,
     carried: Option<n42_consensus::ExecutedFields>,
     own_parent: Option<n42_consensus::ExecutedFields>,
     refused: Option<n42_consensus::CarriedMismatch>,
+    unexecutable: Option<String>,
 ) -> Option<HaltReason> {
     let to_json = |fields: &n42_consensus::ExecutedFields| {
         serde_json::json!({
@@ -333,8 +426,13 @@ pub fn committed_block_verdict(
             own: to_json(&refused.expected),
         });
     }
-    let (carried, own) = (carried?, own_parent?);
-    let field = carried.first_difference(&own)?;
+    let unexecutable = unexecutable.map(|error| HaltReason::Unexecutable { block, error });
+    let (Some(carried), Some(own)) = (carried, own_parent) else {
+        return unexecutable;
+    };
+    let Some(field) = carried.first_difference(&own) else {
+        return unexecutable;
+    };
     Some(HaltReason::CarriedFields {
         block,
         parent,
@@ -384,8 +482,10 @@ mod tests {
         // A restart starts halted with the same evidence.
         let reopened = Halt::open(dir.path()).unwrap();
         assert_eq!(reopened.evidence(), Some(evidence(1)));
-        // Without the file the next start is not halted.
-        std::fs::rename(dir.path().join(HALT_FILE), dir.path().join("kept.json")).unwrap();
+        // Without its files the next start is not halted.
+        for file in [HALT_FILE, FINAL_HALT_FILE] {
+            std::fs::rename(dir.path().join(file), dir.path().join("kept.json")).unwrap();
+        }
         assert!(!Halt::open(dir.path()).unwrap().is_halted());
     }
 
@@ -396,13 +496,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let halt = Halt::open(dir.path()).unwrap();
         assert!(halt.ensure_written(), "nothing to write");
-        let blocker = dir.path().join("profile1_halt.json.tmp");
-        std::fs::create_dir(&blocker).unwrap();
+        let blockers =
+            [HALT_FILE, FINAL_HALT_FILE].map(|file| dir.path().join(format!("{file}.tmp")));
+        for blocker in &blockers {
+            std::fs::create_dir(blocker).unwrap();
+        }
         halt.trip(evidence(1));
         assert!(halt.is_halted());
         assert!(!halt.ensure_written());
         assert!(!Halt::open(dir.path()).unwrap().is_halted());
-        std::fs::remove_dir(&blocker).unwrap();
+        for blocker in &blockers {
+            assert!(!halt.ensure_written());
+            std::fs::remove_dir(blocker).unwrap();
+        }
         assert!(halt.ensure_written());
         assert_eq!(
             Halt::open(dir.path()).unwrap().evidence(),
@@ -446,6 +552,20 @@ mod tests {
         assert!(!halt.is_unwritten(), "written at once");
     }
 
+    /// A halt that is final needs both files gone, and each one brings the other back. The
+    /// first evidence stays.
+    #[test]
+    fn a_final_halt_outlives_its_first_file() {
+        let dir = tempfile::tempdir().unwrap();
+        Halt::open(dir.path()).unwrap().trip(evidence(1));
+        for file in [HALT_FILE, FINAL_HALT_FILE] {
+            std::fs::remove_file(dir.path().join(file)).unwrap();
+            let halt = Halt::open(dir.path()).unwrap();
+            assert_eq!(halt.evidence(), Some(evidence(1)), "{file}");
+            assert!(dir.path().join(file).exists());
+        }
+    }
+
     #[test]
     fn unreadable_evidence_still_halts() {
         let dir = tempfile::tempdir().unwrap();
@@ -457,13 +577,19 @@ mod tests {
     fn committed_block_verdicts() {
         let (block, parent) = (B256::repeat_byte(0xb), B256::repeat_byte(0xa));
         // Carried = own result: no halt.
-        assert_eq!(committed_block_verdict(block, parent, Some(fields(1)), Some(fields(1)), None), None);
+        assert_eq!(
+            committed_block_verdict(block, parent, Some(fields(1)), Some(fields(1)), None, None),
+            None
+        );
         // Parent not executed here yet: the import decides.
-        assert_eq!(committed_block_verdict(block, parent, Some(fields(1)), None, None), None);
+        assert_eq!(
+            committed_block_verdict(block, parent, Some(fields(1)), None, None, None),
+            None
+        );
         // Any field differs: halt with both values.
         let mut wrong = fields(1);
         wrong.gas_used += 1;
-        match committed_block_verdict(block, parent, Some(wrong), Some(fields(1)), None) {
+        match committed_block_verdict(block, parent, Some(wrong), Some(fields(1)), None, None) {
             Some(HaltReason::CarriedFields { field, .. }) => assert_eq!(field, "gasUsed"),
             other => panic!("{other:?}"),
         }
@@ -474,8 +600,10 @@ mod tests {
             carried: fields(2),
             expected: fields(1),
         };
-        match committed_block_verdict(block, parent, None, None, Some(refused)) {
-            Some(HaltReason::CarriedFields { field, parent: p, .. }) => {
+        match committed_block_verdict(block, parent, None, None, Some(refused), None) {
+            Some(HaltReason::CarriedFields {
+                field, parent: p, ..
+            }) => {
                 assert_eq!((field.as_str(), p), ("stateRoot", parent))
             }
             other => panic!("{other:?}"),

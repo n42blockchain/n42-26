@@ -19,10 +19,12 @@
 //! can have signed itself shows that the key signs elsewhere: the member goes back to
 //! waiting, for a commit above that message. How often that was so is on the disk.
 
+use alloy_primitives::B256;
 use n42_primitives::consensus::{
     ConsensusMessage, QuorumCertificate, TimeoutCertificate, ViewNumber,
 };
 
+use super::own_blocks::{OwnBlocks, OwnKeyHalt, OwnKind, OwnSigned};
 use super::state_machine::ConsensusEngine;
 
 /// The line of a member that signs and hears its own key above all that it signed.
@@ -60,6 +62,10 @@ pub(crate) struct Abstention {
     pub(super) base: ViewNumber,
     /// How often this key was heard elsewhere.
     pub(super) count: u32,
+    /// What this process signed for.
+    pub(super) own_blocks: std::sync::Arc<super::own_blocks::OwnBlocks>,
+    /// Nothing ends this wait but people.
+    pub(super) halt: Option<OwnKeyHalt>,
 }
 
 impl Abstention {
@@ -70,6 +76,7 @@ impl Abstention {
             watched: self.watched,
             base: self.base,
             count: self.count,
+            own_blocks: std::mem::take(&mut self.own_blocks),
             ..Self::default()
         };
     }
@@ -218,6 +225,9 @@ impl ConsensusEngine {
     /// A message with a valid signature of this node's own key shows `view`, whatever its
     /// kind. The one place where such a view is noted.
     pub fn note_own_signed_view(&mut self, view: ViewNumber) {
+        if self.abstention.halt.is_some() {
+            return;
+        }
         if !self.round_state.abstaining() {
             if self.abstention.watched && view > self.own_key_base() {
                 self.wait_for_own_message(view);
@@ -240,6 +250,7 @@ impl ConsensusEngine {
     /// be written; the write is tried again.
     fn wait_for_own_message(&mut self, view: ViewNumber) {
         let base = self.own_key_base();
+        let heard_before = self.abstention.count > 0;
         self.round_state.set_abstaining(true);
         self.collected_floor = None;
         self.abstention_commits.clear();
@@ -250,7 +261,55 @@ impl ConsensusEngine {
         self.abstention.own_view_unwritten = true;
         let written = self.write_own_views();
         tracing::error!(target: "n42::cl::rejoin", view, base, count = self.abstention.count, written, "{SIGNED_ELSEWHERE}. This member signs nothing until a commit above view {view}. That does not show that the other process has ended: one key, one running process");
+        if heard_before {
+            // The view is in the vote log first: when people have ended the halt, the
+            // member waits for a commit above it.
+            self.abstention.halt = Some(OwnKeyHalt::SecondSigner {
+                view,
+                count: self.abstention.count,
+                written,
+            });
+        }
         self.log_abstaining();
+    }
+
+    /// Another block than the one that this process signed for in that view, by a valid
+    /// signature of this key: at any time, also in a wait, this member signs no more.
+    pub fn note_own_other_block(&mut self, heard: OwnSigned) {
+        let own = self
+            .abstention
+            .own_blocks
+            .other_than(heard.view, heard.kind, heard.block);
+        let Some(own) = own else {
+            return;
+        };
+        if matches!(
+            self.abstention.halt,
+            Some(OwnKeyHalt::DoubleSignature { .. })
+        ) {
+            return;
+        }
+        self.round_state.set_abstaining(true);
+        tracing::error!(target: "n42::cl::rejoin", view = heard.view, kind = ?heard.kind, %own, heard = %heard.block, "{SIGNED_ELSEWHERE}: it signed two blocks in one view");
+        self.abstention.halt = Some(OwnKeyHalt::DoubleSignature {
+            own,
+            heard: Box::new(heard),
+        });
+    }
+
+    /// This member signs for `block`, before the signature leaves.
+    pub(super) fn note_signed_for(&self, view: ViewNumber, kind: OwnKind, block: B256) {
+        self.abstention.own_blocks.note(view, kind, block);
+    }
+
+    /// Why this member signs nothing any more until people have looked.
+    pub fn own_key_halt(&self) -> Option<&OwnKeyHalt> {
+        self.abstention.halt.as_ref()
+    }
+
+    /// The blocks that this process signed for, for whoever reads messages first.
+    pub fn own_blocks(&self) -> std::sync::Arc<OwnBlocks> {
+        self.abstention.own_blocks.clone()
     }
 
     /// Writes the views of [`Self::note_own_signed_view`] if they are not on the disk.
@@ -285,7 +344,7 @@ impl ConsensusEngine {
     pub(super) fn floor_for_the_end(&self) -> Option<ViewNumber> {
         self.collected_floor
             .max(self.given_floor())
-            .filter(|_| self.round_state.abstaining())
+            .filter(|_| self.round_state.abstaining() && self.abstention.halt.is_none())
             .map(|floor| floor.max(self.abstention.own_view))
     }
 
@@ -299,11 +358,17 @@ impl ConsensusEngine {
             ConsensusMessage::NewView(n) => (n.view, n.leader),
             ConsensusMessage::PrepareQC(_) | ConsensusMessage::Decide(_) => return,
         };
+        let other = OwnSigned::of(msg).filter(|(_, signed)| {
+            self.abstention
+                .own_blocks
+                .other_than(signed.view, signed.kind, signed.block)
+                .is_some()
+        });
         let known = match self.round_state.abstaining() {
             true => self.abstention.own_view,
             false => self.own_key_base(),
         };
-        if view <= known {
+        if view <= known && other.is_none() {
             return;
         }
         let own = self
@@ -311,6 +376,9 @@ impl ConsensusEngine {
             .get_public_key(signer)
             .is_ok_and(|key| *key == self.local_public_key);
         if own && self.authenticated_signer(msg) == Some(signer) {
+            if let Some((_, signed)) = other {
+                self.note_own_other_block(signed);
+            }
             self.note_own_signed_view(view);
         }
     }

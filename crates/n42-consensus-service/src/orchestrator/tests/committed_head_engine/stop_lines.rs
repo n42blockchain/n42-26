@@ -8,7 +8,7 @@ use crate::committed_head_resolver::{
 use crate::halt::{HALT_FILE, Halt, HaltEvidence, HaltReason};
 use crate::stop_lines::*;
 
-fn reasons() -> [HaltReason; 2] {
+fn reasons() -> [HaltReason; 5] {
     let carried = HaltReason::CarriedFields {
         block: B256::repeat_byte(1),
         parent: B256::repeat_byte(2),
@@ -21,7 +21,24 @@ fn reasons() -> [HaltReason; 2] {
         committed: B256::repeat_byte(1),
         conflicting: B256::repeat_byte(2),
     };
-    [carried, conflict]
+    let unexecutable = HaltReason::Unexecutable {
+        block: B256::repeat_byte(1),
+        error: "gas".to_owned(),
+    };
+    let second = HaltReason::SecondSigner {
+        view: 9,
+        count: 2,
+        written: true,
+    };
+    let double = HaltReason::OwnDoubleSignature {
+        view: 9,
+        signed: "vote".to_owned(),
+        own: B256::repeat_byte(1),
+        heard: B256::repeat_byte(2),
+        heard_message: String::new(),
+        heard_signature: String::new(),
+    };
+    [carried, conflict, unexecutable, second, double]
 }
 
 /// What the lines of a halt must say: which halt it is, and whom to ask. None tells
@@ -40,6 +57,9 @@ fn tells(lines: &ErrorLines, line: &str, reason: &HaltReason) {
     let which = match reason {
         HaltReason::CarriedFields { .. } => "this node's own execution differs",
         HaltReason::ConflictingCommit { .. } => "conflicts with this node's committed chain",
+        HaltReason::Unexecutable { .. } => "own execution refuses a committed block",
+        HaltReason::SecondSigner { .. } => "not for the first time",
+        HaltReason::OwnDoubleSignature { .. } => "two blocks in one view",
         HaltReason::Unreadable { .. } => "cannot be read",
     };
     assert_eq!(lines.with(which), 1, "{line}");
@@ -103,7 +123,7 @@ fn a_halt_that_is_not_on_disk_is_told_as_such() {
     let dir = tempfile::tempdir().unwrap();
     let halt = Halt::open(dir.path()).unwrap();
     std::fs::create_dir(dir.path().join(format!("{HALT_FILE}.tmp"))).unwrap();
-    let [reason, _] = reasons();
+    let [reason, ..] = reasons();
     let evidence = HaltEvidence {
         reason,
         view: 9,

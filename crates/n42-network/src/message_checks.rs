@@ -109,6 +109,7 @@ pub struct EngineMarks {
     /// its own key above [`Self::own_base`].
     own: AtomicU64,
     own_base: AtomicU64,
+    own_blocks: std::sync::OnceLock<std::sync::Arc<n42_consensus::OwnBlocks>>,
 }
 
 impl EngineMarks {
@@ -143,6 +144,45 @@ impl EngineMarks {
         self.own_base.store(base, Ordering::Release);
         let mark = index.map_or(0, |index| u64::from(index) + 1);
         self.own.store(mark, Ordering::Release);
+    }
+
+    /// The blocks that the engine signs for, shared with it. Once.
+    pub fn set_own_blocks(&self, blocks: std::sync::Arc<n42_consensus::OwnBlocks>) {
+        let _ = self.own_blocks.set(blocks);
+    }
+
+    /// What `message` signs for, if the engine signed for another block in that view, by
+    /// the same kind, and `message` claims to be of its key.
+    pub fn own_other_block(&self, message: &H2Message) -> Option<n42_consensus::OwnSigned> {
+        use n42_consensus::OwnKind;
+        let (signer, view, kind, block, signature) = match message {
+            H2Message::Proposal(p) => (
+                p.proposer,
+                p.view,
+                OwnKind::Proposal,
+                p.block_hash,
+                &p.signature,
+            ),
+            H2Message::Vote(v) => (v.voter, v.view, OwnKind::Vote, v.block_hash, &v.signature),
+            H2Message::CommitVote(v) => (
+                v.voter,
+                v.view,
+                OwnKind::CommitVote,
+                v.block_hash,
+                &v.signature,
+            ),
+            _ => return None,
+        };
+        if self.own().is_none_or(|(own, _)| own != signer) {
+            return None;
+        }
+        self.own_blocks.get()?.other_than(view, kind, block)?;
+        Some(n42_consensus::OwnSigned {
+            view,
+            kind,
+            block,
+            signature: signature.clone(),
+        })
     }
 
     /// This node's validator index and the view above which a message of its key is new to

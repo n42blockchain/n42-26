@@ -1036,6 +1036,9 @@ pub enum NetworkEvent {
     OwnSignedView {
         view: u64,
     },
+    /// A message with this node's own valid signature for another block than the one that
+    /// its engine signed for in that view, by the same kind.
+    OwnOtherBlock(Box<n42_consensus::OwnSigned>),
 }
 
 /// Peers the AM42 receiver's backstop is sized for until the node sets the
@@ -1071,6 +1074,7 @@ fn event_uses_consensus_lane(event: &NetworkEvent, h2_v4_participant: bool) -> b
         NetworkEvent::ConsensusMessage { .. }
             | NetworkEvent::BlockAnnouncement { .. }
             | NetworkEvent::OwnSignedView { .. }
+            | NetworkEvent::OwnOtherBlock(_)
             | NetworkEvent::ArrivalsHandedUp { data: false, .. }
     ) || h2_v4_participant
         && matches!(

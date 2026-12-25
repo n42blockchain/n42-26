@@ -416,6 +416,49 @@ async fn a_member_that_signs_is_shown_its_key_above_its_base() {
     }
 }
 
+/// Another block than the engine signed for is shown, once, whatever its view is; the own
+/// one is not, nor a false one.
+#[tokio::test]
+async fn another_block_for_a_view_signed_in_is_shown() {
+    let blocks = Arc::new(n42_consensus::OwnBlocks::default());
+    for (own, sender, shown) in [(1, 0, 0), (2, 0, 1), (2, 2, 0)] {
+        let verifier = Breaks {
+            sender: sender.into(),
+            certificates: 0.into(),
+        };
+        let (mut service, mut rx) = waiting_service(Arc::new(verifier), 64);
+        let marks = service.message_checks.as_ref().unwrap().marks();
+        marks.set_abstaining(None);
+        marks.set_own(Some(0), TRUE_VIEW + 100);
+        let blocks = match own {
+            1 => blocks.clone(),
+            _ => Arc::new(n42_consensus::OwnBlocks::default()),
+        };
+        blocks.note(
+            TRUE_VIEW,
+            n42_consensus::OwnKind::Vote,
+            B256::repeat_byte(own),
+        );
+        marks.set_own_blocks(blocks);
+        if own == 2 {
+            // Its view is long left: of no other use, and checked all the same.
+            marks.set(TRUE_VIEW + 10_000, TRUE_VIEW + 9_999);
+        }
+        let first = check_one(&mut service, vote_of(0));
+        let first = tokio::time::timeout(Duration::from_secs(5), first).await;
+        assert!(first.is_ok(), "{own}, {sender}: not checked");
+        if sender == 0 {
+            // A copy may be known already, and is not checked then.
+            let again = check_one(&mut service, vote_of(0));
+            let _ = tokio::time::timeout(Duration::from_millis(200), again).await;
+        }
+        let found = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| matches!(event, NetworkEvent::OwnOtherBlock(_)))
+            .count();
+        assert_eq!(found, shown, "{own}, {sender}");
+    }
+}
+
 /// With no room anywhere the own view waits, and so does the answer to every question asked
 /// since. It is shown as soon as there is room.
 #[tokio::test]

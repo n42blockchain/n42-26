@@ -175,6 +175,20 @@ The network looks for the own key at every member (`EngineMarks::own`), above th
 An equal message shows nothing, and one that never comes in is not noticed. The wait does not make a second process safe.
 
 Shared vectors: `own-messages` 1 and 2, and the cases of a complete record in `start-commands-3`. A view that was only entered counts in the base, one of the two readings that `own-messages-2` allows. What a second case and two blocks for one view lead to comes with step 10.
+## Step 10: the halts and their ends
+
+Four halts, each with its own text:
+
+1. A fork: two committed blocks in conflict. Both sides are certified, the one of the start through the verified last CommitQC and the parent hashes.
+2. A second signer: a member that signs hears its key above its base, and the count was not 0. The view and the count are in the vote log before the halt.
+3. An own double signature: another block than the one that this process signed for in that view, by the same kind. At any time, also in a wait and below every base. The engine keeps the last 4096 blocks in memory (`OwnBlocks`), noted at each of the five signatures for a block; the network reads the same list and shows such a message even if its view is long past. The evidence has the signed bytes and the signature. After a restart the blocks are not known, and nothing follows.
+4. The own execution differs from a committed block. Before, only a difference in the carried fields halted, and any other refusal was an error line. Now every refusal of a committed block does, before the commit or after it, whichever road it came by: the cache of refused blocks hands each new one to the loop.
+
+What is left without `profile1_halt.json`: after a second signer the member waits for a commit above the message, and the next one after its return halts again. The other three stand for good in their directory. A second file, `profile1_halt_final.json`, is written first; with either of the two the node starts halted and writes the other. So nothing has to check a refused block again before signing: this directory never does. A second signer whose view could not be written is final too, and so is evidence that cannot be read.
+
+A halted node drops what comes in. It need not listen for its key: a final halt has no return, and after a second signer the member waits above the message that halted it.
+
+Shared vectors: `own_messages_and_the_count`, each case also with a restart after every step, and the two for another block in `own-messages-2`.
 ## State
 
-Steps 1 to 9 are done. Next: what stops a member for good.
+Steps 1 to 10 are done. Next: the own key in a certificate, and the views that count as signed.

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod am48_adoption_tests;
+mod own_blocks;
 mod arrived;
 mod bounded_fifo;
 mod committed_head_gate;
@@ -28,6 +29,7 @@ mod vote_floor;
 #[cfg(test)]
 mod vote_order_vector;
 pub use arrived::SIGNED_ELSEWHERE;
+pub use own_blocks::{OwnBlocks, OwnKeyHalt, OwnKind, OwnSigned};
 pub use vote_floor::{FLOOR_HELP, NEW_DIRECTORY_HELP, START_OVER_HELP, waiting_for_a_commit};
 mod voting;
 mod withheld;

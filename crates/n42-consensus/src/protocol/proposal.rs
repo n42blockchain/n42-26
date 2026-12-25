@@ -3,6 +3,7 @@ use n42_primitives::consensus::{
     ConsensusMessage, PrepareQC, Proposal, QuorumCertificate, ViewNumber,
 };
 
+use super::own_blocks::OwnKind;
 use super::own_signature::Signs;
 use super::qc_adopt::QcDomain;
 use super::quorum::ConsensusSigningProfile;
@@ -193,6 +194,7 @@ impl ConsensusEngine {
             .proposal_message(view, block_hash, &validator_changes);
         let signature =
             self.sign_consensus_message(Signs::Proposal(view, block_hash), &prop_msg)?;
+        self.note_signed_for(view, OwnKind::Proposal, block_hash);
         let vote_msg = self.signing_profile.vote_message(view, block_hash);
 
         // Use the epoch-aware index for the proposer field.  In the epoch-drift zone
@@ -269,6 +271,7 @@ impl ConsensusEngine {
         // Reuse the vote_msg computed above (same view + block_hash).
         let leader_vote_sig =
             self.sign_consensus_message(Signs::Vote(view, block_hash), &vote_msg)?;
+        self.note_signed_for(view, OwnKind::Vote, block_hash);
         if let Some(ref mut collector) = self.vote_collector {
             collector.add_verified_vote(self.my_index, leader_vote_sig)?;
         }
@@ -750,6 +753,7 @@ impl ConsensusEngine {
             .commit_message(view, pqc.block_hash, changes_hash);
         let commit_sig =
             self.sign_consensus_message(Signs::CommitVote(view, pqc.block_hash), &commit_msg)?;
+        self.note_signed_for(view, OwnKind::CommitVote, pqc.block_hash);
         let leader = self.leader_index_for_view(view);
 
         let commit_vote = n42_primitives::consensus::CommitVote {
@@ -894,6 +898,7 @@ impl ConsensusEngine {
         let leader = self.leader_index_for_view(view);
         let vote_msg = self.signing_profile.vote_message(view, block_hash);
         let vote_sig = self.sign_consensus_message(Signs::Vote(view, block_hash), &vote_msg)?;
+        self.note_signed_for(view, OwnKind::Vote, block_hash);
 
         let vote = n42_primitives::consensus::Vote {
             view,
@@ -1032,7 +1037,9 @@ impl ConsensusEngine {
         block_hash: B256,
         parent_hash: B256,
     ) -> ConsensusResult<()> {
-        if !self.vote_rules.round1_needs_execution() || self.refused_blocks.get(&block_hash).is_some() {
+        if !self.vote_rules.round1_needs_execution()
+            || self.refused_blocks.get(&block_hash).is_some()
+        {
             return Ok(());
         }
         self.checked_parents.insert(block_hash, parent_hash);

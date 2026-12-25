@@ -5129,6 +5129,7 @@ impl ConsensusService {
         marks: Arc<n42_network::message_checks::EngineMarks>,
     ) -> Self {
         self.engine_marks = marks;
+        self.engine_marks.set_own_blocks(self.engine.own_blocks());
         self.set_engine_marks();
         self
     }
@@ -5585,6 +5586,7 @@ impl ConsensusService {
                     .map(|header| n42_consensus::ExecutedFields::carried_by(&header.header)),
                 parent.and_then(|parent| n42_consensus::executed_fields(&parent)),
                 n42_consensus::carried_mismatch(&block_hash),
+                self.bad_blocks.reason(&block_hash),
             );
         }
         let Some(reason) = reason else {
@@ -5597,6 +5599,73 @@ impl ConsensusService {
             at_unix_ms: crate::now_unix_ms(),
         });
         true
+    }
+
+    /// Halts for a committed block that this node's execution has refused since, whichever
+    /// road the refusal came by.
+    pub(super) fn halt_for_a_refused_commit(&mut self) {
+        for hash in self.bad_blocks.take_new() {
+            if self.halt.is_none() || !self.committed_heights.holds(&hash) {
+                continue;
+            }
+            let view = self
+                .committed_blocks
+                .iter()
+                .find(|block| block.block_hash == hash)
+                .map_or(0, |block| block.view);
+            if self.profile1_check_committed(view, hash, None) {
+                return;
+            }
+        }
+    }
+
+    /// Halts for what the engine heard of its own key. The engine signs nothing already.
+    pub(super) fn halt_for_the_own_key(&mut self) {
+        use crate::halt::HaltReason;
+        use n42_consensus::{OwnKeyHalt, OwnKind};
+        let (Some(halt), Some(heard)) = (&self.halt, self.engine.own_key_halt()) else {
+            return;
+        };
+        let profile = self.engine.signing_profile();
+        let (view, reason) = match heard {
+            OwnKeyHalt::SecondSigner {
+                view,
+                count,
+                written,
+            } => (
+                *view,
+                HaltReason::SecondSigner {
+                    view: *view,
+                    count: *count,
+                    written: *written,
+                },
+            ),
+            OwnKeyHalt::DoubleSignature { own, heard } => {
+                let (view, block) = (heard.view, heard.block);
+                let message = match heard.kind {
+                    OwnKind::Proposal => profile.proposal_message(view, block, &None),
+                    OwnKind::Vote => profile.vote_message(view, block),
+                    OwnKind::CommitVote => profile.commit_message(view, block, B256::ZERO),
+                };
+                (
+                    view,
+                    HaltReason::OwnDoubleSignature {
+                        view,
+                        signed: heard.kind.as_str().to_owned(),
+                        own: *own,
+                        heard: block,
+                        heard_message: alloy_primitives::hex::encode(message),
+                        heard_signature: alloy_primitives::hex::encode(heard.signature.to_bytes()),
+                    },
+                )
+            }
+        };
+        halt.trip(crate::halt::HaltEvidence {
+            reason,
+            view,
+            commit_qc: None,
+            at_unix_ms: crate::now_unix_ms(),
+        });
     }
 
     /// E12: puts this node's committed chain from before the start (the last
@@ -6201,6 +6270,8 @@ impl ConsensusService {
         self.init_view_report_requester();
 
         loop {
+            self.halt_for_the_own_key();
+            self.halt_for_a_refused_commit();
             if self.halted() {
                 self.idle_halted().await;
                 break;
@@ -7678,6 +7749,9 @@ impl ConsensusService {
                     self.sync_started_at = None;
                     self.sync_request_range = None;
                 }
+            }
+            NetworkEvent::OwnOtherBlock(heard) => {
+                self.engine.note_own_other_block(*heard);
             }
             NetworkEvent::OwnSignedView { view } => {
                 self.engine.note_own_signed_view(view);

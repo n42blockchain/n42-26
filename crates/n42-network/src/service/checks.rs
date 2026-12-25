@@ -145,6 +145,10 @@ pub(super) struct MessageChecks {
     /// The highest such view that found no room yet, with the first arrival that did not:
     /// no ticket from then on is answered before it is shown.
     own_unsent: Option<(u64, Arrival)>,
+    /// Another block than the engine signed for, by its own key: the first one, until it is
+    /// shown. One is enough.
+    own_other: Option<(n42_consensus::OwnSigned, Arrival)>,
+    own_other_shown: bool,
     own_refused: HashMap<PeerId, OwnRefused>,
     /// The highest view that a checked certificate handed up leads to, while
     /// the engine abstains.
@@ -196,6 +200,8 @@ impl NetworkService {
             connected_paused: HashSet::new(),
             own_shown: 0,
             own_unsent: None,
+            own_other: None,
+            own_other_shown: false,
             own_refused: HashMap::new(),
             cert_shown: 0,
         });
@@ -649,6 +655,15 @@ impl NetworkService {
     /// The message itself may be refused, dropped or known already.
     fn show_own_view(&mut self, item: &Item) {
         let message = &item.envelope.message;
+        if item.own
+            && let Some(checks) = self.message_checks.as_mut()
+            && !checks.own_other_shown
+            && checks.own_other.is_none()
+            && let Some(other) = checks.marks.own_other_block(message)
+        {
+            checks.own_other = Some((other, item.arrival.same()));
+            self.show_unsent_own_views();
+        }
         if !item.own
             || !self
                 .message_checks
@@ -657,6 +672,7 @@ impl NetworkService {
         {
             return;
         }
+        // One for another block may lie below the views that were shown: that is harmless.
         let view = crate::gossipsub::profile1::h2_message_view(message);
         if let Some(checks) = self.message_checks.as_mut() {
             match &mut checks.own_unsent {
@@ -669,6 +685,17 @@ impl NetworkService {
 
     /// Shows the engine what found no room before. Called in every turn.
     fn show_unsent_own_views(&mut self) {
+        if let Some(checks) = self.message_checks.as_ref()
+            && let Some((other, _)) = &checks.own_other
+        {
+            let event = NetworkEvent::OwnOtherBlock(Box::new(other.clone()));
+            if self.try_emit(event, true) == Backlogged::Kept
+                && let Some(checks) = self.message_checks.as_mut()
+            {
+                checks.own_other = None;
+                checks.own_other_shown = true;
+            }
+        }
         let Some(checks) = self.message_checks.as_mut() else {
             return;
         };
@@ -856,8 +883,11 @@ impl MessageChecks {
     }
 
     /// Whether `message` claims this node's own signature in a view higher than
-    /// any shown to the engine, which wants to know.
+    /// any shown to the engine, which wants to know, or for another block than its own.
     fn shows_own_view(&self, message: &H2Message) -> bool {
+        if !self.own_other_shown && self.marks.own_other_block(message).is_some() {
+            return true;
+        }
         let signer = claimed_signer(message);
         self.marks.own().is_some_and(|(own, base)| {
             signer == Some(own)

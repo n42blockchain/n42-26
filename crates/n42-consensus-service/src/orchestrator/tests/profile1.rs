@@ -937,6 +937,53 @@ async fn e12_run_checks_a_queued_commit_against_the_chain_before_the_start() {
     drop(net_event_tx);
 }
 
+/// A committed block that this node's execution refuses halts it, whatever the reason and
+/// whichever comes first, the commit or the refusal.
+#[tokio::test]
+async fn e12_any_refusal_of_a_committed_block_halts() {
+    for refused_first in [true, false] {
+        let (_, gate) = v1();
+        let halt = Arc::new(crate::halt::Halt::in_memory());
+        let mut orch = profile1_orchestrator(gate).with_halt(halt.clone());
+        let number = 90 + u64::from(refused_first);
+        let block = remembered_header(number, B256::repeat_byte(0xe9), |_| {}).hash();
+        let other = B256::repeat_byte(0xea);
+        let refuse = |orch: &ConsensusService, hash| {
+            orch.bad_blocks
+                .insert_invalid_payload(hash, "wrong state root", "test")
+        };
+        refuse(&orch, other);
+        orch.halt_for_a_refused_commit();
+        assert!(!halt.is_halted(), "nobody committed it");
+        if refused_first {
+            refuse(&orch, block);
+            orch.halt_for_a_refused_commit();
+            assert!(!halt.is_halted());
+            assert!(orch.profile1_check_committed(6, block, None));
+        } else {
+            assert!(!orch.profile1_check_committed(6, block, None));
+            refuse(&orch, block);
+            orch.halt_for_a_refused_commit();
+        }
+        match halt.evidence().expect("halted").reason {
+            crate::halt::HaltReason::Unexecutable { block: found, error } => {
+                assert_eq!(found, block);
+                assert!(error.contains("wrong state root"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Each turn of the loop looks at both before it takes the next event.
+#[test]
+fn e12_the_loop_looks_for_halts_before_the_next_event() {
+    let code: String = include_str!("../mod.rs").split_whitespace().collect();
+    assert!(code.contains(
+        "loop{self.halt_for_the_own_key();self.halt_for_a_refused_commit();ifself.halted(){self.idle_halted().await;"
+    ));
+}
+
 /// Off Profile 1 there is no halt latch: the same commit proceeds.
 #[tokio::test]
 async fn e12_needs_a_halt_latch() {

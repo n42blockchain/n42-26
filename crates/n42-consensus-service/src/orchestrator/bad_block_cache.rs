@@ -26,6 +26,8 @@ struct Inner {
     capacity: usize,
     reasons: HashMap<B256, BadBlockReason>,
     lru: VecDeque<B256>,
+    /// Refused and not looked at yet ([`BadBlockCache::take_new`]).
+    new: Vec<B256>,
 }
 
 /// Process-local, bounded cache of payloads that reth deterministically rejected.
@@ -51,6 +53,7 @@ impl BadBlockCache {
                 capacity: capacity.max(1),
                 reasons: HashMap::new(),
                 lru: VecDeque::new(),
+                new: Vec::new(),
             })),
         }
     }
@@ -82,6 +85,16 @@ impl BadBlockCache {
             "skipping previously rejected payload"
         );
         true
+    }
+
+    /// Why `hash` was refused, if it was.
+    pub(crate) fn reason(&self, hash: &B256) -> Option<String> {
+        self.lock().reasons.get(hash).map(ToString::to_string)
+    }
+
+    /// The blocks refused since the last call.
+    pub(crate) fn take_new(&self) -> Vec<B256> {
+        std::mem::take(&mut self.lock().new)
     }
 
     /// Records an explicit Engine API `new_payload(INVALID)` verdict.
@@ -142,6 +155,9 @@ impl BadBlockCache {
             let mut inner = self.lock();
             let inserted = !inner.reasons.contains_key(&hash);
             inner.reasons.insert(hash, reason.clone());
+            if inserted && inner.new.len() < inner.capacity {
+                inner.new.push(hash);
+            }
             touch(&mut inner.lru, hash);
 
             let mut evicted = None;

@@ -2,6 +2,7 @@ use alloy_primitives::B256;
 use n42_primitives::consensus::{CommitVote, ConsensusMessage, PrepareQC, Vote};
 use std::collections::HashMap;
 
+use super::own_blocks::OwnKind;
 use super::own_signature::Signs;
 use super::state_machine::{
     ConsensusEngine, EngineOutput, EquivocationKind, EquivocationProof, SignedMessage,
@@ -271,6 +272,7 @@ impl ConsensusEngine {
             .commit_message(view, block_hash, changes_hash);
         let commit_sig =
             self.sign_consensus_message(Signs::CommitVote(view, block_hash), &commit_msg)?;
+        self.note_signed_for(view, OwnKind::CommitVote, block_hash);
         if let Some(ref mut collector) = self.commit_collector {
             collector.add_verified_vote(self.my_index, commit_sig)?;
         }

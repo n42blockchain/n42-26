@@ -15,6 +15,16 @@ Look at the log first: a member whose first start had floor 0 and got as far as 
 ## A member that hears its own key
 `this key has signed elsewhere; look for a second process or a copied directory` (ERROR): a message with a true signature of this member's key came in, of a view above everything that this directory can have signed. The member signs nothing from then on and waits for a commit above that view, over restarts too; a floor in the command does nothing. Find the other process or the copy first and stop it for good. The end of the wait does not show that it has ended: two processes that sign the same bytes, or whose messages do not come in, are not noticed. One key, one running process.
 
+## The halts of one node, and what is left without their file
+| Halt | Without `profile1_halt.json` |
+|---|---|
+| A fork: two committed blocks in conflict | Halted all the same (`profile1_halt_final.json`), the file is written again. |
+| The own execution differs from a committed block or refuses it | The same. This directory never signs again. After the cause is found: a new directory. |
+| The own key signed two blocks in one view | The same. |
+| The own key was heard elsewhere for the second time | The member waits for a commit above the highest such message; the next one after its return halts again. |
+
+Nobody takes a file away without the written word of the chain's operations owner. Before a member comes back after one of the last two, the other process or copy is found and stopped for good, and nothing in this node shows that it was.
+
 ## R10 — divergence flag (coordinator ruling 2026-12-16, verbatim)
 `committed_head.DIVERGED.json` beside `committed_head.bin` means this validator saw a VERIFIED commit that conflicts with its committed head and has stopped voting and proposing. It is treated as a divergence report:
 1. Do not delete the flag, do not restart-loop, do not rebuild yet; copy the flag, the marker, `waiting_commits.bin`, the vote journal and the node log off the datadir first.
@@ -30,7 +40,7 @@ These ERROR lines name a node that has stopped signing for good, or that must no
 
 | Text in the log | What it means |
 |---|---|
-| `HALTED (E12):` | The node has halted, and says so each minute. The line says which halt it is: its own execution differs from what a committed block carries, or a committed block conflicts with its committed chain. |
+| `HALTED (E12):` | The node has halted, and says so each minute. The line says which halt it is: its own execution differs from what a committed block carries or refuses the block, a committed block conflicts with its committed chain, its key has signed elsewhere for the second time, or its key has signed two blocks in one view. |
 | `starting HALTED (E12):` | The same, found at a start in `profile1_halt.json`. If the file cannot be read, the line says that. |
 | `could not write the halt evidence; halting anyway` | Only this process knows of the halt. Do not stop it; free the disk. |
 | `the halt evidence is still not written` | The same, a minute later. |
