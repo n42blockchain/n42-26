@@ -757,6 +757,7 @@ impl ConsensusService {
             .into_iter()
             .map(|(_, parent)| parent)
             .collect();
+        self.note_standing_walk(missing_parents.first().copied(), now);
         if missing_parents.is_empty() {
             return;
         }
@@ -782,6 +783,47 @@ impl ConsensusService {
             );
             self.request_h2_v4_gov5_block_inner(peer, parent_hash, false);
         }
+    }
+
+    /// The reverse walk stands at `missing`. From a minute on that is an ERROR line, once a
+    /// minute: no peer gives the block, and this member stays behind.
+    pub(super) fn note_standing_walk(&mut self, missing: Option<B256>, now: Instant) {
+        const EVERY: Duration = Duration::from_secs(60);
+        let Some(missing) = missing else {
+            self.gov5_standing_walk = None;
+            return;
+        };
+        let head = self.head_block_hash;
+        let standing = match &mut self.gov5_standing_walk {
+            Some(standing) if (standing.missing, standing.head) == (missing, head) => standing,
+            _ => {
+                self.gov5_standing_walk = Some(super::StandingWalk {
+                    missing,
+                    head,
+                    since: now,
+                    logged: None,
+                });
+                return;
+            }
+        };
+        let stood = now.saturating_duration_since(standing.since);
+        if stood < EVERY
+            || standing
+                .logged
+                .is_some_and(|at| now.saturating_duration_since(at) < EVERY)
+        {
+            return;
+        }
+        standing.logged = Some(now);
+        error!(
+            target: "n42::interop::h2v4",
+            parent_hash = %missing,
+            head_number = self.head_block_number,
+            head_hash = %head,
+            stood_s = stood.as_secs(),
+            votes_suspended = self.engine.is_catching_up(),
+            "the walk to the missing blocks stands at a parent that no peer gives; while votes are suspended this member gives none"
+        );
     }
 
     /// Requests an execution lineage from every connected peer.

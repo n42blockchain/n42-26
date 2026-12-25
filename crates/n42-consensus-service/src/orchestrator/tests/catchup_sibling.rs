@@ -270,3 +270,45 @@ async fn an_unstaged_delivered_parent_is_fetched_again_after_a_stall() {
     );
     assert!(!orch.engine.is_catching_up());
 }
+
+/// The walk that stands at one missing parent for a minute is an ERROR line, once a minute;
+/// a new head or another parent begins anew.
+#[tokio::test(flavor = "current_thread")]
+async fn a_walk_that_stands_for_a_minute_is_an_error_once_a_minute() {
+    use super::committed_head_engine::restored_lock::ErrorLines;
+    let (mut orch, _network, _mock, peer) = member();
+    let b = blocks();
+    arrives(&mut orch, peer, &b.child, 13).await;
+    let start = Instant::now();
+    let lines = |orch: &mut ConsensusService, missing, seconds| {
+        let at = start + Duration::from_secs(seconds);
+        ErrorLines::count("the walk to the missing blocks stands", || {
+            orch.note_standing_walk(missing, at)
+        })
+        .1
+    };
+    let missing = Some(b.locked.0);
+    assert_eq!(orch.unlinked_h2_v4_catchup_parents()[0].1, b.locked.0);
+    let said = [0, 12, 59, 60, 72, 119, 120].map(|at| lines(&mut orch, missing, at));
+    assert_eq!(said, [0, 0, 0, 1, 0, 0, 1]);
+    assert_eq!(lines(&mut orch, Some(b.sibling.0), 181), 0);
+    assert_eq!(lines(&mut orch, missing, 182), 0);
+    orch.head_block_hash = b.sibling.0;
+    assert_eq!(lines(&mut orch, missing, 260), 0);
+    assert_eq!(lines(&mut orch, missing, 320), 1);
+    assert_eq!(lines(&mut orch, None, 400), 0);
+    assert!(orch.gov5_standing_walk.is_none());
+
+    // The view change's look at the stalled walk is what counts the time.
+    stalled_view_change(&mut orch);
+    assert!(
+        orch.gov5_standing_walk.is_none(),
+        "another head: the probe begins anew"
+    );
+    orch.head_block_hash = HEAD;
+    stalled_view_change(&mut orch);
+    assert_eq!(
+        orch.gov5_standing_walk.as_ref().unwrap().missing,
+        b.locked.0
+    );
+}

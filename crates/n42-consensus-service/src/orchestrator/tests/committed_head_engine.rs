@@ -26,7 +26,7 @@ mod late_header;
 mod passed_by;
 mod passed_while_waiting;
 mod range_marker;
-mod restored_lock;
+pub(super) mod restored_lock;
 mod sources;
 mod stop_lines;
 mod waiting_file;

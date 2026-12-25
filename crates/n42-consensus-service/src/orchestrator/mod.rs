@@ -642,6 +642,14 @@ const fn parent_view_limit(child_view: u64, child_bound: u64, profile1: bool) ->
     }
 }
 
+/// A reverse walk that found no body for one parent, and the execution head meanwhile.
+struct StandingWalk {
+    missing: B256,
+    head: B256,
+    since: Instant,
+    logged: Option<Instant>,
+}
+
 /// The view in the native header known for `hash`; `None` without one.
 fn native_header_view(hash: &B256) -> Option<u64> {
     let raw = n42_consensus::gov5_native_header_rlp(hash)?;
@@ -1522,6 +1530,8 @@ pub struct ConsensusService {
     /// block waits for its parent marks the reverse walk as stalled
     /// (see `state_mgmt::refetch_natively_cached_ancestry_gap`).
     gov5_ancestry_stall_probe: Option<(Instant, B256)>,
+    /// The missing parent at which the reverse walk stands.
+    gov5_standing_walk: Option<StandingWalk>,
     /// Recently delivered block hashes. This mirrors the network-layer
     /// fulfillment tombstones because request commands are fire-and-forget:
     /// a network-side suppression cannot otherwise stop this orchestrator from
@@ -4664,6 +4674,7 @@ impl ConsensusService {
             gov5_execution_pull_rounds: 0,
             gov5_execution_pull_last_at: None,
             gov5_ancestry_stall_probe: None,
+            gov5_standing_walk: None,
             h2_v4_fetch_fulfilled_at: HashMap::new(),
             h2_v4_unlifted_fetches: (HashSet::new(), None),
             network,
@@ -4990,6 +5001,7 @@ impl ConsensusService {
             gov5_execution_pull_rounds: 0,
             gov5_execution_pull_last_at: None,
             gov5_ancestry_stall_probe: None,
+            gov5_standing_walk: None,
             h2_v4_fetch_fulfilled_at: HashMap::new(),
             h2_v4_unlifted_fetches: (HashSet::new(), None),
             network,

@@ -9,11 +9,11 @@ use n42_consensus::VoteLogWriter;
 
 /// The ERROR lines written on this thread.
 #[derive(Clone, Default)]
-pub(super) struct ErrorLines(Arc<Mutex<Vec<String>>>);
+pub(in crate::orchestrator) struct ErrorLines(Arc<Mutex<Vec<String>>>);
 
 impl ErrorLines {
     /// How many of the lines `run` writes hold `text`.
-    pub(super) fn count<T>(text: &str, run: impl FnOnce() -> T) -> (T, usize) {
+    pub(in crate::orchestrator) fn count<T>(text: &str, run: impl FnOnce() -> T) -> (T, usize) {
         let (lines, _listens) = Self::listen();
         (run(), lines.with(text))
     }
