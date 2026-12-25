@@ -1851,6 +1851,8 @@ fn review2_kill9_sweep_on_a_marked_start_never_refuses() {
         let vote_log = d.path().join("vote_log.bin");
         match std::fs::metadata(&vote_log).map(|m| m.len()) {
             Err(_) => none += 1,
+            // Killed between the two steps that create the log. A start takes it as lost.
+            Ok(0) => unmarked += 1,
             Ok(len) => {
                 let empty = load_vote_log(&vote_log).unwrap().is_empty();
                 let lock = load_durable_lock(&vote_log).unwrap().is_some();
