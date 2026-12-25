@@ -48,6 +48,9 @@ pub const NEW_DIRECTORY_HELP: &str = concat!(
 /// What a member without a floor says, when its start may not collect one.
 pub const NEEDS_GIVEN_FLOOR: &str = "this member signs nothing and needs a vote floor from the operator: this start does not collect one from view reports (--consensus.floor-from-reports allows it, for one start)";
 
+/// The same for a member whose given floor counts no more: another one would not help.
+pub const BARRED_FOR_GOOD: &str = "this member signs nothing: a message was lost beside one signed by its key, so no vote floor from the operator ends the wait in this data directory";
+
 /// How a whole chain starts over (devlog-294, rule 5c). Members that only waited
 /// signed Timeouts, and a TC made of them (it covers the identity and the view only)
 /// still verifies for new data directories: with floor 0 there, a member could be
@@ -55,7 +58,7 @@ pub const NEEDS_GIVEN_FLOOR: &str = "this member signs nothing and needs a vote 
 /// the others. Old votes and QCs still verify too, and the locks behind them are
 /// gone: so a chain that has a block starts from a head above all its commits, with a
 /// floor above every view.
-pub const START_OVER_HELP: &str = "If the whole chain starts over, which its operations owner decides: every member takes a new data directory with ONE and the same import, whose head lies at or above every block that an old directory shows as committed, one common vote floor above every view that any key signed in or reached, Timeouts included, and --consensus.first-start-head NUMBER:HASH of that head. With a floor alone every member waits for a commit, so nobody makes one. What a key signed above that head counts no more. Some members may begin anew beside others that go on in their old directories only if every old directory of every key was read, so few get the flag that no quorum forms without EVERY member that goes on, and each of those holds the highest block that any directory shows as committed, which is that head or stands on it. The flag is given once for each key, whatever directory it uses later, and to nobody from the first commit above the floor on that all running members hold: a member started after that has the floor alone, and waits. A chain without a block: floor 0, and only if no key ever signed anything on this genesis, Timeouts included; if nobody can prove that none did, only a new genesis is safe";
+pub const START_OVER_HELP: &str = "If the whole chain starts over, which its operations owner decides: every member takes a new data directory with ONE and the same import, whose head lies at or above every block that an old directory shows as committed, one common vote floor above every view that any key signed in or reached, Timeouts included, and --consensus.first-start-head NUMBER:HASH of the block AFTER that head, which the CommitQC of the import names. With a floor alone every member waits for a commit, so nobody makes one. What a key signed above that head counts no more. Some members may begin anew beside others that go on in their old directories only if every old directory of every key was read, so few get the flag that no quorum forms without EVERY member that goes on, and each of those holds the highest block that any directory shows as committed, which is that head or stands on it. The flag is given once for each key, whatever directory it uses later, and to nobody from the first commit above the floor on that all running members hold: a member started after that has the floor alone, and waits. A chain without a block: floor 0, and only if no key ever signed anything on this genesis, Timeouts included; if nobody can prove that none did, only a new genesis is safe";
 
 /// What an operator can do about an abstention; logged after [`ABSTAIN_LOG`]. Members
 /// that abstain do not answer each other, so a brand-new chain never starts by
@@ -442,6 +445,12 @@ impl ConsensusEngine {
         Some(self.secret_key.sign_h2_v4(&message))
     }
 
+    /// Only a new data directory helps: no floor of the operator counts here any more, and
+    /// this start collects none.
+    pub fn barred_for_good(&self) -> bool {
+        self.round_state.abstaining() && self.abstention.barred && !self.may_collect_floor()
+    }
+
     /// Logs [`ABSTAIN_LOG`] at start and then at most once per minute.
     pub(super) fn log_abstaining(&mut self) {
         if !self.round_state.abstaining() {
@@ -462,6 +471,9 @@ impl ConsensusEngine {
             }
             None if self.abstention.own_unknown => {
                 tracing::warn!(target: "n42::cl::rejoin", "abstaining: the signature of a message that names this node's own key could not be checked; a restart checks anew")
+            }
+            None if self.barred_for_good() => {
+                tracing::warn!(target: "n42::cl::rejoin", "{BARRED_FOR_GOOD}. {NEW_DIRECTORY_HELP}")
             }
             None if !self.may_collect_floor() => {
                 tracing::warn!(target: "n42::cl::rejoin", "{NEEDS_GIVEN_FLOOR}. {NEW_DIRECTORY_HELP}. {START_OVER_HELP}")

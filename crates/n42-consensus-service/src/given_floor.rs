@@ -38,7 +38,8 @@ pub fn take_floor_from_reports_flag(
     (rest, given)
 }
 
-/// `--consensus.first-start-head NUMBER:HASH`: the whole chain starts from this head.
+/// `--consensus.first-start-head NUMBER:HASH`: the chain starts from an import, and this is
+/// the block after it, which the CommitQC of the import names.
 pub const FIRST_START_FLAG: &str = "--consensus.first-start-head";
 
 static FIRST_START: std::sync::OnceLock<(u64, B256)> = std::sync::OnceLock::new();
@@ -320,18 +321,16 @@ fn raised(floor: u64, wait: WaitRecord) -> io::Result<Option<WaitRecord>> {
             wait.given
         )));
     }
-    if wait.given == 0 {
-        if !wait.collected {
-            return Err(refused(format!(
-                "vote floor {floor} was given, but the vote record of this member is lost and it holds no floor collected from view reports: what its key signed is unknown, and nothing here can check a floor against it. No floor is accepted in this data directory"
-            )));
-        }
-        if floor < wait.least {
-            return Err(refused(format!(
-                "vote floor {floor} was given, but the least floor of this member is {}",
-                wait.least
-            )));
-        }
+    if wait.given == 0 && !wait.collected {
+        return Err(refused(format!(
+            "vote floor {floor} was given, but the vote record of this member is lost and it holds no floor collected from view reports: what its key signed is unknown, and nothing here can check a floor against it. No floor is accepted in this data directory"
+        )));
+    }
+    if floor < wait.least {
+        return Err(refused(format!(
+            "vote floor {floor} was given, but the least floor of this member is {}",
+            wait.least
+        )));
     }
     if wait.barred {
         tracing::warn!(target: "n42::cl::vote_log", floor, own_view = wait.own_view, "a vote floor was given, but a message was lost beside one signed by this key: the floor ends nothing by itself");

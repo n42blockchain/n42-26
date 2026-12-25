@@ -96,7 +96,7 @@ impl ConsensusService {
         let Some(open) = self.arrivals.open.take() else {
             return;
         };
-        let barred = !open.all_checked && self.engine.lose_unchecked_message();
+        let barred = !open.all_checked && self.engine.lose_unchecked_message(!open.own_checked);
         if !barred && !open.own_checked {
             warn!(target: "n42::cl::rejoin", ticket = open.ticket, "abstaining: the signature of a message that names this node's own key could not be checked; the given floor ends nothing in this process, a restart checks anew");
             self.engine.distrust_given_floor();

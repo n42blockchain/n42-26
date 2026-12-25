@@ -1,8 +1,8 @@
 //! A floor from the operator: a member waits with it, and where it is taken.
 
 use super::*;
-use crate::given_floor::prove_given_floor;
-use crate::persistence as p;
+use crate::given_floor::{given_floor_of_a_start, prove_given_floor};
+use crate::persistence::{self as p, JournalState};
 use crate::wait_record::{load_signer_state, load_wait};
 
 const DIR: &str = "N42_TEST_GIVEN_DIR";
@@ -159,9 +159,9 @@ async fn a_floor_from_reports_needs_the_flag_of_this_start() {
     }
 }
 
-/// A lost message of anybody says nothing against a given floor. Beside an own message
-/// above the floor it does: then only a floor collected since ends the wait, whatever the
-/// operator gives.
+/// A lost message says nothing against a given floor. One that may be the own key's does
+/// beside an own message above the floor: then only a floor collected since ends the wait,
+/// whatever the operator gives.
 #[tokio::test]
 async fn a_lost_message_bars_a_given_floor_only_beside_an_own_message() {
     let dir = tempfile::tempdir().unwrap();
@@ -173,7 +173,15 @@ async fn a_lost_message_bars_a_given_floor_only_beside_an_own_message() {
         let mut member = plain(dir.path(), Some(FLOOR)).unwrap();
         member.orch.engine.note_own_signed_view(40);
         assert!(!commit_after(&mut member, 40, true), "not above it");
-        assert!(!commit_after(&mut member, 41, false), "one was lost");
+        // One was lost that may be the own key's.
+        commit(&mut member, 41);
+        let asked = ticket(&mut member).unwrap();
+        for data in [false, true] {
+            let orch = &mut member.orch;
+            orch.note_arrivals_handed_up(asked, data, false, false);
+        }
+        member.orch.drive_abstention_end();
+        assert!(member.orch.engine.is_abstaining());
         assert!(!commit_after(&mut member, 45, true), "for good");
         for floor in [None, Some(50)] {
             drop(member);
@@ -337,4 +345,30 @@ async fn a_given_floor_outlives_every_stop() {
     let mut member = plain(dir.path(), None).unwrap();
     assert!(!commit_after(&mut member, FLOOR, true));
     assert!(commit_after(&mut member, FLOOR + 1, true));
+}
+
+/// No later floor lies below what the record says, also when one was given before.
+#[test]
+fn a_higher_given_floor_below_the_least_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    given_floor_of_a_start(&path, JournalState::Missing, Some(20), None)
+        .unwrap()
+        .record(&path)
+        .unwrap();
+    let wait = crate::wait_record::WaitRecord {
+        least: 30,
+        ..load_wait(&path).unwrap().unwrap()
+    };
+    std::fs::write(&path, wait.encode()).unwrap();
+    let start =
+        |floor| given_floor_of_a_start(&path, classify_journal(&path).unwrap(), floor, None);
+    let refused = start(Some(25)).unwrap_err().to_string();
+    assert!(
+        refused.contains("least floor of this member is 30"),
+        "{refused}"
+    );
+    for floor in [Some(20), Some(30), None] {
+        assert!(start(floor).unwrap().waits);
+    }
 }

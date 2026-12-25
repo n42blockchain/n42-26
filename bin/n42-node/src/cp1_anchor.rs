@@ -369,10 +369,10 @@ impl Cp1Anchor {
             .map_err(|error| error.to_string())
     }
 
-    /// The least vote floor of a chain whose members all start from this import, whose
-    /// `head` the command names: two above the highest view of a certificate in it. `Err`
-    /// where the head is another one, or the block after it or the CommitQC that names that
-    /// block is missing: no member could go on from the head then. (Used by the node, not
+    /// The least vote floor of a chain whose members start from this import: two above the
+    /// highest view of a certificate in it. The command names `head`, the block AFTER the
+    /// pivot, which the CommitQC of the import names. `Err` where it is another one, or its
+    /// body or that CommitQC is missing: no member could go on from it then. (Used by the node, not
     /// by the init binary.)
     #[allow(dead_code)]
     pub fn first_start_floor(
@@ -385,11 +385,11 @@ impl Cp1Anchor {
             "this directory holds no import with the CommitQC of the block after its head"
                 .to_owned()
         })?;
-        let imported = (anchor.pivot_number, anchor.pivot_hash);
-        if imported != head {
+        let after = (anchor.anchor_block_number, anchor.anchor_block_hash);
+        if after != head {
             return Err(format!(
-                "the import here ends at block {} {}, not at {} {}",
-                imported.0, imported.1, head.0, head.1
+                "the block after the import here is {} {}, as its CommitQC names it, and the flag names {} {}",
+                after.0, after.1, head.0, head.1
             ));
         }
         if anchor.anchor_block_number != anchor.pivot_number + 1

@@ -180,17 +180,19 @@ impl ConsensusEngine {
         self.abstention.own_unknown = true;
     }
 
-    /// A message was lost before it was checked. A given floor that no own message lies
-    /// above does not need it. Otherwise the floor in hand counts no more. Returns
-    /// whether that is so.
-    pub fn lose_unchecked_message(&mut self) -> bool {
-        let own = self.abstention.own_view;
-        if self.given_floor().is_some_and(|floor| own <= floor) && !self.abstention.signed_elsewhere
-        {
+    /// A message was lost before it was checked; `names_own` when it may be one of this
+    /// key. A floor that the operator gave does not need one of anybody else, and none at
+    /// all while no own message lies above it. Otherwise the floor in hand counts no more.
+    /// Returns whether that is so.
+    pub fn lose_unchecked_message(&mut self, names_own: bool) -> bool {
+        let (own, given) = (self.abstention.own_view, self.abstention.given);
+        let from_operator = given > 0 && !self.abstention.signed_elsewhere;
+        let needless = from_operator && (own <= given || !names_own);
+        if needless && self.given_floor().is_some() {
             return false;
         }
         self.give_up_collected_floor();
-        if own > 0 && !self.abstention.barred {
+        if own > 0 && !needless && !self.abstention.barred {
             self.abstention.barred = true;
             self.abstention.bar_unwritten = true;
             self.write_own_views();

@@ -1155,10 +1155,11 @@ fn cp1_init_stores_the_verified_next_block_of_gov5_vector_v2() {
     other.next_block_hash = None;
     assert!(other.read_next_block(&written.node_dir).is_err());
 
-    // The first start of a chain from this import: the head must be named, and the next
-    // block and the QC that names it must be here.
+    // The first start of a chain from this import: the block after the pivot must be named,
+    // and it and the QC that names it must be here.
     let anchor = &written.anchor;
-    let head = (anchor.pivot_number, anchor.pivot_hash);
+    let head = (anchor.anchor_block_number, anchor.anchor_block_hash);
+    assert_eq!(head.0, anchor.pivot_number + 1);
     let floor = |head| {
         cp1_anchor::Cp1Anchor::first_start_floor(
             &written.node_dir,
@@ -1168,13 +1169,19 @@ fn cp1_init_stores_the_verified_next_block_of_gov5_vector_v2() {
         )
     };
     assert_eq!(floor(head), Ok(anchor.q + 2));
+    let pivot = floor((anchor.pivot_number, anchor.pivot_hash)).unwrap_err();
+    assert!(
+        pivot.contains("the block after the import here is"),
+        "{pivot}"
+    );
     assert!(floor((head.0, B256::repeat_byte(9))).is_err());
-    assert!(floor((head.0 + 1, head.1)).is_err());
+    assert!(floor((head.0 - 1, head.1)).is_err());
+    assert!(floor((head.0, anchor.pivot_hash)).is_err());
     let record = std::fs::read(cp1_anchor::Cp1Anchor::path(&written.node_dir)).unwrap();
     let mut later = anchor.clone();
     later.anchor_block_number += 1;
     later.write(&written.node_dir).unwrap();
-    assert!(floor(head).is_err());
+    assert!(floor((head.0 + 1, head.1)).is_err());
     std::fs::write(cp1_anchor::Cp1Anchor::path(&written.node_dir), record).unwrap();
     assert!(floor(head).is_ok());
     std::fs::remove_file(&path).unwrap();

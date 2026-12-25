@@ -204,6 +204,16 @@ Each certificate of a consensus message is looked at before the message is used,
 
 The operator's text on the flag of a first start is wider and stricter: it may also be used where some members go on in their old directories, if no quorum forms without every member that goes on and each of those holds the highest committed block; once for each key, and to nobody from the first commit above the floor on that all running members hold. The program cannot check that.
 
+
+## Step 13: after a second reading
+
+- A message of anybody else that is lost unchecked bars nothing under a floor of the operator, also after an own message above that floor: the wait then ends above the own message. A lost one that names the own key bars the floor there, as before. After an own message at a member that signed there is no floor of the operator, and any loss counts.
+- A given floor below the least one of the record is refused also where a lower one was given before.
+- A member whose given floor is barred for good, and that may collect none, is told of a new data directory and no more of another floor.
+- Floor 0 after an own message of view 1, a Timeout too, does not end the wait. That came with step 9, which notes each kind; now a test holds it.
+- The flag of a first start on a record of the member's own is left out with a warning, and the start goes on by the record. A test now holds that for a member that signed, one that waits after an own message, and one whose wait is over.
+- `--consensus.first-start-head` names the block AFTER the import's head, number and hash, as the CommitQC of the import names it. The head itself is refused. The least floor is as it was.
+
 ## State
 
-Steps 1 to 12 are done.
+Steps 1 to 13 are done.

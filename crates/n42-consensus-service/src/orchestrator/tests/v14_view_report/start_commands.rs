@@ -459,7 +459,7 @@ fn a_floor_from_reports_only_where_the_start_allows_it() {
                     assert_eq!(engine.adopt_view_report_floor(24).unwrap(), Some(24));
                 }
                 if waits.contains("a message was lost unchecked") {
-                    assert!(member.orch.engine.lose_unchecked_message());
+                    assert!(member.orch.engine.lose_unchecked_message(true));
                 }
             }
             other => panic!("{other}"),
@@ -520,7 +520,15 @@ fn a_loss_while_it_waits_above_an_own_message() {
         assert!(member.orch.engine.is_abstaining(), "{at}");
         let lost = case["then_a_message_is_lost_unchecked"] == true;
         if lost {
-            commit_comes(&mut member, own + 1, false);
+            // Under a floor of the operator only one that names the own key counts.
+            commit(&mut member, own + 1);
+            let asked = ticket(&mut member).unwrap();
+            for data in [false, true] {
+                member
+                    .orch
+                    .note_arrivals_handed_up(asked, data, false, false);
+            }
+            member.orch.drive_abstention_end();
             assert!(member.orch.engine.is_abstaining(), "{at}");
         }
         drop(member);

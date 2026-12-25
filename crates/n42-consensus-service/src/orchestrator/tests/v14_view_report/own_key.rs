@@ -969,3 +969,93 @@ async fn a_certificate_in_a_view_report_counts() {
         assert_eq!(load_wait(&path).unwrap().unwrap().own_view, shown);
     }
 }
+
+/// Floor 0 says that the key signed nothing. An own message of view 1, a Timeout too, says
+/// that it did.
+#[test]
+fn floor_0_is_not_taken_after_an_own_message_of_view_1() {
+    for (heard, waits) in [(None, false), (Some("timeout"), true), (Some("vote"), true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut member = started_by(dir.path(), None, false).unwrap();
+        if let Some(kind) = heard {
+            hear(&mut member, kind, 1);
+        }
+        drop(member);
+        let member = started_by(dir.path(), Some(0), false);
+        assert_eq!(
+            member.is_err() || member.unwrap().orch.engine.is_abstaining(),
+            waits,
+            "{heard:?}"
+        );
+    }
+}
+
+/// A message of anybody else that is lost shows nothing that a floor of the operator needs,
+/// also after an own message above that floor: the wait ends above the own message.
+#[test]
+fn a_lost_message_of_others_does_not_bar_a_given_floor() {
+    let lose = |member: &mut Node, view: u64, own_checked: bool| {
+        commit(member, view);
+        let asked = ticket(member).unwrap();
+        for data in [false, true] {
+            let orch = &mut member.orch;
+            orch.note_arrivals_handed_up(asked, data, false, own_checked);
+        }
+        member.orch.drive_abstention_end();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let mut member = started_by(dir.path(), Some(22), false).unwrap();
+    hear(&mut member, "vote", 40);
+    commit_comes(&mut member, 40, true);
+    assert!(member.orch.engine.is_abstaining());
+    lose(&mut member, 41, true);
+    assert!(!load_wait(&path).unwrap().is_some_and(|wait| wait.barred));
+    assert!(!member.orch.engine.is_abstaining());
+
+    // One that names the own key does.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let mut member = started_by(dir.path(), Some(22), false).unwrap();
+    hear(&mut member, "vote", 40);
+    lose(&mut member, 41, false);
+    assert!(member.orch.engine.is_abstaining());
+    assert!(load_wait(&path).unwrap().unwrap().barred);
+    assert!(member.orch.engine.barred_for_good());
+}
+
+/// The flag of a first start again on a record of the member's own: it is left out, and the
+/// start goes on by the record, whether that signed, waits or came out of a wait.
+#[test]
+fn the_flag_of_a_first_start_does_nothing_beside_a_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vote_log.bin");
+    let mut member = returned(dir.path());
+    let base = member.orch.engine.vote_floor();
+    drop(member);
+    // Out of a wait, nothing signed since.
+    assert_the_flag_is_left_out(&path, Some(22));
+    member = started_by(dir.path(), Some(22), false).unwrap();
+    assert!(!member.orch.engine.is_abstaining());
+    assert_eq!(member.orch.engine.vote_floor(), base);
+    // Signed.
+    while member.orch.engine.signed_watermark() == 0 {
+        let view = member.orch.engine.current_view();
+        commit_comes(&mut member, view, true);
+        member.orch.engine.on_timeout().unwrap();
+    }
+    let signed = member.orch.engine.signed_watermark();
+    drop(member);
+    assert_the_flag_is_left_out(&path, Some(22));
+    member = started_by(dir.path(), Some(22), false).unwrap();
+    assert!(!member.orch.engine.is_abstaining());
+    assert_eq!(member.orch.engine.signed_watermark(), signed);
+    // Waits after an own message.
+    hear(&mut member, "vote", signed + 20);
+    assert!(member.orch.engine.is_abstaining());
+    drop(member);
+    assert_the_flag_is_left_out(&path, Some(22));
+    member = started_by(dir.path(), Some(22), false).unwrap();
+    assert!(member.orch.engine.is_abstaining());
+    assert!(is_silent(&mut member));
+}
