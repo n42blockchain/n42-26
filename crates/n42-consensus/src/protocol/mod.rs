@@ -25,6 +25,8 @@ pub mod state_machine;
 mod timeout;
 pub mod view_entry;
 pub mod view_timer_anchor;
+#[cfg(test)]
+mod void_views_tests;
 mod vote_floor;
 #[cfg(test)]
 mod vote_order_vector;

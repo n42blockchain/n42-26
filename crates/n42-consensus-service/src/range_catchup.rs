@@ -200,6 +200,9 @@ pub enum RangeReply {
     /// A reply the network layer proved inconsistent (a `bodies_by_range/2`
     /// END that contradicts its chunks): a provable fault, nothing kept.
     Fault(&'static str),
+    /// It begins with a block of this view, void on this chain: the peer is on another one
+    /// from there on. No fault, and nothing here to ask it for.
+    Void(u64),
     /// A `/2` peer legitimately served nothing (zero blocks with END reason
     /// 3-6, or RATE_LIMITED). No score and no escalating back-off (sections
     /// 3.5, 6.3).
@@ -297,6 +300,9 @@ impl Default for RangeCatchupConfig {
     }
 }
 
+/// How long a peer's announced height counts only up to its first void block.
+const VOID_ABOVE: Duration = Duration::from_secs(600);
+
 #[derive(Debug, Default)]
 struct PeerState {
     height: u64,
@@ -306,6 +312,9 @@ struct PeerState {
     backoff_until: Option<Instant>,
     faults: VecDeque<Instant>,
     excluded_until: Option<Instant>,
+    /// Its blocks above this height were void on this chain; until then no height that it
+    /// announces counts further.
+    void_above: Option<(u64, Instant)>,
     /// When it last sent a block with a wrong body.
     wrong_body_at: Option<Instant>,
     /// EWMA (alpha 0.3) of delivered bytes per second.
@@ -583,7 +592,8 @@ impl RangeCatchup {
     /// fetch-sizing hint only.
     pub fn note_peer_status(&mut self, peer: PeerId, height: u64) {
         let state = self.peers.entry(peer).or_default();
-        state.height = height;
+        let top = state.void_above.filter(|(_, until)| Instant::now() < *until);
+        state.height = top.map_or(height, |(top, _)| height.min(top));
         state.connected = true;
     }
 
@@ -1358,6 +1368,16 @@ impl RangeCatchup {
                 report.fault = Some(reason);
                 report.peer_excluded = self.fault(&peer, now);
                 self.add_work(start, end);
+                return report;
+            }
+            RangeReply::Void(_) => {
+                self.add_work(start, end);
+                if let Some(state) = self.peers.get_mut(&peer) {
+                    let top = start.saturating_sub(1);
+                    state.height = state.height.min(top);
+                    state.void_above = Some((top, now + VOID_ABOVE));
+                    state.backoff_until = Some(now + BACKOFF_BASE);
+                }
                 return report;
             }
             RangeReply::Unavailable {
@@ -2324,6 +2344,34 @@ mod tests {
             Some(&17),
             "the range is asked for again"
         );
+    }
+
+    /// The peer that announces the highest head is on a chain of void views: it is asked
+    /// once, costs no fault, and the others' blocks are fetched as if it were not there.
+    #[test]
+    fn a_peer_with_void_blocks_does_not_hold_up_the_others() {
+        let (other_chain, good) = (PeerId::random(), PeerId::random());
+        let (mut client, now) = active(AnchorMode::Enforce, &[other_chain, good], 40);
+        client.note_peer_status(other_chain, 4_000);
+        expect(&mut client, other_chain, 11, 16, now);
+        let mut calls = 0;
+        let report = client.on_reply(
+            other_chain,
+            11,
+            RangeReply::Void(9),
+            now,
+            &mut verifier(&mut calls),
+        );
+        assert_eq!((report.fault, report.accepted), (None, 0));
+        assert_eq!((client.stats().faults, client.stats().soft_failures), (0, 0));
+        assert_eq!(client.work.get(&11), Some(&27), "asked for again");
+        // Its next Status counts no further either; the good peer sizes the run.
+        client.note_peer_status(other_chain, 4_001);
+        assert_eq!(client.peers[&other_chain].height, 10);
+        assert_eq!(client.status_height(1, now), Some(40));
+        let (requests, _) = client.poll(now, 0, 1, Some(40));
+        assert!(!requests.is_empty());
+        assert!(requests.iter().all(|request| request.peer == good));
     }
 
     /// A `/2` peer that legitimately served nothing (END reason 3-6, or

@@ -19,6 +19,7 @@ pub mod protocol;
 mod receipt;
 pub mod rotor;
 pub mod validator;
+pub mod void_views;
 pub mod vote_log;
 pub mod deferred_depth;
 pub mod deferred_mismatch;

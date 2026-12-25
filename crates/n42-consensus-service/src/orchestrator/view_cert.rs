@@ -363,6 +363,10 @@ impl ConsensusService {
         };
         let cert = match decode_view_cert(&body) {
             Ok(cert) => cert,
+            Err(n42_network::view_cert::ViewCertRefusal::VoidView(view)) => {
+                n42_consensus::void_views::note_refused(view, &peer);
+                return;
+            }
             Err(refusal) => {
                 self.network.penalize_view_cert_peer(peer, refusal.as_str());
                 debug!(target: "n42::cl::rejoin", %peer, %refusal, "view cert refused");

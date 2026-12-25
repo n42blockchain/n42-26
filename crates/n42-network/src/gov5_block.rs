@@ -75,6 +75,10 @@ pub enum Gov5BlockError {
     /// A list of the body has more entries than this node reads.
     #[error("the {list} list has more than {max} entries")]
     TooManyEntries { list: &'static str, max: usize },
+    /// The header is of a view that is void on this chain, carries a certificate of one, or
+    /// is another block than the start head at its height (`n42_consensus::void_views`).
+    #[error("a block of view {view} is refused: void on this chain")]
+    VoidView { view: u64 },
 }
 
 impl Gov5BlockError {
@@ -86,7 +90,7 @@ impl Gov5BlockError {
     /// fields to an honest header. Those failures must remain retryable.
     pub const fn is_permanent(&self) -> bool {
         match self {
-            Self::HeaderProfile(_) => true,
+            Self::HeaderProfile(_) | Self::VoidView { .. } => true,
             Self::InvalidRlp
             | Self::TransactionRootMismatch
             | Self::RewardsRootMismatch
@@ -116,7 +120,8 @@ impl Gov5BlockError {
             | Self::PayloadReconstruction(_)
             | Self::PayloadHashMismatch
             | Self::UnexpectedBlockHash { .. }
-            | Self::TooManyEntries { .. } => None,
+            | Self::TooManyEntries { .. }
+            | Self::VoidView { .. } => None,
         }
     }
 }
@@ -159,7 +164,12 @@ pub fn header_link(encoded: &[u8]) -> Option<(B256, B256)> {
 /// Decodes a served or gossiped block in either wire layout: the gov5 one or
 /// a Profile-1 chain's 24-element one.
 pub fn decode_wire_block_rlp(encoded: &[u8]) -> Result<Gov5GossipBlock, Gov5BlockError> {
-    decode_gov5_block_rlp(encoded).or_else(|gov5| decode_profile1_block_rlp(encoded).map_err(|_| gov5))
+    decode_gov5_block_rlp(encoded).or_else(|gov5| {
+        decode_profile1_block_rlp(encoded).map_err(|profile1| match profile1 {
+            Gov5BlockError::VoidView { .. } => profile1,
+            _ => gov5,
+        })
+    })
 }
 
 const GOV5_H2_SEAL_BYTES: usize = 96;
@@ -1088,6 +1098,37 @@ pub fn decode_gov5_block_rlp(encoded: &[u8]) -> Result<Gov5GossipBlock, Gov5Bloc
     decode_gov5_block_body(payload, header_rlp, header, native.mobile_registry_root, false)
 }
 
+/// The void view for which a header is refused: its own, that of the QC in it, or its own
+/// again for another block at the height of the start head and for a child of a refused one.
+/// A header with a QC that speaks against the setting itself is let through to the import,
+/// which verifies that QC.
+pub fn void_header_view(header: &Profile1Header, hash: B256) -> Option<u64> {
+    use n42_consensus::void_views as void;
+    let range = void::in_force()?;
+    // A header without a view, or with a QC that does not decode, is refused elsewhere.
+    let extra = header.extra().ok()?;
+    let qc = crate::h2_wire::decode_h2_qc(extra.qc).ok();
+    if (qc.as_ref()).is_some_and(|qc| void::speaks_against_head(qc.view, qc.block_hash)) {
+        return None;
+    }
+    let misplaced = !range.admits_at(header.header.number, hash)
+        || void::is_void_block(&header.header.parent_hash);
+    let view = [Some(extra.view), qc.map(|qc| qc.view)]
+        .into_iter()
+        .flatten()
+        .find(|view| range.covers(*view))
+        .or(misplaced.then_some(extra.view))?;
+    void::note_void_block(hash);
+    Some(view)
+}
+
+fn refuse_void_header(header: &Profile1Header, hash: B256) -> Result<(), Gov5BlockError> {
+    match void_header_view(header, hash) {
+        Some(view) => Err(Gov5BlockError::VoidView { view }),
+        None => Ok(()),
+    }
+}
+
 /// The header of a Profile-1 block in wire form and the hash of its bytes, the
 /// seal included, without reading the body.
 pub fn decode_profile1_wire_header(
@@ -1101,7 +1142,9 @@ pub fn decode_profile1_wire_header(
     let header_rlp = take_rlp_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
     let header = Profile1Header::decode(header_rlp)
         .map_err(|error| Gov5BlockError::HeaderProfile(error.to_string()))?;
-    Ok((header, keccak256(header_rlp)))
+    let hash = keccak256(header_rlp);
+    refuse_void_header(&header, hash)?;
+    Ok((header, hash))
 }
 
 /// As [`decode_profile1_wire_header`], from the first bytes of a block; `None`
@@ -1136,6 +1179,7 @@ pub fn decode_profile1_block_rlp(encoded: &[u8]) -> Result<Gov5GossipBlock, Gov5
     let header_rlp = take_rlp_item(&mut payload).ok_or(Gov5BlockError::InvalidRlp)?;
     let profile1 = Profile1Header::decode(header_rlp)
         .map_err(|error| Gov5BlockError::HeaderProfile(error.to_string()))?;
+    refuse_void_header(&profile1, keccak256(header_rlp))?;
     let Profile1Header {
         header,
         mobile_registry_root,

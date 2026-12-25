@@ -12,6 +12,15 @@ use crate::error::{ConsensusError, ConsensusResult};
 
 const MAX_IMPORTED_BLOCKS: usize = 64;
 
+/// The view in the header of the built block, when it is void.
+fn void_header_view(block_hash: &B256) -> Option<u64> {
+    crate::void_views::in_force()?;
+    let raw = crate::gov5_native_header_rlp(block_hash)?;
+    let header = n42_chainspec::profile1::Profile1Header::decode(&raw).ok()?;
+    let view = header.extra().ok()?.view;
+    crate::void_views::is_void(view).then_some(view)
+}
+
 impl ConsensusEngine {
     /// Recovers validator changes from a late Proposal whose block has already
     /// been committed by a Decide. GossipSub does not guarantee ordering, so a
@@ -144,6 +153,11 @@ impl ConsensusEngine {
         if let Err(refusal) = self.may_propose(view) {
             self.log_propose_refusal(view, block_hash, refusal);
             return Ok(());
+        }
+        // Its header may be of an earlier view than this one: none that is void.
+        if let Some(void) = void_header_view(&block_hash) {
+            crate::void_views::note_refused(void, &"this node's own build");
+            return Err(ConsensusError::VoidView { view: void });
         }
         // devlog-283 (second review, finding 3): the built block itself must
         // extend C on its parent, the lock's block, without relying on the

@@ -17,7 +17,7 @@ use n42_consensus::{LeaderSchedule, ValidatorSet, leader_index};
 use n42_network::h2_v4::H2V4ChainIdentity;
 use n42_network::h2_wire::decode_h2_qc;
 
-use crate::h2_finality::{H2V4AnchorVerdict, verify_h2_v4_sync_anchor};
+use crate::h2_finality::{H2V4AnchorVerdict, sync_anchor_verdict, verify_h2_v4_sync_anchor};
 
 /// What a Profile-1 header is checked against.
 #[derive(Clone, Copy, Debug)]
@@ -543,8 +543,20 @@ pub fn validate_profile1_header_on_link(
                 qc.view, extra.view
             )));
         }
-        match verify_h2_v4_sync_anchor(&qc, rules.identity, rules.validators) {
-            H2V4AnchorVerdict::Verified => {}
+        let against = n42_consensus::void_views::speaks_against_head(qc.view, qc.block_hash);
+        let verdict = if against {
+            // Whatever the setting says of its view: does it stand?
+            sync_anchor_verdict(&qc, rules.identity, rules.validators)
+        } else {
+            verify_h2_v4_sync_anchor(&qc, rules.identity, rules.validators)
+        };
+        match verdict {
+            H2V4AnchorVerdict::Verified if against => {
+                n42_consensus::void_views::stop_on_wrong_head(qc.view)
+            }
+            H2V4AnchorVerdict::Verified => {
+                n42_consensus::void_views::note_verified_commit(qc.view, qc.block_hash);
+            }
             H2V4AnchorVerdict::PrepareDomain => {
                 return Err(Profile1HeaderInvalid::Qc(format!(
                     "QC for view {} is signed in the vote domain, not the commit domain",
@@ -685,6 +697,9 @@ pub enum Profile1Refusal {
     /// local history is not a contradiction: retryable.
     #[error("profile 1 (B1): ancestry of block {hash} unknown below {missing}")]
     AncestryUnknown { hash: B256, missing: B256 },
+    /// The void views of the chain leave no place for the header: permanent.
+    #[error("profile 1: a block of view {view} is refused: void on this chain")]
+    VoidView { view: u64 },
 }
 
 impl Profile1Refusal {
@@ -696,6 +711,7 @@ impl Profile1Refusal {
             Self::HeaderUnknown(_) => "header_unknown",
             Self::ParentUnknown { .. } => "parent_unknown",
             Self::AncestryUnknown { .. } => "ancestry_unknown",
+            Self::VoidView { .. } => "void_view",
         }
     }
 
@@ -711,7 +727,7 @@ impl Profile1Refusal {
             // B4's live bound depends on the local clock, not on the block:
             // the same block passes later, and catch-up applies no bound.
             Self::Invalid(Profile1HeaderInvalid::TimeFuture { .. }) => false,
-            Self::Invalid(_) | Self::Layout(_) => true,
+            Self::Invalid(_) | Self::Layout(_) | Self::VoidView { .. } => true,
             _ => false,
         }
     }
@@ -1044,6 +1060,10 @@ impl Profile1ImportGate {
         }
         if let Some(refusal) = self.refused.get(&hash) {
             return Err(refusal.clone());
+        }
+        if let Some(view) = n42_network::void_header_view(&header, hash) {
+            n42_consensus::void_views::note_refused(view, &"the import of a block");
+            return Err(Profile1Refusal::VoidView { view });
         }
         let parent_hash = header.header.parent_hash;
         if !self.holds(parent_hash) {
@@ -1836,6 +1856,81 @@ mod tests {
         assert_eq!(check_profile1_header_leader(9, 9, 4, 4), Ok(()));
         assert!(check_profile1_header_leader(11, 12, 4, 4).is_err());
         assert!(check_profile1_header_leader(3, 4, 4, 4).is_err());
+    }
+
+    /// The import refuses a block of a void view and one with a void QC, for good. A CommitQC
+    /// of the start head with another view than the setting says stops the node, when it
+    /// verifies, and only then.
+    #[test]
+    fn the_import_holds_a_block_against_the_void_views() {
+        use n42_consensus::void_views::{TEST_RANGE, set};
+        use n42_chainspec::profile1::profile1_extra;
+        use n42_network::h2_wire::{H2QuorumCertificate, encode_h2_qc};
+        use n42_primitives::bls::AggregateSignature;
+        set(TEST_RANGE).unwrap();
+        let f = Fixture::load();
+        let (_, config, _) = profile1_chain_spec(&testdata("genesis_8s.json")).unwrap();
+        let keys: Vec<_> = (0..4)
+            .map(|index| {
+                let text = f.vector["validators"][index]["blsSecretKey"].as_str().unwrap();
+                let bytes = hex::decode(text.trim_start_matches("0x")).unwrap();
+                n42_primitives::BlsSecretKey::from_bytes(&bytes.try_into().unwrap()).unwrap()
+            })
+            .collect();
+        let commit = |view: u64, block_hash: B256, signed: B256| {
+            let message = n42_primitives::consensus::h2_v4_commit_signing_message(
+                f.identity, view, signed, B256::ZERO,
+            );
+            let signatures: Vec<_> = keys[..3].iter().map(|key| key.sign_h2_v4(&message)).collect();
+            let aggregate =
+                AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).unwrap();
+            H2QuorumCertificate {
+                view,
+                block_hash,
+                aggregate_signature: aggregate.to_bytes().to_vec(),
+                signers_bitmap: vec![4, 0, 0b0111],
+            }
+        };
+        let block = |view: u64, qc: Option<H2QuorumCertificate>| {
+            let mut header = f.block2.clone();
+            let leader = leader_index(view, 4, f.schedule.tenure);
+            header.header.beneficiary = *f.validators.get_address(leader).unwrap();
+            let qc = qc.map(|qc| encode_h2_qc(&qc).unwrap()).unwrap_or_default();
+            header.header.extra_data = profile1_extra(view, &qc);
+            header.seal(&keys[leader as usize]).unwrap();
+            header
+        };
+        let gate = || {
+            let mut gate = Profile1ImportGate::new(&config, f.genesis.clone()).unwrap();
+            gate.admit(f.block1.clone()).unwrap();
+            gate
+        };
+        let (l, last) = (TEST_RANGE.after, TEST_RANGE.through);
+        let void = |header: Profile1Header| {
+            let refusal = gate().admit(header).unwrap_err();
+            assert!(refusal.is_permanent(), "{refusal}");
+            matches!(refusal, Profile1Refusal::VoidView { .. })
+        };
+        assert!(void(block(l + 1, None)) && void(block(last, None)));
+        let other = f.block1.hash();
+        assert!(void(block(last + 2, Some(commit(last, other, other)))));
+        assert!(gate().admit(block(l, None)).is_ok());
+        assert!(gate().admit(block(last + 1, None)).is_ok());
+
+        // The start head's CommitQC. A forged one is refused like any forged one.
+        let head = TEST_RANGE.hash;
+        assert!(!void(block(last + 2, Some(commit(l + 3, head, other)))));
+        for view in [l - 1, l + 3] {
+            let wrong = block(last + 2, Some(commit(view, head, head)));
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gate().admit(wrong)
+            }));
+            let line = *stopped.unwrap_err().downcast::<String>().unwrap();
+            assert!(line.contains(&format!("is of view {view}")), "{line}");
+        }
+        // Once the right one was seen, another one says nothing against the setting.
+        let _ = gate().admit(block(last + 2, Some(commit(l, head, head))));
+        assert!(void(block(last + 2, Some(commit(l + 3, head, head)))));
     }
 
     /// A leader's own block reaches its gate through no import path. Its

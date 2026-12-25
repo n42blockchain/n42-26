@@ -45,6 +45,10 @@ pub enum ConsensusError {
     #[error("invalid quorum certificate for view {view}: {reason}")]
     InvalidQC { view: ViewNumber, reason: String },
 
+    /// A certificate, vote or proposal of a view that is void on this chain.
+    #[error("view {view} is void on this chain: refused")]
+    VoidView { view: ViewNumber },
+
     /// The timeout certificate is invalid.
     #[error("invalid timeout certificate for view {view}: {reason}")]
     InvalidTC { view: ViewNumber, reason: String },

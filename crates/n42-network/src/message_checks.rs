@@ -237,6 +237,33 @@ const fn malformed(message: &H2Message) -> bool {
     }
 }
 
+/// The first void view of a certificate, vote or proposal in `message`, the TC beside a vote
+/// or a Timeout included: such a message is refused as a whole
+/// (`n42_consensus::void_views`).
+pub fn void_view(message: &H2Message) -> Option<u64> {
+    void_view_in(&n42_consensus::void_views::in_force()?, message)
+}
+
+fn void_view_in(range: &n42_consensus::void_views::VoidViews, message: &H2Message) -> Option<u64> {
+    let beside = |tc: &H2HighTc| match tc {
+        H2HighTc::Certificate(tc) => Some(tc.high_qc.view),
+        H2HighTc::Absent | H2HighTc::Malformed(_) => None,
+    };
+    let views = match message {
+        H2Message::Proposal(p) => [
+            Some(p.view),
+            Some(p.justify_qc.view),
+            p.prepare_qc.as_ref().map(|qc| qc.view),
+        ],
+        H2Message::Vote(v) | H2Message::CommitVote(v) => [Some(v.view), beside(&v.high_tc), None],
+        H2Message::PrepareQc(p) => [Some(p.view), Some(p.qc.view), None],
+        H2Message::Timeout(t) => [Some(t.high_qc.view), beside(&t.high_tc), None],
+        H2Message::NewView(n) => [Some(n.timeout_certificate.high_qc.view), None, None],
+        H2Message::Decide(d) => [Some(d.view), Some(d.commit_qc.view), None],
+    };
+    (views.into_iter().flatten()).find(|view| range.covers(*view))
+}
+
 /// The signer an H2 message claims (`None` for certificate-only kinds).
 pub const fn claimed_signer(message: &H2Message) -> Option<u32> {
     match message {
@@ -1082,7 +1109,7 @@ impl<T> Far<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::h2_wire::{H2HighTc, H2Proposal, H2Timeout, H2Vote};
 
@@ -1119,6 +1146,208 @@ mod tests {
             signature: signature(),
             high_tc: H2HighTc::Absent,
         })
+    }
+
+    /// Every message with each certificate in it once at `cert`; its own view is `view`. A
+    /// new kind of message does not compile in [`void_view`] before it has its line there.
+    pub(crate) fn roads(view: u64, cert: u64) -> Vec<(&'static str, H2Message)> {
+        use crate::h2_wire::{H2Decide, H2NewView, H2PrepareQc, H2TimeoutCertificate};
+        const L: u64 = n42_consensus::void_views::TEST_RANGE.after;
+        let block_hash = B256::with_last_byte(cert as u8);
+        let tc = |high: u64| H2TimeoutCertificate {
+            view: view - 1,
+            aggregate_signature: vec![1; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+            high_qc: qc(high),
+        };
+        let proposal = |justify: u64, prepare: Option<u64>| {
+            H2Message::Proposal(H2Proposal {
+                view,
+                block_hash,
+                justify_qc: qc(justify),
+                proposer: 1,
+                signature: signature(),
+                prepare_qc: prepare.map(qc),
+                tx_root_hash: B256::ZERO,
+            })
+        };
+        let voted = |view, high_tc| H2Vote {
+            view,
+            block_hash,
+            voter: 1,
+            signature: signature(),
+            high_tc,
+        };
+        let timed_out = |high: u64, high_tc| {
+            H2Message::Timeout(H2Timeout {
+                view,
+                high_qc: qc(high),
+                sender: 1,
+                signature: signature(),
+                high_tc,
+            })
+        };
+        let beside = || H2HighTc::Certificate(tc(cert));
+        vec![
+            ("proposal, justify QC", proposal(cert, None)),
+            ("proposal, prepare QC", proposal(L, Some(cert))),
+            ("vote", H2Message::Vote(voted(cert, H2HighTc::Absent))),
+            ("vote, TC beside", H2Message::Vote(voted(view, beside()))),
+            (
+                "commit vote",
+                H2Message::CommitVote(voted(cert, H2HighTc::Absent)),
+            ),
+            (
+                "commit vote, TC beside",
+                H2Message::CommitVote(voted(view, beside())),
+            ),
+            (
+                "prepare QC",
+                H2Message::PrepareQc(H2PrepareQc {
+                    view: cert,
+                    block_hash,
+                    qc: qc(cert),
+                }),
+            ),
+            ("timeout", timed_out(cert, H2HighTc::Absent)),
+            ("timeout, TC beside", timed_out(L, beside())),
+            (
+                "new view",
+                H2Message::NewView(H2NewView {
+                    view,
+                    timeout_certificate: tc(cert),
+                    leader: 1,
+                    signature: signature(),
+                }),
+            ),
+            (
+                "decide",
+                H2Message::Decide(H2Decide {
+                    view: cert,
+                    block_hash,
+                    commit_qc: qc(cert),
+                }),
+            ),
+        ]
+    }
+
+    /// The cases that the clients share.
+    #[test]
+    fn the_shared_void_view_cases_hold() {
+        use crate::h2_wire::{H2Decide, H2NewView, H2PrepareQc, H2TimeoutCertificate};
+        use n42_consensus::void_views::VoidViews;
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/void_views_vectors.json"
+        );
+        let cases: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let texts = |kind: &str| {
+            let list = cases["setting"][kind].as_array().unwrap();
+            list.iter()
+                .map(|text| text.as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let (good, bad) = (texts("good"), texts("bad"));
+        assert_eq!((good.len(), bad.len()), (3, 16));
+        for text in &good {
+            assert_eq!(text.parse::<VoidViews>().unwrap().to_string(), *text);
+        }
+        for text in bad {
+            assert!(text.parse::<VoidViews>().is_err(), "{text:?}");
+        }
+        let range: VoidViews = good[0].parse().unwrap();
+        for case in cases["views"].as_array().unwrap() {
+            let void = case["void"].as_bool().unwrap();
+            assert_eq!(range.covers(case["view"].as_u64().unwrap()), void, "{case}");
+        }
+        let messages = cases["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 44);
+        let block_hash = B256::repeat_byte(1);
+        for case in messages {
+            let at = |name: &str| case[name].as_u64();
+            let view = at("view").unwrap();
+            let tc = || {
+                at("tc").map(|of| H2TimeoutCertificate {
+                    view: of,
+                    aggregate_signature: vec![1; 96],
+                    signers_bitmap: vec![4, 0, 0x0f],
+                    high_qc: qc(at("tc_high_qc").unwrap()),
+                })
+            };
+            let voted = || H2Vote {
+                view,
+                block_hash,
+                voter: 1,
+                signature: signature(),
+                high_tc: tc().map_or(H2HighTc::Absent, H2HighTc::Certificate),
+            };
+            let message = match case["kind"].as_str().unwrap() {
+                "proposal" => H2Message::Proposal(H2Proposal {
+                    view,
+                    block_hash,
+                    justify_qc: qc(at("justify").unwrap()),
+                    proposer: 1,
+                    signature: signature(),
+                    prepare_qc: None,
+                    tx_root_hash: B256::ZERO,
+                }),
+                "vote" => H2Message::Vote(voted()),
+                "commit_vote" => H2Message::CommitVote(voted()),
+                "prepare_qc" => H2Message::PrepareQc(H2PrepareQc {
+                    view,
+                    block_hash,
+                    qc: qc(at("qc").unwrap()),
+                }),
+                "decide" => H2Message::Decide(H2Decide {
+                    view,
+                    block_hash,
+                    commit_qc: qc(at("qc").unwrap()),
+                }),
+                "timeout" => H2Message::Timeout(H2Timeout {
+                    view,
+                    high_qc: qc(at("high_qc").unwrap()),
+                    sender: 1,
+                    signature: signature(),
+                    high_tc: H2HighTc::Absent,
+                }),
+                "new_view" => H2Message::NewView(H2NewView {
+                    view,
+                    timeout_certificate: tc().unwrap(),
+                    leader: 1,
+                    signature: signature(),
+                }),
+                other => panic!("no such kind: {other}"),
+            };
+            let refused = void_view_in(&range, &message).is_some();
+            assert_eq!(refused, case["refused"].as_bool().unwrap(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_void_certificate_is_seen_in_every_message() {
+        let range = n42_consensus::void_views::TEST_RANGE;
+        n42_consensus::void_views::set(range).unwrap();
+        let (l, f) = (range.after, range.through);
+        for (cert, void) in [(l, false), (l + 1, true), (f, true), (f + 1, false)] {
+            for (road, message) in roads(f + 8, cert) {
+                let expected = void.then_some(cert);
+                assert_eq!(
+                    void_view(&message),
+                    expected,
+                    "{road}, certificate of {cert}"
+                );
+            }
+        }
+        // Messages of a void view itself: only those that make a certificate for a block.
+        for (road, message) in roads(f, l) {
+            let refused = road.starts_with("proposal") || road.ends_with("vote, TC beside");
+            assert_eq!(
+                void_view(&message).is_some(),
+                refused,
+                "{road} of a void view"
+            );
+        }
     }
 
     const fn known(hand_up: bool, pass_on: bool) -> Before {

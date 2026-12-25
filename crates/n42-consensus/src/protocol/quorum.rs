@@ -290,6 +290,7 @@ impl VoteCollector {
         if !certifiable_view(self.view) {
             return Err(CertKind::QC.invalid_error(self.view, AM34_LAST_VIEW.to_string()));
         }
+        refuse_void_view(self.view)?;
         // Guard: the validator_set passed here must match the set_size this collector
         // was created with. A mismatch (e.g. during epoch transitions) would cause
         // bitvec index out-of-bounds panics in release builds or UB in debug builds.
@@ -648,6 +649,16 @@ impl CertKind {
     }
 }
 
+/// No QC of a void view is taken or made. The roads refuse it before with the peer's name;
+/// this is what no road gets past.
+fn refuse_void_view(view: ViewNumber) -> ConsensusResult<()> {
+    if crate::void_views::is_void(view) {
+        crate::void_views::note_refused(view, &"a certificate check");
+        return Err(ConsensusError::VoidView { view });
+    }
+    Ok(())
+}
+
 /// The bitmap and signer indices of `qc` against `set` (AM34 view bound,
 /// length, quorum, every index in the set), without the signature.
 pub(crate) fn qc_signers_well_formed(
@@ -673,6 +684,9 @@ fn collect_signer_keys<'a>(
     // comes through here.
     if !certifiable_view(view) {
         return Err(cert_kind.invalid_error(view, AM34_LAST_VIEW.to_string()));
+    }
+    if matches!(cert_kind, CertKind::QC) {
+        refuse_void_view(view)?;
     }
     let expected_len = validator_set.len() as usize;
     if signers.len() != expected_len {

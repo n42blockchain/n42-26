@@ -339,6 +339,9 @@ impl ConsensusService {
         let counted = match check_report(identity, set, Some(my_index), nonce, &body, rule) {
             Ok(counted) => counted,
             Err(refusal) => {
+                if let n42_network::view_report::ReportRefusal::VoidView(view) = refusal {
+                    n42_consensus::void_views::note_refused(view, &peer);
+                }
                 if of_the_round && refusal.penalized() {
                     self.network
                         .penalize_view_report_peer(peer, refusal.as_str());

@@ -118,6 +118,7 @@ pub const NODE_STATE_NAMES: &[&str] = &[
     "timeout_count",
     "committed_head",
     "waiting_commits",
+    "void_views",
     "consensus_state",
     // Halts and evidence.
     "profile1_halt",

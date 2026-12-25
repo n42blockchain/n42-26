@@ -148,6 +148,8 @@ pub(super) enum Judged {
     /// window, it is ahead of the clock, it came before, two others of its view
     /// were passed on, or its deliverer has no place left. It can still be fetched.
     Leave,
+    /// Of a view that is void on this chain: as [`Self::Leave`], and counted.
+    Void(u64),
     Refused(&'static str, String),
 }
 
@@ -297,6 +299,7 @@ fn judge(
     metrics::counter!("n42_gov5_blocks_observed_total").increment(1);
     let (header, hash) = match crate::gov5_block::decode_profile1_wire_header(&rlp) {
         Ok(header) => header,
+        Err(Gov5BlockError::VoidView { view }) => return Judged::Void(view),
         Err(error) => return refused("rlp", &error),
     };
     if let Some(rule) = rule {
@@ -526,6 +529,9 @@ impl NetworkService {
                 // Only an invalid matching header rules out the hash. An empty
                 // response or a corrupt body attached to an honest header must
                 // remain retryable through another peer.
+                if let Gov5BlockError::VoidView { view } = error {
+                    n42_consensus::void_views::note_refused(view, &of.peer);
+                }
                 let permanent = error.is_permanent() && attributable_hash(&of.rlp) == Some(of.hash);
                 let wrong_body = !permanent && !of.rlp.is_empty();
                 let error = format!("the response is refused: {error}");
@@ -931,6 +937,10 @@ impl NetworkService {
             }
             Judged::KeepHere(rlp) => (Ignore, rlp),
             Judged::Leave => return (Ignore, None),
+            Judged::Void(view) => {
+                n42_consensus::void_views::note_refused(view, &source);
+                return (Ignore, None);
+            }
             Judged::Refused(reason, error) => {
                 self.note_block_refused(source, reason, &error);
                 return (Reject, None);
@@ -1117,6 +1127,93 @@ mod tests {
             MessageAcceptance::Reject => "reject",
         };
         (verdict, event.is_some())
+    }
+
+    /// A header of the void views' tests: number, view, the QC inside.
+    fn void_header(number: u64, view: u64, qc: Option<(u64, B256)>) -> Profile1Header {
+        let mut header = sealed(view, GAS_LIMIT, 1);
+        header.header.number = number;
+        let qc = qc.map(|(view, block_hash)| {
+            crate::h2_wire::encode_h2_qc(&crate::h2_wire::H2QuorumCertificate {
+                view,
+                block_hash,
+                aggregate_signature: vec![1; 96],
+                signers_bitmap: vec![4, 0, 0x0f],
+            })
+            .unwrap()
+        });
+        header.header.extra_data = profile1_extra(view, &qc.unwrap_or_default());
+        header.seal(&key(1)).unwrap();
+        header
+    }
+
+    /// Every way a block is decoded refuses one of a void view, one with a void QC, another
+    /// one at the height of the start head and a child of a refused one, always the same way.
+    #[tokio::test]
+    async fn a_void_block_is_refused_wherever_it_is_decoded() {
+        use crate::gov5_block::{
+            decode_block_rlp_for, decode_profile1_block_rlp, decode_wire_block_rlp,
+            encode_profile1_block_rlp,
+        };
+        let range = n42_consensus::void_views::TEST_RANGE;
+        n42_consensus::void_views::set(range).unwrap();
+        let (h, l, f) = (range.number, range.after, range.through);
+        let other = B256::repeat_byte(3);
+        let refused = void_header(h + 9, f, None);
+        let mut child = void_header(h + 10, f + 9, Some((l, other)));
+        child.header.parent_hash = refused.hash();
+        child.seal(&key(1)).unwrap();
+        let headers = [
+            ("L", void_header(h - 1, l, None), None),
+            ("L + 1", void_header(h + 1, l + 1, None), Some(l + 1)),
+            ("F", refused, Some(f)),
+            ("F + 1", void_header(h + 1, f + 1, Some((l, other))), None),
+            (
+                "QC of L + 1",
+                void_header(h + 1, f + 2, Some((l + 1, other))),
+                Some(l + 1),
+            ),
+            (
+                "QC of F",
+                void_header(h + 1, f + 2, Some((f, other))),
+                Some(f),
+            ),
+            (
+                "QC of F + 1",
+                void_header(h + 2, f + 3, Some((f + 1, other))),
+                None,
+            ),
+            ("at the start head", void_header(h, l, None), Some(l)),
+            ("child", child, Some(f + 9)),
+            // The import verifies this QC: it speaks against the setting.
+            (
+                "QC of the head",
+                void_header(h + 1, l + 2, Some((l + 1, range.hash))),
+                None,
+            ),
+        ];
+        for (name, header, void) in headers {
+            let rlp = encode_profile1_block_rlp(&header, &[], &[]);
+            let expected = void.map(|view| Gov5BlockError::VoidView { view }.to_string());
+            let said = [
+                decode_profile1_block_rlp(&rlp).err(),
+                decode_block_rlp_for(&rlp, true).err(),
+                decode_wire_block_rlp(&rlp).err(),
+                crate::gov5_block::decode_profile1_wire_header(&rlp).err(),
+                decode_fetched(&rlp).err(),
+            ];
+            for error in said {
+                assert_eq!(error.as_ref().map(ToString::to_string), expected, "{name}");
+                assert!(error.is_none_or(|error| error.is_permanent()));
+            }
+            // The topic: neither passed on nor held against the peer.
+            let mut service = member(f + 2);
+            let verdict = judged(&mut service, &header, &[], &[]);
+            if void.is_some() {
+                assert_eq!(verdict, LEFT, "{name}");
+                assert!(service.block_refusal_logged.is_none(), "{name}");
+            }
+        }
     }
 
     #[tokio::test]

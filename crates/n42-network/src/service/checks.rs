@@ -7,7 +7,7 @@ use super::arrivals::Arrival;
 use super::*;
 use crate::message_checks::{
     Admit, After, Before, Budget, Checked, Counted, Engine, EngineMarks, Far, MessageVerifier,
-    PeerQueues, QueueCaps, Road, claimed_signer, leads_to,
+    PeerQueues, QueueCaps, Road, claimed_signer, leads_to, void_view,
 };
 
 /// Checks that run at the same time, those of blocks included.
@@ -235,6 +235,17 @@ impl NetworkService {
         stale: bool,
         event: NetworkEvent,
     ) -> Option<NetworkEvent> {
+        let void = match &event {
+            NetworkEvent::H2V4Message { envelope, .. } => void_view(&envelope.message),
+            NetworkEvent::Gov5H2Message { message, .. } => void_view(message),
+            _ => None,
+        };
+        if let Some(view) = void {
+            n42_consensus::void_views::note_refused(view, &peer);
+            let verdict = gossipsub::MessageAcceptance::Ignore;
+            self.report_gossip(peer, id, "h2_void".to_owned(), verdict, None);
+            return None;
+        }
         let (Some(_), Some(identity)) = (&self.message_checks, self.h2_v4_identity) else {
             return Some(event);
         };
@@ -258,6 +269,10 @@ impl NetworkService {
         signer: [u8; 48],
         channel: libp2p::request_response::ResponseChannel<u8>,
     ) -> Result<(), libp2p::request_response::ResponseChannel<u8>> {
+        if let Some(view) = void_view(&envelope.message) {
+            n42_consensus::void_views::note_refused(view, &peer);
+            return Err(channel);
+        }
         if !self.has_room(&peer) {
             self.note_own_refused(peer, Some(&envelope.message));
             return Err(channel);
@@ -292,6 +307,10 @@ impl NetworkService {
         peer: PeerId,
         message: H2Message,
     ) -> Option<H2Message> {
+        if let Some(view) = void_view(&message) {
+            n42_consensus::void_views::note_refused(view, &peer);
+            return None;
+        }
         let (Some(_), Some(identity)) = (&self.message_checks, self.h2_v4_identity) else {
             return Some(message);
         };
@@ -936,6 +955,11 @@ impl MessageChecks {
     #[cfg(test)]
     pub(super) fn marks(&self) -> Arc<EngineMarks> {
         self.marks.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> usize {
+        self.queues.len()
     }
 
     /// Messages that wait before the others.

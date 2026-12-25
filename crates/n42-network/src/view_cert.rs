@@ -223,7 +223,7 @@ const fn wire_cap(decoded: usize) -> usize {
 // ---------------------------------------------------------------- body
 
 /// Why a response body or its certificate is refused before the engine
-/// sees it. Every refusal is a fault of the server (R4: one misbehaviour).
+/// sees it. Every refusal but a void view is a fault of the server (R4: one misbehaviour).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewCertRefusal {
     /// Above [`VIEW_CERT_CAP`].
@@ -239,6 +239,8 @@ pub enum ViewCertRefusal {
     Changes,
     /// The QC or TC does not decode canonically.
     CertDecode,
+    /// The QC, or the TC's HighQC, is of a view that is void on this chain: no fault.
+    VoidView(u64),
     /// The certificate decodes but its signatures do not verify as the
     /// same certificate received by gossip.
     Signature,
@@ -253,6 +255,7 @@ impl ViewCertRefusal {
             Self::Kind => "unknown kind",
             Self::Changes => "non-zero changes_hash",
             Self::CertDecode => "cert encoding",
+            Self::VoidView(_) => "void view",
             Self::Signature => "cert signature",
         }
     }
@@ -266,6 +269,7 @@ impl ViewCertRefusal {
             Self::Kind => "unknown_kind",
             Self::Changes => "changes_hash",
             Self::CertDecode => "cert_encoding",
+            Self::VoidView(_) => "void_view",
             Self::Signature => "cert_signature",
         }
     }
@@ -373,6 +377,13 @@ impl ViewCert {
     }
 }
 
+fn refused(refusal: crate::view_report::ReportRefusal) -> ViewCertRefusal {
+    match refusal {
+        crate::view_report::ReportRefusal::VoidView(view) => ViewCertRefusal::VoidView(view),
+        _ => ViewCertRefusal::CertDecode,
+    }
+}
+
 /// Decodes a body's certificate canonically (R4: canonical encoding). The
 /// aggregate, the domain and the quorum are checked by the engine.
 pub fn decode_view_cert(body: &ViewCertBody) -> Result<ViewCert, ViewCertRefusal> {
@@ -381,7 +392,7 @@ pub fn decode_view_cert(body: &ViewCertBody) -> Result<ViewCert, ViewCertRefusal
             if body.changes_hash != B256::ZERO {
                 return Err(ViewCertRefusal::Changes);
             }
-            let qc = canonical_qc(&body.cert).map_err(|_| ViewCertRefusal::CertDecode)?;
+            let qc = canonical_qc(&body.cert).map_err(refused)?;
             let qc = native_qc(qc).map_err(|_| ViewCertRefusal::CertDecode)?;
             Ok(ViewCert::Qc {
                 qc: Box::new(qc),
@@ -390,7 +401,7 @@ pub fn decode_view_cert(body: &ViewCertBody) -> Result<ViewCert, ViewCertRefusal
             })
         }
         Some(ReportCertKind::CommitQc) => {
-            let qc = canonical_qc(&body.cert).map_err(|_| ViewCertRefusal::CertDecode)?;
+            let qc = canonical_qc(&body.cert).map_err(refused)?;
             let qc = native_qc(qc).map_err(|_| ViewCertRefusal::CertDecode)?;
             Ok(ViewCert::Qc {
                 qc: Box::new(qc),
@@ -399,7 +410,7 @@ pub fn decode_view_cert(body: &ViewCertBody) -> Result<ViewCert, ViewCertRefusal
             })
         }
         Some(ReportCertKind::Tc) => {
-            let tc = canonical_tc(&body.cert).map_err(|_| ViewCertRefusal::CertDecode)?;
+            let tc = canonical_tc(&body.cert).map_err(refused)?;
             let tc = timeout_certificate_from_h2(tc).map_err(|_| ViewCertRefusal::CertDecode)?;
             Ok(ViewCert::Tc {
                 tc: Box::new(tc),

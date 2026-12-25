@@ -11,6 +11,7 @@ mod rpc_forwarder;
 mod rpc_pending_block;
 mod secret_file;
 mod stored_view;
+mod void_start;
 
 // jemalloc is unix-only; tikv-jemallocator is a target.'cfg(unix)' dependency,
 // so the `feature = "jemalloc"` cfg is gated on `unix` to keep Windows builds happy.
@@ -31,7 +32,7 @@ use n42_consensus_service::disk_guard;
 use n42_consensus_service::el::ExecutionPath;
 use n42_consensus_service::{
     ReplayExecutionPlan, bootstrap::Gov5BootstrapBundle, build_replay_execution_plan_with_profile,
-    given_floor,
+    given_floor, void_views,
 };
 use n42_jmt::{EMPTY_CODE_HASH, PersistentSbmt, PersistentTwig};
 use n42_network::NetworkService;
@@ -2311,6 +2312,18 @@ fn main() {
     if from_reports {
         given_floor::allow_floor_from_reports();
     }
+    let args = match void_views::take_void_views_flag(args) {
+        Ok((args, range)) => {
+            if let Some(range) = range {
+                void_views::set_given(range);
+            }
+            args
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(2);
+        }
+    };
     let args = match given_floor::take_first_start_flag(args) {
         Ok((args, head)) => {
             if let Some(head) = head {
@@ -3124,6 +3137,21 @@ fn main() {
         }
         let operator_vote_floor =
             persistence::operator_vote_floor_from_env().map_err(|e| eyre::eyre!("{e}"))?;
+        // The void views of the chain: those that an earlier start took, or the
+        // command's. Held against the store once it can be read.
+        let void_at_start = void_views::range_of_a_start(
+            &vote_log_path,
+            void_views::given(),
+            operator_vote_floor,
+            given_floor::first_start_head(),
+        )
+        .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+        if void_at_start.is_some() && !profile1_node {
+            return Err(eyre::eyre!(
+                "refusing to start: {} is for a Profile-1 chain",
+                void_views::VOID_VIEWS_FLAG
+            ));
+        }
         // AM43: classify the consensus journal before opening the vote log
         // (opening creates it). A damaged journal stops here, and so does a lock
         // without its vote record, unless this member can wait.
@@ -3711,9 +3739,24 @@ fn main() {
         // (n42_node::cp1_history). A no-op on a datadir synced from genesis.
         let cp1_history_pivot = cp1_start.map(|(pivot, _)| pivot);
         let native_chain = !profile1_node;
+        let void_files = void_at_start.map(|start| {
+            void_start::VoidStart {
+                start,
+                data_dir: data_dir.clone(),
+                vote_log_path: vote_log_path.clone(),
+                snapshot: snapshot.clone(),
+                native_headers: native_header_store.clone(),
+                block_journal: block_journal.clone(),
+            }
+        });
         let handle = builder
             .node(n42_node)
             .on_component_initialized(move |node| {
+                // Before the network opens and before anything stored is taken up.
+                if let Some(void) = &void_files {
+                    void.begin(&node.provider)
+                        .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                }
                 if let Some((genesis, config)) = &stored_genesis_check {
                     check_profile1_stored_genesis(&node.provider, genesis, config)?;
                     info!(target: "n42::profile1", "stored header 0 carries the AM39 configDigest");
@@ -5389,6 +5432,13 @@ fn main() {
                                 .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
                         }
                     }
+                }
+                // Nothing is signed for a void view, whatever floor is held: the
+                // kept value says so to every start.
+                if let Some(void) = &void_at_start
+                    && !observer_mode
+                {
+                    consensus_engine.set_vote_floor(void.range.through);
                 }
                 let vote_floor_plan = checked_start.hold(persistence::plan_vote_floor(
                     journal_state,

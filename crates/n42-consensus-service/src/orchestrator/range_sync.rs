@@ -39,7 +39,7 @@ use metrics::{counter, gauge};
 use n42_consensus::{ConsensusEngine, ValidatorSet};
 use n42_network::h2_v4::H2V4ChainIdentity;
 use n42_network::h2_wire::H2QuorumCertificate;
-use n42_network::{CommitQcRequest, Gov5CommitQcOutcome, Gov5RangeOutcome, PeerId};
+use n42_network::{CommitQcRequest, Gov5BlockError, Gov5CommitQcOutcome, Gov5RangeOutcome, PeerId};
 use std::collections::HashSet;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -100,11 +100,7 @@ impl RangeDecodeLane {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         tokio::task::spawn_blocking(move || {
-            let reply = RangeReply::Blocks(
-                rlps.into_iter()
-                    .map(|rlp| decode_range_block(rlp, profile1))
-                    .collect(),
-            );
+            let reply = decode_range_reply(rlps, profile1);
             let current = round
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -156,6 +152,10 @@ pub(super) fn range_qc_check(
     let Some(identity) = identity else {
         return QcCheck::UnknownEpoch;
     };
+    // No fault of the sender's, and nothing to go by.
+    if n42_consensus::void_views::is_void(qc.view) {
+        return QcCheck::UnknownEpoch;
+    }
     let epochs = engine.epoch_manager();
     let set = fixed_set
         .cloned()
@@ -216,9 +216,28 @@ pub(super) const fn view_entered_on(qc: &H2QuorumCertificate, check: QcCheck) ->
     }
 }
 
-fn decode_range_block(rlp: Vec<u8>, profile1: bool) -> Result<RangeBlock, String> {
-    let block =
-        n42_network::decode_block_rlp_for(&rlp, profile1).map_err(|error| error.to_string())?;
+/// The blocks of a reply up to the first one that is void on this chain; a reply that begins
+/// with one holds nothing for this node.
+fn decode_range_reply(rlps: Vec<Vec<u8>>, profile1: bool) -> RangeReply {
+    let mut blocks = Vec::with_capacity(rlps.len());
+    for rlp in rlps {
+        let block = match n42_network::decode_block_rlp_for(&rlp, profile1) {
+            Ok(block) => read_range_block(block, rlp),
+            Err(Gov5BlockError::VoidView { view }) if blocks.is_empty() => {
+                return RangeReply::Void(view);
+            }
+            Err(Gov5BlockError::VoidView { .. }) => break,
+            Err(error) => Err(error.to_string()),
+        };
+        blocks.push(block);
+    }
+    RangeReply::Blocks(blocks)
+}
+
+fn read_range_block(
+    block: n42_network::Gov5GossipBlock,
+    rlp: Vec<u8>,
+) -> Result<RangeBlock, String> {
     let view = n42_network::gov5_header_view(&block.header).map_err(|error| error.to_string())?;
     Ok(RangeBlock {
         number: block.header.number,
@@ -474,6 +493,12 @@ impl ConsensusService {
             check
         });
         self.note_shown_view(shown);
+        if let Err(CommitQcRejection::NotAnchor(_)) = &verified
+            && let Ok(anchor) = n42_network::check_commit_qc_reply(&request, &payload)
+            && n42_consensus::void_views::is_void(anchor.qc.view)
+        {
+            n42_consensus::void_views::note_refused(anchor.qc.view, &source);
+        }
         match verified {
             Ok(anchor) => {
                 counter!("n42_commit_qc_anchors_verified_total").increment(1);
@@ -668,6 +693,9 @@ impl ConsensusService {
     ) {
         if !self.range_catchup.is_active() {
             return;
+        }
+        if let RangeReply::Void(view) = &reply {
+            n42_consensus::void_views::note_refused(*view, &source);
         }
         let engine = &self.engine;
         let schedule = self.epoch_schedule.as_ref();

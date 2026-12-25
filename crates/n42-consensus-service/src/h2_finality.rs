@@ -152,6 +152,19 @@ pub fn verify_h2_v4_sync_anchor(
     identity: n42_network::h2_v4::H2V4ChainIdentity,
     validator_set: &ValidatorSet,
 ) -> H2V4AnchorVerdict {
+    if n42_consensus::void_views::is_void(qc.view) {
+        n42_consensus::void_views::note_refused(qc.view, &"a header or an answer");
+        return H2V4AnchorVerdict::Invalid;
+    }
+    sync_anchor_verdict(qc, identity, validator_set)
+}
+
+/// [`verify_h2_v4_sync_anchor`] whatever the void views of the chain are.
+pub(crate) fn sync_anchor_verdict(
+    qc: &H2QuorumCertificate,
+    identity: n42_network::h2_v4::H2V4ChainIdentity,
+    validator_set: &ValidatorSet,
+) -> H2V4AnchorVerdict {
     // The core in n42-primitives (shared with the light-client verifier).
     h2_v4_sync_anchor_verdict(
         qc,

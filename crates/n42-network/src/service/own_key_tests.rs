@@ -577,3 +577,47 @@ async fn messages_that_name_the_own_key_come_first_and_are_counted_when_refused(
     let started_first = service.message_checks.as_ref().unwrap().waiting_own();
     assert_eq!(started_first, 0);
 }
+
+/// A message with a void certificate is not checked, handed up, passed on or charged,
+/// whichever way it comes; one without is queued.
+#[tokio::test]
+async fn a_message_with_a_void_certificate_is_dropped_without_a_charge() {
+    let range = n42_consensus::void_views::TEST_RANGE;
+    n42_consensus::void_views::set(range).unwrap();
+    let verifier = Arc::new(Breaks::default());
+    let peer = PeerId::random();
+    for (cert, void) in [
+        (range.after, false),
+        (range.after + 1, true),
+        (range.through, true),
+    ] {
+        for (road, message) in crate::message_checks::tests::roads(range.through + 8, cert) {
+            let (mut service, mut events) = waiting_service(verifier.clone(), 16);
+            let waiting = |service: &NetworkService| {
+                let checks = service.message_checks.as_ref().unwrap();
+                checks.running + checks.waiting()
+            };
+            assert!(service.queue_direct_check(peer, message.clone()).is_none());
+            assert_eq!(waiting(&service) == 0, void, "{road} of {cert}, direct");
+
+            let (mut service, _events) = waiting_service(verifier.clone(), 16);
+            let id = gossipsub::MessageId::new(b"id");
+            let event = NetworkEvent::Gov5H2Message {
+                source: peer,
+                message: Box::new(message),
+            };
+            assert!(
+                service
+                    .queue_gossip_check(peer, &id, false, event)
+                    .is_none()
+            );
+            assert_eq!(waiting(&service) == 0, void, "{road} of {cert}, gossip");
+            if void {
+                assert!(
+                    events.try_recv().is_err(),
+                    "{road} of {cert}: nothing is handed up"
+                );
+            }
+        }
+    }
+}

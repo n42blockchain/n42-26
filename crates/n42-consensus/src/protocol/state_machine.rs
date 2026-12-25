@@ -2334,6 +2334,10 @@ impl ConsensusEngine {
         msg: ConsensusMessage,
         authenticated_proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<()> {
+        if let Some(view) = crate::void_views::in_message(&msg) {
+            crate::void_views::note_refused(view, &"a consensus message");
+            return Err(crate::error::ConsensusError::VoidView { view });
+        }
         // What the message shows counts also when it is refused, dropped or
         // buffered below.
         if self.watches_own_key() || self.round_state.abstaining() {

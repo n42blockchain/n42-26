@@ -455,6 +455,8 @@ pub enum ReportRefusal {
     Changes,
     /// Check 4: the QC or TC does not decode canonically.
     CertDecode,
+    /// Check 4: the QC, or the TC's HighQC, is of a view that is void on this chain.
+    VoidView(u64),
     /// Check 4, kinds 1-2: the QC aggregate does not verify in its domain
     /// (or a Commit QC of view 0).
     QcAggregate,
@@ -481,6 +483,7 @@ impl ReportRefusal {
             Self::Kind
             | Self::Changes
             | Self::CertDecode
+            | Self::VoidView(_)
             | Self::QcAggregate
             | Self::TcHighQc
             | Self::TcAggregate
@@ -501,6 +504,7 @@ impl ReportRefusal {
             Self::Kind => "unknown_kind",
             Self::Changes => "changes_hash",
             Self::CertDecode => "cert_encoding",
+            Self::VoidView(_) => "void_view",
             Self::QcAggregate => "qc_aggregate",
             Self::TcHighQc => "tc_high_qc",
             Self::TcAggregate => "tc_aggregate",
@@ -519,9 +523,10 @@ impl ReportRefusal {
     }
 
     /// A failure of check 1, 3 or 4 counts against the peer with the weight
-    /// of one gossip Reject; checks 2 and 5 are stale or misaddressed.
+    /// of one gossip Reject; checks 2 and 5 are stale or misaddressed. A void view says
+    /// nothing about who names it.
     pub fn penalized(self) -> bool {
-        matches!(self.check(), 1 | 3 | 4)
+        !matches!(self, Self::VoidView(_)) && matches!(self.check(), 1 | 3 | 4)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -536,6 +541,7 @@ impl ReportRefusal {
             Self::Signature => "signature",
             Self::Changes => "changes",
             Self::CertDecode => "cert decode",
+            Self::VoidView(_) => "void view",
             Self::QcAggregate => "QC aggregate",
             Self::TcHighQc => "TC HighQC",
             Self::TcAggregate => "TC aggregate",
@@ -586,12 +592,20 @@ pub(crate) fn is_genesis_qc(qc: &H2QuorumCertificate) -> bool {
         && qc.signers_bitmap.is_empty()
 }
 
-/// Decodes a QC and requires the canonical encoding.
+fn refuse_void_view(view: u64) -> Result<(), ReportRefusal> {
+    if n42_consensus::void_views::is_void(view) {
+        return Err(ReportRefusal::VoidView(view));
+    }
+    Ok(())
+}
+
+/// Decodes a QC and requires the canonical encoding, and a view that is not void.
 pub(crate) fn canonical_qc(bytes: &[u8]) -> Result<H2QuorumCertificate, ReportRefusal> {
     let qc = decode_h2_qc(bytes).map_err(|_| ReportRefusal::CertDecode)?;
     if encode_h2_qc(&qc).map_err(|_| ReportRefusal::CertDecode)? != bytes {
         return Err(ReportRefusal::CertDecode);
     }
+    refuse_void_view(qc.view)?;
     Ok(qc)
 }
 
@@ -600,6 +614,7 @@ pub(crate) fn canonical_tc(bytes: &[u8]) -> Result<H2TimeoutCertificate, ReportR
     if encode_h2_tc(&tc).map_err(|_| ReportRefusal::CertDecode)? != bytes {
         return Err(ReportRefusal::CertDecode);
     }
+    refuse_void_view(tc.high_qc.view)?;
     Ok(tc)
 }
 
@@ -1593,6 +1608,66 @@ mod tests {
 
     const NONCE: B256 = B256::repeat_byte(0x5a);
 
+    /// A report or an answer with a certificate of a void view is refused and costs its
+    /// sender nothing. The view of a TC may be void, that of its high QC may not.
+    #[test]
+    fn a_void_certificate_is_no_fault_of_its_sender() {
+        use crate::view_cert::{ViewCertBody, ViewCertRefusal, decode_view_cert};
+        let range = n42_consensus::void_views::TEST_RANGE;
+        n42_consensus::void_views::set(range).unwrap();
+        let (l, f) = (range.after, range.through);
+        let set = set();
+        let qc = |view| H2QuorumCertificate {
+            view,
+            block_hash: B256::repeat_byte(9),
+            aggregate_signature: vec![1; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+        };
+        for (view, void) in [(l, false), (l + 1, true), (f, true), (f + 1, false)] {
+            let tc = |high| {
+                encode_h2_tc(&H2TimeoutCertificate {
+                    view: f + 9,
+                    aggregate_signature: vec![1; 96],
+                    signers_bitmap: vec![4, 0, 0x0f],
+                    high_qc: qc(high),
+                })
+                .unwrap()
+            };
+            for (kind, cert) in [
+                (1, encode_h2_qc(&qc(view)).unwrap()),
+                (2, encode_h2_qc(&qc(view)).unwrap()),
+                (3, tc(view)),
+            ] {
+                let body = signed_body(1, f, kind, B256::ZERO, cert.clone());
+                let report = check_report(identity(), &set, Some(0), NONCE, &body, T1);
+                let refusal = report.err();
+                assert_eq!(
+                    refusal == Some(ReportRefusal::VoidView(view)),
+                    void,
+                    "kind {kind}, {view}"
+                );
+                assert_eq!(refusal.is_some_and(ReportRefusal::penalized), !void);
+                let answer = decode_view_cert(&ViewCertBody {
+                    kind,
+                    changes_hash: B256::ZERO,
+                    cert,
+                });
+                assert_eq!(answer.err() == Some(ViewCertRefusal::VoidView(view)), void);
+            }
+        }
+        assert_eq!(refuse_void_view(l), Ok(()));
+        let tc_of_void = H2TimeoutCertificate {
+            view: f,
+            aggregate_signature: vec![1; 96],
+            signers_bitmap: vec![4, 0, 0x0f],
+            high_qc: qc(l),
+        };
+        assert_eq!(
+            canonical_tc(&encode_h2_tc(&tc_of_void).unwrap()),
+            Ok(tc_of_void)
+        );
+    }
+
     // ------------------------------------------------------------ jc_ssz
 
     #[test]
@@ -2146,6 +2221,7 @@ mod tests {
             (ReportRefusal::Kind, true, "unknown_kind"),
             (ReportRefusal::Changes, true, "changes_hash"),
             (ReportRefusal::CertDecode, true, "cert_encoding"),
+            (ReportRefusal::VoidView(7), false, "void_view"),
             (ReportRefusal::QcAggregate, true, "qc_aggregate"),
             (ReportRefusal::TcHighQc, true, "tc_high_qc"),
             (ReportRefusal::TcAggregate, true, "tc_aggregate"),
