@@ -2,6 +2,7 @@
 //! restarted. People and their alarms look for these texts, so each stands here once and
 //! is printed from here; the runbook lists them all.
 
+pub use n42_consensus::void_views::WRONG_START_HEAD;
 pub use n42_consensus::{RESTORE_MARKER_UNWRITTEN, RESTORED_QC_FAILED};
 
 /// A Profile-1 node has halted, and says so again each minute.
@@ -20,7 +21,7 @@ pub const FORK_UNWRITTEN: &str = "could not write the divergence flag or its evi
 pub const FORK_EVIDENCE_UNWRITTEN: &str = "could not write the evidence file";
 
 /// Every line above.
-pub const STOP_LINES: [&str; 9] = [
+pub const STOP_LINES: [&str; 10] = [
     HALTED,
     STARTING_HALTED,
     HALT_UNWRITTEN,
@@ -30,6 +31,7 @@ pub const STOP_LINES: [&str; 9] = [
     FORK_EVIDENCE_UNWRITTEN,
     RESTORED_QC_FAILED,
     RESTORE_MARKER_UNWRITTEN,
+    WRONG_START_HEAD,
 ];
 
 #[cfg(test)]

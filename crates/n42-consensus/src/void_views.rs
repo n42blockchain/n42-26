@@ -135,12 +135,15 @@ pub fn note_verified_commit(view: u64, hash: B256) {
     }
 }
 
+/// The start of the line of a node that found its start head's commit in another view.
+pub const WRONG_START_HEAD: &str = "void views: the CommitQC of the start head is of view";
+
 /// `L` of the setting is wrong: this node can follow no chain with it. The callers run in
 /// critical tasks, so the panic ends the node.
 pub fn stop_on_wrong_head(view: u64) -> ! {
     let range = in_force().map_or_else(String::new, |range| range.to_string());
     let line = format!(
-        "void views: the CommitQC of the start head is of view {view}, and the setting {range} names another one; this node stops. Start again in a new directory with the right setting"
+        "{WRONG_START_HEAD} {view}, and the setting {range} names another one; this node stops. Start again in a new directory with the right setting"
     );
     tracing::error!(target: "n42::cl::void_views", "{line}");
     panic!("{line}");

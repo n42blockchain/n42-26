@@ -19,6 +19,14 @@ Look at the log first: a member whose first start had floor 0 and got as far as 
    A start that was cut short may be repeated with it; a member that signs leaves it out with a warning.
 4. A chain without a block: floor 0 in new directories, and only if no key ever signed anything on it, Timeouts included, and that is proved for EVERY member: zeros in `vote_log.bin` alone prove nothing, since a lost log is made anew with zeros; the node logs of ALL starts since the genesis must be there and show no vote, no proposal, no commit vote and no Timeout, and no directory, disk or host was replaced meanwhile. If nobody can prove it, only a new genesis is safe.
 
+## A chain with void views (devlog-317)
+The operations owner's written word may name a range of views without certificates: `--consensus.void-views <H number>:<H hash>:<L>:<F>`. `H` is the start head, `L` the view of the CommitQC on it, `F` the vote floor.
+1. EVERY node of the chain gets the same value at the first start of its new directory: members, those that come later, followers, nodes that serve a range. A member gets the floor `F` too.
+2. Compare the line `void views <L+1> to <F> after head <number>:<hash>` of every node with the written word, letter for letter, before the next node starts. "was not checked" or "is not here yet" behind it is no fault: this store cannot show the head.
+3. Later starts need no flag: the value is in `void_views.txt`. It is never changed and never removed.
+4. `void views: refused <n> certificates or blocks` (WARN, once a minute) names a peer that sends something of the range: look at that node's value. Nothing is to be done here.
+5. A start that is refused with "Nothing was changed here" leaves the directory as it was.
+
 ## A member that hears its own key
 `this key has signed elsewhere; look for a second process or a copied directory` (ERROR): a message with a true signature of this member's key came in, of a view above everything that this directory can have signed. The member signs nothing from then on and waits for a commit above that view, over restarts too; a floor in the command does nothing. Find the other process or the copy first and stop it for good. The end of the wait does not show that it has ended: two processes that sign the same bytes, or whose messages do not come in, are not noticed. Nor is another block for a view that this member signed in BEFORE its last start: the blocks signed for are known only to the process that signed, the vote log has the views alone. One key, one running process.
 
@@ -56,6 +64,7 @@ These ERROR lines name a node that has stopped signing for good, or that must no
 | `could not write the evidence file` | A start found the flag of a fork but not the evidence beside it. It is halted all the same. |
 | `FAILS its check now (corruption); the node stops` | A stored certificate is damaged. The next start refuses. |
 | `the restore-corruption marker could not be written` | The same, but the next start would not refuse: do not start it. |
+| `void views: the CommitQC of the start head is of view` | The setting `--consensus.void-views` names another view for the start head than its certificate has. This directory can follow no chain with it; a start goes the same way. |
 
 For each: change nothing in the data directory, copy it and the log off, and ask the chain's operations owner. Whether and how the node comes back is the owner's decision.
 

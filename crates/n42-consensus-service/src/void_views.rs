@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn the_start_head_is_held_against_the_store() {
-        let chain = |views: &[(u64, u64, Option<(B256, u64)>)]| views.to_vec();
+        let chain = <[_]>::to_vec;
         let child = |view, qc| chain(&[(4, 8, None), (5, 9, None), (6, view, Some((HASH, qc)))]);
         // The child carries the CommitQC, or a file does, or the import names the head.
         assert_eq!(hold(&child(129, 9), None, &[], true), Ok(Head::Checked));
