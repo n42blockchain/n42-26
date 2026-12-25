@@ -2396,6 +2396,7 @@ impl NetworkService {
             consensus_msg_config: consensus_msg_config.clone(),
         };
 
+        let reconnection = ReconnectionManager::of(*swarm.local_peer_id());
         let service = Self {
             swarm,
             command_rx,
@@ -2489,7 +2490,7 @@ impl NetworkService {
             peer_validator_map: HashMap::new(),
             authenticated_validator_peer_map: HashMap::new(),
             authenticated_peer_validator_map: HashMap::new(),
-            reconnection: ReconnectionManager::new(),
+            reconnection,
             identify_private: crate::transport::identify_addrs_private(),
             gossip_stalls: StallTracker::default(),
             #[cfg(feature = "test-hooks")]
@@ -2644,6 +2645,9 @@ impl NetworkService {
 
         let mut reconnect_interval = interval(Duration::from_secs(5));
         reconnect_interval.tick().await;
+        // Finer than the first retry's random part, which it would round away.
+        let mut redial_interval = interval(Duration::from_secs(1));
+        redial_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The top of the loop has work of the clock.
         let mut wake_interval = interval(checks::WAKE_EVERY);
         wake_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2769,9 +2773,9 @@ impl NetworkService {
                 _ = reconnect_interval.tick() => {
                     #[cfg(feature = "test-hooks")]
                     self.maybe_publish_gossip_oversize();
-                    self.reconnect_due_peers();
                     self.check_peer_allowlist();
                 }
+                _ = redial_interval.tick() => self.reconnect_due_peers(),
                 _ = dht_refresh_interval.tick() => {
                     if let Some(kad) = self.swarm.behaviour_mut().kademlia.as_mut() {
                         kad.get_closest_peers(PeerId::random());
@@ -10145,6 +10149,7 @@ mod tests {
             addrs: vec![static_addr],
             trusted: true,
         });
+        a.reconnection.retry_now_for_test(&b_peer);
         a.reconnect_due_peers();
 
         let mut announced = None;
