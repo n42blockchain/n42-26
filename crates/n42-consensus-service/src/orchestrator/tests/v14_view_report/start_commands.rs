@@ -55,11 +55,12 @@ fn cases(name: &str) -> Vec<Value> {
 
 /// The Timeouts of `view` of `senders` come: with this node's own they would be a TC.
 fn others_time_out(node: &mut Node, view: u64, senders: [u8; 3]) {
+    let high_qc = by_others(node, &vote_qc(8));
     for sender in senders {
         let message = h2_v4_timeout_signing_message(identity(), view);
         let timeout = n42_primitives::consensus::TimeoutMessage {
             view,
-            high_qc: vote_qc(8),
+            high_qc: high_qc.clone(),
             sender: u32::from(sender),
             signature: test_key(sender).sign_h2_v4(&message),
         };
@@ -655,6 +656,53 @@ fn a_whole_chain_starts_from_one_head_with_the_flag() {
                 assert_eq!(offer(node, view, &on, block("A")).len(), 1);
             }
         }
+    }
+}
+
+/// A chain that stands: one member goes on in its old directory, two begin anew from the
+/// head where it stands, one is off. With the flag the three go on together, with the
+/// floor alone the new ones sign nothing.
+#[test]
+fn members_that_begin_anew_beside_one_that_goes_on() {
+    const F: u64 = 17;
+    for flag in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |i: u8| {
+            let path = log_of(&dir, i);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match (i, flag) {
+                (0, _) => tenure8_member(i, &path, Some(0)),
+                (_, true) => first_start(i, &path, Some(F), Ok(F)).unwrap(),
+                (_, false) => tenure8_member(i, &path, Some(F)),
+            }
+        };
+        let mut nodes: Vec<Node> = (0..3).map(start).collect();
+        for _ in 0..8 {
+            if nodes[0].orch.engine.current_view() > F {
+                break;
+            }
+            let sent = time_out_together(&mut nodes);
+            assert_eq!(sent, if flag { 3 } else { 1 });
+        }
+        if !flag {
+            assert!(!nodes[1..].iter_mut().any(has_signed));
+            assert!(nodes[1..].iter().all(|n| n.orch.engine.is_abstaining()));
+            continue;
+        }
+        let view = nodes[0].orch.engine.current_view();
+        assert!(view > F);
+        let leader = (view / 8 % u64::from(N)) as u32;
+        let mut votes = 0;
+        for node in &mut nodes {
+            assert_eq!(node.orch.engine.current_view(), view);
+            if node.orch.engine.my_index() != leader {
+                let on = QuorumCertificate::genesis();
+                votes += offer(node, view, &on, block("A")).len();
+                // One block for one view.
+                assert_eq!(offer(node, view, &on, block("B")), []);
+            }
+        }
+        assert!(votes >= 2);
     }
 }
 

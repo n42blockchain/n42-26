@@ -189,6 +189,21 @@ What is left without `profile1_halt.json`: after a second signer the member wait
 A halted node drops what comes in. It need not listen for its key: a final halt has no return, and after a second signer the member waits above the message that halted it.
 
 Shared vectors: `own_messages_and_the_count`, each case also with a restart after every step, and the two for another block in `own-messages-2`.
+
+## Step 12: the own key in a certificate, and what counts as signed
+
+A certificate of either round, or a timeout certificate, that verifies and has this member's key among its signers shows a signature of that key, as an own message of its view does. Above all that the directory knows it signed it has the same effect: during a wait only a commit above it ends the wait, and a member that signs goes back to waiting. The floor was too low, or a second process holds the key; the WARN line says so. One without the own key shows nothing, and one that does not verify shows nothing.
+
+The base of step 9 changes with it, for messages and certificates alike. It is the highest of the views signed in (votes, commit votes, Timeouts, the own proposal in work), the floor in force and the end of the last wait. A view that was only entered shows no signature, so it does not count any more: in an older copy of a directory that was put back, a signature between the two is evidence. A certificate would hide itself too, as it makes the member enter. Two exceptions. A NewView leaves no record but the entry into its view, so it is evidence only above the views entered; the network keeps the two bases apart, and its event says which kind a view is of. And after a floor from view reports, which may lie below an old signature, the views entered count as before; `signer_state.bin` says where the last floor came from. The own place among the signers is looked up in the validator set of the certificate's view.
+
+Such a message may lie below the last commit that is here. So a member that signed until then waits for a commit above all of: the message, its base, the view entered, and the highest commit it knows, placed or not. That view is the floor and the own view in the record of the wait, and holds over a restart. A member with a lost record waits as before.
+
+This stops an older copy only if such a message or certificate comes before it signs. It is a help, not a proof.
+
+Each certificate of a consensus message is looked at before the message is used, dropped or kept for later. The others are those of a header, a reply with blocks, a view certificate, a view report (a join certificate too, by the Timeouts in it) and a commit that is offered. The bit is read first, so a check of the signatures is paid only where the key is named above the base: never while this member alone holds its key and its record is whole. A certificate that is never checked, such as one in the middle of a range reply, shows nothing.
+
+The operator's text on the flag of a first start is wider and stricter: it may also be used where some members go on in their old directories, if no quorum forms without every member that goes on and each of those holds the highest committed block; once for each key, and to nobody from the first commit above the floor on that all running members hold. The program cannot check that.
+
 ## State
 
-Steps 1 to 10 are done. Next: the own key in a certificate, and the views that count as signed.
+Steps 1 to 12 are done.

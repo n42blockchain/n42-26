@@ -1714,7 +1714,13 @@ impl ConsensusService {
     /// Notes the highest CommitQC of a sync reply that verifies, also of a reply
     /// that comes too late to be used.
     pub(super) fn note_certificates_of_sync(&mut self, response: &BlockSyncResponse) {
-        if !self.engine.is_abstaining() || response.blocks.len() > MAX_SYNC_BLOCKS {
+        if response.blocks.len() > MAX_SYNC_BLOCKS {
+            return;
+        }
+        for block in &response.blocks {
+            self.engine.note_own_key_in_qc(&block.commit_qc);
+        }
+        if !self.engine.is_abstaining() {
             return;
         }
         let current = self.engine.current_view();

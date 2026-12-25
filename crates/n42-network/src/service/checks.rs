@@ -139,12 +139,12 @@ pub(super) struct MessageChecks {
     charge_logged: HashMap<PeerId, Instant>,
     /// Members that connected while they were paused.
     connected_paused: HashSet<PeerId>,
-    /// The highest view of a message with this node's own signature that was shown to the
-    /// engine.
-    own_shown: u64,
-    /// The highest such view that found no room yet, with the first arrival that did not:
+    /// The highest views of messages with this node's own signature that were shown to the
+    /// engine; those of NewViews are the second here and below ([`own_views`]).
+    own_shown: [u64; 2],
+    /// The highest such views that found no room yet, with the first arrival that did not:
     /// no ticket from then on is answered before it is shown.
-    own_unsent: Option<(u64, Arrival)>,
+    own_unsent: Option<([u64; 2], Arrival)>,
     /// Another block than the engine signed for, by its own key: the first one, until it is
     /// shown. One is enough.
     own_other: Option<(n42_consensus::OwnSigned, Arrival)>,
@@ -153,6 +153,23 @@ pub(super) struct MessageChecks {
     /// The highest view that a checked certificate handed up leads to, while
     /// the engine abstains.
     cert_shown: u64,
+}
+
+/// The view of `message`, in the place of its class: a NewView, or any other kind.
+fn own_views(message: &H2Message) -> [u64; 2] {
+    let view = crate::gossipsub::profile1::h2_message_view(message);
+    match message {
+        H2Message::NewView(_) => [0, view],
+        _ => [view, 0],
+    }
+}
+
+fn higher(a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
+    [a[0].max(b[0]), a[1].max(b[1])]
+}
+
+fn any_above(views: [u64; 2], base: [u64; 2]) -> bool {
+    views[0] > base[0] || views[1] > base[1]
 }
 
 /// The next finished check; never ends when there are none.
@@ -198,7 +215,7 @@ impl NetworkService {
             pause_logged: HashMap::new(),
             charge_logged: HashMap::new(),
             connected_paused: HashSet::new(),
-            own_shown: 0,
+            own_shown: [0; 2],
             own_unsent: None,
             own_other: None,
             own_other_shown: false,
@@ -673,11 +690,11 @@ impl NetworkService {
             return;
         }
         // One for another block may lie below the views that were shown: that is harmless.
-        let view = crate::gossipsub::profile1::h2_message_view(message);
+        let views = own_views(message);
         if let Some(checks) = self.message_checks.as_mut() {
             match &mut checks.own_unsent {
-                Some((unsent, _)) => *unsent = view.max(*unsent),
-                empty => *empty = Some((view, item.arrival.same())),
+                Some((unsent, _)) => *unsent = higher(*unsent, views),
+                empty => *empty = Some((views, item.arrival.same())),
             }
         }
         self.show_unsent_own_views();
@@ -699,20 +716,30 @@ impl NetworkService {
         let Some(checks) = self.message_checks.as_mut() else {
             return;
         };
-        let Some((view, _)) = &checks.own_unsent else {
+        let Some((views, _)) = &checks.own_unsent else {
             return;
         };
-        let view = *view;
+        let views = *views;
         // The engine may have signed it itself by now, or signs no more at all.
-        if checks.marks.own().is_none_or(|(_, base)| view <= base) {
+        if checks
+            .marks
+            .own()
+            .is_none_or(|(_, base)| !any_above(views, base))
+        {
             checks.own_unsent = None;
             return;
         }
-        let shown = self.try_emit(NetworkEvent::OwnSignedView { view }, true);
+        let shown = self.try_emit(
+            NetworkEvent::OwnSignedView {
+                view: views[0],
+                new_view: views[1],
+            },
+            true,
+        );
         if shown == Backlogged::Kept
             && let Some(checks) = self.message_checks.as_mut()
         {
-            checks.own_shown = view;
+            checks.own_shown = higher(checks.own_shown, views);
             checks.own_unsent = None;
         }
     }
@@ -890,8 +917,7 @@ impl MessageChecks {
         }
         let signer = claimed_signer(message);
         self.marks.own().is_some_and(|(own, base)| {
-            signer == Some(own)
-                && crate::gossipsub::profile1::h2_message_view(message) > self.own_shown.max(base)
+            signer == Some(own) && any_above(own_views(message), higher(self.own_shown, base))
         })
     }
 

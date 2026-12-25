@@ -1153,21 +1153,22 @@ pub fn store_vote_record_loss(vote_log_path: &Path, loss: VoteRecordLoss) -> io:
 }
 
 /// What the disk says of this key heard elsewhere: the view where the last wait ended, and
-/// the count.
-fn own_key_record(vote_log_path: &Path) -> io::Result<(u64, u32)> {
+/// the count, and whether that wait had a floor from view reports.
+fn own_key_record(vote_log_path: &Path) -> io::Result<(u64, u32, bool)> {
     let ended = load_signer_state(vote_log_path)?;
     let waits = load_wait(vote_log_path)?;
     let count = ended
         .map_or(0, |state| state.count)
         .max(waits.map_or(0, |wait| wait.count));
-    Ok((ended.map_or(0, |state| state.base), count))
+    let (base, collected) = ended.map_or((0, false), |state| (state.base, state.collected));
+    Ok((base, count, collected))
 }
 
 /// From now on `engine` looks for its own key while it signs, too. For a member of a set
 /// with others: nobody else can end the wait that follows.
 pub fn watch_own_key(engine: &mut n42_consensus::ConsensusEngine, vote_log_path: &Path) -> io::Result<()> {
-    let (base, count) = own_key_record(vote_log_path)?;
-    engine.watch_own_key(base, count);
+    let (base, count, collected) = own_key_record(vote_log_path)?;
+    engine.watch_own_key(base, count, collected);
     Ok(())
 }
 
@@ -2772,13 +2773,15 @@ impl VoteLogWriter for FileVoteLog {
     }
 
     fn end_wait(&self, floor: u64, commit: &QuorumCertificate) -> ConsensusResult<()> {
-        let (_, count) = own_key_record(&self.path).map_err(map_io_err)?;
+        let (_, count, _) = own_key_record(&self.path).map_err(map_io_err)?;
+        let wait = load_wait(&self.path).map_err(map_io_err)?;
         let state = SignerState {
             floor,
             lock_view: commit.view,
             lock_hash: commit.block_hash,
             base: floor.max(commit.view),
             count,
+            collected: wait.is_none_or(|wait| wait.given == 0),
         };
         store_signer_state(&self.path, &state).map_err(map_io_err)?;
         self.record_vote_floor(floor)

@@ -192,7 +192,7 @@ pub fn load_wait(path: &Path) -> io::Result<Option<WaitRecord>> {
 /// member waits it says nothing.
 pub const SIGNER_STATE_FILE: &str = "signer_state.bin";
 const SIGNER_TAG: &[u8; 8] = b"N42SIGN1";
-const SIGNER_BYTES: usize = 8 + 8 + 8 + 32 + 8 + 4;
+const SIGNER_BYTES: usize = 8 + 8 + 8 + 32 + 8 + 4 + 1;
 
 /// The content of [`SIGNER_STATE_FILE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +206,8 @@ pub struct SignerState {
     pub base: u64,
     /// How often this key was heard elsewhere.
     pub count: u32,
+    /// The floor came from view reports: it may lie below an old signature.
+    pub collected: bool,
 }
 
 pub fn signer_state_path(vote_log_path: &Path) -> PathBuf {
@@ -222,6 +224,7 @@ pub fn load_signer_state(vote_log_path: &Path) -> io::Result<Option<SignerState>
     };
     let whole = bytes.len() == SIGNER_BYTES + 32
         && bytes[..8] == SIGNER_TAG[..]
+        && bytes[SIGNER_BYTES - 1] <= 1
         && bytes[SIGNER_BYTES..] == blake3::hash(&bytes[..SIGNER_BYTES]).as_bytes()[..];
     if !whole {
         return Err(io::Error::new(
@@ -241,6 +244,7 @@ pub fn load_signer_state(vote_log_path: &Path) -> io::Result<Option<SignerState>
         lock_hash: alloy_primitives::B256::from_slice(&bytes[24..56]),
         base: u64_at(&bytes, 56),
         count: u32::from_le_bytes(count),
+        collected: bytes[SIGNER_BYTES - 1] == 1,
     }))
 }
 
@@ -253,6 +257,7 @@ pub(crate) fn store_signer_state(vote_log_path: &Path, state: &SignerState) -> i
     bytes.extend_from_slice(state.lock_hash.as_slice());
     bytes.extend_from_slice(&state.base.to_le_bytes());
     bytes.extend_from_slice(&state.count.to_le_bytes());
+    bytes.push(u8::from(state.collected));
     let sum = blake3::hash(&bytes);
     bytes.extend_from_slice(sum.as_bytes());
     let path = signer_state_path(vote_log_path);

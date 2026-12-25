@@ -349,6 +349,7 @@ impl ConsensusEngine {
         if qc.view == 0 || !self.verifies_as_commit(qc) {
             return;
         }
+        self.note_own_key_in_qc(qc);
         self.tell_lock();
         self.committed_head.offer_commit(qc);
         self.retry_pending_committed_heads();

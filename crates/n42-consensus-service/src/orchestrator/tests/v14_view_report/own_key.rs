@@ -67,6 +67,7 @@ fn hear(member: &mut Node, kind: &str, view: u64) {
 
 /// A member that signs, in view 11.
 fn signing(dir: &std::path::Path) -> Node {
+    std::fs::create_dir_all(dir).unwrap();
     let mut member = started_by(dir, Some(0), false).unwrap();
     commit_comes(&mut member, 10, true);
     assert!(!member.orch.engine.is_abstaining());
@@ -97,9 +98,12 @@ fn a_member_that_signs_and_hears_its_key_above_all_it_signed_waits() {
     for (round, kind) in KINDS.into_iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vote_log.bin");
-        let mut member = signing(dir.path());
+        // It is in view 11 and signed nothing there: only a NewView may be its own.
+        let mut member = signing(&dir.path().join("entered"));
         hear(&mut member, kind, 11);
-        assert!(!member.orch.engine.is_abstaining(), "{kind} of its view");
+        let waits = member.orch.engine.is_abstaining();
+        assert_eq!(waits, kind != "new_view", "{kind} of its view");
+        let mut member = signing(dir.path());
 
         hear(&mut member, kind, 30);
         assert!(member.orch.engine.is_abstaining(), "{kind}");
@@ -270,6 +274,96 @@ fn a_proposal_in_hand_gets_no_vote_after_an_own_message() {
     assert!(is_silent(&mut member));
 }
 
+/// A member that signed in view 2 last and is in view 11 after the commit of view 10.
+fn signed_in_view_2(dir: &std::path::Path) -> Node {
+    let mut member = started_by(dir, Some(0), false).unwrap();
+    commit_comes(&mut member, 1, true);
+    member.orch.engine.on_timeout().unwrap();
+    assert_eq!(member.orch.engine.signed_watermark(), 2);
+    commit_comes(&mut member, 10, true);
+    assert_eq!(member.orch.engine.current_view(), 11);
+    member
+}
+
+/// The message lies below what the member entered and committed: no commit that was here
+/// ends the wait, nor one of the view it was in.
+#[test]
+fn a_commit_that_was_here_before_does_not_end_the_wait() {
+    for what in ["prepare", "commit", "timeout", "vote"] {
+        for restarts in [false, true] {
+            let at = format!("{what}, {restarts}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut member = signed_in_view_2(dir.path());
+            let me = member.orch.engine.my_index() as u8;
+            match what {
+                "vote" => hear(&mut member, what, 5),
+                round => receive(&mut member, certificate(round, 5, me, true, true)),
+            }
+            for view in [None, Some(10), Some(11)] {
+                if let Some(view) = view {
+                    commit_comes(&mut member, view, true);
+                }
+                assert!(member.orch.engine.is_abstaining(), "{at}, {view:?}");
+                assert!(is_silent(&mut member), "{at}, {view:?}");
+                if restarts {
+                    drop(member);
+                    member = started_by(dir.path(), None, false).unwrap();
+                }
+            }
+            commit_comes(&mut member, 12, true);
+            assert!(!member.orch.engine.is_abstaining(), "{at}");
+            assert!(member.orch.engine.vote_floor() >= 12, "{at}");
+        }
+    }
+}
+
+/// An older copy of a data directory that was put back: its views signed in lie lower than
+/// the view it is in. A certificate with the own key between the two stops it, one at or
+/// below what it signed does not. A given floor is no exception, one from view reports is.
+#[test]
+fn an_own_signature_above_the_views_signed_in_stops_a_member_that_entered_higher() {
+    let entered = |given: Option<bool>, dir: &std::path::Path| {
+        let mut member = match given {
+            None => signing(dir),
+            Some(true) => returned(dir),
+            Some(false) => {
+                let mut member = started_by(dir, None, true).unwrap();
+                member.orch.engine.adopt_view_report_floor(22).unwrap();
+                ends_above(&mut member, Some(22), "collected");
+                member
+            }
+        };
+        commit_comes(&mut member, 39, true);
+        assert_eq!(member.orch.engine.current_view(), 40);
+        assert!(member.orch.engine.own_key_base() < 30 || given == Some(false));
+        member
+    };
+    for given in [None, Some(true), Some(false)] {
+        for restarts in [false, true] {
+            for what in ["prepare", "commit", "timeout", "vote", "new_view"] {
+                let at = format!("{given:?}, {restarts}, {what}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut member = entered(given, dir.path());
+                if restarts {
+                    drop(member);
+                    member = started_by(dir.path(), None, false).unwrap();
+                    commit_comes(&mut member, 39, true);
+                }
+                let me = member.orch.engine.my_index() as u8;
+                match what {
+                    "vote" | "new_view" => hear(&mut member, what, 30),
+                    round => receive(&mut member, certificate(round, 30, me, true, true)),
+                }
+                let waits = given != Some(false) && what != "new_view";
+                assert_eq!(member.orch.engine.is_abstaining(), waits, "{at}");
+                if waits {
+                    assert!(is_silent(&mut member), "{at}");
+                }
+            }
+        }
+    }
+}
+
 /// The network may show a view that the member has signed in meanwhile.
 #[test]
 fn a_view_shown_late_is_held_against_the_base() {
@@ -277,6 +371,9 @@ fn a_view_shown_late_is_held_against_the_base() {
     let mut member = returned(dir.path());
     let base = member.orch.engine.own_key_base();
     member.orch.engine.note_own_signed_view(base);
+    let entered = member.orch.engine.current_view() + 5;
+    commit_comes(&mut member, entered - 1, true);
+    member.orch.engine.note_own_new_view(entered);
     assert!(!member.orch.engine.is_abstaining());
     member.orch.engine.note_own_signed_view(base + 1);
     assert!(member.orch.engine.is_abstaining());
@@ -300,7 +397,7 @@ fn again(dir: &std::path::Path, member: Node) -> Node {
 
 /// Hears the key 10 views above all before; in a wait that is no halt.
 fn hear_higher(member: &mut Node, view: &mut u64) {
-    *view = member.orch.engine.own_key_base().max(*view) + 10;
+    *view = member.orch.engine.own_new_view_base().max(*view) + 10;
     hear(member, "vote", *view);
 }
 
@@ -553,4 +650,322 @@ fn a_second_signer_that_the_vote_log_does_not_know_halts_for_good() {
         written,
     };
     assert!(reason(false).is_final() && !reason(true).is_final());
+}
+
+/// A certificate of `round` and `view` in the message that carries it, signed by three
+/// members, with or without member `me`.
+fn certificate(round: &str, view: u64, me: u8, own_bit: bool, verifies: bool) -> ConsensusMessage {
+    let signers: Vec<u8> = match own_bit {
+        true => (0..N).filter(|i| *i != (me + 1) % N).collect(),
+        false => (0..N).filter(|i| *i != me).collect(),
+    };
+    let signed = if verifies { view } else { view + 1 };
+    let block_hash = vote_qc(view).block_hash;
+    let message = match round {
+        "prepare" => h2_v4_vote_signing_message(identity(), signed, block_hash).to_vec(),
+        "commit" => n42_primitives::consensus::h2_v4_commit_signing_message(
+            identity(),
+            signed,
+            block_hash,
+            B256::ZERO,
+        )
+        .to_vec(),
+        "timeout" => h2_v4_timeout_signing_message(identity(), signed).to_vec(),
+        other => panic!("{other}"),
+    };
+    let signatures: Vec<_> = signers
+        .iter()
+        .map(|i| test_key(*i).sign_h2_v4(&message))
+        .collect();
+    let refs: Vec<_> = signatures.iter().collect();
+    let aggregate_signature = n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap();
+    let bits = (0..N).map(|i| signers.contains(&i)).collect();
+    if round == "timeout" {
+        let leader = ((view + 1) / 8 % u64::from(N)) as u8;
+        let message =
+            n42_primitives::consensus::h2_v4_new_view_signing_message(identity(), view + 1);
+        return ConsensusMessage::NewView(n42_primitives::consensus::NewView {
+            view: view + 1,
+            timeout_cert: TimeoutCertificate {
+                view,
+                aggregate_signature,
+                signers: bits,
+                high_qc: QuorumCertificate::genesis(),
+            },
+            leader: u32::from(leader),
+            signature: test_key(leader).sign_h2_v4(&message),
+        });
+    }
+    let qc = QuorumCertificate {
+        view,
+        block_hash,
+        aggregate_signature,
+        signers: bits,
+    };
+    match round {
+        "prepare" => ConsensusMessage::PrepareQC(n42_primitives::consensus::PrepareQC {
+            view,
+            block_hash,
+            qc,
+        }),
+        _ => ConsensusMessage::Decide(n42_primitives::consensus::Decide {
+            view,
+            block_hash,
+            commit_qc: qc,
+            validator_changes_hash: B256::ZERO,
+        }),
+    }
+}
+
+fn receive(member: &mut Node, message: ConsensusMessage) {
+    let _ = member
+        .orch
+        .engine
+        .process_event(ConsensusEvent::Message(message));
+}
+
+/// The arrivals before now are handed up, and the wait ends if nothing else holds it.
+fn arrivals_are_in(member: &mut Node) {
+    if let Some(asked) = ticket(member) {
+        for data in [false, true] {
+            member.orch.note_arrivals_handed_up(asked, data, true, true);
+        }
+        member.orch.drive_abstention_end();
+    }
+}
+
+/// The block of `view` is here.
+fn has_the_block(member: &mut Node, view: u64) {
+    member
+        .orch
+        .engine
+        .process_event(ConsensusEvent::BlockImportedWithParent {
+            block_hash: vote_qc(view).block_hash,
+            parent_hash: identity().genesis_hash,
+        })
+        .unwrap();
+}
+
+/// What happens to a member with its key among the signers of a certificate.
+#[derive(Clone, Copy, Debug)]
+enum Then<'a> {
+    /// A certificate of this round and view, with the own key or not, that verifies or not.
+    Certificate(&'a str, u64, bool, bool),
+    OwnVote(u64),
+    Commit(u64),
+    Restart,
+    StartWithFloor(u64),
+}
+
+/// Each step, and whether the member waits after it. One that waits sends nothing.
+fn goes(mut member: Node, dir: &std::path::Path, steps: &[(Then<'_>, bool)], name: &str) {
+    for (step, waits) in steps {
+        match *step {
+            Then::Certificate(round, view, own_bit, verifies) => {
+                let me = index_of(&member);
+                has_the_block(&mut member, view);
+                receive(&mut member, certificate(round, view, me, own_bit, verifies));
+                arrivals_are_in(&mut member);
+            }
+            Then::OwnVote(view) => hear(&mut member, "vote", view),
+            Then::Commit(view) => commit_comes(&mut member, view, true),
+            Then::Restart => {
+                drop(member);
+                member = started_by(dir, None, false).unwrap();
+            }
+            Then::StartWithFloor(view) => {
+                drop(member);
+                member = started_in_place_or_new(dir, view);
+            }
+        }
+        assert_eq!(
+            member.orch.engine.is_abstaining(),
+            *waits,
+            "{name}: {step:?}"
+        );
+        if *waits {
+            assert!(is_silent(&mut member), "{name}: {step:?}");
+        }
+    }
+}
+
+/// A member that waits: its key in a certificate above the floor moves the end of the wait,
+/// over a restart too. A certificate without the key or a false one does not, and without a
+/// floor no commit ends the wait.
+#[test]
+fn the_own_key_in_a_certificate_during_a_wait() {
+    use Then::*;
+    for round in ["prepare", "commit", "timeout"] {
+        for restarts in [false, true] {
+            let mut steps = vec![(Certificate(round, 43, true, true), true)];
+            steps.extend(restarts.then_some((Restart, true)));
+            steps.extend([(Commit(43), true), (Commit(44), false)]);
+            let dir = tempfile::tempdir().unwrap();
+            let member = started_by(dir.path(), Some(18), false).unwrap();
+            assert!(member.orch.engine.is_abstaining());
+            goes(member, dir.path(), &steps, round);
+        }
+    }
+    let without = [(Certificate("commit", 33, false, true), false)];
+    let false_one = [
+        (Certificate("commit", 33, true, false), true),
+        (Commit(19), false),
+    ];
+    for steps in [&without[..], &false_one] {
+        let dir = tempfile::tempdir().unwrap();
+        let member = started_by(dir.path(), Some(18), false).unwrap();
+        goes(member, dir.path(), steps, "floor 18");
+    }
+    for restarts in [false, true] {
+        let mut steps = vec![(OwnVote(33), true)];
+        steps.extend(restarts.then_some((Restart, true)));
+        steps.extend([
+            (Commit(34), true),
+            (Restart, true),
+            (StartWithFloor(37), true),
+            (Commit(37), true),
+            (Commit(38), false),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let member = started_by(dir.path(), None, false).unwrap();
+        assert!(member.orch.engine.is_abstaining());
+        goes(member, dir.path(), &steps, "no floor");
+    }
+}
+
+/// A lost record takes a floor in a new directory only.
+fn started_in_place_or_new(dir: &std::path::Path, floor: u64) -> Node {
+    match started_by(dir, Some(floor), false) {
+        Ok(member) => member,
+        Err(refused) => {
+            assert!(refused.contains("new data directory"), "{refused}");
+            let new = dir.join("new");
+            std::fs::create_dir(&new).unwrap();
+            started_by(&new, Some(floor), false).unwrap()
+        }
+    }
+}
+
+/// At a member that signs, too, by whatever message the certificate comes, and also when it
+/// has made the member enter. One of a view that the directory knows it signed shows
+/// nothing, nor does one without the own key, or one that does not verify.
+#[test]
+fn a_member_that_signs_waits_after_its_key_in_a_certificate() {
+    for round in ["prepare", "commit", "timeout"] {
+        for (own_bit, verifies, view, waits) in [
+            (true, true, 30, true),
+            (true, true, 22, false),
+            (false, true, 30, false),
+            (true, false, 30, false),
+        ] {
+            let at = format!("{round}, {own_bit}, {verifies}, {view}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vote_log.bin");
+            let mut member = returned(dir.path());
+            let me = member.orch.engine.my_index() as u8;
+            receive(&mut member, certificate(round, view, me, own_bit, verifies));
+            assert_eq!(member.orch.engine.is_abstaining(), waits, "{at}");
+            if waits {
+                assert!(is_silent(&mut member), "{at}");
+                let wait = load_wait(&path).unwrap().unwrap();
+                assert_eq!((wait.reason, wait.own_view), (WaitReason::OwnMessage, 30));
+                ends_above(&mut member, Some(30), &at);
+            }
+        }
+    }
+}
+
+/// A certificate counts also where it comes outside a consensus message: in a header, a
+/// reply with blocks or a view certificate, and as a commit that is offered.
+#[test]
+fn a_certificate_beside_the_messages_counts() {
+    let ConsensusMessage::Decide(decide) = certificate("commit", 30, 0, true, true) else {
+        unreachable!()
+    };
+    let ConsensusMessage::NewView(entry) = certificate("timeout", 30, 0, true, true) else {
+        unreachable!()
+    };
+    let qc = decide.commit_qc;
+    let ways: [&dyn Fn(&mut Node); 4] = [
+        &|member| {
+            let mut extra = [b"N42H".as_slice(), &[0; 8]].concat();
+            let qc = n42_network::h2_bridge::quorum_certificate_to_h2(&qc).unwrap();
+            extra.extend(n42_network::h2_wire::encode_h2_qc(&qc).unwrap());
+            member.orch.note_certificate_in_header(&extra);
+        },
+        &|member| {
+            member
+                .orch
+                .note_certificates_of_sync(&n42_network::BlockSyncResponse {
+                    peer_committed_view: 30,
+                    blocks: vec![n42_network::SyncBlock {
+                        view: 30,
+                        block_hash: qc.block_hash,
+                        commit_qc: qc.clone(),
+                        payload: Vec::new(),
+                        validator_changes: None,
+                    }],
+                    execution_lineage: Vec::new(),
+                });
+        },
+        &|member| {
+            let _ = member
+                .orch
+                .engine
+                .process_view_cert_tc(entry.timeout_cert.clone());
+        },
+        &|member| member.orch.engine.offer_commit(&qc),
+    ];
+    for (n, way) in ways.into_iter().enumerate() {
+        for signs in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut member = match signs {
+                true => returned(dir.path()),
+                false => started_by(dir.path(), Some(22), false).unwrap(),
+            };
+            assert_eq!(member.orch.engine.my_index(), 0);
+            way(&mut member);
+            assert!(member.orch.engine.is_abstaining(), "{n}");
+            let wait = load_wait(&dir.path().join("vote_log.bin")).unwrap();
+            assert_eq!(wait.unwrap().own_view, 30, "{n}, {signs}");
+        }
+    }
+}
+
+/// The certificate of a view report counts too. A join certificate has Timeouts of single
+/// members in it.
+#[tokio::test]
+async fn a_certificate_in_a_view_report_counts() {
+    let ConsensusMessage::PrepareQC(prepare) = certificate("prepare", 41, 0, true, true) else {
+        unreachable!()
+    };
+    let tc = quorum_tc(40, [0, 1, 2], vote_qc(8));
+    for (view, lock, entry, shown) in [
+        (42, prepare.qc, None, 41),
+        (48, vote_qc(8), Some(EntryCertificate::Tc(Box::new(tc))), 40),
+        (
+            57,
+            QuorumCertificate::genesis(),
+            Some(EntryCertificate::Jc(join_cert(&[(0, 57), (1, 57)]))),
+            57,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let mut member = abstaining_node(&path);
+        assert_eq!(member.orch.engine.my_index(), 0);
+        member.orch.engine.set_leader_schedule(tenure8());
+        let mut other = responder(2, view, lock);
+        other.orch.engine.set_leader_schedule(tenure8());
+        if let Some(entry) = entry {
+            other.orch.engine.restore_view_entry(Some(entry), true);
+        }
+        connect(&mut member, &[other.peer]).await;
+        member.orch.init_view_report_requester();
+        member.orch.start_view_report_round();
+        let nonce = requests(&mut member)[0].1;
+        let body = answer(&mut other, member.peer, nonce).await.unwrap();
+        deliver(&mut member, other.peer, nonce, body).await;
+        assert_eq!(load_wait(&path).unwrap().unwrap().own_view, shown);
+    }
 }

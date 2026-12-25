@@ -58,14 +58,48 @@ fn vote_qc(view: u64) -> QuorumCertificate {
 
 fn vote_qc_for(view: u64, block_hash: B256) -> QuorumCertificate {
     let message = h2_v4_vote_signing_message(identity(), view, block_hash);
-    let signatures: Vec<_> = (1..N).map(|i| test_key(i).sign_h2_v4(&message)).collect();
+    signed_without(0, &message, view, block_hash)
+}
+
+/// The certificate over `message` that everybody but `member` signed.
+fn signed_without(member: u8, message: &[u8], view: u64, block_hash: B256) -> QuorumCertificate {
+    let signatures: Vec<_> = others(member)
+        .iter()
+        .map(|i| test_key(*i).sign_h2_v4(message))
+        .collect();
     let refs: Vec<_> = signatures.iter().collect();
     QuorumCertificate {
         view,
         block_hash,
         aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap(),
-        signers: (0..N).map(|i| i != 0).collect(),
+        signers: (0..N).map(|i| i != member).collect(),
     }
+}
+
+/// The members beside `member`: a quorum.
+fn others(member: u8) -> [u8; 3] {
+    let others: Vec<u8> = (0..N).filter(|i| *i != member).collect();
+    others.try_into().unwrap()
+}
+
+fn index_of(node: &Node) -> u8 {
+    node.orch.engine.my_index() as u8
+}
+
+/// `qc` as the others signed it. A certificate that names a key which signed nothing in
+/// its view stops the member of that key, so what comes to `node` here has the others'.
+fn by_others(node: &Node, qc: &QuorumCertificate) -> QuorumCertificate {
+    if qc.view == 0 {
+        return qc.clone();
+    }
+    let message = h2_v4_vote_signing_message(identity(), qc.view, qc.block_hash);
+    signed_without(index_of(node), &message, qc.view, qc.block_hash)
+}
+
+/// `tc` as the others signed it.
+fn tc_by_others(node: &Node, tc: &TimeoutCertificate) -> TimeoutCertificate {
+    let high_qc = by_others(node, &tc.high_qc);
+    quorum_tc(tc.view, others(index_of(node)), high_qc)
 }
 
 struct Node {
@@ -136,31 +170,29 @@ fn floor_check(
 
 /// CommitQC(`view`) for `block_hash`, signed by all but member 0.
 fn commit_qc_for(view: u64, block_hash: B256) -> QuorumCertificate {
+    commit_qc_without(0, view, block_hash)
+}
+
+fn commit_qc_without(member: u8, view: u64, block_hash: B256) -> QuorumCertificate {
     let message = n42_primitives::consensus::h2_v4_commit_signing_message(
         identity(),
         view,
         block_hash,
         B256::ZERO,
     );
-    let signatures: Vec<_> = (1..N).map(|i| test_key(i).sign_h2_v4(&message)).collect();
-    let refs: Vec<_> = signatures.iter().collect();
-    QuorumCertificate {
-        view,
-        block_hash,
-        aggregate_signature: n42_primitives::bls::AggregateSignature::aggregate(&refs).unwrap(),
-        signers: (0..N).map(|i| i != 0).collect(),
-    }
+    signed_without(member, &message, view, block_hash)
 }
 
 /// The Decide of `view` for `block_hash` comes in.
 fn decide(node: &mut Node, view: u64, block_hash: B256) {
+    let commit_qc = commit_qc_without(index_of(node), view, block_hash);
     node.orch
         .engine
         .process_event(ConsensusEvent::Message(ConsensusMessage::Decide(
             n42_primitives::consensus::Decide {
                 view,
                 block_hash,
-                commit_qc: commit_qc_for(view, block_hash),
+                commit_qc,
                 validator_changes_hash: B256::ZERO,
             },
         )))
@@ -178,7 +210,7 @@ fn commit(node: &mut Node, view: u64) -> QuorumCertificate {
         })
         .unwrap();
     decide(node, view, block_hash);
-    commit_qc_for(view, block_hash)
+    commit_qc_without(index_of(node), view, block_hash)
 }
 
 /// The ticket that `node` asks for, when its end is due.
@@ -224,15 +256,24 @@ fn started_member_with(
     }
     let log = Arc::new(log);
     let (output_tx, output_rx) = mpsc::channel(64);
-    let mut engine = ConsensusEngine::with_epoch_manager_and_vote_log(
+    // The views signed in come from the log, as at a start of the node.
+    let record = load_vote_log(vote_log_path).unwrap();
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         u32::from(index),
         test_key(index),
         EpochManager::new(validator_set()),
         60_000,
         120_000,
         output_tx,
+        1,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        record.last_voted_view,
+        record.last_commit_voted_view,
         log.clone(),
     );
+    engine.set_timeout_floor(record.last_timeout_view);
     if let Some((qc, ext)) = lock {
         engine.restore_lock_without_snapshot(qc, ext);
     }
@@ -697,7 +738,7 @@ fn v14_1_the_members_sign_only_for_a_block_they_executed() {
         let prepared = n42_primitives::consensus::PrepareQC {
             view: 1,
             block_hash,
-            qc: vote_qc_for(1, block_hash),
+            qc: by_others(member, &vote_qc_for(1, block_hash)),
         };
         for event in [
             ConsensusEvent::BlockImported(block_hash),
@@ -1482,6 +1523,7 @@ fn quorum_tc(view: u64, signers: [u8; 3], high_qc: QuorumCertificate) -> Timeout
 /// `node` enters by `tc`; the leader of that view proposes `block` on the
 /// TC's HighQC and the block is imported. Returns `node`'s Round-1 votes.
 fn offer_after_tc(node: &mut Node, tc: &TimeoutCertificate, block: B256) -> Vec<(u64, B256)> {
+    let tc = tc_by_others(node, tc);
     let engine = &mut node.orch.engine;
     engine.process_view_cert_tc(tc.clone()).unwrap();
     let view = tenure8().view_after_tc(tc.view, 0);
@@ -1492,6 +1534,7 @@ fn offer_after_tc(node: &mut Node, tc: &TimeoutCertificate, block: B256) -> Vec<
 /// Offers `block` on `justify` in `view`, where the member is; returns the
 /// Round-1 votes it sends.
 fn offer(node: &mut Node, view: u64, justify: &QuorumCertificate, block: B256) -> Vec<(u64, B256)> {
+    let justify = by_others(node, justify);
     let engine = &mut node.orch.engine;
     let proposer = (view / 8 % u64::from(N)) as u8;
     let message = engine
@@ -1798,8 +1841,9 @@ async fn v14_1_a_stall_does_not_silence_the_members() {
     let mut nodes: Vec<Node> = (0..N)
         .map(|i| {
             let mut node = tenure8_member(i, &log_of(&dir, i), Some(0));
+            let tc = tc_by_others(&node, &tc);
             let engine = &mut node.orch.engine;
-            engine.process_view_cert_tc(tc.clone()).unwrap();
+            engine.process_view_cert_tc(tc).unwrap();
             assert_eq!(engine.current_view(), 16);
             for _ in 0..3 {
                 engine.on_timeout().unwrap();

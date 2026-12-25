@@ -200,7 +200,7 @@ async fn a_true_own_message_comes_in_behind_a_peer_beyond_its_places() {
     gate.open.store(true, SeqCst);
     let shown = async {
         while let Some(event) = consensus_rx.recv().await {
-            if let NetworkEvent::OwnSignedView { view } = event {
+            if let NetworkEvent::OwnSignedView { view, .. } = event {
                 return Some(view);
             }
         }
@@ -363,8 +363,8 @@ fn heard(rx: &mut mpsc::Receiver<NetworkEvent>) -> (bool, Option<(bool, bool)>) 
     let (mut shown, mut done) = (false, None);
     while let Ok(event) = rx.try_recv() {
         match event {
-            NetworkEvent::OwnSignedView { view } => {
-                assert_eq!(view, TRUE_VIEW);
+            NetworkEvent::OwnSignedView { view, new_view } => {
+                assert_eq!(view.max(new_view), TRUE_VIEW);
                 assert_eq!(done, None, "the view comes before the answer");
                 shown = true;
             }
@@ -409,7 +409,7 @@ async fn a_member_that_signs_is_shown_its_key_above_its_base() {
         let (mut service, mut rx) = waiting_service(Arc::new(Breaks::default()), 64);
         let marks = service.message_checks.as_ref().unwrap().marks();
         marks.set_abstaining(None);
-        marks.set_own(Some(0), base);
+        marks.set_own(Some(0), base, base);
         check_one(&mut service, vote_of(0)).await;
         check_one(&mut service, vote_of(1)).await;
         assert_eq!(heard(&mut rx).0, shown, "{base}");
@@ -429,7 +429,7 @@ async fn another_block_for_a_view_signed_in_is_shown() {
         let (mut service, mut rx) = waiting_service(Arc::new(verifier), 64);
         let marks = service.message_checks.as_ref().unwrap().marks();
         marks.set_abstaining(None);
-        marks.set_own(Some(0), TRUE_VIEW + 100);
+        marks.set_own(Some(0), TRUE_VIEW + 100, TRUE_VIEW + 100);
         let blocks = match own {
             1 => blocks.clone(),
             _ => Arc::new(n42_consensus::OwnBlocks::default()),
@@ -459,12 +459,60 @@ async fn another_block_for_a_view_signed_in_is_shown() {
     }
 }
 
+/// The view of a NewView is held against a base of its own, and hides no lower one of
+/// another kind.
+#[tokio::test]
+async fn a_new_view_has_a_base_of_its_own() {
+    let new_view = |view: u64| {
+        H2Message::NewView(H2NewView {
+            view,
+            timeout_certificate: H2TimeoutCertificate {
+                view: view - 1,
+                aggregate_signature: vec![1; 96],
+                signers_bitmap: vec![4, 0, 7],
+                high_qc: H2QuorumCertificate {
+                    view: 1,
+                    block_hash: B256::repeat_byte(1),
+                    aggregate_signature: vec![1; 96],
+                    signers_bitmap: vec![4, 0, 7],
+                },
+            },
+            leader: 0,
+            signature: signature(view),
+        })
+    };
+    let vote = |view: u64| {
+        H2Message::Vote(H2Vote {
+            view,
+            block_hash: B256::repeat_byte(1),
+            voter: 0,
+            signature: signature(view),
+            high_tc: Default::default(),
+        })
+    };
+    for (base, shown) in [(TRUE_VIEW, false), (TRUE_VIEW - 1, true)] {
+        let (mut service, mut rx) = waiting_service(Arc::new(Breaks::default()), 64);
+        let marks = service.message_checks.as_ref().unwrap().marks();
+        marks.set_abstaining(None);
+        marks.set_own(Some(0), TRUE_VIEW - 9, base);
+        check_one(&mut service, new_view(TRUE_VIEW)).await;
+        assert_eq!(heard(&mut rx).0, shown, "{base}");
+        check_one(&mut service, vote(TRUE_VIEW - 5)).await;
+        let vote = std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|event| matches!(event, NetworkEvent::OwnSignedView { view, .. } if view == TRUE_VIEW - 5));
+        assert!(vote);
+    }
+}
+
 /// With no room anywhere the own view waits, and so does the answer to every question asked
 /// since. It is shown as soon as there is room.
 #[tokio::test]
 async fn an_own_view_without_room_holds_the_answer_back() {
     let (mut service, mut rx) = waiting_service(Arc::new(Breaks::default()), 1);
-    let filler = || NetworkEvent::OwnSignedView { view: TRUE_VIEW };
+    let filler = || NetworkEvent::OwnSignedView {
+        view: TRUE_VIEW,
+        new_view: 0,
+    };
     while service.try_emit(filler(), true) == Backlogged::Kept {}
     check_one(&mut service, vote_of(0)).await;
     for ticket in [1, 2] {

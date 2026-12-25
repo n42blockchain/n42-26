@@ -351,6 +351,16 @@ impl ConsensusService {
         // whether its round completes or not. A JC too: its f+1 signatures were
         // verified, and it leads to the lowest view among them.
         self.note_shown_view(counted.enter);
+        match &counted.certificate {
+            ReportCertificate::Qc { qc, .. } => self.engine.note_own_key_in_qc(qc),
+            ReportCertificate::Tc(tc) => self.engine.note_own_key_in_tc(tc),
+            // Its signers are in groups, one for each view.
+            ReportCertificate::Jc(jc) => jc
+                .groups
+                .iter()
+                .filter(|(_, signers)| signers.iter().any(|s| u32::from(*s) == my_index))
+                .for_each(|(view, _)| self.engine.note_own_signed_view(*view)),
+        }
         if !of_the_round {
             // Not counted, but a CommitQC in it is a commit all the same.
             match &counted.certificate {

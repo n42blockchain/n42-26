@@ -2338,6 +2338,7 @@ impl ConsensusEngine {
         // buffered below.
         if self.watches_own_key() || self.round_state.abstaining() {
             self.note_own_message(&msg);
+            self.note_own_key_in_message(&msg);
         }
         if !self.round_state.abstaining() {
             return self.process_message_by_view(msg, authenticated_proof);

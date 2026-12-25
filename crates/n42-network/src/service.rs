@@ -1034,7 +1034,10 @@ pub enum NetworkEvent {
     /// A message with this node's own valid signature came in, of a view that its engine
     /// wants to know about ([`crate::message_checks::EngineMarks::own`]).
     OwnSignedView {
+        /// The highest view of a message other than a NewView, 0 for none.
         view: u64,
+        /// The highest view of a NewView, 0 for none.
+        new_view: u64,
     },
     /// A message with this node's own valid signature for another block than the one that
     /// its engine signed for in that view, by the same kind.
@@ -10390,6 +10393,7 @@ mod view_report_tests {
         service.consensus_event_tx = consensus_tx;
         service.emit_event(NetworkEvent::OwnSignedView {
             view: 1,
+            new_view: 0,
         });
         assert!(service.pending_reliable_events.is_empty());
         (service, consensus_rx)
@@ -10538,6 +10542,7 @@ mod view_report_tests {
         assert_eq!(push(reply(honest)), Backlogged::Dropped);
         let own = || NetworkEvent::OwnSignedView {
             view: 1,
+            new_view: 0,
         };
         assert_eq!(push(own()), Backlogged::Kept);
         while push(reply(PeerId::random())) == Backlogged::Kept {}

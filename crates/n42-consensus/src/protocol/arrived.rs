@@ -58,6 +58,8 @@ pub(crate) struct Abstention {
     pub(super) may_collect: bool,
     /// The member looks for its own key also while it signs.
     pub(super) watched: bool,
+    /// The last wait ended with a floor from view reports.
+    pub(super) collected: bool,
     /// A message of this key at or below this view is from before the last wait.
     pub(super) base: ViewNumber,
     /// How often this key was heard elsewhere.
@@ -74,6 +76,7 @@ impl Abstention {
             waits: self.waits,
             may_collect: self.may_collect,
             watched: self.watched,
+            collected: self.collected,
             base: self.base,
             count: self.count,
             own_blocks: std::mem::take(&mut self.own_blocks),
@@ -88,6 +91,28 @@ pub(super) enum Carried {
     /// The CommitQC of a Decide, with the changes hash it names.
     Commit(QuorumCertificate, alloy_primitives::B256),
     Tc(TimeoutCertificate),
+}
+
+/// Every certificate of `msg`.
+fn carried(msg: &ConsensusMessage) -> Vec<Carried> {
+    let qc = |qc: &QuorumCertificate| Carried::Qc(qc.clone());
+    match msg {
+        ConsensusMessage::Proposal(p) => std::iter::once(&p.justify_qc)
+            .chain(&p.prepare_qc)
+            .map(qc)
+            .collect(),
+        ConsensusMessage::Timeout(t) => vec![qc(&t.high_qc)],
+        ConsensusMessage::PrepareQC(p) => vec![qc(&p.qc)],
+        ConsensusMessage::Decide(d) => vec![Carried::Commit(
+            d.commit_qc.clone(),
+            d.validator_changes_hash,
+        )],
+        ConsensusMessage::NewView(n) => vec![
+            qc(&n.timeout_cert.high_qc),
+            Carried::Tc(n.timeout_cert.clone()),
+        ],
+        ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => Vec::new(),
+    }
 }
 
 impl ConsensusEngine {
@@ -197,7 +222,9 @@ impl ConsensusEngine {
 
     /// From now on this member looks for its own key while it signs, too. `base` and `count`
     /// are what the disk says of earlier waits.
-    pub fn watch_own_key(&mut self, base: ViewNumber, count: u32) {
+    /// `collected`: the last wait ended with a floor from view reports.
+    pub fn watch_own_key(&mut self, base: ViewNumber, count: u32, collected: bool) {
+        self.abstention.collected = collected;
         self.abstention.watched = true;
         self.abstention.base = self.abstention.base.max(base);
         self.abstention.count = self.abstention.count.max(count);
@@ -213,13 +240,27 @@ impl ConsensusEngine {
     }
 
     /// Only a message of this key above this view was not signed here: the highest of the
-    /// views signed in, entered and being entered, the vote floor, and where the last wait
-    /// ended.
+    /// views signed in, that of an own proposal in work, the vote floor, and where the last
+    /// wait ended. A view that was only entered shows no signature, so it does not count;
+    /// after a floor from view reports, which may lie below an old signature, it does.
     pub fn own_key_base(&self) -> ViewNumber {
-        self.signed_watermark()
-            .max(self.round_state.vote_floor())
-            .max(self.entered_or_entering_view())
-            .max(self.abstention.base)
+        let known = self.view_report_watermark().max(self.abstention.base);
+        match self.abstention.collected {
+            true => known.max(self.entered_or_entering_view()),
+            false => known,
+        }
+    }
+
+    /// The same for a NewView, which leaves no record but the entry into its view.
+    pub fn own_new_view_base(&self) -> ViewNumber {
+        self.own_key_base().max(self.entered_or_entering_view())
+    }
+
+    /// [`Self::note_own_signed_view`] for a NewView.
+    pub fn note_own_new_view(&mut self, view: ViewNumber) {
+        if self.round_state.abstaining() || view > self.own_new_view_base() {
+            self.note_own_signed_view(view);
+        }
     }
 
     /// A message with a valid signature of this node's own key shows `view`, whatever its
@@ -246,21 +287,30 @@ impl ConsensusEngine {
     }
 
     /// This member signs, and a message of its key came that it did not sign: from now on
-    /// it signs nothing until a commit above `view`. In this process also when that cannot
+    /// it signs nothing until a commit above `view` and above all that is known here. In this process also when that cannot
     /// be written; the write is tried again.
     fn wait_for_own_message(&mut self, view: ViewNumber) {
         let base = self.own_key_base();
+        // The message may lie below what this member entered and committed since: no commit
+        // that is here already ends the wait.
+        let above = [self.last_committed_qc().view, self.locked_qc().view]
+            .into_iter()
+            .chain(self.committed_head.known_commit().map(|qc| qc.view))
+            .chain(self.committed_head.committed_view())
+            .chain([base, self.entered_or_entering_view()])
+            .fold(view, ViewNumber::max);
         let heard_before = self.abstention.count > 0;
         self.round_state.set_abstaining(true);
         self.collected_floor = None;
         self.abstention_commits.clear();
         self.abstention.count = self.abstention.count.saturating_add(1);
-        self.abstention.given = view;
-        self.abstention.own_view = view;
+        self.abstention.given = above;
+        self.abstention.own_view = above;
         self.abstention.signed_elsewhere = true;
+        self.abstention.collected = false;
         self.abstention.own_view_unwritten = true;
         let written = self.write_own_views();
-        tracing::error!(target: "n42::cl::rejoin", view, base, count = self.abstention.count, written, "{SIGNED_ELSEWHERE}. This member signs nothing until a commit above view {view}. That does not show that the other process has ended: one key, one running process");
+        tracing::error!(target: "n42::cl::rejoin", view, base, above, count = self.abstention.count, written, "{SIGNED_ELSEWHERE}. This member signs nothing until a commit above view {above}. That does not show that the other process has ended: one key, one running process");
         if heard_before {
             // The view is in the vote log first: when people have ended the halt, the
             // member waits for a commit above it.
@@ -366,6 +416,7 @@ impl ConsensusEngine {
         });
         let known = match self.round_state.abstaining() {
             true => self.abstention.own_view,
+            false if matches!(msg, ConsensusMessage::NewView(_)) => self.own_new_view_base(),
             false => self.own_key_base(),
         };
         if view <= known && other.is_none() {
@@ -383,27 +434,62 @@ impl ConsensusEngine {
         }
     }
 
+    /// Whether `cert` names this node's key among its signers at a view above all that its
+    /// data directory knows it signed ([`Self::own_key_base`]).
+    fn names_own_key(&self, cert: &Carried) -> bool {
+        let (view, signers) = match cert {
+            Carried::Qc(qc) | Carried::Commit(qc, _) => (qc.view, &qc.signers),
+            Carried::Tc(tc) => (tc.view, &tc.signers),
+        };
+        let known = match self.round_state.abstaining() {
+            true => self.abstention.own_view,
+            false if self.abstention.watched => self.own_key_base(),
+            false => return false,
+        };
+        view > known
+            && self
+                .epoch_manager
+                .known_validator_set_for_view(view)
+                .and_then(|set| set.index_of_public_key(&self.local_public_key))
+                .and_then(|own| signers.get(own as usize).map(|bit| *bit))
+                .unwrap_or(false)
+    }
+
+    /// A certificate that names this node's key counts like an own message of its view,
+    /// once it verifies. One that doesn't verify shows nothing.
+    fn note_own_key_in(&mut self, cert: &Carried) {
+        if !self.names_own_key(cert) || !self.verifies(cert) {
+            return;
+        }
+        let (view, kind) = match cert {
+            Carried::Qc(qc) | Carried::Commit(qc, _) => (qc.view, "block"),
+            Carried::Tc(tc) => (tc.view, "timeout"),
+        };
+        tracing::warn!(target: "n42::cl::rejoin", view, kind, "a certificate has this member's key among its signers, above all that this directory knows it signed: the vote floor was too low, or a second process holds the key");
+        self.note_own_signed_view(view);
+    }
+
+    /// [`Self::note_own_key_in`] for all certificates of `msg`, whatever becomes of it.
+    pub(super) fn note_own_key_in_message(&mut self, msg: &ConsensusMessage) {
+        for cert in carried(msg) {
+            self.note_own_key_in(&cert);
+        }
+    }
+
+    /// [`Self::note_own_key_in`] for a certificate that came outside a consensus message.
+    pub fn note_own_key_in_qc(&mut self, qc: &QuorumCertificate) {
+        self.note_own_key_in(&Carried::Qc(qc.clone()));
+    }
+
+    /// The same for a timeout certificate and the one inside it.
+    pub fn note_own_key_in_tc(&mut self, tc: &TimeoutCertificate) {
+        self.note_own_key_in(&Carried::Qc(tc.high_qc.clone()));
+        self.note_own_key_in(&Carried::Tc(tc.clone()));
+    }
+
     /// The certificates of `msg` that would lead above every view known here.
     pub(super) fn certificates_ahead(&self, msg: &ConsensusMessage) -> Vec<Carried> {
-        let qc = |qc: &QuorumCertificate| Carried::Qc(qc.clone());
-        let carried = match msg {
-            ConsensusMessage::Proposal(p) => std::iter::once(&p.justify_qc)
-                .chain(&p.prepare_qc)
-                .map(qc)
-                .collect(),
-            ConsensusMessage::Timeout(t) => vec![qc(&t.high_qc)],
-            ConsensusMessage::PrepareQC(p) => vec![qc(&p.qc)],
-            ConsensusMessage::Decide(d) => vec![Carried::Commit(
-                d.commit_qc.clone(),
-                d.validator_changes_hash,
-            )],
-            ConsensusMessage::NewView(n) => vec![
-                qc(&n.timeout_cert.high_qc),
-                Carried::Tc(n.timeout_cert.clone()),
-            ],
-            ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => Vec::new(),
-        };
-        carried
+        carried(msg)
             .into_iter()
             .filter(|cert| self.leads_ahead(cert))
             .collect()
@@ -417,40 +503,40 @@ impl ConsensusEngine {
         enters > self.entered_or_entering_view()
     }
 
+    /// Whether the signatures of `cert` hold.
+    fn verifies(&self, cert: &Carried) -> bool {
+        match cert {
+            Carried::Qc(qc) => self.verify_qc_any_domain_or_known(qc).is_ok(),
+            Carried::Commit(qc, changes_hash) => self
+                .resolve_qc_validator_set(qc)
+                .and_then(|set| {
+                    super::quorum::verify_commit_qc_with_profile(
+                        qc,
+                        set,
+                        changes_hash,
+                        self.signing_profile,
+                    )
+                })
+                .is_ok(),
+            Carried::Tc(tc) => super::quorum::verify_tc_with_profile(
+                tc,
+                self.validator_set_for_view(tc.view),
+                self.signing_profile,
+            )
+            .is_ok(),
+        }
+    }
+
     /// Notes those of `certs` that still lead ahead and verify. The others
     /// were used by the message's own path, or show nothing.
     pub(super) fn note_certificates(&mut self, certs: &[Carried]) {
         for cert in certs {
-            if !self.leads_ahead(cert) {
+            if !self.leads_ahead(cert) || !self.verifies(cert) {
                 continue;
             }
             match cert {
-                Carried::Qc(qc) => {
-                    if self.verify_qc_any_domain_or_known(qc).is_ok() {
-                        self.note_verified_qc(qc);
-                    }
-                }
-                Carried::Commit(qc, changes_hash) => {
-                    let valid = self.resolve_qc_validator_set(qc).and_then(|set| {
-                        super::quorum::verify_commit_qc_with_profile(
-                            qc,
-                            set,
-                            changes_hash,
-                            self.signing_profile,
-                        )
-                    });
-                    if valid.is_ok() {
-                        self.note_verified_qc(qc);
-                    }
-                }
-                Carried::Tc(tc) => {
-                    let set = self.validator_set_for_view(tc.view);
-                    let valid =
-                        super::quorum::verify_tc_with_profile(tc, set, self.signing_profile);
-                    if valid.is_ok() {
-                        self.note_entering(self.view_after_tc(tc.view));
-                    }
-                }
+                Carried::Qc(qc) | Carried::Commit(qc, _) => self.note_verified_qc(qc),
+                Carried::Tc(tc) => self.note_entering(self.view_after_tc(tc.view)),
             }
         }
     }

@@ -109,6 +109,7 @@ pub struct EngineMarks {
     /// its own key above [`Self::own_base`].
     own: AtomicU64,
     own_base: AtomicU64,
+    own_new_view_base: AtomicU64,
     own_blocks: std::sync::OnceLock<std::sync::Arc<n42_consensus::OwnBlocks>>,
 }
 
@@ -139,8 +140,11 @@ impl EngineMarks {
     }
 
     /// Sets whether the engine looks for messages of its own key, as the validator with
-    /// this index. What lies at or below `base` it may have signed itself.
-    pub fn set_own(&self, index: Option<u32>, base: u64) {
+    /// this index. What lies at or below `base` it may have signed itself, a NewView at or
+    /// below `new_view_base`.
+    pub fn set_own(&self, index: Option<u32>, base: u64, new_view_base: u64) {
+        self.own_new_view_base
+            .store(new_view_base, Ordering::Release);
         self.own_base.store(base, Ordering::Release);
         let mark = index.map_or(0, |index| u64::from(index) + 1);
         self.own.store(mark, Ordering::Release);
@@ -185,16 +189,17 @@ impl EngineMarks {
         })
     }
 
-    /// This node's validator index and the view above which a message of its key is new to
-    /// the engine. One that abstains wants every view.
-    pub fn own(&self) -> Option<(u32, u64)> {
+    /// This node's validator index and the views above which a message of its key is new to
+    /// the engine: the first for all kinds but a NewView, the second for a NewView. An
+    /// engine that abstains wants every view.
+    pub fn own(&self) -> Option<(u32, [u64; 2])> {
         if let Some(index) = self.abstaining() {
-            return Some((index, 0));
+            return Some((index, [0; 2]));
         }
         let index = self.own.load(Ordering::Acquire).checked_sub(1)?;
         Some((
             index.try_into().ok()?,
-            self.own_base.load(Ordering::Acquire),
+            [&self.own_base, &self.own_new_view_base].map(|base| base.load(Ordering::Acquire)),
         ))
     }
 }

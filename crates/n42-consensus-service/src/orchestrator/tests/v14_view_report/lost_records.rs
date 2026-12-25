@@ -347,11 +347,13 @@ async fn run(vector: &Value) {
                 "{at}"
             );
         } else {
-            let engine = &mut nodes[member].as_mut().unwrap().orch.engine;
+            let node = nodes[member].as_mut().unwrap();
             let view = view.unwrap();
+            let qc = by_others(node, &vote_qc(view));
+            let tc = tc_by_others(node, &quorum_tc(view, [0, 1, 2], vote_qc(8)));
+            let engine = &mut node.orch.engine;
             match step["receives"].as_str().unwrap() {
                 "PrepareQC" => {
-                    let qc = vote_qc(view);
                     engine
                         .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
                             n42_primitives::consensus::PrepareQC {
@@ -363,7 +365,6 @@ async fn run(vector: &Value) {
                         .unwrap();
                 }
                 "TC" => {
-                    let tc = quorum_tc(view, [0, 1, 2], vote_qc(8));
                     engine.process_view_cert_tc(tc).unwrap();
                 }
                 other => panic!("{at}: {other}"),
@@ -443,8 +444,8 @@ async fn v14_1_lost_records_in_view_1_vectors() {
 
 /// A block of view 1 is imported and a quorum's PrepareQC for it arrives.
 fn prepare_view_1(member: &mut Node) {
+    let qc = by_others(member, &vote_qc(1));
     let engine = &mut member.orch.engine;
-    let qc = vote_qc(1);
     let block_hash = qc.block_hash;
     engine
         .process_event(ConsensusEvent::BlockImportedWithParent {
@@ -539,7 +540,7 @@ fn votes_for(node: &mut Node, name: &str) -> u64 {
 /// of Round 1 and how many CommitVotes for that block it sends.
 fn votes_on_the_prepare_qc(node: &mut Node, name: &str) -> (u64, u64) {
     let view = node.orch.engine.current_view();
-    let qc = vote_qc_for(view, block(name));
+    let qc = by_others(node, &vote_qc_for(view, block(name)));
     node.orch
         .engine
         .process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(
@@ -566,7 +567,7 @@ fn votes_on_the_prepare_qc(node: &mut Node, name: &str) -> (u64, u64) {
 
 /// `node` comes to the view after TC(`timed_out`), which carries QC(8).
 fn enter(node: &mut Node, timed_out: u64) {
-    let tc = quorum_tc(timed_out, [0, 2, 3], vote_qc(8));
+    let tc = tc_by_others(node, &quorum_tc(timed_out, [0, 2, 3], vote_qc(8)));
     node.orch.engine.process_view_cert_tc(tc).unwrap();
     assert_eq!(
         node.orch.engine.current_view(),
@@ -671,7 +672,7 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
             if entering {
                 // A directory in the file's place makes its write fail.
                 std::fs::create_dir(&entry_record).unwrap();
-                let tc = quorum_tc(9, [0, 2, 3], vote_qc(8));
+                let tc = tc_by_others(&member, &quorum_tc(9, [0, 2, 3], vote_qc(8)));
                 let engine = &mut member.orch.engine;
                 assert!(engine.process_view_cert_tc(tc).is_err(), "{at}");
                 assert_eq!(engine.current_view(), 1, "{at}");

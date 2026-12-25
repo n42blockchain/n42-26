@@ -195,13 +195,17 @@ impl ConsensusService {
     /// Notes the certificate in the header of a received block. Such a
     /// certificate moves neither the view nor the lock.
     pub(super) fn note_certificate_in_header(&mut self, extra: &[u8]) {
-        if !self.engine.is_abstaining() {
+        let abstaining = self.engine.is_abstaining();
+        if !abstaining && !self.engine.watches_own_key() {
             return;
         }
         let ExtraQc::Present(qc) = extra_qc(extra) else {
             return;
         };
-        if qc.view < self.engine.current_view() {
+        if let Ok(qc) = n42_network::quorum_certificate_from_h2(qc.clone()) {
+            self.engine.note_own_key_in_qc(&qc);
+        }
+        if !abstaining || qc.view < self.engine.current_view() {
             return;
         }
         let check = range_sync::range_qc_check(

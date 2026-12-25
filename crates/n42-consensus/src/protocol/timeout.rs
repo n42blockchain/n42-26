@@ -646,6 +646,7 @@ impl ConsensusEngine {
     /// signature is absent, because the certificate is not wrapped in a
     /// NewView; it signs nothing a gossiped NewView would not make it sign.
     pub fn process_view_cert_tc(&mut self, tc: TimeoutCertificate) -> ConsensusResult<()> {
+        self.note_own_key_in_tc(&tc);
         // AM50 item 3a (second review N2).
         self.with_restore_recheck(|engine| engine.process_view_cert_tc_unguarded(tc))
     }

@@ -55,7 +55,7 @@ pub const NEEDS_GIVEN_FLOOR: &str = "this member signs nothing and needs a vote 
 /// the others. Old votes and QCs still verify too, and the locks behind them are
 /// gone: so a chain that has a block starts from a head above all its commits, with a
 /// floor above every view.
-pub const START_OVER_HELP: &str = "If the whole chain starts over, which its operations owner decides: every member takes a new data directory with ONE and the same import, whose head lies at or above every block that an old directory shows as committed, one common vote floor above every view that any key signed in or reached, Timeouts included, and --consensus.first-start-head NUMBER:HASH of that head. With a floor alone every member waits for a commit, so nobody makes one. What a key signed above that head counts no more. Never for a member that comes back alone or is added later. A chain without a block: floor 0, and only if no key ever signed anything on this genesis, Timeouts included; if nobody can prove that none did, only a new genesis is safe";
+pub const START_OVER_HELP: &str = "If the whole chain starts over, which its operations owner decides: every member takes a new data directory with ONE and the same import, whose head lies at or above every block that an old directory shows as committed, one common vote floor above every view that any key signed in or reached, Timeouts included, and --consensus.first-start-head NUMBER:HASH of that head. With a floor alone every member waits for a commit, so nobody makes one. What a key signed above that head counts no more. Some members may begin anew beside others that go on in their old directories only if every old directory of every key was read, so few get the flag that no quorum forms without EVERY member that goes on, and each of those holds the highest block that any directory shows as committed, which is that head or stands on it. The flag is given once for each key, whatever directory it uses later, and to nobody from the first commit above the floor on that all running members hold: a member started after that has the floor alone, and waits. A chain without a block: floor 0, and only if no key ever signed anything on this genesis, Timeouts included; if nobody can prove that none did, only a new genesis is safe";
 
 /// What an operator can do about an abstention; logged after [`ABSTAIN_LOG`]. Members
 /// that abstain do not answer each other, so a brand-new chain never starts by
@@ -319,6 +319,7 @@ impl ConsensusEngine {
         self.round_state.set_abstaining(false);
         self.collected_floor = None;
         self.abstention.base = self.abstention.base.max(floor).max(commit.view);
+        self.abstention.collected = self.abstention.given == 0;
         self.abstention.ended();
         self.abstention_commits.clear();
         tracing::info!(target: "n42::cl::rejoin", collected, commit_view = commit.view, vote_floor = floor, "V14-1: the abstention ends with a commit above the collected floor");

@@ -5144,6 +5144,7 @@ impl ConsensusService {
         self.engine_marks.set_own(
             watched.then(|| self.engine.my_index()),
             self.engine.own_key_base(),
+            self.engine.own_new_view_base(),
         );
     }
 
@@ -7753,8 +7754,9 @@ impl ConsensusService {
             NetworkEvent::OwnOtherBlock(heard) => {
                 self.engine.note_own_other_block(*heard);
             }
-            NetworkEvent::OwnSignedView { view } => {
+            NetworkEvent::OwnSignedView { view, new_view } => {
                 self.engine.note_own_signed_view(view);
+                self.engine.note_own_new_view(new_view);
             }
             NetworkEvent::ArrivalsHandedUp {
                 ticket,
