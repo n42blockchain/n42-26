@@ -6,12 +6,27 @@ use std::time::{Duration, Instant};
 ///
 /// Trusted peers (bootstrap nodes, validators) are retried indefinitely.
 /// Discovered peers are retried up to `max_attempts_discovered` times.
+///
+/// Two nodes that dial each other at the same instant each refuse the other's
+/// connection and are left with none. So after a lost connection the node with the
+/// lower peer id dials first, and a random part keeps the two off a common beat.
 pub struct ReconnectionManager {
+    /// This node's own id. Without it the node dials first.
+    own: Option<PeerId>,
     peers: HashMap<PeerId, PeerState>,
     initial_backoff: Duration,
     max_backoff: Duration,
     max_attempts_discovered: u32,
 }
+
+/// The random part of the first retry.
+const RETRY_SPREAD: Duration = Duration::from_secs(3);
+/// How much later the node with the higher peer id retries: past the lower one's
+/// spread, and long enough for its connection to come up.
+const HIGHER_ID_WAITS: Duration = Duration::from_secs(7);
+/// A peer that is due is not named again for this long: its dial may still run. More
+/// than the 5 s after which a QUIC handshake gives up, so its failure comes first.
+const DIAL_RUNS: Duration = Duration::from_secs(7);
 
 struct PeerState {
     addrs: Vec<Multiaddr>,
@@ -26,10 +41,19 @@ impl ReconnectionManager {
     /// Creates a new manager with a 5s initial backoff, 5m max, and 10 max attempts.
     pub fn new() -> Self {
         Self {
+            own: None,
             peers: HashMap::new(),
             initial_backoff: Duration::from_secs(5),
             max_backoff: Duration::from_secs(300),
             max_attempts_discovered: 10,
+        }
+    }
+
+    /// The manager of the node `own`.
+    pub fn of(own: PeerId) -> Self {
+        Self {
+            own: Some(own),
+            ..Self::new()
         }
     }
 
@@ -53,7 +77,8 @@ impl ReconnectionManager {
                 entry.insert(PeerState {
                     addrs,
                     current_backoff: self.initial_backoff,
-                    next_attempt: Instant::now(),
+                    // Who registers a peer dials it, too.
+                    next_attempt: Instant::now() + DIAL_RUNS,
                     consecutive_failures: 0,
                     is_trusted: trusted,
                     is_connected: false,
@@ -85,7 +110,12 @@ impl ReconnectionManager {
     pub fn on_disconnected(&mut self, peer_id: &PeerId) {
         if let Some(state) = self.peers.get_mut(peer_id) {
             state.is_connected = false;
-            state.next_attempt = Instant::now() + state.current_backoff;
+            let turn = match self.own {
+                Some(own) if own > *peer_id => HIGHER_ID_WAITS,
+                _ => Duration::ZERO,
+            };
+            let spread = RETRY_SPREAD.mul_f64(rand::random::<f64>());
+            state.next_attempt = Instant::now() + state.current_backoff + turn + spread;
         }
     }
 
@@ -122,14 +152,17 @@ impl ReconnectionManager {
         });
         let now = Instant::now();
         self.peers
-            .iter()
+            .iter_mut()
             .filter(|(_, state)| {
                 !state.is_connected
                     && (state.is_trusted
                         || state.consecutive_failures < self.max_attempts_discovered)
                     && now >= state.next_attempt
             })
-            .filter_map(|(peer_id, state)| state.addrs.first().map(|addr| (*peer_id, addr.clone())))
+            .filter_map(|(peer_id, state)| {
+                state.next_attempt = now + DIAL_RUNS;
+                state.addrs.first().map(|addr| (*peer_id, addr.clone()))
+            })
             .collect()
     }
 }
@@ -188,6 +221,43 @@ mod tests {
             after_second > after_first / 2,
             "backoff should continue increasing"
         );
+    }
+
+    /// Two nodes that lost each other at the same instant don't dial together again: the
+    /// lower id's whole span lies before the higher one's, with room for the connection.
+    #[test]
+    fn the_lower_id_dials_first_after_a_lost_connection() {
+        let (a, b) = (test_peer_id(), test_peer_id());
+        let (low, high) = (a.min(b), a.max(b));
+        let wait = |own: PeerId, peer: PeerId| {
+            let mut mgr = ReconnectionManager::of(own);
+            mgr.register_peer(peer, vec![test_addr()], true);
+            mgr.on_connected(&peer);
+            let before = Instant::now();
+            mgr.on_disconnected(&peer);
+            mgr.peers[&peer].next_attempt - before
+        };
+        let first: Vec<_> = (0..200).map(|_| wait(low, high)).collect();
+        let second: Vec<_> = (0..200).map(|_| wait(high, low)).collect();
+        let latest = *first.iter().max().unwrap();
+        assert!(*first.iter().min().unwrap() >= Duration::from_secs(5));
+        assert!(latest < Duration::from_secs(9), "{latest:?}");
+        assert!(*second.iter().min().unwrap() >= latest + Duration::from_secs(3));
+        assert!(*second.iter().max().unwrap() < Duration::from_secs(16));
+        assert!(latest - *first.iter().min().unwrap() > Duration::from_secs(1));
+    }
+
+    /// A dial that still runs is not made a second time.
+    #[test]
+    fn a_due_peer_is_named_once_while_its_dial_runs() {
+        let mut mgr = ReconnectionManager::new();
+        let peer = test_peer_id();
+        mgr.register_peer(peer, vec![test_addr()], true);
+        assert!(mgr.peers_to_reconnect().is_empty(), "dialled by its caller");
+        mgr.retry_now_for_test(&peer);
+        assert_eq!(mgr.peers_to_reconnect().len(), 1);
+        assert!(mgr.peers_to_reconnect().is_empty());
+        assert!(mgr.peers[&peer].next_attempt <= Instant::now() + DIAL_RUNS);
     }
 
     #[test]

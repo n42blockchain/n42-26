@@ -308,3 +308,4 @@ Latest testing update: [devlog-176-workspace-coverage-20260923](docs/devlog-176-
 - [devlog-331-u1b-voter-path-20261230](docs/devlog-331-u1b-voter-path-20261230.md) — perf branch: a delegated voter's path in U1-B (journal beside the body check, check on the pool, header answered without its block)
 
 New entries: append to the corresponding category file, or create a new numbered file (e.g., `devlog-57-xxx.md`) in `docs/`.
+- [devlog-315-dial-at-once-20261225](docs/devlog-315-dial-at-once-20261225.md) — two nodes that dial each other at once: the lower peer id retries first
