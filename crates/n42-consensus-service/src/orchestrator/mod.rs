@@ -2523,13 +2523,55 @@ impl ConsensusService {
             .await
     }
 
+    /// Drops what is staged above the blocks that link to the base, when it is an older
+    /// branch: the lowest of it names another parent than the block staged below it and is of
+    /// an earlier view. That branch cannot grow down to the base any more, and it kept the
+    /// linked blocks from being released. On a gap, or under a later view, nothing is dropped.
+    fn drop_older_branch_above(&mut self, base_number: u64, base_hash: B256) -> bool {
+        if !self.h2_v4_catchup_active {
+            return false;
+        }
+        let mut below: Option<u64> = None;
+        let (mut parent, mut number) = (base_hash, base_number);
+        let stale = loop {
+            let Some(height) = number.checked_add(1) else {
+                return false;
+            };
+            let Some((_, rlp, view)) = self.h2_v4_catchup_blocks.get(&height) else {
+                return false;
+            };
+            let Some((hash, names)) = n42_network::gov5_header_link(rlp) else {
+                return false;
+            };
+            if names != parent {
+                match below {
+                    Some(below) if *view < below => break height,
+                    _ => return false,
+                }
+            }
+            (parent, number, below) = (hash, height, Some(*view));
+        };
+        let dropped = self.h2_v4_catchup_blocks.split_off(&stale);
+        warn!(
+            target: "n42::interop::h2v4",
+            blocks = dropped.len(),
+            from = stale,
+            linked_through = number,
+            "staged blocks of an older branch dropped; the blocks below them go to import"
+        );
+        true
+    }
+
     async fn release_ready_h2_v4_catchup_blocks_from(
         &mut self,
         base_number: u64,
         base_hash: B256,
     ) -> bool {
-        let Some(selected_heights) = self.ready_h2_v4_catchup_heights_from(base_number, base_hash)
-        else {
+        let mut ready = self.ready_h2_v4_catchup_heights_from(base_number, base_hash);
+        if ready.is_none() && self.drop_older_branch_above(base_number, base_hash) {
+            ready = self.ready_h2_v4_catchup_heights_from(base_number, base_hash);
+        }
+        let Some(selected_heights) = ready else {
             return false;
         };
         let mut catchup = Vec::with_capacity(selected_heights.len());

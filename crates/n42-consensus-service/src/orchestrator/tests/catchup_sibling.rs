@@ -312,3 +312,56 @@ async fn a_walk_that_stands_for_a_minute_is_an_error_once_a_minute() {
         b.locked.0
     );
 }
+
+/// An older branch is staged first and reaches down to a block that does not build on the
+/// head. The newer block at its lowest height takes that place, and what is left of the
+/// older branch no longer keeps it from import. On a gap, or under a later view, all waits.
+#[tokio::test(flavor = "current_thread")]
+async fn an_older_branch_above_does_not_hold_back_the_linked_block() {
+    let fork = B256::repeat_byte(0xAB);
+    let old: Vec<_> = {
+        let first = test_gov5_block_rlp(fork, HEAD_NUMBER + 1, 60);
+        let second = test_gov5_block_rlp(first.0, HEAD_NUMBER + 2, 61);
+        let third = test_gov5_block_rlp(second.0, HEAD_NUMBER + 3, 62);
+        vec![(1, first, 60), (2, second, 61), (3, third, 62)]
+    };
+    let new = test_gov5_block_rlp(HEAD, HEAD_NUMBER + 1, 144);
+    // Which older blocks are staged, the new block's view, and whether it is released.
+    for (staged, view, released) in [
+        (0..3, 144, true),
+        (1..3, 144, true),
+        (2..3, 144, false),
+        (1..3, 61, false),
+        (1..3, 60, false),
+    ] {
+        let (mut orch, _network, mock, peer) = member();
+        for (above, (_, rlp), view) in old[staged.clone()].iter().rev() {
+            assert!(orch.stage_h2_v4_catchup_block(
+                peer,
+                rlp.clone(),
+                HEAD_NUMBER + above,
+                *view,
+                true
+            ));
+        }
+        turn(&mut orch).await;
+        assert!(mock.new_payload_hashes().is_empty());
+        assert!(orch.stage_h2_v4_catchup_block(peer, new.1.clone(), HEAD_NUMBER + 1, view, true));
+        turn(&mut orch).await;
+        let imported = mock.new_payload_hashes() == [new.0];
+        assert_eq!(imported, released, "{staged:?}, view {view}");
+        // Votes are suspended until the block below them is here.
+        assert_eq!(
+            orch.engine.is_catching_up(),
+            !released,
+            "{staged:?}, view {view}"
+        );
+        if !released {
+            assert_eq!(
+                orch.h2_v4_catchup_blocks.len(),
+                staged.len() + 1,
+                "nothing is lost"
+            );
+        }
+    }
+}
