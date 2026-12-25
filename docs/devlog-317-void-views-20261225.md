@@ -19,7 +19,7 @@ It is written to `void_views.txt` beside the vote log, synced, before the networ
 - The floor in force is at least `F`; a floor given below it is refused.
 - The head of `--consensus.first-start-head` is not below `H`, and at the same height it is the same block.
 - With the setting taken for the first time: no file and no stored block of this directory is of a void view. Nothing is cleaned up; the start is refused.
-- `H` and `L` against the store: checked when the store holds the head and its CommitQC; "is below this store and was not checked" when the store begins above it; "is not here yet" when it ends below it. In the last case the node checks both when the CommitQC of the head comes, and stops if the view is another one.
+- `H` and `L` against the store: checked when the store holds the head and its CommitQC; "is below this store and was not checked" when the store begins above it; "is not here yet" when it ends below it. In the last case the node checks both later: the header of the head must not be of a view above `L`, and a verified CommitQC on it must be of `L`. Otherwise the node stops; its last line names the setting and says that it needs a new data directory. When something was refused before the head was seen, the head is asked for by its hash, for with an `L` that is too low the blocks below it are refused, too.
 
 ## Three points of the catch-up
 - The walk to missing blocks that stands at the same parent for a minute, with the execution head standing still, is an ERROR line once a minute.
@@ -34,7 +34,7 @@ It is written to `void_views.txt` beside the vote log, synced, before the networ
 ## Tests
 `protocol/void_views_tests.rs`, `message_checks.rs` (each road, and the shared vectors `testdata/void_views_vectors.json`), `service/block_topic.rs`, `void_views.rs`, `profile1_header.rs`, `range_catchup.rs`, `catchup_sibling.rs`, `found_fork.rs`.
 
-Four real nodes from one import: four wrong first starts refused, blocks above the range on all four, `kill -9` of one and of all four and starts without the flag, another value and a lower floor refused; one hash per height, no key signed two blocks in a view.
+Four real nodes from one import: four wrong first starts refused, blocks above the range on all four, `kill -9` of one and of all four and starts without the flag, another value and a lower floor refused; one hash per height, no key signed two blocks in a view. A member that starts late, below the head, with `L` too low by one and by three, with `F` below and above the true view, and with `L` too high: it stops each time; with the right `L` it catches up.
 
 ## State
 Complete. Open: the mixed chain with the other clients.

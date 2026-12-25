@@ -41,6 +41,8 @@ pub enum H2V4FinalityError {
     InvalidSignature,
     #[error("H2-v4 CommitQC is for view 2^64-1, which no certificate may name (AM34)")]
     LastView,
+    #[error("H2-v4 CommitQC is of view {0}, void on this chain")]
+    VoidView(u64),
     #[error("H2-v4 Decide carries a non-zero changes_hash; the Commit domain is signed over zero")]
     NonZeroChangesHash,
 }
@@ -113,6 +115,9 @@ pub fn verify_h2_v4_decide(
     if !certifiable_view(decide.commit_qc.view) {
         return Err(H2V4FinalityError::LastView);
     }
+    if n42_consensus::void_views::is_void(decide.commit_qc.view) {
+        return Err(H2V4FinalityError::VoidView(decide.commit_qc.view));
+    }
     if !zero_changes_hash(envelope.identity, envelope.changes_hash) {
         return Err(H2V4FinalityError::NonZeroChangesHash);
     }
@@ -152,15 +157,25 @@ pub fn verify_h2_v4_sync_anchor(
     identity: n42_network::h2_v4::H2V4ChainIdentity,
     validator_set: &ValidatorSet,
 ) -> H2V4AnchorVerdict {
-    if n42_consensus::void_views::is_void(qc.view) {
-        n42_consensus::void_views::note_refused(qc.view, &"a header or an answer");
+    use n42_consensus::void_views as void;
+    let against = void::speaks_against_head(qc.view, qc.block_hash);
+    // Whatever the setting says of that view: does the certificate stand?
+    if !against && void::is_void(qc.view) {
+        void::note_refused(qc.view, &"a header or an answer");
         return H2V4AnchorVerdict::Invalid;
     }
-    sync_anchor_verdict(qc, identity, validator_set)
+    let verdict = sync_anchor_verdict(qc, identity, validator_set);
+    if verdict == H2V4AnchorVerdict::Verified {
+        if against {
+            void::stop_on_wrong_head(qc.view);
+        }
+        void::note_verified_commit(qc.view, qc.block_hash);
+    }
+    verdict
 }
 
 /// [`verify_h2_v4_sync_anchor`] whatever the void views of the chain are.
-pub(crate) fn sync_anchor_verdict(
+fn sync_anchor_verdict(
     qc: &H2QuorumCertificate,
     identity: n42_network::h2_v4::H2V4ChainIdentity,
     validator_set: &ValidatorSet,
@@ -832,6 +847,26 @@ mod tests {
             }
             // Nobody signed the HighTC beside it: it spoils nothing.
             shadow_timeout_with_high_tc.unwrap();
+        }
+    }
+
+    /// The view decides before the signature is looked at.
+    #[test]
+    fn a_decide_of_a_void_view_is_refused() {
+        use n42_consensus::void_views::{TEST_RANGE, set};
+        set(TEST_RANGE).unwrap();
+        for (view, void) in [
+            (TEST_RANGE.after, false),
+            (TEST_RANGE.after + 1, true),
+            (TEST_RANGE.through, true),
+            (TEST_RANGE.through + 1, false),
+        ] {
+            let (mut envelope, set) = fixture();
+            if let H2Message::Decide(decide) = &mut envelope.message {
+                (decide.view, decide.commit_qc.view) = (view, view);
+            }
+            let refused = verify_h2_v4_decide(&envelope, &set).unwrap_err();
+            assert_eq!(refused == H2V4FinalityError::VoidView(view), void, "{refused}");
         }
     }
 

@@ -3756,6 +3756,8 @@ fn main() {
                 if let Some(void) = &void_files {
                     void.begin(&node.provider)
                         .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                    node.task_executor
+                        .spawn_critical_task("n42-void-views", Box::pin(void_start::watch()));
                 }
                 if let Some((genesis, config)) = &stored_genesis_check {
                     check_profile1_stored_genesis(&node.provider, genesis, config)?;

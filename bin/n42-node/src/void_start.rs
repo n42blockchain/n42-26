@@ -144,3 +144,15 @@ impl VoidStart {
         void_views::hold_against_chain(&self.start.range, &stored, self.start.new)
     }
 }
+
+/// Ends the node when something it read shows that the setting names a wrong view for the
+/// start head.
+pub async fn watch() {
+    let mut second = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        second.tick().await;
+        if let Some(view) = n42_consensus::void_views::wrong_head_found() {
+            n42_consensus::void_views::stop_on_wrong_head(view);
+        }
+    }
+}

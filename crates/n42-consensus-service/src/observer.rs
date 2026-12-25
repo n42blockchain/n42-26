@@ -469,6 +469,11 @@ impl ObserverOrchestrator {
                 }
 
                 _ = sync_check_interval.tick() => {
+                    if let Some(head) = n42_consensus::void_views::head_to_ask_for()
+                        && let Some(peer) = self.connected_peers.iter().next().copied()
+                    {
+                        self.request_gov5_block(peer, head);
+                    }
                     self.check_and_initiate_sync().await;
                 }
             }

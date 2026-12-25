@@ -1107,6 +1107,9 @@ pub fn void_header_view(header: &Profile1Header, hash: B256) -> Option<u64> {
     let range = void::in_force()?;
     // A header without a view, or with a QC that does not decode, is refused elsewhere.
     let extra = header.extra().ok()?;
+    if void::header_refutes(hash, extra.view) {
+        return Some(extra.view);
+    }
     let qc = crate::h2_wire::decode_h2_qc(extra.qc).ok();
     if (qc.as_ref()).is_some_and(|qc| void::speaks_against_head(qc.view, qc.block_hash)) {
         return None;

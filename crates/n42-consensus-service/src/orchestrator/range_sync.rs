@@ -153,7 +153,9 @@ pub(super) fn range_qc_check(
         return QcCheck::UnknownEpoch;
     };
     // No fault of the sender's, and nothing to go by.
-    if n42_consensus::void_views::is_void(qc.view) {
+    if n42_consensus::void_views::is_void(qc.view)
+        && !n42_consensus::void_views::speaks_against_head(qc.view, qc.block_hash)
+    {
         return QcCheck::UnknownEpoch;
     }
     let epochs = engine.epoch_manager();

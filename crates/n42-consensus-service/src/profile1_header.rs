@@ -17,7 +17,7 @@ use n42_consensus::{LeaderSchedule, ValidatorSet, leader_index};
 use n42_network::h2_v4::H2V4ChainIdentity;
 use n42_network::h2_wire::decode_h2_qc;
 
-use crate::h2_finality::{H2V4AnchorVerdict, sync_anchor_verdict, verify_h2_v4_sync_anchor};
+use crate::h2_finality::{H2V4AnchorVerdict, verify_h2_v4_sync_anchor};
 
 /// What a Profile-1 header is checked against.
 #[derive(Clone, Copy, Debug)]
@@ -543,20 +543,8 @@ pub fn validate_profile1_header_on_link(
                 qc.view, extra.view
             )));
         }
-        let against = n42_consensus::void_views::speaks_against_head(qc.view, qc.block_hash);
-        let verdict = if against {
-            // Whatever the setting says of its view: does it stand?
-            sync_anchor_verdict(&qc, rules.identity, rules.validators)
-        } else {
-            verify_h2_v4_sync_anchor(&qc, rules.identity, rules.validators)
-        };
-        match verdict {
-            H2V4AnchorVerdict::Verified if against => {
-                n42_consensus::void_views::stop_on_wrong_head(qc.view)
-            }
-            H2V4AnchorVerdict::Verified => {
-                n42_consensus::void_views::note_verified_commit(qc.view, qc.block_hash);
-            }
+        match verify_h2_v4_sync_anchor(&qc, rules.identity, rules.validators) {
+            H2V4AnchorVerdict::Verified => {}
             H2V4AnchorVerdict::PrepareDomain => {
                 return Err(Profile1HeaderInvalid::Qc(format!(
                     "QC for view {} is signed in the vote domain, not the commit domain",
@@ -1927,6 +1915,8 @@ mod tests {
             }));
             let line = *stopped.unwrap_err().downcast::<String>().unwrap();
             assert!(line.contains(&format!("is of view {view}")), "{line}");
+            assert!(line.contains("--consensus.void-views 7000000000:0x7e"), "{line}");
+            assert!(line.contains("new data directory"), "{line}");
         }
         // Once the right one was seen, another one says nothing against the setting.
         let _ = gate().admit(block(last + 2, Some(commit(l, head, head))));

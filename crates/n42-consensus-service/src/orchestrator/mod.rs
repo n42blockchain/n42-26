@@ -1544,6 +1544,8 @@ pub struct ConsensusService {
     gov5_ancestry_stall_probe: Option<(Instant, B256)>,
     /// The missing parent at which the reverse walk stands.
     gov5_standing_walk: Option<StandingWalk>,
+    /// How often the start head of the void views was asked for, and when last.
+    start_head_asked: (usize, Option<Instant>),
     /// Recently delivered block hashes. This mirrors the network-layer
     /// fulfillment tombstones because request commands are fire-and-forget:
     /// a network-side suppression cannot otherwise stop this orchestrator from
@@ -2521,6 +2523,24 @@ impl ConsensusService {
         };
         self.release_ready_h2_v4_catchup_blocks_from(number, hash)
             .await
+    }
+
+    /// Asks for the start head of the void views when they refused something and it was not
+    /// held against them yet: one peer after the other, every five seconds.
+    fn ask_for_start_head(&mut self) {
+        const EVERY: Duration = Duration::from_secs(5);
+        let Some(head) = n42_consensus::void_views::head_to_ask_for() else {
+            return;
+        };
+        let (times, last) = self.start_head_asked;
+        if last.is_some_and(|at| at.elapsed() < EVERY) || self.connected_peers.is_empty() {
+            return;
+        }
+        let at = times % self.connected_peers.len();
+        if let Some(peer) = self.connected_peers.iter().nth(at).copied() {
+            self.start_head_asked = (times.wrapping_add(1), Some(Instant::now()));
+            self.request_h2_v4_gov5_block(peer, head);
+        }
     }
 
     /// Drops what is staged above the blocks that link to the base, when it is an older
@@ -4782,6 +4802,7 @@ impl ConsensusService {
             gov5_execution_pull_last_at: None,
             gov5_ancestry_stall_probe: None,
             gov5_standing_walk: None,
+            start_head_asked: (0, None),
             h2_v4_fetch_fulfilled_at: HashMap::new(),
             h2_v4_unlifted_fetches: (HashSet::new(), None),
             network,
@@ -5109,6 +5130,7 @@ impl ConsensusService {
             gov5_execution_pull_last_at: None,
             gov5_ancestry_stall_probe: None,
             gov5_standing_walk: None,
+            start_head_asked: (0, None),
             h2_v4_fetch_fulfilled_at: HashMap::new(),
             h2_v4_unlifted_fetches: (HashSet::new(), None),
             network,
@@ -6492,6 +6514,7 @@ impl ConsensusService {
             };
             tokio::pin!(committed_head_timer);
 
+            self.ask_for_start_head();
             let abstention_check_at = arm(
                 &mut self.arrivals.check_at,
                 self.engine.is_abstaining() && self.engine.collected_floor().is_some(),

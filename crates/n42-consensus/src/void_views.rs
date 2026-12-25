@@ -11,7 +11,7 @@ use n42_primitives::consensus::ConsensusMessage;
 use std::collections::VecDeque;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,12 @@ impl VoidViews {
     /// Whether `hash` may stand at height `number`: at the start head's only the start head.
     pub fn admits_at(&self, number: u64, hash: B256) -> bool {
         number != self.number || hash == self.hash
+    }
+
+    /// Whether the header of block `hash`, of `view`, shows that `L` is wrong: it is the start
+    /// head, and no certificate on a block is of an earlier view than the block.
+    pub fn refuted_by_header(&self, hash: B256, view: u64) -> bool {
+        hash == self.hash && view > self.after
     }
 }
 
@@ -128,6 +134,44 @@ pub fn speaks_against_head(view: u64, hash: B256) -> bool {
     })
 }
 
+/// Something was refused.
+static ANY_REFUSED: AtomicBool = AtomicBool::new(false);
+/// The start head's header was read.
+static HEAD_READ: AtomicBool = AtomicBool::new(false);
+
+/// The start head's hash when something was refused and nothing has shown yet that `L` is
+/// right. The sender is on another chain, or `L` is too low and the start head's own header
+/// tells it: it is asked for by hash, for the blocks below it may be refused, too.
+pub fn head_to_ask_for() -> Option<B256> {
+    let is = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
+    in_force()
+        .filter(|_| is(&ANY_REFUSED) && !is(&HEAD_READ) && !is(&HEAD_CHECKED))
+        .map(|range| range.hash)
+}
+
+/// The view that showed that `L` is wrong; 0 before.
+static WRONG_HEAD: AtomicU64 = AtomicU64::new(0);
+
+/// A header with this hash was read: that of the start head is held against `L`. `true` when
+/// `L` is wrong; the node stops within a second ([`wrong_head_found`]).
+pub fn header_refutes(hash: B256, view: u64) -> bool {
+    let Some(range) = in_force().filter(|range| range.hash == hash) else {
+        return false;
+    };
+    HEAD_READ.store(true, Ordering::Relaxed);
+    let refuted = range.refuted_by_header(hash, view);
+    if refuted {
+        WRONG_HEAD.store(view, Ordering::Relaxed);
+    }
+    refuted
+}
+
+/// Looked at by a critical task: what finds the fault may run in a task whose panic ends
+/// nothing.
+pub fn wrong_head_found() -> Option<u64> {
+    Some(WRONG_HEAD.load(Ordering::Relaxed)).filter(|view| *view != 0)
+}
+
 /// A verified CommitQC for `hash`: the first one for the start head settles `L`.
 pub fn note_verified_commit(view: u64, hash: B256) {
     if in_force().is_some_and(|range| range.hash == hash && range.after == view) {
@@ -138,12 +182,13 @@ pub fn note_verified_commit(view: u64, hash: B256) {
 /// The start of the line of a node that found its start head's commit in another view.
 pub const WRONG_START_HEAD: &str = "void views: the CommitQC of the start head is of view";
 
-/// `L` of the setting is wrong: this node can follow no chain with it. The callers run in
-/// critical tasks, so the panic ends the node.
+/// `L` of the setting is wrong: this node can follow no chain with it. The panic ends the
+/// node, here in a critical task or in the one that looks at [`wrong_head_found`].
 pub fn stop_on_wrong_head(view: u64) -> ! {
+    WRONG_HEAD.store(view, Ordering::Relaxed);
     let range = in_force().map_or_else(String::new, |range| range.to_string());
     let line = format!(
-        "{WRONG_START_HEAD} {view}, and the setting {range} names another one; this node stops. Start again in a new directory with the right setting"
+        "{WRONG_START_HEAD} {view}, and the setting --consensus.void-views {range} names another one; this node stops. It needs a new data directory and the right setting"
     );
     tracing::error!(target: "n42::cl::void_views", "{line}");
     panic!("{line}");
@@ -183,6 +228,7 @@ static REFUSED: Mutex<Refused> = Mutex::new(Refused {
 pub fn note_refused(view: u64, from: &dyn fmt::Display) {
     metrics::counter!("n42_void_views_refused_total").increment(1);
     let Some(range) = in_force() else { return };
+    ANY_REFUSED.store(true, Ordering::Relaxed);
     let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
     refused.count += 1;
     if (refused.logged).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {

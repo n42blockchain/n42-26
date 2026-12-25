@@ -534,4 +534,15 @@ mod tests {
         assert!(hold(&low, anchor(131), &[], true).is_err());
         assert!(hold(&above, anchor(128), &[], true).is_err());
     }
+
+    /// The header of the start head itself: a view above `L` says that `L` is too low, any
+    /// other says nothing, and nor does another block.
+    #[test]
+    fn the_start_heads_header_refutes_a_low_view() {
+        assert!(RANGE.refuted_by_header(RANGE.hash, RANGE.after + 1));
+        assert!(RANGE.refuted_by_header(RANGE.hash, RANGE.through + 1));
+        assert!(!RANGE.refuted_by_header(RANGE.hash, RANGE.after));
+        assert!(!RANGE.refuted_by_header(RANGE.hash, RANGE.after - 1));
+        assert!(!RANGE.refuted_by_header(B256::ZERO, RANGE.after + 1));
+    }
 }
