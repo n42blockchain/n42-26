@@ -642,6 +642,18 @@ const fn parent_view_limit(child_view: u64, child_bound: u64, profile1: bool) ->
     }
 }
 
+/// Whether the native header known for `hash` carries a CommitQC.
+fn header_carries_commit(hash: &B256) -> bool {
+    n42_consensus::gov5_native_header_rlp(hash)
+        .and_then(|raw| decode_native_header(&raw))
+        .is_some_and(|header| {
+            matches!(
+                crate::range_catchup::extra_qc(&header.extra_data),
+                crate::range_catchup::ExtraQc::Present(_)
+            )
+        })
+}
+
 /// A reverse walk that found no body for one parent, and the execution head meanwhile.
 struct StandingWalk {
     missing: B256,
@@ -2280,11 +2292,15 @@ impl ConsensusService {
             );
             return false;
         }
+        let hash = n42_network::gov5_attributable_hash(&rlp);
         if self.h2_v4_catchup_keeps_parent(height, &rlp, authenticated_view) {
             debug!(target: "n42::interop::h2v4", height, "sibling of a staged block's parent not staged");
         } else {
             self.h2_v4_catchup_blocks
                 .insert(height, (source, rlp, authenticated_view));
+        }
+        if let Some(hash) = hash {
+            self.offer_commit_of_header(height, hash);
         }
         if activate {
             self.h2_v4_catchup_active = true;
@@ -2301,6 +2317,24 @@ impl ConsensusService {
             );
         }
         true
+    }
+
+    /// A commit in the header of a fetched block may lie on another chain than C, and no
+    /// block of that chain may ever be checked here: it is placed as soon as the headers are
+    /// here. The commit in a staged child's header says more than that in its parent's.
+    fn offer_commit_of_header(&self, height: u64, hash: B256) {
+        let covered = height
+            .checked_add(1)
+            .and_then(|above| self.h2_v4_catchup_blocks.get(&above))
+            .and_then(|(_, child, _)| n42_network::gov5_header_link(child))
+            .is_some_and(|(child, parent)| parent == hash && header_carries_commit(&child));
+        let resolver = self.engine.committed_head_resolver();
+        if covered {
+            // The walk of the child's commit goes on with this header.
+            resolver.note_header_below();
+        } else {
+            resolver.note_header(hash);
+        }
     }
 
     /// Whether the block staged at `height` is `hash`. Bytes that name no

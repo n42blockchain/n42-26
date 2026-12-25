@@ -320,6 +320,12 @@ pub trait CommittedHeadResolver: Send + Sync + std::fmt::Debug {
     /// [`Marker::Unavailable`] resolver may find a verified C on the walk
     /// down from it.
     fn note_block(&self, _hash: B256) {}
+    /// The header of a block came by catch-up, before the block is checked: the commit it
+    /// carries is placed against C.
+    fn note_header(&self, _hash: B256) {}
+    /// Such a header came whose commit says nothing new: the walks that stopped for a
+    /// header go on.
+    fn note_header_below(&self) {}
     /// The engine's lock, told before every question: a verified certificate, or
     /// the genesis one.
     fn note_lock(&self, _lock: &n42_primitives::consensus::QuorumCertificate) {}

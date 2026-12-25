@@ -365,3 +365,84 @@ fn a_commit_in_a_high_qc_is_judged_before_the_view_moves() {
         }
     }
 }
+
+/// The fork is seen from fetched headers alone: a commit in the header of a block that is
+/// staged and never checked, whose chain does not go through C. The walk ends at the first
+/// header above C, whose parent is another block of C's height.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fork_in_the_headers_of_staged_blocks_halts() {
+    const C: u64 = 100;
+    for (other_chain, view) in [(true, 66), (true, 166), (false, 166)] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = |resolver| engine_at(150, dir.path().join("vote_log.bin"), resolver);
+        let head = B256::repeat_byte(0xAA);
+        let base = if other_chain {
+            B256::repeat_byte(0xAB)
+        } else {
+            head
+        };
+        // Blocks C + 1 to C + 6; the last carries the commit of the one before.
+        let (mut blocks, mut parent) = (Vec::new(), base);
+        for number in C + 1..=C + 6 {
+            let (hash, rlp) = test_gov5_block_rlp(parent, number, view + number - C - 5);
+            blocks.push((number, hash, rlp, parent));
+            parent = hash;
+        }
+        let known: Arc<Mutex<HashMap<B256, Link>>> = Default::default();
+        known.lock().unwrap().insert(
+            head,
+            Link {
+                parent: B256::ZERO,
+                height: C,
+            },
+        );
+        let signer = engine(Arc::new(n42_consensus::committed_head::AllowAll)).0;
+        let commit = qc(&signer, view, blocks[4].1, true);
+        drop(signer);
+        let links = {
+            let known = known.clone();
+            move |hash: B256| known.lock().unwrap().get(&hash).copied()
+        };
+        let resolver = resolver_at(
+            Marker::Committed {
+                hash: head,
+                view: 140,
+            },
+            Carrying {
+                links: Headers(links),
+                qcs: HashMap::from([(blocks[5].1, wire(commit))]),
+            },
+            head,
+            C,
+        );
+        let (engine, output_rx) = engine(Arc::new(resolver));
+        let (mut orch, _lanes, _events) = participant(engine, output_rx);
+        (orch.head_block_hash, orch.head_block_number) = (head, C);
+        let peer = n42_network::PeerId::random();
+        for (number, hash, rlp, parent) in blocks.iter().rev() {
+            assert!(!orch.engine.committed_head_diverged(), "before {number}");
+            known.lock().unwrap().insert(
+                *hash,
+                Link {
+                    parent: *parent,
+                    height: *number,
+                },
+            );
+            assert!(orch.stage_h2_v4_catchup_block(peer, rlp.clone(), *number, view, true));
+        }
+        orch.engine.recheck_committed_head().unwrap();
+        assert_eq!(
+            orch.engine.committed_head_diverged(),
+            other_chain,
+            "view {view}"
+        );
+    }
+}
+
+struct Headers<F>(F);
+
+impl<F: Fn(B256) -> Option<Link>> n42_consensus::committed_head::ChainView for Headers<F> {
+    fn link(&self, block: B256) -> Option<Link> {
+        (self.0)(block)
+    }
+}

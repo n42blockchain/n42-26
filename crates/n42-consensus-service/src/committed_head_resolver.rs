@@ -3103,6 +3103,21 @@ impl<L: ChainView + EmbeddedQcs + Send + Sync> CommittedHeadResolver for MarkerR
         }
     }
 
+    fn note_header_below(&self) {
+        if !locked(&self.below).is_empty() {
+            self.check_below(true);
+        }
+    }
+
+    fn note_header(&self, hash: B256) {
+        if self.links.link(hash).is_some()
+            && !matches!(self.marker(), Marker::Genesis { .. } | Marker::Unavailable)
+        {
+            self.offer_carried(hash);
+            self.check_below(true);
+        }
+    }
+
     fn missing_link(&self, block: B256, parent: Option<B256>) -> Option<(B256, u64)> {
         // Under Genesis the store's own chain comes first (this also takes its
         // walk one turn further).
