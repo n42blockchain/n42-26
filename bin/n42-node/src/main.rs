@@ -2311,6 +2311,18 @@ fn main() {
     if from_reports {
         given_floor::allow_floor_from_reports();
     }
+    let args = match given_floor::take_first_start_flag(args) {
+        Ok((args, head)) => {
+            if let Some(head) = head {
+                given_floor::set_first_start_head(head);
+            }
+            args
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(2);
+        }
+    };
     // The same for the limit of free disk space.
     let (args, min_free_disk) = match disk_guard::take_limit(args) {
         Ok(taken) => taken,
@@ -3149,8 +3161,23 @@ fn main() {
         // A member of a set with others waits with a floor above 0; the only one takes
         // none for a lost record.
         let floor_given = if may_wait {
-            given_floor::given_floor_of_a_start(&vote_log_path, journal_state, operator_vote_floor)
-                .map_err(|e| eyre::eyre!("refusing to start: {e}"))?
+            let first_start = given_floor::first_start_head().map(|head| {
+                let chain = &builder.config().chain;
+                let (chain_id, genesis_hash) = (chain.chain().id(), chain.genesis_hash());
+                cp1_anchor::Cp1Anchor::first_start_floor(&data_dir, chain_id, genesis_hash, head)
+            });
+            given_floor::given_floor_of_a_start(
+                &vote_log_path,
+                journal_state,
+                operator_vote_floor,
+                first_start,
+            )
+            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?
+        } else if given_floor::first_start_head().is_some() {
+            return Err(eyre::eyre!(
+                "refusing to start: {} is for a member of a set with others",
+                given_floor::FIRST_START_FLAG
+            ));
         } else {
             Default::default()
         };
@@ -5328,7 +5355,21 @@ fn main() {
                     }
                     stored_views(&consensus_engine).map(|views| views.followed())
                 };
-                if floor_given.waits {
+                if floor_given.first_start {
+                    let floor = persistence::load_given_floor(&vote_log_path)
+                        .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                    let hold_through = given_floor::lies_above(floor, highest())
+                        .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                    vote_log_file
+                        .begin_first_start()
+                        .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                    checked_start = persistence::CheckedStart {
+                        journal: persistence::classify_journal(&vote_log_path)
+                            .map_err(|e| eyre::eyre!("refusing to start: {e}"))?,
+                        hold_through,
+                    };
+                    info!(target: "n42::cli", floor, "the whole chain starts from the head of the import: this member signs, and votes above the floor");
+                } else if floor_given.waits {
                     given_floor::prove_given_floor(&vote_log_path, highest)
                         .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
                 } else if only_validator_lost {
@@ -7263,15 +7304,27 @@ mod am50_start_guard_tests {
         };
         let order = [
             at("persistence::classify_journal_at_start("),
-            at("letfloor_given=ifmay_wait{given_floor::given_floor_of_a_start("),
+            at("letfloor_given=ifmay_wait{letfirst_start="),
             at("letstart_floor=floor_given.beside(operator_vote_floor);"),
             at("floor_given.record(&vote_log_path)"),
             at("persistence::record_started(&vote_log_path)"),
             at("iffloor_given.waits{given_floor::prove_given_floor(&vote_log_path,highest)"),
+            at("journal_state=checked_start.journal;"),
             at("persistence::VoteFloorPlan::Abstain=>{ifgiven_floor::floor_from_reports_allowed(){consensus_engine.allow_floor_from_reports();}"),
         ];
         assert!(order.is_sorted(), "{order:?}");
         assert_eq!(code.matches("allow_floor_from_reports()").count(), 2);
+        // The first start of a chain: the head is that of the import, before the first
+        // write; the floor is held against what is stored before the wait is over.
+        let first = [
+            at("cp1_anchor::Cp1Anchor::first_start_floor(&data_dir,chain_id,genesis_hash,head)"),
+            order[3],
+            at("given_floor::lies_above(floor,highest())"),
+            at(".begin_first_start()"),
+            at("journal_state=checked_start.journal;"),
+            at("persistence::plan_vote_floor("),
+        ];
+        assert!(first.is_sorted(), "{first:?}");
         assert!(at("given_floor::check_only_validator(") < order[3]);
         at("elseifonly_validator_lost{given_floor::check_only_validator_followed_nothing(");
         // After it the floor of the command is `start_floor`, none where the member waits.

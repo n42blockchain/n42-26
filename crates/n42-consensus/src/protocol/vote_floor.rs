@@ -53,8 +53,9 @@ pub const NEEDS_GIVEN_FLOOR: &str = "this member signs nothing and needs a vote 
 /// still verifies for new data directories: with floor 0 there, a member could be
 /// taken into an old view, vote, lose its log and get a floor below that view from
 /// the others. Old votes and QCs still verify too, and the locks behind them are
-/// gone: after any vote only a new genesis is safe.
-pub const START_OVER_HELP: &str = "If the whole chain starts over: only if no key ever cast a vote (Round-1 or commit) on this genesis, every member can take a new data directory and all of them one common floor, above every view that any member reached or timed out in (at least the highest snapshot view of all members + 1). With a floor alone every member waits for a commit, so nobody makes one. Floor 0 there only if no key ever signed anything on this genesis, Timeouts included. If any key voted, or nobody can prove that none did, only a new genesis is safe";
+/// gone: so a chain that has a block starts from a head above all its commits, with a
+/// floor above every view.
+pub const START_OVER_HELP: &str = "If the whole chain starts over, which its operations owner decides: every member takes a new data directory with ONE and the same import, whose head lies at or above every block that an old directory shows as committed, one common vote floor above every view that any key signed in or reached, Timeouts included, and --consensus.first-start-head NUMBER:HASH of that head. With a floor alone every member waits for a commit, so nobody makes one. What a key signed above that head counts no more. Never for a member that comes back alone or is added later. A chain without a block: floor 0, and only if no key ever signed anything on this genesis, Timeouts included; if nobody can prove that none did, only a new genesis is safe";
 
 /// What an operator can do about an abstention; logged after [`ABSTAIN_LOG`]. Members
 /// that abstain do not answer each other, so a brand-new chain never starts by
@@ -483,7 +484,7 @@ mod tests {
             "(1) existing chain: start this member in a new data directory",
             "ONE member at a time",
             "(2) brand-new chain:",
-            "only if no key ever cast a vote (Round-1 or commit) on this genesis",
+            "only if no key ever signed anything on this genesis",
             "nobody can prove that none did, only a new genesis is safe",
         ] {
             assert!(line.contains(text), "{text}: {line}");

@@ -369,6 +369,44 @@ impl Cp1Anchor {
             .map_err(|error| error.to_string())
     }
 
+    /// The least vote floor of a chain whose members all start from this import, whose
+    /// `head` the command names: two above the highest view of a certificate in it. `Err`
+    /// where the head is another one, or the block after it or the CommitQC that names that
+    /// block is missing: no member could go on from the head then. (Used by the node, not
+    /// by the init binary.)
+    #[allow(dead_code)]
+    pub fn first_start_floor(
+        data_dir: &Path,
+        chain_id: u64,
+        genesis_hash: B256,
+        head: (u64, B256),
+    ) -> Result<u64, String> {
+        let anchor = Self::read_with_qc(data_dir, chain_id, genesis_hash)?.ok_or_else(|| {
+            "this directory holds no import with the CommitQC of the block after its head"
+                .to_owned()
+        })?;
+        let imported = (anchor.pivot_number, anchor.pivot_hash);
+        if imported != head {
+            return Err(format!(
+                "the import here ends at block {} {}, not at {} {}",
+                imported.0, imported.1, head.0, head.1
+            ));
+        }
+        if anchor.anchor_block_number != anchor.pivot_number + 1
+            || anchor.next_block_hash != Some(anchor.anchor_block_hash)
+        {
+            return Err("the CommitQC of the import does not name the block after its head".into());
+        }
+        anchor
+            .anchor_quorum_certificate()
+            .map_err(|error| error.to_string())?
+            .ok_or("the import holds no CommitQC")?;
+        anchor
+            .read_next_block(data_dir)?
+            .ok_or("the import holds no body of the block after its head")?;
+        Ok(anchor.q.saturating_add(2))
+    }
+
     /// Writes the record into `data_dir` (temporary file, fsync, rename).
     /// (Used by the init binary, not by the node.)
     #[allow(dead_code)]

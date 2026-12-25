@@ -6,11 +6,16 @@
 //! reports. A lost record takes none: nothing here can check the floor against what the key
 //! signed, so the way back is a new directory. A record with a signature, or with the
 //! marker of a new key, goes on as it is; the floor binds there.
+//!
+//! When the whole chain starts from one bundle with one floor, nobody could make that
+//! commit. The command then names the head of the bundle ([`FIRST_START_FLAG`]), and the
+//! member signs above the floor at once.
 
 use crate::persistence::{self as p, JournalState};
 use crate::view_entry::{JournalFile, JournalIo, OsJournalIo};
 use crate::wait_record::{WaitRecord, load_wait};
-use n42_consensus::NEW_DIRECTORY_HELP;
+use alloy_primitives::B256;
+use n42_consensus::{NEW_DIRECTORY_HELP, START_OVER_HELP};
 use std::io;
 use std::path::Path;
 
@@ -31,6 +36,59 @@ pub fn take_floor_from_reports_flag(
         .collect();
     let given = rest.len() < before;
     (rest, given)
+}
+
+/// `--consensus.first-start-head NUMBER:HASH`: the whole chain starts from this head.
+pub const FIRST_START_FLAG: &str = "--consensus.first-start-head";
+
+static FIRST_START: std::sync::OnceLock<(u64, B256)> = std::sync::OnceLock::new();
+
+/// The number and the hash of a block.
+type NamedHead = (u64, B256);
+
+/// Takes [`FIRST_START_FLAG`] and its value out of the command line.
+pub fn take_first_start_flag(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> io::Result<(Vec<std::ffi::OsString>, Option<NamedHead>)> {
+    let invalid = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{FIRST_START_FLAG} {what}: it needs the head of the import, NUMBER:HASH"),
+        )
+    };
+    let (mut rest, mut head) = (Vec::new(), None);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let after = arg
+            .to_str()
+            .and_then(|arg| arg.strip_prefix(FIRST_START_FLAG));
+        let value = match after {
+            Some("") => args.next().and_then(|value| value.into_string().ok()),
+            Some(value) if value.starts_with('=') => Some(value[1..].to_owned()),
+            _ => {
+                rest.push(arg);
+                continue;
+            }
+        };
+        let value = value.ok_or_else(|| invalid("has no value"))?;
+        let named = value
+            .split_once(':')
+            .and_then(|(number, hash)| Some((number.parse().ok()?, hash.parse().ok()?)))
+            .ok_or_else(|| invalid(&format!("{value:?} is no head")))?;
+        if head.replace(named).is_some() {
+            return Err(invalid("is there twice"));
+        }
+    }
+    Ok((rest, head))
+}
+
+/// The head that this command names. Called once, before the node starts.
+pub fn set_first_start_head(head: (u64, B256)) {
+    let _ = FIRST_START.set(head);
+}
+
+pub fn first_start_head() -> Option<(u64, B256)> {
+    FIRST_START.get().copied()
 }
 
 /// The command of this start has the flag. Called once, before the node starts.
@@ -118,6 +176,9 @@ pub struct GivenFloor {
     /// The member waits. Its floor is in the vote log, or [`Self::record`] writes it; the
     /// rest of the start goes on as without one in the command.
     pub waits: bool,
+    /// The whole chain starts from the named head: once the floor is held against what is
+    /// stored, [`p::FileVoteLog::begin_first_start`] ends the wait.
+    pub first_start: bool,
     write: Option<WaitRecord>,
 }
 
@@ -138,7 +199,52 @@ impl GivenFloor {
 
 /// Decides about the operator's floor of a start of a member that can wait. `journal` is
 /// what the vote log holds. Reads only.
+///
+/// `first_start` is `None` without [`FIRST_START_FLAG`]; otherwise the least floor that
+/// the import allows, or why its head is not the named one. The flag counts in a directory
+/// that holds nothing but the import, and once more after a stop before the floor was held
+/// against what is stored. A member with a record of any other kind leaves it out.
 pub fn given_floor_of_a_start(
+    vote_log_path: &Path,
+    journal: JournalState,
+    operator_floor: Option<u64>,
+    first_start: Option<Result<u64, String>>,
+) -> io::Result<GivenFloor> {
+    let decided = decide(vote_log_path, journal, operator_floor)?;
+    let Some(import) = first_start else {
+        return Ok(decided);
+    };
+    let begun = match decided.write {
+        Some(wait) => Some(wait),
+        None => load_wait(vote_log_path)?,
+    }
+    .is_some_and(|wait| wait.unproven && wait.own_view == 0);
+    let new = matches!(journal, JournalState::Missing) && !vote_log_path.try_exists()?;
+    if !begun && !new {
+        tracing::warn!(target: "n42::cl::vote_log", "{FIRST_START_FLAG} is left out: this directory has a vote record of its own; take the flag out of the command");
+        return Ok(decided);
+    }
+    let floor = operator_floor.unwrap_or(0);
+    let why = match import {
+        _ if floor == 0 => format!("{FIRST_START_FLAG} needs a vote floor above 0"),
+        Ok(least) if floor >= least => {
+            return Ok(GivenFloor {
+                first_start: true,
+                ..decided
+            });
+        }
+        Ok(least) => format!(
+            "{FIRST_START_FLAG} was given with vote floor {floor}, and the import shows higher views: the least accepted floor is {least}"
+        ),
+        Err(error) => format!("{FIRST_START_FLAG} was given, but {error}"),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{why}. {START_OVER_HELP}"),
+    ))
+}
+
+fn decide(
     vote_log_path: &Path,
     journal: JournalState,
     operator_floor: Option<u64>,
@@ -148,6 +254,7 @@ pub fn given_floor_of_a_start(
     let Some(floor) = operator_floor else {
         return Ok(GivenFloor {
             waits: wait.is_some(),
+            first_start: false,
             write: None,
         });
     };
@@ -158,6 +265,7 @@ pub fn given_floor_of_a_start(
         }
         return Ok(GivenFloor {
             waits: true,
+            first_start: false,
             write: raised(floor, wait)?,
         });
     }
@@ -178,6 +286,7 @@ pub fn given_floor_of_a_start(
     }
     Ok(GivenFloor {
         waits: true,
+        first_start: false,
         write: Some(WaitRecord {
             given: floor,
             unproven: true,
@@ -233,7 +342,7 @@ fn write_whole(io: &dyn JournalIo, path: &Path, wait: &WaitRecord) -> io::Result
 }
 
 /// Holds a floor that was given in a new directory against what is stored there: it lies
-/// above every view of a block or a certificate, or the start ends. `highest` is `None`
+/// above every view of a block or a certificate, or the start ends. `highest` is an error
 /// where that cannot be read. Once per floor and directory; what comes later was followed.
 pub fn prove_given_floor(
     vote_log_path: &Path,
@@ -242,16 +351,21 @@ pub fn prove_given_floor(
     let Some(wait) = load_wait(vote_log_path)?.filter(|wait| wait.unproven) else {
         return Ok(());
     };
-    let floor = wait.given;
-    match highest() {
-        Ok(highest) if floor > highest => write_whole(
-            &OsJournalIo,
-            vote_log_path,
-            &WaitRecord {
-                unproven: false,
-                ..wait
-            },
-        ),
+    lies_above(wait.given, highest())?;
+    write_whole(
+        &OsJournalIo,
+        vote_log_path,
+        &WaitRecord {
+            unproven: false,
+            ..wait
+        },
+    )
+}
+
+/// The floor of a first start is above `highest`, or the start ends.
+pub fn lies_above(floor: u64, highest: Result<u64, String>) -> io::Result<u64> {
+    match highest {
+        Ok(highest) if floor > highest => Ok(highest),
         Ok(highest) => Err(refused(format!(
             "vote floor {floor} was given, but this directory stores a block or certificate of view {highest}: the least accepted floor is {}",
             highest.saturating_add(1)

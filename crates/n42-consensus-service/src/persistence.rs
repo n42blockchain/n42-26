@@ -1152,6 +1152,18 @@ pub fn store_vote_record_loss(vote_log_path: &Path, loss: VoteRecordLoss) -> io:
     n42_jmt::snapshot::sync_parent_directory(&path)
 }
 
+/// The floor of a member that waits with one given by the operator.
+pub fn load_given_floor(vote_log_path: &Path) -> io::Result<u64> {
+    let given = load_wait(vote_log_path)?.map_or(0, |wait| wait.given);
+    match given {
+        0 => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the vote log holds no given floor",
+        )),
+        floor => Ok(floor),
+    }
+}
+
 /// Starts the abstention of a validator that lost its vote record and has no floor
 /// from the operator. `stored` is [`StoredViews::for_reports_floor`],
 /// `snapshot_view` the consensus snapshot's view (0: none). Returns the highest view
@@ -1532,7 +1544,7 @@ fn floor_beside_snapshot_error(
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. With more than one validator, start here WITHOUT a floor: the node abstains and collects one from the view reports of the other members, 2f+1 of them. If {} is there, move it away first: a start without that floor is refused while the file is there; the start without one does not need it. If too few answer (a member that lost its own vote record sends no report), or for a single validator: {NEW_DIRECTORY_HELP}. {START_OVER_HELP}",
+            "vote floor {floor} was given, but the vote log {} is lost ({lost}) while the consensus snapshot is there (view {snapshot_view}, last vote {voted}): what this key signed after the snapshot is unknown, and the floor cannot be checked against it. No floor is accepted in this data directory. With more than one validator, start here WITHOUT a floor: the node abstains and collects one from the view reports of the other members, 2f+1 of them, if the start has --consensus.floor-from-reports. If {} is there, move it away first: a start without that floor is refused while the file is there; the start without one does not need it. If too few answer (a member that lost its own vote record sends no report), or for a single validator: {NEW_DIRECTORY_HELP}. {START_OVER_HELP}",
             vote_log_path.display(),
             vote_floor_request_path(vote_log_path).display(),
         ),
@@ -2479,6 +2491,31 @@ impl FileVoteLog {
         Ok(())
     }
 
+    /// The whole chain starts from one import with one floor: this key votes above the
+    /// floor of the wait that this start began, and that wait is over. One write; the
+    /// marker of a new key says why there is a floor without a signature.
+    pub fn begin_first_start(&self) -> io::Result<u64> {
+        let mut log = self
+            .file
+            .lock()
+            .map_err(|e| io::Error::other(format!("vote log mutex poisoned: {e}")))?;
+        let wait = read_wait(&mut log.file)?
+            .filter(|wait| wait.unproven && wait.own_view == 0 && !wait.barred)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the vote log is not that of a first start",
+                )
+            })?;
+        let mut bytes = [0, 0, 0, wait.given].map(u64::to_le_bytes).concat();
+        bytes.extend_from_slice(STARTED_NEW_KEY_MARK);
+        self.replace(&mut log, &bytes)?;
+        drop(log);
+        crate::qualification_abort_at("first_start_persisted");
+        self.keep_floor_beside_loss(wait.given)?;
+        Ok(wait.given)
+    }
+
     /// Makes the operator's floor 0 durable, in one write. The floor field cannot hold
     /// it (0 is "no floor"), so a log without a record gets the new-key marker, and an
     /// abstention that knew no view above 1 ends with it. A log that records anything
@@ -3156,10 +3193,10 @@ mod tests {
             "With more than one validator, start here WITHOUT a floor: the node abstains and collects one",
             "If too few answer",
             "above every view that its key may ever have signed in, Timeouts included",
-            "one common floor, above every view that any member reached",
+            "one common vote floor above every view that any key signed in or reached",
             "ONE member at a time",
             "lock on disk is above the highest committed view",
-            "only if no key ever cast a vote (Round-1 or commit) on this genesis",
+            "only if no key ever signed anything on this genesis",
             "nobody can prove that none did, only a new genesis is safe",
             "move it away first",
         ] {
@@ -3344,7 +3381,7 @@ mod tests {
                     assert!(error.contains("least accepted floor is 17"), "{error}");
                     assert!(error.contains("above every view that this key may ever"), "{error}");
                     assert!(error.contains("beside one every floor is refused"), "{error}");
-                    assert!(error.contains("ONE member at a time") && error.contains("only if no key ever cast a vote"), "{error}");
+                    assert!(error.contains("ONE member at a time") && error.contains("only if no key ever signed anything"), "{error}");
                 }
             }
             check(17, None, 16).unwrap();

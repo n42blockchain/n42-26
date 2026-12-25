@@ -151,6 +151,17 @@ This helps, it proves nothing: an own message that nobody sends again is not hea
 
 Shared vectors: `lost-records` 7, `late-floor` 6, `start-commands` 1 to 3. Not run: the cases of a handover (no such command here), of the flag for a first start, and of own messages heard by a member with a complete record.
 
+## Step 8: the first start of a whole chain with a floor
+
+With a floor above 0 every member waits for a commit above it. When all members start from one import, nobody makes that commit. `--consensus.first-start-head NUMBER:HASH` says that this is such a start. It is for the command line only and is kept nowhere.
+
+`first_start_floor` (`cp1_anchor.rs`) checks the import before anything is written: its head is the named one, the block after it is here with its body, the CommitQC names that block, and the floor is at least two above the highest certificate. `given_floor_of_a_start` takes the flag in a directory that holds nothing but the import; a used one, a lost record, no floor or floor 0 are refused.
+
+The start has two writes. The first one is that of any given floor: the member waits. After the floor was held against what is stored, `begin_first_start` replaces the log in one write by the floor and the marker of a new key. The member signs from then on, Timeouts at once, votes and proposals above the floor. A stop in between leaves a member that waits; the flag may be given once more as long as the floor was not yet held against the stored views. A member that signs, or waits for another reason, leaves the flag out with a warning.
+
+The flag is a statement of the operator about ALL members; nothing here can check it. The text for a chain that starts over and the runbook section say who decides and what must hold.
+
+Shared vectors run now: the flag cases of `start-commands` 1 and 2.
 ## State
 
-Steps 1 to 7 are done. Next: the first start of a whole chain with a floor.
+Steps 1 to 8 are done. Next: what a member does that hears its own key.

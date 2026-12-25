@@ -172,7 +172,7 @@ async fn run(vector: &Value) {
         .collect();
     let given = |path: &std::path::Path, floor| {
         let journal = classify_journal(path).unwrap();
-        crate::given_floor::given_floor_of_a_start(path, journal, Some(floor))
+        crate::given_floor::given_floor_of_a_start(path, journal, Some(floor), None)
             .map_err(|error| error.to_string())
     };
     let steps = vector["steps"].as_array().unwrap();
@@ -501,7 +501,9 @@ async fn v14_1_a_floor_above_view_1_is_a_way_out() {
 
         // Nor is a higher one taken here. In a new directory the member waits with it.
         let journal = classify_journal(&path).unwrap();
-        assert!(crate::given_floor::given_floor_of_a_start(&path, journal, Some(floor)).is_err());
+        assert!(
+            crate::given_floor::given_floor_of_a_start(&path, journal, Some(floor), None).is_err()
+        );
         let path = log_of(&dir, index + 10);
         let mut member = tenure8_member(index, &path, Some(floor));
         assert_eq!(member.orch.engine.current_view(), 1);
@@ -692,7 +694,7 @@ async fn v14_1_a_late_floor_covers_the_members_view_vectors() {
                 let before = files_beside(&path);
                 let journal = classify_journal(&path).unwrap();
                 let refused =
-                    crate::given_floor::given_floor_of_a_start(&path, journal, Some(given))
+                    crate::given_floor::given_floor_of_a_start(&path, journal, Some(given), None)
                         .is_err()
                         || floor_check(&path, Some(given)).is_err();
                 assert!(refused && case["may_be_refused"] == true, "{at}");

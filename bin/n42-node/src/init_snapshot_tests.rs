@@ -1154,6 +1154,31 @@ fn cp1_init_stores_the_verified_next_block_of_gov5_vector_v2() {
     // Nor a record without one.
     other.next_block_hash = None;
     assert!(other.read_next_block(&written.node_dir).is_err());
+
+    // The first start of a chain from this import: the head must be named, and the next
+    // block and the QC that names it must be here.
+    let anchor = &written.anchor;
+    let head = (anchor.pivot_number, anchor.pivot_hash);
+    let floor = |head| {
+        cp1_anchor::Cp1Anchor::first_start_floor(
+            &written.node_dir,
+            anchor.chain_id,
+            anchor.genesis_hash,
+            head,
+        )
+    };
+    assert_eq!(floor(head), Ok(anchor.q + 2));
+    assert!(floor((head.0, B256::repeat_byte(9))).is_err());
+    assert!(floor((head.0 + 1, head.1)).is_err());
+    let record = std::fs::read(cp1_anchor::Cp1Anchor::path(&written.node_dir)).unwrap();
+    let mut later = anchor.clone();
+    later.anchor_block_number += 1;
+    later.write(&written.node_dir).unwrap();
+    assert!(floor(head).is_err());
+    std::fs::write(cp1_anchor::Cp1Anchor::path(&written.node_dir), record).unwrap();
+    assert!(floor(head).is_ok());
+    std::fs::remove_file(&path).unwrap();
+    assert!(floor(head).unwrap_err().contains("no body"));
 }
 
 /// A bundle without `next-block.rlp` stores none: the node starts as today.

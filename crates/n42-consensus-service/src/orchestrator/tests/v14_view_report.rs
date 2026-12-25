@@ -212,8 +212,7 @@ fn started_member_with(
     let given = crate::given_floor::given_floor_of_a_start(
         vote_log_path,
         classify_journal(vote_log_path).unwrap(),
-        operator_floor,
-    )
+        operator_floor, None)
     .unwrap();
     let operator_floor = given.beside(operator_floor);
     let checked = floor_check(vote_log_path, operator_floor).unwrap();
@@ -485,7 +484,7 @@ fn started_by(
     let journal = p::journal_beside_snapshot(journal, snapshot.as_ref());
     // The network service is told here.
     let may_abstain = !journal.rules_out_abstention();
-    let given = crate::given_floor::given_floor_of_a_start(&path, journal, operator_floor)
+    let given = crate::given_floor::given_floor_of_a_start(&path, journal, operator_floor, None)
         .map_err(text)?;
     let operator_floor = given.beside(operator_floor);
     p::refuse_older_vote_log(&path, operator_floor).map_err(text)?;
@@ -1890,7 +1889,7 @@ async fn v14_1_a_new_chain_that_waited_takes_no_floor_beside_a_snapshot() {
             let refused = refuse_floor_for_lost_vote_log(&path, Some(floor), Some(&snapshot));
             let error = refused.unwrap_err().to_string();
             assert!(
-                error.contains("every member can take a new data directory"),
+                error.contains("every member takes a new data directory"),
                 "{error}"
             );
         }
@@ -1902,7 +1901,7 @@ async fn v14_1_a_new_chain_that_waited_takes_no_floor_beside_a_snapshot() {
         let journal = classify_journal(&path).unwrap();
         for floor in [17, 1_000] {
             let refused =
-                crate::given_floor::given_floor_of_a_start(&path, journal, Some(floor));
+                crate::given_floor::given_floor_of_a_start(&path, journal, Some(floor), None);
             assert!(refused.is_err(), "{floor}");
         }
     }

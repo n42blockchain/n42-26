@@ -9,7 +9,7 @@ use super::*;
 use crate::given_floor::{
     check_only_validator, check_only_validator_followed_nothing, given_floor_of_a_start,
 };
-use crate::persistence::{self as p, VoteFloorPlan};
+use crate::persistence::{self as p, JournalState, VoteFloorPlan};
 use crate::wait_record::load_wait;
 
 const FIRST: &str = include_str!(
@@ -88,15 +88,51 @@ fn in_a_new_directory(dir: &tempfile::TempDir, member: u8, floor: u64) -> std::p
     std::fs::create_dir_all(used.parent().unwrap()).unwrap();
     drop(tenure8_member(member, &used, None));
     let journal = classify_journal(&used).unwrap();
-    let refused = given_floor_of_a_start(&used, journal, Some(floor)).unwrap_err();
+    let refused = given_floor_of_a_start(&used, journal, Some(floor), None).unwrap_err();
     assert!(refused.to_string().contains("new data directory"));
     log_of(dir, member + 10)
 }
 
+/// A start whose command has the floor and the flag of a first start; `import` is the least
+/// floor of the import, or why it is not the named one.
+fn first_start(
+    member: u8,
+    path: &std::path::Path,
+    floor: Option<u64>,
+    import: Result<u64, String>,
+) -> Result<Node, String> {
+    let text = |error: std::io::Error| error.to_string();
+    let journal = classify_journal(path).map_err(text)?;
+    let given = given_floor_of_a_start(path, journal, floor, Some(import)).map_err(text)?;
+    given.record(path).map_err(text)?;
+    if !given.first_start {
+        return Ok(tenure8_member(member, path, floor));
+    }
+    let log = FileVoteLog::open(path.to_path_buf()).map_err(text)?;
+    assert_eq!(log.begin_first_start().map_err(text)?, floor.unwrap());
+    drop(log);
+    Ok(tenure8_member(member, path, None))
+}
+
+/// The flag of a first start changes nothing here, whatever the import says.
+fn assert_the_flag_is_left_out(path: &std::path::Path, floor: Option<u64>) {
+    let journal = classify_journal(path).unwrap();
+    let without = given_floor_of_a_start(path, journal, floor, None).unwrap();
+    for import in [Ok(2), Err("another head".to_owned())] {
+        let with = given_floor_of_a_start(path, journal, floor, Some(import)).unwrap();
+        assert_eq!(with, without);
+        assert!(!with.first_start);
+    }
+}
+
 #[test]
 fn a_floor_left_in_the_command() {
-    let cases = cases("a_floor_left_in_the_command");
-    assert_eq!(cases.len(), 3);
+    let mut all = cases("a_floor_left_in_the_command");
+    assert_eq!(all.len(), 3);
+    let flagged = cases("a_first_start_flag_left_beside_a_floor");
+    assert_eq!(flagged.len(), 2);
+    all.extend(flagged);
+    let cases = all;
     for case in cases {
         for starts in [1, 2] {
             let dir = tempfile::tempdir().unwrap();
@@ -109,6 +145,10 @@ fn a_floor_left_in_the_command() {
             if floor_check(&path, floor).is_err() {
                 assert_eq!(case["may_be_refused"], true, "{case}");
                 continue;
+            }
+            if case["first_start_flag"] == true {
+                assert_eq!(case["first_start_flag_left_out_with_a_warning"], true);
+                assert_the_flag_is_left_out(&path, floor);
             }
             for _ in 1..starts {
                 drop(tenure8_member(1, &path, floor));
@@ -126,20 +166,23 @@ fn a_floor_left_in_the_command() {
     }
 }
 
-/// The start with a flag for the first start from a head is not here.
 #[test]
 fn timeouts_below_the_floor() {
     let cases = cases("timeouts_below_the_floor");
     assert_eq!(cases.len(), 3);
     for case in cases {
-        if case["start"].as_str().unwrap().contains("with its flag") {
-            continue;
-        }
         let dir = tempfile::tempdir().unwrap();
         let floor = case["operator_floor"].as_u64();
-        let mut member = tenure8_member(3, &log_of(&dir, 3), floor);
+        let flag = case["start"].as_str().unwrap().contains("with its flag");
+        let mut member = match flag {
+            true => {
+                std::fs::create_dir_all(log_of(&dir, 3).parent().unwrap()).unwrap();
+                first_start(3, &log_of(&dir, 3), floor, Ok(10)).unwrap()
+            }
+            false => tenure8_member(3, &log_of(&dir, 3), floor),
+        };
         assert_eq!(json!(member.orch.engine.is_abstaining()), case["abstains"]);
-        assert_eq!(member.orch.engine.given_floor(), floor);
+        assert_eq!(member.orch.engine.given_floor(), floor.filter(|_| !flag));
         enter(&mut member, 9);
         let votes = offer(&mut member, 16, &vote_qc(8), block("A")).len();
         assert_eq!(json!(votes), case["votes_in_view_16"], "{case}");
@@ -190,8 +233,12 @@ fn nothing_before_the_block_of_the_lock() {
 
 #[test]
 fn a_floor_left_in_the_command_of_an_abstaining_member() {
-    let cases = cases("a_floor_left_in_the_command_of_an_abstaining_member");
-    assert_eq!(cases.len(), 2);
+    let mut all = cases("a_floor_left_in_the_command_of_an_abstaining_member");
+    assert_eq!(all.len(), 2);
+    let flagged = cases("a_first_start_flag_at_an_abstaining_member");
+    assert_eq!(flagged.len(), 1);
+    all.extend(flagged);
+    let cases = all;
     for case in cases {
         for starts in [1, 2] {
             let dir = tempfile::tempdir().unwrap();
@@ -201,6 +248,11 @@ fn a_floor_left_in_the_command_of_an_abstaining_member() {
             enter(&mut member, 24);
             drop(member);
             let floor = case["operator_floor"].as_u64();
+            if case["first_start_flag_left_out_with_a_warning"] == true {
+                // Its floor was held against what is stored at the first start.
+                crate::given_floor::prove_given_floor(&path, || Ok(0)).unwrap();
+                assert_the_flag_is_left_out(&path, floor);
+            }
             for _ in 1..starts {
                 drop(tenure8_member(1, &path, floor));
             }
@@ -516,4 +568,184 @@ fn messages_that_give_way_in_the_wait() {
         ends_above(&mut member, ends, &case.to_string());
     }
     assert_eq!(run, 5);
+}
+
+/// Every member sends a Timeout and gets those of the others. Returns how many did.
+fn time_out_together(nodes: &mut [Node]) -> usize {
+    let mut timeouts = Vec::new();
+    for node in nodes.iter_mut() {
+        while node.orch.output_rx.try_recv().is_ok() {}
+        node.orch.engine.on_timeout().unwrap();
+        while let Ok(output) = node.orch.output_rx.try_recv() {
+            if let EngineOutput::BroadcastMessage(message @ ConsensusMessage::Timeout(_)) = output {
+                timeouts.push((node.orch.engine.my_index(), message));
+            }
+        }
+    }
+    for node in nodes {
+        for (sender, message) in &timeouts {
+            if *sender != node.orch.engine.my_index() {
+                // The fourth comes after the TC.
+                let _ = node
+                    .orch
+                    .engine
+                    .process_event(ConsensusEvent::Message(message.clone()));
+            }
+        }
+    }
+    timeouts.len()
+}
+
+/// All members start from one import with one floor. With the flag the chain goes on: the
+/// views up to the floor pass by Timeouts, and the first one above it has votes. A restart
+/// in between needs no flag. With the floor alone nobody signs.
+#[test]
+fn a_whole_chain_starts_from_one_head_with_the_flag() {
+    const F: u64 = 17;
+    for flag in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |i: u8| {
+            let path = log_of(&dir, i);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match flag {
+                true => first_start(i, &path, Some(F), Ok(F)).unwrap(),
+                false => tenure8_member(i, &path, Some(F)),
+            }
+        };
+        let mut nodes: Vec<Node> = (0..N).map(start).collect();
+        if !flag {
+            assert!(nodes.iter().all(|node| node.orch.engine.is_abstaining()));
+            assert_eq!(time_out_together(&mut nodes), 0);
+            assert!(!nodes.iter_mut().any(has_signed));
+            continue;
+        }
+        for round in 0..8 {
+            if nodes[0].orch.engine.current_view() > F {
+                break;
+            }
+            for node in &mut nodes {
+                let view = node.orch.engine.current_view();
+                assert!(!node.orch.engine.is_abstaining());
+                assert_eq!(
+                    node.orch.engine.vote_floor(),
+                    F,
+                    "round {round}, view {view}"
+                );
+            }
+            assert_eq!(time_out_together(&mut nodes), usize::from(N));
+            if round == 0 {
+                drop(nodes.remove(1));
+                nodes.insert(1, tenure8_member(1, &log_of(&dir, 1), None));
+            }
+        }
+        let view = nodes[0].orch.engine.current_view();
+        assert!(view > F);
+        let leader = (view / 8 % u64::from(N)) as u32;
+        for node in &mut nodes {
+            assert_eq!(node.orch.engine.current_view(), view);
+            if node.orch.engine.my_index() != leader {
+                let on = QuorumCertificate::genesis();
+                assert_eq!(offer(node, view, &on, block("A")).len(), 1);
+            }
+        }
+    }
+}
+
+/// The flag needs a floor above the import, the named head and a directory without a trace
+/// of a node. A refusal writes nothing.
+#[test]
+fn a_first_start_is_refused_beside_anything_else() {
+    let other = || Err("the import ends at another block".to_owned());
+    for (floor, import) in [
+        (None, Ok(12)),
+        (Some(0), Ok(12)),
+        (Some(11), Ok(12)),
+        (Some(20), other()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let error = first_start(1, &path, floor, import).err().unwrap();
+        assert!(error.contains("--consensus.first-start-head"), "{error}");
+        assert!(error.contains("ONE and the same import"), "{error}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+    // A used directory, and one whose record is lost.
+    for file in [
+        "locked_qc.bin",
+        "consensus_state.json",
+        "vote_record_loss.bin",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(file), b"").unwrap();
+        let path = dir.path().join("vote_log.bin");
+        let journal = JournalState::Missing;
+        assert!(given_floor_of_a_start(&path, journal, Some(20), Some(Ok(12))).is_err());
+        assert!(!path.exists(), "{file}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = log_of(&dir, 1);
+    drop(tenure8_member(1, &path, None));
+    assert!(first_start(1, &path, Some(20), Ok(12)).is_err());
+    assert!(tenure8_member(1, &path, None).orch.engine.is_abstaining());
+}
+
+/// Stopped between its two writes, the member waits; the flag may be given again until its
+/// floor was held against what is stored, and no more after that or after an own message.
+#[test]
+fn a_first_start_that_was_cut_short_waits() {
+    let begun = |dir: &tempfile::TempDir| {
+        let path = dir.path().join("vote_log.bin");
+        given_floor_of_a_start(&path, JournalState::Missing, Some(20), Some(Ok(12)))
+            .unwrap()
+            .record(&path)
+            .unwrap();
+        path
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = begun(&dir);
+    assert!(tenure8_member(1, &path, None).orch.engine.is_abstaining());
+    let member = first_start(1, &path, Some(20), Ok(12)).unwrap();
+    assert!(!member.orch.engine.is_abstaining());
+    assert_eq!(member.orch.engine.vote_floor(), 20);
+    drop(member);
+    // It is an ordinary record now, and its floor needs no other explanation.
+    assert_the_flag_is_left_out(&path, Some(20));
+    let member = started_by(dir.path(), None, false).unwrap();
+    assert!(!member.orch.engine.is_abstaining());
+    assert_eq!(member.orch.engine.vote_floor(), 20);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = begun(&dir);
+    crate::given_floor::prove_given_floor(&path, || Ok(12)).unwrap();
+    assert_the_flag_is_left_out(&path, Some(20));
+    let log = FileVoteLog::open(path.clone()).unwrap();
+    assert!(log.begin_first_start().is_err());
+    drop(log);
+    assert!(tenure8_member(1, &path, None).orch.engine.is_abstaining());
+}
+
+#[test]
+fn the_flag_of_a_first_start_names_a_head() {
+    use crate::given_floor::take_first_start_flag;
+    let hash = format!("{:#x}", B256::repeat_byte(7));
+    let take = |args: &[&str]| take_first_start_flag(args.iter().map(std::ffi::OsString::from));
+    let head = format!("41:{hash}");
+    let joined = format!("--consensus.first-start-head={head}");
+    for args in [
+        vec!["node", "--consensus.first-start-head", &head, "--full"],
+        vec!["node", &joined, "--full"],
+    ] {
+        let (rest, named) = take(&args).unwrap();
+        assert_eq!(rest, ["node", "--full"]);
+        assert_eq!(named, Some((41, B256::repeat_byte(7))));
+    }
+    assert_eq!(take(&["node"]).unwrap().1, None);
+    for args in [
+        vec!["--consensus.first-start-head"],
+        vec!["--consensus.first-start-head", "41"],
+        vec!["--consensus.first-start-head", "41:0x07"],
+        vec![&joined, &joined],
+    ] {
+        assert!(take(&args).is_err(), "{args:?}");
+    }
 }

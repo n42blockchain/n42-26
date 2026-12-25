@@ -242,6 +242,7 @@ fn a_given_floor_lies_above_what_is_stored() {
             &path,
             classify_journal(&path).unwrap(),
             Some(floor),
+            None,
         )
         .unwrap()
         .record(&path)

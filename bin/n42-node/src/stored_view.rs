@@ -688,7 +688,7 @@ mod tests {
         for floor in [0, 17, 1_000] {
             let error = node_start(&path, Some(floor), Some(&snapshot), None).unwrap_err();
             assert!(
-                error.contains("every member can take a new data directory"),
+                error.contains("every member takes a new data directory"),
                 "{error}"
             );
         }
