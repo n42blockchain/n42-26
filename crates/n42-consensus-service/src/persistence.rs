@@ -1152,6 +1152,25 @@ pub fn store_vote_record_loss(vote_log_path: &Path, loss: VoteRecordLoss) -> io:
     n42_jmt::snapshot::sync_parent_directory(&path)
 }
 
+/// What the disk says of this key heard elsewhere: the view where the last wait ended, and
+/// the count.
+fn own_key_record(vote_log_path: &Path) -> io::Result<(u64, u32)> {
+    let ended = load_signer_state(vote_log_path)?;
+    let waits = load_wait(vote_log_path)?;
+    let count = ended
+        .map_or(0, |state| state.count)
+        .max(waits.map_or(0, |wait| wait.count));
+    Ok((ended.map_or(0, |state| state.base), count))
+}
+
+/// From now on `engine` looks for its own key while it signs, too. For a member of a set
+/// with others: nobody else can end the wait that follows.
+pub fn watch_own_key(engine: &mut n42_consensus::ConsensusEngine, vote_log_path: &Path) -> io::Result<()> {
+    let (base, count) = own_key_record(vote_log_path)?;
+    engine.watch_own_key(base, count);
+    Ok(())
+}
+
 /// The floor of a member that waits with one given by the operator.
 pub fn load_given_floor(vote_log_path: &Path) -> io::Result<u64> {
     let given = load_wait(vote_log_path)?.map_or(0, |wait| wait.given);
@@ -1202,9 +1221,13 @@ pub fn begin_abstention(
     engine.abstain_without_vote_floor();
     // A message of this key that came back before a stop asks for as much as before.
     if let Some(wait) = before.filter(|wait| wait.given > 0) {
-        engine.wait_with_given_floor(wait.given, wait.barred);
+        engine.wait_with_given_floor(
+            wait.given,
+            wait.barred,
+            wait.reason == crate::wait_record::WaitReason::OwnMessage,
+        );
     }
-    engine.note_own_signed_view(own_view, true);
+    engine.note_own_signed_view(own_view);
     Ok(known.max(least))
 }
 
@@ -2736,20 +2759,25 @@ impl VoteLogWriter for FileVoteLog {
             .map_err(map_io_err)
     }
 
-    fn raise_own_view(&self, view: u64) -> ConsensusResult<()> {
-        self.change_wait(|wait| wait.own_view = wait.own_view.max(view))
-            .map_err(map_io_err)
+    fn raise_own_view(&self, own: &n42_consensus::OwnViewRecord) -> ConsensusResult<()> {
+        self.change_wait(|wait| {
+            wait.own_view = wait.own_view.max(own.view);
+            wait.count = wait.count.max(own.count);
+            if own.signed_elsewhere {
+                wait.reason = crate::wait_record::WaitReason::OwnMessage;
+                wait.given = wait.given.max(own.view);
+            }
+        })
+        .map_err(map_io_err)
     }
 
     fn end_wait(&self, floor: u64, commit: &QuorumCertificate) -> ConsensusResult<()> {
-        let count = load_wait(&self.path)
-            .map_err(map_io_err)?
-            .map_or(0, |wait| wait.count);
+        let (_, count) = own_key_record(&self.path).map_err(map_io_err)?;
         let state = SignerState {
             floor,
             lock_view: commit.view,
             lock_hash: commit.block_hash,
-            base: floor,
+            base: floor.max(commit.view),
             count,
         };
         store_signer_state(&self.path, &state).map_err(map_io_err)?;

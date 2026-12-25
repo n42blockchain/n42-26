@@ -168,10 +168,10 @@ async fn a_lost_message_bars_a_given_floor_only_beside_an_own_message() {
     let mut member = plain(dir.path(), Some(FLOOR)).unwrap();
     assert!(commit_after(&mut member, FLOOR + 1, false));
 
-    for vote in [true, false] {
+    {
         let dir = tempfile::tempdir().unwrap();
         let mut member = plain(dir.path(), Some(FLOOR)).unwrap();
-        member.orch.engine.note_own_signed_view(40, vote);
+        member.orch.engine.note_own_signed_view(40);
         assert!(!commit_after(&mut member, 40, true), "not above it");
         assert!(!commit_after(&mut member, 41, false), "one was lost");
         assert!(!commit_after(&mut member, 45, true), "for good");
@@ -191,19 +191,19 @@ async fn a_lost_message_bars_a_given_floor_only_beside_an_own_message() {
 /// restart. Below the floor it asks for nothing.
 #[test]
 fn an_own_message_above_a_given_floor_shows_that_it_was_too_low() {
-    for vote in [true, false] {
+    {
         for restart in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let mut member = plain(dir.path(), Some(FLOOR)).unwrap();
-            member.orch.engine.note_own_signed_view(10, vote);
-            member.orch.engine.note_own_signed_view(40, vote);
+            member.orch.engine.note_own_signed_view(10);
+            member.orch.engine.note_own_signed_view(40);
             if restart {
                 drop(member);
                 member = plain(dir.path(), None).unwrap();
             }
-            assert!(!commit_after(&mut member, 30, true), "{vote}, {restart}");
-            assert!(!commit_after(&mut member, 40, true), "{vote}, {restart}");
-            assert!(commit_after(&mut member, 41, true), "{vote}, {restart}");
+            assert!(!commit_after(&mut member, 30, true), "{restart}");
+            assert!(!commit_after(&mut member, 40, true), "{restart}");
+            assert!(commit_after(&mut member, 41, true), "{restart}");
         }
     }
 }

@@ -13,7 +13,7 @@
 
 use crate::persistence::{self as p, JournalState};
 use crate::view_entry::{JournalFile, JournalIo, OsJournalIo};
-use crate::wait_record::{WaitRecord, load_wait};
+use crate::wait_record::{WaitReason, WaitRecord, load_wait};
 use alloy_primitives::B256;
 use n42_consensus::{NEW_DIRECTORY_HELP, START_OVER_HELP};
 use std::io;
@@ -259,6 +259,14 @@ fn decide(
         });
     };
     if let Some(wait) = wait {
+        if wait.reason == WaitReason::OwnMessage {
+            tracing::warn!(target: "n42::cl::vote_log", floor, own_view = wait.own_view, "the vote floor of the command is left out: this member waits for a commit above a message that its key signed elsewhere; take the floor out of the command");
+            return Ok(GivenFloor {
+                waits: true,
+                first_start: false,
+                write: None,
+            });
+        }
         // "This key signed nothing", of a member that knew of nothing yet.
         if floor == 0 && wait.given == 0 && wait.least <= 1 && wait.own_view == 0 {
             return Ok(as_before);
@@ -299,6 +307,10 @@ fn decide(
 /// same.
 fn raised(floor: u64, wait: WaitRecord) -> io::Result<Option<WaitRecord>> {
     if floor == wait.given {
+        return Ok(None);
+    }
+    if wait.own_view > wait.given && floor <= wait.own_view {
+        tracing::warn!(target: "n42::cl::vote_log", floor, own_view = wait.own_view, "the vote floor of the command is left out: this member waits for a commit above a message of its own key, which lies higher");
         return Ok(None);
     }
     if floor < wait.given {

@@ -105,6 +105,10 @@ pub struct EngineMarks {
     lock: AtomicU64,
     /// One more than this node's validator index while its engine abstains.
     abstaining: AtomicU64,
+    /// One more than this node's validator index while its engine looks for messages of
+    /// its own key above [`Self::own_base`].
+    own: AtomicU64,
+    own_base: AtomicU64,
 }
 
 impl EngineMarks {
@@ -131,6 +135,27 @@ impl EngineMarks {
     pub fn abstaining(&self) -> Option<u32> {
         let mark = self.abstaining.load(Ordering::Acquire);
         mark.checked_sub(1).and_then(|index| index.try_into().ok())
+    }
+
+    /// Sets whether the engine looks for messages of its own key, as the validator with
+    /// this index. What lies at or below `base` it may have signed itself.
+    pub fn set_own(&self, index: Option<u32>, base: u64) {
+        self.own_base.store(base, Ordering::Release);
+        let mark = index.map_or(0, |index| u64::from(index) + 1);
+        self.own.store(mark, Ordering::Release);
+    }
+
+    /// This node's validator index and the view above which a message of its key is new to
+    /// the engine. One that abstains wants every view.
+    pub fn own(&self) -> Option<(u32, u64)> {
+        if let Some(index) = self.abstaining() {
+            return Some((index, 0));
+        }
+        let index = self.own.load(Ordering::Acquire).checked_sub(1)?;
+        Some((
+            index.try_into().ok()?,
+            self.own_base.load(Ordering::Acquire),
+        ))
     }
 }
 

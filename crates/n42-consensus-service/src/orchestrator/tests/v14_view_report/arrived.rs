@@ -1273,7 +1273,7 @@ async fn a_foreign_timeout_of_a_huge_view_changes_nothing() {
 
 /// The messages that member 0 may have signed in `view` before, signed by
 /// `key`; and whether each may stand for a lost lock.
-fn own_messages(view: u64, key: u8) -> Vec<(ConsensusMessage, bool)> {
+fn own_messages(view: u64, key: u8) -> Vec<ConsensusMessage> {
     use n42_primitives::consensus::{Vote, h2_v4_commit_signing_message};
     let (block_hash, key) = (B256::repeat_byte(0x77), test_key(key));
     let vote = h2_v4_vote_signing_message(identity(), view, block_hash);
@@ -1282,73 +1282,56 @@ fn own_messages(view: u64, key: u8) -> Vec<(ConsensusMessage, bool)> {
     let proposal = n42_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(identity())
         .proposal_message(view, block_hash, &None);
     vec![
-        (
-            ConsensusMessage::Timeout(TimeoutMessage {
-                view,
-                // It does not verify: the view counts all the same.
-                high_qc: QuorumCertificate {
-                    view: 4,
-                    ..vote_qc(3)
-                },
-                sender: 0,
-                signature: key.sign_h2_v4(&timeout),
-            }),
-            false,
-        ),
-        (
-            ConsensusMessage::Vote(Vote {
-                view,
-                block_hash,
-                voter: 0,
-                signature: key.sign_h2_v4(&vote),
-            }),
-            true,
-        ),
-        (
-            ConsensusMessage::CommitVote(CommitVote {
-                view,
-                block_hash,
-                voter: 0,
-                signature: key.sign_h2_v4(&commit),
-            }),
-            true,
-        ),
-        (
-            ConsensusMessage::Proposal(Proposal {
-                view,
-                block_hash,
-                justify_qc: vote_qc(3),
-                proposer: 0,
-                signature: key.sign_h2_v4(&proposal),
-                prepare_qc: None,
-                tx_root_hash: None,
-                validator_changes: None,
-            }),
-            true,
-        ),
+        ConsensusMessage::Timeout(TimeoutMessage {
+            view,
+            // It does not verify: the view counts all the same.
+            high_qc: QuorumCertificate {
+                view: 4,
+                ..vote_qc(3)
+            },
+            sender: 0,
+            signature: key.sign_h2_v4(&timeout),
+        }),
+        ConsensusMessage::Vote(Vote {
+            view,
+            block_hash,
+            voter: 0,
+            signature: key.sign_h2_v4(&vote),
+        }),
+        ConsensusMessage::CommitVote(CommitVote {
+            view,
+            block_hash,
+            voter: 0,
+            signature: key.sign_h2_v4(&commit),
+        }),
+        ConsensusMessage::Proposal(Proposal {
+            view,
+            block_hash,
+            justify_qc: vote_qc(3),
+            proposer: 0,
+            signature: key.sign_h2_v4(&proposal),
+            prepare_qc: None,
+            tx_root_hash: None,
+            validator_changes: None,
+        }),
     ]
 }
 
 /// A view that this member leads, near and beyond the window.
 const OWN_VIEWS: [u64; 2] = [32, 200];
 
-/// A message of this member's own key raises the floor over its view. One that
-/// may stand for a lock holds the end up until a commit above it.
+/// A message of this member's own key, of whatever kind, holds the end up until a
+/// commit above it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_of_the_own_key_is_covered() {
     for view in OWN_VIEWS {
-        for (message, holds) in own_messages(view, 0) {
+        for message in own_messages(view, 0) {
             let kind = wire(&message).kind();
             let views = [COMMIT, view + 1];
             let target = run_behind(collected_member(), &views, Some(|_: &_| 0)).await;
             let mut peer = joined(&target).await;
             publish(&mut peer, &[message], MS(200)).await;
             publish(&mut peer, &[decide_of(COMMIT)], MS(1)).await;
-            if !holds {
-                let floor = floor_of(&target, &mut peer, LONG).await;
-                assert_eq!(floor, Some(view), "{kind:?}");
-                continue;
-            }
             let floor = floor_of(&target, &mut peer, MS(900)).await;
             assert_eq!(floor, None, "{kind:?} in {view}");
             publish(&mut peer, &[decide_of(view + 1)], MS(1)).await;
@@ -1369,7 +1352,7 @@ async fn an_own_vote_of_a_view_long_left_is_covered() {
     publish(&mut peer, &[decide_of(COMMIT)], MS(200)).await;
     publish(&mut peer, &[timeout_of(2, 400, vote_qc(399))], MS(1)).await;
     until(&mut peer, "in view 400", || target.marks.view() >= 400).await;
-    let (own, _) = own_messages(OWN_VIEWS[0], 0).swap_remove(2);
+    let own = own_messages(OWN_VIEWS[0], 0).swap_remove(2);
     publish(&mut peer, &[own], MS(1)).await;
     target.received(&mut peer, 3).await;
     target.log.durable.store(true, Ordering::Relaxed);
@@ -1385,7 +1368,7 @@ async fn a_message_with_a_false_own_signature_shows_nothing() {
     let target = run_behind(collected_member(), &[COMMIT], Some(|_: &_| 0)).await;
     let mut peer = joined(&target).await;
     for view in OWN_VIEWS {
-        for (message, _) in own_messages(view, 2) {
+        for message in own_messages(view, 2) {
             publish(&mut peer, &[message], MS(20)).await;
         }
     }
@@ -1396,10 +1379,10 @@ async fn a_message_with_a_false_own_signature_shows_nothing() {
 }
 
 /// Own Timeouts that come back again and again while the chain is slow: the
-/// next commit above the collected floor ends the abstention.
+/// next commit above the highest of them ends the abstention.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_timeouts_that_come_back_do_not_put_off_the_end() {
-    let target = run_behind(collected_member(), &[COMMIT], Some(|_: &_| 0)).await;
+    let target = run_behind(collected_member(), &[COMMIT, 30], Some(|_: &_| 0)).await;
     let mut peer = joined(&target).await;
     for round in 0..3 {
         let own: Vec<_> = (6..30)
@@ -1408,8 +1391,10 @@ async fn own_timeouts_that_come_back_do_not_put_off_the_end() {
         publish(&mut peer, &own, MS(150)).await;
     }
     publish(&mut peer, &[decide_of(COMMIT)], MS(1)).await;
+    assert_eq!(floor_of(&target, &mut peer, MS(900)).await, None);
+    publish(&mut peer, &[decide_of(30)], MS(1)).await;
     let floor = floor_of(&target, &mut peer, LONG).await;
-    assert_eq!(floor, Some(29));
+    assert_eq!(floor, Some(31));
 }
 
 /// A member whose end is due, asked on `commands` with the first ticket.

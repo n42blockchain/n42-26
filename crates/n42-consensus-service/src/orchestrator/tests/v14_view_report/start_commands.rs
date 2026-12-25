@@ -12,6 +12,9 @@ use crate::given_floor::{
 use crate::persistence::{self as p, JournalState, VoteFloorPlan};
 use crate::wait_record::load_wait;
 
+#[path = "own_key.rs"]
+mod own_key;
+
 const FIRST: &str = include_str!(
     "../../../../../n42-network/tests/fixtures/v14-lost-records/start-commands-1.json"
 );
@@ -498,7 +501,6 @@ fn a_floor_from_reports_only_where_the_start_allows_it() {
 fn a_loss_while_it_waits_above_an_own_message() {
     let cases = cases("a_loss_while_it_waits_above_an_own_message");
     assert_eq!(cases.len(), 6);
-    let mut run = 0;
     for case in cases {
         let at = case.to_string();
         let dir = tempfile::tempdir().unwrap();
@@ -509,21 +511,27 @@ fn a_loss_while_it_waits_above_an_own_message() {
                 member.orch.engine.adopt_view_report_floor(22).unwrap();
                 member
             }
-            "complete record" => continue,
+            "complete record" => started_by(dir.path(), Some(0), false).unwrap(),
             other => panic!("{other}"),
         };
-        run += 1;
         let own = case["own_message_heard_of_view"].as_u64().unwrap();
-        member.orch.engine.note_own_signed_view(own, true);
-        assert_eq!(case["then_a_message_is_lost_unchecked"], true);
-        commit_comes(&mut member, own + 1, false);
+        member.orch.engine.note_own_signed_view(own);
         assert!(member.orch.engine.is_abstaining(), "{at}");
+        let lost = case["then_a_message_is_lost_unchecked"] == true;
+        if lost {
+            commit_comes(&mut member, own + 1, false);
+            assert!(member.orch.engine.is_abstaining(), "{at}");
+        }
         drop(member);
         let floor = case["floor_in_the_command_of_the_next_start"].as_u64();
         let mut member = started_by(dir.path(), floor, true).unwrap_or_else(|_| {
             assert_eq!(case["that_start_may_be_refused"], true, "{at}");
             started_by(dir.path(), None, true).unwrap()
         });
+        if !lost {
+            ends_above(&mut member, case["commit_must_be_above"].as_u64(), &at);
+            continue;
+        }
         commit_comes(&mut member, own + 5, true);
         assert!(member.orch.engine.is_abstaining(), "{at}: the bar stands");
         let collected = case["floor_collected_after_that"].as_u64().unwrap();
@@ -537,7 +545,6 @@ fn a_loss_while_it_waits_above_an_own_message() {
             assert!(!member.orch.engine.is_abstaining(), "{at}");
         }
     }
-    assert_eq!(run, 3);
 }
 
 /// The engine's part: what the network hands up of these messages. That a true one is handed
@@ -559,7 +566,7 @@ fn messages_that_give_way_in_the_wait() {
         for brought in case["brings"].as_array().unwrap() {
             let message = brought["messages"].as_str().unwrap();
             if message == "the true one of the own key in view 80" {
-                member.orch.engine.note_own_signed_view(80, true);
+                member.orch.engine.note_own_signed_view(80);
             } else {
                 assert!(message.starts_with("false ones"), "{message}");
             }

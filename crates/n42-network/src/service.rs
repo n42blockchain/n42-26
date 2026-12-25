@@ -1031,11 +1031,10 @@ pub enum NetworkEvent {
         /// that signature could be checked.
         own_checked: bool,
     },
-    /// A message with this node's own valid signature came in while its engine
-    /// abstains: a `vote` (Vote, CommitVote, Proposal) or a Timeout or NewView.
+    /// A message with this node's own valid signature came in, of a view that its engine
+    /// wants to know about ([`crate::message_checks::EngineMarks::own`]).
     OwnSignedView {
         view: u64,
-        vote: bool,
     },
 }
 
@@ -10387,7 +10386,6 @@ mod view_report_tests {
         service.consensus_event_tx = consensus_tx;
         service.emit_event(NetworkEvent::OwnSignedView {
             view: 1,
-            vote: false,
         });
         assert!(service.pending_reliable_events.is_empty());
         (service, consensus_rx)
@@ -10536,7 +10534,6 @@ mod view_report_tests {
         assert_eq!(push(reply(honest)), Backlogged::Dropped);
         let own = || NetworkEvent::OwnSignedView {
             view: 1,
-            vote: true,
         };
         assert_eq!(push(own()), Backlogged::Kept);
         while push(reply(PeerId::random())) == Backlogged::Kept {}

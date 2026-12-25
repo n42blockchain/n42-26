@@ -10,17 +10,24 @@
 //! Two things show a view that this key may have signed in:
 //! - a verified certificate, also one that a message carries: the floor covers
 //!   the view it leads to;
-//! - a message signed by this key itself. A Timeout or NewView raises the
-//!   floor over its view. A Vote, CommitVote or Proposal may stand for a lock
-//!   that is lost, so the abstention ends only with a commit above its view.
+//! - a message signed by this key itself, of any kind: the abstention ends only with a
+//!   commit above its view.
 //!
 //! What another member claims without a certificate shows nothing.
+//!
+//! A member that signs looks for its own key as well. A message above everything that it
+//! can have signed itself shows that the key signs elsewhere: the member goes back to
+//! waiting, for a commit above that message. How often that was so is on the disk.
 
 use n42_primitives::consensus::{
     ConsensusMessage, QuorumCertificate, TimeoutCertificate, ViewNumber,
 };
 
 use super::state_machine::ConsensusEngine;
+
+/// The line of a member that signs and hears its own key above all that it signed.
+pub const SIGNED_ELSEWHERE: &str =
+    "this key has signed elsewhere; look for a second process or a copied directory";
 
 /// When the abstention may end, and what its floor must cover besides the
 /// certificates. In memory only.
@@ -30,13 +37,12 @@ pub(crate) struct Abstention {
     pub(super) waits: bool,
     /// The view of a commit that could end the abstention.
     pub(super) due: Option<ViewNumber>,
-    /// The highest view of a Timeout or NewView of this key that came back.
-    pub(super) own_timeout_view: ViewNumber,
-    /// The highest view of a Vote, CommitVote or Proposal of this key that
-    /// came back.
-    pub(super) own_vote_view: ViewNumber,
-    /// One of the two views above is not on the disk yet. Nothing ends until it is.
+    /// The highest view of a message of this key that came back.
+    pub(super) own_view: ViewNumber,
+    /// It is not on the disk yet. Nothing ends until it is.
     pub(super) own_view_unwritten: bool,
+    /// This wait began with such a message at a member that signed. Its view is the floor.
+    pub(super) signed_elsewhere: bool,
     /// The floor that the operator gave, 0 for none.
     pub(super) given: ViewNumber,
     /// The given floor counts no more; only one collected since does.
@@ -48,6 +54,12 @@ pub(crate) struct Abstention {
     pub(super) bar_unwritten: bool,
     /// This start may collect a floor from view reports.
     pub(super) may_collect: bool,
+    /// The member looks for its own key also while it signs.
+    pub(super) watched: bool,
+    /// A message of this key at or below this view is from before the last wait.
+    pub(super) base: ViewNumber,
+    /// How often this key was heard elsewhere.
+    pub(super) count: u32,
 }
 
 impl Abstention {
@@ -55,6 +67,9 @@ impl Abstention {
         *self = Self {
             waits: self.waits,
             may_collect: self.may_collect,
+            watched: self.watched,
+            base: self.base,
+            count: self.count,
             ..Self::default()
         };
     }
@@ -85,6 +100,9 @@ impl ConsensusEngine {
     /// Looks again whether the abstention could end: a block becomes durable
     /// without an event.
     pub fn recheck_abstention_end(&mut self) -> bool {
+        if self.round_state.abstaining() {
+            self.write_own_views();
+        }
         self.try_end_abstention();
         self.abstention_end_due()
     }
@@ -101,9 +119,16 @@ impl ConsensusEngine {
 
     /// The floor from the operator that this wait goes on with. It lies above all that
     /// the key may have signed, so a commit above it ends the wait. Call after
-    /// [`Self::abstain_without_vote_floor`]; `barred` is what the vote log says.
-    pub fn wait_with_given_floor(&mut self, floor: ViewNumber, barred: bool) {
+    /// [`Self::abstain_without_vote_floor`]; `barred` and `signed_elsewhere` are what the
+    /// vote log says. With the second the floor is the view of a message of this key.
+    pub fn wait_with_given_floor(
+        &mut self,
+        floor: ViewNumber,
+        barred: bool,
+        signed_elsewhere: bool,
+    ) {
         self.abstention.given = floor;
+        self.abstention.signed_elsewhere = signed_elsewhere;
         self.abstention.barred = barred;
         tracing::info!(target: "n42::cl::rejoin", floor, barred, "abstaining: a vote floor was given; waiting for a commit above it");
     }
@@ -127,11 +152,9 @@ impl ConsensusEngine {
     /// above does not need it. Otherwise the floor in hand counts no more. Returns
     /// whether that is so.
     pub fn lose_unchecked_message(&mut self) -> bool {
-        let own = self
-            .abstention
-            .own_vote_view
-            .max(self.abstention.own_timeout_view);
-        if self.given_floor().is_some_and(|floor| own <= floor) {
+        let own = self.abstention.own_view;
+        if self.given_floor().is_some_and(|floor| own <= floor) && !self.abstention.signed_elsewhere
+        {
             return false;
         }
         self.give_up_collected_floor();
@@ -165,23 +188,69 @@ impl ConsensusEngine {
         !self.round_state.abstaining()
     }
 
-    /// A message with a valid signature of this node's own key shows `view`,
-    /// by a `vote` (Vote, CommitVote or Proposal) or by a Timeout or NewView.
-    /// The one place where such a view is noted.
-    pub fn note_own_signed_view(&mut self, view: ViewNumber, vote: bool) {
+    /// From now on this member looks for its own key while it signs, too. `base` and `count`
+    /// are what the disk says of earlier waits.
+    pub fn watch_own_key(&mut self, base: ViewNumber, count: u32) {
+        self.abstention.watched = true;
+        self.abstention.base = self.abstention.base.max(base);
+        self.abstention.count = self.abstention.count.max(count);
+    }
+
+    pub fn watches_own_key(&self) -> bool {
+        self.abstention.watched
+    }
+
+    /// How often this key was heard elsewhere.
+    pub fn own_key_count(&self) -> u32 {
+        self.abstention.count
+    }
+
+    /// Only a message of this key above this view was not signed here: the highest of the
+    /// views signed in, entered and being entered, the vote floor, and where the last wait
+    /// ended.
+    pub fn own_key_base(&self) -> ViewNumber {
+        self.signed_watermark()
+            .max(self.round_state.vote_floor())
+            .max(self.entered_or_entering_view())
+            .max(self.abstention.base)
+    }
+
+    /// A message with a valid signature of this node's own key shows `view`, whatever its
+    /// kind. The one place where such a view is noted.
+    pub fn note_own_signed_view(&mut self, view: ViewNumber) {
         if !self.round_state.abstaining() {
+            if self.abstention.watched && view > self.own_key_base() {
+                self.wait_for_own_message(view);
+            }
             return;
         }
-        let known = match vote {
-            true => &mut self.abstention.own_vote_view,
-            false => &mut self.abstention.own_timeout_view,
-        };
-        if view > *known {
-            *known = view;
+        if view > self.abstention.own_view {
+            self.abstention.own_view = view;
+            if self.abstention.given > 0 && view > self.abstention.given {
+                self.abstention.count = self.abstention.count.max(1);
+            }
             self.abstention.own_view_unwritten = true;
             self.write_own_views();
-            tracing::info!(target: "n42::cl::rejoin", view, vote, "abstaining: a message signed by this key came back");
+            tracing::info!(target: "n42::cl::rejoin", view, "abstaining: a message signed by this key came back");
         }
+    }
+
+    /// This member signs, and a message of its key came that it did not sign: from now on
+    /// it signs nothing until a commit above `view`. In this process also when that cannot
+    /// be written; the write is tried again.
+    fn wait_for_own_message(&mut self, view: ViewNumber) {
+        let base = self.own_key_base();
+        self.round_state.set_abstaining(true);
+        self.collected_floor = None;
+        self.abstention_commits.clear();
+        self.abstention.count = self.abstention.count.saturating_add(1);
+        self.abstention.given = view;
+        self.abstention.own_view = view;
+        self.abstention.signed_elsewhere = true;
+        self.abstention.own_view_unwritten = true;
+        let written = self.write_own_views();
+        tracing::error!(target: "n42::cl::rejoin", view, base, count = self.abstention.count, written, "{SIGNED_ELSEWHERE}. This member signs nothing until a commit above view {view}. That does not show that the other process has ended: one key, one running process");
+        self.log_abstaining();
     }
 
     /// Writes the views of [`Self::note_own_signed_view`] if they are not on the disk.
@@ -195,15 +264,12 @@ impl ConsensusEngine {
             self.abstention.bar_unwritten = written.is_err();
         }
         if self.abstention.own_view_unwritten {
-            // Above a given floor any message of this key asks for a commit above it.
-            let view = match self.abstention.given {
-                0 => self.abstention.own_vote_view,
-                _ => self.own_view_for_the_end(),
+            let own = crate::OwnViewRecord {
+                view: self.abstention.own_view,
+                count: self.abstention.count,
+                signed_elsewhere: self.abstention.signed_elsewhere,
             };
-            let written = self.vote_log.raise_own_view(view).and_then(|()| {
-                self.vote_log
-                    .raise_least_floor(self.abstention.own_timeout_view)
-            });
+            let written = self.vote_log.raise_own_view(&own);
             if let Err(error) = &written {
                 tracing::error!(target: "n42::cl::rejoin", %error, "abstaining: the view of a message signed by this key was not written; the wait does not end before it is");
             }
@@ -212,53 +278,40 @@ impl ConsensusEngine {
         !self.abstention.own_view_unwritten && !self.abstention.bar_unwritten
     }
 
-    /// The view of an own message that a commit must lie above. Beside a collected floor
-    /// a Timeout or NewView only raises the floor of the end; one above a given floor
-    /// shows that the floor was too low.
-    fn own_view_for_the_end(&self) -> ViewNumber {
-        let Abstention {
-            given,
-            own_vote_view,
-            own_timeout_view,
-            ..
-        } = self.abstention;
-        match given > 0 && own_timeout_view > given {
-            true => own_vote_view.max(own_timeout_view),
-            false => own_vote_view,
-        }
-    }
-
     /// The view that a commit must lie above to end the abstention: the
-    /// collected floor, a given one or a higher vote of this key. `None` when there is
+    /// collected floor, a given one or a higher message of this key. `None` when there is
     /// no floor or the node does not abstain: without a floor nothing ends it, for
     /// this key may have signed above every message of its own that came back.
     pub(super) fn floor_for_the_end(&self) -> Option<ViewNumber> {
         self.collected_floor
             .max(self.given_floor())
             .filter(|_| self.round_state.abstaining())
-            .map(|floor| floor.max(self.own_view_for_the_end()))
+            .map(|floor| floor.max(self.abstention.own_view))
     }
 
-    /// Notes `msg` if this node's own key signed it.
+    /// Notes `msg` if this node's own key signed it, while it waits or looks for its key.
     pub(super) fn note_own_message(&mut self, msg: &ConsensusMessage) {
-        let (view, signer, vote) = match msg {
-            ConsensusMessage::Proposal(p) => (p.view, p.proposer, true),
-            ConsensusMessage::Vote(v) => (v.view, v.voter, true),
-            ConsensusMessage::CommitVote(v) => (v.view, v.voter, true),
-            ConsensusMessage::Timeout(t) => (t.view, t.sender, false),
-            ConsensusMessage::NewView(n) => (n.view, n.leader, false),
+        let (view, signer) = match msg {
+            ConsensusMessage::Proposal(p) => (p.view, p.proposer),
+            ConsensusMessage::Vote(v) => (v.view, v.voter),
+            ConsensusMessage::CommitVote(v) => (v.view, v.voter),
+            ConsensusMessage::Timeout(t) => (t.view, t.sender),
+            ConsensusMessage::NewView(n) => (n.view, n.leader),
             ConsensusMessage::PrepareQC(_) | ConsensusMessage::Decide(_) => return,
         };
-        let known = match vote {
-            true => self.abstention.own_vote_view,
-            false => self.abstention.own_timeout_view,
+        let known = match self.round_state.abstaining() {
+            true => self.abstention.own_view,
+            false => self.own_key_base(),
         };
+        if view <= known {
+            return;
+        }
         let own = self
             .validator_set_for_view(view)
             .get_public_key(signer)
             .is_ok_and(|key| *key == self.local_public_key);
-        if own && view > known && self.authenticated_signer(msg) == Some(signer) {
-            self.note_own_signed_view(view, vote);
+        if own && self.authenticated_signer(msg) == Some(signer) {
+            self.note_own_signed_view(view);
         }
     }
 

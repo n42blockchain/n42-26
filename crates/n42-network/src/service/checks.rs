@@ -139,12 +139,12 @@ pub(super) struct MessageChecks {
     charge_logged: HashMap<PeerId, Instant>,
     /// Members that connected while they were paused.
     connected_paused: HashSet<PeerId>,
-    /// The highest view of a Timeout or NewView, and of another message, with
-    /// this node's own signature that was shown to the engine.
-    own_shown: [u64; 2],
+    /// The highest view of a message with this node's own signature that was shown to the
+    /// engine.
+    own_shown: u64,
     /// The highest such view that found no room yet, with the first arrival that did not:
     /// no ticket from then on is answered before it is shown.
-    own_unsent: [Option<(u64, Arrival)>; 2],
+    own_unsent: Option<(u64, Arrival)>,
     own_refused: HashMap<PeerId, OwnRefused>,
     /// The highest view that a checked certificate handed up leads to, while
     /// the engine abstains.
@@ -194,8 +194,8 @@ impl NetworkService {
             pause_logged: HashMap::new(),
             charge_logged: HashMap::new(),
             connected_paused: HashSet::new(),
-            own_shown: [0; 2],
-            own_unsent: [None, None],
+            own_shown: 0,
+            own_unsent: None,
             own_refused: HashMap::new(),
             cert_shown: 0,
         });
@@ -645,7 +645,7 @@ impl NetworkService {
         }
     }
 
-    /// Shows the engine a view of this node's own signature while it abstains.
+    /// Shows the engine a view of this node's own signature.
     /// The message itself may be refused, dropped or known already.
     fn show_own_view(&mut self, item: &Item) {
         let message = &item.envelope.message;
@@ -658,9 +658,8 @@ impl NetworkService {
             return;
         }
         let view = crate::gossipsub::profile1::h2_message_view(message);
-        let kind = usize::from(own_vote(message));
         if let Some(checks) = self.message_checks.as_mut() {
-            match &mut checks.own_unsent[kind] {
+            match &mut checks.own_unsent {
                 Some((unsent, _)) => *unsent = view.max(*unsent),
                 empty => *empty = Some((view, item.arrival.same())),
             }
@@ -670,27 +669,24 @@ impl NetworkService {
 
     /// Shows the engine what found no room before. Called in every turn.
     fn show_unsent_own_views(&mut self) {
-        for kind in 0..2 {
-            let Some(checks) = self.message_checks.as_mut() else {
-                return;
-            };
-            let Some((view, _)) = &checks.own_unsent[kind] else {
-                continue;
-            };
-            let view = *view;
-            // The wait is over: its end came before this message did.
-            if checks.marks.abstaining().is_none() {
-                checks.own_unsent[kind] = None;
-                continue;
-            }
-            let vote = kind == 1;
-            let shown = self.try_emit(NetworkEvent::OwnSignedView { view, vote }, true);
-            if shown == Backlogged::Kept
-                && let Some(checks) = self.message_checks.as_mut()
-            {
-                checks.own_shown[kind] = view;
-                checks.own_unsent[kind] = None;
-            }
+        let Some(checks) = self.message_checks.as_mut() else {
+            return;
+        };
+        let Some((view, _)) = &checks.own_unsent else {
+            return;
+        };
+        let view = *view;
+        // The engine may have signed it itself by now, or signs no more at all.
+        if checks.marks.own().is_none_or(|(_, base)| view <= base) {
+            checks.own_unsent = None;
+            return;
+        }
+        let shown = self.try_emit(NetworkEvent::OwnSignedView { view }, true);
+        if shown == Backlogged::Kept
+            && let Some(checks) = self.message_checks.as_mut()
+        {
+            checks.own_shown = view;
+            checks.own_unsent = None;
         }
     }
 
@@ -860,13 +856,13 @@ impl MessageChecks {
     }
 
     /// Whether `message` claims this node's own signature in a view higher than
-    /// any shown to the engine, which abstains.
+    /// any shown to the engine, which wants to know.
     fn shows_own_view(&self, message: &H2Message) -> bool {
         let signer = claimed_signer(message);
-        signer.is_some()
-            && signer == self.marks.abstaining()
-            && crate::gossipsub::profile1::h2_message_view(message)
-                > self.own_shown[usize::from(own_vote(message))]
+        self.marks.own().is_some_and(|(own, base)| {
+            signer == Some(own)
+                && crate::gossipsub::profile1::h2_message_view(message) > self.own_shown.max(base)
+        })
     }
 
     /// Whether the certificates of `message` lead further, if they hold, than all
@@ -879,6 +875,11 @@ impl MessageChecks {
     #[cfg(test)]
     pub(super) fn own_refused_count(&self, peer: &PeerId) -> Option<u64> {
         self.own_refused.get(peer).map(|refused| refused.count)
+    }
+
+    #[cfg(test)]
+    pub(super) fn marks(&self) -> Arc<EngineMarks> {
+        self.marks.clone()
     }
 
     /// Messages that wait before the others.
@@ -898,12 +899,12 @@ impl MessageChecks {
         self.running += 1;
         let (verifier, done) = (self.verifier.clone(), self.done_tx.clone());
         let engine_view = self.marks.view();
-        let abstaining = self.marks.abstaining();
+        let own = self.marks.own().map(|(own, _)| own);
         let more = self.may_show_more(&work.2.envelope.message);
         threads.run(move || {
             let item = &work.2;
             let message = &item.envelope.message;
-            let names_own = abstaining.is_some() && claimed_signer(message) == abstaining;
+            let names_own = own.is_some() && claimed_signer(message) == own;
             let far = claimed_signer(message).is_some()
                 && crate::gossipsub::profile1::h2_message_view(message)
                     > engine_view.saturating_add(n42_consensus::FUTURE_VIEW_WINDOW);
@@ -943,12 +944,6 @@ fn unbroken(peer: &PeerId, check: &dyn Fn() -> Checked) -> Option<Checked> {
                 "the check of a consensus message panicked");
         })
         .ok()
-}
-
-/// Whether a message of a signer votes (a proposer votes for its block) and may
-/// stand for a lock; a Timeout and a NewView do not.
-const fn own_vote(message: &H2Message) -> bool {
-    !matches!(message, H2Message::Timeout(_) | H2Message::NewView(_))
 }
 
 const fn wrapped(identity: H2V4ChainIdentity, message: H2Message) -> H2V4Envelope {

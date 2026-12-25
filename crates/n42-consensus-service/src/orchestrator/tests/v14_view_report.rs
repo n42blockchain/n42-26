@@ -236,6 +236,7 @@ fn started_member_with(
     if let Some((qc, ext)) = lock {
         engine.restore_lock_without_snapshot(qc, ext);
     }
+    crate::persistence::watch_own_key(&mut engine, vote_log_path).unwrap();
     match checked.hold(plan_vote_floor(checked.journal, operator_floor, true)) {
         VoteFloorPlan::Abstain => {
             engine.allow_floor_from_reports();
@@ -529,6 +530,7 @@ fn started_by(
     engine.set_timeout_floor(record.last_timeout_view);
     let plan = checked.hold(plan_vote_floor(checked.journal, operator_floor, true));
     p::refuse_signing_with_a_lock_alone(lock_alone, plan).map_err(text)?;
+    p::watch_own_key(&mut engine, &path).map_err(text)?;
     match plan {
         VoteFloorPlan::Abstain => {
             if from_reports {

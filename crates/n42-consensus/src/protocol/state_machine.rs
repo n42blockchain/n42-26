@@ -2334,12 +2334,14 @@ impl ConsensusEngine {
         msg: ConsensusMessage,
         authenticated_proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<()> {
+        // What the message shows counts also when it is refused, dropped or
+        // buffered below.
+        if self.watches_own_key() || self.round_state.abstaining() {
+            self.note_own_message(&msg);
+        }
         if !self.round_state.abstaining() {
             return self.process_message_by_view(msg, authenticated_proof);
         }
-        // What the message shows counts also when it is refused, dropped or
-        // buffered below.
-        self.note_own_message(&msg);
         let carried = self.certificates_ahead(&msg);
         let result = self.process_message_by_view(msg, authenticated_proof);
         self.note_certificates(&carried);
@@ -14336,19 +14338,21 @@ mod tests {
         assert_eq!(engine.vote_floor(), 0);
 
         // An own vote above the commit: the end is not due any more.
-        engine.note_own_signed_view(8, true);
+        engine.note_own_signed_view(8);
         assert!(!engine.abstention_end_due());
         assert!(!engine.end_abstention());
         commit_with_block(&mut engine, 8, &sks, &vs);
         assert!(!engine.abstention_end_due(), "a commit at the vote");
         commit_with_block(&mut engine, 9, &sks, &vs);
         assert!(engine.abstention_end_due());
-        // An own Timeout raises the floor and holds nothing up.
-        engine.note_own_signed_view(30, false);
-        engine.note_own_signed_view(12, false);
-        assert!(engine.abstention_end_due());
+        // Whatever kind it is: a Timeout may stand beside a vote that did not come back.
+        engine.note_own_signed_view(30);
+        engine.note_own_signed_view(12);
+        assert!(!engine.end_abstention());
+        commit_with_block(&mut engine, 31, &sks, &vs);
         assert!(engine.end_abstention());
-        assert_eq!(engine.vote_floor(), 30);
+        assert_eq!(engine.vote_floor(), 32);
+        assert_eq!(engine.own_key_base(), 32);
     }
 
     /// The certificates of a message that is refused or only buffered count: a
@@ -14441,8 +14445,7 @@ mod tests {
             (engine.is_abstaining(), engine.vote_floor())
         };
         for kind in 0..5 {
-            let covered = if kind < 3 { (true, 0) } else { (false, view) };
-            assert_eq!(run(kind, 3), covered, "kind {kind}");
+            assert_eq!(run(kind, 3), (true, 0), "kind {kind}");
             assert_eq!(run(kind, 1), (false, 6), "kind {kind}, a false signature");
         }
     }

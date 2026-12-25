@@ -64,7 +64,7 @@ pub use protocol::state_machine::{AuthenticatedConsensusMessage, FUTURE_VIEW_WIN
 pub use protocol::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EquivocationKind, EquivocationProof,
     EntryCertificate, JoinCertificate, ProposeRefusal, QcAdoption, RejoinEntry, RestartView, RestartViewSource, SignedMessage, ViewEntryStart,
-    ViewTimerAnchor, ViewTiming, FLOOR_HELP, NEW_DIRECTORY_HELP, RESTORE_MARKER_UNWRITTEN, RESTORED_QC_FAILED, START_OVER_HELP,
+    ViewTimerAnchor, ViewTiming, FLOOR_HELP, NEW_DIRECTORY_HELP, RESTORE_MARKER_UNWRITTEN, RESTORED_QC_FAILED, SIGNED_ELSEWHERE, START_OVER_HELP,
     waiting_for_a_commit,
 };
 pub use profile1_wire::{
@@ -80,6 +80,6 @@ pub use validator::{
 };
 pub use vote_log::{
     BlockDurability, DurableLockExt, NoopVoteLog, RestoredLockExt, VOTE_FLOOR_UNKNOWN,
-    VoteLogWriter,
+    OwnViewRecord, VoteLogWriter,
 };
 pub use vote_rules::VoteRules;

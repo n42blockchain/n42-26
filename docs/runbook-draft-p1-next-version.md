@@ -12,6 +12,9 @@ Look at the log first: a member whose first start had floor 0 and got as far as 
 3. Without the flag every member waits for a commit above the floor, so nobody makes one. The flag is never for a member that comes back alone or is added later. A start that was cut short may be repeated with it; a member that signs leaves it out with a warning.
 4. A chain without a block: floor 0 in new directories, and only if no key ever signed anything on it, Timeouts included, and that is proved for EVERY member: zeros in `vote_log.bin` alone prove nothing, since a lost log is made anew with zeros; the node logs of ALL starts since the genesis must be there and show no vote, no proposal, no commit vote and no Timeout, and no directory, disk or host was replaced meanwhile. If nobody can prove it, only a new genesis is safe.
 
+## A member that hears its own key
+`this key has signed elsewhere; look for a second process or a copied directory` (ERROR): a message with a true signature of this member's key came in, of a view above everything that this directory can have signed. The member signs nothing from then on and waits for a commit above that view, over restarts too; a floor in the command does nothing. Find the other process or the copy first and stop it for good. The end of the wait does not show that it has ended: two processes that sign the same bytes, or whose messages do not come in, are not noticed. One key, one running process.
+
 ## R10 — divergence flag (coordinator ruling 2026-12-16, verbatim)
 `committed_head.DIVERGED.json` beside `committed_head.bin` means this validator saw a VERIFIED commit that conflicts with its committed head and has stopped voting and proposing. It is treated as a divergence report:
 1. Do not delete the flag, do not restart-loop, do not rebuild yet; copy the flag, the marker, `waiting_commits.bin`, the vote journal and the node log off the datadir first.

@@ -29,6 +29,17 @@ pub enum BlockDurability {
     Unavailable { missing: B256 },
 }
 
+/// What is written about messages of this member's own key that came back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnViewRecord {
+    /// The highest view of one.
+    pub view: u64,
+    /// How often this key was heard elsewhere.
+    pub count: u32,
+    /// The member signed until one came that it had not signed.
+    pub signed_elsewhere: bool,
+}
+
 /// A sink that durably records the highest R1 and R2 views this validator has
 /// signed. Implementations must `fsync` (or equivalent) before returning
 /// `Ok(())`; on `Err`, the engine aborts the corresponding vote.
@@ -83,10 +94,10 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         self.raise_least_floor(floor)
     }
 
-    /// A Vote, CommitVote or Proposal of this key for `view` came back during the wait: it
-    /// ends only with a commit above `view`, after a restart too. MUST `fsync` before
-    /// returning.
-    fn raise_own_view(&self, _view: u64) -> ConsensusResult<()> {
+    /// A message of this key came back: the wait ends only with a commit above its view,
+    /// after a restart too. A member that signed waits from this write on. MUST `fsync`
+    /// before returning.
+    fn raise_own_view(&self, _own: &OwnViewRecord) -> ConsensusResult<()> {
         Ok(())
     }
 

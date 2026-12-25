@@ -206,7 +206,7 @@ impl ConsensusEngine {
     ///
     /// Any such commit will do, not only the last one: an import that runs
     /// behind the commits never has the newest block. It must also lie above
-    /// every vote of this key that came back ([`Self::note_own_signed_view`]), and
+    /// every message of this key that came back ([`Self::note_own_signed_view`]), and
     /// have its place on the committed head's chain: the lock file may name it before.
     ///
     /// An engine that waits for the messages that have arrived
@@ -308,10 +308,8 @@ impl ConsensusEngine {
             return AbstentionEnd::NotWritten;
         }
         // No vote in a view that this node was in before it could sign, nor in
-        // one that this key is seen to have signed in.
-        let floor = collected
-            .max(self.entered_or_known_view())
-            .max(self.abstention.own_timeout_view);
+        // one that this key is seen to have signed in (`collected` covers it).
+        let floor = collected.max(self.entered_or_known_view());
         if let Err(error) = self.vote_log.end_wait(floor, commit) {
             tracing::error!(target: "n42::cl::rejoin", floor, %error, "V14-1: failed to journal the vote floor; still abstaining");
             return AbstentionEnd::NotWritten;
@@ -320,6 +318,7 @@ impl ConsensusEngine {
         self.round_state.raise_vote_floor(floor);
         self.round_state.set_abstaining(false);
         self.collected_floor = None;
+        self.abstention.base = self.abstention.base.max(floor).max(commit.view);
         self.abstention.ended();
         self.abstention_commits.clear();
         tracing::info!(target: "n42::cl::rejoin", collected, commit_view = commit.view, vote_floor = floor, "V14-1: the abstention ends with a commit above the collected floor");

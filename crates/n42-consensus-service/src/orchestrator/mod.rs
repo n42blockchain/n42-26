@@ -5139,6 +5139,11 @@ impl ConsensusService {
         let abstaining = self.engine.is_abstaining();
         self.engine_marks
             .set_abstaining(abstaining.then(|| self.engine.my_index()));
+        let watched = self.engine.watches_own_key();
+        self.engine_marks.set_own(
+            watched.then(|| self.engine.my_index()),
+            self.engine.own_key_base(),
+        );
     }
 
     pub fn with_exec_output_cache(mut self, cache: Arc<dyn ExecutionOutputCache>) -> Self {
@@ -7674,8 +7679,8 @@ impl ConsensusService {
                     self.sync_request_range = None;
                 }
             }
-            NetworkEvent::OwnSignedView { view, vote } => {
-                self.engine.note_own_signed_view(view, vote);
+            NetworkEvent::OwnSignedView { view } => {
+                self.engine.note_own_signed_view(view);
             }
             NetworkEvent::ArrivalsHandedUp {
                 ticket,

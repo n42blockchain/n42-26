@@ -200,8 +200,8 @@ async fn a_true_own_message_comes_in_behind_a_peer_beyond_its_places() {
     gate.open.store(true, SeqCst);
     let shown = async {
         while let Some(event) = consensus_rx.recv().await {
-            if let NetworkEvent::OwnSignedView { view, vote } = event {
-                return Some((view, vote));
+            if let NetworkEvent::OwnSignedView { view } = event {
+                return Some(view);
             }
         }
         None
@@ -211,7 +211,7 @@ async fn a_true_own_message_comes_in_behind_a_peer_beyond_its_places() {
         () = async { loop { others.turn(Duration::from_secs(1)).await } } => unreachable!(),
     };
     running.abort();
-    assert_eq!(shown, Ok(Some((TRUE_VIEW, true))));
+    assert_eq!(shown, Ok(Some(TRUE_VIEW)));
     assert_eq!(gate.true_checked.load(SeqCst), 1);
     // The flooder was refused before gossip noted what it sent, the true one included.
     let checked = gate.false_checked.load(SeqCst);
@@ -363,8 +363,8 @@ fn heard(rx: &mut mpsc::Receiver<NetworkEvent>) -> (bool, Option<(bool, bool)>) 
     let (mut shown, mut done) = (false, None);
     while let Ok(event) = rx.try_recv() {
         match event {
-            NetworkEvent::OwnSignedView { view, vote } => {
-                assert_eq!((view, vote), (TRUE_VIEW, true));
+            NetworkEvent::OwnSignedView { view } => {
+                assert_eq!(view, TRUE_VIEW);
                 assert_eq!(done, None, "the view comes before the answer");
                 shown = true;
             }
@@ -402,15 +402,26 @@ async fn a_check_that_breaks_off_hides_no_own_signature() {
     }
 }
 
+/// A member that signs is shown its own key only above what it may have signed itself.
+#[tokio::test]
+async fn a_member_that_signs_is_shown_its_key_above_its_base() {
+    for (base, shown) in [(TRUE_VIEW, false), (TRUE_VIEW - 1, true)] {
+        let (mut service, mut rx) = waiting_service(Arc::new(Breaks::default()), 64);
+        let marks = service.message_checks.as_ref().unwrap().marks();
+        marks.set_abstaining(None);
+        marks.set_own(Some(0), base);
+        check_one(&mut service, vote_of(0)).await;
+        check_one(&mut service, vote_of(1)).await;
+        assert_eq!(heard(&mut rx).0, shown, "{base}");
+    }
+}
+
 /// With no room anywhere the own view waits, and so does the answer to every question asked
 /// since. It is shown as soon as there is room.
 #[tokio::test]
 async fn an_own_view_without_room_holds_the_answer_back() {
     let (mut service, mut rx) = waiting_service(Arc::new(Breaks::default()), 1);
-    let filler = || NetworkEvent::OwnSignedView {
-        view: TRUE_VIEW,
-        vote: true,
-    };
+    let filler = || NetworkEvent::OwnSignedView { view: TRUE_VIEW };
     while service.try_emit(filler(), true) == Backlogged::Kept {}
     check_one(&mut service, vote_of(0)).await;
     for ticket in [1, 2] {

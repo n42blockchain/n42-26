@@ -162,6 +162,19 @@ The start has two writes. The first one is that of any given floor: the member w
 The flag is a statement of the operator about ALL members; nothing here can check it. The text for a chain that starts over and the runbook section say who decides and what must hold.
 
 Shared vectors run now: the flag cases of `start-commands` 1 and 2.
+## Step 9: a member that hears its own key
+
+A message with a true signature of the own key is evidence only above everything that the member can have signed itself. The base (`own_key_base`) is the highest of: the views signed in, the vote floor, the views entered and being entered, and where the last wait ended (the floor or the commit, whichever is higher; `signer_state.bin`). The kinds are proposal, vote, commit vote, Timeout and NewView: each is on the disk before it leaves, a NewView through its entry. A view report is signed without a record and shows nothing; neither does a header.
+
+At a member that signs, the first message above the base sends it back to waiting. The wait is one write of `vote_log.bin`: the reason, the view as the given floor and as the own view, and the count. The member is silent in memory before that write, so a failed one changes nothing for this process; it is tried again every half second, and no commit ends the wait before it holds. An operator's floor does nothing in such a wait. Any lost message bars it, as the lost one may have been of the own key.
+
+During any wait an own message of any kind now asks for a commit above it. Before, a Timeout beside a collected floor only raised the floor of the end; but it may stand beside a vote that did not come back. Above a given floor the first one is counted, above a collected one none is. The count outlives the wait.
+
+The network looks for the own key at every member (`EngineMarks::own`), above the base only: what the member sent itself and gets back takes its usual way.
+
+An equal message shows nothing, and one that never comes in is not noticed. The wait does not make a second process safe.
+
+Shared vectors: `own-messages` 1 and 2, and the cases of a complete record in `start-commands-3`. A view that was only entered counts in the base, one of the two readings that `own-messages-2` allows. What a second case and two blocks for one view lead to comes with step 10.
 ## State
 
-Steps 1 to 8 are done. Next: what a member does that hears its own key.
+Steps 1 to 9 are done. Next: what stops a member for good.

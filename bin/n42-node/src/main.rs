@@ -5413,6 +5413,10 @@ fn main() {
                     .map_err(|e| eyre::eyre!("{e}"))?;
                 persistence::refuse_signing_with_a_lock_alone(lock_alone, vote_floor_plan)
                     .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                if abstain_path {
+                    persistence::watch_own_key(&mut consensus_engine, &vote_log_path)
+                        .map_err(|e| eyre::eyre!("refusing to start: {e}"))?;
+                }
                 match vote_floor_plan {
                     persistence::VoteFloorPlan::Floor(floor) => {
                         // Floor 0 says that this key starts new; the next start
@@ -7226,7 +7230,9 @@ mod am50_start_guard_tests {
         ));
         assert!(code.contains(
             "persistence::refuse_signing_with_a_lock_alone(lock_alone,vote_floor_plan)\
-             .map_err(|e|eyre::eyre!(\"refusingtostart:{e}\"))?;matchvote_floor_plan{"
+             .map_err(|e|eyre::eyre!(\"refusingtostart:{e}\"))?;ifabstain_path{\
+             persistence::watch_own_key(&mutconsensus_engine,&vote_log_path)\
+             .map_err(|e|eyre::eyre!(\"refusingtostart:{e}\"))?;}matchvote_floor_plan{"
         ));
         // Profile 1 refuses a floor for a lost vote log before anything
         // records the floor or creates a log.
@@ -7314,6 +7320,11 @@ mod am50_start_guard_tests {
         ];
         assert!(order.is_sorted(), "{order:?}");
         assert_eq!(code.matches("allow_floor_from_reports()").count(), 2);
+        // A member looks for its own key from its start on.
+        assert!(
+            at("ifabstain_path{persistence::watch_own_key(&mutconsensus_engine,&vote_log_path)")
+                < at("matchvote_floor_plan{")
+        );
         // The first start of a chain: the head is that of the import, before the first
         // write; the floor is held against what is stored before the wait is over.
         let first = [
